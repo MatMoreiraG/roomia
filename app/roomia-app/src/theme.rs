@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use roomia_core::settings::is_theme_file_name;
 use serde::{Deserialize, Serialize};
 
 use crate::state::graph_density::Density;
@@ -1223,7 +1224,7 @@ fn names_from(list: &[String], known: &[&str], key: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// The theme file the app reads: `--theme PATH`, else `theme.toml` in the roomia config folder
+/// The default theme file in the roomia config folder
 /// (`$XDG_CONFIG_HOME/roomia`, default `~/.config/roomia`).
 pub fn default_path() -> Option<PathBuf> {
     let config = env::var_os("XDG_CONFIG_HOME")
@@ -1231,6 +1232,26 @@ pub fn default_path() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
     Some(config.join("roomia").join("theme.toml"))
+}
+
+/// The filenames offered in Appearance, in display order after the default.
+pub fn theme_files(default: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(default.with_file_name("themes")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            (is_theme_file_name(&name) && entry.path().is_file()).then_some(name)
+        })
+        .collect();
+    files.sort_unstable_by(|left, right| file_label(left).cmp(file_label(right)));
+    files
+}
+
+pub fn file_label(name: &str) -> &str {
+    name.strip_suffix(".toml").unwrap_or(name)
 }
 
 /// What the theme file held at the last check.
@@ -1241,31 +1262,85 @@ pub enum Loaded {
     File(Box<Theme>),
     /// The file could not be read or parsed. The app keeps the theme it had.
     Error(String),
+    /// The selected theme failed. Use the default file or the built-in theme.
+    Fallback(Box<Theme>, String),
+}
+
+impl Loaded {
+    pub fn into_theme(self) -> (Option<Theme>, Option<String>) {
+        match self {
+            Self::Default => (Some(Theme::default()), None),
+            Self::File(theme) => (Some(*theme), None),
+            Self::Error(error) => (None, Some(error)),
+            Self::Fallback(theme, error) => (Some(*theme), Some(error)),
+        }
+    }
 }
 
 /// The theme file and its watcher (see [`FileWatch`]). Polled from a background task.
 #[derive(Debug)]
 pub struct ThemeSource {
+    default: FileWatch,
+    flag: Option<PathBuf>,
     watch: FileWatch,
+    fell_back: bool,
 }
 
 impl ThemeSource {
-    pub fn new(path: Option<PathBuf>) -> Self {
+    pub fn new(default: Option<PathBuf>, flag: Option<PathBuf>) -> Self {
         Self {
-            watch: FileWatch::new(path),
+            watch: FileWatch::new(flag.clone().or_else(|| default.clone())),
+            default: FileWatch::new(default),
+            flag,
+            fell_back: false,
         }
     }
 
+    /// The file Appearance edits, even while its contents cannot be applied.
     pub fn path(&self) -> Option<&Path> {
         self.watch.path()
     }
 
-    /// The file's state when it changed since the last call (always on the first call).
-    pub fn poll(&mut self) -> Option<Loaded> {
-        if !self.watch.changed() {
+    pub fn overridden(&self) -> bool {
+        self.flag.is_some()
+    }
+
+    /// Reload when the selection or its file changes, and follow the default during fallback.
+    pub fn poll(&mut self, choice: &str, force: bool) -> Option<Loaded> {
+        let path = self.flag.clone().or_else(|| {
+            self.default.path().map(|default| {
+                if is_theme_file_name(choice) {
+                    default.with_file_name("themes").join(choice)
+                } else {
+                    default.to_owned()
+                }
+            })
+        });
+        let alternate = path.as_deref() != self.default.path();
+        if path.as_deref() != self.watch.path() {
+            self.watch = FileWatch::new(path);
+        }
+        let changed = self.watch.changed();
+        let default_changed = alternate && self.default.changed();
+        if !(force || changed || self.fell_back && default_changed) {
             return None;
         }
-        Some(self.watch.path().map_or(Loaded::Default, Loaded::read))
+        let loaded = self.watch.path().map_or(Loaded::Default, Loaded::read);
+        self.fell_back = alternate && !matches!(loaded, Loaded::File(_));
+        if !self.fell_back {
+            return Some(loaded);
+        }
+        let mut error = match loaded {
+            Loaded::Error(error) => error,
+            _ => format!("{}: file does not exist", self.watch.path()?.display()),
+        };
+        let fallback = self.default.path().map_or(Loaded::Default, Loaded::read);
+        let (theme, fallback_error) = fallback.into_theme();
+        if let Some(fallback_error) = fallback_error {
+            error.push('\n');
+            error.push_str(&fallback_error);
+        }
+        Some(Loaded::Fallback(Box::new(theme.unwrap_or_default()), error))
     }
 }
 
@@ -1586,20 +1661,136 @@ mod tests {
     fn source_reports_changes_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("theme.toml");
-        let mut source = ThemeSource::new(Some(path.clone()));
-        assert_eq!(source.poll(), Some(Loaded::Default));
-        assert_eq!(source.poll(), None);
+        let mut source = ThemeSource::new(Some(path.clone()), None);
+        assert_eq!(source.poll("", false), Some(Loaded::Default));
+        assert_eq!(source.poll("", false), None);
         fs::write(&path, "[colors]\naccent = \"#00ff00\"\n").unwrap();
-        match source.poll() {
+        match source.poll("", false) {
             Some(Loaded::File(theme)) => assert_eq!(theme.colors.accent, Color::rgb(0x00ff00)),
             other => panic!("expected the file theme, got {other:?}"),
         }
-        assert_eq!(source.poll(), None);
+        assert_eq!(source.poll("", false), None);
         fs::write(&path, "[colors]\naccent = \"nope!\"\n").unwrap();
-        assert!(matches!(source.poll(), Some(Loaded::Error(_))));
+        assert!(matches!(source.poll("", false), Some(Loaded::Error(_))));
         fs::remove_file(&path).unwrap();
-        assert_eq!(source.poll(), Some(Loaded::Default));
-        assert_eq!(ThemeSource::new(None).poll(), Some(Loaded::Default));
+        assert_eq!(source.poll("", false), Some(Loaded::Default));
+        assert_eq!(
+            ThemeSource::new(None, None).poll("", false),
+            Some(Loaded::Default)
+        );
+    }
+
+    #[test]
+    fn lists_only_toml_files_in_name_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join("theme.toml");
+        fs::write(&default, "").unwrap();
+        assert!(theme_files(&default).is_empty());
+
+        let themes = dir.path().join("themes");
+        fs::create_dir(&themes).unwrap();
+        for name in ["zeta.toml", "alpha.v2.toml", "readme.txt", "alpha.toml"] {
+            fs::write(themes.join(name), "").unwrap();
+        }
+        fs::create_dir(themes.join("folder.toml")).unwrap();
+        assert_eq!(
+            theme_files(&default),
+            ["alpha.toml", "alpha.v2.toml", "zeta.toml"]
+        );
+    }
+
+    #[test]
+    fn saves_the_theme_filename_in_settings_and_can_restore_default() {
+        use roomia_core::settings::{SettingsFile, THEME_FILE_KEY};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut file = SettingsFile::load(&path).unwrap();
+        assert!(file.settings().theme_file.is_empty());
+        for invalid in ["/tmp/other.toml", "../other.toml", "themes/other.toml"] {
+            assert!(file.set(THEME_FILE_KEY, invalid.into()).is_err());
+        }
+        file.set(THEME_FILE_KEY, "storm.v2.toml".into()).unwrap();
+        let mut file = SettingsFile::load(&path).unwrap();
+        assert_eq!(file.settings().theme_file, "storm.v2.toml");
+        assert_eq!(file.explicit(THEME_FILE_KEY), Some(&"storm.v2.toml".into()));
+        file.unset(THEME_FILE_KEY).unwrap();
+        assert!(
+            SettingsFile::load(&path)
+                .unwrap()
+                .settings()
+                .theme_file
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn theme_flag_overrides_the_saved_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join("theme.toml");
+        fs::write(&default, "name = 'Default file'").unwrap();
+        let themes = dir.path().join("themes");
+        fs::create_dir(&themes).unwrap();
+        fs::write(themes.join("chosen.toml"), "name = 'Chosen'").unwrap();
+        let flag = dir.path().join("flag.toml");
+        fs::write(&flag, "name = 'Flag'").unwrap();
+        let args =
+            crate::parse_args(["--theme".to_owned(), flag.display().to_string()].into_iter())
+                .unwrap();
+        let mut source = ThemeSource::new(Some(default), args.theme);
+        let loaded = source.poll("chosen.toml", false).unwrap();
+        assert!(matches!(loaded, Loaded::File(theme) if theme.name == "Flag"));
+        assert_eq!(source.path(), Some(flag.as_path()));
+        assert!(source.poll("other.toml", false).is_none());
+        fs::remove_file(&flag).unwrap();
+        assert!(
+            matches!(source.poll("chosen.toml", false), Some(Loaded::Fallback(theme, error))
+            if theme.name == "Default file" && error.contains("flag.toml"))
+        );
+    }
+
+    #[test]
+    fn a_missing_or_broken_choice_uses_and_watches_the_default_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join("theme.toml");
+        fs::write(&default, "name = 'Default file'").unwrap();
+        let mut source = ThemeSource::new(Some(default.clone()), None);
+        let choice = "chosen.toml";
+        let chosen = dir.path().join("themes").join(choice);
+
+        let loaded = source.poll(choice, false).unwrap();
+        assert!(matches!(loaded, Loaded::Fallback(theme, error)
+            if theme.name == "Default file" && error.contains("chosen.toml")));
+        assert_eq!(source.path(), Some(chosen.as_path()));
+        assert!(source.poll(choice, false).is_none());
+        fs::write(&default, "name = 'Updated default file'").unwrap();
+        assert!(
+            matches!(source.poll(choice, false), Some(Loaded::Fallback(theme, _))
+            if theme.name == "Updated default file")
+        );
+
+        fs::create_dir(chosen.parent().unwrap()).unwrap();
+        fs::write(&chosen, "name = 'Chosen'").unwrap();
+        assert!(
+            matches!(source.poll(choice, false), Some(Loaded::File(theme))
+            if theme.name == "Chosen")
+        );
+        assert!(matches!(source.poll("", false), Some(Loaded::File(theme))
+            if theme.name == "Updated default file"));
+        assert_eq!(source.path(), Some(default.as_path()));
+        assert!(
+            matches!(source.poll(choice, false), Some(Loaded::File(theme))
+            if theme.name == "Chosen")
+        );
+        fs::write(&chosen, "[broken").unwrap();
+        assert!(
+            matches!(source.poll(choice, false), Some(Loaded::Fallback(theme, error))
+            if theme.name == "Updated default file" && error.contains("chosen.toml"))
+        );
+        fs::remove_file(default).unwrap();
+        assert!(
+            matches!(source.poll(choice, false), Some(Loaded::Fallback(theme, _))
+            if *theme == Theme::default())
+        );
     }
 
     #[test]

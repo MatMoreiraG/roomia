@@ -36,6 +36,7 @@ pub mod toml_file;
 pub use toml_file::TomlFile;
 
 pub const FILE_NAME: &str = "settings.json";
+pub const THEME_FILE_KEY: &str = "theme_file";
 
 /// `settings.json` in the roomia config folder.
 pub fn path() -> Option<PathBuf> {
@@ -60,6 +61,8 @@ pub fn config_dir_for(home: &Path) -> PathBuf {
 #[serde(default)]
 pub struct Settings {
     pub startup: Startup,
+    /// A filename in the app's themes folder. Empty selects the default theme file.
+    pub theme_file: String,
     /// The roomia binary for leader starts, quota refresh and job cancel. Empty: next to the app,
     /// then `PATH`.
     pub roomia_binary: String,
@@ -422,8 +425,15 @@ const fn number(min: u64, max: u64, unit: &'static str) -> Kind {
     Kind::Number { min, max, unit }
 }
 
-/// Every setting of the file, in the order the General tab shows them.
+/// The file's scalar settings, in display order.
 pub const FIELDS: &[Field] = &[
+    Field {
+        key: THEME_FILE_KEY,
+        label: "Theme file",
+        kind: Kind::Text,
+        applies: Applies::Live,
+        help: "Choose a TOML file from the themes folder in the Roomia config folder.",
+    },
     Field {
         key: "startup.room",
         label: "Room at start",
@@ -1152,10 +1162,24 @@ fn check_value(field: &Field, value: &Value) -> Result<(), String> {
             Some(text) if key == "startup.room" => check_room(text),
             Some(text) if key == "profile.default" => check_profile_name(text),
             Some(text) if key == "editor.command" => check_editor_command(text),
+            Some(text)
+                if key == THEME_FILE_KEY && !text.is_empty() && !is_theme_file_name(text) =>
+            {
+                Err(format!(
+                    "{key} must be a .toml filename in the themes folder"
+                ))
+            }
             Some(_) => Ok(()),
         },
         Kind::Bool => Ok(()),
     }
+}
+
+pub fn is_theme_file_name(name: &str) -> bool {
+    let path = Path::new(name);
+    !name.contains('\0')
+        && path.file_name() == Some(path.as_os_str())
+        && path.extension().is_some_and(|ext| ext == "toml")
 }
 
 /// A light check of the editor template, so a save refuses what the app could never run: an

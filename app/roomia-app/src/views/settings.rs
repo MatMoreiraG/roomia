@@ -2,12 +2,12 @@
 //! window with its own entity; the main window keeps showing the room. One page per file. Every
 //! save goes through roomia-core, which checks the new content and refuses to overwrite an edit
 //! made on disk since the read (`roomia_core::settings`, and `roomia_core::profile::custom` for
-//! the Room page). The window watches the same theme and settings files as the main window, so an
-//! edit on disk — here or by hand — reaches both; the Room page reads the room again when its
-//! files change.
+//! the Room page). The main window shares its theme reloads with this window, which also watches
+//! settings.json and the Room page's files.
 
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Mutex},
 };
 
@@ -22,11 +22,11 @@ use roomia_core::{
         custom::{self, Seen},
         fields::RoomFieldValue,
     },
-    settings::{SaveError, Settings, SettingsFile, TomlFile},
+    settings::{SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile},
 };
 
 use super::{
-    RoomiaApp, ThemeNote,
+    FilePollWake, RoomiaApp, ThemeNote,
     widgets::{Fonts, Icon, button, hsla, icon, toggle, wrapped_tip},
 };
 use crate::{
@@ -43,10 +43,11 @@ use crate::{
             room_value,
         },
     },
-    theme::{Loaded, Theme, ThemeSource},
+    theme::{self, Theme},
 };
 
 const FILE_PAGE_INSET: f32 = 24.0;
+const DEFAULT_THEME_LABEL: &str = "Default (theme.toml)";
 
 /// What a background save gives back.
 #[allow(clippy::large_enum_variant)]
@@ -107,7 +108,9 @@ impl RoomiaApp {
             hardware: self.hardware.clone(),
             hardware_path: self.hardware_path.clone(),
             auto_status: self.auto_status.clone(),
-            theme_source: ThemeSource::new(self.theme_path.clone()),
+            theme_path: self.theme_path.clone(),
+            theme_overridden: self.theme_overridden,
+            file_poll_wake: self.file_poll_wake.clone(),
             settings_source: SettingsSource::new(self.settings_path.clone()),
         };
         let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
@@ -152,7 +155,9 @@ pub struct SettingsWindowStart {
     pub hardware_path: Option<PathBuf>,
     /// The main window's Auto controller status line, for the Performance page's live text.
     pub auto_status: Arc<Mutex<String>>,
-    pub theme_source: ThemeSource,
+    pub theme_path: Option<PathBuf>,
+    pub theme_overridden: bool,
+    pub file_poll_wake: Rc<FilePollWake>,
     pub settings_source: SettingsSource,
 }
 
@@ -170,8 +175,12 @@ pub struct SettingsWindow {
     settings_path: Option<PathBuf>,
     /// The theme file as text, for the Appearance page's saves; `None` when it is not TOML.
     appearance_file: Option<TomlFile>,
-    /// The theme file the window reads and watches, whether or not it exists.
+    /// The theme file Appearance edits, whether or not it exists.
     theme_path: Option<PathBuf>,
+    theme_choice: String,
+    theme_files: Vec<String>,
+    theme_overridden: bool,
+    file_poll_wake: Rc<FilePollWake>,
     /// The hardware file's config in use; its warnings show on the Performance page.
     hardware: HardwareConfig,
     /// The hardware file the window reads and watches, whether or not it exists.
@@ -205,10 +214,9 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
-    /// Starts from the main window's theme and settings, then watches the same files, so a save
-    /// here applies in the main window and a hand edit shows up here.
+    /// Starts from the main window's theme and settings.
     pub fn new(start: SettingsWindowStart, cx: &mut Context<Self>) -> Self {
-        let theme_path = start.theme_source.path().map(Path::to_owned);
+        let theme_path = start.theme_path;
         let settings_path = start.settings_source.path().map(Path::to_owned);
         let appearance_file = theme_path
             .as_deref()
@@ -218,7 +226,7 @@ impl SettingsWindow {
             .as_deref()
             .and_then(|path| TomlFile::load(path).ok());
         let tasks = vec![
-            Self::watch_files(start.theme_source, start.settings_source, cx),
+            Self::watch_files(start.settings_source, cx),
             Self::watch_hardware(hardware_path.clone(), cx),
             Self::watch_room(cx),
             Self::watch_misc(cx),
@@ -227,12 +235,16 @@ impl SettingsWindow {
             view: SettingsView::new(),
             theme: start.theme,
             theme_note: start.theme_note,
+            theme_choice: start.settings.theme_file.clone(),
             settings: start.settings,
             settings_file: start.settings_file,
             settings_problem: start.settings_problem,
             settings_path,
             appearance_file,
             theme_path,
+            theme_files: Vec::new(),
+            theme_overridden: start.theme_overridden,
+            file_poll_wake: start.file_poll_wake,
             hardware: start.hardware,
             hardware_path,
             auto_status: start.auto_status,
@@ -255,33 +267,19 @@ impl SettingsWindow {
         }
     }
 
-    /// Checks the theme and settings files every `poll.files_ms` and applies a change, the
-    /// same files and the same guard the main window uses.
-    fn watch_files(
-        mut theme: ThemeSource,
-        mut settings: SettingsSource,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
+    /// Checks settings.json every `poll.files_ms` so saves use a fresh snapshot.
+    fn watch_files(mut settings: SettingsSource, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let (back, loaded, read) = cx
+                let (back, read) = cx
                     .background_executor()
                     .spawn(async move {
-                        let loaded = theme.poll().map(|loaded| {
-                            let text = theme.path().and_then(|path| TomlFile::load(path).ok());
-                            (loaded, text)
-                        });
                         let read = settings.poll();
-                        ((theme, settings), loaded, read)
+                        (settings, read)
                     })
                     .await;
-                (theme, settings) = back;
+                settings = back;
                 let alive = this.update(cx, |app, cx| {
-                    if let Some((loaded, text)) = loaded {
-                        app.appearance_file = text;
-                        app.apply_theme(loaded, cx);
-                        cx.notify();
-                    }
                     if let Some(read) = read {
                         app.apply_settings(read);
                         cx.notify();
@@ -580,26 +578,42 @@ impl SettingsWindow {
         .detach();
     }
 
-    fn apply_theme(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
-        let theme = match loaded {
-            Loaded::Default => {
-                self.theme_note = ThemeNote::Default;
-                Theme::default()
+    pub(super) fn sync_theme(
+        &mut self,
+        app: &RoomiaApp,
+        file: Option<TomlFile>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_path != app.theme_path && self.view.page == Page::Appearance {
+            self.view.editing = None;
+            if matches!(self.view.status, Some(Status::Conflict { key, .. }) if key != THEME_FILE_KEY)
+            {
+                self.view.status = None;
             }
-            Loaded::File(theme) => {
-                self.theme_note = ThemeNote::File(self.theme_path.clone().unwrap_or_default());
-                *theme
-            }
-            Loaded::Error(error) => {
-                eprintln!("theme: {error}");
-                self.theme_note = ThemeNote::Error(error);
-                return;
-            }
-        };
-        if theme.fonts != self.theme.fonts {
-            self.fonts = Fonts::resolve(&theme, cx);
+            self.dropdown.close();
         }
-        self.theme = Arc::new(theme);
+        self.theme = app.theme.clone();
+        self.theme_note = app.theme_note.clone();
+        self.fonts = app.fonts.clone();
+        self.theme_path.clone_from(&app.theme_path);
+        self.theme_choice.clone_from(&app.settings.theme_file);
+        self.appearance_file = file;
+        cx.notify();
+    }
+
+    fn refresh_theme_files(&mut self, cx: &mut Context<Self>) {
+        let default = theme::default_path();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { default.as_deref().map_or_else(Vec::new, theme::theme_files) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.theme_files = files;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// A new read of settings.json. A bad file keeps the settings in use and shows why.
@@ -618,6 +632,9 @@ impl SettingsWindow {
         self.settings_problem = None;
         let new = file.settings().clone();
         self.settings_file = Some(file);
+        if !self.theme_overridden && new.theme_file != self.settings.theme_file {
+            self.file_poll_wake.request();
+        }
         if new != *self.settings {
             self.settings = Arc::new(new);
         }
@@ -735,6 +752,8 @@ impl SettingsWindow {
                         this.dropdown.close();
                         if page == Page::Room {
                             this.read_room_page(false, cx);
+                        } else if page == Page::Appearance {
+                            this.refresh_theme_files(cx);
                         } else if page == Page::Misc && old != page {
                             this.read_misc(false, cx);
                         }
@@ -1331,6 +1350,19 @@ impl SettingsWindow {
                         }),
                 )
             })
+            .when(
+                page == Page::Appearance && self.view.status.is_some(),
+                |el| {
+                    el.when_some(self.file_problem(page), |el, problem| {
+                        el.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.bad))
+                                .child(problem),
+                        )
+                    })
+                },
+            )
             .when_some(note, |el, note| {
                 el.child(
                     div()
@@ -1349,9 +1381,14 @@ impl SettingsWindow {
                 .as_ref()
                 .map(|problem| format!("Not applied, the last good settings stay: {problem}")),
             Page::Appearance => match &self.theme_note {
-                ThemeNote::Error(problem) => {
-                    Some(format!("Not applied, the last good theme stays: {problem}"))
-                }
+                ThemeNote::Error {
+                    problem,
+                    using_default: true,
+                } => Some(format!("Using the default theme. {problem}")),
+                ThemeNote::Error {
+                    problem,
+                    using_default: false,
+                } => Some(format!("The last good theme stays in use. {problem}")),
                 _ => None,
             },
             Page::Performance => (!self.hardware.warnings.is_empty())
@@ -1367,6 +1404,14 @@ impl SettingsWindow {
     /// The value in use and whether the file sets it.
     fn row_value(&self, page: Page, key: &str) -> (String, bool) {
         match page {
+            Page::Appearance if key == THEME_FILE_KEY => {
+                let choice = if self.theme_overridden {
+                    &self.settings.theme_file
+                } else {
+                    &self.theme_choice
+                };
+                (choice.clone(), false)
+            }
             Page::General => (
                 settings_view::general_value(&self.settings, key),
                 self.settings_file
@@ -1397,7 +1442,12 @@ impl SettingsWindow {
     ) -> AnyElement {
         let (value, explicit) = self.row_value(page, row.key);
         let key = row.key;
-        let text = self.row_text(row.label.into(), None, key.into(), row.restart, row.help);
+        let help = if key == THEME_FILE_KEY && self.theme_overridden {
+            "The app is using the theme passed with --theme."
+        } else {
+            row.help
+        };
+        let text = self.row_text(row.label.into(), None, key.into(), row.restart, help);
         let control = self.row_control(page, row, &value, cx);
         let reset = explicit.then(|| {
             let id = ElementId::NamedInteger("settings-reset".into(), index as u64);
@@ -1811,27 +1861,28 @@ impl SettingsWindow {
                     .into_any_element()
             }
             RowKind::Choice(words) => {
-                let card = target.card();
-                let open = self.dropdown.open() == Some(card);
                 // An unset icon style shows the icon job's default.
-                let (shown, placeholder) = if value.is_empty() {
-                    ("default".to_owned(), true)
+                let shown = if value.is_empty() { "default" } else { value };
+                self.choice_control(
+                    &target,
+                    shown,
+                    value,
+                    words.iter().map(|&word| (word, word)),
+                    cx,
+                )
+            }
+            RowKind::ThemeFile => {
+                let shown = if value.is_empty() {
+                    DEFAULT_THEME_LABEL
                 } else {
-                    (value.to_owned(), false)
+                    theme::file_label(value)
                 };
-                let id = SharedString::from(format!("choice-{key}"));
-                let trigger = self
-                    .menu_trigger(id, shown.into(), placeholder, open)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_dropdown(card, true, window, cx)
-                    }));
-                let mut control = div().relative().child(trigger);
-                if open {
-                    control = control.child(
-                        deferred(self.choice_menu(&target, words, value, cx)).with_priority(1),
-                    );
-                }
-                control.into_any_element()
+                let choices = std::iter::once((DEFAULT_THEME_LABEL, "")).chain(
+                    self.theme_files
+                        .iter()
+                        .map(|name| (theme::file_label(name), name.as_str())),
+                );
+                self.choice_control(&target, shown, value, choices, cx)
             }
             RowKind::Whole | RowKind::Decimal | RowKind::Text | RowKind::List => {
                 let editing = self
@@ -2152,10 +2203,45 @@ impl SettingsWindow {
             .occlude()
     }
 
-    fn choice_menu(
+    fn choice_control<'a>(
         &self,
         target: &ControlKey,
-        words: &'static [&'static str],
+        shown: &str,
+        current: &str,
+        choices: impl Iterator<Item = (&'a str, &'a str)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = target.key();
+        let card = target.card();
+        let open = self.dropdown.open() == Some(card);
+        let id = SharedString::from(format!("choice-{key}"));
+        let trigger = self
+            .menu_trigger(
+                id,
+                shown.to_owned().into(),
+                shown == "default" && current.is_empty(),
+                open,
+            )
+            .on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.toggle_dropdown(card, true, window, cx)
+                }),
+            );
+        div()
+            .relative()
+            .child(trigger)
+            .when(open, |control| {
+                control.child(
+                    deferred(self.choice_menu(target, choices, current, cx)).with_priority(1),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn choice_menu<'a>(
+        &self,
+        target: &ControlKey,
+        choices: impl Iterator<Item = (&'a str, &'a str)>,
         current: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2164,8 +2250,9 @@ impl SettingsWindow {
         let c = &theme.colors;
         let key = target.key();
         self.menu_card(SharedString::from(format!("choice-menu-{key}")))
-            .children(words.iter().enumerate().map(|(index, word)| {
-                let chosen = *word == current;
+            .children(choices.enumerate().map(|(index, (label, value))| {
+                let chosen = value == current;
+                let value = value.to_owned();
                 let target = target.clone();
                 div()
                     .id(ElementId::NamedInteger(
@@ -2178,12 +2265,11 @@ impl SettingsWindow {
                     .cursor_pointer()
                     .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .hover(|style| style.bg(hsla(c.hover)))
-                    .child(*word)
+                    .child(label.to_owned())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_dropdown(cx);
                         if !chosen {
-                            let value = Value::Text((*word).to_owned());
-                            this.save_control(&target, value, cx);
+                            this.save_control(&target, Value::Text(value.clone()), cx);
                         }
                     }))
             }))
@@ -2249,7 +2335,14 @@ impl SettingsWindow {
     fn save_control(&mut self, target: &ControlKey, value: Value, cx: &mut Context<Self>) {
         match target {
             ControlKey::Fixed(page, key) => {
-                self.save_setting(*page, key, Change::Set(value), false, cx);
+                let change = if *key == THEME_FILE_KEY
+                    && matches!(&value, Value::Text(name) if name.is_empty())
+                {
+                    Change::Reset
+                } else {
+                    Change::Set(value)
+                };
+                self.save_setting(*page, key, change, false, cx);
             }
             ControlKey::Misc(key, _) => self.run_misc_action(
                 MiscAction {
@@ -2276,7 +2369,13 @@ impl SettingsWindow {
             return;
         }
         let label = settings_view::find_row(page, key).map_or(key, |row| row.label);
-        let task = match page {
+        let source = if key == THEME_FILE_KEY {
+            Page::General
+        } else {
+            page
+        };
+        let edit_path = self.theme_path.clone();
+        let task = match source {
             Page::General => {
                 let file = match (&self.settings_file, &self.settings_path) {
                     (Some(file), _) if !keep_mine => Ok(file.clone()),
@@ -2306,6 +2405,9 @@ impl SettingsWindow {
                 })
             }
             Page::Appearance => {
+                if !self.theme_overridden && self.theme_choice != self.settings.theme_file {
+                    return;
+                }
                 let Some(path) = self.theme_path.clone() else {
                     self.view.status = Some(Status::Problem(
                         "No config folder to save the theme in.".into(),
@@ -2384,15 +2486,13 @@ impl SettingsWindow {
                         Ok(())
                     }
                     Saved::Appearance(Ok(file)) => {
-                        // The watcher would pick it up too; apply now so the change shows at once.
-                        if let Ok(theme) = Theme::parse(file.text()) {
-                            app.apply_theme(Loaded::File(Box::new(theme)), cx);
+                        if app.theme_path.as_deref() == Some(file.path()) {
+                            app.appearance_file = Some(file);
                         }
-                        app.appearance_file = Some(file);
+                        app.file_poll_wake.request();
                         Ok(())
                     }
                     Saved::Performance(Ok(file)) => {
-                        // Same as the theme: apply now; the watcher would pick it up too.
                         app.apply_hardware(crate::state::hardware::parse(file.text()));
                         app.hardware_file = Some(file);
                         Ok(())
@@ -2402,7 +2502,9 @@ impl SettingsWindow {
                     | Saved::Performance(Err(error)) => Err(error),
                 };
                 app.view.busy = false;
-                if app.view.page == page {
+                if app.view.page == page
+                    && (source != Page::Appearance || app.theme_path == edit_path)
+                {
                     app.view.status = Some(match result {
                         Ok(()) => Status::Saved(label),
                         Err(SaveError::ChangedOnDisk) => Status::Conflict { page, key, change },
@@ -2440,6 +2542,13 @@ impl SettingsWindow {
             self.read_room_page(true, cx);
             return;
         }
+        if page == Page::Appearance {
+            self.refresh_theme_files(cx);
+            self.file_poll_wake.request();
+            self.view.status = Some(Status::Reloaded);
+            cx.notify();
+            return;
+        }
         let Some(path) = self.page_path(page) else {
             return;
         };
@@ -2451,25 +2560,17 @@ impl SettingsWindow {
                         Page::General => Reread::General(
                             SettingsFile::load(&path).map_err(|error| format!("{error:#}")),
                         ),
-                        Page::Appearance => {
-                            let loaded = Loaded::read(&path);
-                            Reread::Appearance(TomlFile::load(&path).ok(), loaded)
-                        }
                         Page::Performance => Reread::Performance(
                             TomlFile::load(&path).ok(),
                             crate::state::hardware::load(&path),
                         ),
-                        Page::Room | Page::Misc => unreachable!("handled above"),
+                        Page::Appearance | Page::Room | Page::Misc => unreachable!("handled above"),
                     }
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match read {
                     Reread::General(settings) => app.apply_settings(settings),
-                    Reread::Appearance(file, loaded) => {
-                        app.appearance_file = file;
-                        app.apply_theme(loaded, cx);
-                    }
                     Reread::Performance(file, config) => {
                         app.hardware_file = file;
                         app.apply_hardware(config);
@@ -2515,7 +2616,6 @@ impl Render for SettingsWindow {
 #[allow(clippy::large_enum_variant)]
 enum Reread {
     General(Result<SettingsFile, String>),
-    Appearance(Option<TomlFile>, Loaded),
     Performance(Option<TomlFile>, HardwareConfig),
 }
 

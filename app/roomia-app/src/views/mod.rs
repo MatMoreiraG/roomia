@@ -20,15 +20,19 @@ mod terminal;
 mod widgets;
 
 use std::{
+    cell::Cell,
     collections::HashMap,
+    future::poll_fn,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Mutex},
+    task::{Poll, Waker},
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Context, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, WindowBackgroundAppearance, div, prelude::*, px,
+    Context, FutureExt, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    Task, UniformListScrollHandle, Window, WindowBackgroundAppearance, div, prelude::*, px,
 };
 
 use crate::{
@@ -55,7 +59,7 @@ use project::{ProjectSource, ProjectView};
 use roomia_core::{
     leader_switch, leaders,
     room::Room,
-    settings::{Settings, SettingsFile},
+    settings::{Settings, SettingsFile, TomlFile},
 };
 use terminal::{Closing, LeaderPane};
 use widgets::{Fonts, Icon, hsla, icon};
@@ -153,13 +157,13 @@ fn needs_full_read(
 enum ThemeNote {
     Default,
     File(PathBuf),
-    /// The file is broken; the previous theme stays in use.
-    Error(String),
+    Error {
+        problem: String,
+        using_default: bool,
+    },
 }
 
 pub struct Options {
-    /// The theme file, when the starting theme came from it.
-    pub theme_path: Option<PathBuf>,
     /// Why the theme file could not be used at start.
     pub theme_problem: Option<String>,
     pub room: Option<PathBuf>,
@@ -170,6 +174,22 @@ pub struct Options {
     pub settings: Result<SettingsFile, String>,
     /// The first read of hardware.toml (`--hardware` or the config folder's).
     pub hardware: HardwareConfig,
+}
+
+/// Wake the file watcher after a Settings save or an explicit Reload.
+#[derive(Default)]
+struct FilePollWake {
+    pending: Cell<bool>,
+    waiter: Cell<Option<Waker>>,
+}
+
+impl FilePollWake {
+    fn request(&self) {
+        self.pending.set(true);
+        if let Some(waiter) = self.waiter.take() {
+            waiter.wake();
+        }
+    }
 }
 
 /// Time between two repaints the globe ticker asks for: about 30 frames per second.
@@ -191,6 +211,8 @@ pub struct RoomiaApp {
     settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
     /// The theme file the app reads and watches, whether or not it exists.
     theme_path: Option<PathBuf>,
+    theme_overridden: bool,
+    file_poll_wake: Rc<FilePollWake>,
     /// The hardware file's config, reloaded live.
     hardware: HardwareConfig,
     /// Auto mode: the controller, the knobs in effect (they follow `hardware` unless the level is
@@ -305,6 +327,12 @@ impl RoomiaApp {
         eprintln!("UI_FONT={}", fonts.ui_family);
         let settings_path = settings_source.path().map(Path::to_owned);
         let theme_path = source.path().map(Path::to_owned);
+        let theme_overridden = source.overridden();
+        let file_poll_wake = Rc::new(FilePollWake::default());
+        let theme_choice = options
+            .settings
+            .as_ref()
+            .map_or_else(|_| String::new(), |file| file.settings().theme_file.clone());
         let hardware_path = hardware_source.path().map(Path::to_owned);
         let sidebar_open = theme.layout.sidebar_open;
         let mut tasks = vec![
@@ -313,7 +341,14 @@ impl RoomiaApp {
             Self::watch_selected_room(window, cx),
             Self::watch_jobs(cx),
             Self::watch_memory(cx),
-            Self::watch_files(source, settings_source, hardware_source, cx),
+            Self::watch_files(
+                source,
+                settings_source,
+                hardware_source,
+                theme_choice,
+                file_poll_wake.clone(),
+                cx,
+            ),
             Self::watch_approvals(cx),
         ];
         if let Some(delay) = options.exit_after {
@@ -351,9 +386,12 @@ impl RoomiaApp {
         let fps_theme = theme.debug.fps_overlay;
         let fps_on = fps_theme || fps_overlay::env_on();
         let keys = cx.observe_keystrokes(fps_overlay::on_key);
-        let theme_note = match (options.theme_problem, options.theme_path) {
-            (Some(problem), _) => ThemeNote::Error(problem),
-            (None, Some(path)) => ThemeNote::File(path),
+        let theme_note = match (options.theme_problem, &theme.source_path) {
+            (Some(problem), _) => ThemeNote::Error {
+                problem,
+                using_default: true,
+            },
+            (None, Some(path)) => ThemeNote::File(path.clone()),
             (None, None) => ThemeNote::Default,
         };
         // The Auto driver, and its status line in a shared cell the Settings window reads. Auto
@@ -384,6 +422,8 @@ impl RoomiaApp {
             roomia_flag: options.roomia,
             settings_window: None,
             theme_path,
+            theme_overridden,
+            file_poll_wake,
             window_active: true,
             auto,
             auto_status,
@@ -912,21 +952,34 @@ impl RoomiaApp {
         mut theme: ThemeSource,
         mut settings: SettingsSource,
         mut hardware: HardwareSource,
+        mut theme_choice: String,
+        wake: Rc<FilePollWake>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         let mut sampler = PlatformSampler::new();
         cx.spawn(async move |this, cx| {
             loop {
-                let (back, loaded, read, hardware_read, sample) = cx
+                let force = wake.pending.take();
+                let (back, loaded, settings_read, hardware_read, sample) = cx
                     .background_executor()
                     .spawn(async move {
-                        let loaded = theme.poll();
+                        if force {
+                            settings = SettingsSource::new(settings.path().map(Path::to_owned));
+                        }
                         let read = settings.poll();
+                        if let Some(Ok(file)) = &read {
+                            theme_choice.clone_from(&file.settings().theme_file);
+                        }
+                        let loaded = theme.poll(&theme_choice, force).map(|loaded| {
+                            let path = theme.path().map(Path::to_owned);
+                            let file = path.as_deref().and_then(|path| TomlFile::load(path).ok());
+                            (loaded, path, file)
+                        });
                         let hardware_read = hardware.poll();
                         // The load sample rides this poll: no timer of its own.
                         let sample = sampler.sample();
                         (
-                            (theme, settings, hardware, sampler),
+                            (theme, settings, hardware, sampler, theme_choice),
                             loaded,
                             read,
                             hardware_read,
@@ -934,15 +987,19 @@ impl RoomiaApp {
                         )
                     })
                     .await;
-                (theme, settings, hardware, sampler) = back;
-                let path = theme.path().map(Path::to_owned);
+                (theme, settings, hardware, sampler, theme_choice) = back;
                 let alive = this.update(cx, |app, cx| {
-                    if let Some(loaded) = loaded {
-                        app.apply_theme(loaded, path, cx);
+                    if let Some(read) = settings_read {
+                        app.apply_settings(read, cx);
                         cx.notify();
                     }
-                    if let Some(read) = read {
-                        app.apply_settings(read, cx);
+                    if let Some((loaded, path, file)) = loaded {
+                        app.apply_theme(loaded, path, cx);
+                        if let Some(window) = app.settings_window {
+                            let _ = window.update(cx, |settings, _, cx| {
+                                settings.sync_theme(app, file, cx);
+                            });
+                        }
                         cx.notify();
                     }
                     if let Some(config) = hardware_read {
@@ -956,7 +1013,17 @@ impl RoomiaApp {
                 let Ok(every) = alive else {
                     break;
                 };
-                cx.background_executor().timer(every).await;
+                let _ = poll_fn(|cx| {
+                    if wake.pending.get() {
+                        Poll::Ready(())
+                    } else {
+                        wake.waiter.set(Some(cx.waker().clone()));
+                        Poll::Pending
+                    }
+                })
+                .with_timeout(every, cx.background_executor())
+                .await;
+                wake.waiter.take();
             }
         })
     }
@@ -1118,21 +1185,22 @@ impl RoomiaApp {
     }
 
     fn apply_theme(&mut self, loaded: Loaded, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        let theme = match loaded {
-            Loaded::Default => {
-                self.theme_note = ThemeNote::Default;
-                Theme::default()
+        let changed_path = self.theme_path != path;
+        self.theme_path = path;
+        let (theme, error) = loaded.into_theme();
+        let theme = theme.or_else(|| changed_path.then(Theme::default));
+        self.theme_note = if let Some(problem) = error {
+            eprintln!("theme: {problem}");
+            ThemeNote::Error {
+                problem,
+                using_default: theme.is_some(),
             }
-            Loaded::File(theme) => {
-                self.theme_note = ThemeNote::File(path.unwrap_or_default());
-                *theme
-            }
-            Loaded::Error(error) => {
-                eprintln!("theme: {error}");
-                self.theme_note = ThemeNote::Error(error);
-                return;
-            }
+        } else if let Some(path) = theme.as_ref().and_then(|theme| theme.source_path.clone()) {
+            ThemeNote::File(path)
+        } else {
+            ThemeNote::Default
         };
+        let Some(theme) = theme else { return };
         if theme.fonts != self.theme.fonts {
             self.fonts = Fonts::resolve(&theme, cx);
         }
@@ -1283,8 +1351,8 @@ impl RoomiaApp {
         let theme = match &self.theme_note {
             ThemeNote::Default => format!("THEME={} (default)", self.theme.name),
             ThemeNote::File(path) => format!("THEME={} from {}", self.theme.name, path.display()),
-            ThemeNote::Error(error) => {
-                format!("THEME={} (file not applied: {error})", self.theme.name)
+            ThemeNote::Error { problem, .. } => {
+                format!("THEME={} (file not applied: {problem})", self.theme.name)
             }
         };
         let settings = match (&self.settings_problem, &self.settings_path) {
