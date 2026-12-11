@@ -713,8 +713,7 @@ fn try_lock(path: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    lock_briefly(&file)
-        .with_context(|| format!("rename lock is busy at {}", path.display()))?;
+    lock_briefly(&file).with_context(|| format!("rename lock is busy at {}", path.display()))?;
     Ok(file)
 }
 

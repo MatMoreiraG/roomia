@@ -938,6 +938,9 @@ mod tests {
         assert_eq!((REDRAWS_LIGHT, REDRAWS_MEDIUM), (30, 60));
         let mut pinned = knobs(Preset::High);
         pinned.graph_sim_ticks_per_second = 5;
-        assert_eq!(term_settings(&pinned, CursorShape::Beam).max_redraws_per_second, 0);
+        assert_eq!(
+            term_settings(&pinned, CursorShape::Beam).max_redraws_per_second,
+            0
+        );
     }
 }
