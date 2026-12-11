@@ -13,6 +13,10 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 - `kind: review` forces read-only, which blocks writing a report into the room, so a review that writes a report should not pass `kind`.
 - Check quota just before the call, not earlier. For a linked call, give a reason that says what you will do meanwhile.
 - Always pass model, effort, estimate and reason. Name the files and lines to read, and ask for the test counts (passed, failed, ignored).
+- Pick the agent by free quota and reset time, not by habit, and do not favour one agent. After each result compare its cost with what you expected and record the lesson. A choice of model and effort is a decision: if you leave the default, say so. Give a risky or high-stakes item the strongest model at high effort; a wrong answer costs more than the extra tokens.
+- Pass `estimate` (minutes) on every edit or implementation job. If a job runs over, note why and widen the margin next time; a failure or timeout is only recorded, not learned from.
+- When you already know where to change code, write a surgical prompt: list the files and approximate lines, say "read only these", ask to wire the option into the CLI and run it once, and end with fmt, clippy and test. Do not use it for open investigations ("find out why").
+- Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`. `plan: "none"` is only for a truly standalone job, with a reason that says why it is outside any plan. A cancelled job stays unread and blocks the next call: dismiss it before relaunching.
 - An account may have a default model and effort set by the user. A call that differs from it is refused unless it carries a one-line `reason` saying why; the refusal names what differs and the default. Either add the reason or call again with the default.
 - Do not ask an agent to attack the sandbox. An offensive request may be blocked and rewording does not help. Ask for the defensive form: a review of the sandbox code and regression tests for escapes.
 - Never read, copy or ask for any CLI's stored credentials.
@@ -26,11 +30,14 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 ## After the result
 - Verify the result yourself before you commit: run the tests and clippy, and read the diff. "Tests pass" in a reply is not proof.
 - Report the finished job in plain words, green or red, then dismiss it.
+- When you notice a call that was not made properly (any colour on the bar) or a mistake of your own, open a short issue in the project repository in English, with the date on the first line and no personal names or private tools. If it is a known problem that repeated, comment on the existing issue instead. Search first to avoid duplicates.
 - Use agent_lesson to record a judgment about fit or quality. Roomia fills in the job measurements and logs unusual costs, stops and merge outcomes.
 - When a lesson log fills, use agent_lesson_review. Promote points worth keeping on the card with `roomia lessons promote`.
 ## Quota
 - The 5 h share only decides whether a task starts. A job already running may end above the share.
 - Near the weekly reset, warn about leftover quota. Never burn a 5 h window on purpose; it is better when it is free.
+- An account share limits unattended calls (backlog, scheduled, started while the user is away), not the leader the user is watching. Going over it in a watched session is not an error: say so and carry on.
+- Free quota is information, not an order to spend. Spend it only on a planned item that agent does well.
 ## Handoff without private memory
 - Everything the next leader needs must be in the handoff file, the board, issues or code. Private memory does not travel.
 - Write the handoff when the user changes leader. The reader gets one pass and no memory of the talk, so use this shape, about 60 lines, details in pointed docs:
