@@ -702,13 +702,8 @@ pub fn valid_agent_name(name: &str) -> bool {
 }
 
 pub fn resolve_config_dir(room: &Path, dir: &Path) -> Result<PathBuf> {
-    ensure!(!dir.as_os_str().is_empty(), "config_dir is empty");
     let home = env::var_os("HOME").map(PathBuf::from);
-    let path = if let Ok(relative) = dir.strip_prefix("~") {
-        home.as_ref().context("HOME is not set")?.join(relative)
-    } else {
-        room.join(dir)
-    };
+    let path = config_dir_path(room, dir, home.as_deref())?;
     let path = path.canonicalize().with_context(|| {
         format!(
             "config_dir must be an existing directory: {}",
@@ -741,6 +736,81 @@ pub fn resolve_config_dir(room: &Path, dir: &Path) -> Result<PathBuf> {
         }
     }
     Ok(path)
+}
+
+fn config_dir_path(room: &Path, dir: &Path, home: Option<&Path>) -> Result<PathBuf> {
+    ensure!(!dir.as_os_str().is_empty(), "config_dir is empty");
+    Ok(if let Ok(relative) = dir.strip_prefix("~") {
+        home.context("HOME is not set")?.join(relative)
+    } else {
+        room.join(dir)
+    })
+}
+
+pub(crate) fn rebase_config_dirs(
+    text: &str,
+    location: &crate::room_locator::RoomLocation,
+) -> Result<Option<String>> {
+    use std::path::Component;
+
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let mut document = text.parse::<toml_edit::DocumentMut>()?;
+    let mut changed = false;
+    for (name, agent) in document.iter_mut() {
+        let Some(item) = agent
+            .as_table_like_mut()
+            .and_then(|table| table.get_mut("config_dir"))
+        else {
+            continue;
+        };
+        let dir = Path::new(
+            item.as_str()
+                .with_context(|| format!("[{name}].config_dir must be a string"))?,
+        );
+        let recorded = config_dir_path(&location.recorded_room, dir, home.as_deref())?;
+        let mut normalized = PathBuf::new();
+        for component in recorded.components() {
+            if component == Component::ParentDir {
+                // Collapsing `link/..` would change which directory the setting selects.
+                let prefix = location.remap_path(&normalized);
+                ensure!(
+                    fs::symlink_metadata(prefix)?.is_dir(),
+                    "[{name}].config_dir crosses a symlink before '..'"
+                );
+                normalized.pop();
+            } else {
+                normalized.push(component.as_os_str());
+            }
+        }
+        let target = location.remap_path(&normalized);
+        let resolved = target
+            .canonicalize()
+            .with_context(|| format!("[{name}].config_dir must resolve at {}", target.display()))?;
+        if target != normalized {
+            ensure!(
+                resolved == target,
+                "[{name}].config_dir traverses a symlink in the moved path"
+            );
+        }
+        ensure!(
+            location.remap_path(&resolved) == resolved,
+            "[{name}].config_dir still points into a previous location"
+        );
+        let current = config_dir_path(&location.room, dir, home.as_deref())?;
+        if current == target || current.canonicalize().is_ok_and(|path| path == resolved) {
+            continue;
+        }
+        let rebased = if dir.is_absolute() || dir.starts_with("~") {
+            target
+        } else {
+            crate::room::relative_path(&location.room, &target)
+        };
+        crate::room::replace_path_setting(item, &rebased)?;
+        changed = true;
+    }
+    let desired = changed.then(|| document.to_string());
+    Settings::parse_at(desired.as_deref().unwrap_or(text), &location.room)?;
+    Ok(desired)
 }
 
 pub fn register_instance(

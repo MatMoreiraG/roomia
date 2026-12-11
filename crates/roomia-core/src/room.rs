@@ -449,9 +449,12 @@ pub fn resolve_workspace(room: &Path, value: &Path) -> PathBuf {
 /// the paths share no folder (the root alone does not count, so a workspace on another mount
 /// stays absolute).
 pub fn relative_workspace(room: &Path, workspace: &Path) -> PathBuf {
-    let base = workspace_base(room);
+    relative_path(&workspace_base(room), workspace)
+}
+
+pub(crate) fn relative_path(base: &Path, target: &Path) -> PathBuf {
     let from: Vec<_> = base.components().collect();
-    let to: Vec<_> = workspace.components().collect();
+    let to: Vec<_> = target.components().collect();
     let common = from
         .iter()
         .zip(&to)
@@ -461,7 +464,7 @@ pub fn relative_workspace(room: &Path, workspace: &Path) -> PathBuf {
         .iter()
         .any(|component| matches!(component, Component::Normal(_)))
     {
-        return workspace.to_path_buf();
+        return target.to_path_buf();
     }
     let mut result = PathBuf::new();
     for _ in common..from.len() {
@@ -517,6 +520,61 @@ fn parse_workspace(text: &str) -> Result<Option<PathBuf>> {
         );
     }
     Ok(path)
+}
+
+pub(crate) fn rebase_workspace_config(
+    text: &str,
+    location: &crate::room_locator::RoomLocation,
+) -> Result<Option<String>> {
+    let Some(setting) = parse_workspace(text)? else {
+        anyhow::ensure!(
+            location.workspace == location.room
+                && location.recorded_workspace == location.recorded_room,
+            "workspace setting is missing for the recorded workspace"
+        );
+        return Ok(None);
+    };
+    let recorded = resolve_workspace(&location.recorded_room, &setting);
+    let target = location.remap_path(&recorded);
+    let current = resolve_workspace(&location.room, &setting);
+    if current
+        .canonicalize()
+        .is_ok_and(|path| path == location.workspace)
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        target
+            .canonicalize()
+            .is_ok_and(|path| path == location.workspace),
+        "workspace setting no longer points to the verified workspace"
+    );
+    let setting = if setting.is_absolute() {
+        target
+    } else {
+        relative_workspace(&location.room, &target)
+    };
+    let mut document = text.parse::<toml_edit::DocumentMut>()?;
+    let item = document
+        .get_mut("workspace")
+        .context("missing workspace setting")?;
+    let item = if let Some(table) = item.as_table_like_mut() {
+        table
+            .get_mut("path")
+            .context("missing workspace.path setting")?
+    } else {
+        item
+    };
+    replace_path_setting(item, &setting)?;
+    Ok(Some(document.to_string()))
+}
+
+pub(crate) fn replace_path_setting(item: &mut toml_edit::Item, setting: &Path) -> Result<()> {
+    let value = item.as_value_mut().context("expected a TOML path value")?;
+    let mut replacement = toml_edit::Value::from(setting.to_str().context("path is not UTF-8")?);
+    *replacement.decor_mut() = value.decor().clone();
+    *value = replacement;
+    Ok(())
 }
 
 pub(crate) fn warn_corrupt(path: &Path, line: Option<usize>, reason: &str) {
