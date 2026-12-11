@@ -452,6 +452,14 @@ enum Action {
 
 #[derive(Subcommand)]
 enum RoomsAction {
+    /// Rename an idle workspace that needs no dependent-store repairs.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[command(hide = true)]
+    Rename { name: String },
+    /// Resume an interrupted rename by its journal operation ID.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[command(hide = true)]
+    RecoverRename { operation: String },
     /// Preview which registry entries have missing folders.
     Prune {
         /// Remove the matching entries from the registry.
@@ -1254,6 +1262,22 @@ fn run(
                     println!("Job {id} is outside a plan. {reason}");
                 }
             }
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        Action::Rooms {
+            action: RoomsAction::Rename { name },
+        } => {
+            human_command()?;
+            let workspace = roomia_core::room_locator::rename(&Room::open(room_path)?, &name)?;
+            println!("Renamed workspace to {}", workspace.display());
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        Action::Rooms {
+            action: RoomsAction::RecoverRename { operation },
+        } => {
+            human_command()?;
+            let workspace = roomia_core::room_locator::recover_rename(&operation)?;
+            println!("Recovered workspace rename to {}", workspace.display());
         }
         Action::Rooms {
             action: RoomsAction::Prune { confirm },

@@ -198,6 +198,10 @@ impl Room {
             .context("could not open room")?;
         anyhow::ensure!(path.is_dir(), "room path is not a directory");
         anyhow::ensure!(Self::is_initialized(&path), "room is not initialized");
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Ok(Some(id)) = crate::room_identity::read_marker(&path) {
+            crate::room_locator::check_pending(&id)?;
+        }
         let workspace = match fs::read_to_string(path.join("room.toml")) {
             Ok(text) => parse_workspace(&text).context("could not parse room.toml")?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -525,6 +529,7 @@ fn parse_workspace(text: &str) -> Result<Option<PathBuf>> {
 pub(crate) fn rebase_workspace_config(
     text: &str,
     location: &crate::room_locator::RoomLocation,
+    before_move: bool,
 ) -> Result<Option<String>> {
     let Some(setting) = parse_workspace(text)? else {
         anyhow::ensure!(
@@ -537,15 +542,15 @@ pub(crate) fn rebase_workspace_config(
     let recorded = resolve_workspace(&location.recorded_room, &setting);
     let target = location.remap_path(&recorded);
     let current = resolve_workspace(&location.room, &setting);
-    if current
-        .canonicalize()
+    if location
+        .resolve_proposed(&current, before_move)
         .is_ok_and(|path| path == location.workspace)
     {
         return Ok(None);
     }
     anyhow::ensure!(
-        target
-            .canonicalize()
+        location
+            .resolve_proposed(&target, before_move)
             .is_ok_and(|path| path == location.workspace),
         "workspace setting no longer points to the verified workspace"
     );

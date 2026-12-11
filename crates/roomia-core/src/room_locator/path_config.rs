@@ -33,10 +33,10 @@ pub fn prepare_config_rebase(
         return Ok(None);
     }
     let room_toml = prepare_edit(&location.room, "room.toml", |text| {
-        room::rebase_workspace_config(text, &location)
+        room::rebase_workspace_config(text, &location, false)
     })?;
     let routing_toml = prepare_edit(&location.room, "routing.toml", |text| {
-        route::rebase_config_dirs(text, &location)
+        route::rebase_config_dirs(text, &location, false)
     })?;
     let verified = locate(
         id,
@@ -56,7 +56,7 @@ pub fn prepare_config_rebase(
     }))
 }
 
-fn prepare_edit(
+pub(super) fn prepare_edit(
     room: &Path,
     name: &str,
     rebase: impl FnOnce(&str) -> Result<Option<String>>,
