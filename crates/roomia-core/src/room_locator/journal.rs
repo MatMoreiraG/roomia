@@ -1,10 +1,12 @@
 //! The managed move for a cold, single-room workspace.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read},
     path::{Component, Path, PathBuf},
     process::Command,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -618,7 +620,7 @@ fn guard_room(journal: &Journal, path: &Path) -> Result<File> {
         DirectoryId::of(&room.metadata()?)? == journal.before.room_directory,
         "rename room identity changed"
     );
-    room.try_lock().context("rename room is busy")?;
+    lock_briefly(&room).context("rename room is busy")?;
     verify_room(path, &journal.before)?;
     Ok(room)
 }
@@ -688,6 +690,22 @@ fn sync_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Take the lock, waiting a short time before calling it busy. A process forked by another thread
+/// holds a copy of every open descriptor until it execs, so a lock that was just released can look
+/// taken for a few milliseconds.
+fn lock_briefly(file: &File) -> Result<(), TryLockError> {
+    const GRACE: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + GRACE;
+    loop {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn try_lock(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -695,7 +713,7 @@ fn try_lock(path: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    file.try_lock()
+    lock_briefly(&file)
         .with_context(|| format!("rename lock is busy at {}", path.display()))?;
     Ok(file)
 }
