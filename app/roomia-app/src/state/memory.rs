@@ -61,8 +61,6 @@ pub const FOLDERS: [&str; 16] = [
 
 /// Entry map opened by default when present in the vault.
 pub const START_NOTE: &str = "Start.md";
-/// Maximum job sessions pinned under "Recent sessions" in the sidebar.
-pub const RECENT_JOBS: usize = 10;
 
 /// Whether `path` belongs to the chronological log/session/bulletin folders.
 pub fn is_log_path(path: &str) -> bool {
@@ -2376,18 +2374,6 @@ pub struct BulletinEntry {
     pub is_leader: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecentSessions {
-    pub leader: Option<BulletinEntry>,
-    pub jobs: Vec<BulletinEntry>,
-}
-
-impl RecentSessions {
-    pub fn is_empty(&self) -> bool {
-        self.leader.is_none() && self.jobs.is_empty()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Editor {
     pub path: String,
@@ -3129,13 +3115,6 @@ impl MemoryTab {
         self.folders_rev += 1;
     }
 
-    pub fn recent_sessions(&self) -> Arc<RecentSessions> {
-        self.derived
-            .borrow_mut()
-            .recent
-            .get(&self.generation, || Arc::new(recent_sessions(self.notes())))
-    }
-
     pub fn all_bulletin_entries(&self) -> Arc<Vec<BulletinEntry>> {
         self.derived
             .borrow_mut()
@@ -3436,31 +3415,6 @@ fn bulletin_entry(index: usize, note: &MemoryNote) -> BulletinEntry {
         summary: session_summary(note),
         is_leader,
     }
-}
-
-/// Newest leader session and up to [`RECENT_JOBS`] newest job sessions.
-pub fn recent_sessions(notes: &[MemoryNote]) -> RecentSessions {
-    let mut leader: Option<BulletinEntry> = None;
-    let mut jobs: Vec<BulletinEntry> = Vec::new();
-    for (index, note) in notes.iter().enumerate() {
-        if !is_session_note(note) {
-            continue;
-        }
-        let entry = bulletin_entry(index, note);
-        if entry.is_leader {
-            if leader
-                .as_ref()
-                .is_none_or(|current| entry.sort_key > current.sort_key)
-            {
-                leader = Some(entry);
-            }
-        } else {
-            jobs.push(entry);
-        }
-    }
-    jobs.sort_by(|a, b| b.sort_key.cmp(&a.sort_key));
-    jobs.truncate(RECENT_JOBS);
-    RecentSessions { leader, jobs }
 }
 
 /// Session entries in newest-first order, filtered by `filter`. `facts` (same order) give the
@@ -4842,7 +4796,6 @@ pub(crate) mod tests {
         assert!(tab.show_logs);
         assert_eq!(tab.graph_notes().len(), 2);
         assert_eq!(tab.bulletin_entries().len(), 1);
-        assert_eq!(tab.recent_sessions().jobs.len(), 1);
     }
 
     #[test]
@@ -5035,36 +4988,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn recent_sessions_pins_latest_leader_and_ten_newest_jobs() {
-        let mut notes = vec![
-            note(
-                "sessions/2026-12/Session 13 (2026-12-05).md",
-                "Old leader",
-                "type: session\nnumber: 13\nleader: claude2\nstarted: 2026-12-05T10:00:00Z\nsummary: Older session",
-            ),
-            note(
-                "sessions/2026-12/Session 14 (2026-12-06).md",
-                "Current leader",
-                "type: session\nnumber: 14\nleader: claude2\nstarted: 2026-12-06T10:00:00Z\nsummary: Current session",
-            ),
-        ];
-        for i in 1..=12 {
-            notes.push(note(
-                &format!("sessions/2026-12/Job j{i:02} (2026-12-06).md"),
-                "body",
-                &format!(
-                    "type: session\njob: j{i:02}\naccount: codex\noutcome: merged\nstarted: 2026-12-06T{i:02}:00:00Z\nsummary: Job {i}"
-                ),
-            ));
-        }
-        let recent = recent_sessions(&notes);
-        assert_eq!(
-            recent.leader.as_ref().map(|entry| entry.summary.as_str()),
-            Some("Current session")
-        );
-        assert_eq!(recent.jobs.len(), 10);
-        assert_eq!(recent.jobs[0].summary, "Job 12");
-        assert_eq!(recent.jobs[9].summary, "Job 3");
+    fn outcome_tone_maps_outcomes() {
         assert_eq!(outcome_tone("merged"), OutcomeTone::Good);
         assert_eq!(outcome_tone("failed"), OutcomeTone::Bad);
         assert_eq!(outcome_tone("blocked"), OutcomeTone::Warn);

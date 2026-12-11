@@ -22,19 +22,18 @@
 <body>
   <a class="skip-link" href="#top" data-copy="ui.skip">Skip to content</a>
   <header class="site-header wrap">
-    <a class="wordmark" href="#top"><img src="favicon.svg" width="26" height="26" alt=""><span data-copy="ui.brand">roomia</span></a>
+    <a class="wordmark" href="#top"><img src="favicon.svg" width="30" height="30" alt=""><span data-copy="ui.brand">roomia</span></a>
     <nav aria-label="Main navigation">
-      <a href="#leader" data-copy="ui.leader">Leader</a>
-      <a href="#jobs" data-copy="ui.jobs">Jobs</a>
-      <a href="#memory" data-copy="ui.memory">Memory</a>
-      <a class="nav-free" href="#free-models" data-copy="free_models.heading">FREE MODELS!</a>
+      <a href="docs.html" data-copy="ui.docs">Documentation</a>
+      <a href="faq.html" data-copy="ui.faq">FAQ</a>
+      <a href="forum.html" data-copy="ui.forum">Forum</a>
+      <a href="changelog.html" data-copy="ui.changelog">Changelog</a>
     </nav>
     <a class="header-github" href="https://github.com/MatMoreiraG/roomia" data-copy="ui.github">GitHub</a>
   </header>
 
   <main id="top">
     <section class="hero wrap" aria-labelledby="tagline">
-      <div class="room-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
       <h1 id="tagline" data-copy="hero.tagline">Put your coding agents in one room.</h1>
       <div class="hero-bottom">
         <p data-copy="hero.sub">Claude, Codex, Copilot, OpenCode and a model on your own machine share one project. One of them leads, and the others take the jobs.</p>
@@ -45,8 +44,13 @@
       </div>
     </section>
 
+    <section class="showcase wrap" aria-label="The roomia app">
+      <figure class="shot hero-shot" data-shot="overview">
+        <img src="assets/app-overview.webp" width="2000" height="1250" alt="The roomia app: leader conversation, chairs and rooms in one window">
+      </figure>
+    </section>
+
     <section id="leader" class="feature leader wrap" aria-labelledby="leader-title">
-      <div class="section-index" data-index="01" aria-hidden="true"></div>
       <div class="leader-layout">
         <div class="feature-copy">
           <h2 id="leader-title" data-copy="leader.headline">Multiple AIs, one CLI</h2>
@@ -54,14 +58,12 @@
           <p class="point"><strong data-copy="leader.point_title">Your credits, your call</strong> <span data-copy="leader.point">Each account gets a spending cap, each agent a role, and an agent that only reads never gets a shell.</span></p>
         </div>
         <figure class="shot" data-shot="leader">
-          <div class="shot-frame" aria-hidden="true"></div>
-          <figcaption><span data-copy="shots.leader">Screenshot: Leader tab</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
+          <img src="assets/app-leader.webp" width="2000" height="1250" alt="The Leader tab with the merge queue open" loading="lazy">
         </figure>
       </div>
     </section>
 
     <section id="jobs" class="feature jobs wrap" aria-labelledby="jobs-title">
-      <div class="section-index" data-index="02" aria-hidden="true"></div>
       <div class="jobs-layout">
         <div>
           <h2 id="jobs-title" data-copy="jobs.headline">All your AIs, working at the same time</h2>
@@ -71,32 +73,30 @@
       </div>
       <div class="jobs-shots">
         <figure class="shot" data-shot="jobs">
-          <div class="shot-frame" aria-hidden="true"></div>
-          <figcaption><span data-copy="shots.jobs">Screenshot: parallel jobs</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
+          <img src="assets/app-jobs.webp" width="2560" height="180" alt="Chairs panel: three agents working in parallel, one finished" loading="lazy">
         </figure>
         <figure class="shot" data-shot="project-blame">
-          <div class="shot-frame" aria-hidden="true"></div>
-          <figcaption><span data-copy="shots.project-blame">Screenshot: Project tab blame (planned)</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
+          <img src="assets/app-project-blame.webp" width="2000" height="1250" alt="Project tab in Blame view: each line shows which AI and which job wrote it" loading="lazy">
         </figure>
       </div>
     </section>
 
     <section id="memory" class="feature memory wrap" aria-labelledby="memory-title">
-      <div class="section-index" data-index="03" aria-hidden="true"></div>
       <div class="memory-heading">
         <h2 id="memory-title" data-copy="memory.headline">Different AIs, same memory</h2>
-        <p class="lead" data-copy="memory.line">Even an agent called for a two-line fix has the whole project's context one command away.</p>
+        <div class="memory-side">
+          <canvas class="globe" aria-hidden="true"></canvas>
+          <p class="lead" data-copy="memory.line">Even an agent called for a two-line fix has the whole project's context one command away.</p>
+        </div>
       </div>
       <div class="memory-stage">
         <figure class="shot graph-shot" data-shot="memory-graph">
-          <div class="shot-frame" aria-hidden="true"></div>
-          <figcaption><span data-copy="shots.memory-graph">Screenshot: memory graph</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
+          <img src="assets/app-memory-graph.webp" width="2560" height="1600" alt="The memory graph of a large vault: notes grouped by folder, linked by wikilinks" loading="lazy">
         </figure>
         <div class="memory-detail">
           <p class="point"><strong data-copy="memory.point_title">A wiki of your repo</strong> <span data-copy="memory.point">What this breaks, what it touches, why it's here, why someone did it the weird way. All of it gets written down and explained to you, so you can follow what the agents decided.</span></p>
           <figure class="shot note-shot" data-shot="memory-note">
-            <div class="shot-frame" aria-hidden="true"></div>
-            <figcaption><span data-copy="shots.memory-note">Screenshot: an open note with backlinks</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
+            <img src="assets/app-memory-note.webp" width="2000" height="1250" alt="An open note with links and a Linked from list" loading="lazy">
           </figure>
         </div>
       </div>
@@ -109,9 +109,11 @@
         <table class="model-table">
           <thead><tr><th scope="col" data-copy="ui.source">Source</th><th scope="col" data-copy="ui.good_for">Good for</th><th scope="col" data-copy="ui.limit">Limit</th></tr></thead>
           <tbody>
-            <tr><th scope="row" data-copy="free_models.rows.1.name">OpenCode free models</th><td data-copy="free_models.rows.1.good_for">docs, tests, well-specified tasks</td><td class="limit" data-copy="free_models.rows.1.limit">{limit}</td></tr>
-            <tr><th scope="row" data-copy="free_models.rows.2.name">Antigravity (agy), free tier</th><td data-copy="free_models.rows.2.good_for">a second pair of hands for routine jobs</td><td class="limit" data-copy="free_models.rows.2.limit">{limit}</td></tr>
-            <tr><th scope="row" data-copy="free_models.rows.3.name">Local model (llama.cpp)</th><td data-copy="free_models.rows.3.good_for">backlog chores while power and temperature allow</td><td class="limit" data-copy="free_models.rows.3.limit">no quota, only your power bill</td></tr>
+            <tr><th scope="row" data-copy="free_models.rows.1.name">OpenCode free models</th><td data-copy="free_models.rows.1.good_for">docs, tests, well-specified tasks</td><td class="limit" data-copy="free_models.rows.1.limit">an undisclosed daily limit</td></tr>
+            <tr><th scope="row" data-copy="free_models.rows.5.name">Antigravity (agy), free tier</th><td data-copy="free_models.rows.5.good_for">large reviews and long-context reading</td><td class="limit" data-copy="free_models.rows.5.limit">weekly quota</td></tr>
+            <tr><th scope="row" data-copy="free_models.rows.2.name">Copilot, free plan</th><td data-copy="free_models.rows.2.good_for">small edits and reviews that fit its role</td><td class="limit" data-copy="free_models.rows.2.limit">200 AI credits a month</td></tr>
+            <tr><th scope="row" data-copy="free_models.rows.3.name">Devin, free plan (SWE flash)</th><td data-copy="free_models.rows.3.good_for">well-scoped edits and reading when the others are busy</td><td class="limit" data-copy="free_models.rows.3.limit">daily and weekly quota</td></tr>
+            <tr><th scope="row" data-copy="free_models.rows.4.name">Local model (llama.cpp)</th><td data-copy="free_models.rows.4.good_for">backlog chores while power and temperature allow</td><td class="limit" data-copy="free_models.rows.4.limit">no quota, it runs on your machine</td></tr>
           </tbody>
         </table>
       </div>
@@ -135,5 +137,7 @@ cargo install --path crates/roomia-cli</code></pre></div>
     <a class="wordmark" href="#top"><img src="favicon.svg" width="24" height="24" alt=""><span data-copy="ui.brand">roomia</span></a>
     <a class="text-link" href="https://github.com/MatMoreiraG/roomia" data-copy="ui.github">GitHub</a>
   </footer>
+  <script src="assets/globe-data.js" defer></script>
+  <script src="globe.js" defer></script>
 </body>
 </html>

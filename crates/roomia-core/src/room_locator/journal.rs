@@ -2,9 +2,8 @@
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -13,19 +12,21 @@ use anyhow::{Context, Result, bail, ensure};
 use nix::{
     fcntl::{OFlag, RenameFlags, open, renameat2},
     sys::stat::Mode,
+    unistd::{AccessFlags, access},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{RoomLocation, directory_at, path_config::prepare_edit, read_marker};
 use crate::{
-    registry,
+    jobs, registry,
     room::{self, Room},
     room_identity::{Binding, DirectoryId, RoomId},
-    route, trust,
+    route, state, trust,
+    workspace::{git_command, rename as worktree_rename},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +44,7 @@ enum Checkpoint {
     RoomKeyReserved,
     TrustRevoked,
     Renamed,
+    WorktreeFileRepaired,
     TrustTransferred,
     RegistryPublished,
     Published,
@@ -60,9 +62,96 @@ struct Journal {
     parent: DirectoryId,
     #[serde(default)]
     transfer_trust: Option<bool>,
+    #[serde(default)]
+    worktrees: Option<worktree_rename::Repair>,
+}
+
+/// A rename preimage and replacement for a file written only after the workspace has moved.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct FileEdit {
+    path: PathBuf,
+    before: String,
+    after: Vec<u8>,
+}
+
+impl FileEdit {
+    pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
+        let parent = path.parent().context("repair file has no parent")?;
+        ensure!(
+            parent.canonicalize()? == parent && fs::symlink_metadata(path)?.is_file(),
+            "rename repair requires a regular file at {}",
+            path.display()
+        );
+        Ok(fs::read(path)?)
+    }
+
+    pub(crate) fn new(
+        location: &RoomLocation,
+        path: &Path,
+        before: &[u8],
+        after: Vec<u8>,
+    ) -> Result<Self> {
+        let parent = path.parent().context("repair file has no parent")?;
+        access(parent, AccessFlags::W_OK | AccessFlags::X_OK)
+            .with_context(|| format!("rename repair needs write access to {}", parent.display()))?;
+        Ok(Self {
+            path: location.remap_path(path),
+            before: state::digest(before),
+            after,
+        })
+    }
+
+    /// Returns whether the edit is still pending. The old spelling is used only before the move.
+    fn pending(&self, location: &RoomLocation, before_move: bool) -> Result<bool> {
+        let path = if before_move {
+            self.path.strip_prefix(&location.workspace).map_or_else(
+                |_| self.path.clone(),
+                |relative| location.recorded_workspace.join(relative),
+            )
+        } else {
+            self.path.clone()
+        };
+        let bytes = Self::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        if !before_move && bytes == self.after {
+            return Ok(false);
+        }
+        ensure!(
+            state::digest(&bytes) == self.before,
+            "rename repair preimage changed at {}",
+            path.display()
+        );
+        Ok(true)
+    }
+
+    fn install(&self) -> Result<()> {
+        let parent = self.path.parent().context("repair file has no parent")?;
+        let permissions = fs::symlink_metadata(&self.path)?.permissions();
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        staged.write_all(&self.after)?;
+        staged.as_file().set_permissions(permissions)?;
+        staged.as_file().sync_all()?;
+        staged.persist(&self.path)?;
+        sync_parent(&self.path)
+    }
+}
+
+#[derive(Debug)]
+pub struct RenameOutcome {
+    pub workspace: PathBuf,
+    pub repaired_worktrees: usize,
 }
 
 impl Journal {
+    fn outcome(&self, workspace: PathBuf) -> RenameOutcome {
+        RenameOutcome {
+            workspace,
+            repaired_worktrees: self
+                .worktrees
+                .as_ref()
+                .map_or(0, worktree_rename::Repair::count),
+        }
+    }
+
     fn location(&self) -> Result<RoomLocation> {
         let before = &self.before;
         let relative = before
@@ -309,26 +398,22 @@ impl Store {
                 path.display()
             );
         }
-        for (directory, prefix) in [
-            ("leaders", format!("{short}-")),
-            ("worktrees", format!("{room}-")),
-        ] {
-            let entries = match fs::read_dir(self.root.join(directory)) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            for entry in entries {
-                let entry = entry?;
-                ensure!(
-                    !entry
-                        .file_name()
-                        .as_encoded_bytes()
-                        .starts_with(prefix.as_bytes()),
-                    "rename requires repair of {}",
-                    entry.path().display()
-                );
-            }
+        let prefix = format!("{short}-");
+        let entries = match fs::read_dir(self.root.join("leaders")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            ensure!(
+                !entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(prefix.as_bytes()),
+                "rename requires repair of {}",
+                entry.path().display()
+            );
         }
         Ok(())
     }
@@ -356,7 +441,7 @@ pub(super) fn check_pending(identities: &Path, id: &RoomId) -> Result<()> {
 }
 
 #[doc(hidden)]
-pub fn rename(room: &Room, name: &str) -> Result<PathBuf> {
+pub fn rename(room: &Room, name: &str) -> Result<RenameOutcome> {
     let id = room.id()?.context("room must be enrolled before rename")?;
     start(
         &Store::new(registry::identity_directory()?)?,
@@ -373,7 +458,7 @@ fn start(
     room: &Path,
     name: &str,
     mut checkpoint: impl FnMut(Checkpoint),
-) -> Result<PathBuf> {
+) -> Result<RenameOutcome> {
     let mut parts = Path::new(name).components();
     ensure!(
         matches!(parts.next(), Some(Component::Normal(part)) if part == name)
@@ -401,10 +486,12 @@ fn start(
         target,
         parent: parent_id,
         transfer_trust: Some(false),
+        worktrees: None,
     };
     let location = journal.location()?;
     let _leases = store.workspace_leases(&location)?;
     let _room = guard_room(&journal, &location.recorded_room)?;
+    let _jobs = guard_jobs(&location.recorded_room)?;
     let _registry = store.registry_locks()?;
     ensure!(
         matches_workspace(&location.recorded_workspace, &journal)?,
@@ -430,6 +517,10 @@ fn start(
         }
     }
     check_supported(store, &location, true)?;
+    let mut repairs =
+        worktree_rename::Repair::prepare(&store.root, &store.room_key(&location)?, &location)?;
+    repairs.files.extend(jobs::prepare_rename(&location)?);
+    journal.worktrees = Some(repairs);
     // Check these directories while still at the source. Each file is synced when installed.
     for marker in store.operation_markers(&journal, &location) {
         create_directory(marker.parent().context("operation marker has no parent")?)?;
@@ -451,18 +542,18 @@ fn start(
 }
 
 #[doc(hidden)]
-pub fn recover_rename(operation: &str) -> Result<PathBuf> {
+pub fn recover_rename(operation: &str) -> Result<RenameOutcome> {
     recover(&Store::new(registry::identity_directory()?)?, operation)
 }
 
-fn recover(store: &Store, operation: &str) -> Result<PathBuf> {
+fn recover(store: &Store, operation: &str) -> Result<RenameOutcome> {
     let _transaction = store.lock()?;
     let mut journal = read_journal(store, operation)?;
     let location = journal.location()?;
     if journal.phase == Phase::Committed {
         let _trust = trust::lock_updates(&store.root)?;
         store.clear_markers(&journal, &location)?;
-        return Ok(location.workspace);
+        return Ok(journal.outcome(location.workspace));
     }
     let _leases = store.workspace_leases(&location)?;
     let parent_path = location
@@ -480,6 +571,7 @@ fn recover(store: &Store, operation: &str) -> Result<PathBuf> {
         &location.recorded_room
     };
     let _room = guard_room(&journal, room)?;
+    let _jobs = guard_jobs(room)?;
     let _registry = store.registry_locks()?;
     let _trust = trust::lock_updates(&store.root)?;
     replay(store, &mut journal, &parent, &location, |_| {})
@@ -496,7 +588,8 @@ fn read_journal(store: &Store, operation: &str) -> Result<Journal> {
     )
     .with_context(|| format!("invalid rename journal {}", path.display()))?;
     ensure!(
-        journal.version == VERSION && journal.operation == operation,
+        (journal.version == 1 || (journal.version == VERSION && journal.worktrees.is_some()))
+            && journal.operation == operation,
         "unsupported or mismatched rename journal {operation}"
     );
     journal.location()?;
@@ -509,13 +602,13 @@ fn replay(
     parent: &File,
     location: &RoomLocation,
     mut checkpoint: impl FnMut(Checkpoint),
-) -> Result<PathBuf> {
+) -> Result<RenameOutcome> {
     replay_steps(store, journal, parent, location, &mut checkpoint)
         .with_context(|| format!(
             "rename {} is pending; run `roomia rooms recover-rename {}` after resolving the reported error",
             journal.operation, journal.operation
         ))?;
-    Ok(location.workspace.clone())
+    Ok(journal.outcome(location.workspace.clone()))
 }
 
 fn replay_steps(
@@ -551,6 +644,10 @@ fn replay_steps(
         checkpoint(Checkpoint::Marked);
     }
     store.verify_markers(journal, location)?;
+    let repairs = worktree_rename::Repair::default();
+    let repairs = journal.worktrees.as_ref().unwrap_or(&repairs);
+    let room_key = store.room_key(location)?;
+    repairs.verify_inventory(&store.root, &room_key)?;
     if journal.phase == Phase::Ready {
         if !matches_workspace(&location.workspace, journal)? {
             ensure!(
@@ -558,6 +655,10 @@ fn replay_steps(
                 "workspace source identity changed"
             );
             check_supported(store, location, true)?;
+            repairs.verify_pins(&location.recorded_workspace, &room_key)?;
+            for edit in &repairs.files {
+                edit.pending(location, true)?;
+            }
             store.reserve_room_key(location)?;
             checkpoint(Checkpoint::RoomKeyReserved);
             let source_trusted = source_trust(store, location)?;
@@ -597,6 +698,22 @@ fn replay_steps(
     );
     verify_room(&location.room, &journal.before)?;
     check_supported(store, location, false)?;
+    // Check the entire batch before writing. Each file may already have been installed by
+    // a previous attempt, including when the process died halfway through a single checkout.
+    for edit in &repairs.files {
+        edit.pending(location, false)?;
+    }
+    for edit in &repairs.files {
+        if edit.pending(location, false)? {
+            edit.install()
+                .with_context(|| format!("repairing {}", edit.path.display()))?;
+            checkpoint(Checkpoint::WorktreeFileRepaired);
+        } else {
+            sync_parent(&edit.path)?;
+        }
+    }
+    check_git(&location.workspace, &location.room)?;
+    repairs.verify_pins(&location.workspace, &room_key)?;
     store.reserve_room_key(location)?;
     if journal.transfer_trust == Some(true) {
         trust::update_locked(&store.root, &location.workspace, true)?;
@@ -604,7 +721,7 @@ fn replay_steps(
     checkpoint(Checkpoint::TrustTransferred);
     if let Some((path, bytes)) = registry::prepare_rename(
         store.registry(),
-        &store.room_key(location)?,
+        &room_key,
         &location.recorded_room,
         &location.room,
         true,
@@ -663,20 +780,22 @@ fn check_supported(store: &Store, location: &RoomLocation, before_move: bool) ->
             &location.room,
             false,
         )?;
+        jobs::check_rename(&location.recorded_room)?;
+        let target_key = state::path_digest(&location.room);
+        if target_key != room_key {
+            let count =
+                worktree_rename::record_ids(&store.root.join("worktrees"), &target_key)?.len();
+            ensure!(
+                count == 0,
+                "rename target already has {count} retained worktree records"
+            );
+        }
     }
     let (project, room_dir) = if before_move {
         (&location.recorded_workspace, &location.recorded_room)
     } else {
         (&location.workspace, &location.room)
     };
-    for name in ["jobs", "saved"] {
-        let path = room_dir.join(name);
-        ensure!(
-            !directory_has_entries(&path)?,
-            "rename requires repair of {}",
-            path.display()
-        );
-    }
     ensure!(
         prepare_edit(room_dir, "room.toml", |text| room::rebase_workspace_config(
             text,
@@ -692,36 +811,18 @@ fn check_supported(store: &Store, location: &RoomLocation, before_move: bool) ->
             .is_none(),
         "rename requires journaled config edits"
     );
-    check_git(project, room_dir)
+    if before_move {
+        check_git(project, room_dir)?;
+    }
+    Ok(())
 }
 
 fn check_git(project: &Path, room: &Path) -> Result<()> {
     let git = project.join(".git");
     if occupied(&git)? {
         ensure!(
-            fs::symlink_metadata(&git)?.is_dir(),
-            "rename requires repair of linked Git metadata"
-        );
-        ensure!(
-            !occupied(&git.join("worktrees"))?,
-            "rename requires repair of linked Git worktrees"
-        );
-        let pins = Command::new("git")
-            .args(["for-each-ref", "--count=1", "refs/roomia/worktrees"])
-            .current_dir(project)
-            .output()?;
-        ensure!(
-            pins.status.success(),
-            "could not verify Roomia worktree refs"
-        );
-        ensure!(
-            pins.stdout.is_empty(),
-            "rename requires repair of Roomia worktree refs"
-        );
-        ensure!(
-            Command::new("git")
+            git_command(room)
                 .args(["check-ignore", "-q", "--", "room-id"])
-                .current_dir(room)
                 .status()?
                 .success(),
             "Git must exclude room-id"
@@ -729,10 +830,9 @@ fn check_git(project: &Path, room: &Path) -> Result<()> {
     }
     for ancestor in project.ancestors().skip(1) {
         if occupied(&ancestor.join(".git"))? {
-            let output = Command::new("git")
+            let output = git_command(ancestor)
                 .args(["rev-parse", "--show-toplevel"])
                 .env("LC_ALL", "C")
-                .current_dir(ancestor)
                 .output()?;
             ensure!(
                 !output.status.success(),
@@ -745,6 +845,14 @@ fn check_git(project: &Path, room: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn guard_jobs(room: &Path) -> Result<File> {
+    let path = room.join("jobs");
+    create_directory(&path)?;
+    let jobs = open_directory(&path)?;
+    lock_briefly(&jobs).context("rename jobs directory is busy")?;
+    Ok(jobs)
 }
 
 fn matches_workspace(path: &Path, journal: &Journal) -> Result<bool> {
@@ -864,15 +972,31 @@ mod tests {
     use std::{
         env,
         os::unix::fs::symlink,
-        process::{Child, Stdio},
+        process::{Child, Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
 
     use super::*;
-    use crate::room_locator::{Candidates, locate_in};
+    use crate::{
+        merge_queue::PendingMerge,
+        room_locator::{Candidates, locate_in},
+        state::test_state::StateHome,
+        workspace::{LeftoverState, Worktree, list_leftovers, recovery_for},
+    };
 
     const CHILD: &str = "room_locator::journal::tests::rename_child";
+    const RETAINED: usize = 200;
+
+    fn git(path: &Path, args: &[&str]) -> Result<String> {
+        let output = git_command(path).args(args).output()?;
+        ensure!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
 
     fn child(root: &Path, action: &str) -> Result<Child> {
         Ok(Command::new(env::current_exe()?)
@@ -896,22 +1020,10 @@ mod tests {
         };
         let action = env::var("ROOM_RENAME_ACTION")?;
         let old = root.join("old");
+        let _state = StateHome::set(root.join("state"));
         let identities = root.join("state/roomia/rooms/by-id");
-        if matches!(action.as_str(), "init" | "init-shared") {
-            let room_path = if action == "init" {
-                fs::create_dir(&old)?;
-                fs::write(old.join("project.txt"), "preserved\n")?;
-                old.join(".roomia")
-            } else {
-                root.join("side-room")
-            };
-            let id = Room::init_with_workspace(room_path, Some(&old))?.enroll()?;
-            let filename = format!("{id}.json");
-            fs::create_dir_all(&identities)?;
-            fs::copy(
-                registry::identity_directory()?.join(&filename),
-                identities.join(filename),
-            )?;
+        if action.starts_with("init") {
+            init_fixture(&root, &action)?;
             return Ok(());
         }
         let room = Room::open(old.join(".roomia"))?;
@@ -926,6 +1038,77 @@ mod tests {
             }
         })?;
         bail!("rename finished without reaching {action}")
+    }
+
+    fn init_fixture(root: &Path, action: &str) -> Result<()> {
+        let old = root.join("old");
+        if action == "init-shared" {
+            Room::init_with_workspace(root.join("side-room"), Some(&old))?.enroll()?;
+            return Ok(());
+        }
+        let linked = action == "init-linked";
+        let source = if linked {
+            root.join("main")
+        } else {
+            old.clone()
+        };
+        fs::create_dir(&source)?;
+        fs::write(source.join("project.txt"), "preserved\n")?;
+        if action != "init" {
+            git(&source, &["init", "-b", "main"])?;
+            git(&source, &["add", "project.txt"])?;
+            git(
+                &source,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "base",
+                ],
+            )?;
+        }
+        if linked {
+            git(&source, &["worktree", "add", "-b", "linked", "../old"])?;
+        }
+        let room = Room::init_with_workspace(old.join(".roomia"), Some(&old))?;
+        room.enroll()?;
+        let count = match action {
+            "init-many" => RETAINED,
+            "init-linked" => 2,
+            _ => 0,
+        };
+        for index in 0..count {
+            let job = Worktree::create(&room, &format!("job{index:03}"))?;
+            if index == 0 {
+                fs::write(job.path.join("project.txt"), "dirty\n")?;
+                fs::write(job.path.join("untracked"), "untracked\n")?;
+                git(
+                    &job.path,
+                    &[
+                        "config",
+                        "--local",
+                        "--add",
+                        "include.path",
+                        "../extra-config",
+                    ],
+                )?;
+            }
+        }
+        if count > 0 {
+            let room_key = registry::storage_key(&registry::directory()?, &room)?;
+            git(
+                &old,
+                &[
+                    "update-ref",
+                    &format!("refs/roomia/worktrees/{room_key}-pin"),
+                    "HEAD",
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     fn fixture(root: &Path) -> Result<(Store, RoomId)> {
@@ -972,6 +1155,116 @@ mod tests {
             .context("missing operation ID")?
             .to_string_lossy()
             .into_owned())
+    }
+
+    #[test]
+    fn recovers_a_partial_batch_of_two_hundred_retained_worktrees() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(child(root.path(), "init-many")?.wait()?.success());
+        let _state = StateHome::set(root.path().join("state"));
+        let store = Store::new(registry::identity_directory()?)?;
+        let old = root.path().join("old");
+        let new = root.path().join("new");
+        let room = Room::open(old.join(".roomia"))?;
+        let key = registry::storage_key(store.registry(), &room)?;
+        let path = |id: &str| store.root.join("worktrees").join(format!("{key}-{id}"));
+        let first = path("job000");
+        let last_record = path("job199").join("worktree.json");
+        let last_before = fs::read(&last_record)?;
+        let saved = room.path().join("saved/job000.patch");
+        fs::create_dir_all(saved.parent().unwrap())?;
+        fs::write(&saved, "kept patch")?;
+        let job_record = room.path().join("jobs/job000.json");
+        fs::create_dir_all(job_record.parent().unwrap())?;
+        fs::write(
+            &job_record,
+            serde_json::to_vec(&serde_json::json!({
+                "id": "job000",
+                "status": "stopped_at_limit",
+                "pid": 0,
+                "work": {"patch": saved, "worktree": first.join("checkout")},
+            }))?,
+        )?;
+        kill_at(root.path(), Checkpoint::WorktreeFileRepaired)?;
+
+        assert!(new.is_dir());
+        assert_eq!(
+            fs::read_to_string(first.join("git/objects/info/alternates"))?,
+            format!("{}/.git/objects\n", new.display())
+        );
+        assert_eq!(fs::read(&last_record)?, last_before);
+        let operation = operation(&store)?;
+        fs::write(&last_record, "changed after intent")?;
+        let error = recover(&store, &operation).unwrap_err();
+        assert!(format!("{error:#}").contains("rename repair preimage changed"));
+        assert_eq!(fs::read_to_string(&last_record)?, "changed after intent");
+        fs::write(&last_record, last_before)?;
+
+        fs::create_dir(&old)?;
+        let outcome = recover_rename(&operation)?;
+        assert_eq!(outcome.workspace, new);
+        assert_eq!(outcome.repaired_worktrees, RETAINED);
+        assert_eq!(recover_rename(&operation)?.repaired_worktrees, RETAINED);
+        let room = Room::open(new.join(".roomia"))?;
+        for index in 0..RETAINED {
+            let id = format!("job{index:03}");
+            let worktree = Worktree::load(&room, &id)?;
+            assert_eq!(worktree.path, path(&id).join("checkout"));
+        }
+        let checkout = first.join("checkout");
+        assert_eq!(
+            git(
+                &checkout,
+                &["config", "--local", "--get-all", "include.path"]
+            )?,
+            format!("{}/.git/config\n../extra-config", new.display())
+        );
+        assert_eq!(fs::read_to_string(checkout.join("project.txt"))?, "dirty\n");
+        assert_eq!(
+            fs::read_to_string(checkout.join("untracked"))?,
+            "untracked\n"
+        );
+        assert!(git(&checkout, &["status", "--porcelain"])?.contains("?? untracked"));
+        assert!(recovery_for(&room, "job000")?.contains(&format!("git -C {} ", new.display())));
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(new.join(".roomia/jobs/job000.json"))?)?;
+        assert_eq!(
+            record["work"]["patch"],
+            serde_json::to_value(new.join(".roomia/saved/job000.patch"))?
+        );
+        assert_eq!(
+            fs::read_to_string(new.join(".roomia/saved/job000.patch"))?,
+            "kept patch"
+        );
+        assert!(old.read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn renames_a_linked_project_and_keeps_retry_cleanup_and_pin_only_records() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(child(root.path(), "init-linked")?.wait()?.success());
+        let _state = StateHome::set(root.path().join("state"));
+        let old = root.path().join("old");
+        let main = root.path().join("main");
+        let room = Room::open(old.join(".roomia"))?;
+        let outcome = rename(&room, "new with spaces")?;
+        assert_eq!(outcome.repaired_worktrees, 2);
+        assert!(
+            git(&main, &["worktree", "list", "--porcelain"])?
+                .lines()
+                .any(|line| line == format!("worktree {}", outcome.workspace.display()))
+        );
+        let moved = Room::open(outcome.workspace.join(".roomia"))?;
+        let leftovers = list_leftovers(&moved)?;
+        assert_eq!(leftovers.len(), 3);
+        let find = |id: &str| leftovers.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(find("pin").state, LeftoverState::PinOnly);
+        assert_eq!(find("job000").state, LeftoverState::Unsaved);
+        assert!(find("job001").clean(&moved)?);
+        PendingMerge::load(&moved, "job000")?;
+        assert!(!old.exists());
+        Ok(())
     }
 
     #[test]
@@ -1029,8 +1322,8 @@ mod tests {
                 let error = check_pending(&store.identities, &id).unwrap_err();
                 assert!(error.to_string().contains(&operation));
             }
-            assert_eq!(recover(&store, &operation)?, new);
-            assert_eq!(recover(&store, &operation)?, new);
+            assert_eq!(recover(&store, &operation)?.workspace, new);
+            assert_eq!(recover(&store, &operation)?.workspace, new);
             assert_eq!(read_journal(&store, &operation)?.phase, Phase::Committed);
             check_pending(&store.identities, &id)?;
             let found = locate_in(&store.identities, &id, Candidates::default())?;
@@ -1089,7 +1382,7 @@ mod tests {
                 assert!(fs::read_dir(&new)?.next().is_none());
                 fs::remove_dir(&new)?;
             }
-            assert_eq!(recover(&store, &operation)?, new);
+            assert_eq!(recover(&store, &operation)?.workspace, new);
         }
         Ok(())
     }
@@ -1117,7 +1410,10 @@ mod tests {
         let error = recover(&store, &operation).unwrap_err();
         assert!(format!("{error:#}").contains("rename marker is missing"));
         fs::write(room_marker, &operation)?;
-        assert_eq!(recover(&store, &operation)?, root.path().join("new"));
+        assert_eq!(
+            recover(&store, &operation)?.workspace,
+            root.path().join("new")
+        );
         Ok(())
     }
 
@@ -1134,7 +1430,7 @@ mod tests {
         let original_key = registry::storage_key(store.registry(), &room)?;
         trust::set(&old, true)?;
 
-        let new = start(&store, &id, room.path(), "new", |_| {})?;
+        let new = start(&store, &id, room.path(), "new", |_| {})?.workspace;
         let moved = Room::open(new.join(".roomia"))?;
         registry::register_room(moved.path(), now)?;
         assert_eq!(
@@ -1176,6 +1472,47 @@ mod tests {
         let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("rename room is busy"));
         drop(guard);
+
+        let entry = store
+            .registry()
+            .join(format!("{}.json", &binding.room_key[..32]));
+        let pid = std::process::id();
+        fs::write(
+            &entry,
+            serde_json::to_vec(&serde_json::json!({
+                "room": room,
+                "jobs": {"job": {"pid": pid, "birth": jobs::process_birth(pid)}},
+            }))?,
+        )?;
+        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("rename job job is still live"));
+        fs::remove_file(entry)?;
+
+        let runner_path = room.join("jobs/job.run");
+        let runner = File::create(&runner_path)?;
+        runner.lock()?;
+        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("is still live"));
+        drop(runner);
+        fs::remove_file(runner_path)?;
+
+        let handoff = room.join("jobs/handoff.json");
+        fs::write(&handoff, r#"{"status":"handoff","pid":0}"#)?;
+        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("rename job handoff is still live"));
+        fs::remove_file(handoff)?;
+
+        let leaders = store.root.join("leaders");
+        fs::create_dir(&leaders)?;
+        let leader = leaders.join(format!("{}-run.json", &binding.room_key[..32]));
+        fs::write(&leader, "{}")?;
+        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains(&format!("rename requires repair of {}", leader.display()))
+        );
+        fs::remove_file(leader)?;
+
         let worktree = store
             .root
             .join("worktrees")
@@ -1183,8 +1520,7 @@ mod tests {
         fs::create_dir_all(&worktree)?;
         let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
         assert!(
-            format!("{error:#}")
-                .contains(&format!("rename requires repair of {}", worktree.display()))
+            format!("{error:#}").contains("retained worktrees require the project's Git directory")
         );
         fs::remove_dir(&worktree)?;
         fs::write(

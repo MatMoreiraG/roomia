@@ -1,0 +1,318 @@
+use super::*;
+use crate::room_locator::{RoomLocation, journal::FileEdit};
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct Repair {
+    records: Vec<String>,
+    git_pins: Option<BTreeMap<String, String>>,
+    pub(crate) files: Vec<FileEdit>,
+}
+
+impl Repair {
+    pub(crate) fn count(&self) -> usize {
+        self.records.len()
+    }
+
+    pub(crate) fn prepare(root: &Path, room_key: &str, location: &RoomLocation) -> Result<Self> {
+        let directory = root.join("worktrees");
+        let records = record_ids(&directory, room_key)?;
+        let project = &location.recorded_workspace;
+        let mut files = Vec::new();
+        let git = project.join(".git");
+        match fs::symlink_metadata(&git) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ensure!(
+                    records.is_empty(),
+                    "retained worktrees require the project's Git directory"
+                );
+                return Ok(Self::default());
+            }
+            metadata => {
+                let kind = metadata?.file_type();
+                ensure!(
+                    kind.is_dir() || kind.is_file(),
+                    "unexpected project .git entry"
+                );
+                ensure_checkout_root(project)?;
+                if kind.is_file() {
+                    files.push(prepare_linked_project(location, &git)?);
+                } else {
+                    ensure!(
+                        fs::symlink_metadata(git.join("worktrees"))
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                        "rename requires repair of linked Git worktrees"
+                    );
+                }
+            }
+        }
+        let pins = git_pins(project, room_key)?;
+        if records.is_empty() {
+            return Ok(Self {
+                records,
+                git_pins: Some(pins),
+                files,
+            });
+        }
+        let directory = directory.canonicalize()?;
+        ensure!(
+            !directory.starts_with(project) && !directory.starts_with(&location.workspace),
+            "worktree state must be outside the workspace"
+        );
+        let (git_dir, objects) = shared_git(project)?;
+        let scratch = tempfile::NamedTempFile::new()?;
+        let mut rejected = 0;
+        let mut first_error = None;
+        for id in &records {
+            let layout = Layout::for_key(room_key, id, project.clone(), &directory);
+            match prepare_record(
+                &layout,
+                id,
+                (&git_dir, &objects),
+                &pins,
+                location,
+                scratch.path(),
+            ) {
+                Ok(edits) => files.extend(edits),
+                Err(error) => {
+                    rejected += 1;
+                    first_error.get_or_insert_with(|| {
+                        format!("{}: {error:#}", layout.job_dir().display())
+                    });
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            anyhow::bail!(
+                "cannot repair {rejected} of {} retained worktree records. First error: {error}",
+                records.len()
+            );
+        }
+        Ok(Self {
+            records,
+            git_pins: Some(pins),
+            files,
+        })
+    }
+
+    pub(crate) fn verify_inventory(&self, root: &Path, room_key: &str) -> Result<()> {
+        ensure!(
+            record_ids(&root.join("worktrees"), room_key)? == self.records,
+            "retained worktree inventory changed after rename intent"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_pins(&self, project: &Path, room_key: &str) -> Result<()> {
+        if let Some(expected) = &self.git_pins {
+            ensure!(
+                git_pins(project, room_key)? == *expected,
+                "Roomia worktree pins changed after rename intent"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn git_pins(project: &Path, room_key: &str) -> Result<BTreeMap<String, String>> {
+    let prefix = format!("refs/roomia/worktrees/{room_key}-");
+    git_text(
+        project,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/roomia/worktrees",
+        ],
+    )?
+    .lines()
+    .map(|line| {
+        let (name, commit) = line
+            .split_once(' ')
+            .context("invalid Roomia worktree ref")?;
+        ensure!(
+            name.strip_prefix(&prefix).is_some_and(valid_id) && is_commit_id(commit),
+            "rename requires repair of unrelated Roomia worktree ref {name}"
+        );
+        Ok((name.to_owned(), commit.to_owned()))
+    })
+    .collect()
+}
+
+pub(crate) fn record_ids(directory: &Path, room_key: &str) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let prefix = format!("{room_key}-");
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(prefix.as_bytes()) {
+            let id = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .filter(|id| valid_id(id))
+                .with_context(|| {
+                    format!("invalid retained worktree name {}", entry.path().display())
+                })?;
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn prepare_linked_project(location: &RoomLocation, gitfile: &Path) -> Result<FileEdit> {
+    let project = &location.recorded_workspace;
+    let admin =
+        PathBuf::from(git_text(project, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?;
+    let (common, _) = shared_git(project)?;
+    ensure!(
+        admin.parent() == Some(&common.join("worktrees"))
+            && !admin.starts_with(project)
+            && !admin.starts_with(&location.workspace),
+        "unsupported linked project Git directory"
+    );
+    let back = admin.join("gitdir");
+    let before = FileEdit::read(&back)?;
+    let target = Path::new(std::str::from_utf8(&before)?.trim_end_matches('\n'));
+    ensure!(
+        admin.join(target).canonicalize()? == gitfile,
+        "linked project Git back-pointer changed"
+    );
+    let new_gitfile = location.workspace.join(".git");
+    let path = new_gitfile
+        .to_str()
+        .context("linked project path must be UTF-8")?;
+    FileEdit::new(location, &back, &before, format!("{path}\n").into_bytes())
+}
+
+fn prepare_record(
+    layout: &Layout,
+    id: &str,
+    (git_dir, objects): (&Path, &Path),
+    pins: &BTreeMap<String, String>,
+    location: &RoomLocation,
+    scratch: &Path,
+) -> Result<Vec<FileEdit>> {
+    let path = layout.job_dir().join(RECORD);
+    let before = FileEdit::read(&path)?;
+    let record: Record<Worktree> = serde_json::from_slice(&before)?;
+    ensure!(
+        record.version == RECORD_VERSION,
+        "unsupported worktree record version"
+    );
+    let worktree = record.worktree;
+    worktree.verify_layout(layout, id)?;
+    ensure!(
+        worktree.shared_git_dir == git_dir && worktree.shared_objects == objects,
+        "the project's Git directory moved since the job started"
+    );
+    ensure!(
+        pins.get(&worktree.base_ref) == Some(&worktree.base),
+        "the project no longer pins the job's starting commit"
+    );
+    for dir in [&worktree.path, &worktree.git_dir] {
+        ensure!(
+            dir.canonicalize()? == *dir,
+            "unexpected checkout or Git admin directory"
+        );
+    }
+    for file in [
+        worktree.path.join(".git"),
+        worktree.git_dir.join("gitdir"),
+        worktree.git_dir.join("commondir"),
+    ] {
+        FileEdit::read(&file)?;
+    }
+    worktree.verify_admin()?;
+    let alternates = layout.common_git_dir.join("objects/info/alternates");
+    let old_alternates = FileEdit::read(&alternates)?;
+    let old_objects = std::str::from_utf8(&old_alternates)?
+        .strip_suffix('\n')
+        .context("invalid Git object alternates")?;
+    ensure!(
+        old_alternates == worktree.alternates
+            && Path::new(old_objects).is_absolute()
+            && !old_objects.contains('\n')
+            && Path::new(old_objects).canonicalize()? == objects,
+        "the job changed its Git object alternates"
+    );
+    let new_git_dir = location.remap_path(git_dir);
+    let new_objects = location.remap_path(objects);
+    let mut edits = Vec::new();
+    // Use the canonical object path even when the clone recorded a symlink spelling.
+    let new_alternates = format!("{}\n", new_objects.display()).into_bytes();
+    if new_alternates != old_alternates {
+        edits.push(FileEdit::new(
+            location,
+            &alternates,
+            &old_alternates,
+            new_alternates.clone(),
+        )?);
+    }
+
+    let config = layout.common_git_dir.join("config");
+    let old_config = FileEdit::read(&config)?;
+    let old_include = git_dir.join("config");
+    let new_include = new_git_dir.join("config");
+    fs::write(scratch, &old_config)?;
+    let git_config = || {
+        let mut command = git_command(&layout.project);
+        command
+            .args(["config", "--no-includes", "--file"])
+            .arg(scratch);
+        command
+    };
+    let includes = git_config()
+        .args(["-z", "--get-all", "include.path"])
+        .output()?;
+    ensure!(
+        includes.status.success()
+            && includes
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|value| *value == old_include.as_os_str().as_bytes())
+                .count()
+                == 1,
+        "the job's Git config lost its project include or has multiple copies"
+    );
+    if old_include != new_include {
+        let status = git_config()
+            .args(["--fixed-value", "--replace-all", "include.path"])
+            .arg(new_include)
+            .arg(old_include)
+            .status()?;
+        ensure!(
+            status.success(),
+            "could not prepare the Git config include update"
+        );
+        edits.push(FileEdit::new(
+            location,
+            &config,
+            &old_config,
+            fs::read(scratch)?,
+        )?);
+    }
+
+    let mut desired: serde_json::Value = serde_json::from_slice(&before)?;
+    desired["project"] = serde_json::to_value(&location.workspace)?;
+    desired["shared_git_dir"] = serde_json::to_value(new_git_dir)?;
+    desired["shared_objects"] = serde_json::to_value(new_objects)?;
+    desired["alternates"] = serde_json::to_value(new_alternates)?;
+    edits.push(FileEdit::new(
+        location,
+        &path,
+        &before,
+        serde_json::to_vec_pretty(&desired)?,
+    )?);
+    Ok(edits)
+}

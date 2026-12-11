@@ -4,10 +4,10 @@ mod path_config;
 pub use path_config::{ConfigEdit, ConfigRebase, prepare_config_rebase};
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-mod journal;
+pub(crate) mod journal;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[doc(hidden)]
-pub use journal::{recover_rename, rename};
+pub use journal::{RenameOutcome, recover_rename, rename};
 
 use std::{
     fs, io,

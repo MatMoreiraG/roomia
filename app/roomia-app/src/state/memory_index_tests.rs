@@ -6,8 +6,8 @@ use roomia_core::vault::{note::Note, stale::Staleness};
 
 use super::{
     memory::{
-        MemoryNote, MemoryTab, Snapshot, backlinks, bulletin_entries, recent_sessions,
-        resolve_link, search, tests::synthetic_notes,
+        MemoryNote, MemoryTab, Snapshot, backlinks, bulletin_entries, resolve_link, search,
+        tests::synthetic_notes,
     },
     memory_index::{Backlinks, ResolveIndex},
     note_tree,
@@ -132,7 +132,6 @@ fn cached_lists_equal_the_plain_functions_and_search_is_unchanged() {
     assert_eq!(*tab.tree_rows(), old_rows(&tab), "an opened folder");
     tab.toggle_folder("files");
     assert_eq!(*tab.tree_rows(), old_rows(&tab), "a closed folder");
-    assert_eq!(*tab.recent_sessions(), recent_sessions(tab.notes()));
     assert_eq!(
         *tab.bulletin_entries(),
         bulletin_entries(tab.notes(), None, &tab.bulletin_filter)
@@ -171,7 +170,6 @@ fn backlinks_of_the_selection_match_and_the_caches_follow_the_snapshot() {
     tab.show_room(Path::new("/tmp/other"));
     assert!(tab.tree_rows().is_empty());
     assert!(tab.backlinks().is_empty());
-    assert!(tab.recent_sessions().is_empty());
 }
 
 #[test]
@@ -268,10 +266,9 @@ fn render_work_5k() {
         }),
     );
     let old_other = time(
-        "old: recent + 3 bulletin scans",
+        "old: 3 bulletin scans",
         5,
         Box::new(|| {
-            std::hint::black_box(recent_sessions(tab.notes()));
             for _ in 0..3 {
                 std::hint::black_box(bulletin_entries(tab.notes(), None, &tab.bulletin_filter));
             }
@@ -283,7 +280,6 @@ fn render_work_5k() {
         Box::new(|| {
             std::hint::black_box(tab.tree_rows());
             std::hint::black_box(tab.backlinks());
-            std::hint::black_box(tab.recent_sessions());
             std::hint::black_box(tab.bulletin_agents());
         }),
     );
@@ -294,7 +290,6 @@ fn render_work_5k() {
             std::hint::black_box(tab.tree_rows());
             std::hint::black_box(tab.tree_rows());
             std::hint::black_box(tab.backlinks());
-            std::hint::black_box(tab.recent_sessions());
             std::hint::black_box(tab.bulletin_agents());
         }),
     );

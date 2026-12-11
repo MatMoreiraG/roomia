@@ -1268,16 +1268,27 @@ fn run(
             action: RoomsAction::Rename { name },
         } => {
             human_command()?;
-            let workspace = roomia_core::room_locator::rename(&Room::open(room_path)?, &name)?;
-            println!("Renamed workspace to {}", workspace.display());
+            let outcome = roomia_core::room_locator::rename(&Room::open(room_path)?, &name)?;
+            println!("Renamed workspace to {}", outcome.workspace.display());
+            println!(
+                "Retained worktree records repaired: {}",
+                outcome.repaired_worktrees
+            );
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         Action::Rooms {
             action: RoomsAction::RecoverRename { operation },
         } => {
             human_command()?;
-            let workspace = roomia_core::room_locator::recover_rename(&operation)?;
-            println!("Recovered workspace rename to {}", workspace.display());
+            let outcome = roomia_core::room_locator::recover_rename(&operation)?;
+            println!(
+                "Recovered workspace rename to {}",
+                outcome.workspace.display()
+            );
+            println!(
+                "Retained worktree records repaired: {}",
+                outcome.repaired_worktrees
+            );
         }
         Action::Rooms {
             action: RoomsAction::Prune { confirm },

@@ -5216,6 +5216,87 @@ fn runner_lock_held(file: &File) -> bool {
     false
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn check_rename(room: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Runner {
+        status: Status,
+        pid: u32,
+        birth: Option<u64>,
+    }
+
+    let directory = room.join("jobs");
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        match path.extension().and_then(OsStr::to_str) {
+            Some("run") => {
+                ensure!(
+                    entry.file_type()?.is_file(),
+                    "invalid runner lock {}",
+                    path.display()
+                );
+                ensure!(
+                    !runner_lock_held(&File::open(&path)?),
+                    "rename job {} is still live",
+                    path.display()
+                );
+            }
+            Some("json") => {
+                use crate::room_locator::journal::FileEdit;
+                let runner: Runner = serde_json::from_slice(&FileEdit::read(&path)?)
+                    .with_context(|| format!("reading job record {}", path.display()))?;
+                let id = path
+                    .file_stem()
+                    .and_then(OsStr::to_str)
+                    .context("invalid job record name")?;
+                // A handoff's result is written by a separate app to a path in the room.
+                let live = runner.status == Status::Handoff
+                    || (runner.status.pending()
+                        && runner.pid != 0
+                        && (runner_alive(&directory, id, runner.pid, runner.birth)
+                            || (runner.birth.is_none() && same_process(runner.pid, None))));
+                ensure!(!live, "rename job {id} is still live");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Recovery output should link to the patch at the new room path. The external checkout and
+/// the job's branch keep their original names.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn prepare_rename(
+    location: &crate::room_locator::RoomLocation,
+) -> Result<Vec<crate::room_locator::journal::FileEdit>> {
+    use crate::room_locator::journal::FileEdit;
+
+    let mut edits = Vec::new();
+    for entry in fs::read_dir(location.recorded_room.join("jobs"))? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let before = FileEdit::read(&path)?;
+        let mut record: Value = serde_json::from_slice(&before)?;
+        if let Some(patch) = record.pointer_mut("/work/patch").and_then(|value| {
+            let before = Path::new(value.as_str()?);
+            let after = location.remap_path(before);
+            (after != before).then_some((value, after))
+        }) {
+            *patch.0 = serde_json::to_value(patch.1)?;
+            edits.push(FileEdit::new(
+                location,
+                &path,
+                &before,
+                serde_json::to_vec_pretty(&record)?,
+            )?);
+        }
+    }
+    Ok(edits)
+}
+
 /// Whether the runner of job `id` (records in `jobs_dir`) is alive. On Linux, an observer in another
 /// PID namespace can use `<id>.run` when it cannot verify the runner's PID and birth time.
 pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u64>) -> bool {

@@ -24,5 +24,8 @@ toml_edit = "0.25"
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["fs", "term"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+tempfile.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

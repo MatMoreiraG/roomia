@@ -57,14 +57,14 @@ pub(crate) fn base() -> Result<PathBuf> {
 }
 
 pub(crate) fn base_path() -> Result<PathBuf> {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(home) = test_state::home() {
         return Ok(home.join("roomia"));
     }
     Ok(root()?.join("roomia"))
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_state {
     use std::{cell::RefCell, marker::PhantomData, path::PathBuf, rc::Rc};
 
