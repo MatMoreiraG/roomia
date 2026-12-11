@@ -20,12 +20,21 @@ Read on 2026-12-11. Every quote below comes from a page or file fetched that day
 | Provider | (a) Headless, own account, own machine | (b) Forbidden | (c) Automation / subagents |
 | - | - | - | - |
 | Anthropic Claude Code | Allowed for the unmodified binary with the user's own login; AMBIGUOUS for third-party orchestrators (see 1.4) | Verified: modifying the binary, reselling or intermediating, third-party collection or storage of Claude.ai tokens, routing other users' requests through a plan. UNVERIFIED: account sharing (Consumer Terms not fetched) | Verified: `claude setup-token` for scripts and CI; subagents draw on the same limits; plan limits assume "ordinary, individual usage" |
-| OpenAI Codex CLI | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| Google Antigravity (agy) | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| GitHub Copilot CLI | Software licence allows running it; service terms UNVERIFIED | Licence: no modification and no derivative works. Service rules UNVERIFIED | UNVERIFIED |
-| Cursor CLI | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| Devin | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| OpenCode | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| OpenAI Codex CLI | Allowed: `codex exec` is documented for scripts and CI | Sharing credentials, reselling, circumventing rate limits, running a model-access intermediary without approval. Several accounts per person: no clause found | Allowed: `codex exec` for "scheduled jobs"; access tokens are for "trusted scripts, schedulers, and private CI runners" |
+| Google Antigravity (agy) | Allowed expressly: Section 6 permits "using the Antigravity CLI in headless mode" | Credentials used outside the official runtime, modifying the runtime, raw model proxy, sharing/pooling/reselling entitlements across multiple users. Several accounts per person: no clause found | Allowed expressly: "calling it as a tool or subagent from another harness" |
+| GitHub Copilot CLI | Allowed: `copilot -p` is documented for scripts and CI | One login per person, one free account per person, no reselling, no excessive automated API use. `copilot_internal/user` endpoint UNVERIFIED | Documented for the CLI. Other programs driving it: nothing forbids it in the text read |
+| Cursor CLI | Documented (`agent -p`) but AMBIGUOUS | Renting/lending/selling the service. The AUP bans access "through automated or non-human means" | AMBIGUOUS: AUP line against the documented headless mode |
+| Devin | Allowed: `devin -p` documented "for scripts and CI" | Sharing credentials, resale. Copying the credentials file between your own machines is allowed | Docs support scripts; individual-plan coverage of "Authorized Users" UNVERIFIED |
+| OpenCode | Local CLI is MIT; hosted free models fall under the hosted terms | Third-party benefit, several accounts to circumvent limits, processes running while not logged in | AMBIGUOUS for scheduled jobs on the hosted free models |
+
+Anthropic: second round also read the Consumer Terms and the Usage Policy. Automated access is
+banned "except when you are accessing our Services via an Anthropic API Key or where we otherwise
+explicitly permit it". Account sharing is banned. No cap on accounts per person, only on using
+several to evade detection or bans. They say nothing about a tool storing the user's own token.
+
+Second round, 2026-12-11, with web access: full quotes in
+`provider-terms-openai-google-opencode.md` and `provider-terms-github-cursor-devin-anthropic.md`.
+Sections 2 to 7 below are the first-round text and are superseded by those two files.
 
 ## 1. Anthropic Claude Code
 
@@ -185,6 +194,22 @@ Each row checks a Roomia behaviour against the rules above. References are to th
 | Subagents and parallel jobs on Claude draw on the same plan limits | `crates/roomia-core/agents/leader.md` | Anthropic U: subagents "count toward the same usage limits" | Consistent. Roomia tracks quota |
 
 ## Changes to consider
+
+Added after the second round (2026-12-11):
+
+- `crates/roomia-core/agents/agy.md:10` says only one agy instance is allowed because pooling is
+  prohibited. Section 6 bans sharing, pooling or reselling entitlements across multiple users, not
+  one person running several. The "staff say" basis is not a terms source. Keeping one instance can
+  stay a prudent choice, but the card should not present it as the rule. `crates/NOTES.md:826` is
+  right on headless use and should quote the sentence and the multi-user limit.
+- OpenCode hosted free models: the terms ban several accounts used to circumvent limits and
+  processes that run while not logged in. Routing by free quota and unattended jobs are the risky
+  cases. Ask OpenCode, or keep unattended jobs off the hosted free models.
+- Cursor: the AUP line on "automated or non-human means" conflicts with the documented `agent -p`.
+  Only forum replies reconcile it, and those are not terms.
+- Still UNVERIFIED: the `copilot_internal/user` endpoint, whether DeepSeek's terms attach to
+  OpenCode's free model, Cognition terms for individual plans, and the Anthropic wording on a tool
+  storing the user's own token (found only on code.claude.com).
 
 - Decide whether `roomia account add claude` should keep storing the subscription token. One
   alternative: ask the user to export `CLAUDE_CODE_OAUTH_TOKEN` themselves, or to use the CLI's own
