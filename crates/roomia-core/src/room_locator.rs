@@ -1,5 +1,8 @@
 //! Read-only discovery for enrolled rooms. A changed path is evidence for a repair transaction.
 
+mod path_config;
+pub use path_config::{ConfigEdit, ConfigRebase, prepare_config_rebase};
+
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -39,6 +42,23 @@ pub struct RoomLocation {
 impl RoomLocation {
     pub fn moved(&self) -> bool {
         self.room != self.recorded_room || self.workspace != self.recorded_workspace
+    }
+
+    pub(crate) fn remap_path(&self, path: &Path) -> PathBuf {
+        let mut roots = [
+            (&self.recorded_room, &self.room),
+            (&self.recorded_workspace, &self.workspace),
+        ];
+        // The nested locator takes precedence, including when only its enclosing directory moved.
+        if self.recorded_workspace.starts_with(&self.recorded_room) {
+            roots.swap(0, 1);
+        }
+        for (old, new) in roots {
+            if let Ok(relative) = path.strip_prefix(old) {
+                return new.join(relative);
+            }
+        }
+        path.to_owned()
     }
 }
 

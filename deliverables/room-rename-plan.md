@@ -108,4 +108,17 @@ Job 2 adds read-only core discovery in `room_locator.rs`. It verifies the room m
 
 The serial root workspace run passed with 1,173 passed and 4 ignored. `cargo clippy --offline --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` passed. The checkout Git index is read-only, so `deliverables/room-rename-job-2.mbox` carries the Job 2 commit.
 
-Job 3 is next. Journaled writes, config rebasing, store repair and app/CLI wiring are still pending. Native provider resume remains unverified for the reasons in the provider table.
+Native provider resume remains unverified for the reasons in the provider table.
+
+## Job 3 status
+
+`room_locator::prepare_config_rebase` uses verified discovery to prepare `room.toml` and `routing.toml` edits for an observed move. It returns the existing and proposed text for each changed file. Workspace paths must resolve to the verified workspace. Routing account paths inside the move follow their directory, and relative paths outside the move keep their old target. The planner preserves comments and validates routing with `Settings::parse_at`. It refuses moved routing targets reached through symlinks when the account's original target cannot be proved. Planning leaves both config files and the binding untouched.
+
+A disposable process renamed an enrolled project, reused the old name, and called `prepare_config_rebase`. Applying its output in that fixture let `Room::open` and `Settings::load` resolve the renamed paths. `cargo fmt -p roomia-core` and `cargo clippy --offline -p roomia-core --all-targets -- -D warnings` passed. The serial `cargo test --offline -p roomia-core` run passed with 875 passed, 0 failed, and 4 ignored.
+
+### Left in Job 3
+
+- Persist versioned intent and per-room and per-workspace operation markers, sync their parent directories, and take the transaction gate, stable workspace lease, and ordered room guards. Acceptance requires safe deferral on contention and an error that identifies a missing or corrupt journal while keeping writes fenced.
+- Handle managed and externally observed moves through the same journal. Acceptance requires atomic no-replace, a recorded intermediate name for case-only moves where needed, verified rollback before publication, and forward recovery for external moves.
+- Consume the config preimages under verified directory handles. Acceptance requires rejecting a third value, accepting an already-applied value, checking Git's exclusion of `room-id`, and replaying after interruption between either config edit and its journal checkpoint.
+- Stage all locator generations and publish them at the committed journal phase. Acceptance requires crash replay at every phase and gating reads and writes so no observer sees a partly published shared workspace move.
