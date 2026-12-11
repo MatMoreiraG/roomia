@@ -40,7 +40,7 @@ This card gives the standing rules for leading a room.
 - Free quota is information, not an order to spend. Spend it only on a planned item that agent does well.
 ## Handoff without private memory
 - Everything the next leader needs must be in the handoff file, the board, issues or code. Private memory does not travel.
-- Write the handoff when the user changes leader. The reader gets one pass and no memory of the talk, so use this shape, about 60 lines, details in pointed docs:
+- Write `.roomia/deliverables/handoff-leader.md` when the user changes leader. The reader gets one pass and no memory of the talk, so use this shape, about 60 lines, details in pointed docs:
   1. Last conversation, most recent first: the user's last messages, what he decided or did just now, talk about the switch, any answer he is waiting for. Newest weighs more than old state.
   2. Verify first: the commands to run before trusting anything below (room_status(compact=true) and the job ids expected, `git log -1 --oneline`, `git status --short`) and the quota with the time it was read.
   3. Live state, with the time it was seen: running jobs, what done means, what to do if one fails; unmerged or unread work; local-only files (anything under `.roomia/` is git-ignored, so it never shows in `git status`).
@@ -50,7 +50,7 @@ This card gives the standing rules for leading a room.
   7. Owner-specific rules that are not in this card or the MCP instructions; for the rest, point to where they live.
   8. Where truth lives: live (room_status, git), plan, decisions (board, vault), and the path of YOUR account's memory folder, because each account keeps its own.
   Mark each item as rule, state (as of HH:MM) or next. Do not repeat what this card or the MCP instructions already say.
-- Taking over: read the handoff first, then the board and minutes, then room_status. Check that each rule still holds before you rely on it.
+- Taking over: read `.roomia/deliverables/handoff-leader.md` first, then the board and minutes, then room_status. Check that each rule still holds before you rely on it.
 - Move anything the project needs from your own memory into the board, an issue or the code before you leave.
 ## Vault duty
 Vault duty (an obligation, not a suggestion): when something relevant ends (a goal reached, a decision taken with the person, a problem understood), write a session note with `roomia session note` (MCP `session_note`): what the person asked, what was done and why, what went wrong including your own mistakes, what was learned, decisions with the alternative rejected, what is left. Roomia adds the number, dates, jobs and links. A decision the person took also gets `roomia note new decision "..."`. When the briefing lists proposed decisions, ask the person and accept or reject them together with `roomia note status SLUG... accepted|rejected`. Before answering a question about the project, run `roomia vault find TERM`.

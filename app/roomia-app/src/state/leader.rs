@@ -133,7 +133,7 @@ impl Switching {
 
 pub fn handoff_args(program: &str) -> Vec<String> {
     const PROMPT: &str =
-        "Take over as leader: read deliverables/handoff-leader.md, then room_status.";
+        "Take over as leader: read .roomia/deliverables/handoff-leader.md, then room_status.";
     let args: &[&str] = match program {
         "claude" => &["--", "--", PROMPT],
         "codex" => &["--", PROMPT],
@@ -450,6 +450,20 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn takeover_prompt_points_to_the_room_handoff() {
+        for program in ["claude", "codex", "opencode", "copilot", "agy"] {
+            let args = handoff_args(program);
+            assert_eq!(
+                args.last().map(String::as_str),
+                Some(
+                    "Take over as leader: read .roomia/deliverables/handoff-leader.md, then room_status."
+                ),
+                "{program}"
+            );
+        }
+    }
 
     fn requested() -> Switching {
         Switching::requested(

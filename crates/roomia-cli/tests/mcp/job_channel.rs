@@ -155,7 +155,7 @@ fn sends_one_handoff_notice_for_each_leader_switch_request() -> Result<()> {
                 "params": {"content": format!(
                     "Leader switch requested: {account} will take over. Before the handoff: read every \
                      finished job result you have not read and dismiss each finished job (job_dismiss). \
-                     Then write the handoff to deliverables/handoff-leader.md following the template in leader.md 'Handoff without private memory', \
+                     Then write the handoff to .roomia/deliverables/handoff-leader.md following the template in leader.md 'Handoff without private memory', \
                      and call handoff_done. Do not start new jobs."
                 )},
             })

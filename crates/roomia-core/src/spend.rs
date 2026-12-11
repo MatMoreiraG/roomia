@@ -9,6 +9,8 @@
 //! `$XDG_CACHE_HOME/roomia/spend-without-job.jsonl` (one JSON line each, never twice).
 
 use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -25,8 +27,8 @@ pub const MIN_POINTS: f32 = 2.0;
 const SLACK: TimeDelta = TimeDelta::minutes(2);
 /// The briefing shows entries whose rise ended this recently.
 pub const SHOW_HOURS: i64 = 24;
-/// Entries shown on the briefing line; the rest are counted.
-const SHOW_MAX: usize = 3;
+/// Entries shown in detail in the briefing and queued for the inbox.
+pub const SHOW_MAX: usize = 3;
 const KEEP: usize = 500;
 
 /// When something that may spend an account ran: a job (by agent, account and the accounts its
@@ -210,35 +212,37 @@ pub fn record(path: &Path, found: &[Unexplained]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The kept entries of `accounts` whose rise ended in the last [`SHOW_HOURS`]: the ones the
-/// briefing warns about and the room's event log records.
+/// The kept entries of `accounts` whose rise ended in the last [`SHOW_HOURS`], newest first.
 pub fn recent<'a>(
     entries: &'a [Unexplained],
     accounts: &[String],
     now: DateTime<Utc>,
 ) -> Vec<&'a Unexplained> {
-    entries
+    let mut recent: Vec<_> = entries
         .iter()
         .filter(|entry| accounts.contains(&entry.account))
         .filter(|entry| entry.to <= now && now - entry.to <= TimeDelta::hours(SHOW_HOURS))
-        .collect()
+        .collect();
+    recent.sort_by_key(|entry| Reverse(entry.to));
+    recent
 }
 
-/// One briefing line for the kept entries of `accounts` whose rise ended in the last
-/// [`SHOW_HOURS`], newest first; `None` when there are none. `show` turns an id into its name.
-pub fn briefing_line(
-    entries: &[Unexplained],
-    accounts: &[String],
-    show: impl Fn(&str) -> String,
-    now: DateTime<Utc>,
-) -> Option<String> {
-    let mut recent = recent(entries, accounts, now);
+/// One briefing line with totals per account and details for the newest rises.
+/// Takes the newest-first entries from [`recent`]. `show` turns an id into its name.
+pub fn briefing_line(recent: &[&Unexplained], show: impl Fn(&str) -> String) -> Option<String> {
     if recent.is_empty() {
         return None;
     }
-    recent.sort_by_key(|entry| std::cmp::Reverse(entry.to));
+    let mut counts = BTreeMap::new();
+    for entry in recent {
+        *counts.entry(entry.account.as_str()).or_insert(0) += 1;
+    }
+    let accounts: Vec<_> = counts
+        .into_iter()
+        .map(|(account, count)| format!("{} ×{count}", show(account)))
+        .collect();
     let time = |at: DateTime<Utc>| at.with_timezone(&Local).format("%H:%M").to_string();
-    let mut parts: Vec<_> = recent
+    let details: Vec<_> = recent
         .iter()
         .take(SHOW_MAX)
         .map(|entry| {
@@ -252,12 +256,10 @@ pub fn briefing_line(
             )
         })
         .collect();
-    if recent.len() > SHOW_MAX {
-        parts.push(format!("{} more", recent.len() - SHOW_MAX));
-    }
     Some(format!(
-        "Warning: spend without job: {}. No Roomia job ran then; a direct agent CLI? Use `call_agent`.",
-        parts.join(", ")
+        "Warning: spend without job: {} (latest: {}). No Roomia job ran then; a direct agent CLI? Use `call_agent`.",
+        accounts.join(", "),
+        details.join(", ")
     ))
 }
 
@@ -343,20 +345,43 @@ mod tests {
         record(&path, &found).unwrap();
         let kept = load(&path);
         assert_eq!(kept, found);
-        let line = briefing_line(&kept, &["codex2".into()], |id| format!("{id}!"), at(60)).unwrap();
+        let accounts = ["codex2".into()];
+        let line = briefing_line(&recent(&kept, &accounts, at(60)), |id| format!("{id}!")).unwrap();
         assert!(
-            line.starts_with("Warning: spend without job: codex2! 5 h +6% "),
+            line.starts_with("Warning: spend without job: codex2! ×1 (latest: codex2! 5 h +6% "),
             "{line}"
         );
-        // Another room's accounts, or an old entry, give no line.
-        assert_eq!(
-            briefing_line(&kept, &["claude".into()], str::to_owned, at(60)),
-            None
-        );
+        assert!(recent(&kept, &["claude".into()], at(60)).is_empty());
         let later = at(60) + TimeDelta::hours(SHOW_HOURS + 1);
-        assert_eq!(
-            briefing_line(&kept, &["codex2".into()], str::to_owned, later),
-            None
-        );
+        assert!(recent(&kept, &accounts, later).is_empty());
+        assert_eq!(briefing_line(&[], str::to_owned), None);
+    }
+
+    #[test]
+    fn counts_accounts_even_when_their_details_are_too_old_to_show() {
+        let entry = |account: &str, minute, after| Unexplained {
+            account: account.into(),
+            window: "5 h".into(),
+            from: at(minute - 1),
+            to: at(minute),
+            before: 10.0,
+            after,
+        };
+        let kept = [
+            entry("codex", 4, 16.0),
+            entry("claude", 1, 12.0),
+            entry("codex", 2, 14.0),
+            entry("codex", 3, 15.0),
+            entry("other", 5, 20.0),
+            entry("claude", -1500, 19.0),
+            entry("claude", 61, 19.0),
+        ];
+        let accounts = ["claude".into(), "codex".into()];
+        let line = briefing_line(&recent(&kept, &accounts, at(60)), str::to_owned).unwrap();
+        assert!(line.contains("claude ×1, codex ×3 (latest: "), "{line}");
+        assert_eq!(line.matches("5 h").count(), 3, "{line}");
+        assert!(line.find("+6%") < line.find("+5%"), "{line}");
+        assert!(line.find("+5%") < line.find("+4%"), "{line}");
+        assert!(!line.contains("+2%"), "{line}");
     }
 }

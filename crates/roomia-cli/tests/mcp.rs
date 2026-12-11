@@ -2467,7 +2467,8 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "If the user prefers",
             "Never read or copy any CLI's stored credentials (agy, codex, claude).",
             "if asked whether it is current, report and offer",
-            "read the handoff, verify its state",
+            "Write .roomia/deliverables/handoff-leader.md when the user changes leader",
+            "read .roomia/deliverables/handoff-leader.md, verify its state",
             "gemini_handoff",
             "verbatim",
             "report unread finishes together.",
@@ -2980,14 +2981,44 @@ fn briefing_warns_about_spend_without_job() -> Result<()> {
         .find(|line| line.contains("spend without job"))
         .unwrap_or_else(|| panic!("{text}"));
     assert!(
-        line.starts_with("Warning: spend without job: codex "),
+        line.starts_with("Warning: spend without job: codex ×1 (latest: "),
         "{line}"
     );
     assert!(line.contains("+8%"), "{line}");
     // Kept once, however often the briefing runs.
     briefing()?;
-    let kept = fs::read_to_string(cache.join("spend-without-job.jsonl"))?;
+    let path = cache.join("spend-without-job.jsonl");
+    let kept = fs::read_to_string(&path)?;
     assert_eq!(kept.lines().count(), 1, "{kept}");
+
+    // A backlog of older rises counts toward the summary, with only the newest queued.
+    let rise: roomia_core::spend::Unexplained = serde_json::from_str(kept.trim())?;
+    let mut entries = vec![rise.clone()];
+    for minutes in (1..=200).rev() {
+        entries.push(roomia_core::spend::Unexplained {
+            from: rise.from - Duration::minutes(minutes),
+            to: rise.to - Duration::minutes(minutes),
+            after: rise.before + 3.0,
+            ..rise.clone()
+        });
+    }
+    let content = entries
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    fs::write(&path, content.join("\n"))?;
+    let text = briefing()?;
+    let warnings: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("spend without job"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    assert!(warnings[0].contains("codex ×201"), "{text}");
+    assert_eq!(warnings[0].matches("+3%").count(), 2, "{text}");
+    briefing()?;
+    let events = roomia_core::events::load(room.path());
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(fs::read_to_string(path)?.lines().count(), 201);
     Ok(())
 }
 

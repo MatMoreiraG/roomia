@@ -175,14 +175,14 @@ fn spend_line(room: &Room, watched: &[Watched], now: chrono::DateTime<Utc>) -> O
         .collect();
     let names = Names::load();
     let kept = spend::load(&spend::path(&home));
-    // Each warning also reaches the leader's inbox once, through the room's event log.
+    let recent = spend::recent(&kept, &ids, now);
+    // Queue only the newest rises, in chronological order for the inbox.
+    let newest: Vec<_> = recent.iter().take(spend::SHOW_MAX).rev().copied().collect();
     let _ = events::append(
         room.path(),
-        events::spend(&spend::recent(&kept, &ids, now), |id| {
-            names.show(id).to_owned()
-        }),
+        events::spend(&newest, |id| names.show(id).to_owned()),
     );
-    spend::briefing_line(&kept, &ids, |id| names.show(id).to_owned(), now)
+    spend::briefing_line(&recent, |id| names.show(id).to_owned())
 }
 
 fn is_free_plan(quota: &quota::Quota, adapter: &str) -> bool {

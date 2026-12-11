@@ -4,7 +4,7 @@
 //! `seq` one above the last. A job adds one event when it ends unread (finished, blocked,
 //! failed, stopped at a limit with the leader's ask in `text`, a finished or expired handoff)
 //! or when the leader cancels it, and the briefing adds
-//! one for each spend without job it warns about. An event's `key` (a job's id and finish time,
+//! events for up to its three newest spend-without-job rises. An event's `key` (a job's id and finish time,
 //! or a spend rise) is never logged twice, so a retried merge that ends again adds a new event.
 //!
 //! `leader-inbox.json` keeps the last `seq` delivered to the leader. It moves only forward, and
@@ -215,7 +215,7 @@ pub fn first_line(text: &str, max: usize) -> String {
     clipped
 }
 
-/// One event per spend-without-job warning of the briefing.
+/// One event per spend rise selected by the briefing.
 pub fn spend(entries: &[&crate::spend::Unexplained], show: impl Fn(&str) -> String) -> Vec<Event> {
     entries
         .iter()
