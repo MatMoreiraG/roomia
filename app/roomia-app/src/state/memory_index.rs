@@ -4,7 +4,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    memory::{BulletinEntry, BulletinFilter, GraphFacts, RecentSessions, link_target, md_stem},
+    memory::{BulletinEntry, BulletinFilter, GraphFacts, link_target, md_stem},
     note_tree::{Row, TreeNode},
 };
 
@@ -56,7 +56,6 @@ pub struct Derived {
     pub tree: Memo<SearchKey, Arc<Vec<TreeNode>>>,
     /// The flattened tree: the search key and the open folders' revision.
     pub rows: Memo<(SearchKey, u64), Arc<Vec<Row>>>,
-    pub recent: Memo<u64, Arc<RecentSessions>>,
     pub all_entries: Memo<u64, Arc<Vec<BulletinEntry>>>,
     pub entries: Memo<(u64, BulletinFilter), Arc<Vec<BulletinEntry>>>,
     pub agents: Memo<u64, Arc<Vec<String>>>,

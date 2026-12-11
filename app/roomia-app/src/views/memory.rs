@@ -17,8 +17,8 @@ use super::{
 use crate::state::line_input::{edit_chars, typed};
 use crate::{
     state::memory::{
-        self, BodyRequest, BodyView, BulletinEntry, MemoryNote, MemoryView, OutcomeTone,
-        RecentSessions, is_proposed, is_unverified, note_title, outcome_tone, resolve_link,
+        self, BodyRequest, BodyView, MemoryNote, MemoryView, OutcomeTone, is_proposed,
+        is_unverified, note_title, outcome_tone, resolve_link,
     },
     state::memory_index::Backlinks,
     state::note_blocks::{Block, Span},
@@ -112,8 +112,6 @@ impl RoomiaApp {
             });
 
         let search_box = self.memory_search(search, cx);
-        let recent = self.memory.recent_sessions();
-        let recent_view = (!recent.is_empty()).then(|| self.memory_recent_sessions(&recent, cx));
         let tree_view = list_open.then(|| self.memory_tree_view(cx));
         let center = if let Some(graph_view) = graph_view {
             graph_view
@@ -140,7 +138,6 @@ impl RoomiaApp {
                         .border_r_1()
                         .border_color(hsla(c.line))
                         .child(search_box)
-                        .when_some(recent_view, |el, panel| el.child(panel))
                         .child(tree_view),
                 )
             })
@@ -241,126 +238,6 @@ impl RoomiaApp {
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.memory_input_key(event, cx);
-            }))
-            .into_any_element()
-    }
-
-    fn memory_recent_sessions(
-        &self,
-        recent: &RecentSessions,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let selected_path = self.memory.selected_path();
-        let mut items: Vec<AnyElement> = Vec::new();
-        if let Some(leader) = &recent.leader {
-            items.push(self.recent_session_row(
-                "memory-recent-leader",
-                0,
-                leader,
-                c.accent,
-                selected_path == Some(leader.path.as_str()),
-                cx,
-            ));
-        }
-        for (i, job) in recent.jobs.iter().enumerate() {
-            let dot = outcome_color(outcome_tone(&job.outcome), &theme);
-            items.push(self.recent_session_row(
-                "memory-recent-job",
-                i as u64,
-                job,
-                dot,
-                selected_path == Some(job.path.as_str()),
-                cx,
-            ));
-        }
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .border_b_1()
-            .border_color(hsla(c.line))
-            .pb(px(s.small))
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(s.pad_small))
-                    .py(px(s.tiny))
-                    .text_size(px(s.text_small))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.muted))
-                    .child("Recent sessions"),
-            )
-            .child(
-                div()
-                    .id("memory-recent-sessions")
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(items),
-            )
-            .into_any_element()
-    }
-
-    fn recent_session_row(
-        &self,
-        id_prefix: &'static str,
-        id_index: u64,
-        entry: &BulletinEntry,
-        dot_color: Color,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let path = entry.path.clone();
-        let label = if entry.summary.is_empty() {
-            Path::new(&entry.path)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or(&entry.path)
-                .to_owned()
-        } else {
-            entry.summary.clone()
-        };
-        div()
-            .id(ElementId::NamedInteger(id_prefix.into(), id_index))
-            .h(px(s.row_height))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(s.small))
-            .px(px(s.pad_small))
-            .rounded(px(theme.radii.row))
-            .cursor_pointer()
-            .text_size(px(s.text_small))
-            .text_color(hsla(if selected { c.text } else { c.faint }))
-            .when(selected, |el| el.bg(hsla(c.raised)))
-            .when(!selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(s.status_dot))
-                    .rounded_full()
-                    .bg(hsla(dot_color)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(label),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.memory.open_link(&path);
-                this.memory_input = super::MemoryInput::None;
-                cx.notify();
             }))
             .into_any_element()
     }
@@ -1595,7 +1472,7 @@ fn linked_body(
     div()
         .w_full()
         .min_w_0()
-        .max_w(px(body_size * 42.0))
+        .max_w(px(body_size * 64.0))
         .flex_none()
         .flex()
         .flex_col()
