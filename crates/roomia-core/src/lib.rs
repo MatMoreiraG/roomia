@@ -32,6 +32,7 @@ pub mod quota;
 pub mod registry;
 pub mod roles;
 pub mod room;
+mod room_identity;
 pub mod route;
 pub mod scaffold;
 pub mod settings;
