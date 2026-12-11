@@ -113,7 +113,7 @@ const RETIRED: [&str; 7] = [
     "dropped",
 ];
 const INDEX_NOTE: &str = "---\nwriter: roomia\n---\n# Vault\n\nRoomia keeps this page up to date. \
-                          Notes live in knowledge/, decisions/ and open/; your own go in user/.\n";
+                          Notes live in concepts/, decisions/ and problems/; your own go in user/.\n";
 const GITIGNORE: &str = ".drafts/\n";
 
 /// A vault and the project its notes talk about.
