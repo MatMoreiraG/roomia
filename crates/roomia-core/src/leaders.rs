@@ -26,11 +26,12 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::state;
+use crate::{registry::RoomPaths, state};
 
 mod history;
 pub use history::{
-    LastSession, last_session, remember_exit, remember_start, saved_rooms, sessions_for,
+    LastSession, last_session, last_session_located, remember_exit, remember_start, saved_rooms,
+    saved_rooms_located, sessions_for,
 };
 
 /// The environment variable that carries a leader run's id into its CLI.
@@ -160,14 +161,34 @@ pub fn all_in(dir: &Path) -> Vec<Found> {
 /// The leaders of each room whose process still runs (verified or not), oldest first. Reads
 /// only; stale records are left out, not removed.
 pub fn running_in(dir: &Path) -> BTreeMap<PathBuf, Vec<Found>> {
+    running(dir, None)
+}
+
+/// Running leaders indexed by verified current rooms, with their launch folders resolved.
+pub fn running_located(dir: &Path, paths: &RoomPaths) -> BTreeMap<PathBuf, Vec<Found>> {
+    running(dir, Some(paths))
+}
+
+fn running(dir: &Path, paths: Option<&RoomPaths>) -> BTreeMap<PathBuf, Vec<Found>> {
     let mut rooms: BTreeMap<PathBuf, Vec<Found>> = BTreeMap::new();
-    for found in all_in(dir) {
-        if found.liveness != Liveness::Gone {
-            rooms
-                .entry(found.record.room.clone())
-                .or_default()
-                .push(found);
+    for mut found in all_in(dir)
+        .into_iter()
+        .filter(|found| found.liveness != Liveness::Gone)
+    {
+        if let Some(paths) = paths {
+            match paths.saved(&found.record.room) {
+                Ok(Some(location)) => {
+                    found.record.workspace = location.remap_path(&found.record.workspace);
+                    found.record.room = location.room;
+                }
+                Ok(None) => found.record.room = canonical(&found.record.room),
+                Err(_) => continue,
+            }
         }
+        rooms
+            .entry(found.record.room.clone())
+            .or_default()
+            .push(found);
     }
     rooms
 }

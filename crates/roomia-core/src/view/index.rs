@@ -69,12 +69,34 @@ impl RoomsIndex {
         Self::read_filtered(dir, leaders_dir, false)
     }
 
+    /// Read the room list for a caller that follows verified renames, including cold external moves.
+    pub fn read_located(include_temporary: bool, paths: &registry::RoomPaths) -> Result<Self> {
+        Self::read_rooms(
+            &registry::directory()?,
+            &leaders::directory()?,
+            include_temporary,
+            Some(paths),
+        )
+    }
+
     pub(crate) fn read_filtered(
         dir: &Path,
         leaders_dir: &Path,
         include_temporary: bool,
     ) -> Result<Self> {
-        let mut running = leaders::running_in(leaders_dir);
+        Self::read_rooms(dir, leaders_dir, include_temporary, None)
+    }
+
+    fn read_rooms(
+        dir: &Path,
+        leaders_dir: &Path,
+        include_temporary: bool,
+        paths: Option<&registry::RoomPaths>,
+    ) -> Result<Self> {
+        let mut running = match paths {
+            Some(paths) => leaders::running_located(leaders_dir, paths),
+            None => leaders::running_in(leaders_dir),
+        };
         let mut leaders_of = |room: &Path| -> Vec<RunningLeader> {
             let canonical = room.canonicalize().unwrap_or_else(|_| room.to_owned());
             running
@@ -85,17 +107,28 @@ impl RoomsIndex {
                 .map(RunningLeader::of)
                 .collect()
         };
-        let mut rooms: Vec<_> = registry::entries(dir)
-            .filter_map(|entry| {
+        let mut rooms: Vec<_> = registry::keyed_entries(dir)
+            .filter_map(|(key, mut entry)| {
+                let location = paths.map_or(Ok(None), |paths| paths.entry(&entry.room, &key));
+                let recorded_temporary = entry.is_temporary(dir);
+                if let Ok(Some(location)) = &location {
+                    entry.room.clone_from(&location.room);
+                }
+                let temporary = recorded_temporary || entry.is_temporary(dir);
                 let leaders = leaders_of(&entry.room);
-                let temporary = entry.is_temporary(dir);
                 if temporary && !include_temporary {
                     return None;
                 }
-                let project = project(&entry.room);
+                let project = match location {
+                    Ok(Some(location)) => Room::open_located(&location)
+                        .ok()
+                        .map(|room| super::project_name(&room.workspace())),
+                    Ok(None) => project(&entry.room),
+                    Err(_) => None,
+                };
                 let mut live_jobs = 0;
                 let mut chairs_busy = 0;
-                for (id, process) in entry.jobs {
+                for (id, process) in entry.jobs.into_iter().filter(|_| project.is_some()) {
                     if process.alive(&entry.room, &id) {
                         live_jobs += 1;
                         if let Some(agent) = entry.seated.get(&id)
@@ -136,6 +169,20 @@ impl RoomsIndex {
             });
         }
         rooms.sort_by(|left, right| left.room.cmp(&right.room));
+        if paths.is_some() {
+            rooms.dedup_by(|later, earlier| {
+                if later.room != earlier.room {
+                    return false;
+                }
+                if later.exists && (!earlier.exists || later.last_event > earlier.last_event) {
+                    later.leaders.append(&mut earlier.leaders);
+                    std::mem::swap(earlier, later);
+                } else {
+                    earlier.leaders.append(&mut later.leaders);
+                }
+                true
+            });
+        }
         Ok(Self { rooms })
     }
 }

@@ -17,6 +17,7 @@ use std::{
 use roomia_core::leaders::{
     self, Activity, Ended, Grace, LeftoverProcess, Liveness, Record, TakeOver,
 };
+use roomia_core::registry::RoomPaths;
 
 /// A leader of the room that runs outside this window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,12 +78,24 @@ impl ExistingLeader {
 
 /// The running leaders of `room` recorded in `dir`, leaving out the processes in `own` (the
 /// leaders this window started and everything under them). Reads only.
-pub fn read(dir: &Path, room: &Path, own: &BTreeSet<u32>) -> Vec<ExistingLeader> {
-    leaders::running_for(dir, room)
+pub fn read(
+    dir: &Path,
+    room: &Path,
+    own: &BTreeSet<u32>,
+    paths: &RoomPaths,
+) -> Vec<ExistingLeader> {
+    running(dir, room, paths)
         .into_iter()
         .filter(|found| !own.contains(&found.record.pid) && !own.contains(&found.record.wrapper))
         .map(ExistingLeader::of)
         .collect()
+}
+
+pub fn running(dir: &Path, room: &Path, paths: &RoomPaths) -> Vec<leaders::Found> {
+    let room = room.canonicalize().unwrap_or_else(|_| room.to_owned());
+    leaders::running_located(dir, paths)
+        .remove(&room)
+        .unwrap_or_default()
 }
 
 /// Every process in the sessions of this window's leader terminals (`leaders` are their shells).
@@ -224,7 +237,7 @@ mod tests {
         rec.session = None;
         leaders::write(&records, &rec).unwrap();
 
-        let found = read(&records, &room, &BTreeSet::new());
+        let found = read(&records, &room, &BTreeSet::new(), &RoomPaths::read());
         assert_eq!(found.len(), 1);
         let other = &found[0];
         assert_eq!(other.verified, Ok(()));
@@ -233,10 +246,18 @@ mod tests {
         assert_eq!(other.folder(Path::new("/nowhere")), dir.path());
 
         // The same leader started in this window is not "another" one.
-        assert!(read(&records, &room, &BTreeSet::from([child.id()])).is_empty());
+        assert!(
+            read(
+                &records,
+                &room,
+                &BTreeSet::from([child.id()]),
+                &RoomPaths::read()
+            )
+            .is_empty()
+        );
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(read(&records, &room, &BTreeSet::new()).is_empty());
+        assert!(read(&records, &room, &BTreeSet::new(), &RoomPaths::read()).is_empty());
     }
 
     #[test]
@@ -266,7 +287,7 @@ mod tests {
         let rec = record(&room, &workspace, child.id(), &run, "claude");
         let records = dir.path().join("leaders");
         leaders::write(&records, &rec).unwrap();
-        let other = read(&records, &room, &BTreeSet::new()).remove(0);
+        let other = read(&records, &room, &BTreeSet::new(), &RoomPaths::read()).remove(0);
         assert_eq!(other.resume_blocked(), None);
         assert!(matches!(
             activity(&other.record, Duration::from_millis(800)),

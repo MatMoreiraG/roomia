@@ -449,43 +449,57 @@ impl RoomiaApp {
         let started = chrono::Utc::now();
         cx.spawn(async move |this, cx| {
             let mut startup = true;
+            let mut pane_ids = HashMap::new();
             loop {
-                let Ok(show_temporary) =
-                    this.read_with(cx, |app, _| app.settings.sidebar.show_temporary)
-                else {
+                let Ok((show_temporary, pane_rooms)) = this.read_with(cx, |app, _| {
+                    (
+                        app.settings.sidebar.show_temporary,
+                        app.pane_room_paths()
+                            .map(Path::to_owned)
+                            .collect::<Vec<_>>(),
+                    )
+                }) else {
                     break;
                 };
-                let (entries, took) = cx
+                let (entries, took, moved, ids) = cx
                     .background_executor()
                     .spawn(async move {
-                        let (mut entries, took) = read::rooms(show_temporary || startup);
+                        let paths = roomia_core::registry::RoomPaths::read();
+                        let (mut entries, took) =
+                            read::rooms_with_paths(show_temporary || startup, &paths);
                         if startup && let Ok(entries) = &mut entries {
                             let mut saved = leaders::directory()
-                                .map(|dir| leaders::saved_rooms(&dir))
+                                .map(|dir| leaders::saved_rooms_located(&dir, &paths))
                                 .unwrap_or_default();
                             for entry in entries.iter() {
                                 saved.remove(&entry.room);
                                 if entry.exists && entry.leaders.is_empty() {
-                                    leader::clear_stale_switch(&entry.room, started);
+                                    leader::clear_stale_switch(&entry.room, started, &paths);
                                 }
                             }
                             for room in saved {
-                                leader::clear_stale_switch(&room, started);
+                                leader::clear_stale_switch(&room, started, &paths);
                             }
                             if !show_temporary {
                                 entries.retain(|entry| !entry.temporary);
                             }
                         }
-                        (entries, took)
+                        let moved = crate::state::panes::resolve_open_rooms(
+                            &pane_rooms,
+                            &paths,
+                            &mut pane_ids,
+                        );
+                        (entries, took, moved, pane_ids)
                     })
                     .await;
+                pane_ids = ids;
                 startup &= entries.is_err();
                 let alive = this.update(cx, |app, cx| {
                     app.index_took = Some(took);
                     let first = !app.shell.index_loaded();
-                    if app.shell.set_entries(entries) || first {
+                    if app.shell.set_entries(entries) || first || !moved.is_empty() {
                         if app.shell.index_error().is_none() {
-                            app.sync_pane_rooms(cx);
+                            app.sync_pane_rooms(&moved, cx);
                         }
                         cx.notify();
                     }

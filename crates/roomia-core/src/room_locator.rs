@@ -97,8 +97,6 @@ impl RoomLocation {
 /// path still exists. Automatic discovery checks the recorded paths first and then searches
 /// immediate siblings, including the recorded room subpath inside a moved workspace.
 pub fn locate(id: &RoomId, candidates: Candidates<'_>) -> Result<RoomLocation> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    check_pending(id)?;
     locate_in(&registry::identity_directory()?, id, candidates)
 }
 
@@ -110,7 +108,13 @@ pub(crate) fn check_pending(id: &RoomId) -> Result<()> {
     Ok(())
 }
 
-fn locate_in(dir: &Path, id: &RoomId, candidates: Candidates<'_>) -> Result<RoomLocation> {
+pub(crate) fn locate_in(
+    dir: &Path,
+    id: &RoomId,
+    candidates: Candidates<'_>,
+) -> Result<RoomLocation> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    journal::check_pending(dir, id)?;
     let binding =
         Binding::read(dir, id)?.with_context(|| format!("room {id} is not registered"))?;
     let workspace = match candidates.workspace {

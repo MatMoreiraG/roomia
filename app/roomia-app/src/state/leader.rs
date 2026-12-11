@@ -23,6 +23,7 @@ use roomia_core::{
     accounts::LEAD_SERVICES,
     leader_switch,
     leaders::{self, Grace},
+    registry::RoomPaths,
     room::Room,
 };
 
@@ -149,7 +150,7 @@ pub fn handoff_args(program: &str) -> Vec<String> {
 pub fn end_for_switch(room: &Path, pid: u32, hangup: Duration) -> Result<(), String> {
     let own = super::existing::own_processes(&[pid]);
     if let Ok(dir) = leaders::directory()
-        && let Some(found) = leaders::running_for(&dir, room)
+        && let Some(found) = super::existing::running(&dir, room, &RoomPaths::read())
             .into_iter()
             .find(|found| own.contains(&found.record.pid))
     {
@@ -170,12 +171,12 @@ pub fn end_for_switch(room: &Path, pid: u32, hangup: Duration) -> Result<(), Str
     }
 }
 
-pub fn clear_stale_switch(path: &Path, started: chrono::DateTime<chrono::Utc>) {
+pub fn clear_stale_switch(path: &Path, started: chrono::DateTime<chrono::Utc>, paths: &RoomPaths) {
     if let Ok(room) = Room::open(path)
         && let Some(request) = leader_switch::pending(&room)
         && request.requested_at < started
         && let Ok(dir) = leaders::directory()
-        && leaders::running_for(&dir, room.path()).is_empty()
+        && super::existing::running(&dir, room.path(), paths).is_empty()
         && let Err(error) = leader_switch::cancel_if_current(&room, &request.id)
     {
         eprintln!("Could not clear a stale leader switch: {error:#}");
@@ -427,7 +428,7 @@ pub fn end_room_session(
 
     let dir = leaders::directory()
         .map_err(|error| format!("Could not find leader records: {error:#}"))?;
-    if let Some(other) = leaders::running_for(&dir, room).first() {
+    if let Some(other) = super::existing::running(&dir, room, &RoomPaths::read()).first() {
         leaders::end(
             &other.record,
             Grace {

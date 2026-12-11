@@ -303,11 +303,19 @@ impl RoomiaApp {
         self.select_pane_room(room, Tab::from_setting(&self.settings.startup.tab), cx);
     }
 
-    pub(super) fn sync_pane_rooms(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pane_room_paths(&self) -> impl Iterator<Item = &Path> {
+        self.center.layout.iter().flat_map(Layout::room_paths)
+    }
+
+    pub(super) fn sync_pane_rooms(
+        &mut self,
+        moved: &HashMap<PathBuf, Option<PathBuf>>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.center.prefer_saved_focus {
             self.select_wanted(cx);
         }
-        self.retain_pane_rooms(cx);
+        self.retain_pane_rooms(moved, cx);
         // The last-room file predates split panes. Use it when no saved pane survived.
         if self.center.layout.is_some() {
             self.wanted = None;
@@ -316,16 +324,23 @@ impl RoomiaApp {
         }
     }
 
-    fn retain_pane_rooms(&mut self, cx: &mut Context<Self>) {
+    fn retain_pane_rooms(
+        &mut self,
+        moved: &HashMap<PathBuf, Option<PathBuf>>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut layout) = self.center.layout.clone() else {
             return;
         };
+        layout.resolve_rooms(|room| moved.get(room).and_then(Clone::clone));
         let exists = |room: &Path| {
-            self.shell
-                .entries()
-                .iter()
-                .find(|entry| entry.room == room)
-                .map_or_else(|| room.is_dir(), |entry| entry.exists)
+            moved.get(room).is_some_and(Option::is_none)
+                || self
+                    .shell
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.room == room)
+                    .map_or_else(|| room.is_dir(), |entry| entry.exists)
         };
         let focused = layout.panes[layout.focused].room.clone();
         layout.retain_rooms(exists);
