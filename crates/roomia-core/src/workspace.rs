@@ -23,6 +23,9 @@ use crate::{
     workspace_diff::{self, Paths, WorkspaceDiff},
 };
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) mod rename;
+
 /// File in the job's state directory (`<job_dir>`) that lets a later process reattach to
 /// the worktree with [`Worktree::load`].
 const RECORD: &str = "worktree.json";
@@ -198,15 +201,20 @@ impl Layout {
 
     fn in_directory(room: &Room, id: &str, project: PathBuf, directory: &Path) -> Result<Self> {
         state::external(directory, room)?;
-        let key = format!("{}-{id}", state::path_digest(room.path()));
+        let room_key = crate::registry::storage_key(&crate::registry::directory()?, room)?;
+        Ok(Self::for_key(&room_key, id, project, directory))
+    }
+
+    fn for_key(room_key: &str, id: &str, project: PathBuf, directory: &Path) -> Self {
+        let key = format!("{room_key}-{id}");
         let job_dir = directory.join(&key);
-        Ok(Self {
+        Self {
             project,
             path: job_dir.join("checkout"),
             common_git_dir: job_dir.join("git"),
             branch: format!("roomia/{key}/work"),
             base_ref: format!("refs/roomia/worktrees/{key}"),
-        })
+        }
     }
 
     fn job_dir(&self) -> &Path {
@@ -694,23 +702,7 @@ impl Worktree {
             record.version
         );
         let worktree = record.worktree;
-        ensure!(
-            worktree.id == id
-                && worktree.path == layout.path
-                && worktree.common_git_dir == layout.common_git_dir
-                && worktree.branch == layout.branch
-                && worktree.base_ref == layout.base_ref
-                && worktree.project == layout.project,
-            "the worktree record does not belong to job {id} in this room"
-        );
-        ensure!(
-            worktree.git_dir.parent() == Some(&layout.common_git_dir.join("worktrees")),
-            "the worktree record points at an unexpected Git admin directory"
-        );
-        ensure!(
-            worktree.target.starts_with("refs/heads/"),
-            "the worktree record names an invalid target branch"
-        );
+        worktree.verify_layout(&layout, id)?;
         ensure_checkout_root(&layout.project)?;
         let (shared_git_dir, shared_objects) = shared_git(&layout.project)?;
         ensure!(
@@ -744,6 +736,28 @@ impl Worktree {
             worktree.base_ref
         );
         Ok(worktree)
+    }
+
+    fn verify_layout(&self, layout: &Layout, id: &str) -> Result<()> {
+        ensure!(
+            self.id == id
+                && self.path == layout.path
+                && self.common_git_dir == layout.common_git_dir
+                && self.branch == layout.branch
+                && self.base_ref == layout.base_ref
+                && self.project == layout.project,
+            "the worktree record does not belong to job {id} in this room"
+        );
+        ensure!(
+            self.git_dir.parent() == Some(&layout.common_git_dir.join("worktrees"))
+                && self.git_dir.components().collect::<PathBuf>() == self.git_dir,
+            "the worktree record points at an unexpected Git admin directory"
+        );
+        ensure!(
+            self.target.starts_with("refs/heads/"),
+            "the worktree record names an invalid target branch"
+        );
+        Ok(())
     }
 
     pub(crate) fn snapshot(&self) -> Result<WorkspaceDiff> {
@@ -1907,7 +1921,10 @@ pub enum LeftoverState {
 pub fn list_leftovers(room: &Room) -> Result<Vec<Leftover>> {
     let directory = state::directory("worktrees")?;
     state::external(&directory, room)?;
-    let prefix = format!("{}-", state::path_digest(room.path()));
+    let prefix = format!(
+        "{}-",
+        crate::registry::storage_key(&crate::registry::directory()?, room)?
+    );
     let job_record = |id: &str| {
         room.path()
             .join("jobs")
