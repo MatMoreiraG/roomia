@@ -50,7 +50,7 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Delegate with call_agent. Write prompts and ask for reports in English. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nUse the agent cards when delegating. Log fit and quality with agent_lesson.\nRequest only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read the handoff, verify its state, then read your own account's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Delegate with call_agent. Write prompts and ask for reports in English. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nUse the agent cards when delegating. Log fit and quality with agent_lesson.\nRequest only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.\nUse job_wait to receive background results together.\nWrite .roomia/deliverables/handoff-leader.md when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read .roomia/deliverables/handoff-leader.md, verify its state, then read your own account's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -567,18 +567,43 @@ fn complete_wait(jobs: &Jobs, reply: &mut Value) {
     }
 }
 
-/// The `inbox` reply: up to `limit` unread events, and `through_seq`, where the leader's cursor
-/// moves once the reply is written.
+/// The `inbox` reply: up to `limit` rows, grouping unread spend rises by account within the page.
+/// The cursor moves to `through_seq` once the reply is written.
 fn inbox_reply(inbox: roomia_core::jobs::Inbox, limit: usize) -> Result<Value> {
-    let more = inbox.unread.len() > limit;
-    let events: Vec<_> = inbox.unread.into_iter().take(limit).collect();
-    let through = match events.last() {
-        Some(event) if more => event.seq,
+    let mut spend_rows = HashMap::<String, usize>::new();
+    let mut rows: Vec<(events::Event, usize)> = Vec::new();
+    let mut more = false;
+    for event in inbox.unread {
+        let account = (event.kind == events::Kind::Spend)
+            .then_some(event.agent.as_ref())
+            .flatten();
+        if let Some(&index) = account.and_then(|account| spend_rows.get(account)) {
+            let (latest, count) = &mut rows[index];
+            *latest = event;
+            *count += 1;
+            continue;
+        }
+        if rows.len() == limit {
+            // Stop at the first event needing another row, so no job is skipped.
+            more = true;
+            break;
+        }
+        if let Some(account) = account {
+            spend_rows.insert(account.clone(), rows.len());
+        }
+        rows.push((event, 1));
+    }
+    rows.sort_by_key(|(event, _)| event.seq);
+    let through = match rows.last() {
+        Some((event, _)) if more => event.seq,
         _ => inbox.last_seq,
     };
-    let events = events
+    let events = rows
         .into_iter()
-        .map(|event| {
+        .map(|(mut event, count)| {
+            if count > 1 {
+                event.line.push_str(&format!(" ({count} rises)"));
+            }
             let mut value = serde_json::to_value(event)?;
             if let Some(object) = value.as_object_mut() {
                 object.remove("key");
@@ -782,7 +807,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "inbox",
-            "Leader only. Read the room's events you have not received yet: jobs that finished, were blocked, failed or were cancelled, handoffs, and spend warnings, one line each, oldest first. Each event is delivered once, across restarts too; jobs whose result you already read are listed by ID only. Read a job's full result with job_result.",
+            "Leader only. Read the room's events you have not received yet: jobs that finished, were blocked, failed or were cancelled, handoffs, and spend warnings. Spend warnings are grouped by account within each page. Each event is delivered once, across restarts too; jobs whose result you already read are listed by ID only. Read a job's full result with job_result.",
             json!({"limit": {"type": "integer", "minimum": 1, "maximum": MAX_INBOX_EVENTS, "default": DEFAULT_INBOX_EVENTS}}),
             &[],
         ),
@@ -1800,6 +1825,46 @@ mod tests {
                 assert_eq!(unread(&room), 0);
             },
         );
+    }
+
+    #[test]
+    fn the_inbox_groups_a_spend_backlog_without_skipping_jobs() {
+        let at = Utc::now();
+        let rise = roomia_core::spend::Unexplained {
+            account: "codex".into(),
+            window: "5 h".into(),
+            from: at - chrono::Duration::minutes(1),
+            to: at,
+            before: 10.0,
+            after: 14.0,
+        };
+        let mut spend = events::spend(&[&rise], str::to_owned).remove(0);
+        spend.seq = 1;
+        let mut job = spend.clone();
+        job.kind = events::Kind::Finished;
+        job.job = Some("inb1".into());
+        job.seq = 2;
+        let mut unread = vec![spend.clone(), job.clone()];
+        for seq in 3..=200 {
+            spend.seq = seq;
+            unread.push(spend.clone());
+        }
+        job.seq = 201;
+        job.job = Some("inb2".into());
+        unread.push(job);
+        let inbox = roomia_core::jobs::Inbox {
+            last_seq: 201,
+            unread,
+            ..Default::default()
+        };
+        let reply = inbox_reply(inbox, 2).unwrap();
+        let rows = reply["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["job"], "inb1");
+        assert_eq!(rows[1]["seq"], 200);
+        assert!(rows[1]["line"].as_str().unwrap().ends_with("(199 rises)"));
+        assert_eq!(reply["through_seq"], 200);
+        assert_eq!(reply["more"], true);
     }
 
     #[test]

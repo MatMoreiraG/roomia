@@ -86,7 +86,7 @@ The leader itself is not one of these roles. It keeps the permissions of the CLI
 
 The leader does not keep the project in its own session. The state lives in plain files in the room: the board, the minutes, the jobs, the vault. So you can change leaders, change terminals or change model families halfway through.
 
-Before you switch, the outgoing leader writes a handoff to the room: your last messages, what to verify first, running jobs, mistakes not to repeat, open decisions and next steps. The next leader reads the handoff, then the board, the minutes and `room_status`, checks that each rule still holds and carries on. A Claude session, a Codex session and a second Claude account all start from the same place.
+Before you switch, the outgoing leader writes `.roomia/deliverables/handoff-leader.md` with your last messages, what to verify first, running jobs, mistakes not to repeat, open decisions and next steps. The next leader reads the handoff, then the board, the minutes and `room_status`, checks that each rule still holds and carries on. A Claude session, a Codex session and a second Claude account all start from the same place.
 
 `roomia lead claude --resume` continues the last session that account led, `--resume ID` names one, and `--fork` resumes a copy under a new id and leaves the original alone.
 
