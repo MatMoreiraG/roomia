@@ -5,9 +5,8 @@ _pkgname=roomia
 pkgname=roomia-git
 # One leader CLI delegates jobs to the other agent CLIs (README.md, opening lines).
 pkgdesc="Run several AI coding CLIs in parallel from one leader CLI"
-# Placeholder only; pkgver() replaces it on every build. Base is the workspace
-# version in Cargo.toml (2.4.12-prototype; a pkgver cannot contain the hyphen).
-pkgver=2.4.12.r0.g0000000
+# Placeholder only; pkgver() replaces it on every build.
+pkgver=r0.0000000
 pkgrel=1
 arch=('x86_64')
 url="https://github.com/MatMoreiraG/roomia"
@@ -61,11 +60,8 @@ sha256sums=('SKIP')
 
 pkgver() {
   cd "$srcdir/$_pkgname"
-  if git describe --tags --long --abbrev=7 >/dev/null 2>&1; then
-    printf '%s' "$(git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g')"
-  else
-    printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
-  fi
+  # Tags are prototype tags (V2p.x.y), so the version is the commit count and hash.
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 prepare() {
@@ -100,6 +96,7 @@ package() {
   # ~/.local/share/roomia/channel-plugin at run time
   # (crates/roomia-cli/src/providers/claude_code/channel_plugin.rs); the copy
   # installed here is the shipped one, for reference or manual installation.
+  install -d "$pkgdir/usr/share/roomia"
   cp -a channel-plugin "$pkgdir/usr/share/roomia/channel-plugin"
 
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
