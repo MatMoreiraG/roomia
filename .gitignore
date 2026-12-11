@@ -67,3 +67,6 @@ __pycache__/
 /feedback.md
 *.raw
 spikes/*/logs/
+
+# temas pessoais
+/themes/matmoreirag.toml
