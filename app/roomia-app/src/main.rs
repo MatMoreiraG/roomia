@@ -35,7 +35,7 @@ const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--hardware F
   --hardware FILE    hardware file to use and watch (default: hardware.toml in the roomia config folder)
   --roomia FILE      roomia binary for leader starts and quota refresh (default: beside the app, then PATH)
   --exit-after-ms MS quit after MS milliseconds (for start-up checks)
-  --print-theme      print the default (V5) theme file and exit
+  --print-theme      print the default Tokyo Night Storm theme file and exit
   --list-rooms       print the sidebar's rooms and how long reading them took, then exit
   --all              with --list-rooms, include temporary and missing rooms";
 

@@ -1,8 +1,8 @@
 //! The theme: every colour, font, size, radius, transparency and animation time the app draws
 //! with. Views read only this object; nothing else in the app names a colour or a font.
 //!
-//! The defaults are the approved V5 mockup. A theme file (TOML) may set any subset of the keys;
-//! the rest keep their V5 values. `roomia-app --print-theme` prints the full default file.
+//! The defaults use Tokyo Night Storm. A theme file (TOML) may set any subset of the keys;
+//! the rest keep their defaults. `roomia-app --print-theme` prints the full default file.
 //! Unknown keys are refused so a typo is reported instead of silently ignored.
 //!
 //! This module has no GPUI types, so it can be tested and reused by another front end.
@@ -165,6 +165,8 @@ pub struct Theme {
     /// Programs not listed use `neutral`.
     pub tints: BTreeMap<String, Color>,
     pub layout: Layout,
+    /// Overrides for the app icon's colours.
+    pub icon: IconTheme,
     /// Which logo each agent's icon shows: `cli` (the CLI tool's) or `ai` (the AI's own). The key
     /// is an account name (`claude2`) or a program (`claude`); the account wins. An agent not
     /// listed gets the default of `state::agent_icon`.
@@ -178,6 +180,21 @@ pub const TAB_NAMES: [&str; 4] = ["leader", "jobs", "memory", "project"];
 pub const TOP_CARD_NAMES: [&str; 2] = ["merge_queue", "switch_leader"];
 /// Card names older theme files may list; they are ignored.
 const RETIRED_TOP_CARDS: [&str; 1] = ["plan"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IconTheme {
+    pub bg: Option<Color>,
+    pub mark: Option<Color>,
+    pub accent: Option<Color>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IconColors {
+    pub bg: Color,
+    pub mark: Color,
+    pub accent: Color,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -271,22 +288,22 @@ pub struct Colors {
 
 /// The default colour of each known vault folder: fixed, distinct, readable on the dark graph.
 pub const FOLDER_COLORS: [(&str, u32); 16] = [
-    ("modules", 0x4e9af1),
-    ("files", 0x8aa4c8),
-    ("commands", 0x2ec4b6),
-    ("settings", 0xb0b84a),
-    ("screens", 0xe76f9a),
-    ("programs", 0xa78bfa),
-    ("agents", 0xf4a259),
-    ("concepts", 0x5bd18b),
-    ("decisions", 0xf2cc4d),
-    ("problems", 0xef5b5b),
-    ("sessions", 0x56d4f0),
-    ("bulletin", 0xd98cf0),
-    ("knowledge", 0x9ccc65),
-    ("open", 0xc58a5a),
-    ("log", 0x7d8590),
-    ("user", 0xe8e8ee),
+    ("modules", 0x7aa2f7),
+    ("files", 0xa9b1d6),
+    ("commands", 0x73daca),
+    ("settings", 0xc4ce72),
+    ("screens", 0xf0a6ca),
+    ("programs", 0xbb9af7),
+    ("agents", 0xff9e64),
+    ("concepts", 0x9ece6a),
+    ("decisions", 0xe0af68),
+    ("problems", 0xf7768e),
+    ("sessions", 0x7dcfff),
+    ("bulletin", 0xde8cdb),
+    ("knowledge", 0xa5e3a1),
+    ("open", 0xe6cc9c),
+    ("log", 0x8590b7),
+    ("user", 0xe8eaf6),
 ];
 
 impl Colors {
@@ -323,6 +340,119 @@ fn hsl_color(hue: f32, s: f32, l: f32) -> Color {
         g: byte(g),
         b: byte(b),
         a: 1.0,
+    }
+}
+
+mod icon_contrast {
+    use super::{Color, IconColors, hsl_color};
+
+    pub(super) fn correct(icon: IconColors) -> IconColors {
+        let (bg, mark) = readable_mark(icon.bg.alpha(1.0), icon.mark);
+        IconColors {
+            bg,
+            mark,
+            accent: readable_foreground(icon.accent, bg, 1.5),
+        }
+    }
+
+    fn readable_mark(bg: Color, mark: Color) -> (Color, Color) {
+        const MINIMUM: f32 = 3.0;
+        if contrast(mark, bg) >= MINIMUM {
+            return (bg, mark);
+        }
+        let mark = mark.alpha(1.0);
+        if contrast(mark, bg) >= MINIMUM {
+            return (bg, mark);
+        }
+        let darker_bg = if luminance(bg) <= luminance(mark) {
+            adjust_lightness(bg, mark, 0.0, MINIMUM, 0.55)
+        } else {
+            None
+        };
+        match darker_bg {
+            Some(bg) => (bg, mark),
+            None => (bg, readable_foreground(mark, bg, MINIMUM)),
+        }
+    }
+
+    fn readable_foreground(color: Color, bg: Color, minimum: f32) -> Color {
+        if contrast(color, bg) >= minimum {
+            return color;
+        }
+        let color = color.alpha(1.0);
+        if contrast(color, bg) >= minimum {
+            return color;
+        }
+        // On a very light background, even white can fall short. Black reaches the target there.
+        adjust_lightness(color, bg, 1.0, minimum, 1.0)
+            .or_else(|| adjust_lightness(color, bg, 0.0, minimum, 1.0))
+            .expect("either white or black reaches the icon contrast target")
+    }
+
+    pub(super) fn contrast(foreground: Color, background: Color) -> f32 {
+        let front = luminance(Color::rgb(foreground.over(background)));
+        let back = luminance(background);
+        (front.max(back) + 0.05) / (front.min(back) + 0.05)
+    }
+
+    fn luminance(color: Color) -> f32 {
+        let linear = |channel: u8| {
+            let srgb = f32::from(channel) / 255.0;
+            if srgb <= 0.04045 {
+                srgb / 12.92
+            } else {
+                ((srgb + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+
+    fn hsl(color: Color) -> (f32, f32, f32) {
+        let [r, g, b] = [color.r, color.g, color.b].map(|channel| f32::from(channel) / 255.0);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let chroma = max - min;
+        let lightness = (max + min) / 2.0;
+        if chroma == 0.0 {
+            return (0.0, 0.0, lightness);
+        }
+        let sector = if max == r {
+            ((g - b) / chroma).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / chroma + 2.0
+        } else {
+            (r - g) / chroma + 4.0
+        };
+        let saturation = chroma / (1.0 - (2.0 * lightness - 1.0).abs());
+        (sector * 60.0, saturation, lightness)
+    }
+
+    fn adjust_lightness(
+        color: Color,
+        against: Color,
+        target: f32,
+        minimum: f32,
+        max_saturation: f32,
+    ) -> Option<Color> {
+        let (hue, saturation, lightness) = hsl(color);
+        let at = |lightness| hsl_color(hue, saturation.min(max_saturation), lightness);
+        if contrast(at(target), against) < minimum {
+            return None;
+        }
+        if contrast(at(lightness), against) >= minimum {
+            return Some(at(lightness));
+        }
+
+        let (mut failing, mut passing) = (lightness, target);
+        for _ in 0..10 {
+            let mid = (failing + passing) / 2.0;
+            if contrast(at(mid), against) >= minimum {
+                passing = mid;
+            } else {
+                failing = mid;
+            }
+        }
+        Some(at(passing))
     }
 }
 
@@ -567,7 +697,7 @@ pub struct TerminalTheme {
 }
 
 impl Default for TerminalTheme {
-    /// V5's pane colours, with ANSI colours drawn from the theme's own hues.
+    /// The terminal's pane colours, with some ANSI colours drawn from the theme palette.
     fn default() -> Self {
         let c = Colors::default();
         Self {
@@ -633,11 +763,10 @@ impl Color {
 }
 
 impl Default for Theme {
-    /// The V5 mockup's values.
     fn default() -> Self {
         let tint = |r: u8, g: u8, b: u8| Color { r, g, b, a: 1.0 };
         Self {
-            name: "V5".into(),
+            name: "Tokyo Night Storm".into(),
             colors: Colors::default(),
             fonts: Fonts::default(),
             sizes: Sizes::default(),
@@ -664,6 +793,7 @@ impl Default for Theme {
             .map(|(name, color)| (name.to_owned(), color))
             .collect(),
             layout: Layout::default(),
+            icon: IconTheme::default(),
             icons: BTreeMap::new(),
         }
     }
@@ -672,31 +802,31 @@ impl Default for Theme {
 impl Default for Colors {
     fn default() -> Self {
         Self {
-            base: Color::rgb(0x121315),
-            sidebar: Color::rgb(0x17181b),
-            bar: Color::rgb(0x151619),
-            raised: Color::rgb(0x25262a),
-            hover: Color::rgb(0x2f3035),
-            text: Color::rgb(0xf3f3f1),
-            muted: Color::rgb(0xa4a6aa),
-            faint: Color::rgb(0x8b8e94),
-            line: Color::rgba(0xf3f3f1, 0.10),
-            line_soft: Color::rgba(0xf3f3f1, 0.06),
+            base: Color::rgb(0x24283b),
+            sidebar: Color::rgb(0x1f2335),
+            bar: Color::rgb(0x1f2335),
+            raised: Color::rgb(0x292e42),
+            hover: Color::rgb(0x343b58),
+            text: Color::rgb(0xc0caf5),
+            muted: Color::rgb(0xa9b1d6),
+            faint: Color::rgb(0x565f89),
+            line: Color::rgba(0xc0caf5, 0.10),
+            line_soft: Color::rgba(0xc0caf5, 0.06),
             accent: Color::rgb(0x3446f0),
             accent_2: Color::rgb(0x7d89f7),
             accent_3: Color::rgb(0xc3caff),
-            good: Color::rgb(0x3cc46b),
-            bad: Color::rgb(0xec835a),
-            warn: Color::rgb(0xe0a84a),
-            quota_yellow: Color::rgb(0xe8cf4a),
-            quota_orange: Color::rgb(0xf0903c),
-            quota_red: Color::rgb(0xe5484d),
-            leader_status_red: Color::rgb(0xf07178),
-            diff_added: Color::rgb(0x3cc46b),
-            diff_removed: Color::rgb(0xe5484d),
-            card_base: Color::rgb(0x17181a),
-            canvas_dot: Color::rgba(0xf3f3f1, 0.055),
-            region: Color::rgba(0x121315, 0.35),
+            good: Color::rgb(0x9ece6a),
+            bad: Color::rgb(0xf7768e),
+            warn: Color::rgb(0xe0af68),
+            quota_yellow: Color::rgb(0xe0af68),
+            quota_orange: Color::rgb(0xff9e64),
+            quota_red: Color::rgb(0xf7768e),
+            leader_status_red: Color::rgb(0xf7768e),
+            diff_added: Color::rgb(0x9ece6a),
+            diff_removed: Color::rgb(0xf7768e),
+            card_base: Color::rgb(0x1f2335),
+            canvas_dot: Color::rgba(0xc0caf5, 0.055),
+            region: Color::rgba(0x24283b, 0.35),
             shadow: Color::rgba(0x000000, 0.30),
             neutral: Color::rgb(0x9698a0),
             folders: FOLDER_COLORS
@@ -943,7 +1073,15 @@ impl Theme {
     }
 
     pub fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).expect("the theme always serializes")
+        let text = toml::to_string_pretty(self).expect("the theme always serializes");
+        let IconColors { bg, mark, accent } = self.icon_colors();
+        text.replacen(
+            "\n[icon]\n",
+            &format!(
+                "\n[icon]\n# Effective colours: bg = {bg}, mark = {mark}, accent = {accent}\n"
+            ),
+            1,
+        )
     }
 
     fn check(&self) -> Result<(), String> {
@@ -1022,6 +1160,15 @@ impl Theme {
         Ok(())
     }
 
+    /// The app icon's colours, corrected for contrast against an opaque background.
+    pub fn icon_colors(&self) -> IconColors {
+        icon_contrast::correct(IconColors {
+            bg: self.icon.bg.unwrap_or(self.colors.accent),
+            mark: self.icon.mark.unwrap_or(self.colors.accent_3),
+            accent: self.icon.accent.unwrap_or(self.colors.accent_2),
+        })
+    }
+
     /// The icon style `[icons]` gives an agent: by its account name first, then by its program.
     /// `None` leaves the choice to `state::agent_icon`.
     pub fn icon_style(&self, account: &str, program: &str) -> Option<IconStyle> {
@@ -1082,7 +1229,7 @@ pub fn default_path() -> Option<PathBuf> {
 /// What the theme file held at the last check.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
-    /// No file: the V5 defaults.
+    /// No file: the Tokyo Night Storm defaults.
     Default,
     File(Box<Theme>),
     /// The file could not be read or parsed. The app keeps the theme it had.
@@ -1163,8 +1310,10 @@ mod tests {
     fn default_theme_round_trips_through_its_file_form() {
         let theme = Theme::default();
         let text = theme.to_toml();
+        assert!(text.contains("[icon]\n# Effective colours: bg = #3446f0"));
         let back = Theme::parse(&text).unwrap();
         // Alphas go through two hex digits, so compare colours at that precision.
+        assert_eq!(back.name, "Tokyo Night Storm");
         assert_eq!(back.colors.base, theme.colors.base);
         assert!((back.colors.line.a - theme.colors.line.a).abs() < 0.5 / 255.0);
         assert_eq!(back.sizes, theme.sizes);
@@ -1172,19 +1321,22 @@ mod tests {
         assert_eq!(back.tints.len(), theme.tints.len());
         assert_eq!(back.terminal, theme.terminal);
         assert_eq!(back.layout, theme.layout);
+        assert_eq!(back.icon, theme.icon);
+        assert_eq!(back.icon_colors(), theme.icon_colors());
         assert_eq!(back.icons, theme.icons);
         assert_eq!(back.colors.folders, theme.colors.folders);
         assert!(!back.transparency.enabled);
     }
 
     #[test]
-    fn a_partial_file_keeps_v5_for_the_rest() {
+    fn a_partial_file_keeps_tokyo_night_storm_defaults() {
         let theme = Theme::parse(
-            "[colors]\naccent = \"#ff0000\"\n[transparency]\nenabled = true\n[tints]\nclaude = \"#010203\"\n",
+            "name = \"V5\"\n[colors]\naccent = \"#ff0000\"\n[transparency]\nenabled = true\n[tints]\nclaude = \"#010203\"\n",
         )
         .unwrap();
+        assert_eq!(theme.name, "V5");
         assert_eq!(theme.colors.accent, Color::rgb(0xff0000));
-        assert_eq!(theme.colors.base, Colors::default().base);
+        assert_eq!(theme.colors.base, Color::rgb(0x24283b));
         assert!(theme.transparency.enabled);
         assert_eq!(theme.transparency.opacity, Transparency::default().opacity);
         assert_eq!(theme.tint("claude"), Color::rgb(0x010203));
@@ -1194,12 +1346,83 @@ mod tests {
     }
 
     #[test]
+    fn default_app_icon_keeps_its_identity_colours() {
+        assert_eq!(
+            Theme::default().icon_colors(),
+            IconColors {
+                bg: Color::rgb(0x3446f0),
+                mark: Color::rgb(0xc3caff),
+                accent: Color::rgb(0x7d89f7),
+            },
+        );
+    }
+
+    #[test]
+    fn light_theme_darkens_the_icon_background() {
+        let theme =
+            Theme::parse("[colors]\naccent = \"#e0e0e0\"\naccent_3 = \"#f0f0f0\"\n").unwrap();
+        let icon = theme.icon_colors();
+        assert_ne!(icon.bg, theme.colors.accent);
+        assert_eq!(icon.mark, theme.colors.accent_3);
+        assert!(icon_contrast::contrast(icon.mark, icon.bg) >= 3.0);
+        assert!(icon_contrast::contrast(icon.accent, icon.bg) >= 1.5);
+    }
+
+    #[test]
+    fn app_icon_overrides_round_trip_and_a_readable_background_is_kept() {
+        let partial = Theme::parse("[icon]\nbg = \"#102030\"\n").unwrap();
+        assert_eq!(partial.icon_colors().bg, Color::rgb(0x102030));
+        assert_eq!(partial.icon_colors().mark, partial.colors.accent_3);
+        assert_eq!(partial.icon_colors().accent, partial.colors.accent_2);
+
+        let theme =
+            Theme::parse("[icon]\nbg = \"#102030\"\nmark = \"#eff0f1\"\naccent = \"#90a0b0\"\n")
+                .unwrap();
+        let back = Theme::parse(&theme.to_toml()).unwrap();
+        assert_eq!(back.icon, theme.icon);
+        assert_eq!(
+            back.icon_colors(),
+            IconColors {
+                bg: Color::rgb(0x102030),
+                mark: Color::rgb(0xeff0f1),
+                accent: Color::rgb(0x90a0b0),
+            },
+        );
+    }
+
+    #[test]
+    fn app_icon_corrects_overrides_on_light_dark_and_translucent_palettes() {
+        for (bg, mark, accent) in [
+            ("#555555", "#444444", "#555555"),
+            ("#ffffff", "#eeeeee", "#ffffff"),
+            ("#000000", "#111111", "#000000"),
+            ("#30405000", "#ffffff00", "#ffffff00"),
+        ] {
+            let theme = Theme::parse(&format!(
+                "[icon]\nbg = \"{bg}\"\nmark = \"{mark}\"\naccent = \"{accent}\"\n"
+            ))
+            .unwrap();
+            let icon = theme.icon_colors();
+            assert_eq!(icon.bg, Color::parse(bg).unwrap().alpha(1.0));
+            assert!(
+                icon_contrast::contrast(icon.mark, icon.bg) >= 3.0,
+                "{icon:?}"
+            );
+            assert!(
+                icon_contrast::contrast(icon.accent, icon.bg) >= 1.5,
+                "{icon:?}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_unknown_keys_and_bad_values() {
         assert!(Theme::parse("[colors]\naccnet = \"#ff0000\"\n").is_err());
         assert!(Theme::parse("[colors]\naccent = \"blue\"\n").is_err());
         assert!(Theme::parse("[transparency]\nopacity = 1.5\n").is_err());
         assert!(Theme::parse("[sizes]\ntext = 0\n").is_err());
         assert!(Theme::parse("[fonts]\nui = []\n").is_err());
+        assert!(Theme::parse("[icon]\nbackground = \"#ffffff\"\n").is_err());
     }
 
     #[test]
@@ -1297,33 +1520,25 @@ mod tests {
     #[test]
     fn known_folders_have_fixed_distinct_colours() {
         use crate::state::memory::FOLDERS;
-        let table = [
-            ("modules", 0x4e9af1),
-            ("files", 0x8aa4c8),
-            ("commands", 0x2ec4b6),
-            ("settings", 0xb0b84a),
-            ("screens", 0xe76f9a),
-            ("programs", 0xa78bfa),
-            ("agents", 0xf4a259),
-            ("concepts", 0x5bd18b),
-            ("decisions", 0xf2cc4d),
-            ("problems", 0xef5b5b),
-            ("sessions", 0x56d4f0),
-            ("bulletin", 0xd98cf0),
-            ("knowledge", 0x9ccc65),
-            ("open", 0xc58a5a),
-            ("log", 0x7d8590),
-            ("user", 0xe8e8ee),
-        ];
         let colors = Colors::default();
-        assert_eq!(table.len(), FOLDERS.len());
-        for folder in FOLDERS {
-            let (_, hex) = table.iter().find(|(name, _)| *name == folder).unwrap();
-            assert_eq!(colors.folder_color(folder), Color::rgb(*hex), "{folder}");
-        }
         let mut seen = std::collections::HashSet::new();
-        for (_, hex) in table {
-            assert!(seen.insert(hex), "{hex:06x} is used twice");
+        assert_eq!(colors.folders.len(), FOLDERS.len());
+        for folder in FOLDERS {
+            let color = colors.folders[folder];
+            assert!(seen.insert(color.rgb_u32()), "{folder} repeats a colour");
+            assert!(
+                icon_contrast::contrast(color, colors.base) >= 4.5,
+                "{folder}"
+            );
+        }
+        for (folder, hex) in [
+            ("concepts", 0x9ece6a),
+            ("decisions", 0xe0af68),
+            ("problems", 0xf7768e),
+            ("sessions", 0x7dcfff),
+            ("user", 0xe8eaf6),
+        ] {
+            assert_eq!(colors.folder_color(folder), Color::rgb(hex), "{folder}");
         }
     }
 

@@ -1,6 +1,6 @@
 # roomia-app
 
-The desktop app (Phase 3 of the app plan, steps 1 and 2): one window with the V5 layout, the
+The desktop app (Phase 3 of the app plan, steps 1 and 2): one window with the room layout, the
 rooms sidebar, the selected room's view and its live leader terminal.
 
 ## Run
@@ -276,11 +276,13 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 ## Theme
 
 One `Theme` object holds every colour, font family list, size, radius, opacity, transparency
-setting and animation time. Views take all of them from it. The defaults are V5's values.
+setting and animation time. Views take all of them from it. The defaults use Tokyo Night Storm.
 
 - File: `--theme FILE`, else `theme.toml` in the roomia config folder (`$XDG_CONFIG_HOME/roomia`,
-  default `~/.config/roomia`). Any subset of keys may be set; the rest keep V5's values; `[tints]`
-  adds to or changes the agent hues. `--print-theme` prints the full file.
+  default `~/.config/roomia`). Keys can be set individually and omitted keys keep their defaults.
+  `[tints]` adds to or changes the agent hues. `--print-theme` prints the full file.
+- `[icon]` can override `bg`, `mark` and `accent` for the app icon. They default to
+  `colors.accent`, `colors.accent_3` and `colors.accent_2`, with contrast correction as needed.
 - Colours: `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)`, `rgba(r, g, b, a)`.
 - Unknown keys and bad values are refused with the line and reason, shown in the tab bar; the app
   keeps the last good theme. A deleted file means the defaults again.
