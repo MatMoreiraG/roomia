@@ -46,6 +46,7 @@ codex-out*.txt
 !/deliverables/quota-cap-report.md
 !/deliverables/first-contact-report.md
 !/deliverables/t25-garden-report.md
+!/deliverables/room-rename-plan.md
 
 # python caches
 __pycache__/

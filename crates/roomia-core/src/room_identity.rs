@@ -1,0 +1,540 @@
+//! A room-local marker and an external binding. Enrollment leaves the activity registry and
+//! every path-keyed store in place, so older writers can keep using them until relocation lands.
+
+use std::{
+    ffi::OsStr,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    room::{Room, atomic_write},
+    state::{self, UnlockOnDrop},
+    workspace::git_command,
+};
+
+const MARKER: &str = "room-id";
+const VERSION: u32 = 1;
+
+/// The UUID carried by an enrolled room directory.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RoomId(String);
+
+impl fmt::Display for RoomId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl RoomId {
+    fn new() -> Result<Self> {
+        let mut bytes = [0_u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+        Ok(Self(format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..],
+        )))
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        (bytes.len() == 36
+            && bytes[14] == b'4'
+            && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+            && bytes.iter().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    *byte == b'-'
+                } else {
+                    matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+                }
+            }))
+        .then(|| Self(text.to_owned()))
+    }
+
+    fn binding_path(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("{self}.json"))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct DirectoryId {
+    device: u64,
+    inode: u64,
+}
+
+impl DirectoryId {
+    fn of(metadata: &fs::Metadata) -> Result<Self> {
+        ensure!(metadata.is_dir(), "expected a room or workspace directory");
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Binding {
+    version: u32,
+    id: RoomId,
+    room: PathBuf,
+    workspace: PathBuf,
+    room_directory: DirectoryId,
+    workspace_directory: DirectoryId,
+    room_key: String,
+    workspace_key: String,
+}
+
+impl Binding {
+    fn read(dir: &Path, id: &RoomId) -> Result<Option<Self>> {
+        let path = id.binding_path(dir);
+        let Some(bytes) = read_regular(&path, 64 * 1024)? else {
+            return Ok(None);
+        };
+        let binding: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid room identity binding {}", path.display()))?;
+        ensure!(
+            binding.version == VERSION && binding.id == *id,
+            "invalid room identity binding {}",
+            path.display()
+        );
+        Ok(Some(binding))
+    }
+
+    fn verify_owner(&self, room: &Path, directory: &DirectoryId) -> Result<()> {
+        if self.room != room || self.room_directory != *directory {
+            return Err(anyhow::Error::new(Conflict(format!(
+                "room identity {} belongs to {}; cannot enroll {}",
+                self.id,
+                self.room.display(),
+                room.display(),
+            ))));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Conflict(String);
+
+impl fmt::Display for Conflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Conflict {}
+
+fn read_regular(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => ensure!(
+            metadata.is_file(),
+            "{} must be a regular file",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "{} is too large",
+        path.display()
+    );
+    Ok(Some(bytes))
+}
+
+pub(crate) fn read_marker(room: &Path) -> Result<Option<RoomId>> {
+    let path = room.join(MARKER);
+    let Some(bytes) = read_regular(&path, 64)? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&bytes)?.trim_end();
+    let id = text
+        .strip_prefix("1 ")
+        .and_then(RoomId::parse)
+        .with_context(|| format!("invalid room identity marker {}", path.display()))?;
+    Ok(Some(id))
+}
+
+pub(crate) fn enroll(room: &Path) -> Result<RoomId> {
+    enroll_in(room, &crate::registry::directory()?.join("by-id"))
+}
+
+/// Legacy rooms and read-only state remain usable. An ownership conflict must not overwrite the
+/// activity record of the registered room.
+pub(crate) fn enroll_if_possible(room: &Path) -> Result<()> {
+    if room.join("sessions.json").is_file()
+        && let Err(error) = enroll(room)
+        && error.is::<Conflict>()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
+    let room = room.canonicalize()?;
+    let directory = DirectoryId::of(&fs::metadata(&room)?)?;
+    if let Some(id) = read_marker(&room)?
+        && let Some(binding) = Binding::read(dir, &id)?
+    {
+        binding.verify_owner(&room, &directory)?;
+        return Ok(id);
+    }
+
+    // Lock order: room directory, then identity registry. Re-read after locking to pick up an
+    // enrollment made by another process. Ordinary activity updates do not take these locks.
+    let room_lock = File::open(&room)?;
+    room_lock.lock()?;
+    let room_lock = UnlockOnDrop(room_lock);
+    ensure!(
+        directory == DirectoryId::of(&room_lock.0.metadata()?)?,
+        "room directory changed"
+    );
+    let marker = read_marker(&room)?;
+    fs::create_dir_all(dir)?;
+    let registry_lock = File::open(dir)?;
+    registry_lock.lock()?;
+    let registry_lock = UnlockOnDrop(registry_lock);
+    if let Some(id) = &marker
+        && let Some(binding) = Binding::read(dir, id)?
+    {
+        binding.verify_owner(&room, &directory)?;
+        return Ok(id.clone());
+    }
+
+    let configured = Room::open(&room)?;
+    let room_key = state::path_digest(&room);
+    let reserved = existing_reservation(dir, &room_key)?;
+    if let Some(binding) = &reserved {
+        binding.verify_owner(&room, &directory)?;
+        if let Some(id) = &marker
+            && *id != binding.id
+        {
+            return Err(anyhow::Error::new(Conflict(format!(
+                "room directory {} is registered as {}, but its marker says {id}",
+                room.display(),
+                binding.id
+            ))));
+        }
+    }
+    keep_out_of_git(&room)?;
+
+    let id = if let Some(binding) = reserved {
+        binding.id
+    } else {
+        let id = match marker.clone() {
+            Some(id) => id,
+            None => loop {
+                let id = RoomId::new()?;
+                if Binding::read(dir, &id)?.is_none() {
+                    break id;
+                }
+            },
+        };
+        let workspace = configured.workspace().canonicalize()?;
+        let binding = Binding {
+            version: VERSION,
+            id: id.clone(),
+            room: room.clone(),
+            workspace_directory: DirectoryId::of(&fs::metadata(&workspace)?)?,
+            workspace_key: state::path_digest(&workspace),
+            workspace,
+            room_directory: DirectoryId::of(&room_lock.0.metadata()?)?,
+            room_key,
+        };
+        atomic_write(&id.binding_path(dir), &serde_json::to_vec_pretty(&binding)?)?;
+        registry_lock.0.sync_all()?;
+        id
+    };
+    // Publish the reservation first. On retry the same directory can finish installing the
+    // marker without generating a second UUID or changing its frozen keys.
+    if marker.is_none() {
+        ensure!(
+            directory == DirectoryId::of(&fs::metadata(&room)?)?,
+            "room directory changed"
+        );
+        atomic_write(&room.join(MARKER), format!("{VERSION} {id}\n").as_bytes())?;
+        room_lock.0.sync_all()?;
+    }
+    Ok(id)
+}
+
+fn existing_reservation(dir: &Path, key: &str) -> Result<Option<Binding>> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(RoomId::parse)
+        else {
+            continue;
+        };
+        if let Some(binding) = Binding::read(dir, &id)?
+            && binding.room_key == key
+        {
+            return Ok(Some(binding));
+        }
+    }
+    Ok(None)
+}
+
+fn keep_out_of_git(room: &Path) -> Result<()> {
+    if !room.ancestors().any(|dir| dir.join(".git").exists()) {
+        return Ok(());
+    }
+    let checkout = git_command(room)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .env("LC_ALL", "C")
+        .output()?;
+    if !checkout.status.success() {
+        // An empty .git directory, such as the sandbox's placeholder, is not a repository.
+        ensure!(
+            checkout.stderr.starts_with(b"fatal: not a git repository"),
+            "could not identify the Git worktree for {MARKER}"
+        );
+        return Ok(());
+    }
+    if checkout.stdout != b"true\n" {
+        return Ok(());
+    }
+    let tracked = git_command(room)
+        .args(["ls-files", "-z", "--", MARKER])
+        .output()?;
+    ensure!(
+        tracked.status.success(),
+        "could not inspect Git tracking for {MARKER}"
+    );
+    ensure!(tracked.stdout.is_empty(), "Git already tracks {MARKER}");
+    let ignored = || {
+        git_command(room)
+            .args(["check-ignore", "-q", "--", MARKER])
+            .output()
+            .map(|output| output.status)
+    };
+    if ignored()?.success() {
+        return Ok(());
+    }
+
+    let output = git_command(room)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+            "--show-prefix",
+        ])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "could not locate the Git exclude file"
+    );
+    let mut lines = output.stdout.split(|byte| *byte == b'\n');
+    let exclude = Path::new(OsStr::from_bytes(lines.next().unwrap_or_default()));
+    let prefix = lines.next().context("Git did not report the room prefix")?;
+    ensure!(
+        exclude.is_absolute() && lines.all(<[u8]>::is_empty) && !prefix.contains(&b'\r'),
+        "could not write an exact Git exclude rule for {MARKER}"
+    );
+    let mut rule = vec![b'/'];
+    for &byte in prefix {
+        if matches!(byte, b'\\' | b'*' | b'?' | b'[' | b']' | b' ') {
+            rule.push(b'\\');
+        }
+        rule.push(byte);
+    }
+    rule.extend_from_slice(MARKER.as_bytes());
+
+    fs::create_dir_all(exclude.parent().context("Git exclude file has no parent")?)?;
+    match fs::symlink_metadata(exclude) {
+        Ok(metadata) => ensure!(metadata.is_file(), "Git exclude must be a regular file"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(exclude)?;
+    file.lock()?;
+    let mut file = UnlockOnDrop(file);
+    let mut existing = Vec::new();
+    file.0.read_to_end(&mut existing)?;
+    if !existing
+        .split(|byte| *byte == b'\n')
+        .any(|line| line == rule)
+    {
+        if !existing.is_empty() && !existing.ends_with(b"\n") {
+            file.0.write_all(b"\n")?;
+        }
+        rule.push(b'\n');
+        file.0.write_all(&rule)?;
+        file.0.sync_all()?;
+    }
+    ensure!(ignored()?.success(), "Git would track {MARKER}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy_room(path: &Path) -> Result<()> {
+        fs::create_dir_all(path)?;
+        fs::write(path.join("sessions.json"), "{}\n")?;
+        Ok(())
+    }
+
+    fn git(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+        let output = git_command(path).args(args).output()?;
+        ensure!(output.status.success(), "Git {args:?}: {:?}", output.stderr);
+        Ok(output)
+    }
+
+    #[test]
+    fn enrolling_a_legacy_room_freezes_both_keys_and_open_is_read_only() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = root.path().join("project");
+        let room = project.join(".roomia");
+        let dir = root.path().join("by-id");
+        legacy_room(&room)?;
+        fs::write(room.join("room.toml"), "[workspace]\npath = '.'\n")?;
+        assert!(Room::open(&room)?.id()?.is_none());
+        assert!(!dir.exists());
+
+        let id = enroll_in(&room, &dir)?;
+        let binding = Binding::read(&dir, &id)?.unwrap();
+        assert_eq!(binding.room, room.canonicalize()?);
+        assert_eq!(binding.workspace, project.canonicalize()?);
+        assert_eq!(binding.room_key, state::path_digest(&binding.room));
+        assert_eq!(
+            binding.workspace_key,
+            state::path_digest(&binding.workspace)
+        );
+        assert_eq!(Room::open(&room)?.id()?, Some(id.clone()));
+
+        fs::write(room.join("room.toml"), "[workspace]\npath = '.roomia'\n")?;
+        assert_eq!(enroll_in(&room, &dir)?, id);
+        assert_eq!(
+            Binding::read(&dir, &id)?.unwrap().workspace_key,
+            binding.workspace_key
+        );
+        let other = project.join("room");
+        legacy_room(&other)?;
+        fs::write(other.join("room.toml"), "workspace = '..'\n")?;
+        let other_id = enroll_in(&other, &dir)?;
+        assert_ne!(other_id, id);
+        assert_eq!(
+            Binding::read(&dir, &other_id)?.unwrap().workspace_key,
+            binding.workspace_key
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_enrollment_and_a_missing_marker_use_the_same_reservation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let room = root.path().join("room");
+        let dir = root.path().join("by-id");
+        legacy_room(&room)?;
+        let id = std::thread::scope(|scope| -> Result<_> {
+            let first = scope.spawn(|| enroll_in(&room, &dir));
+            let second = scope.spawn(|| enroll_in(&room, &dir));
+            let id = first.join().unwrap()?;
+            assert_eq!(second.join().unwrap()?, id);
+            Ok(id)
+        })?;
+        let path = id.binding_path(&dir);
+        let original = fs::read(&path)?;
+        fs::remove_file(room.join(MARKER))?;
+        assert_eq!(enroll_in(&room, &dir)?, id);
+        assert_eq!(fs::read(path)?, original);
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn aliases_enroll_but_copies_and_path_reuse_cannot_claim_the_keys() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("original");
+        let alias = root.path().join("alias");
+        let copy = root.path().join("copy");
+        let moved = root.path().join("moved");
+        let dir = root.path().join("by-id");
+        legacy_room(&original)?;
+        legacy_room(&copy)?;
+        std::os::unix::fs::symlink(&original, &alias)?;
+        let id = enroll_in(&original, &dir)?;
+        assert_eq!(enroll_in(&alias, &dir)?, id);
+        fs::copy(original.join(MARKER), copy.join(MARKER))?;
+        assert!(enroll_in(&copy, &dir).unwrap_err().is::<Conflict>());
+        fs::rename(&original, &moved)?;
+        assert!(enroll_in(&copy, &dir).unwrap_err().is::<Conflict>());
+        legacy_room(&original)?;
+        assert!(enroll_in(&original, &dir).unwrap_err().is::<Conflict>());
+        assert!(!original.join(MARKER).exists());
+        fs::copy(moved.join(MARKER), original.join(MARKER))?;
+        assert!(enroll_in(&original, &dir).unwrap_err().is::<Conflict>());
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_or_symlinked_marker_is_never_overwritten() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let room = root.path().join("room");
+        let dir = root.path().join("by-id");
+        legacy_room(&room)?;
+        let marker = room.join(MARKER);
+        fs::write(&marker, "99 future data\n")?;
+        assert!(enroll_in(&room, &dir).is_err());
+        assert_eq!(fs::read_to_string(&marker)?, "99 future data\n");
+        assert!(Room::open(&room).is_ok());
+        fs::rename(&marker, marker.with_extension("old"))?;
+        std::os::unix::fs::symlink(marker.with_extension("old"), &marker)?;
+        assert!(enroll_in(&room, &dir).is_err());
+        assert!(marker.is_symlink());
+        assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn initialization_keeps_the_marker_out_of_git_with_an_exact_local_rule() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        git(root.path(), &["init", "-q"])?;
+        let room = Room::init(root.path().join("room [one]"))?;
+        let id = room.id()?.unwrap();
+        assert_eq!(room.enroll()?, id);
+        assert_eq!(room.in_worktree(root.path()).id()?, Some(id));
+        assert!(!root.path().join(".gitignore").exists());
+        git(root.path(), &["check-ignore", "-q", "room [one]/room-id"])?;
+        fs::write(root.path().join(MARKER), "ordinary project file")?;
+        git(root.path(), &["add", "-A"])?;
+        assert_eq!(
+            git(root.path(), &["ls-files", "--", MARKER])?.stdout,
+            b"room-id\n"
+        );
+        assert!(
+            git(root.path(), &["ls-files", "--", "room [one]/room-id"])?
+                .stdout
+                .is_empty()
+        );
+        Ok(())
+    }
+}

@@ -231,6 +231,7 @@ pub fn register_room(room: &Path, now: DateTime<Utc>) -> Result<()> {
 
 /// Records job events of `room`. Reads the entry and writes it only when something changed.
 pub(crate) fn record(room: &Path, events: &[Event], now: DateTime<Utc>) -> Result<()> {
+    crate::room_identity::enroll_if_possible(room)?;
     let dir = directory()?;
     let path = entry_path(&dir, room);
     let changed = |entry: &Entry, temporary| {
@@ -491,6 +492,47 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&fs::read(path)?)?,
             entry
         );
+        Ok(())
+    }
+
+    #[test]
+    fn enrollment_keeps_one_legacy_activity_entry_and_its_live_seat() -> Result<()> {
+        use crate::room::Room;
+
+        let root = tempfile::tempdir()?;
+        let room = room(root.path(), "legacy")?;
+        fs::write(room.join("sessions.json"), "{}\n")?;
+        fs::write(
+            room.join("jobs/job.json"),
+            job_record("job", "codex", "running", me()).to_string(),
+        )?;
+        let dir = directory()?;
+        fs::create_dir_all(&dir)?;
+        let path = entry_path(&dir, &room);
+        let legacy = serde_json::to_vec(&serde_json::json!({
+            "room": room,
+            "updated": now(),
+            "jobs": { "job": me() },
+            "seated": { "job": "codex" },
+        }))?;
+        fs::write(&path, &legacy)?;
+
+        let opened = Room::open(&room)?;
+        assert!(opened.id()?.is_none());
+        register_room(&room, now() + TimeDelta::seconds(1))?;
+        let id = opened.id()?.unwrap();
+        assert!(dir.join("by-id").join(format!("{id}.json")).is_file());
+        assert_eq!(fs::read(path)?, legacy);
+        assert_eq!(entries(&dir).count(), 1);
+        assert_eq!(rooms_active_since(now()), std::slice::from_ref(&room));
+        assert_eq!(seated_in(&dir, root.path(), "codex"), 1);
+
+        let copy = root.path().join("copy");
+        fs::create_dir(&copy)?;
+        fs::copy(room.join("sessions.json"), copy.join("sessions.json"))?;
+        fs::copy(room.join("room-id"), copy.join("room-id"))?;
+        assert!(register_room(&copy, now()).is_err());
+        assert!(!entry_path(&dir, &copy).exists());
         Ok(())
     }
 

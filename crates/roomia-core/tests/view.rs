@@ -90,8 +90,15 @@ fn check_read_only(root: &Path) -> Result<()> {
         }))?,
     )?;
 
-    let room = Room::init(root.join("room"))?;
-    let empty = Room::init(root.join("empty"))?;
+    // Use pre-enrollment rooms to exercise snapshots with no state directory at all.
+    let legacy_room = |name: &str| -> Result<Room> {
+        let path = root.join(name);
+        fs::create_dir(&path)?;
+        fs::write(path.join("sessions.json"), "{}\n")?;
+        Room::open(path)
+    };
+    let room = legacy_room("room")?;
+    let empty = legacy_room("empty")?;
     let alternate_config = room.path().join("alternate-config");
     fs::create_dir(&alternate_config)?;
     fs::write(

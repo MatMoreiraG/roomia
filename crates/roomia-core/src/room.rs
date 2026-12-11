@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{CallMetrics, Effort, Usage};
+pub use crate::room_identity::RoomId;
 
 /// One line of `costs.log`: what a call used and where it ran.
 #[derive(Debug, Serialize, Deserialize)]
@@ -160,7 +161,10 @@ impl Room {
             }
             atomic_write(&config, document.to_string().as_bytes())?;
         }
-        Self::open(path)
+        let room = Self::open(path)?;
+        drop(lock);
+        crate::room_identity::enroll_if_possible(room.path())?;
+        Ok(room)
     }
 
     /// Finds the room directory: `explicit` (or a project directory holding `.roomia`), else the
@@ -238,6 +242,17 @@ impl Room {
     /// The room directory holding the board, minutes, costs and sessions.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Reads the room-local marker, if enrolled. A copied marker can carry the same ID.
+    pub fn id(&self) -> Result<Option<RoomId>> {
+        crate::room_identity::read_marker(self.path())
+    }
+
+    /// Records this room's identity and freezes its current storage keys. Verifies ownership
+    /// against the registry if the marker already exists.
+    pub fn enroll(&self) -> Result<RoomId> {
+        crate::room_identity::enroll(self.path())
     }
 
     /// The folder jobs run in, the room directory unless room.toml sets another.
