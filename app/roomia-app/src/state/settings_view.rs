@@ -28,7 +28,7 @@ use roomia_core::{
     },
     quota::{self, Budgets, BudgetsFile, Period},
     route,
-    settings::{self, Applies, Kind, SaveError, Settings},
+    settings::{self, Applies, Kind, SaveError, Settings, THEME_FILE_KEY},
     trust,
 };
 
@@ -69,6 +69,7 @@ impl Page {
 pub enum RowKind {
     Toggle,
     Choice(&'static [&'static str]),
+    ThemeFile,
     Whole,
     Decimal,
     Text,
@@ -89,10 +90,11 @@ pub struct Row {
     pub unit: &'static str,
 }
 
-/// The General page: every field of settings.json, from core's list.
+/// The General page's fields from settings.json.
 pub fn general_rows() -> Vec<Row> {
     settings::FIELDS
         .iter()
+        .filter(|field| field.key != THEME_FILE_KEY)
         .map(|field| {
             let (kind, unit) = match field.kind {
                 Kind::Bool => (RowKind::Toggle, ""),
@@ -136,8 +138,14 @@ const fn icon_row(key: &'static str, label: &'static str) -> Row {
     )
 }
 
-/// The Appearance page: the common theme keys. Every other key stays editable in the file.
+/// The Appearance page: the theme chooser and the common keys of the chosen file.
 pub const APPEARANCE: &[Row] = &[
+    row(
+        THEME_FILE_KEY,
+        "Theme file",
+        RowKind::ThemeFile,
+        "Choose a TOML file from the themes folder in the Roomia config folder.",
+    ),
     row(
         "layout.sidebar_open",
         "Sidebar open",
@@ -374,7 +382,9 @@ impl Value {
                 "false" => Ok(Value::Bool(false)),
                 _ => Err("use true or false".into()),
             },
-            RowKind::Choice(_) | RowKind::Text => Ok(Value::Text(text.to_owned())),
+            RowKind::Choice(_) | RowKind::ThemeFile | RowKind::Text => {
+                Ok(Value::Text(text.to_owned()))
+            }
         }
     }
 
@@ -2009,7 +2019,8 @@ mod tests {
     #[test]
     fn general_rows_follow_core_fields() {
         let rows = general_rows();
-        assert_eq!(rows.len(), settings::FIELDS.len());
+        assert_eq!(rows.len(), settings::FIELDS.len() - 1);
+        assert!(find_row(Page::General, THEME_FILE_KEY).is_none());
         let tab = find_row(Page::General, "startup.tab").unwrap();
         assert_eq!(tab.kind, RowKind::Choice(&["leader", "jobs", "memory"]));
         assert!(find_row(Page::General, "startup.room").unwrap().restart);
@@ -2028,7 +2039,8 @@ mod tests {
         // Icon styles have no value until the theme sets one; the icon job's default applies.
         assert_eq!(appearance_value(&theme, "icons.claude2"), "");
         let mut theme = theme;
-        for row in APPEARANCE {
+        assert_eq!(APPEARANCE[0].key, THEME_FILE_KEY);
+        for row in &APPEARANCE[1..] {
             if let Some(agent) = row.key.strip_prefix("icons.") {
                 theme
                     .icons
@@ -2036,7 +2048,7 @@ mod tests {
             }
         }
         assert_eq!(appearance_value(&theme, "icons.claude2"), "ai");
-        for row in APPEARANCE {
+        for row in &APPEARANCE[1..] {
             assert!(
                 !appearance_value(&theme, row.key).is_empty(),
                 "{} has no value",

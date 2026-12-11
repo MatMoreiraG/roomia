@@ -24,14 +24,14 @@ use gpui::{
 };
 
 use state::settings::SettingsSource;
-use theme::{Loaded, Theme, ThemeSource};
+use theme::{Theme, ThemeSource};
 
 const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--hardware FILE] [--roomia FILE] [--exit-after-ms MS]
        roomia-app --print-theme
        roomia-app --list-rooms [--all]
 
   --room DIR         select this room at start (its project folder or room folder)
-  --theme FILE       theme file to use and watch (default: theme.toml in the roomia config folder)
+  --theme FILE       override the theme file selected in Settings > Appearance
   --hardware FILE    hardware file to use and watch (default: hardware.toml in the roomia config folder)
   --roomia FILE      roomia binary for leader starts and quota refresh (default: beside the app, then PATH)
   --exit-after-ms MS quit after MS milliseconds (for start-up checks)
@@ -50,8 +50,7 @@ struct Args {
     all: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut args = std::env::args().skip(1);
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
         room: None,
         theme: None,
@@ -117,7 +116,7 @@ fn list_rooms(all: bool) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args() {
+    let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(error) => {
             if error.is_empty() {
@@ -136,18 +135,6 @@ fn main() -> ExitCode {
         return list_rooms(args.all);
     }
 
-    // The first theme read happens here so the window opens with it; later changes come from
-    // the background watcher.
-    let mut source = ThemeSource::new(args.theme.clone().or_else(theme::default_path));
-    let first = source.poll();
-    let (theme, from_file, problem) = match first {
-        Some(Loaded::File(theme)) => (*theme, true, None),
-        Some(Loaded::Error(error)) => (Theme::default(), false, Some(error)),
-        _ => (Theme::default(), false, None),
-    };
-    if let Some(problem) = &problem {
-        eprintln!("theme: {problem}; using the default theme");
-    }
     // The first hardware read happens here too; parsing is lenient, so warnings ride along
     // for the Performance page instead of refusing the file.
     let mut hardware_source = state::hardware::HardwareSource::new(
@@ -164,6 +151,19 @@ fn main() -> ExitCode {
     if let Err(problem) = &settings {
         eprintln!("settings: {problem}; using the default settings");
     }
+    // Read the theme before opening a window. Later changes come from the file watcher.
+    let choice = settings
+        .as_ref()
+        .map_or("", |file| file.settings().theme_file.as_str());
+    let mut source = ThemeSource::new(theme::default_path(), args.theme);
+    let (theme, problem) = source
+        .poll(choice, false)
+        .expect("the first poll reads the theme")
+        .into_theme();
+    let theme = theme.unwrap_or_default();
+    if let Some(problem) = &problem {
+        eprintln!("theme: {problem}; using the default theme");
+    }
     let preference = settings
         .as_ref()
         .map(|file| file.settings().render.gpu.clone())
@@ -172,7 +172,6 @@ fn main() -> ExitCode {
     // After `gpu::prepare`: it needs a single-threaded process, and this starts threads.
     crash::init();
     let options = views::Options {
-        theme_path: source.path().filter(|_| from_file).map(ToOwned::to_owned),
         room: args.room,
         exit_after: args.exit_after,
         theme_problem: problem,
