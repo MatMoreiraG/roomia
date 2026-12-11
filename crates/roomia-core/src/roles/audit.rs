@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Action, Capabilities, EditScope};
 use crate::{
-    room::{Room, atomic_write},
+    room::{Room, atomic_write, writes},
     state,
     trust::shell_quote,
     workspace::{Worktree, WorktreeMounts},
@@ -264,13 +264,85 @@ fn git_output<'a>(
 /// A ref move alone cannot establish a policy violation because the leader may commit during calls.
 pub(crate) struct Audit {
     files: BTreeMap<PathBuf, (u32, String)>,
+    room_writes: Option<writes::Snapshot>,
+    room_index: BTreeMap<String, Vec<String>>,
 }
 
 impl Audit {
-    pub(crate) fn capture(protection: &Protection) -> Result<Self> {
+    pub(crate) fn capture(role: &super::Resolved) -> Result<Self> {
+        let protection = &role.protection;
+        let mut room_index = BTreeMap::<String, Vec<String>>::new();
+        let room_writes = (role.capabilities.scope() != EditScope::Workspace
+            && !role.capabilities.room_writes
+            && protection.isolated.is_none()
+            && protection.room == protection.workspace.join(".roomia"))
+        .then(|| -> Result<_> {
+            let paths = writes::FILES
+                .iter()
+                .map(|name| format!(".roomia/{name}"))
+                .collect::<Vec<_>>();
+            if let Some(index) = git_output(
+                &protection.workspace,
+                ["ls-files", "--stage", "-z", "--"]
+                    .into_iter()
+                    .chain(paths.iter().map(String::as_str)),
+            )? {
+                for entry in index.split('\0') {
+                    if let Some((stage, path)) = entry.split_once("\t")
+                        && let Some(name) = path.strip_prefix(".roomia/")
+                    {
+                        room_index
+                            .entry(name.into())
+                            .or_default()
+                            .push(stage.into());
+                    }
+                }
+            }
+            writes::Snapshot::capture(&protection.room, &protection.workspace)
+        })
+        .transpose()?;
         Ok(Self {
             files: protection.hashes()?,
+            room_writes,
+            room_index,
         })
+    }
+
+    fn room_change(&self, after: &Self, room: &Path, path: &Path) -> Option<(bool, bool)> {
+        let (before, after_writes) = self.room_writes.as_ref().zip(after.room_writes.as_ref())?;
+        let name = path.strip_prefix(room).ok()?.to_str()?;
+        writes::FILES.contains(&name).then(|| {
+            let index_changed = self.room_index.get(name) != after.room_index.get(name);
+            let changed = before.changed(after_writes, name);
+            (
+                changed || index_changed,
+                !index_changed && before.explained(after_writes, name),
+            )
+        })
+    }
+
+    pub(crate) fn exclude_room_writes(
+        &self,
+        after: &Self,
+        role: &super::Resolved,
+        report: &mut crate::workspace::Report,
+    ) {
+        if self.room_writes.is_some()
+            && let Some(blame) = &mut report.blame
+        {
+            let count = blame.len();
+            blame.retain(|bytes| {
+                let path = role.protection.workspace.join(OsStr::from_bytes(bytes));
+                !self
+                    .room_change(after, &role.protection.room, &path)
+                    .is_some_and(|(_, explained)| explained)
+            });
+            if blame.len() != count {
+                report.changes = (!blame.is_empty()).then(|| crate::workspace_diff::display(blame));
+                report.unchanged |=
+                    !report.overlapped && report.committed.is_empty() && blame.is_empty();
+            }
+        }
     }
 
     pub(crate) fn violation(
@@ -280,16 +352,17 @@ impl Audit {
         report: &crate::workspace::Report,
     ) -> Option<String> {
         let capabilities = &role.capabilities;
+        let scope = capabilities.scope();
+        let room_file = |path: &Path| self.room_change(after, &role.protection.room, path);
+        let roomia_write = |path: &Path| room_file(path).is_some_and(|(_, explained)| explained);
         let can_commit = capabilities.can.contains(&Action::Commit);
         let isolated = role.protection.isolated.is_some();
         let commits = (can_commit || isolated).then_some(&report.commit_blame);
         let workspace_path =
             |bytes: &[u8]| role.protection.workspace.join(OsStr::from_bytes(bytes));
-        let dirty_on_committed_paths = report
-            .blame
-            .iter()
-            .flatten()
-            .filter(|path| report.committed.contains(*path));
+        let dirty_on_committed_paths = report.blame.iter().flatten().filter(|path| {
+            report.committed.contains(*path) && !roomia_write(&workspace_path(path))
+        });
         let protected_git_changes = commits
             .into_iter()
             .flatten()
@@ -313,11 +386,15 @@ impl Audit {
             .chain(&protected_git_changes)
             .collect::<BTreeSet<_>>()
         {
-            let hashes_changed = self.files.get(path) != after.files.get(path);
+            let hashes_changed = room_file(path).map_or_else(
+                || self.files.get(path) != after.files.get(path),
+                |(changed, _)| changed,
+            );
             let relative = path.strip_prefix(&role.protection.workspace).ok();
             // Git status can omit protected files. For a lone writer, the hashes suffice
             // unless a commit explains the change and there is no attributed dirty write.
             let blamed_write = hashes_changed
+                && !roomia_write(path)
                 && relative.map_or(!report.overlapped, |relative| {
                     let bytes = relative.as_os_str().as_bytes();
                     report
@@ -341,17 +418,33 @@ impl Audit {
                 }
             }
         }
-        let scope = capabilities.scope();
         if scope != EditScope::Workspace {
             let deliveries = role.protection.delivery_dirs();
-            let paths = report
+            let mut paths = report
                 .blame
                 .iter()
                 .flatten()
-                .chain(commits.into_iter().flatten())
+                .map(|bytes| workspace_path(bytes))
+                .filter(|path| !roomia_write(path))
+                .chain(
+                    commits
+                        .into_iter()
+                        .flatten()
+                        .map(|bytes| workspace_path(bytes)),
+                )
                 .collect::<BTreeSet<_>>();
-            for bytes in paths {
-                let path = workspace_path(bytes);
+            if self.room_writes.is_some() && !report.overlapped {
+                paths.extend(writes::FILES.iter().filter_map(|name| {
+                    let path = role.protection.room.join(name);
+                    let relative = path.strip_prefix(&role.protection.workspace).ok()?;
+                    let (changed, explained) = room_file(&path)?;
+                    (changed
+                        && !explained
+                        && !report.committed.contains(relative.as_os_str().as_bytes()))
+                    .then_some(path)
+                }));
+            }
+            for path in paths {
                 if scope == EditScope::ReadOnly
                     || !deliveries.iter().any(|dir| path.starts_with(dir))
                 {
@@ -535,14 +628,14 @@ mod tests {
     impl<'a> Job<'a> {
         fn start(room: &Room, workspace: &'a Workspace, id: &str, rank: u32) -> Result<Self> {
             let role = role(room, rank)?;
-            let before = Audit::capture(&role.protection)?;
+            let before = Audit::capture(&role)?;
             let call = workspace.start(room, id)?;
             Ok(Self { before, call, role })
         }
 
         fn finish(self) -> Result<Option<String>> {
             let report = self.call.finish()?;
-            let after = Audit::capture(&self.role.protection)?;
+            let after = Audit::capture(&self.role)?;
             Ok(self.before.violation(&after, &self.role, &report))
         }
     }

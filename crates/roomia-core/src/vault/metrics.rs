@@ -181,9 +181,10 @@ pub(super) fn append_record(room: &Path, record: &impl Serialize) -> Result<()> 
     let path = room.join(METRICS_FILE);
     let mut line = serde_json::to_string(record)?;
     line.push('\n');
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(line.as_bytes())?;
-    Ok(())
+    crate::room::writes::append(&path, line.as_bytes(), || {
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        Ok(file.write_all(line.as_bytes())?)
+    })
 }
 
 /// Reads `<room>/vault-metrics.jsonl` and aggregates totals. Missing file returns empty stats.
