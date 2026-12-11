@@ -3,6 +3,12 @@
 mod path_config;
 pub use path_config::{ConfigEdit, ConfigRebase, prepare_config_rebase};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod journal;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[doc(hidden)]
+pub use journal::{recover_rename, rename};
+
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -60,6 +66,30 @@ impl RoomLocation {
         }
         path.to_owned()
     }
+
+    /// Resolve a path in the proposed layout, using the source tree during a managed preflight.
+    pub(crate) fn resolve_proposed(&self, path: &Path, before_move: bool) -> io::Result<PathBuf> {
+        if before_move {
+            if let Ok(relative) = path.strip_prefix(&self.workspace) {
+                return self
+                    .recorded_workspace
+                    .join(relative)
+                    .canonicalize()
+                    .map(|canonical| self.remap_path(&canonical));
+            }
+            if path.starts_with(&self.recorded_workspace) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+        }
+        path.canonicalize()
+    }
+
+    pub(crate) fn proposed_entry(&self, path: &Path, before_move: bool) -> PathBuf {
+        if before_move && let Ok(relative) = path.strip_prefix(&self.workspace) {
+            return self.recorded_workspace.join(relative);
+        }
+        path.to_owned()
+    }
 }
 
 /// Locate an enrolled room and workspace by the directory identities recorded at enrollment.
@@ -67,7 +97,17 @@ impl RoomLocation {
 /// path still exists. Automatic discovery checks the recorded paths first and then searches
 /// immediate siblings, including the recorded room subpath inside a moved workspace.
 pub fn locate(id: &RoomId, candidates: Candidates<'_>) -> Result<RoomLocation> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    check_pending(id)?;
     locate_in(&registry::identity_directory()?, id, candidates)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn check_pending(id: &RoomId) -> Result<()> {
+    if let Ok(directory) = registry::identity_directory() {
+        journal::check_pending(&directory, id)?;
+    }
+    Ok(())
 }
 
 fn locate_in(dir: &Path, id: &RoomId, candidates: Candidates<'_>) -> Result<RoomLocation> {

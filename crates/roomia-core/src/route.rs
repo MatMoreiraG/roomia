@@ -750,6 +750,7 @@ fn config_dir_path(room: &Path, dir: &Path, home: Option<&Path>) -> Result<PathB
 pub(crate) fn rebase_config_dirs(
     text: &str,
     location: &crate::room_locator::RoomLocation,
+    before_move: bool,
 ) -> Result<Option<String>> {
     use std::path::Component;
 
@@ -774,7 +775,7 @@ pub(crate) fn rebase_config_dirs(
                 // Collapsing `link/..` would change which directory the setting selects.
                 let prefix = location.remap_path(&normalized);
                 ensure!(
-                    fs::symlink_metadata(prefix)?.is_dir(),
+                    fs::symlink_metadata(location.proposed_entry(&prefix, before_move))?.is_dir(),
                     "[{name}].config_dir crosses a symlink before '..'"
                 );
                 normalized.pop();
@@ -783,8 +784,8 @@ pub(crate) fn rebase_config_dirs(
             }
         }
         let target = location.remap_path(&normalized);
-        let resolved = target
-            .canonicalize()
+        let resolved = location
+            .resolve_proposed(&target, before_move)
             .with_context(|| format!("[{name}].config_dir must resolve at {}", target.display()))?;
         if target != normalized {
             ensure!(
@@ -797,7 +798,11 @@ pub(crate) fn rebase_config_dirs(
             "[{name}].config_dir still points into a previous location"
         );
         let current = config_dir_path(&location.room, dir, home.as_deref())?;
-        if current == target || current.canonicalize().is_ok_and(|path| path == resolved) {
+        if current == target
+            || location
+                .resolve_proposed(&current, before_move)
+                .is_ok_and(|path| path == resolved)
+        {
             continue;
         }
         let rebased = if dir.is_absolute() || dir.starts_with("~") {
@@ -809,7 +814,11 @@ pub(crate) fn rebase_config_dirs(
         changed = true;
     }
     let desired = changed.then(|| document.to_string());
-    Settings::parse_at(desired.as_deref().unwrap_or(text), &location.room)?;
+    if before_move {
+        Settings::parse_at(text, &location.recorded_room)?;
+    } else {
+        Settings::parse_at(desired.as_deref().unwrap_or(text), &location.room)?;
+    }
     Ok(desired)
 }
 
