@@ -49,6 +49,7 @@ codex-out*.txt
 !/deliverables/room-rename-plan.md
 !/deliverables/room-rename-job-2.mbox
 !/deliverables/leader-startup-instructions.md
+!/deliverables/provider-terms.md
 
 # python caches
 __pycache__/
