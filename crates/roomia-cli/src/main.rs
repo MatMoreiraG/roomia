@@ -1922,10 +1922,13 @@ fn run(
             } else {
                 for job in jobs.overview()? {
                     println!(
-                        "{}  {}  {}",
+                        "{}  {}  {}{}",
                         job["label"].as_str().unwrap_or_default(),
                         job["agent"].as_str().unwrap_or_default(),
-                        job["task"].as_str().unwrap_or_default()
+                        job["task"].as_str().unwrap_or_default(),
+                        job["phase"]
+                            .as_str()
+                            .map_or_else(String::new, |phase| format!(" · {phase}"))
                     );
                     // C13: the full ask of a job stopped at a limit, indented under its line.
                     if let Some(message) = job["message"].as_str() {

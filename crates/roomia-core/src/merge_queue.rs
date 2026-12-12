@@ -38,7 +38,7 @@ use crate::{
     platform,
     room::{Room, atomic_write},
     state::{self, UnlockOnDrop},
-    test_runner::{self, RunOpts, TestOutcome, TestState},
+    test_runner::{self, RunOpts, TestCmd, TestOutcome, TestState},
     trust,
     workspace::{self, Candidate, LandError, MergeSource, Worktree},
 };
@@ -526,7 +526,7 @@ fn queue_and_run(
         path: path.clone(),
     };
     log.line(format!("queued as {}", file_name(&path)));
-    let Some(_turn) = wait_turn(&queue, &path, cancel)? else {
+    let Some(_turn) = wait_turn(&queue, &path, jobs, cancel)? else {
         let previous = previous_outcome(jobs, id, entry.state.as_str());
         let outcome = landed_outside::detect(
             room,
@@ -607,7 +607,13 @@ fn finish(
 
 /// Waits until `mine` is the head entry and returns the turn, or `None` once cancelled. While
 /// holding the turn it recovers dead holders in front of it.
-fn wait_turn(queue: &Queue, mine: &Path, cancel: &Cancel<'_>) -> Result<Option<UnlockOnDrop>> {
+fn wait_turn(
+    queue: &Queue,
+    mine: &Path,
+    jobs: &Jobs,
+    cancel: &Cancel<'_>,
+) -> Result<Option<UnlockOnDrop>> {
+    let mut behind = None;
     loop {
         if cancel.requested() {
             return Ok(None);
@@ -640,6 +646,21 @@ fn wait_turn(queue: &Queue, mine: &Path, cancel: &Cancel<'_>) -> Result<Option<U
                 }
             }
             drop(turn);
+        }
+        let blocker = queue
+            .entries()
+            .ok()
+            .and_then(|entries| entries.into_iter().next())
+            .filter(|head| head != mine)
+            .and_then(|head| read_entry(&head).ok().flatten())
+            .map(|entry| entry.id);
+        if behind != blocker {
+            let phase = blocker
+                .as_ref()
+                .map_or_else(|| "queued".into(), |id| format!("queued behind {id}"));
+            if jobs.set_phase(cancel.id, &phase).is_ok() {
+                behind = blocker;
+            }
         }
         thread::sleep(POLL);
     }
@@ -851,6 +872,10 @@ impl Step<'_> {
         write_entry(self.path, &self.entry)
     }
 
+    fn phase(&self, phase: &str) {
+        let _ = Jobs::new(self.room).set_phase(&self.entry.id, phase);
+    }
+
     fn test(&self, policy: &RoomPolicy, sha: &str) -> Result<Tested> {
         if policy.tests.command.trim().is_empty() && policy.tests.folders.is_empty() {
             return Ok(Tested::Unverified(
@@ -899,7 +924,7 @@ impl Step<'_> {
             env: policy.tests.env.clone(),
             tail_lines: LOG_TAIL_LINES,
         };
-        let run = test_runner::run_cancellable(
+        let run = test_runner::run_with_progress(
             checkout.path(),
             &cmds,
             &opts,
@@ -907,7 +932,9 @@ impl Step<'_> {
                 .as_ref()
                 .map(|wrap| wrap as &dyn Fn(Command) -> Command),
             || self.cancel.requested(),
+            |cmd| self.phase(&testing_phase(cmd)),
         );
+        self.phase("merging");
         for command in &run.commands {
             self.log.line(format!(
                 "$ {} (in {}): {}{}{}",
@@ -995,6 +1022,7 @@ fn previous_outcome(jobs: &Jobs, id: &str, state: &str) -> Value {
 }
 
 fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
+    step.phase("merging");
     let worktree = &step.pending.worktree;
     worktree.ensure_no_untracked_files()?;
     let jobs = Jobs::new(step.room);
@@ -1339,6 +1367,27 @@ fn describe(candidate: &Candidate) -> String {
         Candidate::FastForward(sha) => format!("fast-forward to {sha}"),
         Candidate::Merge(sha) => format!("merge commit {sha}"),
         Candidate::Conflict(paths) => format!("conflict in {}", paths.join(", ")),
+    }
+}
+
+pub(crate) fn testing_phase(cmd: &TestCmd) -> String {
+    let detail = if cmd.folder.as_os_str().is_empty() || cmd.folder == Path::new(".") {
+        std::borrow::Cow::Borrowed(cmd.command.as_str())
+    } else {
+        cmd.folder.to_string_lossy()
+    };
+    let detail: String = detail
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    if detail.is_empty() {
+        "testing".into()
+    } else {
+        format!("testing {detail}")
     }
 }
 
@@ -2016,6 +2065,59 @@ mod tests {
             "{value}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn merge_queue_reports_waiting_and_testing_phase_text() -> Result<()> {
+        let fx = Fixture::new()?;
+        let release = fx.dir.join("release");
+        let command = r#"while [ ! -e "$RELEASE" ]; do sleep 0.05; done"#;
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\ntest_timeout = '10s'\n[tests]\ncommand = '{command}'\n\
+             [tests.env]\nRELEASE = {release:?}\n"
+        ))?;
+        let queue = fx.queue()?;
+        let turn = queue.try_turn()?.context("could not hold the queue")?;
+        let blocker = queue.append(
+            &fx.room,
+            &fx.dead_entry("first", EntryState::Testing, &fx.base, 0),
+        )?;
+        let jobs = Jobs::new(&fx.room);
+        jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "new-file", "change")?;
+                jobs.enter_merge(id)?;
+                thread::scope(|scope| -> Result<()> {
+                    let room = &fx.room;
+                    let observer = scope.spawn(move || -> Result<()> {
+                        let shows = |phase| {
+                            jobs::statusline_jobs(room.path())
+                                .iter()
+                                .any(|job| job.id == id && job.phase() == Some(phase))
+                        };
+                        let queued =
+                            wait_until("queued behind first", || shows("queued behind first"));
+                        queue.remove(&blocker)?;
+                        drop(turn);
+                        queued?;
+                        let testing = format!("testing {command}");
+                        wait_until(&testing, || shows(&testing))?;
+                        fs::write(release, "")?;
+                        Ok(())
+                    });
+                    let outcome = fx.process(id, pending);
+                    observer.join().expect("phase observer")?;
+                    assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+                    jobs.finish_merge(id, true, None)?;
+                    assert!(jobs.status(Some(&format!("id {id}")))?["phase"].is_null());
+                    Ok(())
+                })
+            },
+            |_| json!({"text": "reply"}),
+        )
     }
 
     #[test]

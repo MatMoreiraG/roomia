@@ -71,7 +71,7 @@ pub enum Status {
     Running,
     Waiting,
     Handoff,
-    /// The agent finished and the work waits in the merge queue. Holds no chair.
+    /// The agent finished and the work is in the merge queue.
     Merging,
     Done,
     Failed,
@@ -181,6 +181,8 @@ pub(crate) struct Job {
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
     status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     waiting_on: Option<String>,
     pid: u32,
@@ -591,6 +593,7 @@ impl Job {
             started: Utc::now(),
             finished: None,
             status: Status::Running,
+            phase: None,
             waiting_on: None,
             pid,
             session: None,
@@ -635,11 +638,20 @@ impl Job {
     }
 
     fn occupies_chair(&self) -> bool {
-        self.status.seated() || self.stopping
+        self.status.seated() || self.holds_merge_chair() || self.stopping
+    }
+
+    fn holds_merge_chair(&self) -> bool {
+        // Older merging records could still name a chair that had already been released.
+        self.status == Status::Merging && self.chair.is_some() && self.phase.is_some()
     }
 
     pub(crate) fn has_seat(&self) -> bool {
-        self.chair.is_some() && self.status.seated()
+        self.chair.is_some() && (self.status.seated() || self.holds_merge_chair())
+    }
+
+    fn phase(&self) -> Option<&str> {
+        active_phase(self.status, self.phase.as_deref())
     }
 
     fn unread_at(&self, _now: DateTime<Utc>) -> bool {
@@ -710,8 +722,8 @@ impl Job {
     }
 
     fn registry_event(&self) -> registry::Event<'_> {
-        // Cancellation is visible immediately, but the adapter still occupies the chair.
-        let status = if self.stopping {
+        // Keep reporting the seat while a cancelled adapter exits or the merge queue works.
+        let status = if self.stopping || self.holds_merge_chair() {
             Status::Running
         } else {
             self.status
@@ -739,6 +751,7 @@ impl Job {
             self.started = now;
         }
         self.finished = Some(now);
+        self.phase = None;
     }
 }
 
@@ -821,6 +834,8 @@ pub struct JobSummary {
     pub model: Option<String>,
     pub status: Status,
     #[serde(default)]
+    pub(crate) phase: Option<String>,
+    #[serde(default)]
     pub waiting_on: Option<String>,
     pub started: DateTime<Utc>,
     pub finished: Option<DateTime<Utc>>,
@@ -901,7 +916,15 @@ fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
     ))
 }
 
+fn active_phase(status: Status, phase: Option<&str>) -> Option<&str> {
+    phase.filter(|_| matches!(status, Status::Running | Status::Merging))
+}
+
 impl JobSummary {
+    pub fn phase(&self) -> Option<&str> {
+        active_phase(self.status, self.phase.as_deref())
+    }
+
     pub fn unread_finish(&self) -> bool {
         self.unread_at(Utc::now())
     }
@@ -975,9 +998,7 @@ impl<'a> ChairAssignments<'a> {
     }
 
     fn shows(&self, id: &str, chair: Option<usize>, status: Status, handoff: bool) -> bool {
-        // A merging job holds no chair (issue 108): one whose record still names a chair, such as
-        // a merge retried before retries freed it, stays listed even after a later job used and
-        // left that chair.
+        // Keep older merging records visible even if their chair was already reused.
         if status == Status::Merging {
             return true;
         }
@@ -1391,7 +1412,11 @@ impl Jobs {
     pub(crate) fn register_pending(room: &Path, snapshot: &[JobSummary], now: DateTime<Utc>) {
         let mut pending = snapshot
             .iter()
-            .filter(|job| job.status.seated() || job.status == Status::Queued)
+            .filter(|job| {
+                job.status.seated()
+                    || job.status == Status::Queued
+                    || (job.status == Status::Merging && job.chair.is_some() && job.phase.is_some())
+            })
             .peekable();
         if pending.peek().is_none() {
             return;
@@ -2079,6 +2104,7 @@ impl Jobs {
         let explicit = selector.strip_prefix("chair ");
         let number = explicit.unwrap_or(selector);
         let (digits, suffix) = match number.as_bytes().last() {
+            Some(b'M' | b'm') => (&number[..number.len() - 1], Some('M')),
             Some(b'F' | b'f') => (&number[..number.len() - 1], Some('F')),
             Some(b'X' | b'x') => (&number[..number.len() - 1], Some('X')),
             _ => (number, None),
@@ -2102,14 +2128,15 @@ impl Jobs {
             .current(chair)
             .and_then(|id| jobs.iter().find(|job| job.id == id));
         let selected = current.filter(|job| match suffix {
+            Some('M') => job.holds_merge_chair(),
             Some('F') => !job.status.pending(),
             Some('X') => !job.status.pending() && job.status != Status::Done,
-            _ => job.status.seated(),
+            _ => job.status.seated() || job.holds_merge_chair(),
         });
         if let Some(job) = selected {
             let competing: Vec<_> = jobs
                 .iter()
-                .filter(|other| other.chair == Some(chair) && other.status.seated())
+                .filter(|other| other.chair == Some(chair) && other.has_seat())
                 .collect();
             if competing.len() > 1 {
                 let choices = competing
@@ -2365,6 +2392,7 @@ impl Jobs {
             started,
             finished: None,
             status: Status::Handoff,
+            phase: None,
             waiting_on: None,
             pid: 0,
             session: None,
@@ -3190,6 +3218,7 @@ impl Jobs {
             job.session_at = None;
         }
         job.agent = agent.into();
+        job.phase = None;
         job.account = Some(account.to_owned());
         job.config_dir = config_dir;
         job.role.clone_from(&config.role);
@@ -3481,9 +3510,10 @@ impl Jobs {
         };
         JobView {
             label: job.label(),
+            phase: job.phase().map(str::to_owned),
             task: Self::task_summary(&job),
             message: stopped_message(&job),
-            checkout: if job.has_seat() {
+            checkout: if job.chair.is_some() && job.status.seated() {
                 crate::workspace::job_checkout(room, &job.id)
             } else {
                 None
@@ -3676,6 +3706,9 @@ impl Jobs {
             "agent": job.agent, "status": job.status, "waiting_on": job.waiting_on,
             "task": Self::task_summary(job),
         });
+        if let Some(phase) = job.phase() {
+            entry["phase"] = phase.into();
+        }
         // C13: the ask of a job stopped at a limit is listed in full.
         if let Some(message) = stopped_message(job) {
             entry["message"] = message.into();
@@ -4208,8 +4241,20 @@ impl Jobs {
         }))
     }
 
-    /// The agent is done and its work waits in the merge queue: free the chair (the job is no
-    /// longer seated) and seat the next queued job. The status is saved before scheduling.
+    /// Updates the phase on the same job record that holds the merge outcome.
+    pub(crate) fn set_phase(&self, id: &str, phase: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if matches!(job.status, Status::Running | Status::Merging)
+            && job.phase.as_deref() != Some(phase)
+        {
+            job.phase = Some(phase.into());
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    /// Moves the job into the merge queue while keeping its chair reserved.
     pub fn enter_merge(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
@@ -4218,15 +4263,11 @@ impl Jobs {
             "{} is not running, so it cannot enter the merge queue",
             job.label()
         );
-        if let Some(chair) = job.chair.take() {
-            job.vacated_chairs.insert(chair, job.started);
-        }
         job.waiting_on = None;
         job.status = Status::Merging;
+        job.phase = Some("queued".into());
         job.merge_started = Some(Utc::now());
-        self.save(&job)?;
-        let room = self.0.parent().context("missing room")?;
-        self.schedule(RoomPolicy::load(room)?.chairs, &Settings::load(room)?)
+        self.save(&job)
     }
 
     /// Reopens a blocked merge after reattaching to its worktree. Only one retry can claim it.
@@ -4389,8 +4430,8 @@ impl Jobs {
             .with_context(|| format!("{} has no kept checkout to merge", job.label()))?;
         prepare(&mut job)?;
         let now = Utc::now();
-        // Like `enter_merge`: a merging job holds no chair. The chair is recorded as left at the
-        // job's own start, before the shift below, so a job seated there since keeps it.
+        // A retry runs after the job already released its chair. Record the old assignment
+        // before shifting the start below so a job seated there since keeps it.
         if let Some(chair) = job.chair.take() {
             job.vacated_chairs.insert(chair, job.started);
         }
@@ -4401,6 +4442,7 @@ impl Jobs {
         job.merge_retried = true;
         next_vault_attempt(&mut job);
         job.status = Status::Merging;
+        job.phase = Some("queued".into());
         job.pid = process::id();
         job.birth = process_birth(job.pid);
         job.error = None;
@@ -4565,6 +4607,9 @@ impl Jobs {
             "merge": job.merge, "merge_seconds": job.merge_seconds,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
         });
+        if let Some(phase) = job.phase() {
+            view["phase"] = phase.into();
+        }
         if !job.warnings.is_empty() {
             view["warnings"] = json!(job.warnings);
         }
@@ -4635,7 +4680,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
         job.stale = true;
         changed = true;
     }
-    if (job.occupies_chair() || job.status == Status::Queued)
+    if (job.status.seated() || job.stopping || job.status == Status::Queued)
         && !runner_alive(jobs_dir, &job.id, job.pid, job.birth)
     {
         if job.stopping {
@@ -6289,30 +6334,43 @@ mod tests {
     }
 
     #[test]
-    fn a_merging_job_frees_its_chair_for_the_next_queued_job() -> Result<()> {
+    fn merge_phase_text_keeps_the_chair_until_the_outcome() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
-        for chair in 1..=4 {
-            seated(&jobs, &format!("run{chair}"), chair)?;
-        }
+        seated(&jobs, "working", 1)?;
         queue(&jobs, "next", "opencode", &Config::default())?;
-        jobs.schedule(4, &Settings::default())?;
-        assert_eq!(jobs.read("next")?.status, Status::Queued);
 
-        jobs.enter_merge("run2")?;
-        let merging = jobs.read("run2")?;
-        assert_eq!(merging.status, Status::Merging);
-        assert!(!merging.occupies_chair());
-        assert!(merging.status.pending() && !merging.status.seated());
-        assert_eq!(merging.chair, None);
+        jobs.set_phase("working", "fixing round 2 (1200 tokens spent)")?;
+        let overview = jobs.overview()?;
+        assert_eq!(overview[0]["label"], "chair 1");
+        assert_eq!(overview[0]["phase"], "fixing round 2 (1200 tokens spent)");
+
+        jobs.enter_merge("working")?;
+        jobs.schedule(1, &Settings::default())?;
+        let working = jobs.read("working")?;
+        assert!(working.has_seat());
+        assert_eq!(working.chair, Some(1));
+        assert_eq!(working.phase(), Some("queued"));
+        assert_eq!(jobs.status(Some("1M"))?["id"], "working");
+        assert_eq!(jobs.read("next")?.status, Status::Queued);
+        for phase in ["queued behind abcde", "testing crates/core", "merging"] {
+            jobs.set_phase("working", phase)?;
+            let overview = jobs.overview()?;
+            assert_eq!(overview[0]["label"], "merging");
+            assert_eq!(overview[0]["phase"], phase);
+            assert_eq!(overview[0]["chair"], 1);
+        }
+
+        jobs.finish_merge("working", false, Some("conflict in a.rs".into()))?;
+        let blocked = jobs.status(Some("working"))?;
+        assert_eq!(blocked["blocked_reason"], "conflict in a.rs");
+        assert!(blocked.get("phase").is_none());
+        jobs.schedule(1, &Settings::default())?;
         let next = jobs.read("next")?;
         assert_eq!(next.status, Status::Running);
-        assert_eq!(next.chair, Some(2));
-        // A job that is not seated cannot enter the queue.
-        assert!(jobs.enter_merge("next").is_ok());
-        assert!(jobs.enter_merge("run2").is_err());
+        assert_eq!(next.chair, Some(1));
         Ok(())
     }
 

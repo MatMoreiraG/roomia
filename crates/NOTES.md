@@ -931,10 +931,10 @@ again as soon as it has picked its session. With `session = "continue"` as the d
 agent therefore run one at a time as before. Calls take the lowest free chair in arrival order among
 eligible jobs. An agent at its cap, or with a continuing call waiting, leaves its next job standing so
 other agents can take free chairs; its later jobs never pass that one. Jobs in their own checkout
-take no workspace lock. When the agent finishes they show `merging`, which holds no chair, while the
-merge queue tests and lands them, so the next job is seated at once. In a room with worktrees off,
-the workspace lock still applies after admission. If a retry changes to a busy agent, the job
-rejoins the queue.
+take no workspace lock. A job keeps its chair through checks, fix rounds, and the merge queue until
+it reaches a final result. `roomia jobs`, the Claude Code status line, and MCP `room_status` show
+the current phase. In a room with worktrees off, the workspace lock still applies after admission.
+If a retry changes to a busy agent, the job rejoins the queue.
 
 To cap an agent over all rooms, add a `chairs` object to `~/.config/roomia/settings.json` (or a `[chairs]` table in `config.toml` as fallback), such as `"codex": 3` and `"local": 1`. The number is the most jobs of that agent running at once, summed over every room. Each room finds occupied seats in the room registry (`$XDG_STATE_HOME/roomia/rooms/`) and checks the live process and current job record for each seat. Both initial seating and a fallback that claims a capped agent hold the user-wide lock `rooms/.chairs.lock` through publication. A job waits queued while the cap is full. A cancelled background call keeps its room and global seat until the runner has reaped the adapter and recorded completion or the runner is detected dead. Zero and non-integer caps are ignored.
 

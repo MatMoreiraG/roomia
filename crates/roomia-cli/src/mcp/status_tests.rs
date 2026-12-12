@@ -18,6 +18,35 @@ fn room_status_matches_legacy_snapshots() {
     );
 }
 
+#[test]
+fn room_status_includes_active_phase_text() {
+    crate::with_test_home(
+        "mcp::status_tests::room_status_includes_active_phase_text",
+        |home| {
+            let room = Room::init(home.join("room")).unwrap();
+            let jobs = room.path().join("jobs");
+            fs::create_dir_all(&jobs).unwrap();
+            let record = json!({
+                "id": "working", "chair": 1, "agent": "codex", "status": "running",
+                "started": Utc::now(), "pid": u32::MAX - 1, "task": "Apply the fix",
+                "phase": "fixing round 2 (1200 tokens spent)",
+            });
+            fs::write(
+                jobs.join("working.json"),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+            let lock = fs::File::create(jobs.join("working.run")).unwrap();
+            lock.lock().unwrap();
+            for compact in [true, false] {
+                let status = room_status(&room, compact, 1).unwrap();
+                assert_eq!(status["jobs"][0]["label"], "chair 1");
+                assert_eq!(status["jobs"][0]["phase"], record["phase"]);
+            }
+        },
+    );
+}
+
 fn compare_status(home: &Path) -> Result<()> {
     // The snapshots show the operator role on, its default where a real sandbox exists. Elsewhere
     // it starts off and every agent's role lists differ.

@@ -596,6 +596,17 @@ pub(crate) fn run_cancellable(
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: impl Fn() -> bool,
 ) -> TestOutcome {
+    run_with_progress(checkout, cmds, opts, sandbox, cancelled, |_| {})
+}
+
+pub(crate) fn run_with_progress(
+    checkout: &Path,
+    cmds: &[TestCmd],
+    opts: &RunOpts,
+    sandbox: Option<&dyn Fn(Command) -> Command>,
+    cancelled: impl Fn() -> bool,
+    starting: impl Fn(&TestCmd),
+) -> TestOutcome {
     if cmds.is_empty() {
         return TestOutcome::unverified("no test command configured or detected");
     }
@@ -603,7 +614,10 @@ pub(crate) fn run_cancellable(
     let commands: Vec<TestCommandOutcome> = cmds
         .iter()
         .take_while(|_| !cancelled())
-        .map(|cmd| run_one(checkout, cmd, opts, sandbox, &cancelled))
+        .map(|cmd| {
+            starting(cmd);
+            run_one(checkout, cmd, opts, sandbox, &cancelled)
+        })
         .collect();
     // A cancel that skipped commands must not read as a pass for the ones that never ran.
     let skipped = commands.len() < cmds.len();

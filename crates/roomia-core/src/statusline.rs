@@ -436,6 +436,7 @@ mod tests {
             vacated_chairs: Default::default(),
             agent: "codex".into(),
             status,
+            phase: None,
             waiting_on: None,
             started: at(started),
             finished: finished.map(at),
