@@ -349,7 +349,29 @@ struct Models {
 /// call), cached in `$XDG_CACHE_HOME/roomia` for a day. `None` when the CLI never gave a list
 /// (not installed, failed).
 pub fn models(home: &Path) -> Option<Vec<String>> {
-    models_with(&cache_dir(home).join(MODELS_FILE), Utc::now(), || {
+    read_models(home, |_| MODELS_TTL)
+}
+
+/// [`models`] for the local agent's setup check: a cached list without a `local/` id is read
+/// again once it is older than [`LOCAL_MISS_TTL`], so a `local` provider the user just added to
+/// `opencode.json` shows up in minutes rather than a day.
+pub fn models_for_local(home: &Path) -> Option<Vec<String>> {
+    read_models(home, local_ttl)
+}
+
+/// How long a cached list without a `local/` id stays fresh.
+const LOCAL_MISS_TTL: TimeDelta = TimeDelta::minutes(5);
+
+fn local_ttl(models: &[String]) -> TimeDelta {
+    if models.iter().any(|id| id.starts_with("local/")) {
+        MODELS_TTL
+    } else {
+        LOCAL_MISS_TTL
+    }
+}
+
+fn read_models(home: &Path, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Vec<String>> {
+    models_with(&cache_dir(home).join(MODELS_FILE), Utc::now(), ttl, || {
         let mut cmd = Command::new("opencode");
         cmd.arg("models").env("NO_COLOR", "1");
         let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
@@ -361,9 +383,11 @@ pub fn models(home: &Path) -> Option<Vec<String>> {
     })
 }
 
+/// The cached list while `ttl` of it says it is fresh, else what `fetch` gives (and cache it).
 fn models_with(
     path: &Path,
     now: DateTime<Utc>,
+    ttl: impl Fn(&[String]) -> TimeDelta,
     fetch: impl FnOnce() -> Option<Vec<String>>,
 ) -> Option<Vec<String>> {
     let cached: Models = fs::read(path)
@@ -372,7 +396,7 @@ fn models_with(
         .unwrap_or_default();
     let fresh = cached
         .read_at
-        .is_some_and(|at| at <= now && now - at < MODELS_TTL);
+        .is_some_and(|at| at <= now && now - at < ttl(&cached.models));
     if fresh && !cached.models.is_empty() {
         return Some(cached.models);
     }
@@ -584,21 +608,37 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("cache").join(MODELS_FILE);
         let now = Utc::now();
+        let day = |_: &[String]| MODELS_TTL;
         assert_eq!(
-            models_with(&path, now, || Some(ids.clone())),
+            models_with(&path, now, day, || Some(ids.clone())),
             Some(ids.clone())
         );
         // Fresh: the CLI is not asked again.
         assert_eq!(
-            models_with(&path, now, || panic!("fetched")),
+            models_with(&path, now, day, || panic!("fetched")),
             Some(ids.clone())
         );
         // Stale and the CLI fails: the old list stays.
         let later = now + TimeDelta::hours(25);
-        assert_eq!(models_with(&path, later, || None), Some(ids));
+        assert_eq!(models_with(&path, later, day, || None), Some(ids.clone()));
         assert_eq!(
-            models_with(&dir.path().join("none.json"), now, || None),
+            models_with(&dir.path().join("none.json"), now, day, || None),
             None
+        );
+
+        // The local check reads a list without a `local/` id again after a few minutes, and a
+        // list with one keeps for the day.
+        let soon = now + TimeDelta::minutes(6);
+        let with_local = vec!["local/local".to_owned()];
+        assert_eq!(
+            models_with(&path, soon, local_ttl, || Some(with_local.clone())),
+            Some(with_local.clone())
+        );
+        assert_eq!(
+            models_with(&path, soon + TimeDelta::hours(1), local_ttl, || panic!(
+                "fetched"
+            )),
+            Some(with_local)
         );
         Ok(())
     }

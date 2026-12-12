@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::{
     accounts,
     adapter::Effort,
-    adapters::local::{Local, LocalStatus},
+    adapters::local::{Local, LocalSetup, LocalStatus},
     call_policy::RoomPolicy,
     instances::{self, Agent, Instance},
     jobs::{Jobs, Status},
@@ -258,6 +258,9 @@ pub struct LocalView {
     pub busy: bool,
     pub slots_processing: Option<bool>,
     pub server_online: bool,
+    /// Roomia's own setup check (server, OpenCode `local` provider, power); `None` when the
+    /// helper command decides and `reason` is its words.
+    pub setup: Option<LocalSetup>,
 }
 
 /// Whether the background worker is running and how many jobs it has queued.
@@ -275,6 +278,7 @@ impl From<LocalStatus> for LocalView {
             busy: status.busy.is_busy(),
             slots_processing: status.busy.slots_processing,
             server_online: status.server_online,
+            setup: status.setup,
         }
     }
 }

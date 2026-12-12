@@ -273,9 +273,7 @@ impl QuotaRow {
             .iter()
             .filter_map(|account| {
                 if account.adapter == Agent::Local {
-                    return local.map(|local| {
-                        Self::of(account, QuotaStatus::local(local.ready, &local.reason))
-                    });
+                    return local.map(|local| Self::of(account, QuotaStatus::local(local)));
                 }
                 Self::from_account(account, now, near_cap)
             })
@@ -390,12 +388,17 @@ impl QuotaStatus {
         Self::Availability(Availability { available, text })
     }
 
-    /// The local agent is available when core says it can take a call; otherwise the failing
-    /// conditions are named when they can be read from `reason`.
-    fn local(ready: bool, reason: &str) -> Self {
-        let reasons = local_reasons(reason);
+    /// The local agent is available when core says it can take a call. Otherwise roomia's own
+    /// setup check gives the first failing line (no server, no `local` provider in OpenCode, on
+    /// battery), and a helper's words are read for the failing conditions they name.
+    fn local(local: &LocalView) -> Self {
+        let ready = local.ready;
+        let reasons = local_reasons(&local.reason);
+        let own_reason = local.setup.as_ref().and_then(|setup| setup.reason());
         let text = if ready {
             "Available".to_owned()
+        } else if let Some(line) = own_reason {
+            format!("Not available: {line}")
         } else if reasons.is_empty() {
             "Not available".to_owned()
         } else {
@@ -1280,6 +1283,7 @@ mod tests {
             busy: false,
             slots_processing: None,
             server_online: false,
+            setup: None,
         }
     }
 
@@ -1417,6 +1421,33 @@ mod tests {
             let blocked = local_view(false, reason);
             assert_eq!(availability(&rows(Some(&blocked))[0]), (false, text));
         }
+    }
+
+    #[test]
+    fn local_row_shows_the_first_failing_setup_line() {
+        use roomia_core::adapters::local::{LocalSetup, SetupCheck};
+        let account = account_quota("local", Agent::Local, &[], None);
+        let check = |ok: bool, line: &str| SetupCheck {
+            ok,
+            line: line.into(),
+        };
+        let provider = "OpenCode has no `local` provider; see docs/local-models.md";
+        let mut view = local_view(false, provider);
+        view.setup = Some(LocalSetup {
+            server: check(true, "LM Studio at http://127.0.0.1:1234"),
+            opencode: check(false, provider),
+            power: check(false, "on battery"),
+        });
+        let rows = QuotaRow::from_accounts(
+            std::slice::from_ref(&account),
+            &Utc::now(),
+            5.0,
+            Some(&view),
+        );
+        assert_eq!(
+            availability(&rows[0]),
+            (false, format!("Not available: {provider}").as_str())
+        );
     }
 
     #[test]

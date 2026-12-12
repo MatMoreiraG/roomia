@@ -1,10 +1,11 @@
 //! The `local` agent: OpenCode on a model served from this machine.
 //!
 //! With the helper command (`local_ctl`, `llm-local` by default) configured and found, the helper
-//! decides availability and starts and stops the server, as before. Without it, roomia decides:
-//! the `power` rule of `[local]` in routing.toml must pass and a server must answer (the `url`
-//! there, else LM Studio or llama-server on their usual ports). Roomia never starts or stops a
-//! server itself.
+//! decides availability and starts and stops the server, as before. Without it, roomia checks the
+//! documented setup ([`LocalSetup`], docs/local-models.md): a server answers (the `url` of
+//! `[local]` in routing.toml, else LM Studio or llama-server on their usual ports), OpenCode lists
+//! a `local/` model, and the `power` rule passes. Roomia never starts or stops a server and never
+//! writes OpenCode's config.
 
 use std::{
     env,
@@ -36,6 +37,11 @@ const NO_SERVER: &str =
 
 const ON_BATTERY: &str = "on battery";
 
+const NO_PROVIDER: &str = "OpenCode has no `local` provider; see docs/local-models.md";
+
+const NO_OPENCODE: &str =
+    "OpenCode is not installed or `opencode models` failed; see docs/local-models.md";
+
 /// What answered a probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerKind {
@@ -45,6 +51,117 @@ pub enum ServerKind {
     LlamaCpp,
     /// The `url` set in routing.toml: `GET /v1/models` answered 200.
     Configured,
+}
+
+impl ServerKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LmStudio => "LM Studio",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Configured => "the configured server",
+        }
+    }
+}
+
+/// One fact of [`LocalSetup`]: whether it holds, and a short English line saying what was found.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SetupCheck {
+    pub ok: bool,
+    pub line: String,
+}
+
+impl SetupCheck {
+    fn pass(line: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            line: line.into(),
+        }
+    }
+
+    fn fail(line: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            line: line.into(),
+        }
+    }
+}
+
+/// The documented local setup (docs/local-models.md) as three separate facts. Roomia only looks;
+/// it configures nothing.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct LocalSetup {
+    /// A server answers its probe: which kind and URL, or what was tried.
+    pub server: SetupCheck,
+    /// `opencode models` lists an id starting with `local/`.
+    pub opencode: SetupCheck,
+    /// The `power` rule of `[local]` passes now.
+    pub power: SetupCheck,
+}
+
+impl LocalSetup {
+    /// The three facts from what was read: the server search, the ids `opencode models` gave
+    /// (`None` when it gave none), and the power rule with the machine's power now.
+    pub fn from_parts(
+        server: Result<Server, String>,
+        models: Option<&[String]>,
+        rule: LocalPower,
+        power: Power,
+    ) -> Self {
+        let server = match server {
+            Ok(server) => SetupCheck::pass(format!("{} at {}", server.kind.label(), server.url)),
+            Err(reason) => SetupCheck::fail(reason),
+        };
+        let opencode = match models {
+            None => SetupCheck::fail(NO_OPENCODE),
+            Some(models) => {
+                let local: Vec<&str> = models
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| id.starts_with("local/"))
+                    .collect();
+                if local.is_empty() {
+                    SetupCheck::fail(NO_PROVIDER)
+                } else {
+                    SetupCheck::pass(format!("OpenCode lists {}", local.join(", ")))
+                }
+            }
+        };
+        let power = match (rule, power) {
+            (LocalPower::BatteryPauses, Power::Battery) => SetupCheck::fail(ON_BATTERY),
+            (LocalPower::Always, _) => SetupCheck::pass("power rule `always`"),
+            (_, Power::Mains) => SetupCheck::pass("on mains power"),
+            (_, Power::Unknown) => SetupCheck::pass("power source unknown; not paused"),
+        };
+        Self {
+            server,
+            opencode,
+            power,
+        }
+    }
+
+    /// True only when all three facts hold.
+    pub fn ready(&self) -> bool {
+        self.checks().iter().all(|check| check.ok)
+    }
+
+    /// The facts in the order they are reported: server, OpenCode, power.
+    pub fn checks(&self) -> [&SetupCheck; 3] {
+        [&self.server, &self.opencode, &self.power]
+    }
+
+    /// The first failing line; `None` when the setup is ready.
+    pub fn reason(&self) -> Option<&str> {
+        self.checks()
+            .into_iter()
+            .find(|check| !check.ok)
+            .map(|check| check.line.as_str())
+    }
+}
+
+/// The documented setup checked for `room`, with OpenCode's model list read from the default
+/// home. This is what the local agent's status uses when no helper command is found.
+pub fn setup(room: &Room) -> LocalSetup {
+    Local::default().setup(room)
 }
 
 /// An OpenAI-compatible server on this machine (or wherever `url` points).
@@ -192,28 +309,8 @@ pub fn find_server(url: Option<&str>) -> Result<Server, String> {
     }
 }
 
-/// Roomia's own decision without the helper: the power rule first, then a server.
-fn own_check(
-    rule: LocalPower,
-    power: Power,
-    find: impl FnOnce() -> Result<Server, String>,
-) -> Result<Server, String> {
-    if rule == LocalPower::BatteryPauses && power == Power::Battery {
-        return Err(ON_BATTERY.into());
-    }
-    find()
-}
-
 fn local_settings(room: &Room) -> Result<route::Settings, String> {
     route::Settings::load(room.path()).map_err(|error| format!("{error:#}"))
-}
-
-/// [`own_check`] with the room's `[local]` settings and the machine's power now.
-fn own(room: &Room) -> Result<Server, String> {
-    let settings = local_settings(room)?;
-    own_check(settings.local_power(), power::current(), || {
-        find_server(settings.local_url())
-    })
 }
 
 /// The power rule alone: what an active call rechecks every second without the helper. A busy
@@ -247,8 +344,12 @@ pub struct LocalPowerUnavailable;
 pub struct LocalStatus {
     pub ready: bool,
     pub server_online: bool,
+    /// Without the helper: the first failing line of `setup`, or `ready`. With it: the helper's
+    /// own words.
     pub reason: String,
     pub busy: Busy,
+    /// Roomia's own check; `None` when the helper command decides.
+    pub setup: Option<LocalSetup>,
 }
 
 impl std::fmt::Display for LocalPowerUnavailable {
@@ -296,17 +397,28 @@ impl Local {
         Ok(self.control(room, action, timeout)?.status.success())
     }
 
-    pub fn available(&self, room: &Room) -> bool {
-        self.available_via(room, || own(room))
+    /// The documented setup for `room`: the server search (the `url` of `[local]`, else the
+    /// default candidates), the `local/` ids of `opencode models`, and the `power` rule now.
+    pub fn setup(&self, room: &Room) -> LocalSetup {
+        let models = opencode::models_for_local(&self.0.home);
+        let (server, rule) = match local_settings(room) {
+            Ok(settings) => (find_server(settings.local_url()), settings.local_power()),
+            Err(reason) => (Err(reason), LocalPower::default()),
+        };
+        LocalSetup::from_parts(server, models.as_deref(), rule, power::current())
     }
 
-    /// The helper's `ok` when the helper is found, else `own` (roomia's own check).
-    fn available_via(&self, room: &Room, own: impl FnOnce() -> Result<Server, String>) -> bool {
+    pub fn available(&self, room: &Room) -> bool {
+        self.available_via(room, || self.setup(room))
+    }
+
+    /// The helper's `ok` when the helper is found, else `setup` (roomia's own check).
+    fn available_via(&self, room: &Room, setup: impl FnOnce() -> LocalSetup) -> bool {
         if self.helper().is_some() {
             self.ctl(room, "ok", Duration::from_secs(5))
                 .unwrap_or(false)
         } else {
-            own().is_ok()
+            setup().ready()
         }
     }
 
@@ -322,13 +434,14 @@ impl Local {
     /// Cheap readiness snapshot for posture and leader briefings.
     pub fn status(&self, room: &Room) -> Result<LocalStatus> {
         if self.helper().is_none() {
-            let check = own(room);
+            let setup = self.setup(room);
             let busy = busy(room)?;
             return Ok(LocalStatus {
-                ready: check.is_ok(),
-                server_online: check.is_ok() || busy.slots_processing.is_some(),
-                reason: check.map_or_else(|reason| reason, |_| "ready".into()),
+                ready: setup.ready(),
+                server_online: setup.server.ok || busy.slots_processing.is_some(),
+                reason: setup.reason().unwrap_or("ready").to_owned(),
                 busy,
+                setup: Some(setup),
             });
         }
         let ready = self.available(room);
@@ -363,14 +476,19 @@ impl Local {
                     .unwrap_or_else(|| UNAVAILABLE.into())
             },
             busy,
+            setup: None,
         })
     }
 
     fn check_power(&self, room: &Room) -> Result<()> {
         if self.helper().is_none() {
-            return own(room)
-                .map(drop)
-                .map_err(|reason| anyhow::Error::new(LocalPowerUnavailable).context(reason));
+            let setup = self.setup(room);
+            return match setup.reason() {
+                None => Ok(()),
+                Some(reason) => {
+                    Err(anyhow::Error::new(LocalPowerUnavailable).context(reason.to_owned()))
+                }
+            };
         }
         if !self.available(room) {
             return Err(LocalPowerUnavailable.into());
@@ -772,29 +890,95 @@ mod tests {
             ..Config::default()
         });
         assert!(local.helper().is_none());
-        let lm = Server::loopback(ServerKind::LmStudio, 1234);
-        assert!(local.available_via(&room, || Ok(lm.clone())));
-        assert!(!local.available_via(&room, || Err(NO_SERVER.into())));
+        assert!(local.available_via(&room, || all_set(LocalPower::BatteryPauses, Power::Mains)));
+        assert!(!local.available_via(&room, || LocalSetup::from_parts(
+            Err(NO_SERVER.into()),
+            Some(&models()),
+            LocalPower::BatteryPauses,
+            Power::Mains,
+        )));
         assert!(!local.stop_server(&room, &Busy::default())?);
+        Ok(())
+    }
 
-        let battery = own_check(LocalPower::BatteryPauses, Power::Battery, || {
-            unreachable!("on battery skips the server probe")
-        });
-        assert_eq!(battery, Err(ON_BATTERY.into()));
+    fn models() -> Vec<String> {
+        vec!["opencode/big-pickle".into(), "local/local".into()]
+    }
+
+    fn all_set(rule: LocalPower, power: Power) -> LocalSetup {
+        let lm = Server::loopback(ServerKind::LmStudio, 1234);
+        LocalSetup::from_parts(Ok(lm), Some(&models()), rule, power)
+    }
+
+    #[test]
+    fn the_setup_is_ready_only_when_all_three_facts_hold() {
+        let ready = all_set(LocalPower::BatteryPauses, Power::Mains);
+        assert!(ready.ready());
+        assert_eq!(ready.reason(), None);
+        assert_eq!(ready.server.line, "LM Studio at http://127.0.0.1:1234");
+        assert_eq!(ready.opencode.line, "OpenCode lists local/local");
+        assert_eq!(ready.power.line, "on mains power");
         for (rule, power) in [
             (LocalPower::Always, Power::Battery),
-            (LocalPower::BatteryPauses, Power::Mains),
             (LocalPower::BatteryPauses, Power::Unknown),
         ] {
-            assert_eq!(own_check(rule, power, || Ok(lm.clone())), Ok(lm.clone()));
+            assert!(all_set(rule, power).ready(), "{rule:?} {power:?}");
+        }
+
+        // Each fact failing alone names itself and leaves the other two passing.
+        let no_server = LocalSetup::from_parts(
+            Err(NO_SERVER.into()),
+            Some(&models()),
+            LocalPower::BatteryPauses,
+            Power::Mains,
+        );
+        let no_provider = LocalSetup::from_parts(
+            Ok(Server::loopback(ServerKind::LlamaCpp, 8080)),
+            Some(&[
+                "opencode/big-pickle".to_owned(),
+                "lmstudio/local".to_owned(),
+            ]),
+            LocalPower::BatteryPauses,
+            Power::Mains,
+        );
+        let battery = all_set(LocalPower::BatteryPauses, Power::Battery);
+        for (setup, reason, failing) in [
+            (&no_server, NO_SERVER, 0),
+            (&no_provider, NO_PROVIDER, 1),
+            (&battery, ON_BATTERY, 2),
+        ] {
+            assert!(!setup.ready());
+            assert_eq!(setup.reason(), Some(reason));
+            let ok: Vec<bool> = setup.checks().iter().map(|check| check.ok).collect();
+            let mut expected = [true; 3];
+            expected[failing] = false;
+            assert_eq!(ok, expected, "{reason}");
         }
         assert_eq!(
-            own_check(LocalPower::BatteryPauses, Power::Mains, || Err(
-                NO_SERVER.into()
-            )),
-            Err(NO_SERVER.into())
+            no_provider.server.line,
+            "llama.cpp at http://127.0.0.1:8080"
         );
-        Ok(())
+
+        // OpenCode missing (or `opencode models` failing) is its own line.
+        let missing = LocalSetup::from_parts(
+            Ok(Server::loopback(ServerKind::LmStudio, 1234)),
+            None,
+            LocalPower::BatteryPauses,
+            Power::Mains,
+        );
+        assert!(!missing.ready());
+        assert_eq!(missing.reason(), Some(NO_OPENCODE));
+        assert!(missing.server.ok && missing.power.ok);
+
+        // The first failing line is the reason: server, then OpenCode, then power.
+        let none = LocalSetup::from_parts(
+            Err(NO_SERVER.into()),
+            None,
+            LocalPower::BatteryPauses,
+            Power::Battery,
+        );
+        assert_eq!(none.reason(), Some(NO_SERVER));
+        assert!(none.checks().iter().all(|check| !check.ok));
     }
 
     #[test]
@@ -809,10 +993,14 @@ mod tests {
             ..Config::default()
         });
         assert!(local.helper().is_some());
-        let lm = Server::loopback(ServerKind::LmStudio, 1234);
-        assert!(!local.available_via(&room, || Ok(lm.clone())));
+        assert!(!local.available_via(&room, || all_set(LocalPower::Always, Power::Mains)));
         fs::write(workspace.join("ok"), "exit 0\n")?;
-        assert!(local.available_via(&room, || Err(NO_SERVER.into())));
+        assert!(local.available_via(&room, || LocalSetup::from_parts(
+            Err(NO_SERVER.into()),
+            None,
+            LocalPower::BatteryPauses,
+            Power::Battery,
+        )));
         // A bare name is looked up on PATH.
         let on_path = Local(Config {
             local_ctl: "sh".into(),
