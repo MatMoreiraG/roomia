@@ -20,6 +20,16 @@ Requirements in short:
 
 ## Path A: Arch Linux
 
+The short way is the package in this repository. It builds the CLI and the app together, installs both, and pulls in the system packages itself. `makepkg -si` asks for sudo to install them.
+
+```sh
+git clone https://github.com/MatMoreiraG/roomia.git
+cd roomia/packaging/aur
+makepkg -si
+```
+
+The package is not on the AUR yet. The steps below build it by hand and also work on any Arch based system.
+
 1. Install the system packages. These are the ones CI installs on Arch:
 
    ```sh

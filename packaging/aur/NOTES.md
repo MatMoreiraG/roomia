@@ -1,6 +1,6 @@
 # roomia-git AUR package: notes
 
-This folder is a draft. Nothing is published from it yet.
+This folder is the package source. It is not on the AUR yet: new registrations there are paused. Until then it is built from the repository with `makepkg -si` in this folder (see INSTALL.md).
 
 ## What the package builds
 
