@@ -106,6 +106,11 @@ pub(crate) struct HomeMounts<'a> {
     pub hide: &'a [PathBuf],
 }
 
+#[cfg(any(target_os = "linux", test, feature = "test-support"))]
+pub(crate) fn test_fixture_cache(home: &Path) -> PathBuf {
+    home.join(".cache/roomia/test-fixtures")
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SandboxPolicy<'a> {
     pub routing: &'a Path,

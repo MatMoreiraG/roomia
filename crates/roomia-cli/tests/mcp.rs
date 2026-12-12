@@ -11,7 +11,7 @@ mod job_channel;
 mod terminal;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use roomia_core::{TestStateHome, call_approval, room::Room};
+use roomia_core::{TestStateHome, call_approval, room::Room, test_fixture_dir};
 use serde_json::{Value, json};
 use terminal::terminal_output;
 
@@ -27,31 +27,11 @@ fn tool(id: u32, name: &str, arguments: Value) -> Value {
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
 }
 
-/// The first of `candidates` that the sandbox leaves visible: it masks /tmp, and /var/tmp in
-/// native mode, so a fixture (and the fake agent tools on its PATH) must live elsewhere.
-fn sandbox_visible(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    candidates.into_iter().find_map(|path| {
-        let path = path.canonicalize().ok()?;
-        (!path.starts_with("/tmp") && !path.starts_with("/var/tmp")).then_some(path)
-    })
-}
-
-// Place tools and fixtures where both sandbox modes can see them, wherever the checkout lives.
 fn fixture_dir() -> std::io::Result<FixtureDir> {
-    let base = sandbox_visible(
-        [env!("CARGO_MANIFEST_DIR"), env!("CARGO_TARGET_TMPDIR")]
-            .into_iter()
-            .map(PathBuf::from)
-            .chain(std::env::var_os("HOME").map(PathBuf::from)),
-    )
-    .ok_or_else(|| {
-        std::io::Error::other(
-            "sandbox fixtures need a directory outside /tmp and /var/tmp, which the sandbox \
-             masks, but the checkout, the Cargo target directory and HOME are all inside them; \
-             run from a checkout, CARGO_TARGET_DIR or HOME elsewhere",
-        )
-    })?;
-    let dir = tempfile::tempdir_in(base)?;
+    let dir = test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?;
     // In-process Jobs calls and the fixture's Roomia subprocesses must see the same state.
     let state = TestStateHome::set(dir.path().join("state"));
     Ok(FixtureDir { _state: state, dir })
@@ -71,14 +51,6 @@ impl FixtureDir {
 #[test]
 fn sandbox_fixtures_avoid_the_directories_the_sandbox_masks() -> Result<()> {
     let dir = fixture_dir()?;
-    let masked = tempfile::tempdir_in("/tmp")?;
-    let visible = dir.path().join("visible");
-    fs::create_dir(&visible)?;
-    assert_eq!(
-        sandbox_visible([masked.path().into(), "/var/tmp".into(), visible.clone()]),
-        Some(visible.canonicalize()?)
-    );
-    assert_eq!(sandbox_visible([masked.path().into()]), None);
     let base = dir.path().canonicalize()?;
     assert!(!base.starts_with("/tmp") && !base.starts_with("/var/tmp"));
     Ok(())
@@ -5093,24 +5065,20 @@ fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()>
 }
 
 #[test]
-fn isolated_merge_lands_the_work_and_preserves_ignored_files() -> Result<()> {
+fn isolated_merge_cleans_job_files_and_preserves_main_ignored_files() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
+    let main_ignored = project.join("ignored/data");
+    fs::create_dir(project.join("ignored"))?;
+    fs::write(&main_ignored, "main copy\n")?;
+
     let result = fixture.call(&["chair-a", "ignored", "--role", "operator"])?;
     assert_eq!(result["text"], "done");
-    assert!(
-        result["warning"]
-            .as_str()
-            .unwrap()
-            .contains("but kept worktree")
-    );
-    // Called agents no longer commit or stage (#98): roomia seals the diff. What stays covered here is
-    // that a merge lands the work and keeps ignored files in the retained checkout.
+    assert_eq!(result["merge"]["state"], "accepted_unverified", "{result}");
+    assert!(result["warning"].is_null(), "{result}");
     assert_eq!(fs::read_to_string(project.join("saved"))?, "merged\n");
-    assert_eq!(
-        fs::read_to_string(fixture.cwd("chair-a")?.join("ignored/data"))?,
-        "keep me\n"
-    );
+    assert_eq!(fs::read_to_string(main_ignored)?, "main copy\n");
+    assert!(!fixture.cwd("chair-a")?.try_exists()?);
     Ok(())
 }
 

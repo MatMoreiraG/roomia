@@ -218,6 +218,7 @@ fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command
         wrapper.args(["--tmpfs"]).arg(&home).env("HOME", home);
     }
     wrapper.arg("--bind").arg(checkout).arg(checkout);
+    mount_test_fixture_cache(&mut wrapper, &home, &[checkout]);
     if home.mode == SandboxHome::HideSecrets {
         mount_hidden(&mut wrapper, &hidden_paths(home, &[checkout], &[])?);
     }
@@ -287,6 +288,9 @@ pub(crate) fn sandbox_command(
             wrapper.arg(mount(dir)).arg(dir).arg(dir);
         }
         wrapper.arg("--tmpfs").arg(home).env("HOME", home);
+    }
+    if isolated.is_some() {
+        mount_test_fixture_cache(&mut wrapper, &home, &[room, workspace]);
     }
 
     if isolated.is_some() {
@@ -477,6 +481,37 @@ fn sandbox_root(native: bool, native_workspace: bool) -> Command {
             .env("TMPDIR", "/var/tmp");
     }
     wrapper
+}
+
+/// Keep fixture scratch space outside a checkout without opening the host cache for writes.
+fn mount_test_fixture_cache(wrapper: &mut Command, home: &HomeMounts<'_>, checkouts: &[&Path]) {
+    if home.mode == SandboxHome::Private {
+        return;
+    }
+    let Ok(home) = home.home.canonicalize() else {
+        return;
+    };
+    let cache = super::test_fixture_cache(&home);
+    if cache.starts_with("/tmp")
+        || cache.starts_with("/var/tmp")
+        || valid_mount(&cache).is_err()
+        || checkouts
+            .iter()
+            .any(|path| cache.starts_with(path) || path.starts_with(&cache))
+    {
+        return;
+    }
+    // A read-only root needs an existing mount point. Reject symlinks along the way.
+    let mut dir = home.clone();
+    for name in cache.strip_prefix(&home).expect("fixture cache is in HOME") {
+        dir.push(name);
+        if fs::create_dir(&dir).is_err()
+            && !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+        {
+            return;
+        }
+    }
+    wrapper.args(["--perms", "0700", "--tmpfs"]).arg(cache);
 }
 
 fn valid_mount(path: &Path) -> Result<()> {
@@ -1001,8 +1036,8 @@ mod tests {
     }
 
     #[test]
-    fn test_sandbox_wraps_each_command_with_only_the_candidate_writable() -> Result<()> {
-        let fixture = tempfile::tempdir()?;
+    fn test_sandbox_wraps_each_command_with_the_candidate_and_private_scratch() -> Result<()> {
+        let fixture = crate::sandbox_fixture_dir()?;
         let home = fixture.path().canonicalize()?;
         let secret = home.join(".ssh");
         fs::create_dir(&secret)?;
@@ -1034,6 +1069,11 @@ mod tests {
         );
         assert!(args.windows(3).any(|args| args == ["--ro-bind", "/", "/"]));
         assert!(args.contains(&os("--unshare-net")));
+        let fixture_cache = super::super::test_fixture_cache(&home);
+        assert!(
+            args.windows(2)
+                .any(|args| args == [os("--tmpfs"), fixture_cache.as_os_str(),])
+        );
         assert!(
             args.windows(2)
                 .any(|args| args == [os("--tmpfs"), secret.as_os_str()])

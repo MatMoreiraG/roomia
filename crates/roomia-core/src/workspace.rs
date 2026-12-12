@@ -1789,9 +1789,22 @@ impl Worktree {
     }
 
     fn remove(&self) -> Result<()> {
-        ensure_no_nested_git(&self.path)?;
+        ensure!(
+            self.path.canonicalize()? == self.path,
+            "the job checkout path was redirected"
+        );
+        self.verify_admin()?;
+        ensure_checkout_root(&self.path)?;
         self.drop_empty_outbox();
-        // Git can remove ignored files as part of an ordinary worktree removal.
+        // The second force flag allows Git to remove ignored fixtures with their own .git.
+        // Keep unharvested vault notes. With -X, a negated exclude protects the path.
+        let keep_outbox = format!("!/{OUTBOX}");
+        let clean = worktree_git(
+            &self.path,
+            ["clean", "-ffdX", "-e", &keep_outbox, "--", "."],
+        );
+        ensure_no_nested_git(&self.path)?;
+        clean.context("could not clean ignored files in the job worktree")?;
         ensure!(
             status(&self.path, true)?.is_empty(),
             "files remain in the job worktree"
@@ -4124,6 +4137,31 @@ mod tests {
         let warning = job.finish(&room, "nested-git")?.unwrap();
         assert!(warning.contains("nested Git metadata"), "{warning}");
         assert_eq!(fs::read_to_string(nested.join("keep"))?, "user data");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_keeps_unharvested_notes_and_untracked_files() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        commit_file(&project, ".gitignore", "scratch/\n")?;
+        let room = Room::init(project)?;
+        let job = Worktree::create(&room, "kept-files")?;
+        let outbox = job.path.join(OUTBOX).join("note.md");
+        let untracked = job.path.join("keep");
+        let scratch = job.path.join("scratch");
+        fs::write(&outbox, "note")?;
+        fs::write(&untracked, "work")?;
+        fs::create_dir(&scratch)?;
+        fs::write(scratch.join("generated"), "fixture")?;
+
+        let warning = job.cleanup().expect("the checkout still has files");
+        assert!(
+            warning.contains("files remain in the job worktree"),
+            "{warning}"
+        );
+        assert!(!scratch.exists());
+        assert_eq!(fs::read_to_string(outbox)?, "note");
+        assert_eq!(fs::read_to_string(untracked)?, "work");
         Ok(())
     }
 
