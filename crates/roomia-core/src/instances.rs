@@ -7,14 +7,16 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     accounts::{self, Account},
-    adapter::{Adapter, Config},
+    adapter::{Adapter, Config, login_check_command, quiet_exit_code},
     adapters::{Agy, Claude, Codex, Copilot, Cursor, Devin, Local, OpenCode, cursor, devin},
     names::Names,
     quota::{self, Budgets, Quota},
@@ -38,6 +40,83 @@ pub enum Agent {
     /// Devin CLI (`devin`), headless calls only.
     Devin,
     Local,
+}
+
+/// What roomia can establish about a CLI's own login.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum LoginState {
+    LoggedIn,
+    LoggedOut,
+    #[default]
+    Unknown,
+}
+
+/// Whether to reuse or refresh an account's 60-second login cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginCheck {
+    /// Read the cache without running a CLI.
+    CachedOnly,
+    /// Use a fresh cached result or run a check and cache the result.
+    UseCache,
+    /// Run a check now and replace the cached result.
+    ForceRefresh,
+    /// Run a check now without reading or writing the cache.
+    Uncached,
+}
+
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+const LOGIN_TTL: TimeDelta = TimeDelta::seconds(60);
+
+#[derive(Deserialize, Serialize)]
+struct LoginReading {
+    checked_at: DateTime<Utc>,
+    state: LoginState,
+}
+
+fn login_cache(home: &Path, agent: Agent, dir: Option<&Path>) -> PathBuf {
+    let account = dir.map_or_else(|| "default".into(), crate::state::path_digest);
+    quota::cache_dir(home)
+        .join("login-status")
+        .join(agent.name())
+        .join(format!("{account}.json"))
+}
+
+fn read_login(path: &Path, now: DateTime<Utc>) -> Option<LoginState> {
+    let reading: LoginReading = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let age = now - reading.checked_at;
+    (age >= TimeDelta::zero() && age < LOGIN_TTL).then_some(reading.state)
+}
+
+fn check_login(path: &Path, check: LoginCheck, probe: impl FnOnce() -> LoginState) -> LoginState {
+    if matches!(check, LoginCheck::UseCache | LoginCheck::CachedOnly)
+        && let Some(state) = read_login(path, Utc::now())
+    {
+        return state;
+    }
+    if check == LoginCheck::CachedOnly {
+        return LoginState::Unknown;
+    }
+    let state = probe();
+    if check != LoginCheck::Uncached
+        && let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+        && let Ok(bytes) = serde_json::to_vec(&LoginReading {
+            checked_at: Utc::now(),
+            state,
+        })
+    {
+        let _ = crate::room::atomic_write(path, &bytes);
+    }
+    state
+}
+
+// The CLI preflight still consumes an optional boolean for these two providers.
+pub(crate) fn cached_default_login(home: &Path, agent: Agent) -> Option<bool> {
+    match read_login(&login_cache(home, agent, None), Utc::now())? {
+        LoginState::LoggedIn => Some(true),
+        LoginState::LoggedOut => Some(false),
+        LoginState::Unknown => None,
+    }
 }
 
 impl Agent {
@@ -82,6 +161,38 @@ impl Agent {
         }
     }
 
+    fn status_command(self) -> Option<(&'static str, &'static [&'static str])> {
+        match self {
+            Self::Claude => Some(("claude", &["auth", "status"])),
+            Self::Codex => Some(("codex", &["login", "status"])),
+            Self::Cursor => Some((cursor::CLI, &["status"])),
+            Self::Devin => Some((devin::CLI, &["auth", "status"])),
+            _ => None,
+        }
+    }
+
+    fn probe_status(
+        self,
+        program: &OsStr,
+        args: &[&str],
+        workspace: &Path,
+        dir: Option<&Path>,
+        timeout: Duration,
+    ) -> LoginState {
+        let mut cmd = login_check_command(program);
+        cmd.args(args).current_dir(workspace);
+        Config {
+            config_dir: dir.map(Path::to_owned),
+            ..Config::default()
+        }
+        .env_args(&mut cmd, self.name());
+        match quiet_exit_code(cmd, timeout) {
+            Some(0) => LoginState::LoggedIn,
+            Some(1) => LoginState::LoggedOut,
+            _ => LoginState::Unknown,
+        }
+    }
+
     /// Builds the adapter this agent runs with the given configuration.
     pub fn adapter(self, config: Config) -> Box<dyn Adapter> {
         match self {
@@ -99,16 +210,21 @@ impl Agent {
 
 /// Whether `name` resolves to an executable file, as a path under `room` or through PATH.
 pub fn executable(room: &Path, name: &OsStr) -> bool {
+    executable_path(room, name).is_some()
+}
+
+fn executable_path(room: &Path, name: &OsStr) -> Option<PathBuf> {
     let is_executable = |path: &Path| {
         fs::metadata(path)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     };
     if name.as_encoded_bytes().contains(&b'/') {
-        return is_executable(&room.join(name));
+        let path = room.join(name);
+        return is_executable(&path).then_some(path);
     }
-    env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path).any(|dir| is_executable(&room.join(dir).join(name)))
-    })
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|dir| room.join(dir).join(name))
+        .find(|path| is_executable(path))
 }
 
 /// One agent as a room may call it: adapter, optional config directory and the account behind it.
@@ -118,6 +234,7 @@ pub struct Instance {
     pub(crate) dir: Option<PathBuf>,
     pub(crate) login: Option<String>,
     pub(crate) account: String,
+    cli_login: bool,
 }
 
 impl Instance {
@@ -150,6 +267,7 @@ impl Instance {
             dir: None,
             account: login.as_deref().unwrap_or(name).to_owned(),
             login,
+            cli_login: true,
         }
     }
 
@@ -206,14 +324,16 @@ impl Instance {
                 "routing.toml [{name}] does not match the registered account"
             );
         }
-        let login = if let Some(account) = registered {
-            Some(account.name)
-        } else {
+        let registered = registered.or_else(|| {
             let selected = quota::account_dir(adapter.name(), dir.as_deref());
             selected
                 .as_deref()
-                .and_then(|dir| registered_name(adapter.name(), dir))
-        };
+                .and_then(|dir| accounts::owner(adapter.name(), dir))
+        });
+        let cli_login = registered
+            .as_ref()
+            .is_none_or(|account| account.auth == "login");
+        let login = registered.map(|account| account.name);
         let account = login
             .as_deref()
             .unwrap_or_else(|| {
@@ -236,6 +356,7 @@ impl Instance {
             dir,
             login,
             account,
+            cli_login,
         })
     }
 
@@ -247,32 +368,24 @@ impl Instance {
             .then(|| self.account_name().to_owned());
     }
 
-    /// Whether the agent's commands are found from the room workspace and it is logged in.
+    /// Whether the agent's commands are found and its CLI status permits a call.
     pub fn installed(&self, room: &Room) -> bool {
         self.installed_in(&room.workspace())
     }
 
     /// Whether every command the agent runs is found from `workspace` (see [`Self::commands`])
-    /// and, for Cursor and Devin, the CLI is logged in.
+    /// and its status command, when available, has not reported a logout.
     pub fn installed_in(&self, workspace: &Path) -> bool {
         self.installed_in_mode(workspace, Mode::Refresh)
     }
 
     /// Like [`Self::installed_in`], with the mode deciding whether a login is checked.
     pub fn installed_in_mode(&self, workspace: &Path, mode: Mode) -> bool {
-        if !self.commands_found(workspace) {
-            return false;
-        }
-        match (mode, self.adapter) {
-            (Mode::Refresh, _) => !self.logged_out(workspace),
-            (Mode::ReadOnly, Agent::Cursor) => {
-                cursor::logged_in_cached(&Config::default().home).unwrap_or(true)
-            }
-            (Mode::ReadOnly, Agent::Devin) => {
-                devin::logged_in_cached(&Config::default().home).unwrap_or(true)
-            }
-            (Mode::ReadOnly, _) => true,
-        }
+        let check = match mode {
+            Mode::Refresh => LoginCheck::UseCache,
+            Mode::ReadOnly => LoginCheck::CachedOnly,
+        };
+        self.commands_found(workspace) && !self.status_logged_out(workspace, check)
     }
 
     /// Whether every command the agent runs is found from `workspace`.
@@ -282,36 +395,84 @@ impl Instance {
             .all(|command| executable(workspace, command.as_ref()))
     }
 
-    /// Cursor and Devin only: the CLI is installed but its status command does not say it is
-    /// logged in. Only the exit status is read, never the login itself.
-    pub fn logged_out(&self, workspace: &Path) -> bool {
-        // Unit tests never run the real CLI the user's PATH may hold.
-        if !matches!(self.adapter, Agent::Cursor | Agent::Devin)
-            || !self.commands_found(workspace)
-            || cfg!(test)
-        {
-            return false;
+    /// Checks this account's own login. Status commands expose only their exit code to roomia.
+    /// Copilot and agy use live quota readings. OpenCode always returns [`LoginState::Unknown`]
+    /// because its auth listing prints credentials. Local has no login and also returns Unknown.
+    /// Accounts configured for a roomia-supplied token or key have no CLI login to verify.
+    pub fn login_state(&self, workspace: &Path, check: LoginCheck) -> LoginState {
+        if !self.cli_login || self.dir.as_ref().is_some_and(|dir| !dir.is_dir()) {
+            return LoginState::Unknown;
         }
-        match self.adapter {
-            Agent::Cursor => !cursor::logged_in(&Config::default().home),
-            Agent::Devin => !devin::logged_in(&Config::default().home),
-            _ => false,
-        }
+
+        let status = self.adapter.status_command();
+        let program = match (status, self.adapter) {
+            (Some((program, _)), _) => program,
+            (None, Agent::Copilot) => "gh",
+            (None, Agent::Agy) => "agy",
+            _ => return LoginState::Unknown,
+        };
+        let Some(program) = executable_path(workspace, program.as_ref())
+            .and_then(|path| std::path::absolute(path).ok())
+        else {
+            return LoginState::Unknown;
+        };
+        let dir = if self.adapter == Agent::Copilot {
+            env::var_os("GH_CONFIG_DIR")
+                .filter(|dir| !dir.is_empty())
+                .and_then(|dir| std::path::absolute(workspace.join(dir)).ok())
+        } else {
+            quota::account_dir(self.adapter.name(), self.dir.as_deref())
+        };
+        let path = login_cache(&Config::default().home, self.adapter, dir.as_deref());
+        check_login(&path, check, || {
+            if let Some((_, args)) = status {
+                return self.adapter.probe_status(
+                    program.as_os_str(),
+                    args,
+                    workspace,
+                    dir.as_deref(),
+                    LOGIN_TIMEOUT,
+                );
+            }
+            match self.adapter {
+                Agent::Copilot => {
+                    quota::copilot::login_state(&program, workspace, dir.as_deref(), LOGIN_TIMEOUT)
+                }
+                Agent::Agy if quota::agy_usage_succeeds(&program, LOGIN_TIMEOUT) => {
+                    LoginState::LoggedIn
+                }
+                _ => LoginState::Unknown,
+            }
+        })
     }
 
-    /// Like [`Self::logged_out`], but runs the status command every time and never writes the
-    /// status cache or any other file, for checks that must leave the machine untouched.
-    pub fn logged_out_readonly(&self, workspace: &Path) -> bool {
-        if !matches!(self.adapter, Agent::Cursor | Agent::Devin)
-            || !self.commands_found(workspace)
-            || cfg!(test)
-        {
-            return false;
+    /// Whether the installed CLI's status command reports that this account is logged out.
+    pub fn logged_out(&self, workspace: &Path) -> bool {
+        self.status_logged_out(workspace, LoginCheck::UseCache)
+    }
+
+    pub(crate) fn status_logged_out(&self, workspace: &Path, check: LoginCheck) -> bool {
+        // Implicit checks do not fetch quota or run the user's installed CLI during unit tests.
+        // Routing and preflight use them only for the agents that always had a status gate;
+        // `login_state` serves the others to the login screen without changing routing.
+        !cfg!(test)
+            && matches!(self.adapter, Agent::Cursor | Agent::Devin)
+            && self.login_state(workspace, check) == LoginState::LoggedOut
+    }
+
+    pub(crate) fn login_hint(&self) -> String {
+        if let Some(name) = self.login().filter(|_| self.dir.is_some()) {
+            return format!("roomia login {name}");
+        }
+        if self.dir.is_some() {
+            return format!("roomia login {}", self.name());
         }
         match self.adapter {
-            Agent::Cursor => !cursor::probe(),
-            Agent::Devin => !devin::probe(),
-            _ => false,
+            Agent::Claude => "claude auth login".into(),
+            Agent::Codex => "codex login".into(),
+            Agent::Cursor => "agent login".into(),
+            Agent::Devin => "devin auth login".into(),
+            _ => unreachable!("only CLI status checks use a login hint"),
         }
     }
 
@@ -408,6 +569,7 @@ impl Instance {
             login: Some(account.name.clone()),
             account: account.name.clone(),
             name: account.name,
+            cli_login: account.auth == "login",
         })
     }
 }
@@ -522,6 +684,7 @@ fn session_instance(
         name: name.clone(),
         account: name,
         login: None,
+        cli_login: true,
     })
 }
 
@@ -744,4 +907,111 @@ fn group_quotas(
         groups[index].agents.push(instance.name.clone());
     }
     groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MARKER: &str = "fake-provider-identity-marker";
+
+    fn check_status_commands(agent: Agent, variable: &str, expected_args: &str) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().canonicalize()?;
+        let config_dir = workspace.join("account");
+        fs::create_dir(&config_dir)?;
+        let (program, args) = agent.status_command().unwrap();
+        let program = workspace.join(program);
+        let timeout = Duration::from_millis(300);
+        let account = config_dir.display();
+        let check = || {
+            agent.probe_status(
+                program.as_os_str(),
+                args,
+                &workspace,
+                Some(&config_dir),
+                timeout,
+            )
+        };
+        assert_eq!(check(), LoginState::Unknown, "missing executable");
+        for (body, expected) in [
+            ("exit 0", LoginState::LoggedIn),
+            ("exit 1", LoginState::LoggedOut),
+            ("exit 7", LoginState::Unknown),
+            ("kill -TERM \"$$\"", LoginState::Unknown),
+            ("exec /bin/sleep 5", LoginState::Unknown),
+        ] {
+            fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\n\
+                     printf '%s\\n' '{MARKER}'\n\
+                     printf '%s\\n' '{MARKER}' >&2\n\
+                     test \"$*\" = '{expected_args}' || exit 8\n\
+                     test \"${variable}\" = '{account}' || exit 8\n\
+                     {body}\n"
+                ),
+            )?;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+            let started = std::time::Instant::now();
+            let state = check();
+            assert_eq!(state, expected, "{body}");
+            assert!(!format!("{state:?}").contains(MARKER));
+            assert!(!serde_json::to_string(&state)?.contains(MARKER));
+            if body.starts_with("exec /bin/sleep") {
+                assert!(started.elapsed() >= timeout);
+                assert!(started.elapsed() < Duration::from_secs(4));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn claude_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
+        check_status_commands(Agent::Claude, "CLAUDE_CONFIG_DIR", "auth status")
+    }
+
+    #[test]
+    fn codex_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
+        check_status_commands(Agent::Codex, "CODEX_HOME", "login status")
+    }
+
+    #[test]
+    fn login_results_are_cached_per_config_dir_and_can_be_refreshed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("first.json");
+        let second = temp.path().join("second.json");
+        let not_called = || panic!("login cache should be used");
+        assert_eq!(
+            check_login(&first, LoginCheck::UseCache, || LoginState::LoggedOut),
+            LoginState::LoggedOut
+        );
+        assert_eq!(
+            check_login(&second, LoginCheck::CachedOnly, not_called),
+            LoginState::Unknown
+        );
+        assert_eq!(
+            check_login(&first, LoginCheck::UseCache, not_called),
+            LoginState::LoggedOut
+        );
+        assert_eq!(
+            check_login(&first, LoginCheck::Uncached, || LoginState::LoggedIn),
+            LoginState::LoggedIn
+        );
+        assert_eq!(
+            check_login(&first, LoginCheck::CachedOnly, not_called),
+            LoginState::LoggedOut
+        );
+        assert_eq!(
+            check_login(&first, LoginCheck::ForceRefresh, || LoginState::LoggedIn),
+            LoginState::LoggedIn
+        );
+        let reading: LoginReading = serde_json::from_slice(&fs::read(&first)?)?;
+        assert_eq!(
+            read_login(&first, reading.checked_at + TimeDelta::seconds(59)),
+            Some(LoginState::LoggedIn)
+        );
+        assert_eq!(read_login(&first, reading.checked_at + LOGIN_TTL), None);
+        Ok(())
+    }
 }

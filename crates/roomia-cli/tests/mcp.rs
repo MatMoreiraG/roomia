@@ -9350,7 +9350,7 @@ fn cursor_is_routed_only_while_logged_in() -> Result<()> {
 
     // Logged out (and the cached answer gone): not eligible.
     fs::write(root.path().join("logged-out"), "")?;
-    fs::remove_file(root.path().join("cache/roomia/cursor-status.json"))?;
+    fs::remove_dir_all(root.path().join("cache/roomia/login-status"))?;
     let refused = route()?;
     assert!(!refused.status.success());
     assert!(
@@ -9597,7 +9597,7 @@ fn devin_is_routed_only_while_logged_in() -> Result<()> {
 
     // Logged out (and the cached answer gone): not eligible.
     fs::write(root.path().join("logged-out"), "")?;
-    fs::remove_file(root.path().join("cache/roomia/devin-status.json"))?;
+    fs::remove_dir_all(root.path().join("cache/roomia/login-status"))?;
     let refused = route()?;
     assert!(!refused.status.success());
     assert!(

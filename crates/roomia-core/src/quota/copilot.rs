@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Credits, Quota, Reading, Window, cache_dir, quota};
+use crate::{adapter, instances::LoginState};
 
 /// Two big jobs a day, about 4.8 credits each.
 pub const DEFAULT_PACE_CREDITS: f64 = 9.6;
@@ -360,14 +361,51 @@ fn snapshot_from(value: &Value) -> Result<Snapshot> {
     })
 }
 
-fn fetch_gh() -> Option<serde_json::Result<Value>> {
-    let mut cmd = Command::new("gh");
-    cmd.args(["api", "copilot_internal/user"]);
-    let output = crate::adapter::capture(cmd, Duration::from_secs(15)).ok()?;
-    if !output.status.success() {
-        return None;
+enum GhFailure {
+    AuthRequired,
+    Unavailable,
+}
+
+fn fetch_gh(mut cmd: Command, timeout: Duration) -> Result<serde_json::Result<Value>, GhFailure> {
+    cmd.args([
+        "api",
+        "copilot_internal/user",
+        "--jq",
+        "{access_type_sku, copilot_plan, quota_reset_date, quota_snapshots}",
+    ]);
+    let output = adapter::capture(cmd, timeout).map_err(|_| GhFailure::Unavailable)?;
+    match output.status.code() {
+        Some(0) => Ok(serde_json::from_slice(&output.stdout)),
+        Some(4) => Err(GhFailure::AuthRequired),
+        // An expired login may be reported by the quota endpoint as HTTP 401.
+        Some(1)
+            if String::from_utf8_lossy(&output.stderr).lines().any(|line| {
+                line.starts_with("gh: ") && line.trim_end().ends_with(" (HTTP 401)")
+            }) =>
+        {
+            Err(GhFailure::AuthRequired)
+        }
+        _ => Err(GhFailure::Unavailable),
     }
-    Some(serde_json::from_slice(&output.stdout))
+}
+
+/// Checks a fresh quota reading so a stale snapshot cannot stand in for a login.
+pub(crate) fn login_state(
+    program: &Path,
+    workspace: &Path,
+    dir: Option<&Path>,
+    timeout: Duration,
+) -> LoginState {
+    let mut cmd = adapter::login_check_command(program.as_os_str());
+    cmd.current_dir(workspace).env("GH_PROMPT_DISABLED", "1");
+    if let Some(dir) = dir {
+        cmd.env("GH_CONFIG_DIR", dir);
+    }
+    match fetch_gh(cmd, timeout) {
+        Ok(Ok(value)) if snapshot_from(&value).is_ok() => LoginState::LoggedIn,
+        Err(GhFailure::AuthRequired) => LoginState::LoggedOut,
+        _ => LoginState::Unknown,
+    }
 }
 
 /// Reads the cached snapshot and refreshes it at most once every few minutes (a failed attempt counts too).
@@ -441,7 +479,9 @@ pub fn pace(window: &Window, now: DateTime<Utc>) -> Option<f64> {
 
 /// Reads the quota now. Tests call [`build`] with their own inputs.
 pub fn read(settings: &CopilotSettings, home: &Path, now: DateTime<Utc>) -> Quota {
-    let cache = load_snapshot(&cache_dir(home).join(CACHE_FILE), now, fetch_gh);
+    let cache = load_snapshot(&cache_dir(home).join(CACHE_FILE), now, || {
+        fetch_gh(Command::new("gh"), Duration::from_secs(15)).ok()
+    });
     build(settings, &read_ledger(), &cache, now)
 }
 

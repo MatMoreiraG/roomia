@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::{Quota, Reading, Window, cache_dir, latest_in, quota, timestamp};
 use crate::{
-    adapter::{Usage, capture},
+    adapter::{Usage, capture, login_check_command},
     state::{edit_json, read_json},
 };
 
@@ -812,8 +812,20 @@ fn read_with(
 
 fn usage() -> Result<Vec<FamilyReading>> {
     let mut cmd = Command::new("agy");
-    cmd.current_dir(std::env::temp_dir()).args(["-p", "/usage"]);
-    let output = capture(cmd, Duration::from_secs(30))?;
+    cmd.current_dir(std::env::temp_dir());
+    read_usage(cmd, Duration::from_secs(30))
+}
+
+/// Checks only the free quota command. The model call used as a quota fallback is skipped.
+pub(crate) fn agy_usage_succeeds(program: &Path, timeout: Duration) -> bool {
+    let mut cmd = login_check_command(program.as_os_str());
+    cmd.current_dir(std::env::temp_dir());
+    read_usage(cmd, timeout).is_ok()
+}
+
+fn read_usage(mut cmd: Command, timeout: Duration) -> Result<Vec<FamilyReading>> {
+    cmd.args(["-p", "/usage"]);
+    let output = capture(cmd, timeout)?;
     if !output.status.success() {
         return Err(io::Error::other("agy /usage failed").into());
     }
