@@ -1,0 +1,14 @@
+[package]
+name = "roomia-plugin-hello"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+roomia-plugin-sdk = { path = "../../../crates/roomia-plugin-sdk" }
+
+[workspace]

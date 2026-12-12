@@ -1,0 +1,200 @@
+package roomia:plugin@0.1.0;
+
+interface types {
+  use settings.{value};
+  use timer.{error};
+}
+
+interface host {
+  api-version: func() -> string;
+  plugin-id: func() -> string;
+  enum level { debug, info, warn, error }
+  log: func(level: level, message: string);
+  now-ms: func() -> u64;
+  random: func(len: u32) -> list<u8>;
+}
+
+interface guest {
+  variant event {
+    timer(u32),
+    room-changed,
+    settings-changed,
+    granted(string),
+    revoked(string),
+  }
+
+  init: func() -> result<_, string>;
+  on-event: func(e: event) -> result<_, string>;
+  shutdown: func();
+}
+
+interface settings {
+  // Value is owned here so a component can import settings by itself.
+  variant value {
+    str(string),
+    int(s64),
+    float(f64),
+    boolean(bool),
+    %list(list<string>),
+  }
+
+  get: func(key: string) -> option<value>;
+  keys: func() -> list<string>;
+}
+
+interface timer {
+  // Error is owned here so a component can import timer by itself.
+  variant error {
+    denied(string),
+    limit(string),
+    invalid(string),
+    unavailable(string),
+    failed(string),
+  }
+
+  set-interval: func(ms: u32) -> result<u32, error>;
+  clear: func(id: u32);
+}
+
+interface storage {
+  use types.{error};
+
+  get: func(key: string) -> option<list<u8>>;
+  set: func(key: string, data: list<u8>) -> result<_, error>;
+  delete: func(key: string) -> result<_, error>;
+  %list: func(prefix: string) -> list<string>;
+}
+
+interface room-status {
+  record job {
+    id: string,
+    agent: string,
+    status: string,
+    started-ms: u64,
+    finished-ms: option<u64>,
+  }
+
+  record quota {
+    account: string,
+    window: string,
+    used-percent: u8,
+  }
+
+  record room-info {
+    name: string,
+    chairs-busy: u8,
+    chairs-total: u8,
+  }
+
+  room: func() -> room-info;
+  jobs: func(limit: u16) -> list<job>;
+  quotas: func() -> list<quota>;
+}
+
+interface secrets {
+  use types.{error};
+
+  get: func(name: string) -> result<string, error>;
+}
+
+interface net {
+  use types.{error};
+
+  record request {
+    method: string,
+    url: string,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  record response {
+    status: u16,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  fetch: func(req: request) -> result<response, error>;
+}
+
+interface notes {
+  use types.{error};
+
+  record note-ref {
+    path: string,
+    title: string,
+    summary: string,
+    status: string,
+  }
+
+  %list: func(folder: string, limit: u16) -> result<list<note-ref>, error>;
+  read: func(path: string) -> result<string, error>;
+}
+
+interface jobs {
+  use types.{error};
+
+  record start-request {
+    agent: string,
+    task: string,
+    reason: string,
+  }
+
+  start: func(req: start-request) -> result<string, error>;
+  status: func(id: string) -> result<string, error>;
+  %result: func(id: string) -> result<string, error>;
+}
+
+interface files {
+  use types.{error};
+
+  write: func(path: string, data: list<u8>) -> result<_, error>;
+  remove: func(path: string) -> result<_, error>;
+}
+
+interface surface {
+  record size {
+    width: u32,
+    height: u32,
+    scale: f32,
+  }
+
+  record color {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+  }
+
+  variant op {
+    rect(tuple<f32, f32, f32, f32, color>),
+    rounded(tuple<f32, f32, f32, f32, f32, color>),
+    circle(tuple<f32, f32, f32, color>),
+    line(tuple<f32, f32, f32, f32, f32, color>),
+    path(tuple<list<tuple<f32, f32>>, bool, color>),
+    text(tuple<f32, f32, string, f32, color>),
+    image(tuple<string, f32, f32, f32, f32>),
+    push-clip(tuple<f32, f32, f32, f32>),
+    pop-clip,
+    push-transform(tuple<f32, f32, f32, f32, f32, f32>),
+    pop-transform,
+  }
+
+  theme-color: func(name: string) -> option<color>;
+}
+
+interface ui {
+  use types.{error};
+
+  add-tab: func(id: string, title: string) -> result<_, error>;
+  add-command: func(id: string, title: string) -> result<_, error>;
+  set-status: func(text: string) -> result<_, error>;
+  toast: func(text: string) -> result<_, error>;
+}
+
+world plugin {
+  import host;
+  import settings;
+  import timer;
+
+  export guest;
+}

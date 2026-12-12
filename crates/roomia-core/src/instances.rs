@@ -921,10 +921,9 @@ mod tests {
         let config_dir = workspace.join("account");
         fs::create_dir(&config_dir)?;
         let (program, args) = agent.status_command().unwrap();
-        let program = workspace.join(program);
         let timeout = Duration::from_millis(300);
         let account = config_dir.display();
-        let check = || {
+        let check = |program: &Path, args: &[&str]| {
             agent.probe_status(
                 program.as_os_str(),
                 args,
@@ -933,7 +932,18 @@ mod tests {
                 timeout,
             )
         };
-        assert_eq!(check(), LoginState::Unknown, "missing executable");
+        let program_path = workspace.join(program);
+        assert_eq!(
+            check(&program_path, args),
+            LoginState::Unknown,
+            "missing executable"
+        );
+        // Execute the installed shell so a concurrent fork holding a writable
+        // descriptor to the freshly written fixture cannot cause ETXTBSY.
+        let script = format!("./{program}");
+        let shell_args: Vec<_> = std::iter::once(script.as_str())
+            .chain(args.iter().copied())
+            .collect();
         for (body, expected) in [
             ("exit 0", LoginState::LoggedIn),
             ("exit 1", LoginState::LoggedOut),
@@ -942,19 +952,17 @@ mod tests {
             ("exec /bin/sleep 5", LoginState::Unknown),
         ] {
             fs::write(
-                &program,
+                &program_path,
                 format!(
-                    "#!/bin/sh\n\
-                     printf '%s\\n' '{MARKER}'\n\
+                    "printf '%s\\n' '{MARKER}'\n\
                      printf '%s\\n' '{MARKER}' >&2\n\
                      test \"$*\" = '{expected_args}' || exit 8\n\
                      test \"${variable}\" = '{account}' || exit 8\n\
                      {body}\n"
                 ),
             )?;
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
             let started = std::time::Instant::now();
-            let state = check();
+            let state = check(Path::new("/bin/sh"), &shell_args);
             assert_eq!(state, expected, "{body}");
             assert!(!format!("{state:?}").contains(MARKER));
             assert!(!serde_json::to_string(&state)?.contains(MARKER));
