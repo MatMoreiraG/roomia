@@ -86,6 +86,13 @@ impl Stop {
 fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
     let pid = i32::try_from(pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group"))?;
+    // killpg(0) would signal the caller's own group.
+    if pid <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "process group must be positive",
+        ));
+    }
     // SAFETY: plain system call.
     if unsafe { libc::killpg(pid, signal) } == 0 {
         Ok(())
@@ -502,10 +509,95 @@ mod tests {
         child.wait().unwrap();
     }
 
+    /// One lock for every test that changes or may change process-wide signal state.
+    static SIGNAL_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const GUARDED: [libc::c_int; 5] = [
+        libc::SIGPIPE,
+        libc::SIGHUP,
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+    ];
+
+    /// Holds the signal lock and puts the saved dispositions back on drop.
+    struct SignalGuard {
+        saved: Vec<(libc::c_int, libc::sigaction)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SignalGuard {
+        fn new() -> Self {
+            let lock = SIGNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = GUARDED
+                .iter()
+                .map(|&signal| {
+                    // SAFETY: reading the current action into a zeroed structure.
+                    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+                    unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) };
+                    (signal, old)
+                })
+                .collect();
+            Self { saved, _lock: lock }
+        }
+    }
+
+    impl Drop for SignalGuard {
+        fn drop(&mut self) {
+            for (signal, old) in &self.saved {
+                // SAFETY: restores an action this process read earlier.
+                unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+            }
+        }
+    }
+
+    fn disposition(signal: libc::c_int) -> usize {
+        // SAFETY: reading the current action into a zeroed structure.
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) };
+        old.sa_sigaction
+    }
+
     #[test]
     fn exec_replace_returns_only_on_failure() {
+        // A failed exec has already reset SIGPIPE to its default in this process, which
+        // would kill the whole test binary on the next write to a closed pipe. The guard
+        // puts the saved state back.
+        let guard = SignalGuard::new();
+        let before = disposition(libc::SIGPIPE);
         let error = process::exec_replace(Command::new("/nonexistent/roomia-platform-test"));
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        drop(guard);
+        assert_eq!(disposition(libc::SIGPIPE), before);
+    }
+
+    #[test]
+    fn signal_helpers_never_target_pid_zero_or_own_group() {
+        // SAFETY: plain system call.
+        let own = unsafe { libc::getpgrp() } as u32;
+        assert!(process::freeze(0).is_err());
+        assert!(process::thaw(0).is_err());
+        assert!(
+            process::stop_group(
+                Identity {
+                    pid: 0,
+                    birth: None
+                },
+                Stop::Kill
+            )
+            .is_err()
+        );
+        assert!(signal_group(u32::MAX, libc::SIGCONT).is_err());
+        assert!(signal_group(0, libc::SIGCONT).is_err());
+        assert!(kill_group(0, Stop::Kill).is_err());
+        // The test process must not lead its own group's signals through these helpers
+        // unless the caller names it; a child gets a group of its own.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let mut child = process::spawn_group(&mut cmd).unwrap();
+        assert_ne!(child.child().id(), own);
+        child.stop(Stop::Kill).unwrap();
+        child.child().wait().unwrap();
     }
 
     #[test]
@@ -537,6 +629,7 @@ mod tests {
     /// One test, because both parts replace the process-wide SIGTERM handler.
     #[test]
     fn shutdown_and_forwarding_handlers() {
+        let _guard = SignalGuard::new();
         process::on_shutdown(note_stop).unwrap();
         // SAFETY: the handler is installed; raise delivers to this thread before returning.
         unsafe { libc::raise(libc::SIGTERM) };
@@ -558,6 +651,8 @@ mod tests {
         assert_eq!(process::exit_signal(&status), Some(libc::SIGHUP));
         // SIGINT is ignored by the handler, so raising it leaves this process alive.
         unsafe { libc::raise(libc::SIGINT) };
+        // The child is reaped; do not leave its pid for a later signal to hit.
+        process::forward_stop_to(0).unwrap();
     }
 
     #[test]
@@ -829,6 +924,9 @@ mod tests {
 
     #[test]
     fn pipe_to_reports_the_helper_result() {
+        // Writing to a helper that already exited needs SIGPIPE ignored, so keep other
+        // tests from changing signal state meanwhile.
+        let _guard = SignalGuard::new();
         assert!(desktop::pipe_to("cat", &[], b"text"));
         assert!(!desktop::pipe_to("false", &[], b"text"));
         assert!(!desktop::pipe_to(
