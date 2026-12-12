@@ -1612,8 +1612,8 @@ fn execute(
     anyhow::bail!("no job attempts")
 }
 
-/// Refuses a model the account's plan cannot use, before a chair or a worktree is taken. Only
-/// `plans::model_is_free` data counts: a model it does not list (`None`) goes through.
+/// Refuses a model the account's plan cannot use, before a chair or a worktree is taken. The
+/// rule is `plans::refused_on_plan`: a model the research does not list goes through.
 fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<()> {
     let Some(model) = model else {
         return Ok(());
@@ -1624,9 +1624,7 @@ fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<(
         return Ok(());
     };
     let plan = roomia_core::plans::plan_label_in(&settings, account, Some(adapter));
-    if plan.as_deref() == Some("Free")
-        && roomia_core::plans::model_is_free(adapter, model) == Some(false)
-    {
+    if plan.is_some_and(|plan| roomia_core::plans::refused_on_plan(&plan, adapter, model)) {
         anyhow::bail!(
             "{account}: model {model} is not available on its Free plan. Pick another model \
              or an agent whose plan includes it; no job \

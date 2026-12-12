@@ -1986,7 +1986,7 @@ impl SettingsWindow {
         }
     }
 
-    /// The Default model row: a dropdown of the plan's models, or the text input once "Other..."
+    /// The Default model row: a dropdown of the agent's models, or the text input once "Other..."
     /// is picked.
     fn model_control(
         &self,
@@ -2039,13 +2039,15 @@ impl SettingsWindow {
                 let (label, detail) = match entry {
                     ModelEntry::NoDefault => ("No default".to_owned(), String::new()),
                     ModelEntry::Model(model) => {
-                        let tier = model.tier.map(|tier| tier.label().to_owned());
-                        (model.label.clone(), tier.unwrap_or_default())
+                        let tier = model.tier.map(|tier| tier.label());
+                        let detail: Vec<&str> = tier.into_iter().chain(model.reason).collect();
+                        (model.label.clone(), detail.join(", "))
                     }
-                    ModelEntry::Custom(id) => (id.clone(), "custom".to_owned()),
+                    ModelEntry::Custom(id) => (id.clone(), String::new()),
                     ModelEntry::Other => ("Other...".to_owned(), "type a model id".to_owned()),
                 };
                 let chosen = index == current && !matches!(entry, ModelEntry::Other);
+                let locked = entry.locked();
                 let pick = menu.pick(index);
                 let key = row.key.clone();
                 let field = row.field;
@@ -2071,10 +2073,20 @@ impl SettingsWindow {
                     .gap(px(s.pad_small))
                     .items_baseline()
                     .text_size(px(s.text_label))
-                    .cursor_pointer()
+                    .map(|el| {
+                        if locked {
+                            // Grayed, and nothing that invites a click.
+                            el.items_center().text_color(hsla(c.faint)).child(icon(
+                                Icon::Lock,
+                                s.text_small,
+                                c.faint,
+                            ))
+                        } else {
+                            el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
+                        }
+                    })
                     .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .when(index == self.model_cursor, |el| el.bg(hsla(c.hover)))
-                    .hover(|style| style.bg(hsla(c.hover)))
                     .when_some(tip, |el, tip| el.tooltip(tip))
                     .child(div().child(label))
                     .when(!detail.is_empty(), |el| {
@@ -2083,6 +2095,18 @@ impl SettingsWindow {
                                 .text_size(px(s.text_small))
                                 .text_color(hsla(c.faint))
                                 .child(detail),
+                        )
+                    })
+                    .when(entry.unconfirmed(), |el| {
+                        el.child(
+                            div()
+                                .px(px(s.tiny))
+                                .rounded(px(theme.radii.button))
+                                .border_1()
+                                .border_color(hsla(c.line))
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.faint))
+                                .child("unconfirmed"),
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {

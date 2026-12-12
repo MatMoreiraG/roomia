@@ -76,6 +76,7 @@ pub enum Icon {
     Gear,
     Plus,
     Search,
+    Lock,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
@@ -177,6 +178,25 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
                 .collect();
             poly(&mut p, &lens);
             poly(&mut p, &[(8.5, 8.5), (12., 12.)]);
+        }
+        Icon::Lock => {
+            // A body and its shackle.
+            poly(
+                &mut p,
+                &[(3., 6.5), (11., 6.5), (11., 12.), (3., 12.), (3., 6.5)],
+            );
+            poly(
+                &mut p,
+                &[
+                    (4.8, 6.5),
+                    (4.8, 4.4),
+                    (5.6, 2.8),
+                    (7., 2.3),
+                    (8.4, 2.8),
+                    (9.2, 4.4),
+                    (9.2, 6.5),
+                ],
+            );
         }
         Icon::Gear => {
             // Eight teeth round a ring, then the hub.

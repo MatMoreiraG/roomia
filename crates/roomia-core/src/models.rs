@@ -1,4 +1,5 @@
-//! The models an account's plan lets it pick, for the Settings "Default model" dropdown.
+//! The models the Settings "Default model" dropdown knows for an account, and what is known about
+//! the account's access to each ([`ModelState`]).
 //!
 //! Built from what the room already knows, never from a model call:
 //!
@@ -8,10 +9,21 @@
 //! - a list the caller read at no cost (`listed`: codex's `models_cache.json`, `agent --list-models`,
 //!   `devin models`, `opencode models`, each cached), for codex, cursor, devin and opencode.
 //!
-//! [`models_for`] is pure. An unknown agent or plan gives an empty list, and the app then shows the
-//! free-text field it had before.
+//! [`models_for`] is pure. An unknown agent gives an empty list, and the app then shows the
+//! free-text field it had before. An unknown plan keeps every model, all unconfirmed.
 
 use crate::plans::{self, CODEX_INCLUDED, OPENCODE_FREE};
+
+/// What is known about the account's access to a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelState {
+    /// In the list the account's own CLI gave (cursor, devin, opencode), on a known plan.
+    Available,
+    /// The plan refuses it ([`plans::refused_on_plan`]); shown, not selectable.
+    Locked,
+    /// Known from a table or a public catalog, or the plan is unknown; selectable.
+    Unconfirmed,
+}
 
 /// How capable a model is, from its family or tier name. Agy's Gemini 4 tiers map as Carbon =
 /// Opus-class, Neon = Sonnet-class, Hydrogen = Haiku-class. Not [`crate::route::Tier`], which is
@@ -40,12 +52,16 @@ pub struct ModelChoice {
     pub id: String,
     pub label: String,
     /// `Some(true)` free or included in the plan, `Some(false)` paid, `None` not in the research
-    /// (see [`plans::model_is_free`]).
+    /// (see [`plans::model_is_free`]). Cost information only: [`Self::state`] says what can be
+    /// picked.
     pub free: Option<bool>,
     pub tier: Option<ModelTier>,
+    pub state: ModelState,
+    /// Why a locked model cannot be picked, short enough for its row.
+    pub reason: Option<&'static str>,
 }
 
-/// What a plan label means for the list: a free plan keeps only models known to be free.
+/// The kind of a plan the research knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanKind {
     Free,
@@ -103,6 +119,12 @@ fn fallback(program: &str) -> Vec<String> {
         "devin" => own(&["swe-2-flash", "swe-2-flash-medium", "swe-2", "adaptive"]),
         _ => Vec::new(),
     }
+}
+
+/// Whether the list is the one the account's own CLI gives, so that a model in it is available.
+/// Codex's is a public catalog, not what the plan includes.
+fn lists_the_account(program: &str) -> bool {
+    matches!(program, "cursor" | "devin" | "opencode")
 }
 
 /// Whether a list the caller read overrides the fallback: only for agents whose CLI or cache
@@ -221,19 +243,27 @@ pub fn display_name(id: &str) -> String {
     label
 }
 
-fn choice(program: &str, id: &str) -> ModelChoice {
+fn choice(program: &str, plan: &str, id: &str, confirmed: bool) -> ModelChoice {
+    let (state, reason) = if plans::refused_on_plan(plan, program, id) {
+        (ModelState::Locked, Some("not in the Free plan"))
+    } else if confirmed {
+        (ModelState::Available, None)
+    } else {
+        (ModelState::Unconfirmed, None)
+    };
     ModelChoice {
         id: id.to_owned(),
         label: display_name(id),
         free: plans::model_is_free(program, id),
         tier: tier_of(id),
+        state,
+        reason,
     }
 }
 
-/// The models `agent` offers on `plan`, best first. `agent` is a program or an account name
-/// (`claude2`); `plan` is the label shown next to the account name. A free plan keeps only models
-/// known to be free; a paid plan keeps every known model (`free` tells which ones the plan does
-/// not include). Empty for an unknown agent or plan.
+/// Every model known for `agent`, best first, with its state on `plan`. `agent` is a program or an
+/// account name (`claude2`); `plan` is the label shown next to the account name, empty when
+/// there is none. Empty for an unknown agent.
 pub fn models_for(agent: &str, plan: &str) -> Vec<ModelChoice> {
     models_for_listed(agent, plan, &[])
 }
@@ -243,10 +273,10 @@ pub fn models_for(agent: &str, plan: &str) -> Vec<ModelChoice> {
 /// four agents; for the others it is ignored.
 pub fn models_for_listed(agent: &str, plan: &str, listed: &[String]) -> Vec<ModelChoice> {
     let program = program_of(agent.trim());
-    let Some(kind) = plan_kind(plan) else {
-        return Vec::new();
-    };
-    let ids = if has_real_list(program) && listed.iter().any(|id| !id.trim().is_empty()) {
+    let plan = plan.trim();
+    let live = has_real_list(program) && listed.iter().any(|id| !id.trim().is_empty());
+    let confirmed = live && lists_the_account(program) && plan_kind(plan).is_some();
+    let ids = if live {
         listed.to_vec()
     } else {
         fallback(program)
@@ -259,11 +289,7 @@ pub fn models_for_listed(agent: &str, plan: &str, listed: &[String]) -> Vec<Mode
             continue;
         }
         seen.push(id);
-        let model = choice(program, id);
-        if kind == PlanKind::Free && model.free != Some(true) {
-            continue;
-        }
-        models.push(model);
+        models.push(choice(program, plan, id, confirmed));
     }
     models
 }
@@ -299,32 +325,87 @@ mod tests {
         assert_eq!(models.len(), AGY.len());
     }
 
+    fn state_of(models: &[ModelChoice], id: &str) -> ModelState {
+        models.iter().find(|model| model.id == id).expect(id).state
+    }
+
     #[test]
-    fn a_free_plan_lists_no_paid_only_model() {
-        assert_eq!(ids(&models_for("agy", "Free")), ["gemini-4-hydrogen-high"]);
-        assert_eq!(ids(&models_for("copilot", "Free")), ["auto"]);
+    fn a_cli_list_makes_its_models_available() {
+        let listed = vec!["swe-2-flash".to_owned(), "mystery".to_owned()];
+        for plan in ["Pro", "Free"] {
+            let models = models_for_listed("devin", plan, &listed);
+            assert_eq!(state_of(&models, "swe-2-flash"), ModelState::Available);
+            // A model the research does not know is not refused, so it is not locked.
+            assert_eq!(state_of(&models, "mystery"), ModelState::Available);
+            assert!(models.iter().all(|model| model.reason.is_none()));
+        }
+    }
+
+    #[test]
+    fn a_free_plan_locks_the_models_it_refuses_and_keeps_them_listed() {
+        let models = models_for("agy", "Free");
+        assert_eq!(models.len(), AGY.len());
+        for model in &models {
+            let locked = plans::refused_on_plan("Free", "agy", &model.id);
+            assert_eq!(model.state == ModelState::Locked, locked, "{}", model.id);
+            assert_eq!(model.reason.is_some(), locked, "{}", model.id);
+        }
         assert_eq!(
-            ids(&models_for("devin", "Free")),
-            ["swe-2-flash", "swe-2-flash-medium"]
+            state_of(&models, "gemini-4-carbon-high"),
+            ModelState::Locked
         );
-        assert_eq!(ids(&models_for("cursor", "Free")), ["composer-2.5"]);
-        for agent in [
-            "agy", "claude", "codex", "opencode", "copilot", "cursor", "devin",
-        ] {
+        assert_eq!(
+            state_of(&models, "gemini-4-hydrogen-high"),
+            ModelState::Unconfirmed
+        );
+        // A live list does not beat the plan.
+        let listed = vec!["composer-2.5".to_owned(), "gpt-5.3-codex".to_owned()];
+        let cursor = models_for_listed("cursor", "Free", &listed);
+        assert_eq!(state_of(&cursor, "composer-2.5"), ModelState::Available);
+        assert_eq!(state_of(&cursor, "gpt-5.3-codex"), ModelState::Locked);
+        // A paid plan locks nothing.
+        assert!(
+            models_for("agy", "AI Pro")
+                .iter()
+                .all(|model| model.state == ModelState::Unconfirmed)
+        );
+    }
+
+    #[test]
+    fn tables_and_the_codex_catalog_are_unconfirmed() {
+        for agent in ["claude", "agy", "copilot", "cursor", "devin", "opencode"] {
             assert!(
-                models_for(agent, "Free")
+                models_for(agent, "Pro")
                     .iter()
-                    .all(|model| model.free == Some(true)),
+                    .all(|model| model.state == ModelState::Unconfirmed),
                 "{agent}"
             );
         }
-        let opencode = models_for("opencode", "Free");
-        assert_eq!(opencode.len(), OPENCODE_FREE.len());
+        let listed = vec!["gpt-6.2-sol".to_owned(), "gpt-6-sol".to_owned()];
+        let codex = models_for_listed("codex", "Plus", &listed);
+        assert_eq!(ids(&codex), ["gpt-6.2-sol", "gpt-6-sol"]);
         assert!(
-            opencode
+            codex
                 .iter()
-                .all(|model| model.id.starts_with("opencode/"))
+                .all(|model| model.state == ModelState::Unconfirmed)
         );
+    }
+
+    #[test]
+    fn an_unknown_plan_keeps_every_model_unconfirmed() {
+        let listed = vec!["auto".to_owned(), "composer-2.5".to_owned()];
+        for plan in ["Mystery", "", "AI Plus"] {
+            let agy = models_for("agy", plan);
+            assert_eq!(agy.len(), AGY.len(), "{plan}");
+            let cursor = models_for_listed("cursor", plan, &listed);
+            assert_eq!(ids(&cursor), ["auto", "composer-2.5"], "{plan}");
+            assert!(
+                agy.iter()
+                    .chain(&cursor)
+                    .all(|model| model.state == ModelState::Unconfirmed),
+                "{plan}"
+            );
+        }
     }
 
     #[test]
@@ -353,13 +434,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_agents_and_plans_give_nothing() {
+    fn unknown_agents_give_nothing() {
         assert!(models_for("nobody", "Pro").is_empty());
         assert!(models_for("local", "Free").is_empty());
         assert!(models_for("", "Pro").is_empty());
-        assert!(models_for("agy", "Mystery").is_empty());
-        assert!(models_for("agy", "").is_empty());
-        assert!(models_for("agy", "AI Plus").is_empty());
+        assert_eq!(plan_kind("AI Plus"), None);
         assert_eq!(plan_kind(" free "), Some(PlanKind::Free));
         assert_eq!(plan_kind("AI PRO"), Some(PlanKind::Paid));
     }
@@ -371,10 +450,10 @@ mod tests {
             .to_vec();
         let paid = models_for_listed("cursor", "Pro", &listed);
         assert_eq!(ids(&paid), ["auto", "composer-2.5", "gpt-5.3-codex"]);
-        // `gpt-5.3-codex` is paid on cursor; the free plan keeps only the free one.
+        // The free plan lists the same ids; only their state differs.
         assert_eq!(
             ids(&models_for_listed("cursor", "Free", &listed)),
-            ["composer-2.5"]
+            ids(&paid)
         );
         // Claude has no list to read: the caller's ids are ignored.
         assert_eq!(
