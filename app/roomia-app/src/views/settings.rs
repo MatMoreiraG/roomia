@@ -43,7 +43,7 @@ use crate::{
             room_value,
         },
     },
-    theme::{self, Theme},
+    theme::{self, Problem, Theme},
 };
 
 const FILE_PAGE_INSET: f32 = 24.0;
@@ -1229,7 +1229,11 @@ impl SettingsWindow {
         let (status, color): (Option<String>, _) = match self.view.status.clone() {
             Some(Status::Saved(label)) => (Some(format!("Saved: {label}.")), c.good),
             Some(Status::Done(done)) => (Some(format!("Saved: {done}.")), c.good),
-            Some(Status::Reloaded) => (Some("Read again from disk.".into()), c.faint),
+            // A file read again that still fails says so, not only that it was read.
+            Some(Status::Reloaded) => match self.file_problem(page) {
+                Some(problem) => (Some(problem), c.bad),
+                None => (Some("Read again from disk.".into()), c.faint),
+            },
             Some(Status::Problem(problem)) => (Some(problem), c.bad),
             Some(Status::Conflict { .. }) => (
                 Some("The file changed on disk since it was read.".into()),
@@ -1351,7 +1355,8 @@ impl SettingsWindow {
                 )
             })
             .when(
-                page == Page::Appearance && self.view.status.is_some(),
+                page == Page::Appearance
+                    && !matches!(self.view.status, None | Some(Status::Reloaded)),
                 |el| {
                     el.when_some(self.file_problem(page), |el, problem| {
                         el.child(
@@ -1380,17 +1385,7 @@ impl SettingsWindow {
                 .settings_problem
                 .as_ref()
                 .map(|problem| format!("Not applied, the last good settings stay: {problem}")),
-            Page::Appearance => match &self.theme_note {
-                ThemeNote::Error {
-                    problem,
-                    using_default: true,
-                } => Some(format!("Using the default theme. {problem}")),
-                ThemeNote::Error {
-                    problem,
-                    using_default: false,
-                } => Some(format!("The last good theme stays in use. {problem}")),
-                _ => None,
-            },
+            Page::Appearance => self.theme_note.problem().map(Problem::notice),
             Page::Performance => (!self.hardware.warnings.is_empty())
                 .then(|| format!("hardware.toml: {}", self.hardware.warnings.join("; "))),
             Page::Room => match &self.room_page {

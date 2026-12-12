@@ -17,7 +17,11 @@ mod theme;
 mod views;
 mod watch;
 
-use std::{path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use gpui::{
     AppContext, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowOptions, px, size,
@@ -28,6 +32,7 @@ use theme::{Theme, ThemeSource};
 
 const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--hardware FILE] [--roomia FILE] [--exit-after-ms MS]
        roomia-app --print-theme
+       roomia-app --check FILE
        roomia-app --list-rooms [--all]
 
   --room DIR         select this room at start (its project folder or room folder)
@@ -36,6 +41,8 @@ const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--hardware F
   --roomia FILE      roomia binary for leader starts and quota refresh (default: beside the app, then PATH)
   --exit-after-ms MS quit after MS milliseconds (for start-up checks)
   --print-theme      print the default Tokyo Night Storm theme file and exit
+  --check FILE       check a theme file without opening a window: prints path:line, the key, why and
+                     a suggestion; exit 0 when it loads, 1 when not (contrast warnings do not fail)
   --list-rooms       print the sidebar's rooms and how long reading them took, then exit
   --all              with --list-rooms, include temporary and missing rooms";
 
@@ -45,6 +52,7 @@ struct Args {
     hardware: Option<PathBuf>,
     roomia: Option<PathBuf>,
     exit_after: Option<Duration>,
+    check: Option<PathBuf>,
     print_theme: bool,
     list_rooms: bool,
     all: bool,
@@ -57,6 +65,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         hardware: None,
         roomia: None,
         exit_after: None,
+        check: None,
         print_theme: false,
         list_rooms: false,
         all: false,
@@ -74,6 +83,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| "--exit-after-ms needs a number of milliseconds")?;
                 parsed.exit_after = Some(Duration::from_millis(ms));
             }
+            "--check" => parsed.check = Some(value()?.into()),
             "--print-theme" => parsed.print_theme = true,
             "--list-rooms" => parsed.list_rooms = true,
             "--all" => parsed.all = true,
@@ -115,6 +125,22 @@ fn list_rooms(all: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `--check FILE`: prints the report and gives the exit code, 0 when the theme loads.
+fn check_theme(path: &Path) -> u8 {
+    match theme::check_file(path) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            0
+        }
+        Err(report) => {
+            eprintln!("{report}");
+            1
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
@@ -127,6 +153,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(path) = &args.check {
+        return ExitCode::from(check_theme(path));
+    }
     if args.print_theme {
         print!("{}", Theme::default().to_toml());
         return ExitCode::SUCCESS;
@@ -159,10 +188,10 @@ fn main() -> ExitCode {
     let (theme, problem) = source
         .poll(choice, false)
         .expect("the first poll reads the theme")
-        .into_theme();
+        .settle(true);
     let theme = theme.unwrap_or_default();
     if let Some(problem) = &problem {
-        eprintln!("theme: {problem}; using the default theme");
+        eprintln!("theme: {}", problem.notice());
     }
     let preference = settings
         .as_ref()
@@ -650,5 +679,46 @@ mod gpu {
                 ]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_exits_zero_for_a_valid_theme_and_one_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let args = parse_args(["--check".to_owned(), "x.toml".to_owned()].into_iter()).unwrap();
+        assert_eq!(args.check, Some(PathBuf::from("x.toml")));
+        assert!(USAGE.contains("--check FILE"));
+
+        assert_eq!(check_theme(&write("good.toml", "name = 'Good'\n")), 0);
+        // Low contrast is a warning with the ratio, never a failure.
+        let dim = write("dim.toml", "[colors]\ntext = \"#2a2e40\"\n");
+        let lines = theme::check_file(&dim).unwrap();
+        assert!(
+            lines.iter().any(|line| line
+                .contains("dim.toml:2: warning: colors.text on colors.base")
+                && line.contains(":1, below 4.5:1")),
+            "{lines:?}"
+        );
+        assert_eq!(check_theme(&dim), 0);
+
+        let typo = write("typo.toml", "name = 'T'\n[colors]\naccnet = \"#ff0000\"\n");
+        let report = theme::check_file(&typo).unwrap_err();
+        assert!(
+            report.contains("typo.toml:3:1: error: colors.accnet: unknown field `accnet`"),
+            "{report}"
+        );
+        assert!(report.contains("did you mean `accent`?"), "{report}");
+        assert_eq!(check_theme(&typo), 1);
+        assert_eq!(check_theme(&write("value.toml", "[sizes]\ntext = 0\n")), 1);
+        assert_eq!(check_theme(&dir.path().join("missing.toml")), 1);
     }
 }

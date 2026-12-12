@@ -1044,30 +1044,25 @@ impl Default for Motion {
 }
 
 impl Theme {
+    /// The theme in `text`, or one line on why not (see [`Problem`]).
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut theme: Self = toml::from_str(text).map_err(|error| {
-            // One line, so it fits the tab bar: `line 3: unknown field ...`.
-            let message = error
-                .message()
-                .split('\n')
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            match error.span() {
-                Some(span) => {
-                    let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
-                    format!("line {line}: {message}")
-                }
-                None => message,
-            }
-        })?;
+        Self::read_text(text).map_err(|problem| problem.to_string())
+    }
+
+    /// The theme in `text`, or where and why it is refused. The problem names no file and no
+    /// fallback; the caller adds them.
+    pub fn read_text(text: &str) -> Result<Self, Box<Problem>> {
+        let mut theme: Self =
+            toml::from_str(text).map_err(|error| Box::new(Problem::from_toml(text, &error)))?;
         // Cards roomia no longer has (the Plan card, issue 108) are left out, so an older file
         // that lists them still loads.
         theme
             .layout
             .top_cards
             .retain(|name| !RETIRED_TOP_CARDS.contains(&name.as_str()));
-        theme.check()?;
+        theme
+            .check()
+            .map_err(|message| Box::new(Problem::from_check(text, message)))?;
         // A [tints] table adds to or changes the default hues; it does not drop the others.
         for (program, color) in Self::default().tints {
             theme.tints.entry(program).or_insert(color);
@@ -1206,6 +1201,32 @@ impl Theme {
             color
         }
     }
+
+    /// Text colours below their contrast target on the background they are drawn on:
+    /// `(foreground key, background key, ratio, target)`. Warnings only; the theme still loads.
+    pub fn low_contrast(&self) -> Vec<(&'static str, &'static str, f32, f32)> {
+        let c = &self.colors;
+        let t = &self.terminal;
+        [
+            ("colors.text", c.text, "colors.base", c.base, 4.5),
+            ("colors.text", c.text, "colors.sidebar", c.sidebar, 4.5),
+            ("colors.muted", c.muted, "colors.base", c.base, 3.0),
+            ("colors.faint", c.faint, "colors.base", c.base, 3.0),
+            (
+                "terminal.foreground",
+                t.foreground,
+                "terminal.background",
+                t.background,
+                4.5,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(front, color, back, under, target)| {
+            let ratio = icon_contrast::contrast(color, under);
+            (ratio < target).then_some((front, back, ratio, target))
+        })
+        .collect()
+    }
 }
 
 /// Each of `list` must be one of `known`, at most once.
@@ -1222,6 +1243,281 @@ fn names_from(list: &[String], known: &[&str], key: &str) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Why a theme file is not used: where, which key, what is wrong, and what roomia did instead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub file: Option<PathBuf>,
+    /// 1-based, from the TOML parser, or the key's line for a refused value.
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    /// The dotted key, such as `colors.accent`, when it is known.
+    pub key: Option<String>,
+    pub message: String,
+    /// The nearest known field for an unknown one.
+    pub hint: Option<String>,
+    /// What roomia did instead; `None` where nothing was applied (`--check`).
+    pub fallback: Option<Fallback>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fallback {
+    /// At start: the built-in Tokyo Night Storm.
+    BuiltIn,
+    /// At start, for a selected or `--theme` file: the default theme file.
+    DefaultFile(PathBuf),
+    /// On a reload or a switch: the theme in use stays.
+    Kept,
+}
+
+impl fmt::Display for Fallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BuiltIn => f.write_str("using the built-in Tokyo Night Storm"),
+            Self::DefaultFile(path) => write!(f, "using {}", path.display()),
+            Self::Kept => f.write_str("the active theme stays"),
+        }
+    }
+}
+
+impl fmt::Display for Problem {
+    /// One line, so it fits the tab bar: `theme.toml: line 3: colors.accent: ...`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(file) = &self.file {
+            write!(f, "{}: ", file.display())?;
+        }
+        if let Some(line) = self.line {
+            write!(f, "line {line}: ")?;
+        }
+        if let Some(key) = self.key.as_ref().filter(|key| !self.message.contains(*key)) {
+            write!(f, "{key}: ")?;
+        }
+        f.write_str(&self.message)?;
+        if let Some(hint) = &self.hint {
+            write!(f, " (did you mean `{hint}`?)")?;
+        }
+        Ok(())
+    }
+}
+
+impl Problem {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            file: None,
+            line: None,
+            column: None,
+            key: None,
+            message: message.into(),
+            hint: None,
+            fallback: None,
+        }
+    }
+
+    pub fn in_file(mut self, path: &Path) -> Self {
+        self.file = Some(path.to_owned());
+        self
+    }
+
+    pub fn with(mut self, fallback: Fallback) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    /// For the Settings window and the tab bar: what roomia did, then why.
+    pub fn notice(&self) -> String {
+        match &self.fallback {
+            Some(fallback) => format!("Not applied, {fallback}: {self}"),
+            None => format!("Not applied: {self}"),
+        }
+    }
+
+    /// A parse error, keeping the line and column toml found.
+    fn from_toml(text: &str, error: &toml::de::Error) -> Self {
+        let mut problem = Self::new(error.message().lines().next().unwrap_or_default());
+        if let Some(span) = error.span() {
+            let before = &text[..floor_char_boundary(text, span.start)];
+            problem.line = Some(before.matches('\n').count() + 1);
+            problem.column = Some(before.rsplit('\n').next().unwrap_or("").chars().count() + 1);
+            problem.key = key_at(text, before.len());
+        }
+        if let Some((unknown, known)) = unknown_field(&problem.message)
+            && let Some(near) = nearest(&unknown, &known)
+        {
+            // The list of every field is long; the suggestion says enough.
+            problem.message = format!("unknown field `{unknown}`");
+            problem.hint = Some(near.to_owned());
+        }
+        problem
+    }
+
+    /// A value `Theme::check` refused. Its messages start with the key, which gives the line.
+    fn from_check(text: &str, message: String) -> Self {
+        let key = message
+            .split([' ', ':'])
+            .next()
+            .filter(|key| key.contains('.'))
+            .map(str::to_owned);
+        let mut problem = Self::new(message);
+        problem.line = key.as_deref().and_then(|key| key_line(text, key));
+        problem.key = key;
+        problem
+    }
+
+    /// Adds the default file's own failure while falling back to it.
+    fn also(&mut self, other: &Problem) {
+        if let Some(hint) = self.hint.take() {
+            self.message = format!("{} (did you mean `{hint}`?)", self.message);
+        }
+        self.message = format!("{}; {other}", self.message);
+    }
+
+    /// `--check` output: `path:line:column: key: message`, then the suggestion.
+    fn report(&self) -> String {
+        let mut place = self
+            .file
+            .as_ref()
+            .map_or_else(String::new, |file| file.display().to_string());
+        for number in [self.line, self.column].into_iter().flatten() {
+            place.push_str(&format!(":{number}"));
+        }
+        let key = self.key.as_deref().unwrap_or("(file)");
+        let mut text = format!("{place}: error: {key}: {}", self.message);
+        if let Some(hint) = &self.hint {
+            text.push_str(&format!("\n  did you mean `{hint}`?"));
+        }
+        text
+    }
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// The table a line of a TOML file is in, when the line is not itself a header.
+fn table_header(line: &str) -> Option<String> {
+    let line = line.trim_start();
+    let inner = line.strip_prefix('[')?;
+    let inner = inner.strip_prefix('[').unwrap_or(inner);
+    let end = inner.find(']')?;
+    Some(unquote_key(&inner[..end]))
+}
+
+fn unquote_key(key: &str) -> String {
+    key.split('.')
+        .map(|part| part.trim().trim_matches(['"', '\'']))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The dotted key at byte `offset`: the header of the table it is in plus the key on its line.
+fn key_at(text: &str, offset: usize) -> Option<String> {
+    let start = text[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let line = text[start..].lines().next().unwrap_or("");
+    if let Some(header) = table_header(line) {
+        return Some(header);
+    }
+    let (key, _) = line.split_once('=')?;
+    let key = unquote_key(key);
+    let table = text[..start].lines().rev().find_map(table_header);
+    Some(match table {
+        Some(table) => format!("{table}.{key}"),
+        None => key,
+    })
+}
+
+/// The 1-based line that sets the dotted `key`, if the file sets it.
+fn key_line(text: &str, key: &str) -> Option<usize> {
+    let mut table = String::new();
+    for (index, line) in text.lines().enumerate() {
+        if let Some(header) = table_header(line) {
+            table = header;
+            continue;
+        }
+        let Some((name, _)) = line.split_once('=') else {
+            continue;
+        };
+        let name = unquote_key(name);
+        let full = if table.is_empty() {
+            name
+        } else {
+            format!("{table}.{name}")
+        };
+        if full == key {
+            return Some(index + 1);
+        }
+    }
+    None
+}
+
+/// Serde's `unknown field `x`, expected one of `a`, `b`` as the field and the known names.
+fn unknown_field(message: &str) -> Option<(String, Vec<String>)> {
+    if !message.starts_with("unknown field `") {
+        return None;
+    }
+    let mut quoted = message.split('`').skip(1).step_by(2).map(str::to_owned);
+    let unknown = quoted.next()?;
+    Some((unknown, quoted.collect()))
+}
+
+/// The known name nearest to `unknown`, when it is close: at most one edit per three letters.
+fn nearest<'a>(unknown: &str, known: &'a [String]) -> Option<&'a str> {
+    let limit = (unknown.chars().count() / 3).max(1);
+    known
+        .iter()
+        .map(|name| (edit_distance(unknown, name), name.as_str()))
+        .filter(|&(distance, _)| distance <= limit)
+        .min_by_key(|&(distance, _)| distance)
+        .map(|(_, name)| name)
+}
+
+/// Edits (insert, delete, change, or swap two neighbours) from `a` to `b`.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut rows = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = best;
+        }
+    }
+    rows[a.len()][b.len()]
+}
+
+/// `roomia-app --check FILE`: `Ok` with a summary and contrast warnings when the theme loads,
+/// `Err` with where and why when it does not. Warnings never make it fail.
+pub fn check_file(path: &Path) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| Problem::new(error.to_string()).in_file(path).report())?;
+    let theme = Theme::read_text(&text).map_err(|problem| problem.in_file(path).report())?;
+    let mut lines = vec![format!("{}: ok, theme {:?}", path.display(), theme.name)];
+    for (front, back, ratio, target) in theme.low_contrast() {
+        let place = match key_line(&text, front) {
+            Some(line) => format!("{}:{line}", path.display()),
+            None => path.display().to_string(),
+        };
+        lines.push(format!(
+            "{place}: warning: {front} on {back}: contrast {ratio:.2}:1, below {target}:1"
+        ));
+    }
+    Ok(lines)
 }
 
 /// The default theme file in the roomia config folder
@@ -1260,19 +1556,35 @@ pub enum Loaded {
     /// No file: the Tokyo Night Storm defaults.
     Default,
     File(Box<Theme>),
-    /// The file could not be read or parsed. The app keeps the theme it had.
-    Error(String),
-    /// The selected theme failed. Use the default file or the built-in theme.
-    Fallback(Box<Theme>, String),
+    /// The file could not be read or parsed.
+    Error(Problem),
+    /// The selected theme failed; this is the default file's theme or the built-in one.
+    Fallback(Box<Theme>, Problem),
 }
 
 impl Loaded {
-    pub fn into_theme(self) -> (Option<Theme>, Option<String>) {
+    /// The theme to apply, if any, and why the file was not used. With `fall_back` (at start,
+    /// or while the app already runs on a fallback) a failed file gives the default file's
+    /// theme or the built-in one; without it nothing is applied and the active theme stays.
+    /// The problem says which.
+    pub fn settle(self, fall_back: bool) -> (Option<Theme>, Option<Problem>) {
         match self {
             Self::Default => (Some(Theme::default()), None),
             Self::File(theme) => (Some(*theme), None),
-            Self::Error(error) => (None, Some(error)),
-            Self::Fallback(theme, error) => (Some(*theme), Some(error)),
+            Self::Error(problem) if fall_back => (
+                Some(Theme::default()),
+                Some(problem.with(Fallback::BuiltIn)),
+            ),
+            Self::Fallback(theme, problem) if fall_back => {
+                let fallback = theme
+                    .source_path
+                    .clone()
+                    .map_or(Fallback::BuiltIn, Fallback::DefaultFile);
+                (Some(*theme), Some(problem.with(fallback)))
+            }
+            Self::Error(problem) | Self::Fallback(_, problem) => {
+                (None, Some(problem.with(Fallback::Kept)))
+            }
         }
     }
 }
@@ -1330,17 +1642,20 @@ impl ThemeSource {
         if !self.fell_back {
             return Some(loaded);
         }
-        let mut error = match loaded {
-            Loaded::Error(error) => error,
-            _ => format!("{}: file does not exist", self.watch.path()?.display()),
+        // A selected file that is missing is an error, unlike an empty themes folder.
+        let mut problem = match loaded {
+            Loaded::Error(problem) => problem,
+            _ => Problem::new("file does not exist").in_file(self.watch.path()?),
         };
-        let fallback = self.default.path().map_or(Loaded::Default, Loaded::read);
-        let (theme, fallback_error) = fallback.into_theme();
-        if let Some(fallback_error) = fallback_error {
-            error.push('\n');
-            error.push_str(&fallback_error);
-        }
-        Some(Loaded::Fallback(Box::new(theme.unwrap_or_default()), error))
+        let theme = match self.default.path().map_or(Loaded::Default, Loaded::read) {
+            Loaded::File(theme) => *theme,
+            Loaded::Error(default_problem) => {
+                problem.also(&default_problem);
+                Theme::default()
+            }
+            _ => Theme::default(),
+        };
+        Some(Loaded::Fallback(Box::new(theme), problem))
     }
 }
 
@@ -1349,15 +1664,15 @@ impl Loaded {
     /// (permissions, not UTF-8) is an error, so the current theme stays.
     pub fn read(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(text) => match Theme::parse(&text) {
+            Ok(text) => match Theme::read_text(&text) {
                 Ok(mut theme) => {
                     theme.source_path = Some(path.to_owned());
                     Loaded::File(Box::new(theme))
                 }
-                Err(error) => Loaded::Error(format!("{}: {error}", path.display())),
+                Err(problem) => Loaded::Error(problem.in_file(path)),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Loaded::Default,
-            Err(error) => Loaded::Error(format!("{}: {error}", path.display())),
+            Err(error) => Loaded::Error(Problem::new(error.to_string()).in_file(path)),
         }
     }
 }
@@ -1744,7 +2059,7 @@ mod tests {
         fs::remove_file(&flag).unwrap();
         assert!(
             matches!(source.poll("chosen.toml", false), Some(Loaded::Fallback(theme, error))
-            if theme.name == "Default file" && error.contains("flag.toml"))
+            if theme.name == "Default file" && error.to_string().contains("flag.toml"))
         );
     }
 
@@ -1759,7 +2074,7 @@ mod tests {
 
         let loaded = source.poll(choice, false).unwrap();
         assert!(matches!(loaded, Loaded::Fallback(theme, error)
-            if theme.name == "Default file" && error.contains("chosen.toml")));
+            if theme.name == "Default file" && error.to_string().contains("chosen.toml")));
         assert_eq!(source.path(), Some(chosen.as_path()));
         assert!(source.poll(choice, false).is_none());
         fs::write(&default, "name = 'Updated default file'").unwrap();
@@ -1784,13 +2099,99 @@ mod tests {
         fs::write(&chosen, "[broken").unwrap();
         assert!(
             matches!(source.poll(choice, false), Some(Loaded::Fallback(theme, error))
-            if theme.name == "Updated default file" && error.contains("chosen.toml"))
+            if theme.name == "Updated default file" && error.to_string().contains("chosen.toml"))
         );
         fs::remove_file(default).unwrap();
         assert!(
             matches!(source.poll(choice, false), Some(Loaded::Fallback(theme, _))
             if *theme == Theme::default())
         );
+    }
+
+    #[test]
+    fn a_bad_file_at_start_falls_back_and_on_reload_the_active_theme_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.toml");
+        fs::write(&path, "[colors]\naccent = \"blue\"\n").unwrap();
+
+        let (theme, problem) = Loaded::read(&path).settle(true);
+        assert_eq!(theme, Some(Theme::default()));
+        let problem = problem.unwrap();
+        assert_eq!(problem.fallback, Some(Fallback::BuiltIn));
+        assert_eq!(
+            (problem.line, problem.key.as_deref()),
+            (Some(2), Some("colors.accent"))
+        );
+        let notice = problem.notice();
+        assert!(
+            notice.starts_with("Not applied, using the built-in Tokyo Night Storm: ")
+                && notice.contains("theme.toml: line 2: colors.accent: "),
+            "{notice}"
+        );
+
+        let (theme, problem) = Loaded::read(&path).settle(false);
+        assert_eq!(theme, None);
+        let notice = problem.unwrap().notice();
+        assert!(
+            notice.starts_with("Not applied, the active theme stays: "),
+            "{notice}"
+        );
+        assert!(!notice.contains("built-in"), "{notice}");
+
+        // A broken selected file at start names the default file it uses instead.
+        fs::write(&path, "name = 'Default file'").unwrap();
+        let mut source = ThemeSource::new(Some(path.clone()), None);
+        let (theme, problem) = source.poll("missing.toml", false).unwrap().settle(true);
+        assert_eq!(theme.unwrap().name, "Default file");
+        let problem = problem.unwrap();
+        assert_eq!(problem.fallback, Some(Fallback::DefaultFile(path.clone())));
+        assert!(
+            problem
+                .notice()
+                .contains("missing.toml: file does not exist")
+        );
+    }
+
+    #[test]
+    fn unknown_fields_suggest_the_nearest_known_one_only_when_close() {
+        let problem = Theme::read_text("name = 'x'\n[colors]\naccnet = \"#ff0000\"\n").unwrap_err();
+        assert_eq!(problem.line, Some(3));
+        assert_eq!(problem.column, Some(1));
+        assert_eq!(problem.key.as_deref(), Some("colors.accnet"));
+        assert_eq!(problem.hint.as_deref(), Some("accent"));
+        assert_eq!(
+            problem.to_string(),
+            "line 3: colors.accnet: unknown field `accnet` (did you mean `accent`?)"
+        );
+        let table = Theme::read_text("[colour]\n").unwrap_err();
+        assert_eq!(table.hint.as_deref(), Some("colors"));
+        let size = Theme::read_text("[sizes]\ntext_smal = 3\n").unwrap_err();
+        assert_eq!(size.hint.as_deref(), Some("text_small"));
+        // Nothing close: no guess, and the list of known fields stays in the message.
+        let far = Theme::read_text("[icon]\nbackground = \"#ffffff\"\n").unwrap_err();
+        assert_eq!(far.hint, None);
+        assert!(far.message.contains("expected one of"), "{}", far.message);
+        // A refused value names its key and the line that sets it.
+        let value = Theme::read_text("name = 'x'\n\n[sizes]\ntext = 0\n").unwrap_err();
+        assert_eq!(
+            (value.line, value.key.as_deref()),
+            (Some(4), Some("sizes.text"))
+        );
+        assert_eq!(edit_distance("accnet", "accent"), 1);
+        assert_eq!(edit_distance("", "abc"), 3);
+    }
+
+    #[test]
+    fn the_default_theme_has_no_low_contrast_text() {
+        assert_eq!(Theme::default().low_contrast(), []);
+        let dim = Theme::read_text("[terminal]\nforeground = \"#1a1b1d\"\n").unwrap();
+        let low = dim.low_contrast();
+        assert_eq!(low.len(), 1);
+        assert_eq!(
+            (low[0].0, low[0].1),
+            ("terminal.foreground", "terminal.background")
+        );
+        assert!(low[0].2 < 1.5);
     }
 
     #[test]
