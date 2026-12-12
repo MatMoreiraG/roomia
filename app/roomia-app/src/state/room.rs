@@ -820,6 +820,7 @@ mod tests {
             merge_started: None,
             estimate_minutes: Some(5.0),
             handoff: false,
+            phase: None,
             unread: false,
             chair_freed: false,
             stale: false,
