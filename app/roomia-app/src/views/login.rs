@@ -435,6 +435,7 @@ impl RoomiaApp {
             providers.iter().map(|provider| {
                 let agent = provider.agent;
                 let flow = provider.flow();
+                let action = provider.action();
                 let signed = provider.count.signed_in > 0;
                 div()
                     .id(SharedString::from(format!("login-{}", provider.name())))
@@ -447,8 +448,10 @@ impl RoomiaApp {
                     .rounded(px(theme.radii.button))
                     .border_1()
                     .border_color(hsla(if signed { c.good } else { c.line_soft }))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
+                    .when(action.is_some(), |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(hsla(c.hover)))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -472,16 +475,18 @@ impl RoomiaApp {
                                     }),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.accent))
-                            .child(provider.action()),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_login(agent, flow, window, cx)
-                    }))
+                    .when_some(action, |el, action| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.accent))
+                                .child(action),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_login(agent, flow, window, cx)
+                        }))
+                    })
             });
         let can_continue = login::can_continue(&providers);
         div()
@@ -614,13 +619,14 @@ impl RoomiaApp {
                     )
                     .child(div().flex_1())
                     .when(signed, |el| {
-                        el.child(
-                            button(theme, "login-another", "Add another account", false).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.start_login(agent, Flow::Additional, window, cx)
-                                }),
-                            ),
-                        )
+                        el.when(login::can_add_another(agent, signed), |el| {
+                            el.child(
+                                button(theme, "login-another", "Add another account", false)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_login(agent, Flow::Additional, window, cx)
+                                    })),
+                            )
+                        })
                         .child(
                             button(theme, "login-done", "Done", true).on_click(
                                 cx.listener(|this, _, window, cx| this.login_back(window, cx)),
