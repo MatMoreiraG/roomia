@@ -20,10 +20,72 @@
     </nav>
     <a class="header-github" href="https://github.com/MatMoreiraG/roomia">GitHub</a>
   </header>
-  <main class="page-stub wrap">
+  <main class="changelog wrap">
     <h1>Changelog</h1>
-    <p>This page is not written yet. For now, the repository has the details.</p>
-    <a class="text-link" href="https://github.com/MatMoreiraG/roomia">Open the repository on GitHub</a>
+    <p class="lead">Every release, newest first. Versions are p, then front, milestone and fix: p1 is the CLI and MCP, p2 the desktop app, p3 the memory vault.</p>
+    <p><a class="text-link" href="https://github.com/MatMoreiraG/roomia/releases">All releases on GitHub</a></p>
+    <ul id="releases" class="release-list">
+        <!-- releases:start -->
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.11.0">p3.11.0</a><span class="rel-front">Memory</span><span class="rel-text">Local model setup check and a guide to set it up</span><time datetime="2026-12-12">2026-12-12</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.10.0">p3.10.0</a><span class="rel-front">Memory</span><span class="rel-text">Sign-in screen with one button per provider</span><time datetime="2026-12-12">2026-12-12</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.9.0">p3.9.0</a><span class="rel-front">Memory</span><span class="rel-text">New room dialog with a profile picker</span><time datetime="2026-12-12">2026-12-12</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.8.0">p3.8.0</a><span class="rel-front">Memory</span><span class="rel-text">AUR package and install guide</span><time datetime="2026-12-12">2026-12-12</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.7.0">p3.7.0</a><span class="rel-front">Memory</span><span class="rel-text">Add 25 built-in language specs and adapt the tests to the larger set</span><time datetime="2026-12-11">2026-12-11</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.6.0">p3.6.0</a><span class="rel-front">Memory</span><span class="rel-text">Gate: read test output of pytest, go test, jest, maven, gradle, ctest, dotnet and mocha, language-neutral unverified rule</span><time datetime="2026-12-11">2026-12-11</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.5.0">p3.5.0</a><span class="rel-front">Memory</span><span class="rel-text">Site: headline hero, real app screenshots, spinning vault globe, deploy script</span><time datetime="2026-12-11">2026-12-11</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.4.0">p3.4.0</a><span class="rel-front">Memory</span><span class="rel-text">Add the Project tab: own entity, breadcrumb, listing and watch loop</span><time datetime="2026-12-10">2026-12-10</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.3.1">p3.3.1</a><span class="rel-front">Memory</span><span class="rel-text">Paint the biome map's continents on a turning globe, in the sidebar card and the graph corner</span><time datetime="2026-12-09">2026-12-09</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.3.0">p3.3.0</a><span class="rel-front">Memory</span><span class="rel-text">Organic biome map, and a globe that turns in the graph corner and the sidebar card</span><time datetime="2026-12-09">2026-12-09</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.2.0">p3.2.0</a><span class="rel-front">Memory</span><span class="rel-text">Memory graph: filter state and per-user TOML persistence</span><time datetime="2026-12-09">2026-12-09</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.1.0">p3.1.0</a><span class="rel-front">Memory</span><span class="rel-text">T51: region drill-in on the memory graph</span><time datetime="2026-12-09">2026-12-09</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.0.1">p3.0.1</a><span class="rel-front">Memory</span><span class="rel-text">Graph perf: physics sleeps when settled or hidden, prepared graph built off the UI thread</span><time datetime="2026-12-09">2026-12-09</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p3.0.0">p3.0.0</a><span class="rel-front">Memory</span><span class="rel-text">The memory vault becomes the third front</span><time datetime="2026-12-08">2026-12-08</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.9.1">p2.9.1</a><span class="rel-front">Desktop app</span><span class="rel-text">App: show the role approval request and keep the approval test in step with the core</span><time datetime="2026-12-06">2026-12-06</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.9.0">p2.9.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Three fixed roles (viewer, contributor, operator), operator switch, approval above the ceiling</span><time datetime="2026-12-06">2026-12-06</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.8.0">p2.8.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Add the vault graph with physics and GPU rendering</span><time datetime="2026-12-06">2026-12-06</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.7.2">p2.7.2</a><span class="rel-front">Desktop app</span><span class="rel-text">Open the Settings window as a floating window with its own app id</span><time datetime="2026-12-06">2026-12-06</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.7.1">p2.7.1</a><span class="rel-front">Desktop app</span><span class="rel-text">Group the quota rows into nested program, account and family blocks</span><time datetime="2026-12-06">2026-12-06</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.7.0">p2.7.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Quota readers for Cursor (agent usage) and Devin (/usage on a pseudo-terminal)</span><time datetime="2026-12-06">2026-12-06</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.6.0">p2.6.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Settings: core settings.json, app reads it, Settings view with General and Appearance tabs</span><time datetime="2026-12-06">2026-12-06</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.5.0">p2.5.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Check gate: a job only finishes when the room's check passes (#88)</span><time datetime="2026-12-05">2026-12-05</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.4.0">p2.4.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Save user notes in the Memory tab through the vault's own save path</span><time datetime="2026-12-05">2026-12-05</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.3.0">p2.3.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Add the Jobs tab: job history list and a side panel with the job's details and final reply</span><time datetime="2026-12-05">2026-12-05</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.2.0">p2.2.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Show each account's quota windows in the Quota card</span><time datetime="2026-12-05">2026-12-05</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.1.0">p2.1.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Run the room's leader in a terminal inside the app</span><time datetime="2026-12-05">2026-12-05</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p2.0.0">p2.0.0</a><span class="rel-front">Desktop app</span><span class="rel-text">Add the app window with the room list and read-only room view</span><time datetime="2026-12-05">2026-12-05</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.17.0">p1.17.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Add the Devin CLI adapter (headless calls)</span><time datetime="2026-12-05">2026-12-05</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.16.0">p1.16.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Room profiles, part 2 (#67): setup, leader may change, custom rooms</span><time datetime="2026-12-05">2026-12-05</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.15.0">p1.15.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Add the goal planner (#74)</span><time datetime="2026-12-05">2026-12-05</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.14.0">p1.14.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Keep a per-room lesson log with add, review and promote commands</span><time datetime="2026-12-04">2026-12-04</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.13.0">p1.13.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Run writing jobs through the merge queue when worktrees are on</span><time datetime="2026-12-04">2026-12-04</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.12.0">p1.12.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Let writing chairs work in their own git worktree and merge back</span><time datetime="2026-12-03">2026-12-03</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.11.0">p1.11.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Add roomia lead to open a leader session on any account</span><time datetime="2026-12-03">2026-12-03</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.10.1">p1.10.1</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Per-account quota and usage limits, account kept in job records, token cap as a warning, account list --json</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.10.0">p1.10.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Add instances, chairs, agent manual, quota readers for agy and OpenCode, and the README rewrite</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.9.0">p1.9.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Add a Copilot adapter with premium request accounting</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.8.0">p1.8.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Add roomia account for extra claude and codex accounts</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.7.0">p1.7.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Harden state, workspace and backlog handling and add role permissions</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.6.0">p1.6.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Run calls in the background and make limits configurable</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.5.0">p1.5.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">core: local model agent and background worker queue</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.4.0">p1.4.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">core: quota-aware routing, explicit quota units, per-user rate caches</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.3.0">p1.3.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">core: add OpenCode adapter for free models</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.2.0">p1.2.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">core: roomia mcp, a stdio MCP server any leader CLI can use</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.1.0">p1.1.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">core: phase 1 skeleton (room state, adapters, quota readers, sala CLI)</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <li><a class="rel-tag" href="https://github.com/MatMoreiraG/roomia/releases/tag/p1.0.0">p1.0.0</a><span class="rel-front">CLI and MCP</span><span class="rel-text">Initial design of sala: README, references, GPL-3.0 license</span><time datetime="2026-12-01">2026-12-01</time></li>
+        <!-- releases:end -->
+    </ul>
+    <button id="more" class="more-btn" type="button" hidden>Show 10 more</button>
+    <script>
+      (function () {
+        var items = document.querySelectorAll("#releases li"), shown = 10, btn = document.getElementById("more");
+        function render() {
+          items.forEach(function (li, i) { li.hidden = i >= shown; });
+          btn.hidden = shown >= items.length;
+        }
+        btn.addEventListener("click", function () { shown += 10; render(); });
+        render();
+      })();
+    </script>
   </main>
   <footer class="site-footer wrap">
     <a class="wordmark" href="./"><img src="favicon.svg" width="24" height="24" alt=""><span>roomia</span></a>

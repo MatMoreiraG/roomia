@@ -171,3 +171,18 @@ code { font: .9375rem/1.9 ui-monospace, "SFMono-Regular", Consolas, monospace; c
 .doc-list li { margin-top: 1rem; }
 .doc-list .text-link { margin: 0; font-size: 1.05rem; }
 .doc-list span { display: block; color: var(--muted); }
+
+.changelog { padding-block: 64px 96px; }
+.changelog h1 { font-size: clamp(2.4rem, 5vw, 3.6rem); letter-spacing: -.05em; margin-bottom: 1rem; }
+.changelog .lead { max-width: 660px; margin-bottom: 1.25rem; }
+.release-list { list-style: none; margin: 2.5rem 0 1.5rem; padding: 0; border-top: 1px solid #414868; }
+.release-list li { display: grid; grid-template-columns: 6.5rem 9rem 1fr auto; gap: 1rem; align-items: baseline; padding: 1rem 0; border-bottom: 1px solid #414868; }
+.release-list li[hidden] { display: none; }
+.rel-tag { color: var(--accent); font: .9375rem/1.4 ui-monospace, monospace; text-decoration: none; }
+.rel-tag:hover { text-decoration: underline; }
+.rel-front { color: var(--muted); font: .75rem/1.5 ui-monospace, monospace; }
+.rel-text { color: var(--text); }
+.release-list time { color: var(--muted); font: .75rem/1.5 ui-monospace, monospace; }
+.more-btn { background: none; color: var(--accent); border: 1px solid var(--accent); border-radius: 6px; padding: .6rem 1.1rem; font: inherit; cursor: pointer; }
+.more-btn:hover { background: #222640; }
+@media (max-width: 640px) { .release-list li { grid-template-columns: 5.5rem 1fr; } .rel-front, .release-list time { grid-column: 2; } }
