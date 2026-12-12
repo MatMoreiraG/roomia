@@ -2411,4 +2411,81 @@ mod tests {
         assert!((12.0..=28.0).contains(&slow), "{slow} steps/s at 20");
         assert!((55.0..=105.0).contains(&fast), "{fast} steps/s at 80");
     }
+
+    /// A vault like the owner's: `n` notes in seven folders, each linked to about nine others,
+    /// most in its own folder.
+    fn dense(n: usize, seed: u64) -> GraphInput {
+        let groups = MAP_FOLDERS.len();
+        let mut random = Random::new(seed);
+        let mut edges = Vec::new();
+        for index in 1..n {
+            for _ in 0..9 {
+                let other = if random.next() < 0.75 {
+                    let same = (index / groups) as f32;
+                    (random.next() * same) as usize * groups + group_of(index, groups)
+                } else {
+                    (random.next() * index as f32) as usize
+                };
+                if other != index {
+                    edges.push((index, other));
+                }
+            }
+        }
+        mapped(
+            GraphInput {
+                keys: (0..n).map(|index| format!("note-{index}")).collect(),
+                edges,
+                ..GraphInput::default()
+            },
+            groups,
+            seed,
+        )
+    }
+
+    #[test]
+    #[ignore = "repro of the drill-in pile, remove when fixed"]
+    fn an_open_region_spreads_its_notes_over_its_land() {
+        let whole = dense(1_050, 11);
+        let mut sim = GraphSim::new(&whole, 5, Params::for_nodes(whole.keys.len()));
+        settle(&mut sim, 3_000);
+        let open = whole.map.as_ref().unwrap().region("modules").unwrap();
+        let (part, _, own) = region_part(&whole, sim.positions(), open);
+        let ghosts = part.keys.len() - own;
+        assert!((130..=170).contains(&own), "{own} notes");
+        assert!(ghosts >= 40, "{ghosts} ghosts");
+        assert!(part.edges.len() >= 600, "{} links", part.edges.len());
+        sim.set_graph(&part, true);
+        settle(&mut sim, 3_000);
+
+        let notes = &sim.positions()[..own];
+        let mut min = [f32::MAX; 2];
+        let mut max = [f32::MIN; 2];
+        for p in notes {
+            min = [min[0].min(p[0]), min[1].min(p[1])];
+            max = [max[0].max(p[0]), max[1].max(p[1])];
+        }
+        let (lo, hi) = part.map.as_ref().unwrap().regions[open as usize].bbox;
+        eprintln!(
+            "own {own} ghosts {ghosts} links {} notes {min:?}..{max:?} land {lo:?}..{hi:?}",
+            part.edges.len()
+        );
+        for axis in 0..2 {
+            let strip = (max[axis] - min[axis]) * 0.15;
+            let low = notes
+                .iter()
+                .filter(|p| p[axis] <= min[axis] + strip)
+                .count();
+            let high = notes
+                .iter()
+                .filter(|p| p[axis] >= max[axis] - strip)
+                .count();
+            assert!(
+                low * 100 <= own * 35 && high * 100 <= own * 35,
+                "axis {axis}: {low} and {high} of {own} notes in the outer strips"
+            );
+        }
+        let spread = max[0] - min[0];
+        let land = hi[0] - lo[0];
+        assert!(spread >= land * 0.6, "notes span {spread} of {land}");
+    }
 }
