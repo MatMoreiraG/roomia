@@ -1,6 +1,6 @@
 //! The graph scene: what is on screen for a frame, built from the graph state and painted.
 
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use gpui::{
     Bounds, BoxShadow, ContentMask, Corners, FillOptions, FillRule, FontWeight, PathBuilder,
@@ -15,7 +15,7 @@ use crate::{
         graph_importance::world_radius,
         graph_lens::Lens,
         graph_sim::{Camera, Vec2},
-        map_level::{Level, MapLevel},
+        map_level::{Level, MAP_ZOOM, MapLevel},
         memory::{self, Drag, GraphState, MemoryNote, screen_radius},
     },
     theme::Color,
@@ -29,7 +29,7 @@ use crate::{
 /// The High-density point limits, kept for the sidebar card, which has its own fixed budget.
 pub(super) const POINT_LIMIT: usize = 4_000;
 pub(super) const POINT_EDGES: usize = 12_000;
-/// From this zoom every label on screen shows in full, up to `Budget::label_limit` of them.
+/// From this zoom labels that fit show in full, up to `Budget::label_limit` of them.
 const LABEL_ZOOM: f32 = 1.15;
 // The label cap per frame is `Budget::label_limit`. Past it the hovered node, its neighbours,
 // the selected note and then the best linked notes win, and the last ones fade out.
@@ -39,6 +39,14 @@ const LABEL_FADE: f32 = 0.2;
 /// Label sizes snap to this step (pixels), so a zoom reuses a handful of shaped sizes and
 /// rasterized glyphs instead of making new ones every frame.
 const LABEL_SIZE_STEP: f32 = 0.5;
+const LABEL_GAP: f32 = 3.0;
+const LABEL_LINE_HEIGHT: f32 = 1.3;
+const LABEL_BACKING_PAD: f32 = 0.35;
+const LABEL_CHAR_WIDTH: f32 = 1.05;
+/// Start replacing the overview cables with single links before leaving the Map level.
+const EDGE_BUNDLE_FADE: f32 = 0.10;
+const EDGE_BUNDLE_ZOOM: f32 = MAP_ZOOM - EDGE_BUNDLE_FADE;
+const BUNDLE_MAX_LINKS: usize = 100;
 /// How much of its colour an open region's ghost (a linked note of another region) and its
 /// links keep.
 pub(super) const GHOST_ALPHA: f32 = 0.3;
@@ -59,6 +67,22 @@ pub(super) struct EdgeShape {
 pub(super) struct EdgeBatch {
     pub(super) color: Color,
     edges: Vec<EdgeShape>,
+}
+
+#[derive(Debug)]
+struct CableDraw {
+    from: Vec2,
+    to: Vec2,
+    tie: Vec2,
+    links: usize,
+    color: gpui::Hsla,
+    fan: Vec<EdgeShape>,
+}
+
+impl CableDraw {
+    fn width(&self) -> f32 {
+        0.8 + 0.65 * (self.links as f32).sqrt()
+    }
 }
 
 #[derive(Debug)]
@@ -114,6 +138,7 @@ pub(super) struct Scene {
     halos: Vec<Halo>,
     folders: Vec<LabelDraw>,
     edges: Vec<EdgeBatch>,
+    cables: Vec<CableDraw>,
     nodes: Vec<NodeDraw>,
     labels: Vec<LabelDraw>,
     /// Map level only: region names at their cores, never overlapping, on top.
@@ -132,11 +157,6 @@ const LAND_STROKE: f32 = 1.4;
 /// multiples of the small text size.
 const REGION_LABEL_SCALE: f32 = 0.075;
 const REGION_LABEL_SIZES: (f32, f32) = (1.0, 2.6);
-/// Width of a region name, per character, as a share of its size: on the wide side of a
-/// semibold UI font, so the estimated boxes hold the shaped text.
-const REGION_LABEL_CHAR: f32 = 0.62;
-/// Pixels kept free between two region names.
-const REGION_LABEL_GAP: f32 = 4.0;
 
 pub(super) fn push_edge(batches: &mut Vec<EdgeBatch>, color: Color, edge: EdgeShape) {
     match batches.iter_mut().find(|batch| batch.color == color) {
@@ -618,13 +638,14 @@ pub(super) fn build_scene(
         .iter()
         .copied()
         .filter_map(|index| {
-            let lit = graph.lit(index);
+            let hovered = hover == Some(index);
+            let lit = hovered || graph.lit(index);
             let chosen = selected == Some(index);
             // A ghost is named only when the hovered note links to it.
-            if !(lit || all_labels) || (graph.is_ghost(index) && !lit) {
+            if !(lit || chosen || all_labels) || (graph.is_ghost(index) && !lit) {
                 return None;
             }
-            let class = 4 * u8::from(hover == Some(index)) + 2 * u8::from(lit) + u8::from(chosen);
+            let class = 4 * u8::from(hovered) + 2 * u8::from(lit) + u8::from(chosen);
             Some((class, heft(index), usize::MAX - index, index))
         })
         .collect();
@@ -636,14 +657,14 @@ pub(super) fn build_scene(
         picks.truncate(budget.label_limit);
     }
     picks.sort_unstable_by(|a, b| b.cmp(a));
-    let lit_count = picks.iter().filter(|pick| pick.0 >= 2).count();
-    let plain = (picks.len() - lit_count).max(1) as f32;
-    let mut labels = Vec::with_capacity(picks.len());
-    for (rank, &(class, _, _, index)) in picks.iter().enumerate().rev() {
+    let focused = picks.partition_point(|pick| pick.0 > 0);
+    let plain = (picks.len() - focused).max(1) as f32;
+    let note_label = |rank: usize| {
+        let (class, _, _, index) = picks[rank];
         let lit_here = class >= 2;
         let mut alpha = 1.0;
-        if !lit_here {
-            let q = (rank - lit_count) as f32 / plain;
+        if class == 0 {
+            let q = (rank - focused) as f32 / plain;
             let start = LABEL_ZOOM - 0.1 - LABEL_FADE * (1.0 - q);
             alpha *= ((zoom - start) / 0.1).clamp(0.0, 1.0);
             if candidates > budget.label_limit {
@@ -652,7 +673,7 @@ pub(super) fn build_scene(
             // A few steps of fade, so shaped lines are reused while it changes.
             alpha = (alpha * 8.0).round() / 8.0;
             if alpha <= 0.0 {
-                continue;
+                return None;
             }
         }
         let info = &graph.info[index];
@@ -669,7 +690,7 @@ pub(super) fn build_scene(
         } else {
             info.stem.clone()
         };
-        labels.push(LabelDraw {
+        Some(LabelDraw {
             text,
             at: [
                 p[0],
@@ -683,8 +704,23 @@ pub(super) fn build_scene(
             size: label_size,
             bold: hovered,
             backing: (!quiet).then_some(base.alpha(0.72 * alpha)),
-        });
-    }
+        })
+    };
+    let mut placed = Vec::with_capacity(picks.len() + folders.len());
+    let mut labels = Vec::with_capacity(picks.len());
+    // Focused notes get first choice of space, then folder names, then ordinary note names.
+    labels.extend(
+        (0..focused)
+            .filter_map(note_label)
+            .filter(|label| place_label(&mut placed, label)),
+    );
+    folders.retain(|label| place_label(&mut placed, label));
+    labels.extend(
+        (focused..picks.len())
+            .filter_map(note_label)
+            .filter(|label| place_label(&mut placed, label)),
+    );
+    labels.reverse();
 
     Scene {
         halos,
@@ -705,27 +741,209 @@ pub(super) struct MapView<'a> {
     /// The nodes' positions; a dot is drawn on its node, so it does not jump when the zoom
     /// crosses into the Region level. Empty (or stale) falls back to the map's spawn point.
     pub(super) positions: &'a [Vec2],
-    /// Graph edges `(from, to)` by node index; drawn softly under the dots on the full map.
+    /// Graph edges `(from, to)` by node index; drawn under the dots on the full map.
     pub(super) edges: &'a [(usize, usize)],
 }
 
-/// The box a region name takes on screen: `[left, top, right, bottom]`, from the label's top
-/// centre and an estimate of its width (names are short; the estimate errs wide).
-fn region_label_box(label: &LabelDraw) -> [f32; 4] {
-    let width = label.text.chars().count() as f32 * label.size * REGION_LABEL_CHAR;
-    let height = label.size * 1.3;
+/// The estimated `[left, top, right, bottom]` of the text and its backing. Allow a full em
+/// per character so wide letters and fallback glyphs have room.
+fn label_box(label: &LabelDraw) -> [f32; 4] {
+    let pad = label
+        .backing
+        .map_or(0.0, |_| label.size * LABEL_BACKING_PAD);
+    let width = label.text.chars().count() as f32 * label.size * LABEL_CHAR_WIDTH;
+    let half_width = width * 0.5 + pad;
     [
-        label.at[0] - width * 0.5,
+        label.at[0] - half_width,
         label.at[1],
-        label.at[0] + width * 0.5,
-        label.at[1] + height,
+        label.at[0] + half_width,
+        label.at[1] + label.size * LABEL_LINE_HEIGHT,
     ]
+}
+
+fn place_label(placed: &mut Vec<[f32; 4]>, label: &LabelDraw) -> bool {
+    let b = label_box(label);
+    let clear = placed.iter().all(|p| {
+        b[2] + LABEL_GAP <= p[0]
+            || p[2] + LABEL_GAP <= b[0]
+            || b[3] + LABEL_GAP <= p[1]
+            || p[3] + LABEL_GAP <= b[1]
+    });
+    if clear {
+        placed.push(b);
+    }
+    clear
+}
+
+/// Both ends are visible map dots, each with its region id.
+type MapLink = ((Vec2, u8), (Vec2, u8));
+
+fn map_edges(
+    links: impl Iterator<Item = MapLink>,
+    zoom: f32,
+    hover: Option<u8>,
+    limit: usize,
+    muted: Color,
+    region: impl Fn(u8) -> (Vec2, Color),
+) -> (Vec<EdgeBatch>, Vec<CableDraw>) {
+    let mut edges = Vec::new();
+    let mut cables = Vec::new();
+    if limit == 0 {
+        return (edges, cables);
+    }
+    let single_alpha = ((zoom - EDGE_BUNDLE_ZOOM) / (MAP_ZOOM - EDGE_BUNDLE_ZOOM)).clamp(0.0, 1.0);
+    let bundle_alpha = 1.0 - single_alpha;
+    let mut singles = Vec::new();
+    let mut pairs: BTreeMap<(u8, u8), Vec<[Vec2; 2]>> = BTreeMap::new();
+    for ((a, ra), (b, rb)) in links {
+        if bundle_alpha > 0.0 && ra != rb {
+            let (pair, ends) = if ra < rb {
+                ((ra, rb), [a, b])
+            } else {
+                ((rb, ra), [b, a])
+            };
+            pairs.entry(pair).or_default().push(ends);
+        }
+        if single_alpha > 0.0 && singles.len() < limit {
+            singles.push(((a, ra), (b, rb)));
+            if bundle_alpha == 0.0 && singles.len() == limit {
+                break;
+            }
+        }
+    }
+
+    // Reserve the trunks before spending any of the budget on individual links or their fans.
+    let trunk_count = pairs
+        .values()
+        .map(|links| links.len().div_ceil(BUNDLE_MAX_LINKS))
+        .sum::<usize>()
+        .min(limit);
+    singles.truncate(limit - trunk_count);
+    let mut fan_budget = limit - trunk_count - singles.len();
+    for ((a, ra), (b, rb)) in singles {
+        let touches_hover = hover.is_some_and(|h| h == ra || h == rb);
+        let (color, alpha) = match (ra == rb, touches_hover, hover.is_some()) {
+            (true, true, _) => (region(ra).1, 0.42),
+            (true, false, true) => (region(ra).1, 0.06),
+            (true, false, false) => (region(ra).1, 0.22),
+            (false, true, _) => (muted, 0.28),
+            (false, false, true) => (muted, 0.03),
+            (false, false, false) => (muted, 0.11),
+        };
+        push_edge(
+            &mut edges,
+            color.alpha(alpha * single_alpha),
+            EdgeShape {
+                from: a,
+                to: b,
+                start_width: 0.75,
+                end_width: 0.75,
+                bow: 0.0,
+            },
+        );
+    }
+    for ((ra, rb), mut links) in pairs {
+        if cables.len() == trunk_count {
+            break;
+        }
+        let (a, ca) = region(ra);
+        let (b, cb) = region(rb);
+        sort_bundle_links(&mut links, a, b);
+        let mut color = blend_region_colors(hsla(ca), hsla(cb));
+        let alpha = match hover {
+            Some(h) if h == ra || h == rb => 0.88,
+            Some(_) => 0.35,
+            None => 0.66,
+        };
+        color.a = alpha * bundle_alpha;
+        for group in links
+            .chunks(BUNDLE_MAX_LINKS)
+            .take(trunk_count - cables.len())
+        {
+            let mut from = [0.0; 2];
+            let mut to = [0.0; 2];
+            for [a, b] in group {
+                for axis in 0..2 {
+                    from[axis] += a[axis];
+                    to[axis] += b[axis];
+                }
+            }
+            let count = group.len() as f32;
+            from = from.map(|sum| sum / count);
+            to = to.map(|sum| sum / count);
+            let tie = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
+            let mut fan = Vec::new();
+            let strands = 2 * group.len();
+            if strands <= fan_budget {
+                fan_budget -= strands;
+                fan.reserve(strands);
+                for &[a, b] in group {
+                    for (from, to) in [(a, from), (to, b)] {
+                        fan.push(EdgeShape {
+                            from,
+                            to,
+                            start_width: 0.55,
+                            end_width: 0.55,
+                            bow: 0.0,
+                        });
+                    }
+                }
+            }
+            cables.push(CableDraw {
+                from,
+                to,
+                tie,
+                links: group.len(),
+                color,
+                fan,
+            });
+        }
+    }
+    (edges, cables)
+}
+
+fn sort_bundle_links(links: &mut [[Vec2; 2]], a: Vec2, b: Vec2) {
+    let axis = [b[0] - a[0], b[1] - a[1]];
+    let length = axis[0].hypot(axis[1]);
+    let across = if length > 0.0 {
+        [-axis[1] / length, axis[0] / length]
+    } else {
+        [0.0, 1.0]
+    };
+    let project =
+        |p: Vec2, center: Vec2| (p[0] - center[0]) * across[0] + (p[1] - center[1]) * across[1];
+    // Sort across the direction of the cable, grouping nearby starts into strips so the
+    // finish position can bring nearby finishes together within each strip.
+    let order = |ends: &[Vec2; 2]| {
+        let start = project(ends[0], a);
+        let finish = project(ends[1], b);
+        ((start / 16.0).floor(), finish, start)
+    };
+    links.sort_unstable_by(|a, b| {
+        let (band_a, finish_a, start_a) = order(a);
+        let (band_b, finish_b, start_b) = order(b);
+        band_a
+            .total_cmp(&band_b)
+            .then(finish_a.total_cmp(&finish_b))
+            .then(start_a.total_cmp(&start_b))
+    });
+}
+
+fn blend_region_colors(a: gpui::Hsla, b: gpui::Hsla) -> gpui::Hsla {
+    // Follow the shorter hue arc and keep some saturation even for muted region colours.
+    let hue_delta = (b.h - a.h + 0.5).rem_euclid(1.0) - 0.5;
+    gpui::Hsla {
+        h: (a.h + hue_delta * 0.5).rem_euclid(1.0),
+        s: ((a.s + b.s) * 0.5).max(0.32),
+        l: (a.l + b.l) * 0.5,
+        a: 1.0,
+    }
 }
 
 /// The Map level's frame: every land with notes, filled with its folder colour, the hovered one
 /// outlined and the others dimmed; each region's best `map_dots_per_region` dots; and region
-/// names placed greedily by importance so none overlaps another. No note names, no links and
-/// nothing per note beyond the prepared dots, so the cost follows the regions, not the vault.
+/// names placed greedily by importance so none overlaps another. The overview cables and
+/// individual map links connect the prepared dots.
 pub(super) fn build_map_scene(
     level: &MapLevel,
     view: &MapView,
@@ -837,53 +1055,21 @@ pub(super) fn build_map_scene(
             ));
         }
     }
-    let mut edges: Vec<EdgeBatch> = Vec::new();
-    if !view.edges.is_empty() && budget.point_edges > 0 {
-        let mut drawn_edges = 0usize;
-        for &(from, to) in view.edges {
-            if drawn_edges >= budget.point_edges {
-                break;
-            }
-            let (Some(Some((a, ra))), Some(Some((b, rb)))) = (dot_pos.get(from), dot_pos.get(to))
-            else {
-                continue;
-            };
-            let same = ra == rb;
-            let touches_hover = hover.is_some_and(|h| h == *ra || h == *rb);
-            let alpha = if same {
-                if touches_hover {
-                    0.42
-                } else if hover.is_some() {
-                    0.06
-                } else {
-                    0.22
-                }
-            } else if touches_hover {
-                0.28
-            } else if hover.is_some() {
-                0.03
-            } else {
-                0.11
-            };
-            let color = if same {
-                c.folder_color(&map.regions[*ra as usize].name).alpha(alpha)
-            } else {
-                c.muted.alpha(alpha)
-            };
-            push_edge(
-                &mut edges,
-                color,
-                EdgeShape {
-                    from: *a,
-                    to: *b,
-                    start_width: 0.75,
-                    end_width: 0.75,
-                    bow: 0.0,
-                },
-            );
-            drawn_edges += 1;
-        }
-    }
+    let links = view
+        .edges
+        .iter()
+        .filter_map(|&(from, to)| Some(((*dot_pos.get(from)?)?, (*dot_pos.get(to)?)?)));
+    let (edges, cables) = map_edges(
+        links,
+        zoom,
+        hover,
+        budget.edge_limit.min(budget.point_edges),
+        c.muted,
+        |id| {
+            let region = &map.regions[id as usize];
+            (screen(region.core), c.folder_color(&region.name))
+        },
+    );
     dots.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
     // A crowded map (many regions at a high density) bins its dots per screen cell as the
     // Region level's point mode does: one plain point per cell, the cell's best note.
@@ -952,13 +1138,7 @@ pub(super) fn build_map_scene(
             bold: true,
             backing: Some(base.alpha(0.75)),
         };
-        let b = region_label_box(&label);
-        let g = REGION_LABEL_GAP;
-        let clear = placed
-            .iter()
-            .all(|p| b[2] + g <= p[0] || p[2] + g <= b[0] || b[3] + g <= p[1] || p[3] + g <= b[1]);
-        if clear {
-            placed.push(b);
+        if place_label(&mut placed, &label) {
             region_labels.push(label);
         }
     }
@@ -966,6 +1146,7 @@ pub(super) fn build_map_scene(
     Scene {
         lands,
         edges,
+        cables,
         nodes,
         region_labels,
         ..Scene::default()
@@ -1063,12 +1244,47 @@ fn add_edge(path: &mut PathBuilder, edge: &EdgeShape, origin: Point<Pixels>) {
 
 /// The links of one batch as a single filled path (non-zero, so crossings stay solid).
 pub(super) fn edge_path(batch: &EdgeBatch, origin: Point<Pixels>) -> Option<gpui::Path> {
+    edge_shapes_path(&batch.edges, origin)
+}
+
+fn edge_shapes_path(edges: &[EdgeShape], origin: Point<Pixels>) -> Option<gpui::Path> {
     let mut path = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
         fill_rule: FillRule::NonZero,
     }));
-    for edge in &batch.edges {
+    for edge in edges {
         add_edge(&mut path, edge, origin);
     }
+    path.build().ok()
+}
+
+fn cable_path(cable: &CableDraw, origin: Point<Pixels>) -> Option<gpui::Path> {
+    let [dx, dy] = [cable.to[0] - cable.from[0], cable.to[1] - cable.from[1]];
+    let length = dx.hypot(dy);
+    if length < 0.01 {
+        return None;
+    }
+    let half_width = cable.width() * 0.5;
+    let normal = [-dy / length * half_width, dx / length * half_width];
+    let at = |p: Vec2, side: f32| {
+        origin + point(px(p[0] + normal[0] * side), px(p[1] + normal[1] * side))
+    };
+    // Mirror the two quadratic controls around the tie so both halves share a tangent.
+    let first = [
+        cable.from[0] + dx / 3.0 - dy * 0.14,
+        cable.from[1] + dy / 3.0 + dx * 0.14,
+    ];
+    let second = [
+        cable.to[0] - dx / 3.0 + dy * 0.14,
+        cable.to[1] - dy / 3.0 - dx * 0.14,
+    ];
+    let mut path = PathBuilder::fill();
+    path.move_to(at(cable.from, 1.0));
+    path.curve_to(at(cable.tie, 1.0), at(first, 1.0));
+    path.curve_to(at(cable.to, 1.0), at(second, 1.0));
+    path.line_to(at(cable.to, -1.0));
+    path.curve_to(at(cable.tie, -1.0), at(second, -1.0));
+    path.curve_to(at(cable.from, -1.0), at(first, -1.0));
+    path.close();
     path.build().ok()
 }
 
@@ -1119,6 +1335,37 @@ pub(super) fn paint_scene(
             if let Some(path) = edge_path(batch, origin) {
                 window.paint_path(path, hsla(batch.color));
             }
+        }
+        for cable in &scene.cables {
+            if !cable.fan.is_empty()
+                && let Some(path) = edge_shapes_path(&cable.fan, origin)
+            {
+                let mut color = cable.color;
+                color.a *= 0.22;
+                window.paint_path(path, color);
+            }
+        }
+        for cable in &scene.cables {
+            if let Some(path) = cable_path(cable, origin) {
+                window.paint_path(path, cable.color);
+            }
+        }
+        for cable in &scene.cables {
+            let radius = cable.width() * 0.5 + 1.8;
+            let mut fill_color = cable.color;
+            fill_color.a = 0.0;
+            let mut ring = cable.color;
+            ring.l = if ring.l > 0.65 {
+                ring.l - 0.3
+            } else {
+                ring.l + 0.3
+            };
+            window.paint_quad(
+                fill(disc(origin, cable.tie, radius), fill_color)
+                    .corner_radii(px(radius))
+                    .border_widths(px(1.25))
+                    .border_color(ring),
+            );
         }
         for node in &scene.nodes {
             let area = disc(origin, node.at, node.radius);
@@ -1297,10 +1544,10 @@ fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx
         })
     });
     let width = f32::from(line.width());
-    let height = label.size * 1.3;
+    let height = label.size * LABEL_LINE_HEIGHT;
     let left = label.at[0] - width * 0.5;
     if let Some(backing) = label.backing {
-        let pad = label.size * 0.35;
+        let pad = label.size * LABEL_BACKING_PAD;
         window.paint_quad(
             fill(
                 Bounds {
@@ -1453,6 +1700,51 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_labels_keep_the_first_and_distant_labels_fit() {
+        let label = |text: &'static str, at| LabelDraw {
+            text: text.into(),
+            at,
+            color: crate::theme::Theme::default().colors.text,
+            size: 12.0,
+            bold: false,
+            backing: None,
+        };
+        let candidates = [
+            label("first", [100.0, 100.0]),
+            label("second", [100.0, 100.0]),
+            label("third", [100.0, 100.0]),
+            label("distant", [300.0, 100.0]),
+        ];
+        let mut placed = Vec::new();
+        let kept = candidates
+            .iter()
+            .filter(|label| place_label(&mut placed, label))
+            .map(|label| label.text.as_ref())
+            .collect::<Vec<&str>>();
+        assert_eq!(kept, ["first", "distant"]);
+    }
+
+    #[test]
+    fn hovered_label_wins_a_collision_with_the_selection() {
+        let notes = [
+            note("files/first.md", ""),
+            note("files/second.md", ""),
+            note("files/third.md", ""),
+        ];
+        let mut graph = placed(&notes);
+        let theme = crate::theme::Theme::default();
+        let high = budget(Density::High);
+        graph.camera.zoom = 0.00001;
+        let selected = build_scene(&graph, Some(0), &theme, &high);
+        assert_eq!(selected.labels.len(), 1);
+        assert_eq!(selected.labels[0].text, graph.info[0].stem);
+        graph.hover = Some(2);
+        let hovered = build_scene(&graph, Some(0), &theme, &high);
+        assert_eq!(hovered.labels.len(), 1);
+        assert_eq!(hovered.labels[0].text, graph.info[2].title);
+    }
+
+    #[test]
     fn a_scene_draws_every_note_in_view_and_labels_the_hovered_one() {
         let notes = synthetic_notes(60, 3);
         let theme = crate::theme::Theme::default();
@@ -1592,26 +1884,18 @@ mod tests {
                 .unwrap();
             graph.importance.rank_of(index)
         };
-        // Rank 0 is the most important: shown names have lower ranks than the hidden ones.
-        let shown_worst = scene.labels.iter().map(|l| rank_of(&l.text)).max().unwrap();
-        let hidden_best = graph
-            .info
+        let mut by_rank: Vec<_> = scene
+            .labels
             .iter()
-            .enumerate()
-            .filter(|(index, info)| {
-                let p = graph.camera.to_screen(graph.positions()[*index]);
-                (0.0..1200.0).contains(&p[0])
-                    && (0.0..800.0).contains(&p[1])
-                    && !scene.labels.iter().any(|l| l.text == info.stem)
-            })
-            .map(|(index, _)| graph.importance.rank_of(index))
-            .min()
-            .unwrap_or(u32::MAX);
-        assert!(shown_worst <= hidden_best, "{shown_worst} > {hidden_best}");
-        // Zoomed in: every visible name, in full, as before.
+            .zip(label_alpha(&scene, &theme))
+            .map(|(label, alpha)| (rank_of(&label.text), alpha))
+            .collect();
+        by_rank.sort_unstable_by_key(|&(rank, _)| rank);
+        assert!(by_rank.windows(2).all(|pair| pair[0].1 >= pair[1].1));
+        // Zoomed in: the names that fit are at full opacity.
         zoom_to(&mut graph, LABEL_ZOOM);
         let scene = build_scene(&graph, None, &theme, &budget(Density::High));
-        assert_eq!(scene.labels.len(), scene.nodes.len());
+        assert!(!scene.labels.is_empty() && scene.labels.len() <= scene.nodes.len());
         assert!(
             label_alpha(&scene, &theme)
                 .iter()
@@ -1917,6 +2201,66 @@ mod tests {
     }
 
     #[test]
+    fn map_links_form_cables_of_at_most_a_hundred_and_fade_to_single_edges() {
+        let theme = crate::theme::Theme::default();
+        let colors = &theme.colors;
+        let region = |id| {
+            let (x, name) = if id == 0 {
+                (25.0, "files")
+            } else {
+                (225.0, "decisions")
+            };
+            ([x, 0.0], colors.folder_color(name))
+        };
+        let links = || {
+            (0..250).rev().map(|row| {
+                let from = ([25.0, row as f32], 0);
+                let to = ([225.0, row as f32 + 10.0], 1);
+                if row % 2 == 0 { (from, to) } else { (to, from) }
+            })
+        };
+        let count_edges =
+            |edges: &[EdgeBatch]| edges.iter().map(|batch| batch.edges.len()).sum::<usize>();
+        let (edges, cables) = map_edges(
+            links(),
+            EDGE_BUNDLE_ZOOM * 0.8,
+            None,
+            1_000,
+            colors.muted,
+            region,
+        );
+        assert!(edges.is_empty());
+        assert_eq!(
+            cables.iter().map(|cable| cable.links).collect::<Vec<_>>(),
+            [100, 100, 50]
+        );
+        assert_eq!(cables[0].from, [25.0, 49.5]);
+        assert_eq!(cables[0].to, [225.0, 59.5]);
+        assert_eq!(cables[0].tie, [125.0, 54.5]);
+        assert_eq!(cables[0].fan.len(), 200);
+        assert!(cables[0].width() > cables[2].width());
+        assert!(cables[0].color.a >= 0.35 && cables[0].color.s > 0.0);
+        assert!(cable_path(&cables[0], Point::default()).is_some());
+
+        let zoom = (EDGE_BUNDLE_ZOOM + MAP_ZOOM) * 0.5;
+        let (edges, fading) = map_edges(links(), zoom, None, 1_000, colors.muted, region);
+        assert_eq!(count_edges(&edges), 250);
+        assert_eq!(fading.len(), 3);
+        assert!((fading[0].color.a * 2.0 - cables[0].color.a).abs() < 1e-5);
+
+        let (edges, cables) = map_edges(links(), MAP_ZOOM, None, 1_000, colors.muted, region);
+        assert_eq!(count_edges(&edges), 250);
+        assert!(cables.is_empty());
+
+        let links = links().chain([(([25.0, 0.0], 0), ([25.0, 10.0], 0))]);
+        let (edges, cables) =
+            map_edges(links, EDGE_BUNDLE_ZOOM * 0.8, None, 3, colors.muted, region);
+        assert!(edges.is_empty());
+        assert_eq!(cables.len(), 3);
+        assert!(cables.iter().all(|cable| cable.fan.is_empty()));
+    }
+
+    #[test]
     fn the_map_level_draws_lands_and_region_names_but_no_note_names() {
         let theme = crate::theme::Theme::default();
         let notes = synthetic_notes(300, 4);
@@ -2009,7 +2353,7 @@ mod tests {
                 &theme,
                 &budget(Density::High),
             );
-            let boxes: Vec<[f32; 4]> = scene.region_labels.iter().map(region_label_box).collect();
+            let boxes: Vec<[f32; 4]> = scene.region_labels.iter().map(label_box).collect();
             for (i, a) in boxes.iter().enumerate() {
                 for b in &boxes[i + 1..] {
                     let apart = a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
@@ -2113,7 +2457,7 @@ mod tests {
     }
 
     /// Zooms in around the middle until no more than `budget.label_limit` notes are on screen and
-    /// the zoom is past `LABEL_ZOOM`: the view where every name shows.
+    /// the zoom is past `LABEL_ZOOM`, so the names that fit are fully opaque.
     fn zoom_to_labels(graph: &mut GraphState, theme: &crate::theme::Theme, budget: &Budget) {
         for _ in 0..80 {
             let scene = build_scene(graph, None, theme, budget);
@@ -2156,6 +2500,12 @@ mod tests {
         }
         for batch in &scene.edges {
             let _ = edge_path(batch, Point::default());
+        }
+        for cable in &scene.cables {
+            let _ = cable_path(cable, Point::default());
+            if !cable.fan.is_empty() {
+                let _ = edge_shapes_path(&cable.fan, Point::default());
+            }
         }
     }
 
