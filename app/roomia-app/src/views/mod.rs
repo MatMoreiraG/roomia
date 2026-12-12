@@ -12,6 +12,7 @@ mod marquee;
 mod memory;
 mod memory_graph;
 mod motion;
+mod new_room_dialog;
 mod project;
 mod quota;
 mod settings;
@@ -315,6 +316,8 @@ pub struct RoomiaApp {
     close_rooms: Vec<PathBuf>,
     /// Takes the keys while the close dialog is shown, so Escape reaches it.
     close_focus: gpui::FocusHandle,
+    /// Takes the keys while the New room dialog is shown.
+    new_room_focus: gpui::FocusHandle,
     /// "Resume here and end the other" in progress.
     takeover: Option<existing::Takeover>,
     /// Call approval requests that leaders' calls wait on (`views::approvals`).
@@ -497,6 +500,7 @@ impl RoomiaApp {
             closing: Closing::Open,
             close_rooms: Vec::new(),
             close_focus: cx.focus_handle(),
+            new_room_focus: cx.focus_handle(),
             takeover: None,
             approvals: Default::default(),
             focus_pending: false,
@@ -1670,6 +1674,7 @@ impl Render for RoomiaApp {
             .children(self.menu_backdrop(cx))
             .children(self.approval_overlay(cx))
             .children(self.takeover_overlay(cx))
+            .children(self.new_room_overlay(cx))
             .children(self.closing_overlay(cx))
             .children(self.fps_overlay(frame_started))
             .children({

@@ -1,5 +1,4 @@
 //! Creates or reuses a room for a folder picked in the app.
-#![allow(dead_code)] // The sidebar will wire up room creation in a later task.
 
 use std::{
     fmt, fs,
@@ -77,9 +76,24 @@ fn canonical_folder(folder: &Path) -> Result<PathBuf, NewRoomError> {
 }
 
 /// Returns the canonical room folder. Retrying also retries registration of an existing room.
+/// The app always asks for a profile (`create_room_with`); this one uses the default and is kept
+/// for the tests.
+#[cfg(test)]
 pub fn create_room(folder: &Path) -> Result<PathBuf, NewRoomError> {
+    create_in(folder, None)
+}
+
+/// Makes the room with the profile `profile_name`. A room already in the folder is reused as it
+/// is, whatever the profile.
+pub fn create_room_with(folder: &Path, profile_name: &str) -> Result<PathBuf, NewRoomError> {
+    create_in(folder, Some(profile_name))
+}
+
+/// `profile_name` is `None` for the default profile, looked up only when a room is made.
+fn create_in(folder: &Path, profile_name: Option<&str>) -> Result<PathBuf, NewRoomError> {
     let folder = canonical_folder(folder)?;
-    let room = prepare_room(&folder).map_err(|error| initialization_error(&folder, error))?;
+    let room = prepare_room(&folder, profile_name)
+        .map_err(|error| initialization_error(&folder, error))?;
     register_room(room.path(), Utc::now())
         .map_err(|error| NewRoomError::Index(room.path().to_owned(), error))?;
     Ok(room.path().to_owned())
@@ -126,7 +140,7 @@ fn initialization_error(folder: &Path, error: anyhow::Error) -> NewRoomError {
     }
 }
 
-fn prepare_room(folder: &Path) -> Result<Room> {
+fn prepare_room(folder: &Path, profile_name: Option<&str>) -> Result<Room> {
     let path = folder.join(".roomia");
     if let Some(existing) = find_room(folder) {
         return Room::open(existing);
@@ -137,7 +151,10 @@ fn prepare_room(folder: &Path) -> Result<Room> {
         let workspace = (!has_room_config).then_some(folder);
         Room::init_with_workspace(&path, workspace)?
     } else {
-        let name = profile::default_name()?;
+        let name = match profile_name {
+            Some(name) => name.to_owned(),
+            None => profile::default_name()?,
+        };
         let profile = Profile::load(&name)?;
         let rendered = profile.render(&path, account_dir)?;
         let settings = Settings::parse_at(&rendered.routing, &path)?;
@@ -210,6 +227,25 @@ mod tests {
         assert_eq!(index.rooms.len(), 1);
         assert_eq!(index.rooms[0].room, room);
         assert!(index.rooms[0].exists);
+    }
+
+    #[test]
+    fn creates_a_room_with_a_named_non_default_profile() {
+        if isolated("state::new_room::tests::creates_a_room_with_a_named_non_default_profile") {
+            return;
+        }
+        let (_, text) = profile::read(profile::STANDARD).unwrap();
+        profile::setup::save("alternate", &text).unwrap();
+        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let room = create_room_with(project.path(), "alternate").unwrap();
+        let room_toml = fs::read_to_string(room.join("room.toml")).unwrap();
+        assert!(room_toml.contains("name = \"alternate\""), "{room_toml}");
+        assert_eq!(RoomsIndex::read().unwrap().rooms.len(), 1);
+
+        let other = tempfile::tempdir_in("/var/tmp").unwrap();
+        let error = create_room_with(other.path(), "missing").unwrap_err();
+        assert!(matches!(error, NewRoomError::Initialization(_, _)));
+        assert!(!other.path().join(".roomia").exists());
     }
 
     #[test]
