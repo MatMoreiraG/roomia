@@ -392,7 +392,10 @@ mod tests {
             provider(Agent::Cursor, &states).count_line(),
             "Not signed in"
         );
-        assert_eq!(provider(Agent::Devin, &states).count_line(), "Not signed in");
+        assert_eq!(
+            provider(Agent::Devin, &states).count_line(),
+            "Not signed in"
+        );
     }
 
     #[test]
@@ -406,7 +409,10 @@ mod tests {
             (Agent::Opencode, LoggedIn),
         ];
         assert_eq!(provider(Agent::Agy, &states).count_line(), "Cannot tell");
-        assert_eq!(provider(Agent::Copilot, &states).count_line(), "Cannot tell");
+        assert_eq!(
+            provider(Agent::Copilot, &states).count_line(),
+            "Cannot tell"
+        );
         assert_eq!(
             provider(Agent::Claude, &states).count_line(),
             "1 account signed in, 1 cannot tell"
@@ -471,7 +477,11 @@ mod tests {
     #[test]
     fn new_account_names_skip_taken_ones() {
         assert_eq!(next_account_name("claude", &[]), "claude2");
-        let taken = ["claude2".to_owned(), "claude3".to_owned(), "codex2".to_owned()];
+        let taken = [
+            "claude2".to_owned(),
+            "claude3".to_owned(),
+            "codex2".to_owned(),
+        ];
         assert_eq!(next_account_name("claude", &taken), "claude4");
         assert_eq!(next_account_name("codex", &taken), "codex3");
     }

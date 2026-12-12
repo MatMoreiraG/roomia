@@ -216,7 +216,11 @@ impl RoomiaApp {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.login.as_ref().is_some_and(|screen| screen.waiting.is_none()) {
+                if this
+                    .login
+                    .as_ref()
+                    .is_some_and(|screen| screen.waiting.is_none())
+                {
                     this.spawn_login(launch, cwd, window, cx);
                 }
             });
@@ -427,57 +431,58 @@ impl RoomiaApp {
             login::providers(&[])
         });
         let read = screen.providers.is_some();
-        let rows = providers.iter().map(|provider| {
-            let agent = provider.agent;
-            let flow = provider.flow();
-            let signed = provider.count.signed_in > 0;
-            div()
-                .id(SharedString::from(format!("login-{}", provider.name())))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(s.pad_small))
-                .px(px(s.pad_small))
-                .py(px(s.small))
-                .rounded(px(theme.radii.button))
-                .border_1()
-                .border_color(hsla(if signed { c.good } else { c.line_soft }))
-                .cursor_pointer()
-                .hover(|style| style.bg(hsla(c.hover)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .font(self.fonts.mono.clone())
-                                .text_color(hsla(c.text))
-                                .child(provider.name()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(if signed { c.good } else { c.faint }))
-                                .child(if read {
-                                    provider.count_line()
-                                } else {
-                                    "Checking...".to_owned()
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.accent))
-                        .child(provider.action()),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.start_login(agent, flow, window, cx)
-                }))
-        });
+        let rows =
+            providers.iter().map(|provider| {
+                let agent = provider.agent;
+                let flow = provider.flow();
+                let signed = provider.count.signed_in > 0;
+                div()
+                    .id(SharedString::from(format!("login-{}", provider.name())))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .px(px(s.pad_small))
+                    .py(px(s.small))
+                    .rounded(px(theme.radii.button))
+                    .border_1()
+                    .border_color(hsla(if signed { c.good } else { c.line_soft }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font(self.fonts.mono.clone())
+                                    .text_color(hsla(c.text))
+                                    .child(provider.name()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(if signed { c.good } else { c.faint }))
+                                    .child(if read {
+                                        provider.count_line()
+                                    } else {
+                                        "Checking...".to_owned()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.accent))
+                            .child(provider.action()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_login(agent, flow, window, cx)
+                    }))
+            });
         let can_continue = login::can_continue(&providers);
         div()
             .flex()
@@ -516,11 +521,9 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(s.pad_small))
                     .child(
-                        button(theme, "login-refresh", "Check again", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.read_login(LoginCheck::ForceRefresh, cx)
-                            }),
-                        ),
+                        button(theme, "login-refresh", "Check again", false).on_click(cx.listener(
+                            |this, _, _, cx| this.read_login(LoginCheck::ForceRefresh, cx),
+                        )),
                     )
                     .child(div().flex_1())
                     .child(
@@ -605,9 +608,9 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(s.pad_small))
                     .child(
-                        button(theme, "login-back", "Back", false).on_click(cx.listener(
-                            |this, _, window, cx| this.login_back(window, cx),
-                        )),
+                        button(theme, "login-back", "Back", false).on_click(
+                            cx.listener(|this, _, window, cx| this.login_back(window, cx)),
+                        ),
                     )
                     .child(div().flex_1())
                     .when(signed, |el| {
@@ -619,9 +622,9 @@ impl RoomiaApp {
                             ),
                         )
                         .child(
-                            button(theme, "login-done", "Done", true).on_click(cx.listener(
-                                |this, _, window, cx| this.login_back(window, cx),
-                            )),
+                            button(theme, "login-done", "Done", true).on_click(
+                                cx.listener(|this, _, window, cx| this.login_back(window, cx)),
+                            ),
                         )
                     }),
             )
