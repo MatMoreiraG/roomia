@@ -84,7 +84,11 @@ impl Claude {
                     "\n\nIn Claude print mode, run {} as plain Bash commands, one per tool call. \
                      The working directory is already the checkout root. Use Cargo's \
                      `--manifest-path` option for nested workspaces. \
-                     Use no `cd`, environment-variable prefix, or `&&`.",
+                     Use no `cd`, environment-variable prefix, or `&&`. To keep build output outside the \
+                     checkout, pass `--target-dir /var/tmp/<name>` to `cargo test`, `cargo build` \
+                     or `cargo clippy`, for example \
+                     `cargo test --workspace --target-dir /var/tmp/roomia-job-target`. \
+                     `cargo fmt` takes no target dir.",
                     CARGO_VERIFICATION_COMMANDS
                         .map(|command| format!("`{command}`"))
                         .join(", "),
@@ -734,6 +738,11 @@ mod tests {
             let prompt = args.last().unwrap();
             assert!(prompt.contains("one per tool call"));
             assert!(prompt.contains("Use no `cd`, environment-variable prefix, or `&&`."));
+            assert!(prompt.contains("--target-dir /var/tmp/<name>"));
+            assert!(
+                prompt.contains("cargo test --workspace --target-dir /var/tmp/roomia-job-target")
+            );
+            assert!(!prompt.contains("CARGO_TARGET_DIR="));
             assert_eq!(cmd.get_current_dir(), Some(room.workspace().as_path()));
         }
         Ok(())
