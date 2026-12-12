@@ -203,6 +203,40 @@ fn advance_for(room: &Path, seq: u64, leader: bool) -> Result<()> {
     atomic_write(&cursor_path(room), &serde_json::to_vec_pretty(&cursor)?)
 }
 
+/// The events after the cursor, oldest first, without moving it.
+pub fn unread(room: &Path) -> Vec<Event> {
+    let cursor = cursor(room);
+    load(room)
+        .into_iter()
+        .filter(|event| event.seq > cursor)
+        .collect()
+}
+
+/// Move the cursor to the last `seq` of the log in one step, whoever asks (the owner's
+/// `roomia inbox --clear`). Returns how many events it skipped. Never moves back; a missing
+/// or empty log changes nothing.
+pub fn mark_all_delivered(room: &Path) -> Result<usize> {
+    if !room.is_dir() || !log_path(room).try_exists()? {
+        return Ok(0);
+    }
+    let _lock = locked(room)?;
+    let cursor_seq = cursor(room);
+    let events = load(room);
+    let Some(last) = events.iter().map(|event| event.seq).max() else {
+        return Ok(0);
+    };
+    if last <= cursor_seq {
+        return Ok(0);
+    }
+    let skipped = events.iter().filter(|event| event.seq > cursor_seq).count();
+    let cursor = Cursor {
+        seq: last,
+        updated: Some(Utc::now()),
+    };
+    atomic_write(&cursor_path(room), &serde_json::to_vec_pretty(&cursor)?)?;
+    Ok(skipped)
+}
+
 /// Clip `text` to its first line of at most `max` characters.
 pub fn first_line(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty());
@@ -301,6 +335,37 @@ mod tests {
         // A called agent reads the inbox without moving the leader's cursor.
         advance_for(room.path(), 9, false)?;
         assert_eq!(cursor(room.path()), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn mark_all_delivered_skips_the_undelivered_events() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        // No log yet: nothing to skip and no file made.
+        assert_eq!(mark_all_delivered(room.path())?, 0);
+        assert!(!log_path(room.path()).exists());
+        // An empty log.
+        append(room.path(), [])?;
+        assert_eq!(mark_all_delivered(room.path())?, 0);
+        assert_eq!(cursor(room.path()), 0);
+
+        append(
+            room.path(),
+            [event("a"), event("b"), event("c"), event("d")],
+        )?;
+        // Two were delivered already: only the other two are skipped.
+        advance_for(room.path(), 2, true)?;
+        assert_eq!(unread(room.path()).len(), 2);
+        assert_eq!(mark_all_delivered(room.path())?, 2);
+        assert_eq!(cursor(room.path()), 4);
+        assert!(unread(room.path()).is_empty());
+        // Again: nothing, and the cursor stays.
+        assert_eq!(mark_all_delivered(room.path())?, 0);
+        assert_eq!(cursor(room.path()), 4);
+        // A cursor ahead of the log never goes back.
+        advance_for(room.path(), 10, true)?;
+        assert_eq!(mark_all_delivered(room.path())?, 0);
+        assert_eq!(cursor(room.path()), 10);
         Ok(())
     }
 

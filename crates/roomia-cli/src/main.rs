@@ -397,6 +397,12 @@ enum Action {
         #[arg(long, value_name = "REV")]
         base: Option<String>,
     },
+    /// Show the leader inbox (unread events), or drop them all with --clear.
+    Inbox {
+        /// Move the cursor to the end of the event log and print how many events were dropped.
+        #[arg(long)]
+        clear: bool,
+    },
     /// List leftover job worktrees and their state.
     Worktrees {
         /// Remove clean, merged worktrees from accepted jobs or jobs with no record.
@@ -2018,6 +2024,27 @@ fn run(
             println!("{text}");
             if code != 0 {
                 std::process::exit(code);
+            }
+        }
+        Action::Inbox { clear } => {
+            let room = Room::open(room_path)?;
+            if clear {
+                let dropped = roomia_core::events::mark_all_delivered(room.path())?;
+                println!("dropped {dropped} events");
+            } else {
+                let unread = roomia_core::events::unread(room.path());
+                println!("{} unread", unread.len());
+                for event in unread.iter().take(20) {
+                    println!(
+                        "{}  {}  {}",
+                        event.seq,
+                        event.kind.name(),
+                        roomia_core::events::first_line(&event.line, 160)
+                    );
+                }
+                if unread.len() > 20 {
+                    println!("... {} more", unread.len() - 20);
+                }
             }
         }
         Action::Worktrees { clean } => calls::worktrees(&Room::open(room_path)?, clean)?,
