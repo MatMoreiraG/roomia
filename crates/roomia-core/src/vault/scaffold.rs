@@ -5,7 +5,8 @@
 //! `decisions/` with `scope: room`, `log/jobs/YYYY-MM/<id>.md` to `sessions/YYYY-MM/` and the
 //! day files `log/DATE.md` to `bulletin/`. Only notes code wrote (`writer` set) are moved; a
 //! note without `writer` belongs to the person and stays where it is. The old file stem is kept
-//! as an alias so `[[old-name]]` links still resolve. `log/now.md` and `log/handoff.md` stay.
+//! as an alias so `[[old-name]]` links still resolve, and `[[old/path]]` links (with or without
+//! `|alias` or `#heading`) are rewritten to the new path in every note. `log/now.md` and `log/handoff.md` stay.
 //!
 //! [`Vault::rebuild`] writes the day pages (`bulletin/`) and agent pages (`agents/`) again from
 //! the session notes. Both make one `roomia` commit with a `Roomia-Kind` trailer, and running
@@ -183,6 +184,7 @@ impl Vault {
                 let _ = fs::remove_file(self.root.join(&plan.from));
             }
         }
+        let links = link_map(&plans);
         let day_leaders = self.write_days(&day_files)?;
         for (old, _) in &day_files {
             let _ = fs::remove_file(self.root.join(old));
@@ -192,6 +194,7 @@ impl Vault {
             remove_empty_dirs(&self.root.join(folder));
         }
         self.write_agents()?;
+        self.rewrite_links(&links)?;
         self.git(&["add", "--all", "--", "."])?;
         let staged = self
             .vault_git()
@@ -521,6 +524,117 @@ impl Vault {
     }
 }
 
+/// Old link target (vault path without `.md`) to the new one, for every note that moved.
+fn link_map(plans: &[Plan]) -> BTreeMap<String, String> {
+    let bare = |path: &str| path.strip_suffix(".md").unwrap_or(path).to_owned();
+    plans
+        .iter()
+        .filter(|plan| !plan.to.is_empty() && plan.from != plan.to)
+        .map(|plan| (bare(&plan.from), bare(&plan.to)))
+        .collect()
+}
+
+/// Rewrites `[[old]]`, `[[old|alias]]` and `[[old#heading]]` to the new target when `old` is
+/// exactly a key of `links` (with or without `.md`). Fenced code blocks and inline code spans
+/// are left alone, as `lint` does not read links there.
+fn rewrite_body_links(body: &str, links: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut fenced = false;
+    let mut code: Option<usize> = None;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            out.push_str(line);
+        } else if fenced {
+            out.push_str(line);
+        } else {
+            rewrite_line(line, links, &mut code, &mut out);
+        }
+    }
+    out
+}
+
+fn rewrite_line(
+    line: &str,
+    links: &BTreeMap<String, String>,
+    code: &mut Option<usize>,
+    out: &mut String,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => {
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end] == b'`' {
+                    end += 1;
+                }
+                let ticks = end - i;
+                match *code {
+                    Some(open) if open == ticks => *code = None,
+                    Some(_) => {}
+                    None => *code = Some(ticks),
+                }
+                out.push_str(&line[i..end]);
+                i = end;
+            }
+            b'[' if code.is_none() && bytes.get(i + 1) == Some(&b'[') => {
+                let Some(close) = line[i + 2..].find("]]") else {
+                    out.push('[');
+                    i += 1;
+                    continue;
+                };
+                let inner = &line[i + 2..i + 2 + close];
+                let split = inner.find(['|', '#']).unwrap_or(inner.len());
+                let (target, rest) = inner.split_at(split);
+                let key = target.trim();
+                let key = key.strip_suffix(".md").unwrap_or(key);
+                match links.get(key) {
+                    Some(new) => {
+                        out.push_str("[[");
+                        out.push_str(new);
+                        out.push_str(rest);
+                        out.push_str("]]");
+                    }
+                    None => out.push_str(&line[i..i + 2 + close + 2]),
+                }
+                i += 2 + close + 2;
+            }
+            _ => {
+                let next = line[i..]
+                    .find(['`', '['])
+                    .map_or(line.len(), |n| i + n.max(1));
+                out.push_str(&line[i..next]);
+                i = next;
+            }
+        }
+    }
+}
+
+impl Vault {
+    /// Points every wikilink to a moved note at its new path, in every note of the vault.
+    fn rewrite_links(&self, links: &BTreeMap<String, String>) -> Result<()> {
+        if links.is_empty() {
+            return Ok(());
+        }
+        let mut files = Vec::new();
+        super::lint::list_markdown(&self.root, &self.root, &mut files);
+        for file in files {
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let body_start = super::note::frontmatter_range(&text).map_or(0, |(_, start)| start);
+            let body = rewrite_body_links(&text[body_start..], links);
+            if body != text[body_start..] {
+                let new = format!("{}{body}", &text[..body_start]);
+                atomic_write(&file, new.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn remove_empty_dirs(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for path in entries.flatten().map(|entry| entry.path()) {
@@ -812,6 +926,85 @@ mod tests {
         let again = vault.migrate(true).unwrap();
         assert!(!again.committed, "{again:?}");
         assert!(again.moved.is_empty());
+    }
+
+    const NEW_PROBLEM: &str = "problems/Holding the lock across a merge hangs the queue";
+
+    fn add_linking_notes(root: &Path) {
+        write(
+            root,
+            "notes/a.md",
+            "See [[knowledge/hold-no-lock]], [[knowledge/hold-no-lock|the lock]] and [[knowledge/hold-no-lock#Fix]].\nAlso [[knowledge/hold-no-lock-two]] and [[knowledge/queue-works]].\nCode: `[[knowledge/hold-no-lock]]`\n",
+        );
+        write(
+            root,
+            "notes/b.md",
+            "Again [[knowledge/hold-no-lock|x]] and [[knowledge/mine]].\n\n```\n[[knowledge/hold-no-lock]]\n```\n",
+        );
+        write(
+            root,
+            "knowledge/hold-no-lock-two.md",
+            "---\ntype: how\nsummary: Not moved\n---\nPerson's note.\n",
+        );
+        write(
+            root,
+            "knowledge/mine.md",
+            "---\ntype: how\nsummary: My own note\n---\nMine.\n",
+        );
+    }
+
+    #[test]
+    fn migrate_rewrites_links_to_moved_notes() {
+        let (_dir, vault) = old_vault();
+        let root = vault.root().to_owned();
+        add_linking_notes(&root);
+        vault.commit(CODE_WRITER, "links").unwrap();
+        vault.migrate(true).unwrap();
+
+        let a = fs::read_to_string(root.join("notes/a.md")).unwrap();
+        assert!(a.contains(&format!("[[{NEW_PROBLEM}]]")), "{a}");
+        assert!(a.contains(&format!("[[{NEW_PROBLEM}|the lock]]")), "{a}");
+        assert!(a.contains(&format!("[[{NEW_PROBLEM}#Fix]]")), "{a}");
+        assert!(
+            a.contains("[[knowledge/hold-no-lock-two]]"),
+            "exact match only: {a}"
+        );
+        assert!(a.contains("[[concepts/How the merge queue works]]"), "{a}");
+        assert!(a.contains("`[[knowledge/hold-no-lock]]`"), "code span: {a}");
+        let b = fs::read_to_string(root.join("notes/b.md")).unwrap();
+        assert!(b.contains(&format!("[[{NEW_PROBLEM}|x]]")), "{b}");
+        assert!(b.contains("[[knowledge/mine]]"), "not moved: {b}");
+        assert!(b.contains("```\n[[knowledge/hold-no-lock]]\n```"), "{b}");
+
+        let broken = vault.lint().unwrap().broken_links;
+        assert!(broken.is_empty(), "{broken:?}");
+    }
+
+    #[test]
+    fn migrate_link_rewrite_is_idempotent() {
+        let (_dir, vault) = old_vault();
+        let root = vault.root().to_owned();
+        add_linking_notes(&root);
+        vault.commit(CODE_WRITER, "links").unwrap();
+        vault.migrate(true).unwrap();
+        let a = fs::read_to_string(root.join("notes/a.md")).unwrap();
+        let b = fs::read_to_string(root.join("notes/b.md")).unwrap();
+        let again = vault.migrate(true).unwrap();
+        assert!(!again.committed, "{again:?}");
+        assert_eq!(fs::read_to_string(root.join("notes/a.md")).unwrap(), a);
+        assert_eq!(fs::read_to_string(root.join("notes/b.md")).unwrap(), b);
+    }
+
+    #[test]
+    fn migrate_dry_run_changes_no_file() {
+        let (_dir, vault) = old_vault();
+        let root = vault.root().to_owned();
+        add_linking_notes(&root);
+        vault.commit(CODE_WRITER, "links").unwrap();
+        let a = fs::read_to_string(root.join("notes/a.md")).unwrap();
+        vault.migrate(false).unwrap();
+        assert_eq!(fs::read_to_string(root.join("notes/a.md")).unwrap(), a);
+        assert!(root.join("knowledge/hold-no-lock.md").exists());
     }
 
     #[test]
