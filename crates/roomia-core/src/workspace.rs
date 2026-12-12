@@ -1082,30 +1082,21 @@ impl Worktree {
     }
 
     /// Checks that the job did not tamper with the Git state Roomia is about to use outside
-    /// the sandbox, then commits whatever the job left uncommitted. When the call declared
-    /// workspace `paths`, only changes to tracked files and untracked files inside them are
-    /// committed; other untracked files stay in the checkout for review. Returns the job
-    /// head.
+    /// the sandbox, then commits the job's uncommitted changes to tracked files. An untracked
+    /// file is committed only inside the workspace `paths` the call declared; every other one
+    /// stays in the checkout, and the job does not land until the leader reviews it. Returns
+    /// the job head.
     pub(crate) fn seal(&self, id: &str, paths: &[String]) -> Result<String> {
         self.verified_head()?;
         if !status(&self.path, false)?.is_empty() {
-            if paths.is_empty() {
-                // Save the index separately so a partially staged file keeps both versions.
-                self.commit_index(&chair_subject(id, true))?;
-                worktree_git(&self.path, ["add", "-A", "--", "."])?;
-                self.commit_index(&chair_subject(id, false))?;
-                self.set_kept(Vec::new());
-            } else {
-                self.seal_declared(id, paths)?;
-            }
+            self.commit_uncommitted(id, paths)?;
         }
         self.sealed_head()
     }
 
-    /// The declared-`paths` half of [`Worktree::seal`]: commits tracked changes and untracked
-    /// files inside `paths`, and keeps every other untracked file in the checkout, recorded
-    /// for [`Worktree::cleanup`] to list.
-    fn seal_declared(&self, id: &str, paths: &[String]) -> Result<()> {
+    /// The committing half of [`Worktree::seal`]: commits tracked changes and untracked files
+    /// inside `paths` (none when empty), and keeps every other untracked file in the checkout.
+    fn commit_uncommitted(&self, id: &str, paths: &[String]) -> Result<()> {
         let areas = declared_areas(&self.project, paths);
         // An index addition outside the declared paths is not declared work either: unstage
         // it so it stays an untracked leftover like any other undeclared file.
@@ -1216,8 +1207,11 @@ impl Worktree {
         let note = self.untracked_review_note()?;
         ensure!(
             note.is_empty(),
-            "Commit the remaining job files before landing. {}",
-            note.trim_end()
+            "Commit the remaining job files before landing. {}\nReview them in {}: commit the \
+             ones to keep or delete them, then run `roomia merge retry {}`.",
+            note.trim_end(),
+            self.path.display(),
+            self.id
         );
         Ok(())
     }
@@ -1241,8 +1235,8 @@ impl Worktree {
         Ok(head)
     }
 
-    /// The head of a sealed worktree, after the tamper checks again. Untracked files a
-    /// declared-paths seal deliberately kept may remain; any tracked change still fails.
+    /// The head of a sealed worktree, after the tamper checks again. Untracked files the
+    /// seal deliberately kept may remain; any tracked change still fails.
     fn sealed_head(&self) -> Result<String> {
         let head = self.verified_head()?;
         ensure!(
@@ -2744,8 +2738,8 @@ fn inside_areas(path: &Path, areas: &[crate::plan::Area]) -> bool {
     })
 }
 
-/// True when every status entry is an untracked (`??`) file: the leftovers a declared-paths
-/// seal deliberately keeps. Any tracked change returns false.
+/// True when every status entry is an untracked (`??`) file: the leftovers a seal
+/// deliberately keeps. Any tracked change returns false.
 fn only_untracked(path: &Path) -> Result<bool> {
     let output = status(path, false)?;
     Ok(output
@@ -3709,7 +3703,7 @@ mod tests {
         fs::write(job.path.join("seed"), "staged edit")?;
         worktree_git(&job.path, ["add", "--", "seed"])?;
         fs::write(job.path.join("result"), "unstaged work")?;
-        job.seal(id, &[])?;
+        job.seal(id, &[".".into()])?;
         let current = commit_file(&project, "room-result", "room work")?;
         let candidate = job.candidate(&current)?;
         let Candidate::Merge(merge) = candidate.clone() else {
@@ -3883,6 +3877,7 @@ mod tests {
             &job.common_git_dir,
             ["config", "--unset", "extensions.worktreeConfig"],
         )?;
+        job.seal("filter-config", &[".".into()])?;
         assert!(job.finish(&room, "filter-config")?.is_none());
         assert_eq!(
             fs::read_to_string(project.join("result"))?,
@@ -3906,6 +3901,7 @@ mod tests {
         fs::set_permissions(job.path.join(hook), fs::Permissions::from_mode(0o755))?;
 
         // The automatic commit must succeed even though the new hook would abort it.
+        job.seal("executable", &[".".into()])?;
         assert!(job.finish(&room, "executable")?.is_none());
         assert_eq!(
             git_text(&project, &["show", "HEAD:.githooks/pre-commit"])?,
@@ -3923,7 +3919,7 @@ mod tests {
         let job = Worktree::create(&room, "counted")?;
         fs::write(job.path.join("new.txt"), "a\nb\n")?;
         fs::write(job.path.join("blob.bin"), [0u8, 1, 2, 0])?;
-        let head = job.seal("counted", &[])?;
+        let head = job.seal("counted", &[".".into()])?;
         let mut files = sealed_numstat(&room, "counted", &head)?;
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let file = |path: &str, added, removed| ChangedFile {
@@ -4201,8 +4197,8 @@ mod tests {
         fs::write(job.path.join("seed"), "job edit\n")?;
         fs::write(job.path.join("other"), "job other\n")?;
         fs::write(job.path.join("clean"), "job only\n")?;
-        let head = job.seal("conflict-paths", &[])?;
-        assert_eq!(job.seal("conflict-paths", &[])?, head);
+        let head = job.seal("conflict-paths", &[".".into()])?;
+        assert_eq!(job.seal("conflict-paths", &[".".into()])?, head);
         commit_file(&project, "seed", "room edit\n")?;
         let current = commit_file(&project, "other", "room other\n")?;
 
@@ -4232,7 +4228,7 @@ mod tests {
         let room = Room::init(&project)?;
         let job = Worktree::create(&room, "moved")?;
         fs::write(job.path.join("result"), "job work")?;
-        let head = job.seal("moved", &[])?;
+        let head = job.seal("moved", &[".".into()])?;
         let current = room_head(&project)?;
         let candidate = job.candidate(&current)?;
         assert_eq!(candidate, Candidate::FastForward(head.clone()));
@@ -4280,7 +4276,7 @@ mod tests {
         let room = Room::init(&project)?;
         let job = Worktree::create(&room, "reset")?;
         fs::write(job.path.join("result"), "job work")?;
-        let head = job.seal("reset", &[])?;
+        let head = job.seal("reset", &[".".into()])?;
         let candidate = job.candidate(&base)?;
         assert_eq!(candidate, Candidate::FastForward(head));
         worktree_git(&project, ["reset", "-q", "--hard", &older])?;
@@ -4302,7 +4298,7 @@ mod tests {
         let job = Worktree::create(&room, "disjoint")?;
         fs::write(job.path.join("seed"), "job seed")?;
         fs::write(job.path.join("result"), "job work")?;
-        let head = job.seal("disjoint", &[])?;
+        let head = job.seal("disjoint", &[".".into()])?;
         let current = commit_file(&project, "room-result", "room work")?;
 
         let dirty: &[u8] = b"local edit\r\nwithout a final newline \xff";
@@ -4350,7 +4346,7 @@ mod tests {
         let job = Worktree::create(&room, "dirty")?;
         fs::write(job.path.join("seed"), "job seed")?;
         fs::write(job.path.join("result"), "job work")?;
-        let head = job.seal("dirty", &[])?;
+        let head = job.seal("dirty", &[".".into()])?;
         let current = room_head(&project)?;
         let candidate = job.candidate(&current)?;
 
@@ -4400,7 +4396,7 @@ mod tests {
         // Even unharvested, the excluded outbox never reaches the job commit.
         fs::write(job.path.join(OUTBOX).join("seed.md"), "note")?;
         fs::write(job.path.join("work"), "job work")?;
-        let head = job.seal("outbox", &[])?;
+        let head = job.seal("outbox", &[".".into()])?;
         let tree = git_text(&job.path, &["ls-tree", "-r", "--name-only", &head])?;
         assert!(tree.lines().any(|path| path == "work"), "{tree}");
         assert!(!tree.contains(OUTBOX), "{tree}");
@@ -4411,7 +4407,7 @@ mod tests {
         assert_eq!(taken, ["other.md", "seed.md"]);
         assert_eq!(fs::read_dir(job.path.join(OUTBOX))?.count(), 0);
         assert!(vault.root().join(".drafts/outbox/outbox/seed.md").is_file());
-        let head = job.seal("outbox", &[])?;
+        let head = job.seal("outbox", &[".".into()])?;
         let tree = git_text(&job.path, &["ls-tree", "-r", "--name-only", &head])?;
         assert!(!tree.contains(OUTBOX), "{tree}");
         Ok(())
@@ -4426,7 +4422,7 @@ mod tests {
         fs::create_dir(job.path.join("dir"))?;
         fs::write(job.path.join("dir/inner"), "job inner")?;
         fs::write(job.path.join("build.log"), "job log")?;
-        let head = job.seal("untracked", &[])?;
+        let head = job.seal("untracked", &[".".into()])?;
         let candidate = job.candidate(&room_head(&project)?)?;
         let blocked = |expected: &[&str]| -> Result<()> {
             match job.land(&room, &candidate) {
@@ -5303,7 +5299,7 @@ mod tests {
         assert_eq!(git_text(&child.path, &["rev-parse", "HEAD"])?, saved.commit);
         // The child's work lands with the parent's.
         fs::write(child.path.join("three.rs"), "three")?;
-        child.seal("child", &[])?;
+        child.seal("child", &[".".into()])?;
         assert!(child.finish(&room, "child")?.is_none());
         for name in ["one.rs", "two.rs", "three.rs", "room.rs"] {
             assert!(project.join(name).is_file(), "{name}");

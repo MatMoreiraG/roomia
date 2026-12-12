@@ -3578,7 +3578,13 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     }
 
     fn call(&self, args: &[&str]) -> Result<Value> {
-        let output = self.command().args(OUTSIDE_CALL).args(args).output()?;
+        // The fake agents write new files, which land only inside the declared paths.
+        let output = self
+            .command()
+            .args(OUTSIDE_CALL)
+            .arg("--path=.")
+            .args(args)
+            .output()?;
         anyhow::ensure!(
             output.status.success(),
             "roomia call {args:?} exited with {}\nstdout: {}\nstderr: {}",
@@ -3946,6 +3952,7 @@ fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Res
     let first = fixture
         .command()
         .args(OUTSIDE_CALL)
+        .arg("--path=.")
         .args(["chair-a", "dirty"])
         .output()?;
     let stderr = String::from_utf8_lossy(&first.stderr);
@@ -3973,6 +3980,7 @@ fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Res
     let second = fixture
         .command()
         .args(OUTSIDE_CALL)
+        .arg("--path=.")
         .args(["chair-a", "ordinary"])
         .output()?;
     let stderr = String::from_utf8_lossy(&second.stderr);
@@ -4009,7 +4017,7 @@ fn the_first_mcp_writing_call_returns_the_disk_estimate_before_its_checkout() ->
     let call = |task: &str| {
         mcp(
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent": "chair-a", "task": task}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent": "chair-a", "task": task, "paths": ["."]}),
         )
     };
     // The estimate moves the first call to the background, so the leader reads it while the
@@ -9278,6 +9286,7 @@ fn a_writing_cursor_call_works_in_the_job_checkout() -> Result<()> {
     let output = fixture
         .command()
         .args(OUTSIDE_CALL)
+        .arg("--path=pwned.txt")
         .args(["cursor", "Write the file"])
         .output()?;
     assert!(
@@ -9524,6 +9533,7 @@ fn a_writing_devin_call_works_in_the_job_checkout() -> Result<()> {
     let output = fixture
         .command()
         .args(OUTSIDE_CALL)
+        .arg("--path=pwned.txt")
         .args(["devin", "Write the file"])
         .output()?;
     assert!(
@@ -9627,5 +9637,39 @@ fn vault_tools_are_listed_and_round_trip() -> Result<()> {
     assert_eq!(replies[5]["result"]["isError"], false);
     assert_eq!(replies[6]["result"]["isError"], true);
     assert!(content(&replies[6]).contains("YYYY-MM-DD"));
+    Ok(())
+}
+
+#[test]
+fn a_new_file_outside_the_declared_paths_holds_the_job_and_is_named() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "off")?;
+    let project = fixture.room.workspace();
+    let head = fixture.git(&project, &["rev-parse", "HEAD"])?;
+    let output = fixture
+        .command()
+        .args(OUTSIDE_CALL)
+        .args(["chair-a", "dirty"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
+    let id = job_ids(&fixture.room)?.remove(0);
+    let result = jobs.peek_result_with_note(&format!("id {id}"), None)?;
+    assert_eq!(result["status"], "blocked", "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("saved") && error.contains("merge retry")),
+        "{result}"
+    );
+    assert_eq!(fixture.git(&project, &["rev-parse", "HEAD"])?, head);
+    assert!(!project.join("saved").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.cwd("chair-a")?.join("saved"))?,
+        "job change\n"
+    );
     Ok(())
 }

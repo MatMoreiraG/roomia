@@ -227,6 +227,10 @@ enum Action {
         /// Stop the call after this long without CLI output.
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
         timeout: Option<Duration>,
+        /// File or folder the job is to write. Repeatable. New files in a job checkout are
+        /// committed only inside these; others hold the merge for your review.
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
         /// Return at once and run the call in the background.
         #[arg(long)]
         background: bool,
@@ -1783,6 +1787,7 @@ fn run(
             worktree,
             no_report,
             timeout,
+            paths,
             background,
             continuation,
             from_saved,
@@ -1834,6 +1839,7 @@ fn run(
                     worktree,
                     no_report,
                     timeout,
+                    paths,
                     background: background.then_some(true),
                     continuation,
                     from_saved,

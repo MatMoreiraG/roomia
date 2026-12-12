@@ -184,6 +184,10 @@ pub struct MergeOutcome {
     /// Test totals over every command whose runner's output roomia reads (`test_output`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counts: Option<String>,
+    /// Tests that passed or failed. Zero when none ran; absent when a command ran whose output
+    /// roomia cannot count, or when there was nothing new to test.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests_run: Option<u64>,
     /// A failing command passed on its retry (possible flaky or order-dependent test).
     pub passed_on_retry: bool,
     /// The test commands ran under the platform sandbox.
@@ -215,6 +219,13 @@ impl MergeOutcome {
             state,
             reason: Some(reason.into()),
             ..Self::default()
+        }
+    }
+
+    /// Ends the reason with the plain fact, so a pass without tests never reads as tested.
+    fn say_no_tests_ran(&mut self) {
+        if let Some(reason) = &mut self.reason {
+            reason.push_str("; no tests ran (0 tests run)");
         }
     }
 
@@ -693,6 +704,10 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
                 "landed before the queue process died; recorded by recovery",
             ),
         };
+        if entry.unverified.is_some() {
+            outcome.tests_run = Some(0);
+            outcome.say_no_tests_ran();
+        }
         outcome.recovered = true;
         outcome.head = Some(entry.head.clone());
         outcome.from = entry.tested_parent.clone();
@@ -959,6 +974,16 @@ impl Step<'_> {
                 outcome.excerpt = excerpt;
                 outcome.excerpt_truncated = truncated;
             }
+            outcome.tests_run = run
+                .commands
+                .iter()
+                .map(|command| command.counts.map(|counts| counts.passed + counts.failed))
+                .sum();
+        } else if matches!(tested, Tested::Unverified(_)) {
+            outcome.tests_run = Some(0);
+        }
+        if outcome.tests_run == Some(0) {
+            outcome.say_no_tests_ran();
         }
         outcome
     }
@@ -1822,7 +1847,7 @@ mod tests {
             fs::create_dir_all(path.parent().expect("file in a folder"))?;
             fs::write(path, "fixture\n")?;
         }
-        let head = worktree.seal(id, &[])?;
+        let head = worktree.seal(id, &[".".into()])?;
         Ok(PendingMerge::new(worktree, head))
     }
 
@@ -1875,6 +1900,91 @@ mod tests {
         let plain = leaves(&fx, "plain", &["notes/new.md"])?;
         let outcome = fx.process("plain", plain);
         assert!(outcome.state.landed(), "{outcome:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_untracked_file_left_beside_the_real_change_stays_and_nothing_lands() -> Result<()> {
+        let fx = Fixture::new()?;
+        let before = fx.head()?;
+        let worktree = Worktree::create(&fx.room, "extra")?;
+        fs::write(worktree.path.join("seed"), "job edit\n")?;
+        fs::write(worktree.path.join("deny.toml"), "untested\n")?;
+        let path = worktree.path.clone();
+        let head = worktree.seal("extra", &[])?;
+        assert_eq!(worktree.sealed_paths(&head)?, [PathBuf::from("seed")]);
+
+        let outcome = fx.process("extra", PendingMerge::new(worktree, head));
+        assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+        let reason = outcome.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("deny.toml"), "{reason}");
+        assert_eq!(fx.head()?, before);
+        assert_eq!(fs::read_to_string(path.join("deny.toml"))?, "untested\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_that_left_only_untracked_files_is_blocked_without_a_commit() -> Result<()> {
+        let fx = Fixture::new()?;
+        let before = fx.head()?;
+        let worktree = Worktree::create(&fx.room, "onlynew")?;
+        fs::write(worktree.path.join("deny.toml"), "untested\n")?;
+        // Staged but never committed is still not committed by the agent.
+        fs::write(worktree.path.join("audit.md"), "half\n")?;
+        git(&worktree.path, &["add", "audit.md"])?;
+        let path = worktree.path.clone();
+        let head = worktree.seal("onlynew", &[])?;
+        assert_eq!(head, fx.base);
+
+        let outcome = fx.process("onlynew", PendingMerge::new(worktree, head));
+        assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+        let reason = outcome.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("deny.toml"), "{reason}");
+        assert!(reason.contains("audit.md"), "{reason}");
+        assert_eq!(fx.head()?, before);
+        assert!(path.join("deny.toml").exists() && path.join("audit.md").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_merge_record_says_when_no_tests_ran() -> Result<()> {
+        let fx = Fixture::new()?;
+        // No test command at all.
+        let outcome = fx.process("none", fx.pending("none", "a", "a\n")?);
+        let value = outcome.to_value();
+        assert_eq!(value["tests_run"], 0, "{value}");
+        assert!(
+            value["reason"].as_str().unwrap().contains("no tests ran"),
+            "{value}"
+        );
+
+        // A test command that ran and counted nothing.
+        fx.config(
+            "[merge]\nsandbox_tests = false\n[tests]\n\
+             command = \"echo 'test result: ok. 0 passed; 0 failed; 0 ignored;' # cargo test\"\n",
+        )?;
+        let outcome = fx.process("zero", fx.pending("zero", "b", "b\n")?);
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        let value = outcome.to_value();
+        assert_eq!(value["tests_run"], 0, "{value}");
+        assert!(
+            value["reason"].as_str().unwrap().contains("no tests ran"),
+            "{value}"
+        );
+
+        // A run that counted tests says how many, and nothing about none.
+        fx.config(
+            "[merge]\nsandbox_tests = false\n[tests]\n\
+             command = \"echo 'test result: ok. 3 passed; 0 failed; 1 ignored;' # cargo test\"\n",
+        )?;
+        let value = fx
+            .process("three", fx.pending("three", "c", "c\n")?)
+            .to_value();
+        assert_eq!(value["tests_run"], 3, "{value}");
+        assert!(
+            !value["reason"].as_str().unwrap().contains("no tests ran"),
+            "{value}"
+        );
         Ok(())
     }
 
