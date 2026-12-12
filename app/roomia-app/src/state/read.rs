@@ -578,10 +578,9 @@ mod tests {
         assert!(
             panes::resolve_open_rooms(pane_rooms, &RoomPaths::read(), &mut pane_ids).is_empty()
         );
-        let new =
-            roomia_core::room_locator::rename(&Room::open(&middle).unwrap(), "final")
-                .unwrap()
-                .workspace;
+        let new = roomia_core::room_locator::rename(&Room::open(&middle).unwrap(), "final")
+            .unwrap()
+            .workspace;
         fs::create_dir(&middle).unwrap();
         fs::write(middle.join("sessions.json"), "{}\n").unwrap();
         let moved = panes::resolve_open_rooms(pane_rooms, &RoomPaths::read(), &mut pane_ids);

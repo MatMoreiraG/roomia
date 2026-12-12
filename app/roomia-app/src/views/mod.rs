@@ -53,7 +53,7 @@ use crate::{
         settings::{self as app_settings, RoomRead, SettingsSource},
         sysload::{self, PlatformSampler, SysSampler},
     },
-    theme::{Loaded, Theme, ThemeSource},
+    theme::{Loaded, Problem, Theme, ThemeSource},
 };
 use project::{ProjectSource, ProjectView};
 use roomia_core::{
@@ -153,19 +153,44 @@ fn needs_full_read(
 }
 
 /// Where the current theme came from, shown in the tab bar.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum ThemeNote {
     Default,
     File(PathBuf),
-    Error {
-        problem: String,
-        using_default: bool,
-    },
+    /// The file failed at start; the theme in use is the fallback the problem names (the default
+    /// file or the built-in Tokyo Night Storm), and it follows that fallback.
+    FellBack(Problem),
+    /// The file failed on a reload or a switch; the theme in use before stays.
+    Kept(Problem),
+}
+
+impl ThemeNote {
+    fn problem(&self) -> Option<&Problem> {
+        match self {
+            Self::FellBack(problem) | Self::Kept(problem) => Some(problem),
+            Self::Default | Self::File(_) => None,
+        }
+    }
+
+    /// A theme read while the app runs: the theme to apply, if any, and the note after it.
+    /// A failed read keeps the active theme, unless the app already runs on the start fallback
+    /// and the read is that fallback again.
+    fn after(&self, loaded: Loaded) -> (Option<Theme>, Self) {
+        let follow = matches!(self, Self::FellBack(_)) && matches!(loaded, Loaded::Fallback(..));
+        let (theme, problem) = loaded.settle(follow);
+        let note = match (problem, &theme) {
+            (Some(problem), Some(_)) => Self::FellBack(problem),
+            (Some(problem), None) => Self::Kept(problem),
+            (None, Some(theme)) => theme.source_path.clone().map_or(Self::Default, Self::File),
+            (None, None) => Self::Default,
+        };
+        (theme, note)
+    }
 }
 
 pub struct Options {
-    /// Why the theme file could not be used at start.
-    pub theme_problem: Option<String>,
+    /// Why the theme file could not be used at start, with the fallback in use.
+    pub theme_problem: Option<Problem>,
     pub room: Option<PathBuf>,
     pub exit_after: Option<Duration>,
     /// `--roomia FILE`: the roomia binary to run.
@@ -387,10 +412,7 @@ impl RoomiaApp {
         let fps_on = fps_theme || fps_overlay::env_on();
         let keys = cx.observe_keystrokes(fps_overlay::on_key);
         let theme_note = match (options.theme_problem, &theme.source_path) {
-            (Some(problem), _) => ThemeNote::Error {
-                problem,
-                using_default: true,
-            },
+            (Some(problem), _) => ThemeNote::FellBack(problem),
             (None, Some(path)) => ThemeNote::File(path.clone()),
             (None, None) => ThemeNote::Default,
         };
@@ -1199,21 +1221,13 @@ impl RoomiaApp {
     }
 
     fn apply_theme(&mut self, loaded: Loaded, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        let changed_path = self.theme_path != path;
         self.theme_path = path;
-        let (theme, error) = loaded.into_theme();
-        let theme = theme.or_else(|| changed_path.then(Theme::default));
-        self.theme_note = if let Some(problem) = error {
-            eprintln!("theme: {problem}");
-            ThemeNote::Error {
-                problem,
-                using_default: theme.is_some(),
-            }
-        } else if let Some(path) = theme.as_ref().and_then(|theme| theme.source_path.clone()) {
-            ThemeNote::File(path)
-        } else {
-            ThemeNote::Default
-        };
+        // A bad file, whether edited, reloaded or newly picked, keeps the active theme.
+        let (theme, note) = self.theme_note.after(loaded);
+        if let Some(problem) = note.problem() {
+            eprintln!("theme: {}", problem.notice());
+        }
+        self.theme_note = note;
         let Some(theme) = theme else { return };
         if theme.fonts != self.theme.fonts {
             self.fonts = Fonts::resolve(&theme, cx);
@@ -1365,8 +1379,8 @@ impl RoomiaApp {
         let theme = match &self.theme_note {
             ThemeNote::Default => format!("THEME={} (default)", self.theme.name),
             ThemeNote::File(path) => format!("THEME={} from {}", self.theme.name, path.display()),
-            ThemeNote::Error { problem, .. } => {
-                format!("THEME={} (file not applied: {problem})", self.theme.name)
+            ThemeNote::FellBack(problem) | ThemeNote::Kept(problem) => {
+                format!("THEME={} ({})", self.theme.name, problem.notice())
             }
         };
         let settings = match (&self.settings_problem, &self.settings_path) {
@@ -1666,6 +1680,57 @@ impl Render for RoomiaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_to_a_bad_theme_file_keeps_the_previous_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join("theme.toml");
+        std::fs::write(&default, "name = 'Default file'").unwrap();
+        let themes = dir.path().join("themes");
+        std::fs::create_dir(&themes).unwrap();
+        std::fs::write(themes.join("good.toml"), "name = 'Good'").unwrap();
+        std::fs::write(themes.join("bad.toml"), "[colors]\naccnet = '#ff0000'\n").unwrap();
+        let mut source = ThemeSource::new(Some(default.clone()), None);
+
+        let (theme, note) = ThemeNote::Default.after(source.poll("good.toml", false).unwrap());
+        assert_eq!(theme.unwrap().name, "Good");
+        assert!(matches!(note, ThemeNote::File(_)));
+
+        // The picker switches to the broken file: nothing is applied, the Problem is shown.
+        let (theme, note) = note.after(source.poll("bad.toml", false).unwrap());
+        assert!(theme.is_none(), "the active theme must stay");
+        let ThemeNote::Kept(problem) = &note else {
+            panic!("expected Kept, got {note:?}");
+        };
+        assert_eq!(problem.line, Some(2));
+        assert_eq!(problem.hint.as_deref(), Some("accent"));
+        let notice = problem.notice();
+        assert!(
+            notice.starts_with("Not applied, the active theme stays: ")
+                && notice.contains("bad.toml"),
+            "{notice}"
+        );
+        // The default file changing meanwhile does not replace the kept theme either.
+        std::fs::write(&default, "name = 'Edited default'").unwrap();
+        let (theme, note) = note.after(source.poll("bad.toml", false).unwrap());
+        assert!(theme.is_none() && matches!(note, ThemeNote::Kept(_)));
+        // Fixing the file applies it.
+        std::fs::write(themes.join("bad.toml"), "name = 'Fixed'").unwrap();
+        let (theme, note) = note.after(source.poll("bad.toml", false).unwrap());
+        assert_eq!(theme.unwrap().name, "Fixed");
+        assert!(matches!(note, ThemeNote::File(_)));
+
+        // Started on the fallback, the app follows the default file while the choice is broken.
+        std::fs::write(themes.join("bad.toml"), "[broken").unwrap();
+        let mut source = ThemeSource::new(Some(default.clone()), None);
+        let (theme, problem) = source.poll("bad.toml", false).unwrap().settle(true);
+        assert_eq!(theme.unwrap().name, "Edited default");
+        let note = ThemeNote::FellBack(problem.unwrap());
+        std::fs::write(&default, "name = 'Followed'").unwrap();
+        let (theme, note) = note.after(source.poll("bad.toml", false).unwrap());
+        assert_eq!(theme.unwrap().name, "Followed");
+        assert!(matches!(note, ThemeNote::FellBack(_)));
+    }
 
     #[test]
     fn only_the_leader_tab_keeps_the_terminal_focused_and_each_list_tab_reads_its_list() {
