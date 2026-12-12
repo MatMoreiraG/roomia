@@ -447,10 +447,18 @@ impl QuotaWindow {
     }
 }
 
-/// A quota reset in `now`'s time zone: a bare time only within about a day, a weekday and time
-/// within a week, a date beyond that (a monthly window must not read as tomorrow).
+/// A quota reset in `now`'s time zone: the usual `short_time` (a clock time today, a weekday and
+/// time on another day), and a date once the reset is 6 days or more away, so a monthly window
+/// never reads as tomorrow.
 fn reset_text(reset: DateTime<Utc>, now: &DateTime<impl TimeZone<Offset: Display>>) -> String {
-    roomia_core::posture::reset_time_in(reset, now.to_utc(), &now.timezone())
+    if reset - now.to_utc() >= chrono::TimeDelta::days(6) {
+        reset
+            .with_timezone(&now.timezone())
+            .format("%b %-d")
+            .to_string()
+    } else {
+        short_time(reset, now)
+    }
 }
 
 /// `03:04` for a time today, `Sun 03:04` for any other day, in `now`'s time zone.

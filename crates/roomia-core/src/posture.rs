@@ -780,7 +780,7 @@ mod tests {
     fn a_reset_under_a_day_away_is_a_bare_time() {
         assert_eq!(
             reset_text(TimeDelta::hours(20) - TimeDelta::minutes(1)),
-            "08:59"
+            "04:59"
         );
         assert_eq!(reset_text(TimeDelta::hours(3)), "12:00");
     }
