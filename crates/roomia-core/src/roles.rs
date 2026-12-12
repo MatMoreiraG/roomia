@@ -354,13 +354,16 @@ pub struct Grant {
     pub above: Option<Role>,
 }
 
-/// Tokens counted against the role caps: new input plus output, with cache reads at a tenth.
-/// Cache reads are about 97% of what agents report and cost little, so counting them in full
-/// stopped good jobs that had done little new work.
+/// Cache reads count as one over this many tokens against the role caps (a tenth).
+pub(crate) const CACHED_TOKEN_DIVISOR: u64 = 10;
+
+/// Tokens counted against the role caps: new input plus output, with cache reads at a tenth
+/// ([`CACHED_TOKEN_DIVISOR`]). Cache reads are about 97% of what agents report and cost little,
+/// so counting them in full stopped good jobs that had done little new work.
 pub(crate) fn weighted_tokens(usage: crate::adapter::Usage) -> u64 {
     let fresh = usage.input_tokens.saturating_sub(usage.cached_tokens);
     fresh
-        .saturating_add(usage.cached_tokens / 10)
+        .saturating_add(usage.cached_tokens / CACHED_TOKEN_DIVISOR)
         .saturating_add(usage.output_tokens)
 }
 
@@ -665,6 +668,46 @@ mod weighted_tests {
             output_tokens: 4_000,
         };
         assert_eq!(weighted_tokens(usage), 40_000 + 96_000 + 4_000);
+    }
+
+    fn viewer_cap() -> u64 {
+        let policy = super::Policy::from_table(toml::Table::new(), true).unwrap();
+        let viewer = policy.of(super::Role::Viewer);
+        viewer.hard_max_tokens.unwrap_or(viewer.max_tokens)
+    }
+
+    #[test]
+    fn a_long_cached_read_stays_under_the_viewer_cap() {
+        let usage = Usage {
+            input_tokens: 400_000,
+            cached_tokens: 380_000,
+            output_tokens: 5_000,
+        };
+        assert_eq!(weighted_tokens(usage), 20_000 + 38_000 + 5_000);
+        assert!(weighted_tokens(usage) < 120_000);
+        assert!(weighted_tokens(usage) <= viewer_cap());
+    }
+
+    #[test]
+    fn the_same_run_without_cache_trips_the_viewer_cap() {
+        let usage = Usage {
+            input_tokens: 400_000,
+            cached_tokens: 0,
+            output_tokens: 5_000,
+        };
+        assert_eq!(weighted_tokens(usage), 405_000);
+        assert!(weighted_tokens(usage) > viewer_cap());
+    }
+
+    #[test]
+    fn output_tokens_count_in_full() {
+        let usage = Usage {
+            input_tokens: 400_000,
+            cached_tokens: 380_000,
+            output_tokens: 400_000,
+        };
+        assert_eq!(weighted_tokens(usage), 20_000 + 38_000 + 400_000);
+        assert!(weighted_tokens(usage) > viewer_cap());
     }
 
     #[test]
