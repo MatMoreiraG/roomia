@@ -162,7 +162,7 @@ Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go 
 | Source | Good for | Limit |
 | --- | --- | --- |
 | OpenCode free models | code review, docs, tests, small well-specified edits | A daily free allowance with no published number. One heavy day ran out after about 6 hours. roomia learns the allowance from the tokens used before each limit hit, shows an estimate in `roomia quota` and moves automatic calls elsewhere until it resets. |
-| Antigravity (agy), free tier | large reviews and long-context reading | A weekly quota, read from the CLI's own `/usage`. Each call costs about 1% of the week in fixed overhead (about 10k tokens), so a few big calls beat many small ones. Only one agy account is allowed: Google's terms prohibit pooling. |
+| Antigravity (agy), free tier | large reviews and long-context reading | A weekly quota, read from the CLI's own `/usage`. Each call costs about 1% of the week in fixed overhead (about 10k tokens), so a few big calls beat many small ones. Google's terms allow the CLI as a subagent with your own login; roomia allows only one agy account as a conservative choice (see "More than one account"). |
 | Copilot, free plan | jobs that fit its role | 200 AI credits a month, read from `gh api copilot_internal/user`. |
 | Local model (llama.cpp) | backlog chores, summaries, classification overnight | No quota, only your power bill. A 32k context window and slow. |
 | Devin, free plan | well-scoped edits and reading when the others are busy | A daily and a weekly allowance, read from the CLI's own `/usage` screen. On the free plan only the SWE flash model (`swe-2-flash`) and the CLI default work; the other models answer that they need Pro. |
