@@ -19,9 +19,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    action_cost,
     call_policy::RoomPolicy,
-    estimates::Estimates,
     platform,
     room::Room,
     test_output::{self, Runner},
@@ -871,24 +869,20 @@ pub fn cannot_resume(adapter: &str, session: &str, session_continue: bool) -> Op
     None
 }
 
-/// The job's token budget: the median input plus output tokens of this agent's recent jobs
-/// (else the room's), times the overrun factor roomia learned for the agent and role. `None`
-/// without history. The job itself is left out of the median.
-pub fn token_budget(
-    room: &Room,
-    job: &str,
-    agent: &str,
-    role: Option<&str>,
-    explicit: bool,
-) -> Option<u64> {
-    let mut costs = room.costs().ok()?;
-    costs.retain(|entry| entry.job.as_deref() != Some(job));
-    let (median, _) = action_cost::median_job_tokens(&costs, Some(agent))
-        .or_else(|| action_cost::median_job_tokens(&costs, None))?;
-    let factor = Estimates::load(room.path())
-        .series(agent, role)
-        .map_or(1.0, |series| series.factor(explicit));
-    Some((median as f64 * factor).ceil() as u64)
+/// The least the fix rounds of one check may spend in total, whatever the first run used: a
+/// fix round re-reads the failure and the touched files, so even a small job needs room for one.
+pub const FIX_ALLOWANCE_FLOOR: u64 = 300_000;
+/// The fix rounds of one check may spend up to the first run's tokens divided by this. A big
+/// job re-reads more context per round, so its allowance grows with it, but the rounds fix a
+/// short failure digest and should cost well under the work itself.
+pub const FIX_ALLOWANCE_DIVISOR: u64 = 2;
+
+/// Tokens the fix rounds of one check may spend in total, the first run left out:
+/// `max(FIX_ALLOWANCE_FLOOR, first_run / FIX_ALLOWANCE_DIVISOR)`. The first run is not counted
+/// against it, so a job that passes the first time costs nothing for tests, and a big job is not
+/// refused a fix round just for being big.
+pub fn fix_allowance(first_run: u64) -> u64 {
+    FIX_ALLOWANCE_FLOOR.max(first_run / FIX_ALLOWANCE_DIVISOR)
 }
 
 /// The prompt that resumes the agent for one fix round.
@@ -906,7 +900,9 @@ pub fn fix_prompt(digest: &str, round: usize, max: usize) -> String {
 pub struct Limits {
     pub max_resumes: usize,
     pub stop_without_progress: bool,
-    /// Tokens the job may use in total, fix rounds included; `None` for no budget.
+    /// Tokens the fix rounds of this check may spend together, the first run left out (see
+    /// [`fix_allowance`]); `None` for no limit. A round that starts always finishes; the next
+    /// one starts only while the rounds so far stay under it.
     pub budget: Option<u64>,
 }
 
@@ -940,6 +936,9 @@ pub struct GateOutcome {
     pub passed_on_retry: bool,
     /// Input plus output tokens of the job, fix rounds included.
     pub tokens: u64,
+    /// Input plus output tokens of the fix rounds alone.
+    pub fix_tokens: u64,
+    /// The fix-round allowance (`Limits::budget`), not a whole-job budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<u64>,
     #[serde(skip)]
@@ -962,7 +961,7 @@ impl GateOutcome {
 }
 
 /// Runs the check until it passes or a limit stops it. `tokens` is what the job used before
-/// the gate. `fix` resumes the agent with a prompt and returns the tokens that round used; its
+/// the gate; only the fix rounds count against `limits.budget`. `fix` resumes the agent with a prompt and returns the tokens that round used; its
 /// errors (a timeout, a cancellation, a violation) end the job as they would any call.
 pub fn gate(
     limits: &Limits,
@@ -979,6 +978,7 @@ pub fn gate(
         resumes: 0,
         passed_on_retry: false,
         tokens,
+        fix_tokens: 0,
         budget: limits.budget,
         passed: None,
     };
@@ -1002,14 +1002,15 @@ pub fn gate(
             }
             CheckRun::Failed { digest } => digest,
         };
-        let (resumes, tokens) = (outcome.resumes, outcome.tokens);
+        let (resumes, spent) = (outcome.resumes, outcome.fix_tokens);
         let stop = if let Some(why) = cannot_resume {
             Some(format!(
                 "the check failed twice in a row and the agent cannot fix it ({why})"
             ))
         } else if limits.stop_without_progress && previous.as_deref() == Some(digest.as_str()) {
             Some(format!(
-                "no progress: the same failures after fix round {resumes}"
+                "no progress: the same failures after fix round {resumes} \
+                 (stop_without_progress)"
             ))
         } else if resumes >= limits.max_resumes {
             Some(format!(
@@ -1017,12 +1018,14 @@ pub fn gate(
                 plural(resumes),
                 limits.max_resumes
             ))
-        } else if let Some(budget) = limits.budget
-            && tokens >= budget
+        } else if let Some(allowance) = limits.budget
+            && spent >= allowance
         {
             Some(format!(
-                "the job used {tokens} of its {budget} token budget (median job tokens times \
-                 the overrun factor), so no fix round started"
+                "the check still fails after {resumes} fix round{} and they used {spent} of \
+                 their {allowance}-token fix allowance (the larger of {FIX_ALLOWANCE_FLOOR} and \
+                 the first run's tokens / {FIX_ALLOWANCE_DIVISOR}), so no further round started",
+                plural(resumes)
             ))
         } else {
             None
@@ -1036,7 +1039,9 @@ pub fn gate(
         outcome.resumes += 1;
         let prompt = fix_prompt(&digest, outcome.resumes, limits.max_resumes);
         previous = Some(digest);
-        outcome.tokens = outcome.tokens.saturating_add(fix(&prompt)?);
+        let used = fix(&prompt)?;
+        outcome.tokens = outcome.tokens.saturating_add(used);
+        outcome.fix_tokens = outcome.fix_tokens.saturating_add(used);
     }
 }
 
@@ -1211,70 +1216,119 @@ mod tests {
         assert!(prompts.is_empty());
     }
 
-    #[test]
-    fn the_token_budget_stops_fix_rounds() {
-        let budget = Limits {
-            max_resumes: 3,
-            stop_without_progress: true,
-            budget: Some(150),
-        };
-        let runs = RefCell::new(VecDeque::from(vec![failed("- a"), failed("- b")]));
+    /// Runs the gate with `first` tokens before it and every fix round costing `round`.
+    fn play_tokens(
+        limits: &Limits,
+        first: u64,
+        round: u64,
+        runs: Vec<CheckRun>,
+    ) -> (GateOutcome, usize) {
+        let runs = RefCell::new(VecDeque::from(runs));
         let mut rounds = 0;
         let outcome = gate(
-            &budget,
+            limits,
             None,
-            60,
-            || runs.borrow_mut().pop_front().unwrap(),
+            first,
+            || runs.borrow_mut().pop_front().expect("an extra check run"),
             |_| {
                 rounds += 1;
-                Ok(100)
+                Ok(round)
             },
         )
         .unwrap();
+        (outcome, rounds)
+    }
+
+    #[test]
+    fn the_fix_allowance_is_a_floor_or_half_the_first_run() {
+        assert_eq!(fix_allowance(0), FIX_ALLOWANCE_FLOOR);
+        assert_eq!(fix_allowance(55_000), 300_000);
+        assert_eq!(fix_allowance(3_810_983), 1_905_491);
+    }
+
+    #[test]
+    fn a_job_far_over_its_old_budget_still_gets_its_first_fix_round() {
+        // Job 80j9c: the old whole-job budget was 683110; five times that used to block it.
+        let first = 5 * 683_110;
+        let mut big = limits(2);
+        big.budget = Some(fix_allowance(first));
+        let (outcome, rounds) = play_tokens(&big, first, 200_000, vec![failed("- a"), passed()]);
         assert_eq!(rounds, 1);
+        assert_eq!(outcome.state, GateState::Passed);
+        assert_eq!(outcome.tokens, first + 200_000);
+        assert_eq!(outcome.fix_tokens, 200_000);
+        assert_eq!(outcome.budget, Some(1_707_775));
+    }
+
+    #[test]
+    fn the_fix_allowance_stops_the_rounds_once_spent() {
+        // A small first run gets the floor; the round that crosses it still finishes.
+        let mut small = limits(5);
+        small.budget = Some(fix_allowance(10_000));
+        let (outcome, rounds) = play_tokens(
+            &small,
+            10_000,
+            200_000,
+            vec![failed("- a"), failed("- b"), failed("- c")],
+        );
+        assert_eq!(rounds, 2);
         assert_eq!(outcome.state, GateState::Blocked);
-        assert_eq!(outcome.tokens, 160);
+        assert_eq!(outcome.fix_tokens, 400_000);
+        assert_eq!(outcome.tokens, 410_000);
         assert!(
-            outcome.reason.contains("token budget"),
+            outcome.reason.contains("fix allowance"),
+            "{}",
+            outcome.reason
+        );
+        assert_eq!(outcome.digest.as_deref(), Some("- c"));
+
+        // `None` means no limit: max_resumes stops instead.
+        let (outcome, rounds) = play_tokens(
+            &limits(3),
+            10_000,
+            10_000_000,
+            vec![failed("- a"), failed("- b"), failed("- c"), failed("- d")],
+        );
+        assert_eq!(rounds, 3);
+        assert!(
+            outcome.reason.contains("max_resumes = 3"),
             "{}",
             outcome.reason
         );
     }
 
     #[test]
-    fn the_budget_is_median_job_tokens_times_the_overrun_factor() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let room = Room::init(dir.path())?;
-        assert_eq!(token_budget(&room, "now", "codex", None, false), None);
-        let entry = |job: &str, tokens: u64| crate::room::CostEntry {
-            role: None,
-            time: chrono::Utc::now(),
-            agent: "codex".into(),
-            account: None,
-            model: None,
-            effort: None,
-            note: None,
-            input_tokens: tokens,
-            cached_tokens: 0,
-            output_tokens: 0,
-            seconds: 1.0,
-            session: "s".into(),
-            job: Some(job.into()),
-            metrics: Default::default(),
-            session_totals: None,
-        };
-        for (job, tokens) in [("a", 1000), ("b", 2000), ("c", 3000), ("now", 900_000)] {
-            room.log_cost(entry(job, tokens))?;
-        }
-        // The running job is left out: the median of a, b and c.
-        assert_eq!(token_budget(&room, "now", "codex", None, false), Some(2000));
-        let mut estimates = Estimates::load(room.path());
-        for _ in 0..5 {
-            estimates.record("codex", None, false, 1.5);
-        }
-        estimates.save(room.path())?;
-        assert_eq!(token_budget(&room, "now", "codex", None, false), Some(3000));
-        Ok(())
+    fn max_resumes_and_the_same_failure_still_stop_under_the_allowance() {
+        let mut roomy = limits(2);
+        roomy.budget = Some(fix_allowance(4_000_000));
+        let (outcome, rounds) = play_tokens(
+            &roomy,
+            4_000_000,
+            1_000,
+            vec![failed("- one"), failed("- two"), failed("- three")],
+        );
+        assert_eq!(rounds, 2);
+        assert_eq!(outcome.state, GateState::Blocked);
+        assert!(
+            outcome.reason.contains("max_resumes = 2"),
+            "{}",
+            outcome.reason
+        );
+
+        let (outcome, rounds) = play_tokens(
+            &roomy,
+            4_000_000,
+            1_000,
+            vec![failed("- same"), failed("- same")],
+        );
+        assert_eq!(rounds, 1);
+        assert_eq!(outcome.state, GateState::Blocked);
+        assert!(outcome.reason.contains("no progress"), "{}", outcome.reason);
+        assert!(
+            outcome.reason.contains("stop_without_progress"),
+            "{}",
+            outcome.reason
+        );
     }
 
     #[test]

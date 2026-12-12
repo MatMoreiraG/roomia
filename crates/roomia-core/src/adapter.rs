@@ -1651,27 +1651,18 @@ fn check_gate(
         &first.session_id,
         call.role.capabilities.session_continue,
     );
-    let budget = policy
-        .token_budget
-        .then(|| {
-            crate::check::token_budget(
-                call.room,
-                call.job,
-                call.agent,
-                Some(&call.role.name),
-                call.config.estimate.is_some(),
-            )
-        })
-        .flatten();
-    let limits = crate::check::Limits {
-        max_resumes: policy.max_resumes,
-        stop_without_progress: policy.stop_without_progress,
-        budget,
-    };
     let tokens = first
         .usage
         .input_tokens
         .saturating_add(first.usage.output_tokens);
+    // The fix rounds get their own allowance; what the first run used never refuses a round.
+    let limits = crate::check::Limits {
+        max_resumes: policy.max_resumes,
+        stop_without_progress: policy.stop_without_progress,
+        budget: policy
+            .token_budget
+            .then(|| crate::check::fix_allowance(tokens)),
+    };
     let state = std::cell::RefCell::new((first, head));
     let cancelled = || jobs::cancellable() && jobs::check_cancelled().is_err();
     let mut passed = None;

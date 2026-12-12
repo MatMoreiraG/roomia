@@ -365,11 +365,11 @@ pub const ROOM_FIELDS: &[RoomField] = &[
     RoomField {
         key: "check.token_budget",
         section: "check",
-        label: "Enforce check token budget",
+        label: "Limit fix round tokens",
         kind: FieldKind::Bool,
         applies: Applies::Live,
         default: DefaultValue::Bool(true),
-        help: "Count fix rounds against the agent's job token budget.",
+        help: "Stop fix rounds once they spend max(300k, half the first run) tokens.",
     },
     RoomField {
         key: "check.error_lines",
