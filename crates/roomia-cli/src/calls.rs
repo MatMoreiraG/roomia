@@ -465,17 +465,22 @@ fn estimate_message(
     if minutes * 60.0 <= limit.as_secs_f64() {
         return None;
     }
-    Some(match role.filter(|(_, wall)| limit >= *wall) {
-        Some((role, wall)) => format!(
-            "Estimate of {minutes}m is above the {role} role's wall time of {}m; {agent} will be stopped at {}m, not clamped quietly. Split the job or call a role with a longer wall time.",
-            wall.as_secs_f64() / 60.0,
-            wall.as_secs_f64() / 60.0,
-        ),
-        None => format!(
-            "Estimate of {minutes}m exceeds the {agent} hard timeout of {}s.",
-            limit.as_secs_f64()
-        ),
-    })
+    // Operator and contributor use the standard hour, which is the hard timeout itself; only a
+    // role with a shorter wall time (viewer) clamps the call below it.
+    let standard = Duration::from_secs(3600);
+    Some(
+        match role.filter(|(_, wall)| limit >= *wall && *wall < standard) {
+            Some((role, wall)) => format!(
+                "Estimate of {minutes}m is above the {role} role's wall time of {}m; {agent} will be stopped at {}m, not clamped quietly. Split the job or call a role with a longer wall time.",
+                wall.as_secs_f64() / 60.0,
+                wall.as_secs_f64() / 60.0,
+            ),
+            None => format!(
+                "Estimate of {minutes}m exceeds the {agent} hard timeout of {}s.",
+                limit.as_secs_f64()
+            ),
+        },
+    )
 }
 
 pub fn validate_estimate(minutes: f64) -> Result<f64> {

@@ -875,7 +875,11 @@ mod tests {
 
     #[test]
     fn roomia_appending_to_a_room_outside_the_checkout_is_not_blamed_on_the_job() -> Result<()> {
-        let (_dir, room) = repository()?;
+        // A real room is a folder named `.roomia`.
+        let base = tempfile::tempdir()?;
+        let room_dir = base.path().join(".roomia");
+        fs::create_dir(&room_dir)?;
+        let room = Room::init(&room_dir)?;
         let checkout = tempfile::tempdir()?;
         let mut viewer = role(&room, 0)?;
         // A job checkout: the room is the real one, outside the workspace the job sees.
