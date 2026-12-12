@@ -93,6 +93,7 @@ figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap
 .model-table th:first-child { width: 28%; }
 .model-table th:nth-child(2) { width: 34%; }
 .model-table tbody th { font-size: 1.25rem; font-weight: 500; letter-spacing: -.025em; }
+.agent-icon { width: 1.4rem; height: 1.4rem; margin-right: .75rem; vertical-align: -.3em; fill: none; stroke: var(--accent); stroke-width: 1.1; stroke-linejoin: round; stroke-linecap: round; }
 .model-table td { color: var(--text); }
 .model-table .limit { padding-right: 0; color: var(--accent); font-size: .9375rem; }
 .dry-prompts { display: grid; grid-template-columns: 3fr 2fr; align-items: center; gap: 6rem; padding-block: 5rem; border-bottom: 1px solid var(--line); }

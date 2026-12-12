@@ -41,7 +41,7 @@
 "free_models.rows.3.limit" = "daily and weekly quota"
 "free_models.rows.4.name" = "Local"
 "free_models.rows.4.model" = "Any model you serve (llama.cpp, LM Studio)"
-"free_models.rows.4.limit" = "no quota, it runs on your machine"
+"free_models.rows.4.limit" = "No quota"
 "dry_prompts.line" = "The leader rereads everything, every message. Workers get a short prompt and only the notes they need."
 "close.line" = "Linux only for now, and early. Copy the snippet below and give your agents a room."
 "close.snippet" = "git clone https://github.com/MatMoreiraG/roomia.git\ncd roomia\ncargo install --path crates/roomia-cli"
