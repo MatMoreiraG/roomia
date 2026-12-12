@@ -306,6 +306,15 @@ impl Manifest {
         root.table("settings", false, |fields| {
             // Settings keys and defaults are defined by the plugin.
             fields.check_keys = false;
+            for (key, item) in fields.table.iter() {
+                if crate::settings::value(item).is_none() {
+                    fields.issue(
+                        key,
+                        "has an unsupported default type",
+                        "Use a string, integer, float, boolean or list of strings.",
+                    );
+                }
+            }
         });
         Self {
             schema: root.number("schema", true, 1, 1).unwrap_or_default(),
@@ -589,6 +598,10 @@ pub(crate) fn valid_id(id: &str) -> Rule {
     rule(
         id != "anchors",
         "Choose an ID other than the reserved name anchors.",
+    )?;
+    rule(
+        !matches!(id, "grants" | "enabled"),
+        "Choose an ID other than the reserved names grants and enabled.",
     )?;
     rule(
         id.len() <= 40
