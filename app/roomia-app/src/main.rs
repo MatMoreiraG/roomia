@@ -238,6 +238,7 @@ fn main() -> ExitCode {
                 let adapter = window.gpu_specs().map(|specs| specs.device_name);
                 eprintln!("GPU={}", gpu_choice.report(adapter.as_deref()));
                 let app = cx.new(|cx| {
+                    crash::watch_window(window, cx);
                     views::RoomiaApp::new(
                         theme,
                         source,

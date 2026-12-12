@@ -1054,6 +1054,7 @@ impl RoomiaApp {
                         app.apply_hardware(config, cx);
                         cx.notify();
                     }
+                    crate::crash::tick();
                     app.auto_tick(sample, cx);
                     app.sync_project(cx);
                     app.poll_every(app.settings.poll.files_ms)
@@ -1219,6 +1220,7 @@ impl RoomiaApp {
     /// Ends a render: feeds Auto the frame time and prints a statistics line when one is due.
     fn finish_frame(&mut self, started: Instant) {
         let ms = started.elapsed().as_secs_f32() * 1000.0;
+        crate::crash::frame(ms);
         let now = self.auto_now();
         // This render follows the last paint's own frame request, or a drag in progress: the
         // interval since the previous render is then real frame time, not the app sitting idle.
@@ -1241,6 +1243,11 @@ impl RoomiaApp {
         }
         self.theme_note = note;
         let Some(theme) = theme else { return };
+        crate::crash::event(if theme.fonts != self.theme.fonts {
+            "theme and fonts changed"
+        } else {
+            "theme changed"
+        });
         if theme.fonts != self.theme.fonts {
             self.fonts = Fonts::resolve(&theme, cx);
         }
