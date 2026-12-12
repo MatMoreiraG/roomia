@@ -1,0 +1,180 @@
+//! Wire protocol for one broker and one plugin process. Each message is a
+//! four-byte little-endian payload length followed by one postcard value.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const API_VERSION: &str = "0.1.0";
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Request {
+    Load(Load),
+    Call(Call),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Load {
+    /// The installed component path, verified by the broker before launch.
+    pub component_path: PathBuf,
+    pub plugin_id: String,
+    pub api: String,
+    pub limits: Limits,
+    /// Step 0 capabilities from the validated manifest's permissions.
+    pub declared: BTreeSet<Capability>,
+    /// The broker's effective grants for this session.
+    pub granted: BTreeSet<Capability>,
+    pub settings: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    pub memory_mib: u64,
+    pub call_ms: u64,
+    /// The broker supplies the fuel budget for each export (and for instantiation).
+    pub fuel_per_call: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Capability {
+    Settings,
+    Timer,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Value {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Boolean(bool),
+    List(Vec<String>),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Call {
+    Init,
+    OnEvent(Event),
+    Shutdown,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Event {
+    Timer(u32),
+    RoomChanged,
+    SettingsChanged,
+    Granted(String),
+    Revoked(String),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Response {
+    Loaded(Result<Activity, LoadFailure>),
+    Called(CallReply),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoadFailure {
+    pub error: HostError,
+    pub activity: Activity,
+}
+
+impl From<HostError> for LoadFailure {
+    fn from(error: HostError) -> Self {
+        Self {
+            error,
+            activity: Activity::default(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct CallReply {
+    pub result: Result<(), HostError>,
+    pub activity: Activity,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Activity {
+    pub logs: Vec<Log>,
+    pub denied: BTreeMap<Capability, u64>,
+    /// The active timer IDs and intervals in milliseconds after this call.
+    /// The broker schedules these and sends timer events.
+    pub timers: BTreeMap<u32, u32>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Log {
+    pub level: Level,
+    pub message: String,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostError {
+    UndeclaredImport(String),
+    UnsupportedApi(String),
+    Denied(Capability),
+    Limit(Limit),
+    Invalid(String),
+    Guest(String),
+    Trap(String),
+    Load(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Limit {
+    Fuel,
+    Deadline,
+    Memory,
+    CallDepth,
+    Table,
+}
+
+/// Returns `None` only for EOF at a frame boundary.
+pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Option<T>> {
+    let mut header = [0; 4];
+    match reader.read_exact(&mut header[..1]) {
+        Ok(()) => reader.read_exact(&mut header[1..])?,
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let len = u32::from_le_bytes(header) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(invalid_data("frame exceeds 4 MiB"));
+    }
+
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes)?;
+    let (value, rest) = postcard::take_from_bytes(&bytes).map_err(invalid_data)?;
+    if !rest.is_empty() {
+        return Err(invalid_data("trailing bytes in frame"));
+    }
+    Ok(Some(value))
+}
+
+pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
+    let len = postcard::experimental::serialized_size(value).map_err(invalid_data)?;
+    if len > MAX_FRAME_BYTES {
+        return Err(invalid_data("frame exceeds 4 MiB"));
+    }
+
+    let mut bytes = vec![0; len];
+    let bytes = postcard::to_slice(value, &mut bytes).map_err(invalid_data)?;
+    writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    writer.write_all(bytes)?;
+    writer.flush()
+}
+
+fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
