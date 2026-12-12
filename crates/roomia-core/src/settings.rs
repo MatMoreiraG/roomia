@@ -178,8 +178,8 @@ pub struct Terminal {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Render {
-    /// The graphics card the app draws on: `integrated`, `discrete` or `auto` (the renderer's
-    /// own choice).
+    /// The graphics card the app draws on: `auto` (the renderer's own choice, the default),
+    /// `integrated` or `discrete`.
     pub gpu: String,
 }
 
@@ -331,9 +331,7 @@ impl Default for Terminal {
 
 impl Default for Render {
     fn default() -> Self {
-        Self {
-            gpu: "integrated".into(),
-        }
+        Self { gpu: "auto".into() }
     }
 }
 
@@ -642,7 +640,7 @@ pub const FIELDS: &[Field] = &[
         label: "Graphics card",
         kind: Kind::Choice(&["integrated", "discrete", "auto"]),
         applies: Applies::Restart,
-        help: "Use `integrated` to prefer the lower-power card, `discrete` for the dedicated card, or `auto` to let the renderer choose. The default is `integrated`, which can avoid waking a suspended card.",
+        help: "Use `auto` to let the renderer choose, `integrated` to prefer the lower-power card (which can avoid waking a suspended card), or `discrete` for the dedicated card. The default is `auto`.",
         advanced: false,
     },
     Field {
@@ -2466,8 +2464,8 @@ mod tests {
     }
 
     #[test]
-    fn the_graphics_card_defaults_to_integrated_and_takes_only_its_choices() {
-        assert_eq!(Settings::default().render.gpu, "integrated");
+    fn the_graphics_card_defaults_to_auto_and_takes_only_its_choices() {
+        assert_eq!(Settings::default().render.gpu, "auto");
         let (_dir, path) = file("{\"render\": {\"gpu\": \"discrete\"}}");
         let mut file = SettingsFile::load(&path).unwrap();
         assert_eq!(file.settings().render.gpu, "discrete");

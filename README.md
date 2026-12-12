@@ -371,4 +371,4 @@ Platform-specific code lives behind `crates/roomia-core/src/platform/`.
 ## Notes
 
 - `crates/NOTES.md` has setup and adapter details. `REFERENCES.md` lists the projects this learned from.
-- Linux only for now. Bubblewrap and systemd are optional but recommended.
+- Linux only for now. Bubblewrap is required (roomia looks for it at `/usr/bin/bwrap`). systemd is optional but recommended.
