@@ -148,7 +148,9 @@ pub(super) struct Scene {
 /// Coastline alpha when calm and when hovered, plus the faint hover tint.
 const LAND_COAST_ALPHA: f32 = 0.34;
 const LAND_HOVER_COAST_ALPHA: f32 = 0.9;
-const LAND_HOVER_TINT: f32 = 0.06;
+const LAND_HOVER_TINT: f32 = 0.10;
+/// The land fill at rest, barely there.
+const LAND_TINT: f32 = 0.045;
 /// The other lands' coast and dot alpha while one is hovered.
 const LAND_DIM: f32 = 0.4;
 /// The continent coastline width, pixels.
@@ -977,7 +979,13 @@ pub(super) fn build_map_scene(
         }
         let color = c.folder_color(&region.name);
         let hovered = hover == Some(id as u8);
-        let fill = hovered.then(|| color.alpha(LAND_HOVER_TINT));
+        let fill = Some(color.alpha(if hovered {
+            LAND_HOVER_TINT
+        } else if hover.is_some() {
+            LAND_TINT * LAND_DIM
+        } else {
+            LAND_TINT
+        }));
         let stroke = Some(if hovered {
             color.alpha(LAND_HOVER_COAST_ALPHA)
         } else if hover.is_some() {
@@ -2282,12 +2290,9 @@ mod tests {
         assert!(scene.halos.is_empty() && scene.folders.is_empty());
         assert!(!scene.region_labels.is_empty());
         assert!(!scene.nodes.is_empty());
-        assert!(
-            scene
-                .lands
-                .iter()
-                .all(|land| land.fill.is_none() && land.stroke.is_some())
-        );
+        assert!(scene.lands.iter().all(
+            |land| land.fill.is_some_and(|f| f.a <= LAND_TINT + 1e-6) && land.stroke.is_some()
+        ));
         graph.hover = None;
 
         // The pointer over a region's core hovers that region, not a note.
@@ -2329,7 +2334,7 @@ mod tests {
         assert!(scene.labels.is_empty());
         for land in &scene.lands {
             assert!(!land.contours.is_empty());
-            assert!(land.fill.is_none());
+            assert!(land.fill.is_some_and(|f| f.a <= LAND_TINT + 1e-6));
             let stroke = land.stroke.expect("coastline stroke");
             let folder = theme
                 .colors
@@ -2383,7 +2388,7 @@ mod tests {
                 assert!(after.fill.is_some());
                 assert!(after.stroke.unwrap().a > before.stroke.unwrap().a);
             } else {
-                assert!(after.fill.is_none());
+                assert!(after.fill.unwrap().a < before.fill.unwrap().a);
                 assert!(
                     after.stroke.unwrap().a < before.stroke.unwrap().a,
                     "region {} not dimmed",
@@ -2815,7 +2820,7 @@ mod tests {
             .iter()
             .filter(|l| l.region != target_sub)
         {
-            assert!(other.fill.is_none());
+            assert!(other.fill.unwrap().a <= LAND_TINT + 1e-6);
             let calm_other = scene
                 .lands
                 .iter()
