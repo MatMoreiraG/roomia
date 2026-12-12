@@ -38,6 +38,8 @@ pub struct Budget {
     pub edge_limit: usize,
     /// How many of those (in drawing order) are curved; the rest are straight.
     pub curved_edge_limit: usize,
+    /// Most links one cable carries.
+    pub bundle_links: usize,
     pub shadow_limit: usize,
     pub sim_ticks_per_second: u32,
     /// Above this node count, skip whole-vault physics.
@@ -64,6 +66,7 @@ impl Budget {
             label_limit: knobs.graph_label_limit,
             edge_limit: knobs.graph_edge_limit,
             curved_edge_limit: knobs.graph_curved_edge_limit,
+            bundle_links: 20,
             shadow_limit: knobs.graph_shadow_limit,
             sim_ticks_per_second: knobs.graph_sim_ticks_per_second,
             sim_node_cap: knobs.graph_sim_node_cap,
@@ -116,6 +119,7 @@ pub fn budget(d: Density) -> Budget {
             label_limit: 60,
             edge_limit: 1500,
             curved_edge_limit: 0,
+            bundle_links: 100,
             shadow_limit: 0,
             sim_ticks_per_second: 20,
             sim_node_cap: 3000,
@@ -131,6 +135,7 @@ pub fn budget(d: Density) -> Budget {
             label_limit: 150,
             edge_limit: 4000,
             curved_edge_limit: 500,
+            bundle_links: 40,
             shadow_limit: 200,
             sim_ticks_per_second: 30,
             sim_node_cap: 10000,
@@ -146,6 +151,7 @@ pub fn budget(d: Density) -> Budget {
             label_limit: 300,
             edge_limit: 12000,
             curved_edge_limit: 1500,
+            bundle_links: 20,
             shadow_limit: 800,
             sim_ticks_per_second: 60,
             sim_node_cap: 20000,
@@ -161,6 +167,7 @@ pub fn budget(d: Density) -> Budget {
             label_limit: 600,
             edge_limit: 20000,
             curved_edge_limit: 4000,
+            bundle_links: 10,
             shadow_limit: 2000,
             sim_ticks_per_second: 60,
             sim_node_cap: 30000,
@@ -295,6 +302,7 @@ mod tests {
             assert!(lo.label_limit < hi.label_limit);
             assert!(lo.edge_limit < hi.edge_limit);
             assert!(lo.curved_edge_limit < hi.curved_edge_limit);
+            assert!(lo.bundle_links > hi.bundle_links);
             assert!(lo.shadow_limit < hi.shadow_limit);
             assert!(lo.sim_ticks_per_second <= hi.sim_ticks_per_second);
             assert!(lo.sim_node_cap < hi.sim_node_cap);

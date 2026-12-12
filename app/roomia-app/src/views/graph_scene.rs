@@ -46,7 +46,6 @@ const LABEL_CHAR_WIDTH: f32 = 1.05;
 /// Start replacing the overview cables with single links before leaving the Map level.
 const EDGE_BUNDLE_FADE: f32 = 0.10;
 const EDGE_BUNDLE_ZOOM: f32 = MAP_ZOOM - EDGE_BUNDLE_FADE;
-const BUNDLE_MAX_LINKS: usize = 20;
 /// How much of its colour an open region's ghost (a linked note of another region) and its
 /// links keep.
 pub(super) const GHOST_ALPHA: f32 = 0.3;
@@ -792,6 +791,7 @@ fn map_edges(
     zoom: f32,
     hover: Option<u8>,
     limit: usize,
+    bundle_links: usize,
     muted: Color,
     region_color: impl Fn(u8) -> Color,
 ) -> (Vec<EdgeBatch>, Vec<CableDraw>) {
@@ -827,7 +827,7 @@ fn map_edges(
     let mut groups = Vec::new();
     for (&pair, links) in &mut pairs {
         links.sort_unstable_by_key(|link| link.map(|end| end.node));
-        groups.extend(links.chunks(BUNDLE_MAX_LINKS).map(|group| (pair, group)));
+        groups.extend(links.chunks(bundle_links.max(1)).map(|group| (pair, group)));
     }
     // Keep the largest trunks first. The stable sort breaks ties by region pair, then by
     // the notes in each chunk. Panning and simulation affect neither key.
@@ -1061,6 +1061,7 @@ pub(super) fn build_map_scene(
         zoom,
         hover,
         budget.edge_limit.min(budget.point_edges),
+        budget.bundle_links,
         c.muted,
         |id| c.folder_color(&map.regions[id as usize].name),
     );
@@ -2206,19 +2207,26 @@ mod tests {
         };
         let count_edges =
             |edges: &[EdgeBatch]| edges.iter().map(|batch| batch.edges.len()).sum::<usize>();
+        let bundle_links = budget(Density::High).bundle_links;
+        assert_eq!(bundle_links, 20);
         let (edges, cables) = map_edges(
             links(),
             EDGE_BUNDLE_ZOOM * 0.8,
             None,
             1_000,
+            bundle_links,
             colors.muted,
             region,
         );
         assert!(edges.is_empty());
+        let mut expected = vec![bundle_links; 12];
+        expected.push(10);
         assert_eq!(
             cables.iter().map(|cable| cable.links).collect::<Vec<_>>(),
-            [20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 10]
+            expected
         );
+        assert!(cables.iter().all(|cable| cable.links <= bundle_links));
+        assert_eq!(cables.iter().map(|cable| cable.links).sum::<usize>(), 250);
         assert_eq!(cables[0].from, [25.0, 9.5]);
         assert_eq!(cables[0].to, [225.0, 19.5]);
         assert_eq!(cables[0].tie, [125.0, 14.5]);
@@ -2228,12 +2236,28 @@ mod tests {
         assert!(cable_path(&cables[0], Point::default()).is_some());
 
         let zoom = (EDGE_BUNDLE_ZOOM + MAP_ZOOM) * 0.5;
-        let (edges, fading) = map_edges(links(), zoom, None, 1_000, colors.muted, region);
+        let (edges, fading) = map_edges(
+            links(),
+            zoom,
+            None,
+            1_000,
+            bundle_links,
+            colors.muted,
+            region,
+        );
         assert_eq!(count_edges(&edges), 251);
         assert_eq!(fading.len(), 13);
         assert!((fading[0].color.a * 2.0 - cables[0].color.a).abs() < 1e-5);
 
-        let (edges, cables) = map_edges(links(), MAP_ZOOM, None, 1_000, colors.muted, region);
+        let (edges, cables) = map_edges(
+            links(),
+            MAP_ZOOM,
+            None,
+            1_000,
+            bundle_links,
+            colors.muted,
+            region,
+        );
         assert_eq!(count_edges(&edges), 251);
         assert!(cables.is_empty());
 
@@ -2241,15 +2265,52 @@ mod tests {
             map_link_end(500, 0, [5.0, 0.0]),
             map_link_end(0, 1, [25.0, 0.0]),
         ]]);
-        let (edges, cables) =
-            map_edges(links, EDGE_BUNDLE_ZOOM * 0.8, None, 3, colors.muted, region);
+        let (edges, cables) = map_edges(
+            links,
+            EDGE_BUNDLE_ZOOM * 0.8,
+            None,
+            3,
+            bundle_links,
+            colors.muted,
+            region,
+        );
         assert!(edges.is_empty());
         assert_eq!(cables.len(), 3);
         for (index, cable) in cables.iter().enumerate() {
-            assert_eq!(cable.links, 20);
+            assert_eq!(cable.links, bundle_links);
             assert_eq!(cable.from, [25.0, 9.5 + 20.0 * index as f32]);
             assert!(cable.fan.is_empty());
         }
+    }
+
+    #[test]
+    fn light_cables_carry_up_to_100_links_and_max_up_to_10() {
+        let theme = crate::theme::Theme::default();
+        let colors = &theme.colors;
+        let region = |id| colors.folder_color(["notes", "files", "decisions"][id as usize]);
+        let links = || {
+            (0..250).map(|row| {
+                let from = map_link_end(row, 1, [25.0, row as f32]);
+                let to = map_link_end(row + 250, 2, [225.0, row as f32 + 10.0]);
+                [from, to]
+            })
+        };
+        let largest_cable = |density| {
+            let bundle_links = budget(density).bundle_links;
+            let (_, cables) = map_edges(
+                links(),
+                EDGE_BUNDLE_ZOOM * 0.8,
+                None,
+                1_000,
+                bundle_links,
+                colors.muted,
+                region,
+            );
+            assert!(cables.iter().all(|cable| cable.links <= bundle_links));
+            cables.iter().map(|cable| cable.links).max()
+        };
+        assert_eq!(largest_cable(Density::Light), Some(100));
+        assert_eq!(largest_cable(Density::Max), Some(10));
     }
 
     #[test]
@@ -2265,9 +2326,15 @@ mod tests {
                     map_link_end(node + 41, 1, [(node + 41) as f32, y]),
                 ]
             });
-            map_edges(links, EDGE_BUNDLE_ZOOM, None, 100, colors.muted, |_| {
-                colors.muted
-            })
+            map_edges(
+                links,
+                EDGE_BUNDLE_ZOOM,
+                None,
+                100,
+                budget(Density::High).bundle_links,
+                colors.muted,
+                |_| colors.muted,
+            )
             .1
         };
         let members = |cables: &[CableDraw]| {
