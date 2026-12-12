@@ -136,8 +136,9 @@ impl RoomiaApp {
         }));
     }
 
-    /// Close the screen, ending a login still running.
+    /// Close the screen, ending a login still running, and remember that it was seen.
     fn close_login(&mut self, cx: &mut Context<Self>) {
+        let _ = roomia_core::profile::setup::mark_sign_in_seen();
         self.end_login_terminal(cx);
         self.login = None;
         self.focus_pending = true;

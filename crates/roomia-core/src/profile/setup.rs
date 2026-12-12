@@ -256,9 +256,29 @@ fn set_default_at(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether this is the first run: no default profile chosen and no profile of the user's.
+/// The marker file that records the Sign in dialog was seen, in the roomia state folder.
+const SIGN_IN_SEEN: &str = "first-run-seen";
+
+fn sign_in_seen_path() -> Result<PathBuf> {
+    Ok(crate::state::base()?.join(SIGN_IN_SEEN))
+}
+
+/// Remembers that the Sign in dialog was seen, creating the state folder if needed.
+pub fn mark_sign_in_seen() -> Result<()> {
+    let path = sign_in_seen_path()?;
+    fs::write(&path, b"").with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Whether the Sign in dialog was seen before.
+pub fn sign_in_seen() -> bool {
+    sign_in_seen_path().is_ok_and(|path| path.try_exists().unwrap_or(false))
+}
+
+/// Whether this is the first run: no default profile chosen, no profile of the user's, and the
+/// Sign in dialog not seen yet.
 pub fn first_run() -> Result<bool> {
-    if configured_default()?.is_some() {
+    if sign_in_seen() || configured_default()?.is_some() {
         return Ok(false);
     }
     Ok(super::list()?
@@ -343,6 +363,18 @@ mod tests {
             Some(vec!["codex".into(), "claude2".into(), "opencode".into()])
         );
         assert!(parse_agents("../x").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sign_in_seen_marker_lives_in_the_state_folder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(dir.path().join("state"));
+        assert!(!sign_in_seen());
+        mark_sign_in_seen()?;
+        assert!(sign_in_seen());
+        let state = dir.path().join("state").canonicalize()?;
+        assert!(state.join("roomia").join(SIGN_IN_SEEN).is_file());
         Ok(())
     }
 
