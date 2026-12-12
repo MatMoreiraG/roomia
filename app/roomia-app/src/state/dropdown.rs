@@ -5,12 +5,13 @@ use super::merge::{Diff, MergeDiffs, MergeSummary, QueueState};
 use crate::theme::{Color, Theme};
 use roomia_core::models::display_name;
 
-/// A dropdown: one of the Leader tab's cards, or a setting's choices in the Settings view (by
-/// its key).
+/// A dropdown: one of the Leader tab's cards, the sidebar's Rooms menu (New room, Open room),
+/// or a setting's choices in the Settings view (by its key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopCard {
     MergeQueue,
     SwitchLeader,
+    Rooms,
     Setting(SettingCard),
 }
 
@@ -144,6 +145,12 @@ mod tests {
         assert_eq!(dropdown.open(), Some(startup));
         dropdown.toggle(sidebar, true);
         assert_eq!(dropdown.open(), Some(sidebar));
+        // The sidebar's Rooms menu is one more: it closes the open one, and a second click
+        // closes it.
+        dropdown.toggle(TopCard::Rooms, true);
+        assert_eq!(dropdown.open(), Some(TopCard::Rooms));
+        dropdown.toggle(TopCard::Rooms, true);
+        assert_eq!(dropdown.open(), None);
     }
 
     #[test]
