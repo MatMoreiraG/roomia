@@ -96,6 +96,21 @@ impl RoomiaApp {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_memory_list(cx))),
             )
             .child(self.obsidian_button(cx))
+            .child(self.page_rebuild_button(cx))
+            .when_some(self.memory.page_rebuild.message(), |el, (text, failed)| {
+                el.child(
+                    div()
+                        .id("memory-rebuild-result")
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(if failed { c.bad } else { c.faint }))
+                        .child(text),
+                )
+            })
             .child(if self.memory.saving || editor_open {
                 button(&theme, "memory-new", "New note", false)
                     .text_color(hsla(c.faint))
@@ -244,6 +259,46 @@ impl RoomiaApp {
                 self.fonts.ui.clone(),
             ))
         }
+    }
+
+    /// "Rebuild day and agent pages": `Vault::rebuild` on a background thread (no agent, no
+    /// tokens), then the notes are read again the way a change on disk reads them.
+    fn page_rebuild_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let theme = self.theme.clone();
+        let state = &self.memory.page_rebuild;
+        let el = button(&theme, "memory-rebuild-pages", state.label(), false);
+        if state.is_running() {
+            return el.text_color(hsla(theme.colors.faint));
+        }
+        el.on_click(cx.listener(|this, _, _, cx| this.rebuild_memory_pages(cx)))
+    }
+
+    fn rebuild_memory_pages(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        if !self.memory.page_rebuild.start() {
+            return;
+        }
+        let rebuild_room = room.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::state::memory_read::rebuild_pages(&rebuild_room) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.memory.page_rebuild.finish(result);
+                if app.shell.selected() == Some(room.as_path()) {
+                    app.read_memory(cx);
+                } else {
+                    // The result belongs to a room no longer shown.
+                    app.memory.page_rebuild.clear();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn memory_search(&self, search: &str, cx: &mut Context<Self>) -> AnyElement {
