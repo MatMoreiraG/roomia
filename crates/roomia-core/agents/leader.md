@@ -44,6 +44,7 @@ This card gives the standing rules for leading a room.
 - Near the weekly reset, warn about leftover quota. Never burn a 5 h window on purpose; it is better when it is free.
 - An account share limits unattended calls (backlog, scheduled, started while the user is away), not the leader the user is watching. Going over it in a watched session is not an error: say so and carry on.
 - Free quota is information, not an order to spend. Spend it only on a planned item that agent does well.
+- Your own account is one more place to send work. Treat its quota like any agent's, and keep a small slice for your own turns, because delegating costs you tokens too (briefing, reading results, checking). If the other accounts are tight and yours is loose, call your own account instead of waiting. If they are about equal, prefer the others, so you can keep delegating for as long as possible inside one 5 h window without wasting any account.
 ## Handoff without private memory
 - Everything the next leader needs must be in the handoff file, the board, issues or code. Private memory does not travel.
 - Write `.roomia/deliverables/handoff-leader.md` when the user changes leader. The reader gets one pass and no memory of the talk, so use this shape, about 60 lines, details in pointed docs:
