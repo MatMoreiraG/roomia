@@ -155,7 +155,7 @@ impl Role {
     }
 
     /// What the role may do. The same for every room and agent.
-    fn capabilities(self) -> Capabilities {
+    pub(crate) fn capabilities(self) -> Capabilities {
         let viewer = self == Self::Viewer;
         Capabilities {
             rank: self as u32,

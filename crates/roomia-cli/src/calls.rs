@@ -664,7 +664,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                     requested,
                 )?);
             }
-            config.apply_role(role, cap)?;
+            config.apply_role(instance.adapter().name(), role, cap)?;
             Ok((model_warning, grant))
         };
         let (model_warning, grant) = match prepare() {

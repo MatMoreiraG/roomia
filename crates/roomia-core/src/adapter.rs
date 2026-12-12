@@ -441,14 +441,36 @@ impl Config {
             .map(|entry| entry.session.clone())
     }
 
-    pub fn apply_role(&mut self, role: &str, capabilities: &roles::Capabilities) -> Result<()> {
+    /// Whether `adapter` has an effort setting for `model`; without one, no default effort is injected.
+    pub fn takes_effort(adapter: &str, model: Option<&str>) -> bool {
+        let base = model.map(|model| model.split_once('#').map_or(model, |(base, _)| base));
+        match adapter {
+            "cursor" | "devin" => false,
+            "copilot" => !matches!(base, None | Some("auto")),
+            "opencode" => !matches!(
+                base,
+                None | Some(crate::adapters::opencode::DEFAULT_FREE_MODEL)
+            ),
+            _ => true,
+        }
+    }
+
+    pub fn apply_role(
+        &mut self,
+        adapter: &str,
+        role: &str,
+        capabilities: &roles::Capabilities,
+    ) -> Result<()> {
         anyhow::ensure!(
             self.effort
                 .is_none_or(|effort| effort <= capabilities.max_effort),
             "{role} role caps effort at {}",
             capabilities.max_effort.name()
         );
-        if self.effort.is_none() && capabilities.max_effort < Effort::Max {
+        if self.effort.is_none()
+            && capabilities.max_effort < Effort::Max
+            && Self::takes_effort(adapter, self.model.as_deref())
+        {
             self.effort = Some(capabilities.max_effort);
         }
         anyhow::ensure!(
@@ -831,7 +853,7 @@ fn run_call(
     if config.read_only {
         role.capabilities.restrict_to_read_only();
     }
-    config.apply_role(&role.name, &role.capabilities)?;
+    config.apply_role(adapter, &role.name, &role.capabilities)?;
     let Some(job) = jobs::current_id() else {
         return jobs
             .run_sync(
@@ -2510,6 +2532,60 @@ fn terminate(child: &mut Child) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn viewer_effort(
+        adapter: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> Result<Option<Effort>> {
+        let mut config = Config {
+            model: model.map(Into::into),
+            effort,
+            ..Config::default()
+        };
+        config.apply_role(adapter, "viewer", &roles::Role::Viewer.capabilities())?;
+        Ok(config.effort)
+    }
+
+    #[test]
+    fn an_opencode_viewer_call_without_effort_carries_none() -> Result<()> {
+        assert_eq!(viewer_effort("opencode", None, None)?, None);
+        let default = crate::adapters::opencode::DEFAULT_FREE_MODEL;
+        assert_eq!(viewer_effort("opencode", Some(default), None)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn claude_and_codex_viewer_calls_still_get_the_role_cap_effort() -> Result<()> {
+        for adapter in ["claude", "codex"] {
+            assert_eq!(
+                viewer_effort(adapter, None, None)?,
+                Some(Effort::Medium),
+                "{adapter}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_explicit_effort_on_opencode_keeps_its_behaviour() -> Result<()> {
+        assert_eq!(
+            viewer_effort("opencode", Some("example/model"), Some(Effort::Low))?,
+            Some(Effort::Low)
+        );
+        assert_eq!(
+            viewer_effort("opencode", Some("example/model"), None)?,
+            Some(Effort::Medium)
+        );
+        let error = viewer_effort("opencode", Some("example/model"), Some(Effort::High));
+        assert!(
+            error
+                .unwrap_err()
+                .to_string()
+                .contains("caps effort at medium")
+        );
+        Ok(())
+    }
 
     #[test]
     fn an_unapproved_job_at_the_ask_level_is_not_started() {
