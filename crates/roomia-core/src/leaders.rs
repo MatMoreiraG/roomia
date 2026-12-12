@@ -912,6 +912,16 @@ mod tests {
         child
     }
 
+    /// Owns a child and kills and reaps it on drop, so a panic or early return cleans up too.
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     fn sleeper_with_default_hup(run: &str, script: &str) -> std::process::Child {
         let mut command = Command::new("/bin/sh");
         command
@@ -1194,8 +1204,8 @@ mod tests {
     fn activity_sees_processor_use_and_a_fresh_transcript() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
-        let mut idle = marked_child(&run, "sleep", &["30"]);
-        let mut rec = record(dir.path(), idle.id(), &run);
+        let idle = ChildGuard(marked_child(&run, "sleep", &["30"]));
+        let mut rec = record(dir.path(), idle.0.id(), &run);
         assert!(matches!(
             activity(&rec, Duration::from_millis(300)),
             Activity::Idle(_)
@@ -1207,16 +1217,34 @@ mod tests {
             activity(&rec, Duration::from_millis(10)),
             Activity::Busy(text) if text.contains("conversation file")
         ));
-        idle.kill().unwrap();
-        idle.wait().unwrap();
+        drop(idle);
 
         let busy_run = new_run_id();
-        let mut busy = marked_child(&busy_run, "/bin/sh", &["-c", "while :; do :; done"]);
-        let rec = record(dir.path(), busy.id(), &busy_run);
+        // Ends on its own after about 20 seconds, so a killed test leaves nothing behind for long.
+        let busy = ChildGuard(marked_child(
+            &busy_run,
+            "/bin/sh",
+            &["-c", "while [ $SECONDS -lt 20 ]; do :; done"],
+        ));
+        let rec = record(dir.path(), busy.0.id(), &busy_run);
         let seen = activity(&rec, Duration::from_secs(1));
-        busy.kill().unwrap();
-        busy.wait().unwrap();
+        drop(busy);
         assert!(matches!(seen, Activity::Busy(_)), "{seen:?}");
+    }
+
+    #[test]
+    fn the_child_guard_kills_and_reaps_its_child_on_drop() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let path = format!("/proc/{}", child.id());
+        let guard = ChildGuard(child);
+        assert!(Path::new(&path).exists());
+        drop(guard);
+        assert!(wait_until(Duration::from_secs(2), || !Path::new(&path).exists()));
     }
 
     #[test]
