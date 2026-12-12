@@ -333,6 +333,14 @@ What enforces this, and how strongly:
 
 `[sandbox] home` in `room.toml` is `hide-secrets` (default; hides SSH, GPG, cloud and CLI credential folders), `private` or `real`. `backlog add` approves the exact task text, and a task edited by hand must be approved again. This is a guard against mistakes and prompt injection from a model. It is not a security boundary against a hostile program running as you.
 
+## Your logins
+
+roomia never reads or copies the login of your agents. It drives each tool through its official CLI, signed in with your own account, and does not call model APIs.
+
+Each CLI keeps its own token where it always did, in your home folder. That is the CLI's choice and roomia cannot change it. What roomia stores is only the path of each account's config folder (`config_dir` in `routing.toml`), so it can start the right CLI on the right account. It passes that folder to the child process and never opens the credential files inside.
+
+For the agents roomia calls, `[sandbox] home` in `room.toml` is `hide-secrets` by default: SSH, GPG, cloud and CLI credential folders are hidden from the job. See "Safety" for what the sandbox does and does not protect against.
+
 ## More than one account
 
 If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, asks how to sign in and registers the name. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
