@@ -181,7 +181,7 @@ pub struct MergeOutcome {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
     pub tests: Vec<TestSummary>,
-    /// Cargo totals over every command, when cargo ran.
+    /// Test totals over every command whose runner's output roomia reads (`test_output`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counts: Option<String>,
     /// A failing command passed on its retry (possible flaky or order-dependent test).
@@ -1052,12 +1052,11 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         let tested = match (&candidate, &step.pending.checked) {
             (Candidate::FastForward(sha), Some(checked)) if *sha == step.pending.head => {
                 if checked.run.commands.is_empty()
-                    && worktree
-                        .sealed_paths(sha)?
-                        .iter()
-                        .any(|path| path.extension().is_some_and(|extension| extension == "rs"))
+                    && let Some(languages) = untested_languages(&worktree.sealed_paths(sha)?)
                 {
-                    Tested::Unverified("the check gate ran no tests for the Rust changes".into())
+                    Tested::Unverified(format!(
+                        "the check gate ran no tests for the {languages} changes"
+                    ))
                 } else {
                     step.log.line(format!(
                         "the check gate passed on {sha} in the job checkout; not running the tests again"
@@ -1261,6 +1260,52 @@ fn state_name(state: TestState) -> &'static str {
         TestState::TimedOut => "timed_out",
         TestState::Unverified => "unverified",
     }
+}
+
+/// Source file extensions and their language, for the fast path's rule that changed code needs
+/// a test run. A stopgap until the language spec loader gives the list.
+const SOURCE_LANGUAGES: &[(&str, &str)] = &[
+    ("rs", "Rust"),
+    ("py", "Python"),
+    ("go", "Go"),
+    ("js", "JavaScript"),
+    ("jsx", "JavaScript"),
+    ("mjs", "JavaScript"),
+    ("cjs", "JavaScript"),
+    ("ts", "TypeScript"),
+    ("tsx", "TypeScript"),
+    ("java", "Java"),
+    ("kt", "Kotlin"),
+    ("c", "C"),
+    ("h", "C"),
+    ("cc", "C++"),
+    ("cpp", "C++"),
+    ("cxx", "C++"),
+    ("hpp", "C++"),
+    ("cs", "C#"),
+];
+
+/// The languages of the source files among `paths`, for "the check gate ran no tests for the
+/// ... changes"; `None` when no source file changed. Any Rust file gives exactly "Rust", the
+/// message this rule had when it knew only Rust.
+fn untested_languages(paths: &[PathBuf]) -> Option<String> {
+    let mut languages: Vec<&str> = Vec::new();
+    for path in paths {
+        let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+            continue;
+        };
+        if let Some((_, language)) = SOURCE_LANGUAGES
+            .iter()
+            .find(|(known, _)| *known == extension)
+            && !languages.contains(language)
+        {
+            languages.push(language);
+        }
+    }
+    if languages.contains(&"Rust") {
+        return Some("Rust".into());
+    }
+    (!languages.is_empty()).then(|| languages.join(", "))
 }
 
 fn describe(candidate: &Candidate) -> String {
@@ -2500,6 +2545,64 @@ mod tests {
             "{reason}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn any_source_change_without_check_commands_lands_unverified() -> Result<()> {
+        let fx = Fixture::new()?;
+        let no_commands = || PassedCheck {
+            run: TestOutcome {
+                state: TestState::Passed,
+                ..TestOutcome::unverified("no test commands ran")
+            },
+            sandboxed: false,
+        };
+        let pending = fx.pending("py", "calc.py", "def div(a, b):\n    return a / b\n")?;
+        let outcome = fx.process("py", pending.checked(Some(no_commands())));
+        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+        assert!(!outcome.gate_passed);
+        let reason = outcome.reason.as_deref().unwrap();
+        assert!(
+            reason.contains("the check gate ran no tests for the Python changes"),
+            "{reason}"
+        );
+
+        // A file of no known language keeps the gate's pass.
+        let pending = fx.pending("notes", "notes.md", "# Notes\n")?;
+        let outcome = fx.process("notes", pending.checked(Some(no_commands())));
+        assert!(outcome.gate_passed, "{outcome:?}");
+        assert!(
+            !outcome
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ran no tests"),
+            "{outcome:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn untested_languages_names_the_changed_source() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(untested_languages(&paths(&["README.md", "Makefile"])), None);
+        assert_eq!(
+            untested_languages(&paths(&["src/lib.rs"])).as_deref(),
+            Some("Rust")
+        );
+        // Rust keeps its exact message whatever else changed.
+        assert_eq!(
+            untested_languages(&paths(&["app.py", "src/lib.rs"])).as_deref(),
+            Some("Rust")
+        );
+        assert_eq!(
+            untested_languages(&paths(&["web/app.ts", "web/util.ts", "cmd/main.go"])).as_deref(),
+            Some("TypeScript, Go")
+        );
+        assert_eq!(
+            untested_languages(&paths(&["src/Calc.java", "native/calc.cpp", "Calc.cs"])).as_deref(),
+            Some("Java, C++, C#")
+        );
     }
 
     #[test]

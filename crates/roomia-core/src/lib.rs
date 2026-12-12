@@ -41,6 +41,7 @@ pub mod share_watch;
 pub mod spend;
 mod state;
 pub mod statusline;
+pub mod test_output;
 pub mod test_runner;
 pub mod trust;
 pub mod vault;
