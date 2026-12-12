@@ -277,13 +277,27 @@ impl ProjectTab {
         self.scroll = place.scroll.min(last);
     }
 
-    /// Goes into `dir` (a click, Enter, a breadcrumb part). The place left is kept for Back, and
-    /// Forward is cleared, as a browser does.
+    /// Goes into `dir` (Enter, a breadcrumb part), closing an open file. The place left is kept
+    /// for Back, and Forward is cleared, as a browser does.
     pub fn open_dir(&mut self, dir: &str, index: &PathIndex) {
         if dir == self.dir && self.file.is_none() {
             return;
         }
         self.close_file_state();
+        self.enter_dir(dir, index);
+    }
+
+    /// A folder row clicked in the listing: the listing goes into `dir` and an open file stays
+    /// open beside it. History works as in [`Self::open_dir`].
+    pub fn browse_dir(&mut self, dir: &str, index: &PathIndex) {
+        if self.file.is_none() {
+            self.open_dir(dir, index);
+        } else if dir != self.dir {
+            self.enter_dir(dir, index);
+        }
+    }
+
+    fn enter_dir(&mut self, dir: &str, index: &PathIndex) {
         let place = self.here();
         self.back.push(place);
         self.forward.clear();
@@ -363,8 +377,12 @@ impl ProjectTab {
 
     // ---- the open file ----
 
-    /// A file was read and classified. Folder scroll and selection stay as they are.
+    /// A file was read and classified. Folder scroll stays; the selection moves to the file's row
+    /// when the listing shows it, so closing the file lands on it.
     pub fn show_file(&mut self, file: OpenFile) {
+        if let Some(row) = self.rows.iter().position(|row| row.path == file.path()) {
+            self.selected = row;
+        }
         self.bump_blame();
         self.removed = false;
         self.cursor = 1;
@@ -745,6 +763,28 @@ mod tests {
         tab.back(&idx);
         assert!(tab.file().is_none());
         assert_eq!(tab.selected(), 2);
+    }
+
+    #[test]
+    fn folder_clicks_beside_an_open_file_keep_it_open() {
+        let idx = index();
+        let mut tab = ProjectTab::new(true);
+        tab.refresh(&idx);
+        // A clicked file becomes the selected row.
+        tab.show_file(text("z.txt", 10));
+        assert_eq!(tab.selected(), 2);
+        tab.browse_dir("src", &idx);
+        assert_eq!(tab.dir(), "src");
+        assert_eq!(tab.file().map(OpenFile::path), Some("z.txt"));
+        // Esc closes the file and leaves the listing where it is.
+        tab.key(Key::Esc, &idx);
+        assert!(tab.file().is_none());
+        assert_eq!(tab.dir(), "src");
+        assert_eq!(tab.back(&idx), Action::Redraw);
+        assert_eq!((tab.dir(), tab.selected()), ("", 2));
+        // Without a file it is a plain open_dir.
+        tab.browse_dir("src", &idx);
+        assert_eq!(tab.dir(), "src");
     }
 
     #[test]
