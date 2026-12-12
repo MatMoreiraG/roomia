@@ -204,10 +204,14 @@ pub struct Ranked {
     pub model: Option<String>,
     /// The most tasks of one stage it should take (`chairs` in routing.toml).
     pub chairs: Option<usize>,
+    /// Set when the ranking marks the agent as limited or out of its share, with what is
+    /// wrong ("5-hour window full"). Such an agent only gets a task when no other agent can.
+    pub quota_note: Option<String>,
 }
 
 /// For each group, the index in `ranked` of its agent: within a stage, the ranked agent with the
-/// fewest tasks so far, agents at their chairs cap last, then by rank.
+/// fewest tasks so far, agents at their chairs cap last, agents the ranking marks as limited
+/// or out of share after those, then by rank.
 pub fn assign(groups: &[Group], ranked: &[Ranked]) -> Vec<Option<usize>> {
     let mut counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     groups
@@ -216,7 +220,7 @@ pub fn assign(groups: &[Group], ranked: &[Ranked]) -> Vec<Option<usize>> {
             let pick = (0..ranked.len()).min_by_key(|&rank| {
                 let count = counts.get(&(group.stage, rank)).copied().unwrap_or(0);
                 let full = ranked[rank].chairs.is_some_and(|chairs| count >= chairs);
-                (full, count, rank)
+                (ranked[rank].quota_note.is_some(), full, count, rank)
             })?;
             *counts.entry((group.stage, pick)).or_default() += 1;
             Some(pick)
@@ -478,6 +482,17 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
     let picks = assign(&groups, &ranked);
     let mut budget = SIZE_BUDGET;
     let room_tokens = crate::action_cost::median_job_tokens(inputs.costs, None);
+    for (index, pick) in picks.iter().enumerate() {
+        if let Some(candidate) = pick.map(|rank| &ranked[rank])
+            && let Some(note) = &candidate.quota_note
+        {
+            warnings.push(format!(
+                "task {} went to {} on low quota ({note}); no agent with room was left",
+                index + 1,
+                candidate.agent
+            ));
+        }
+    }
     let tasks = groups
         .iter()
         .zip(picks)
@@ -509,6 +524,9 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
                         reason.push_str(", your own account, ranked last");
                     } else if rank > 0 {
                         reason.push_str(", spread over the accounts for this stage");
+                    }
+                    if let Some(note) = &candidate.quota_note {
+                        reason.push_str(&format!(", low quota: {note}"));
                     }
                     reason
                 }
@@ -777,6 +795,7 @@ mod tests {
                 agent: (*name).into(),
                 model: None,
                 chairs: None,
+                quota_note: None,
             })
             .collect()
     }
@@ -870,6 +889,45 @@ mod tests {
         let picks = assign(&split(areas(&["a", "b", "c", "d"]), 8), &capped);
         assert_eq!(picks, [Some(0), Some(1), Some(0), Some(0)]);
         assert_eq!(assign(&groups, &[]), [None, None, None, None]);
+    }
+
+    #[test]
+    fn limited_agents_get_no_task_while_another_agent_is_free() {
+        let mut list = ranked(&["codex", "opencode"]);
+        list[0].quota_note = Some("5-hour window full".into());
+        let picks = assign(&split(areas(&["a", "b", "c"]), 8), &list);
+        assert_eq!(picks, [Some(1), Some(1), Some(1)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<String> = ["a", "b", "c"].map(str::to_owned).into();
+        let plan = propose(inputs(dir.path(), &paths, list)).unwrap();
+        assert!(
+            plan.tasks
+                .iter()
+                .all(|task| task.agent.as_deref() == Some("opencode"))
+        );
+    }
+
+    #[test]
+    fn all_limited_still_plans_and_each_task_names_the_quota() {
+        let mut list = ranked(&["codex", "opencode"]);
+        list[0].quota_note = Some("5-hour window full".into());
+        list[1].quota_note = Some("weekly share used up".into());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<String> = ["a", "b"].map(str::to_owned).into();
+        let plan = propose(inputs(dir.path(), &paths, list)).unwrap();
+        assert_eq!(plan.tasks.len(), 2);
+        for task in &plan.tasks {
+            assert!(task.agent.is_some());
+            assert!(
+                task.reason.contains("low quota")
+                    && (task.reason.contains("5-hour window full")
+                        || task.reason.contains("weekly share used up")),
+                "{}",
+                task.reason
+            );
+        }
+        assert!(plan.warnings.iter().any(|w| w.contains("low quota")));
     }
 
     #[test]

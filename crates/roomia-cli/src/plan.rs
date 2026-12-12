@@ -7,12 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use roomia_core::{
+    adapters::{devin::QuotaRefused, opencode::FreeLimit},
     call_policy::RoomPolicy,
     jobs::{Jobs, statusline_jobs},
     names::Names,
     plan::{self, Inputs, MAX_TASKS, Plan, Ranked, State, TaskRef},
     room::Room,
-    route::{Settings, Tier},
+    route::{Candidate, Settings, Tier},
 };
 use serde_json::{Value, json};
 
@@ -28,6 +29,22 @@ pub struct Request<'a> {
     pub max_tasks: Option<usize>,
     /// The leader's client (MCP `clientInfo.name`), to find its own account.
     pub client: Option<&'a str>,
+}
+
+/// What is wrong with a ranked agent's quota, if anything: no points left in the short window,
+/// or its weekly share used up.
+fn quota_note(candidate: &Candidate) -> Option<String> {
+    if candidate
+        .five_hour
+        .as_ref()
+        .is_some_and(|window| window.points_left <= 0.0)
+    {
+        return Some("5-hour window full".into());
+    }
+    candidate
+        .headroom_per_day
+        .is_some_and(|daily| daily <= 0.0)
+        .then(|| "weekly share used up".into())
 }
 
 /// Build and save a plan. Routing runs once on the goal: quota, cost and fit are the same for
@@ -47,6 +64,7 @@ pub fn propose(room: &Room, request: Request) -> Result<Plan> {
                 .into_iter()
                 .map(|candidate| Ranked {
                     chairs: settings.chairs(&candidate.agent),
+                    quota_note: quota_note(&candidate),
                     agent: candidate.agent,
                     model: candidate.model,
                 })
@@ -226,7 +244,12 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
                 started.push(line);
             }
             Err(error) => {
-                let error: String = format!("{error:#}").chars().take(600).collect();
+                // `calls::call` rechecks the quota at dispatch; a limit hands the task back.
+                let limited = error.is::<FreeLimit>() || error.is::<QuotaRefused>();
+                let mut error: String = format!("{error:#}").chars().take(600).collect();
+                if limited {
+                    error = format!("{agent} is limited, task not started: {error}");
+                }
                 dispatch_errors.push((task.n, error.clone()));
                 refused.push(json!({"n": task.n, "agent": agent, "error": error}));
             }
