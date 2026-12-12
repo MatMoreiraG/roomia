@@ -1,7 +1,6 @@
 //! `roomia profile list/show/set/diff/reset`, `roomia setup`, `roomia init [NAME]` and the check
-//! that runs before a room comes up. The profile format and the configuration readers live in
-//! `roomia_core::profile`; this module adds what needs the user's accounts (resolving the
-//! accounts a profile names, checking that its agents are installed) and the terminal.
+//! that runs before a room comes up. The profile format, configuration readers and agent
+//! checks live in `roomia_core::profile`.
 
 use std::{
     io::{BufRead, Write},
@@ -21,61 +20,6 @@ use roomia_core::{
     room::Room,
     route::Settings,
 };
-
-/// One line per agent of `profile` that cannot run here. With `readonly`, the login of Cursor and
-/// Devin is probed every time and nothing is written (`profile check`); otherwise the answer may
-/// come from, and go to, the agent status cache.
-fn missing_agents(
-    profile: &Profile,
-    room: &Path,
-    workspace: &Path,
-    settings: &Settings,
-    readonly: bool,
-) -> Vec<String> {
-    let Some(agents) = &profile.agents else {
-        return Vec::new();
-    };
-    let name = &profile.name;
-    agents
-        .iter()
-        .filter_map(|agent| {
-            let instance = match Instance::resolve_at(room, settings, agent) {
-                Ok(instance) => instance,
-                Err(error) => {
-                    return Some(format!("profile {name} names agent {agent}: {error:#}"));
-                }
-            };
-            let logged_out = if readonly {
-                instance.logged_out_readonly(workspace)
-            } else {
-                instance.logged_out(workspace)
-            };
-            if logged_out {
-                return Some(format!(
-                    "profile {name} names agent {agent}, which is not logged in: `agent status` \
-                     failed. Log in with `agent login`, or remove {agent} from the profile's agents"
-                ));
-            }
-            let installed = if readonly {
-                instance.commands_found(workspace)
-            } else {
-                instance.installed_in(workspace)
-            };
-            (!installed).then(|| {
-                let commands = instance
-                    .commands()
-                    .iter()
-                    .map(|command| format!("`{}`", command.to_string_lossy()))
-                    .collect::<Vec<_>>()
-                    .join(" and ");
-                format!(
-                    "profile {name} names agent {agent}, which is not installed: {commands} not \
-                     found on PATH. Install it, or remove {agent} from the profile's agents"
-                )
-            })
-        })
-        .collect()
-}
 
 fn refuse(what: String, problems: &[String]) -> Result<()> {
     if problems.is_empty() {
@@ -98,13 +42,7 @@ pub fn ensure_room_valid(room: &Room) -> Result<()> {
         settings,
     } = profile::check(room);
     if let (Some(profile), Some(settings)) = (&profile, &settings) {
-        problems.extend(missing_agents(
-            profile,
-            room.path(),
-            &room.workspace(),
-            settings,
-            false,
-        ));
+        problems.extend(profile.missing_agents(room.path(), &room.workspace(), settings, false));
     }
     refuse(
         format!(
@@ -451,7 +389,7 @@ pub fn render_for_init(name: &str, room: &Path, workspace: &Path) -> Result<Rend
     let settings = Settings::parse_at(&rendered.routing, room).with_context(nothing)?;
     refuse(
         format!("profile {name} cannot make a room here ({did})"),
-        &missing_agents(&profile, room, workspace, &settings, false),
+        &profile.missing_agents(room, workspace, &settings, false),
     )?;
     Ok(rendered)
 }
@@ -554,7 +492,7 @@ pub fn check(name: &str, base: &Path) -> Result<()> {
                 .and_then(|rendered| Settings::parse_at(&rendered.routing, base))
             {
                 Ok(settings) => {
-                    problems.extend(missing_agents(profile, base, base, &settings, true));
+                    problems.extend(profile.missing_agents(base, base, &settings, true));
                 }
                 Err(error) => problems.push(format!("{error:#}")),
             }

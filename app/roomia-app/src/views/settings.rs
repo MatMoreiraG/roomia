@@ -555,7 +555,8 @@ impl SettingsWindow {
                 .background_executor()
                 .spawn(async move {
                     let ran = job.run(&room, seen, current.as_deref());
-                    (ran, RoomPage::read(&room, true))
+                    let read = RoomPage::read(&room, ran.is_ok());
+                    (ran, read)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -1645,31 +1646,38 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// The profile dropdown's list. Picking another profile opens the switch dialog.
+    /// The profile dropdown's list, including the reason each invalid profile cannot be used.
     fn profile_menu(&self, page: &RoomPage, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
         self.menu_card("room-profile-menu")
-            .children(page.profiles.iter().enumerate().map(|(index, name)| {
-                let chosen = page.profile.as_ref() == Some(name);
-                let picked = name.clone();
+            .children(page.profiles.iter().enumerate().map(|(index, profile)| {
+                let chosen = profile.valid && page.profile.as_ref() == Some(&profile.name);
+                let name = if profile.valid {
+                    profile.name.clone()
+                } else {
+                    format!("{} (invalid)", profile.name)
+                };
+                let picked = profile.clone();
                 let id = ElementId::NamedInteger("room-profile".into(), index as u64);
                 div()
                     .id(id)
+                    .flex_none()
                     .px(px(s.pad))
                     .py(px(s.tiny))
                     .text_size(px(s.text_label))
                     .cursor_pointer()
                     .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
+                    .when(!profile.valid, |el| el.text_color(hsla(c.muted)))
                     .hover(|style| style.bg(hsla(c.hover)))
-                    .child(name.clone())
+                    .child(div().child(name))
+                    .when_some(profile.reason.clone(), |el, reason| {
+                        el.child(div().text_size(px(s.text_small)).child(reason))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.view.pick_profile(&picked, chosen);
                         this.close_dropdown(cx);
-                        if !chosen {
-                            this.view.switch_to = Some(picked.clone());
-                            cx.notify();
-                        }
                     }))
             }))
             .into_any_element()
