@@ -33,6 +33,7 @@ mod choices;
 mod cost;
 mod handoff;
 mod instances;
+mod languages;
 mod lead;
 mod lesson_log;
 mod manual;
@@ -369,6 +370,12 @@ enum Action {
     Tests {
         #[command(subcommand)]
         action: TestsAction,
+    },
+    /// List the language files roomia reads (built in, your config folder, this room), where
+    /// each came from and any file that was skipped and why. See docs/languages.md.
+    Languages {
+        #[command(subcommand)]
+        action: Option<LanguagesAction>,
     },
     /// Run the room's check ([tests] commands for the changed paths) and print a short digest
     /// of the failures. Exits 1 when it fails and 2 when it could not run.

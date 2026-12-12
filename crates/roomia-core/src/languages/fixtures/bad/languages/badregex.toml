@@ -1,0 +1,4 @@
+# Bad: the outline pattern does not compile (unclosed group).
+name = "Bad regex"
+extensions = ["brx"]
+outline_patterns = ['''^def\s+(?<name>\w+''']

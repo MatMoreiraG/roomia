@@ -1,0 +1,38 @@
+# TypeScript. Built into roomia, and the example docs/languages.md follows.
+#
+# Plain JavaScript (.js, .mjs, .cjs, .jsx) is left to its own file, javascript.toml, so files
+# keep the `javascript` label they had before language files existed.
+
+name = "TypeScript"
+module_label = "package"
+extensions = ["ts", "tsx", "mts", "cts"]
+ignore_dirs = ["node_modules", "dist", "coverage", ".next"]
+entry_points = ["package.json", "tsconfig.json"]
+module_roots = ["src"]
+
+# One line at a time. Each pattern names the imported path `path`.
+import_patterns = [
+  # import x from './a'; import { a, b } from './a'; import type { T } from './a'
+  '''^\s*import\s+(?:type\s+)?[^'"]*?\s+from\s+['"](?<path>[^'"]+)['"]''',
+  # import './side-effect'
+  '''^\s*import\s+['"](?<path>[^'"]+)['"]''',
+  # export * from './a'; export { a } from './a'
+  '''^\s*export\s+(?:type\s+)?(?:\*|\{[^}]*\})(?:\s+as\s+\w+)?\s+from\s+['"](?<path>[^'"]+)['"]''',
+  # the last line of an import or export spread over several lines: } from './a'
+  '''^\s*\}\s*from\s+['"](?<path>[^'"]+)['"]''',
+  # require('./a') and import('./a')
+  '''\b(?:require|import)\(\s*['"](?<path>[^'"]+)['"]\s*\)''',
+]
+
+doc_comments = ["/** */", "//"]
+
+# Top-level declarations only (no leading spaces), so class members stay out of the outline.
+# `vis` marks exported items: only those go to the file's Defines list.
+outline_patterns = [
+  '''^(?<vis>export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?<kind>function)\*?\s+(?<name>[A-Za-z_$][\w$]*)''',
+  '''^(?<vis>export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?<kind>class|interface|enum|type|namespace)\s+(?<name>[A-Za-z_$][\w$]*)''',
+  '''^(?<vis>export\s+)(?:declare\s+)?(?<kind>const|let)\s+(?<name>[A-Za-z_$][\w$]*)''',
+]
+
+test_markers = ["package.json"]
+test_command = "npm test"

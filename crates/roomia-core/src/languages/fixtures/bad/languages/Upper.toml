@@ -1,0 +1,3 @@
+# Bad: the file name is the language id and must be lowercase.
+name = "Upper"
+extensions = ["up"]

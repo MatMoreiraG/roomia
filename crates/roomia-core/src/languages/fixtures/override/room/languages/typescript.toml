@@ -1,0 +1,12 @@
+# A room file that replaces the built-in typescript spec and also claims plain JavaScript.
+name = "TypeScript and JavaScript"
+module_label = "workspace"
+extensions = ["ts", "tsx", "js", "mjs"]
+ignore_dirs = ["node_modules"]
+entry_points = ["package.json"]
+module_roots = ["src"]
+import_patterns = ['''from\s+['"](?<path>[^'"]+)['"]''']
+doc_comments = ["/** */"]
+outline_patterns = ['''^export\s+(?<kind>function|class)\s+(?<name>\w+)''']
+test_markers = ["package.json"]
+test_command = "pnpm test"

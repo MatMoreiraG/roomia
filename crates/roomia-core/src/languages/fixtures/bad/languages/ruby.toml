@@ -1,0 +1,4 @@
+# Bad: `extension` (line 4) is not a field; the field is `extensions`.
+name = "Ruby"
+extensions = ["rb"]
+extension = "rb"

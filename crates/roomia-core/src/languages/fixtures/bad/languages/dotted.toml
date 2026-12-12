@@ -1,0 +1,3 @@
+# Bad: extensions are written without the dot.
+name = "Dotted"
+extensions = [".dot"]
