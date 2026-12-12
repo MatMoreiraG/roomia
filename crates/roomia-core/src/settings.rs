@@ -419,6 +419,17 @@ pub struct Field {
     pub kind: Kind,
     pub applies: Applies,
     pub help: &'static str,
+    /// Not shown in the Settings window by default: the row appears once the key is present in
+    /// the file, and from then on edits like any other. See [`Field::shown_in`].
+    pub advanced: bool,
+}
+
+impl Field {
+    /// Whether the Settings window lists this setting for `file`: every default setting, and an
+    /// advanced one once the file has its key (a `false` or an empty text counts as present).
+    pub fn shown_in(&self, file: Option<&SettingsFile>) -> bool {
+        !self.advanced || file.is_some_and(|file| file.explicit(self.key).is_some())
+    }
 }
 
 const fn number(min: u64, max: u64, unit: &'static str) -> Kind {
@@ -433,6 +444,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "Choose a TOML file from the themes folder in the Roomia config folder.",
+        advanced: false,
     },
     Field {
         key: "startup.room",
@@ -440,6 +452,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Restart,
         help: "Choose what the app selects when it opens: `none` opens without a room, `last` restores the room selected when it last closed, or enter an absolute room-folder path. The default is `none`; `--room` takes precedence.",
+        advanced: false,
     },
     Field {
         key: "startup.tab",
@@ -447,6 +460,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["leader", "jobs", "memory"]),
         applies: Applies::Live,
         help: "Choose which tab opens with a room: `leader` for its leader controls, `jobs` for its job list, or `memory` for its saved memory. The default is `leader`; choose another value if you usually start on a different tab.",
+        advanced: false,
     },
     Field {
         key: "roomia_binary",
@@ -454,6 +468,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "Choose which `roomia` program the app runs to start leaders, refresh quota, and cancel jobs. Leave it empty (the default) to search beside the app and then in `PATH`; `--roomia` takes precedence.",
+        advanced: true,
     },
     Field {
         key: "sidebar.show_temporary",
@@ -461,6 +476,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "Turn this on to include rooms marked for temporary use, such as a room created with `roomia init --temporary`, in the sidebar; turn it off to hide them. It is off by default.",
+        advanced: false,
     },
     Field {
         key: "sidebar.show_missing",
@@ -468,6 +484,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "Turn this on to keep rooms in the sidebar after their folder is gone; turn it off to hide those entries. It is off by default, and the sidebar's Show/Hide link can still change this for the current session.",
+        advanced: false,
     },
     Field {
         key: "poll.registry_ms",
@@ -475,6 +492,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(500, 600_000, "ms"),
         applies: Applies::Live,
         help: "Sets how often the app checks the room list and updates the sidebar. Shorter intervals show newly added or changed rooms sooner but trigger more frequent checks; the default is `3000` ms.",
+        advanced: true,
     },
     Field {
         key: "poll.room_ms",
@@ -482,6 +500,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(200, 600_000, "ms"),
         applies: Applies::Live,
         help: "Sets how often the app refreshes the selected room's details and leader status. Shorter intervals show changes sooner but make the app reread the room more often; the default is `1000` ms.",
+        advanced: true,
     },
     Field {
         key: "switch.timeout_s",
@@ -489,6 +508,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(1, u64::MAX, "s"),
         applies: Applies::Live,
         help: "Sets how long the app waits for the current leader to pass control to the new one before showing that the change has not completed. Increase it if this usually takes longer; the default is `600` seconds.",
+        advanced: true,
     },
     Field {
         key: "poll.files_ms",
@@ -496,6 +516,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(200, 600_000, "ms"),
         applies: Applies::Live,
         help: "Sets how often the app checks the settings and theme files for edits made outside the app; the Room page also uses this interval to notice file changes. Shorter intervals show edits sooner but check more often; the default is `1000` ms.",
+        advanced: true,
     },
     Field {
         key: "poll.jobs_ms",
@@ -503,6 +524,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(500, 600_000, "ms"),
         applies: Applies::Live,
         help: "Sets how often the app refreshes the selected room's job list while the Jobs tab is open. Shorter intervals show job updates sooner but read the list more often; the default is `2000` ms.",
+        advanced: true,
     },
     Field {
         key: "poll.memory_ms",
@@ -510,6 +532,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(500, 600_000, "ms"),
         applies: Applies::Live,
         help: "Sets how often the app refreshes the selected room's memory while the Memory tab is open. Shorter intervals show changes sooner but read the memory more often; the default is `2000` ms.",
+        advanced: true,
     },
     Field {
         key: "poll.activity_ms",
@@ -517,6 +540,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(100, 10_000, "ms"),
         applies: Applies::Live,
         help: "When resuming a room with another running leader, this sets how long the app samples it to judge activity before asking. A longer sample is steadier but waits longer; the default is `800` ms.",
+        advanced: true,
     },
     Field {
         key: "quota.refresh_timeout_s",
@@ -524,6 +548,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(5, 600, "s"),
         applies: Applies::Live,
         help: "Limits how long Refresh waits for a quota update before showing it as failed. Increase it for slow connections or leave it at the default of `60` seconds.",
+        advanced: true,
     },
     Field {
         key: "quota.error_visible_s",
@@ -531,6 +556,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(1, 120, "s"),
         applies: Applies::Live,
         help: "Controls how long a failed quota refresh stays visible. Increase it if the message disappears too quickly; the default is `6` seconds.",
+        advanced: true,
     },
     Field {
         key: "quota.near_cap_points",
@@ -538,6 +564,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(0, 50, "points"),
         applies: Applies::Live,
         help: "Percentage points below an account's cap.",
+        advanced: false,
     },
     Field {
         key: "jobs.cancel_error_visible_s",
@@ -545,6 +572,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(1, 120, "s"),
         applies: Applies::Live,
         help: "Controls how long a failed job cancellation stays visible. Increase it if the message disappears too quickly; the default is `8` seconds.",
+        advanced: true,
     },
     Field {
         key: "jobs.cancel_timeout_s",
@@ -552,6 +580,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(5, 600, "s"),
         applies: Applies::Live,
         help: "Limits how long Cancel waits for a job cancellation before reporting a timeout. Increase it for slow systems or leave it at the default of `30` seconds.",
+        advanced: true,
     },
     Field {
         key: "jobs.reply_preview_kib",
@@ -559,6 +588,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(16, 16_384, "KiB"),
         applies: Applies::Live,
         help: "Sets the maximum amount of a finished job's reply shown in the Jobs panel. A larger value shows more text but can take more memory; the default is `256` KiB.",
+        advanced: true,
     },
     Field {
         key: "jobs.progress_bytes",
@@ -566,6 +596,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(256, 65_536, "bytes"),
         applies: Applies::Live,
         help: "Sets how much of the end of a running job's log is read for its progress line. Larger values show more context but read more data; the default is `2048` bytes.",
+        advanced: true,
     },
     Field {
         key: "close.confirm_running",
@@ -573,6 +604,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "When on, closing with running jobs asks what to do instead of closing immediately. Turn it off only if you prefer to leave jobs running without a prompt; the default is `true`.",
+        advanced: false,
     },
     Field {
         key: "close.cancel_wait_s",
@@ -580,6 +612,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(1, 120, "s"),
         applies: Applies::Live,
         help: "When closing jobs from the close dialog, this is how long the app waits for cancellation before closing the window anyway. Increase it for slow cancellations; the default is `10` seconds.",
+        advanced: true,
     },
     Field {
         key: "leader.end_grace_ms",
@@ -587,6 +620,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(0, 10_000, "ms"),
         applies: Applies::Live,
         help: "When closing the window, this sets how long running leaders get to stop before the app ends them. Increase it for slow shutdowns or leave it at the default of `1500` ms.",
+        advanced: true,
     },
     Field {
         key: "terminal.quit_grace_ms",
@@ -594,6 +628,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(0, 10_000, "ms"),
         applies: Applies::Live,
         help: "When quitting outside the normal window-close flow, this sets how long running leaders get to stop before the app ends them. Increase it for slower shutdowns or use the default of `500` ms.",
+        advanced: true,
     },
     Field {
         key: "render.gpu",
@@ -601,6 +636,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["integrated", "discrete", "auto"]),
         applies: Applies::Restart,
         help: "Use `integrated` to prefer the lower-power card, `discrete` for the dedicated card, or `auto` to let the renderer choose. The default is `integrated`, which can avoid waking a suspended card.",
+        advanced: false,
     },
     Field {
         key: "editor.command",
@@ -608,6 +644,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "The command that opens a changed file from the Jobs tab and the merge queue, for example `code -g {file}:{line}`. It is split into arguments without a shell, so `;` and `&` are plain characters; use quotes around an argument with spaces. `{file}` is the full path, and `{line}` and `{col}` are replaced with the position (1 when unknown); a command without `{line}` gets nothing appended. Leave it empty (the default) to use the system's default app for the file.",
+        advanced: false,
     },
     Field {
         key: "profile.default",
@@ -615,6 +652,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "Choose the profile used by `roomia init` when no profile name is given. The default is `standard`; change it if new rooms should normally start with another profile.",
+        advanced: false,
     },
     Field {
         key: "posture.mode",
@@ -622,6 +660,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["auto", "conserve", "balanced", "spend"]),
         applies: Applies::Live,
         help: "Use `auto` to calculate the stance from quota readings, or force `conserve`, `balanced`, or `spend` to keep the briefing on that stance. The default is `auto`.",
+        advanced: false,
     },
     Field {
         key: "posture.leader",
@@ -629,6 +668,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "Set an account name when automatic detection chooses the wrong leader. Leave it empty for automatic detection; the default is empty.",
+        advanced: false,
     },
     Field {
         key: "posture.stale_minutes",
@@ -636,6 +676,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(0, 43_200, "min"),
         applies: Applies::Live,
         help: "A leader quota reading older than this is stale, which changes the posture briefing to unknown until a fresh reading arrives. The default is `30`; lower it for stricter freshness or raise it to keep older readings longer.",
+        advanced: true,
     },
     Field {
         key: "posture.remind_minutes",
@@ -643,6 +684,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(0, 43_200, "min"),
         applies: Applies::Live,
         help: "Repeat the posture reminder after this many minutes. The default is `30`; set it to `0` to repeat only when the stance changes.",
+        advanced: true,
     },
     Field {
         key: "posture.conserve",
@@ -650,6 +692,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "Replace the built-in advice shown when the stance is `conserve`. Leave it empty to use the default text.",
+        advanced: true,
     },
     Field {
         key: "posture.balanced",
@@ -657,6 +700,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "Replace the built-in advice shown when the stance is `balanced`. Leave it empty to use the default text.",
+        advanced: true,
     },
     Field {
         key: "posture.spend",
@@ -664,6 +708,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "Replace the built-in advice shown when the stance is `spend`. Leave it empty to use the default text.",
+        advanced: true,
     },
     Field {
         key: "posture.unknown",
@@ -671,6 +716,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "Replace the built-in advice shown when quota is unknown. Leave it empty to use the default, which keeps work conservative until a reading arrives.",
+        advanced: true,
     },
     Field {
         key: "statusline.keep_prompts",
@@ -678,6 +724,7 @@ pub const FIELDS: &[Field] = &[
         kind: number(0, 1_000, "prompts"),
         applies: Applies::Live,
         help: "Controls how many later user prompts keep a successful finished job visible in `auto` dismiss mode; the default is `5`. Set `0` to remove it after the next prompt.",
+        advanced: true,
     },
     Field {
         key: "statusline.dismiss",
@@ -685,6 +732,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["auto", "leader"]),
         applies: Applies::Live,
         help: "`auto` removes finished jobs by prompt and time rules, while `leader` lets the leader remove them with a command; the default is `auto`.",
+        advanced: false,
     },
     Field {
         key: "statusline.quota",
@@ -692,6 +740,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "Shows the leader's usage limits and warnings in the status line; the default is `true`. Turn it off with `false` to keep the line shorter.",
+        advanced: false,
     },
     Field {
         key: "statusline.role",
@@ -699,6 +748,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "Adds each job's assigned role in parentheses to the status line; the default is `true`. Turn it off with `false` when the extra text is distracting.",
+        advanced: false,
     },
     Field {
         key: "statusline.chair",
@@ -706,6 +756,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "Shows each job's position number beside its agent icon, such as `#3`; the default is `true`. Turn it off with `false` for a shorter line.",
+        advanced: false,
     },
     Field {
         key: "statusline.time",
@@ -713,6 +764,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "Shows how long each job has run, or how long ago a failed job finished; the default is `true`. Turn it off with `false` to hide timing.",
+        advanced: false,
     },
     Field {
         key: "statusline.account",
@@ -720,6 +772,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "Adds an account number to the agent icon when several accounts use the same service, such as `cl3`; the default is `true`. Turn it off with `false` to hide the number.",
+        advanced: false,
     },
     Field {
         key: "statusline.model",
@@ -727,6 +780,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["auto", "always", "never"]),
         applies: Applies::Live,
         help: "Controls model names after job times: `auto` shows them only when they differ from the agent's default, `always` shows them, and `never` hides them; the default is `auto`.",
+        advanced: false,
     },
     Field {
         key: "statusline.icons",
@@ -734,6 +788,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["nerd", "text"]),
         applies: Applies::Live,
         help: "Chooses `nerd` symbols that need a compatible font or `text` labels such as `cl` for Claude; the default is `nerd`. Use `text` if the symbols show incorrectly.",
+        advanced: false,
     },
     Field {
         key: "on_finish.report",
@@ -741,6 +796,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "At the next interaction, asks the leader to report unread finished jobs together; the default is `true`. Turn it off with `false` to reduce follow-up prompts.",
+        advanced: false,
     },
     Field {
         key: "on_finish.channel",
@@ -748,6 +804,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
         applies: Applies::Live,
         help: "Controls whether a Claude Code leader receives completion notices for background jobs; the default is `true`. Turn it off with `false` if those notices are unwanted.",
+        advanced: false,
     },
 ];
 
@@ -828,6 +885,222 @@ fn is_known_section(section: &str) -> bool {
 /// The field for a dotted key.
 pub fn field(key: &str) -> Option<&'static Field> {
     FIELDS.iter().find(|field| field.key == key)
+}
+
+/// An advanced key of a file other than `settings.json`'s scalar fields. The Settings window
+/// marks a row advanced when its file and key are listed here (the app's rows carry no second
+/// list), and `roomia settings list --all` prints them.
+#[derive(Clone, Copy, Debug)]
+pub struct OtherKey {
+    /// The file the key lives in: [`FILE_NAME`], [`THEME_FILE`], [`HARDWARE_FILE`] or
+    /// [`ROUTING_FILE`].
+    pub file: &'static str,
+    /// The dotted key. For routing.toml it is the key inside an agent's table.
+    pub key: &'static str,
+    /// The default, as text.
+    pub default: &'static str,
+    pub help: &'static str,
+}
+
+pub const THEME_FILE: &str = "the theme file";
+pub const HARDWARE_FILE: &str = "hardware.toml";
+pub const ROUTING_FILE: &str = "routing.toml";
+
+const fn other(
+    file: &'static str,
+    key: &'static str,
+    default: &'static str,
+    help: &'static str,
+) -> OtherKey {
+    OtherKey {
+        file,
+        key,
+        default,
+        help,
+    }
+}
+
+/// The advanced keys outside [`FIELDS`]. `call_defaults.ACCOUNT.effort` stands for one key per
+/// account.
+pub const OTHER_ADVANCED: &[OtherKey] = &[
+    other(
+        THEME_FILE,
+        "layout.top_cards",
+        "merge_queue, switch_leader",
+        "Which cards show above the leader, in order.",
+    ),
+    other(
+        THEME_FILE,
+        "graph.lens",
+        "0.6",
+        "How much the middle of the memory graph looks bigger than the corners.",
+    ),
+    other(
+        THEME_FILE,
+        "debug.fps_overlay",
+        "false",
+        "Draw timings in the bottom right corner.",
+    ),
+    other(
+        HARDWARE_FILE,
+        "custom.graph.label_limit",
+        "the level's value",
+        "Labels drawn on the memory graph.",
+    ),
+    other(
+        HARDWARE_FILE,
+        "custom.graph.shadow_limit",
+        "the level's value",
+        "Edges that get a shadow on the memory graph.",
+    ),
+    other(
+        HARDWARE_FILE,
+        "custom.live.poll_scale",
+        "the level's value",
+        "Multiplier on the live poll intervals; lower polls more often.",
+    ),
+    other(
+        HARDWARE_FILE,
+        "custom.memory.body_cache",
+        "the level's value",
+        "Note bodies kept in memory.",
+    ),
+    other(
+        FILE_NAME,
+        "call_defaults.ACCOUNT.effort",
+        "none (any effort is accepted)",
+        "The effort a leader should use when it calls this account.",
+    ),
+    other(
+        ROUTING_FILE,
+        "tiers",
+        "the adapter's tiers",
+        "Junior and senior routing tiers of an agent.",
+    ),
+    other(
+        ROUTING_FILE,
+        "weight",
+        "the adapter's weight",
+        "Higher weights rank first in auto routing.",
+    ),
+    other(
+        ROUTING_FILE,
+        "models",
+        "none (any model is accepted)",
+        "The models a call to this agent may use.",
+    ),
+    other(ROUTING_FILE, "args", "[]", "Extra CLI arguments for this agent."),
+    other(
+        ROUTING_FILE,
+        "session",
+        "the room's [calls] setting",
+        "Whether a call continues the agent's last session.",
+    ),
+    other(
+        ROUTING_FILE,
+        "max_context",
+        "the room's [calls] setting",
+        "Context size at which a session stops continuing.",
+    ),
+    other(
+        ROUTING_FILE,
+        "on_max_context",
+        "the room's [calls] setting",
+        "What happens at the maximum context.",
+    ),
+    other(
+        ROUTING_FILE,
+        "reply_lines",
+        "the room's [calls] setting",
+        "Lines a reply may take in the prompt's report.",
+    ),
+    other(
+        ROUTING_FILE,
+        "limits.five_hour",
+        "none (no routing cap)",
+        "A 5 h usage cap for this agent's account; budgets.toml caps apply as well.",
+    ),
+    other(
+        ROUTING_FILE,
+        "limits.weekly",
+        "none (no routing cap)",
+        "A weekly usage cap for this agent's account; budgets.toml caps apply as well.",
+    ),
+    other(
+        ROUTING_FILE,
+        "adapter",
+        "set by roomia account",
+        "The adapter an agent instance uses (read-only in the window).",
+    ),
+    other(
+        ROUTING_FILE,
+        "config_dir",
+        "set by roomia account",
+        "The login folder of an agent instance (read-only in the window).",
+    ),
+];
+
+/// Whether `key` of `file` is advanced: a [`FIELDS`] flag for `settings.json`, else a row of
+/// [`OTHER_ADVANCED`]. A `call_defaults.ACCOUNT.effort` key matches whatever the account.
+pub fn is_advanced(file: &str, key: &str) -> bool {
+    let effort = parse_call_default_key(key).is_some_and(|(_, field)| field == "effort");
+    OTHER_ADVANCED
+        .iter()
+        .any(|entry| entry.file == file && (entry.key == key || (effort && file == FILE_NAME)))
+        || (file == FILE_NAME && field(key).is_some_and(|field| field.advanced))
+}
+
+/// One line of `roomia settings list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub file: &'static str,
+    pub key: String,
+    pub advanced: bool,
+    pub default: String,
+    pub help: String,
+}
+
+/// The first sentence of a help text, as one line.
+fn one_line(help: &str) -> String {
+    let end = help
+        .match_indices(". ")
+        .next()
+        .map_or(help.len(), |(at, _)| at + 1);
+    help[..end].trim().to_owned()
+}
+
+fn default_text(value: Option<Value>) -> String {
+    match value {
+        Some(Value::String(text)) if text.is_empty() => "(empty)".into(),
+        Some(Value::String(text)) => text,
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Every setting this version names: the default rows, and with `all` the advanced ones too.
+pub fn listing(all: bool) -> Vec<Listed> {
+    let mut rows: Vec<Listed> = FIELDS
+        .iter()
+        .map(|field| Listed {
+            file: FILE_NAME,
+            key: field.key.to_owned(),
+            advanced: field.advanced,
+            default: default_text(Settings::default_value(field.key)),
+            help: one_line(field.help),
+        })
+        .collect();
+    rows.extend(OTHER_ADVANCED.iter().map(|entry| Listed {
+        file: entry.file,
+        key: entry.key.to_owned(),
+        advanced: true,
+        default: entry.default.to_owned(),
+        help: entry.help.to_owned(),
+    }));
+    if !all {
+        rows.retain(|row| !row.advanced);
+    }
+    rows
 }
 
 impl Settings {
@@ -1343,6 +1616,53 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         fs::write(&path, text).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn an_advanced_field_is_shown_once_its_key_is_in_the_file() {
+        let advanced = field("poll.room_ms").unwrap();
+        assert!(advanced.advanced);
+        assert!(field("poll.registry_ms").unwrap().advanced);
+        assert!(field("close.confirm_running").is_some_and(|field| !field.advanced));
+        let (_dir, path) = file("{}");
+        let mut loaded = SettingsFile::load(&path).unwrap();
+        assert!(!advanced.shown_in(Some(&loaded)));
+        assert!(!advanced.shown_in(None));
+        loaded.set("poll.room_ms", json!(1500)).unwrap();
+        assert!(advanced.shown_in(Some(&loaded)));
+        // A key removed by editing the file hides the row again.
+        let (_dir, path) = file(r#"{"poll": {"registry_ms": 4000}}"#);
+        let loaded = SettingsFile::load(&path).unwrap();
+        assert!(!advanced.shown_in(Some(&loaded)));
+        assert!(field("poll.registry_ms").unwrap().shown_in(Some(&loaded)));
+    }
+
+    #[test]
+    fn the_listing_marks_advanced_keys_with_their_defaults() {
+        let default = listing(false);
+        assert!(default.iter().all(|row| !row.advanced));
+        assert!(default.iter().any(|row| row.key == "startup.tab"));
+        assert!(default.iter().all(|row| row.key != "poll.room_ms"));
+        let all = listing(true);
+        let room = all.iter().find(|row| row.key == "poll.room_ms").unwrap();
+        assert!(room.advanced);
+        assert_eq!(room.default, "1000");
+        assert!(!room.help.is_empty() && !room.help.contains('\n'));
+        let binary = all.iter().find(|row| row.key == "roomia_binary").unwrap();
+        assert_eq!(binary.default, "(empty)");
+        for key in [
+            "debug.fps_overlay",
+            "custom.graph.label_limit",
+            "tiers",
+            "limits.weekly",
+            "call_defaults.ACCOUNT.effort",
+        ] {
+            assert!(all.iter().any(|row| row.key == key && row.advanced), "{key}");
+        }
+        assert!(is_advanced(FILE_NAME, "call_defaults.claude2.effort"));
+        assert!(!is_advanced(FILE_NAME, "call_defaults.claude2.model"));
+        assert!(is_advanced(THEME_FILE, "graph.lens"));
+        assert!(!is_advanced(THEME_FILE, "layout.tabs"));
     }
 
     #[test]

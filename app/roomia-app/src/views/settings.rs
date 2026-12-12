@@ -37,8 +37,8 @@ use crate::{
         model_menu::{ModelEntry, ModelMenu, ModelPick},
         settings::{SettingsSource, ms},
         settings_view::{
-            self, APPEARANCE, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
-            PERFORMANCE, PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind, SAVE_AS,
+            self, Change, ICONS_KEY, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
+            PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind, SAVE_AS,
             SettingsView, Status, Value, marker, performance_value, room_folder, room_row,
             room_value,
         },
@@ -1103,8 +1103,8 @@ impl SettingsWindow {
         let s = &theme.sizes;
         let c = &theme.colors;
         let rows: Vec<Row> = match page {
-            Page::General => settings_view::general_rows(),
-            _ => APPEARANCE.to_vec(),
+            Page::General => settings_view::general_rows(self.settings_file.as_ref()),
+            _ => settings_view::appearance_rows(self.appearance_file.as_ref()),
         };
         let list = div()
             .id(SharedString::from(format!(
@@ -1156,12 +1156,15 @@ impl SettingsWindow {
             .px(px(FILE_PAGE_INSET))
             .pb(px(s.pad));
         let mut advanced = false;
-        for (index, row) in PERFORMANCE.iter().enumerate() {
+        for (index, row) in settings_view::performance_rows(self.hardware_file.as_ref())
+            .into_iter()
+            .enumerate()
+        {
             if row.key.starts_with("custom.") && !advanced {
                 advanced = true;
                 list = list.child(self.settings_section_header("Advanced"));
             }
-            list = list.child(self.setting_row(Page::Performance, index, *row, cx));
+            list = list.child(self.setting_row(Page::Performance, index, row, cx));
         }
         // The Auto mode's status line, under the setting rows: live, read at render.
         let status = self
@@ -1422,9 +1425,13 @@ impl SettingsWindow {
             ),
             _ => (
                 settings_view::appearance_value(&self.theme, key),
-                self.appearance_file
-                    .as_ref()
-                    .is_some_and(|file| file.get(key).is_some()),
+                self.appearance_file.as_ref().is_some_and(|file| {
+                    if key == ICONS_KEY {
+                        settings_view::icons_explicit(file)
+                    } else {
+                        file.get(key).is_some()
+                    }
+                }),
             ),
         }
     }
@@ -2372,6 +2379,21 @@ impl SettingsWindow {
             return;
         }
         let label = settings_view::find_row(page, key).map_or(key, |row| row.label);
+        // An advanced row's Reset writes its default: the key stays, so the row stays.
+        let change = match change {
+            Change::Reset => {
+                let text = self.hardware_file.as_ref().map(|file| file.text());
+                match settings_view::reset_change(page, key, text) {
+                    Ok(change) => change,
+                    Err(problem) => {
+                        self.view.status = Some(Status::Problem(problem));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            set => set,
+        };
         let source = if key == THEME_FILE_KEY {
             Page::General
         } else {
@@ -2428,9 +2450,19 @@ impl SettingsWindow {
                     };
                     let check = |text: &str| Theme::parse(text).map(drop);
                     Saved::Appearance(file.and_then(|mut file| {
-                        match change {
-                            Change::Set(value) => file.set(key, value.to_toml(), check),
-                            Change::Reset => file.unset(key, check),
+                        match (key, change) {
+                            // The Agent icons row is the same style on every agent's key.
+                            (ICONS_KEY, Change::Set(Value::Text(style))) => {
+                                settings_view::write_icons(&mut file, Some(&style), check)
+                            }
+                            (ICONS_KEY, Change::Set(_)) => Err(SaveError::Invalid(
+                                "Agent icons must be one of cli, ai.".into(),
+                            )),
+                            (ICONS_KEY, Change::Reset) => {
+                                settings_view::write_icons(&mut file, None, check)
+                            }
+                            (_, Change::Set(value)) => file.set(key, value.to_toml(), check),
+                            (_, Change::Reset) => file.unset(key, check),
                         }
                         .map(|()| file)
                     }))

@@ -17,6 +17,7 @@ use roomia_core::{
     accounts::{self, account_dir},
     adapter::Config,
     adapters::{codex, cursor, devin, opencode},
+    call_policy::{Continue, OnMaxContext, RoomPolicy},
     instances,
     models::{self, ModelChoice},
     names::Names,
@@ -29,7 +30,9 @@ use roomia_core::{
     quota::{self, Budgets, BudgetsFile, Period},
     room::Room,
     route,
-    settings::{self, Applies, Kind, SaveError, Settings, THEME_FILE_KEY},
+    settings::{
+        self, Applies, Kind, SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
+    },
     trust,
 };
 
@@ -91,11 +94,21 @@ pub struct Row {
     pub unit: &'static str,
 }
 
-/// The General page's fields from settings.json.
-pub fn general_rows() -> Vec<Row> {
+/// The General page's rows for `file`: every default field of settings.json, and an advanced one
+/// once the file has its key.
+pub fn general_rows(file: Option<&SettingsFile>) -> Vec<Row> {
+    all_general_rows(|field| field.shown_in(file))
+}
+
+/// Every General row, advanced or not, for lookups by key.
+fn every_general_row() -> Vec<Row> {
+    all_general_rows(|_| true)
+}
+
+fn all_general_rows(shown: impl Fn(&settings::Field) -> bool) -> Vec<Row> {
     settings::FIELDS
         .iter()
-        .filter(|field| field.key != THEME_FILE_KEY)
+        .filter(|field| field.key != THEME_FILE_KEY && shown(field))
         .map(|field| {
             let (kind, unit) = match field.kind {
                 Kind::Bool => (RowKind::Toggle, ""),
@@ -129,13 +142,84 @@ const fn row(key: &'static str, label: &'static str, kind: RowKind, help: &'stat
 /// The logo styles an `icons.AGENT` row offers.
 pub const ICON_STYLES: [&str; 2] = ["cli", "ai"];
 
-/// One agent's icon style. Unset, the agent keeps the icon job's default (`state::icon_style`).
-const fn icon_row(key: &'static str, label: &'static str) -> Row {
-    row(
-        key,
-        label,
-        RowKind::Choice(&ICON_STYLES),
-        "cli: the logo of the CLI tool. ai: the logo of the AI itself.",
+/// The agents the Agent icons row sets together: one `icons.AGENT` key of the theme file each.
+/// A theme file may still give one agent another style (or an agent not listed here one at all).
+pub const ICON_AGENTS: [&str; 10] = [
+    "claude", "claude2", "claude3", "codex", "agy", "opencode", "copilot", "cursor", "devin",
+    "local",
+];
+
+/// The Appearance row that sets every agent's icon style together. It is not a key of the theme
+/// file: a write puts the same style on each `icons.AGENT` key, and a Reset removes them.
+pub const ICONS_KEY: &str = "icons";
+
+/// What the Agent icons row shows when the agents differ.
+pub const MIXED_ICONS: &str = "mixed";
+
+/// The style every listed agent has in `theme`: `cli` or `ai`, `mixed` when they differ, empty
+/// when none is set (the icon job's default, `state::agent_icon`, applies).
+fn icons_value(theme: &Theme) -> String {
+    let styles: Vec<_> = ICON_AGENTS
+        .iter()
+        .map(|agent| theme.icons.get(*agent).map(|style| style.key()))
+        .collect();
+    match styles.first().copied().flatten() {
+        Some(first) if styles.iter().all(|style| *style == Some(first)) => first.to_owned(),
+        None if styles.iter().all(Option::is_none) => String::new(),
+        _ => MIXED_ICONS.to_owned(),
+    }
+}
+
+/// Whether the file sets the style of any listed agent.
+pub fn icons_explicit(file: &TomlFile) -> bool {
+    ICON_AGENTS
+        .iter()
+        .any(|agent| file.get(&format!("icons.{agent}")).is_some())
+}
+
+/// Writes `style` (`cli` or `ai`) on every listed agent's `icons.AGENT` key, or with `None`
+/// removes those keys, in one save. Other keys of `[icons]` stay.
+pub fn write_icons(
+    file: &mut TomlFile,
+    style: Option<&str>,
+    check: impl Fn(&str) -> Result<(), String>,
+) -> Result<(), SaveError> {
+    if let Some(style) = style
+        && !ICON_STYLES.contains(&style)
+    {
+        return Err(SaveError::Invalid(format!(
+            "Agent icons must be one of {}.",
+            ICON_STYLES.join(", ")
+        )));
+    }
+    file.edit(
+        |document| {
+            let Some(style) = style else {
+                if let Some(table) = document
+                    .get_mut("icons")
+                    .and_then(|item| item.as_table_like_mut())
+                {
+                    for agent in ICON_AGENTS {
+                        table.remove(agent);
+                    }
+                    if table.is_empty() {
+                        document.remove("icons");
+                    }
+                }
+                return Ok(());
+            };
+            let item = document
+                .entry("icons")
+                .or_insert_with(toml_edit::table);
+            let table = item
+                .as_table_like_mut()
+                .ok_or_else(|| "icons must be a table".to_owned())?;
+            for agent in ICON_AGENTS {
+                table.insert(agent, toml_edit::value(style));
+            }
+            Ok(())
+        },
+        check,
     )
 }
 
@@ -219,16 +303,12 @@ pub const APPEARANCE: &[Row] = &[
         RowKind::Decimal,
         "0 to 1, used when see-through is on.",
     ),
-    icon_row("icons.claude", "Icon for claude"),
-    icon_row("icons.claude2", "Icon for claude2"),
-    icon_row("icons.claude3", "Icon for claude3"),
-    icon_row("icons.codex", "Icon for codex"),
-    icon_row("icons.agy", "Icon for agy"),
-    icon_row("icons.opencode", "Icon for opencode"),
-    icon_row("icons.copilot", "Icon for copilot"),
-    icon_row("icons.cursor", "Icon for cursor"),
-    icon_row("icons.devin", "Icon for devin"),
-    icon_row("icons.local", "Icon for local"),
+    row(
+        ICONS_KEY,
+        "Agent icons",
+        RowKind::Choice(&ICON_STYLES),
+        "One style for every agent's icon. cli: the logo of the CLI tool. ai: the logo of the AI itself. Unset, each agent keeps its default. A theme file can still give one agent its own style (icons.AGENT).",
+    ),
     row(
         "terminal.font_size",
         "Terminal font size",
@@ -315,6 +395,87 @@ pub const PERFORMANCE: &[Row] = &[
         "Note bodies kept in memory.",
     ),
 ];
+
+/// The rows of `rows` a page shows: the default ones, and an advanced one (see
+/// [`settings::is_advanced`]) once `present` says the file has its key.
+fn shown_rows(rows: &[Row], file: &str, present: impl Fn(&str) -> bool) -> Vec<Row> {
+    rows.iter()
+        .copied()
+        .filter(|row| !settings::is_advanced(file, row.key) || present(row.key))
+        .collect()
+}
+
+/// The Appearance page's rows for the theme file being edited.
+pub fn appearance_rows(file: Option<&TomlFile>) -> Vec<Row> {
+    shown_rows(APPEARANCE, settings::THEME_FILE, |key| {
+        file.is_some_and(|file| file.get(key).is_some())
+    })
+}
+
+/// The Performance page's rows for hardware.toml.
+pub fn performance_rows(file: Option<&TomlFile>) -> Vec<Row> {
+    shown_rows(PERFORMANCE, settings::HARDWARE_FILE, |key| {
+        file.is_some_and(|file| file.get(key).is_some())
+    })
+}
+
+/// The change a Reset link makes. A row that is not advanced loses its key ([`Change::Reset`]).
+/// An advanced row gets the value that applies while the key is absent, written explicitly, so the
+/// key stays in the file and the row stays on the page; `hardware_text` is hardware.toml, whose
+/// default is the level's own value.
+pub fn reset_change(
+    page: Page,
+    key: &str,
+    hardware_text: Option<&str>,
+) -> Result<Change, String> {
+    let file = match page {
+        Page::General => settings::FILE_NAME,
+        Page::Appearance => settings::THEME_FILE,
+        Page::Performance => settings::HARDWARE_FILE,
+        Page::Room | Page::Misc => return Ok(Change::Reset),
+    };
+    let Some(row) = find_row(page, key).filter(|row| settings::is_advanced(file, row.key)) else {
+        return Ok(Change::Reset);
+    };
+    advanced_default(page, row, hardware_text)
+        .map(Change::Set)
+        .ok_or_else(|| {
+            format!(
+                "{} has no value to write in place of its default. To remove the key, edit the file.",
+                row.label
+            )
+        })
+}
+
+/// What an advanced row's default reads as, as a value for the file.
+fn advanced_default(page: Page, row: Row, hardware_text: Option<&str>) -> Option<Value> {
+    let text = match page {
+        Page::General => general_value(&Settings::default(), row.key),
+        Page::Appearance => appearance_value(&Theme::default(), row.key),
+        _ => performance_value(&hardware::parse(&unpinned(hardware_text?, row.key)), row.key),
+    };
+    Value::parse(row.kind, &text).ok()
+}
+
+/// hardware.toml without the pin of `key`, so reading it shows the level's own value.
+fn unpinned(text: &str, key: &str) -> String {
+    let Ok(mut table) = toml::from_str::<toml::Table>(text) else {
+        return String::new();
+    };
+    let mut path = key.split('.').peekable();
+    let mut at = &mut table;
+    while let Some(part) = path.next() {
+        if path.peek().is_none() {
+            at.remove(part);
+            break;
+        }
+        match at.get_mut(part).and_then(toml::Value::as_table_mut) {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    table.to_string()
+}
 
 /// A Performance row's value as the config in use shows it.
 pub fn performance_value(config: &hardware::HardwareConfig, key: &str) -> String {
@@ -439,6 +600,9 @@ pub fn general_value(settings: &Settings, key: &str) -> String {
 
 /// The same for a theme key, from the theme in use.
 pub fn appearance_value(theme: &Theme, key: &str) -> String {
+    if key == ICONS_KEY {
+        return icons_value(theme);
+    }
     let Ok(toml::Value::Table(root)) = toml::Value::try_from(theme) else {
         return String::new();
     };
@@ -562,7 +726,7 @@ impl SettingsView {
 /// The row of a page with this key.
 pub fn find_row(page: Page, key: &str) -> Option<Row> {
     match page {
-        Page::General => general_rows().into_iter().find(|row| row.key == key),
+        Page::General => every_general_row().into_iter().find(|row| row.key == key),
         Page::Appearance => APPEARANCE.iter().copied().find(|row| row.key == key),
         Page::Performance => PERFORMANCE.iter().copied().find(|row| row.key == key),
         Page::Room => fields::room_field(key).map(room_row),
@@ -1066,6 +1230,29 @@ pub struct MiscRow {
     /// The models the account's plan offers, for the Default model row: the view draws a dropdown
     /// when this is not empty and the text field when it is.
     pub models: Vec<ModelChoice>,
+    /// An advanced row: it is on the page because its key is in the file, and it stays there.
+    /// Clearing it writes [`Self::default`] instead of removing the key.
+    pub advanced: bool,
+    /// What clearing an advanced row writes. `None`: no explicit value means the default, so the
+    /// key can only be removed by editing the file and clearing is refused.
+    pub default: Option<toml::Value>,
+}
+
+impl MiscRow {
+    /// A row of a page with no advanced settings.
+    fn plain(field: Row, key: String, value: String, editable: bool) -> Self {
+        Self {
+            field,
+            key,
+            value,
+            marker: None,
+            note: None,
+            editable,
+            models: Vec::new(),
+            advanced: false,
+            default: None,
+        }
+    }
 }
 
 impl MiscSource {
@@ -1157,27 +1344,35 @@ const DEBUG_FIELDS: &[Row] = &[row(
 
 fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
     let file = settings::TomlFile::load(path)?;
-    let rows = DEBUG_FIELDS
-        .iter()
-        .map(|field| MiscRow {
-            field: *field,
-            key: field.key.to_owned(),
-            // Anything but a true boolean reads as off.
-            value: file
-                .get(field.key)
+    let rows: Vec<MiscRow> = shown_rows(DEBUG_FIELDS, settings::THEME_FILE, |key| {
+        file.get(key).is_some()
+    })
+    .into_iter()
+    .map(|field| MiscRow {
+        advanced: settings::is_advanced(settings::THEME_FILE, field.key),
+        // Switching off writes false, and clearing writes false too: the key stays.
+        default: Some(toml::Value::Boolean(false)),
+        // Anything but a true boolean reads as off.
+        ..MiscRow::plain(
+            field,
+            field.key.to_owned(),
+            file.get(field.key)
                 .and_then(|item| item.as_bool())
                 .unwrap_or(false)
                 .to_string(),
-            marker: None,
-            note: None,
-            editable: true,
-            models: Vec::new(),
-        })
-        .collect();
+            true,
+        )
+    })
+    .collect();
+    let note = rows.is_empty().then(|| {
+        "No debug option is set. An option appears here once its key is in the theme file; \
+         `roomia settings list --all` names them."
+            .to_owned()
+    });
     Ok(MiscEditable {
         groups: vec![MiscGroup {
             name: "Debug options".into(),
-            note: None,
+            note,
             rows,
         }],
         file: MiscFile::Debug(Box::new(file)),
@@ -1282,13 +1477,8 @@ fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable
                         })
                     });
                     MiscRow {
-                        field,
-                        key,
-                        value,
-                        marker: None,
                         note: hint,
-                        editable: true,
-                        models: Vec::new(),
+                        ..MiscRow::plain(field, key, value, true)
                     }
                 })
                 .collect();
@@ -1362,6 +1552,51 @@ fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
     }
 }
 
+/// What clearing an advanced routing row writes: the value that applies while the key is absent
+/// (the adapter's ranking, the room's `[calls]` settings), so the key stays in routing.toml.
+/// `None` for a key whose absence has no value to write: `models` (an empty list is refused, and
+/// absent means any model) and a session set to one job.
+fn routing_default(
+    key: &str,
+    adapter: &str,
+    policy: Option<&RoomPolicy>,
+) -> Option<toml::Value> {
+    let number = |value: u64| toml::Value::Integer(i64::try_from(value).unwrap_or(i64::MAX));
+    // The adapter's built-in ranking, not the room's: the room's may be the very value to reset.
+    let builtin = route::Settings::default();
+    match key {
+        "tiers" => builtin.ranking(adapter).map(|(tiers, _, _)| {
+            toml::Value::Array(
+                tiers
+                    .iter()
+                    .map(|tier| toml::Value::String(tier.name().to_owned()))
+                    .collect(),
+            )
+        }),
+        "weight" => builtin
+            .ranking(adapter)
+            .map(|(_, _, weight)| toml::Value::Integer(weight)),
+        "args" => Some(toml::Value::Array(Vec::new())),
+        // No cap: the window's own ceiling.
+        "limits.five_hour" | "limits.weekly" => Some(toml::Value::Integer(100)),
+        "session" => match &policy?.sessions.continuation {
+            Continue::Latest(true) => Some("continue".into()),
+            Continue::Latest(false) => Some("fresh".into()),
+            Continue::Job(_) => None,
+        },
+        "max_context" => Some(number(policy?.sessions.max_context)),
+        "on_max_context" => Some(
+            match policy?.sessions.on_max_context {
+                OnMaxContext::FreshSummary => "fresh_summary",
+                OnMaxContext::Compact => "compact",
+            }
+            .into(),
+        ),
+        "reply_lines" => Some(number(u64::try_from(policy?.prompt.reply_lines).ok()?)),
+        _ => None,
+    }
+}
+
 fn read_routing_with(
     room: Option<&Path>,
     settings_path: Option<&Path>,
@@ -1428,6 +1663,7 @@ fn read_routing_with(
         accounts.insert(account.clone());
     }
 
+    let policy = room.and_then(|room| RoomPolicy::load(room).ok());
     let groups = accounts
         .into_iter()
         .map(|name| {
@@ -1435,7 +1671,7 @@ fn read_routing_with(
             let mut rows: Vec<MiscRow> = CALL_DEFAULT_FIELDS
                 .iter()
                 .copied()
-                .map(|field| {
+                .filter_map(|field| {
                     let sub = field
                         .key
                         .strip_prefix("call_defaults.")
@@ -1446,16 +1682,18 @@ fn read_routing_with(
                         "effort" => entry.and_then(|d| d.effort.clone()).unwrap_or_default(),
                         _ => String::new(),
                     };
-                    let account = (sub == "model").then(|| models_for(&name));
-                    MiscRow {
-                        field,
-                        key,
-                        value,
-                        marker: None,
-                        note: account.as_ref().and_then(|account| account.note()),
-                        editable: settings_file.is_some(),
-                        models: account.map(|account| account.models).unwrap_or_default(),
+                    // An advanced row is on the page once settings.json has its key.
+                    let advanced = settings::is_advanced(settings::FILE_NAME, &key);
+                    if advanced && value.is_empty() {
+                        return None;
                     }
+                    let account = (sub == "model").then(|| models_for(&name));
+                    Some(MiscRow {
+                        note: account.as_ref().and_then(|account| account.note()),
+                        models: account.map(|account| account.models).unwrap_or_default(),
+                        advanced,
+                        ..MiscRow::plain(field, key, value, settings_file.is_some())
+                    })
                 })
                 .collect();
 
@@ -1467,13 +1705,18 @@ fn read_routing_with(
                     .and_then(toml::Value::as_table);
                 rows.extend(
                     routing_fields(adapter.unwrap_or(&name))
-                        .map(|field| {
+                        .filter_map(|field| {
                             let key = format!("routing.{name}.{}", field.key);
                             let marker = markers.get(&key).copied();
                             let raw = fields.and_then(|fields| match field.key.split_once('.') {
                                 Some((parent, child)) => fields.get(parent)?.get(child),
                                 None => fields.get(field.key),
                             });
+                            // An advanced row is on the page once the agent's table has its key.
+                            let advanced = settings::is_advanced(settings::ROUTING_FILE, field.key);
+                            if advanced && raw.is_none() {
+                                return None;
+                            }
                             let value = match (field.key, raw) {
                                 ("adapter", _) => adapter.unwrap_or_default().to_owned(),
                                 ("config_dir", _) => settings
@@ -1501,16 +1744,26 @@ fn read_routing_with(
                                     .map_or_else(String::new, |(_, _, weight)| weight.to_string()),
                                 _ => String::new(),
                             };
-                            MiscRow {
-                                field,
-                                key,
+                            Some(MiscRow {
                                 marker,
-                                value,
-                                note: None,
-                                editable: adapter.is_some()
-                                    && !matches!(field.key, "adapter" | "config_dir"),
-                                models: Vec::new(),
-                            }
+                                advanced,
+                                default: advanced
+                                    .then(|| {
+                                        routing_default(
+                                            field.key,
+                                            adapter.unwrap_or(&name),
+                                            policy.as_ref(),
+                                        )
+                                    })
+                                    .flatten(),
+                                ..MiscRow::plain(
+                                    field,
+                                    key,
+                                    value,
+                                    adapter.is_some()
+                                        && !matches!(field.key, "adapter" | "config_dir"),
+                                )
+                            })
                         })
                         .filter(|row| adapter.is_some() || row.marker.is_some()),
                 );
@@ -1568,7 +1821,32 @@ impl MiscAction {
         })
     }
 
+    /// Saves the edit. Clearing an advanced row writes its default and keeps the key, so the row
+    /// does not disappear; where there is no default to write, clearing is refused.
     pub fn run(&self, page: &MiscEditable, keep_mine: bool) -> anyhow::Result<()> {
+        if self.value.is_none()
+            && let Some(row) = page
+                .groups
+                .iter()
+                .flat_map(|group| &group.rows)
+                .find(|row| row.key == self.key && row.advanced)
+        {
+            let value = row.default.clone().with_context(|| {
+                format!(
+                    "{} has no value to write in place of its default. To remove the key, edit the file.",
+                    row.field.label
+                )
+            })?;
+            return Self {
+                key: self.key.clone(),
+                value: Some(value),
+            }
+            .write(page, keep_mine);
+        }
+        self.write(page, keep_mine)
+    }
+
+    fn write(&self, page: &MiscEditable, keep_mine: bool) -> anyhow::Result<()> {
         match &page.file {
             MiscFile::Debug(file) => {
                 let mut file = if keep_mine {
@@ -1843,14 +2121,23 @@ mod tests {
         assert!(mystery.models.is_empty());
         assert_eq!(ModelMenu::new(&mystery.models, &mystery.value), None);
         assert_eq!(mystery.note, None);
-        // The effort row is never a model list.
+        // The effort row is advanced: not on the page until settings.json has its key, and
+        // never a model list.
+        assert!(
+            page.groups
+                .iter()
+                .flat_map(|group| &group.rows)
+                .all(|row| row.key != "call_defaults.agy.effort")
+        );
+        std::fs::write(&path, r#"{"call_defaults": {"agy": {"effort": "low"}}}"#)?;
+        let page = read_routing_with(None, Some(&path), &registered, &table_models)?;
         let effort = page
             .groups
             .iter()
             .flat_map(|group| &group.rows)
             .find(|row| row.key == "call_defaults.agy.effort")
             .unwrap();
-        assert!(effort.models.is_empty());
+        assert!(effort.models.is_empty() && effort.advanced);
         Ok(())
     }
 
@@ -1937,14 +2224,21 @@ mod tests {
             .iter()
             .find(|row| row.key == "call_defaults.claude2.model")
             .unwrap();
-        let effort_row = claude2
-            .rows
-            .iter()
-            .find(|row| row.key == "call_defaults.claude2.effort")
-            .unwrap();
-        assert!(model_row.editable && effort_row.editable);
+        // The effort row is advanced: it is not on the page until settings.json has its key.
+        assert!(
+            claude2
+                .rows
+                .iter()
+                .all(|row| row.key != "call_defaults.claude2.effort")
+        );
+        let effort_row = MiscRow::plain(
+            CALL_DEFAULT_FIELDS[1],
+            "call_defaults.claude2.effort".into(),
+            String::new(),
+            true,
+        );
+        assert!(model_row.editable);
         assert_eq!(model_row.value, "");
-        assert_eq!(effort_row.value, "");
 
         let set_model =
             MiscAction::from_text(MiscTab::Routing, &model_row.key, model_row.field, "sonnet")?;
@@ -2002,7 +2296,15 @@ mod tests {
             assert_eq!(page.groups[0].name, "Debug options");
             (page.groups[0].rows[0].value.clone(), page)
         };
-        // No file: off.
+        // No file: the switch is advanced, so the tab has no row and says why.
+        let read = source.read();
+        let Ok(MiscData::Editable(empty)) = read.data else {
+            panic!("the debug tab did not read");
+        };
+        assert!(empty.groups[0].rows.is_empty());
+        assert!(empty.groups[0].note.is_some());
+        // The key in the file shows the row, off.
+        std::fs::write(&path, "[debug]\nfps_overlay = false\n").unwrap();
         let (off, page) = value(&source);
         assert_eq!(off, "false");
         let on = MiscAction {
@@ -2038,7 +2340,7 @@ mod tests {
 
     #[test]
     fn general_rows_follow_core_fields() {
-        let rows = general_rows();
+        let rows = every_general_row();
         assert_eq!(rows.len(), settings::FIELDS.len() - 1);
         assert!(find_row(Page::General, THEME_FILE_KEY).is_none());
         let tab = find_row(Page::General, "startup.tab").unwrap();
@@ -2057,18 +2359,16 @@ mod tests {
     fn appearance_rows_name_real_theme_keys_and_values_survive_a_write() {
         let theme = Theme::default();
         // Icon styles have no value until the theme sets one; the icon job's default applies.
-        assert_eq!(appearance_value(&theme, "icons.claude2"), "");
+        assert_eq!(appearance_value(&theme, ICONS_KEY), "");
         let mut theme = theme;
         assert_eq!(APPEARANCE[0].key, THEME_FILE_KEY);
-        for row in &APPEARANCE[1..] {
-            if let Some(agent) = row.key.strip_prefix("icons.") {
-                theme
-                    .icons
-                    .insert(agent.to_owned(), crate::theme::IconStyle::Ai);
-            }
+        for agent in ICON_AGENTS {
+            theme
+                .icons
+                .insert(agent.to_owned(), crate::theme::IconStyle::Ai);
         }
-        assert_eq!(appearance_value(&theme, "icons.claude2"), "ai");
-        for row in &APPEARANCE[1..] {
+        assert_eq!(appearance_value(&theme, ICONS_KEY), "ai");
+        for row in APPEARANCE[1..].iter().filter(|row| row.key != ICONS_KEY) {
             assert!(
                 !appearance_value(&theme, row.key).is_empty(),
                 "{} has no value",
@@ -2097,6 +2397,422 @@ mod tests {
             appearance_value(&theme, "layout.tabs"),
             "leader, jobs, memory, project"
         );
+    }
+
+    fn theme_check(text: &str) -> Result<(), String> {
+        crate::theme::Theme::parse(text).map(drop)
+    }
+
+    fn toml_check(text: &str) -> Result<(), String> {
+        toml::from_str::<toml::Table>(text)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    fn keys(rows: &[Row]) -> Vec<&'static str> {
+        rows.iter().map(|row| row.key).collect()
+    }
+
+    /// A room with the standard profile's files, for the routing page.
+    fn standard_room(dir: &Path) -> anyhow::Result<()> {
+        let profile = Profile::load(profile::STANDARD)?;
+        let rendered = profile.render(dir, |_| Ok(None))?;
+        std::fs::write(dir.join("room.toml"), rendered.room)?;
+        std::fs::write(dir.join("routing.toml"), rendered.routing)?;
+        Ok(())
+    }
+
+    fn routing_row<'a>(page: &'a MiscEditable, key: &str) -> Option<&'a MiscRow> {
+        page.groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.key == key)
+    }
+
+    #[test]
+    fn the_default_pages_list_no_advanced_row() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let general = general_rows(None);
+        assert!(
+            general
+                .iter()
+                .all(|row| !settings::is_advanced(settings::FILE_NAME, row.key))
+        );
+        // A settings.json that does not name an advanced key shows none either.
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"startup": {"tab": "jobs"}}"#)?;
+        let file = SettingsFile::load(&path)?;
+        assert_eq!(keys(&general_rows(Some(&file))), keys(&general));
+        let appearance = appearance_rows(None);
+        assert!(
+            appearance
+                .iter()
+                .all(|row| !settings::is_advanced(settings::THEME_FILE, row.key))
+        );
+        let performance = performance_rows(None);
+        assert!(
+            performance
+                .iter()
+                .all(|row| !settings::is_advanced(settings::HARDWARE_FILE, row.key))
+        );
+        assert_eq!(
+            keys(&performance),
+            [
+                "level",
+                "custom.motion.animations",
+                "custom.effects.shadows",
+                "custom.terminal.scrollback"
+            ]
+        );
+        // Routing: an agent's rows are the default ones.
+        standard_room(dir.path())?;
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        for row in page.groups.iter().flat_map(|group| &group.rows) {
+            assert!(!row.advanced, "{} is advanced and shown", row.key);
+        }
+        for key in ["tiers", "weight", "limits.five_hour", "args", "models"] {
+            assert!(
+                routing_row(&page, &format!("routing.codex.{key}")).is_none(),
+                "{key}"
+            );
+        }
+        assert!(routing_row(&page, "routing.codex.enabled").is_some());
+        assert!(routing_row(&page, "call_defaults.codex.model").is_some());
+        assert!(routing_row(&page, "call_defaults.codex.effort").is_none());
+        // The Debug tab has its one switch hidden.
+        let source = MiscSource {
+            tab: MiscTab::Debug,
+            room: None,
+            theme: Some(dir.path().join("theme.toml")),
+        };
+        let Ok(MiscData::Editable(debug)) = source.read().data else {
+            panic!("the debug tab did not read");
+        };
+        assert!(debug.groups[0].rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_in_the_file_shows_its_advanced_row_and_a_removed_key_hides_it() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"poll": {"room_ms": 1500}, "roomia_binary": ""}"#)?;
+        let file = SettingsFile::load(&path)?;
+        let shown = general_rows(Some(&file));
+        for key in ["poll.room_ms", "roomia_binary"] {
+            assert!(keys(&shown).contains(&key), "{key}");
+        }
+        assert!(!keys(&shown).contains(&"poll.files_ms"));
+        assert_eq!(shown.len(), general_rows(None).len() + 2);
+        // The row is a normal one: its value is the file's.
+        let settings = file.settings();
+        assert_eq!(general_value(settings, "poll.room_ms"), "1500");
+
+        let theme = dir.path().join("theme.toml");
+        std::fs::write(&theme, "[graph]\nlens = 0.3\n[layout]\ntop_cards = []\n")?;
+        let file = TomlFile::load(&theme)?;
+        let shown = keys(&appearance_rows(Some(&file)));
+        assert!(shown.contains(&"graph.lens") && shown.contains(&"layout.top_cards"));
+        assert_eq!(shown.len(), keys(&appearance_rows(None)).len() + 2);
+
+        let hardware_path = dir.path().join("hardware.toml");
+        std::fs::write(&hardware_path, "[custom]\ngraph.label_limit = 42\n")?;
+        let file = TomlFile::load(&hardware_path)?;
+        let shown = keys(&performance_rows(Some(&file)));
+        assert!(shown.contains(&"custom.graph.label_limit"));
+        assert!(!shown.contains(&"custom.memory.body_cache"));
+
+        // routing.toml: a key in an agent's table shows that row for that agent only.
+        standard_room(dir.path())?;
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        let action = MiscAction {
+            key: "routing.codex.weight".into(),
+            value: Some(toml::Value::Integer(13)),
+        };
+        action.run(&page, false)?;
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        let row = routing_row(&page, "routing.codex.weight").unwrap();
+        assert!(row.advanced && row.editable);
+        assert_eq!(row.value, "13");
+        assert!(routing_row(&page, "routing.claude.weight").is_none());
+        // settings.json: an effort for an account shows its effort row.
+        std::fs::write(&path, r#"{"call_defaults": {"codex": {"effort": "high"}}}"#)?;
+        let page = read_routing_with(Some(dir.path()), Some(&path), &[], &no_models)?;
+        let row = routing_row(&page, "call_defaults.codex.effort").unwrap();
+        assert!(row.advanced);
+        assert_eq!(row.value, "high");
+        assert!(routing_row(&page, "call_defaults.claude.effort").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn switching_a_boolean_off_keeps_its_key_as_false_and_the_row() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // General: the toggle sets false; the key is there and the row is listed.
+        let path = dir.path().join("settings.json");
+        let mut file = SettingsFile::load(&path)?;
+        file.set("close.confirm_running", false.into())?;
+        let file = SettingsFile::load(&path)?;
+        assert_eq!(
+            file.explicit("close.confirm_running"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert!(keys(&general_rows(Some(&file))).contains(&"close.confirm_running"));
+        // Debug (advanced): on, then off through the same action the toggle runs.
+        let theme = dir.path().join("theme.toml");
+        std::fs::write(&theme, "[debug]\nfps_overlay = true\n")?;
+        let source = MiscSource {
+            tab: MiscTab::Debug,
+            room: None,
+            theme: Some(theme.clone()),
+        };
+        let Ok(MiscData::Editable(page)) = source.read().data else {
+            panic!("the debug tab did not read");
+        };
+        MiscAction::from_text(MiscTab::Debug, "debug.fps_overlay", DEBUG_FIELDS[0], "false")?
+            .run(&page, false)?;
+        let text = std::fs::read_to_string(&theme)?;
+        assert!(text.contains("fps_overlay = false"), "{text}");
+        let Ok(MiscData::Editable(page)) = source.read().data else {
+            panic!("the debug tab did not read");
+        };
+        assert_eq!(page.groups[0].rows.len(), 1);
+        assert_eq!(page.groups[0].rows[0].value, "false");
+        // Clearing the switch writes false too; the key stays.
+        MiscAction::from_text(MiscTab::Debug, "debug.fps_overlay", DEBUG_FIELDS[0], "")?
+            .run(&page, false)?;
+        assert!(std::fs::read_to_string(&theme)?.contains("fps_overlay = false"));
+        Ok(())
+    }
+
+    #[test]
+    fn resetting_an_advanced_row_writes_its_default_and_keeps_the_row() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // General.
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"poll": {"room_ms": 1500}, "posture": {"conserve": "x"}}"#)?;
+        for (key, expected) in [
+            ("poll.room_ms", serde_json::json!(1000)),
+            ("posture.conserve", serde_json::json!("")),
+        ] {
+            let Ok(Change::Set(value)) = reset_change(Page::General, key, None) else {
+                panic!("{key} resets to its default");
+            };
+            let mut file = SettingsFile::load(&path)?;
+            file.set(key, value.to_json())?;
+            let file = SettingsFile::load(&path)?;
+            assert_eq!(file.explicit(key), Some(&expected), "{key}");
+            assert!(keys(&general_rows(Some(&file))).contains(&key), "{key}");
+        }
+        // A row that is not advanced still loses its key.
+        assert_eq!(
+            reset_change(Page::General, "startup.tab", None),
+            Ok(Change::Reset)
+        );
+
+        // Appearance.
+        let theme = dir.path().join("theme.toml");
+        std::fs::write(&theme, "[graph]\nlens = 0.2\n")?;
+        let Ok(Change::Set(value)) = reset_change(Page::Appearance, "graph.lens", None) else {
+            panic!("graph.lens resets to its default");
+        };
+        let mut file = TomlFile::load(&theme)?;
+        file.set("graph.lens", value.to_toml(), theme_check)?;
+        let file = TomlFile::load(&theme)?;
+        assert_eq!(appearance_value(&Theme::parse(file.text()).unwrap(), "graph.lens"), "0.6");
+        assert!(keys(&appearance_rows(Some(&file))).contains(&"graph.lens"));
+        assert_eq!(
+            reset_change(Page::Appearance, "layout.tabs", None),
+            Ok(Change::Reset)
+        );
+
+        // Performance: the level's own value, here Light's.
+        let hardware_path = dir.path().join("hardware.toml");
+        std::fs::write(
+            &hardware_path,
+            "level = \"light\"\n[custom]\ngraph.label_limit = 42\n",
+        )?;
+        let text = std::fs::read_to_string(&hardware_path)?;
+        let Ok(Change::Set(value)) =
+            reset_change(Page::Performance, "custom.graph.label_limit", Some(&text))
+        else {
+            panic!("label_limit resets to the level's value");
+        };
+        let mut file = TomlFile::load(&hardware_path)?;
+        file.set("custom.graph.label_limit", value.to_toml(), toml_check)?;
+        let file = TomlFile::load(&hardware_path)?;
+        assert_eq!(hardware::parse(file.text()).knobs.graph_label_limit, 60);
+        assert!(file.get("custom.graph.label_limit").is_some());
+        assert!(keys(&performance_rows(Some(&file))).contains(&"custom.graph.label_limit"));
+        assert_eq!(
+            reset_change(Page::Performance, "custom.terminal.scrollback", Some(&text)),
+            Ok(Change::Reset)
+        );
+
+        // Routing: clearing writes the default.
+        standard_room(dir.path())?;
+        let set = |key: &str, value: toml::Value| -> anyhow::Result<()> {
+            let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+            MiscAction {
+                key: key.into(),
+                value: Some(value),
+            }
+            .run(&page, false)
+        };
+        set("routing.codex.weight", toml::Value::Integer(13))?;
+        set("routing.codex.args", vec!["--search".to_owned()].into())?;
+        set("routing.codex.limits.weekly", toml::Value::Integer(40))?;
+        set("routing.codex.models", vec!["gpt".to_owned()].into())?;
+        let default_weight = route::Settings::default().ranking("codex").unwrap().2;
+        for (key, expected) in [
+            ("weight", toml::Value::Integer(default_weight)),
+            ("args", toml::Value::Array(Vec::new())),
+            ("limits.weekly", toml::Value::Integer(100)),
+        ] {
+            let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+            let key = format!("routing.codex.{key}");
+            let row = routing_row(&page, &key).unwrap();
+            let clear = MiscAction::from_text(MiscTab::Routing, &key, row.field, "")?;
+            assert_eq!(clear.value, None);
+            clear.run(&page, false)?;
+            let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+            assert!(routing_row(&page, &key).is_some(), "{key} left the page");
+            let table: toml::Table =
+                toml::from_str(&std::fs::read_to_string(dir.path().join("routing.toml"))?)?;
+            let value = key
+                .strip_prefix("routing.codex.")
+                .unwrap()
+                .split('.')
+                .try_fold(table.get("codex").unwrap(), |value, part| value.get(part));
+            assert_eq!(value, Some(&expected), "{key}");
+        }
+        // `models` has no explicit default: clearing is refused and the key stays.
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        let row = routing_row(&page, "routing.codex.models").unwrap();
+        let clear = MiscAction::from_text(MiscTab::Routing, &row.key, row.field, "")?;
+        let error = clear.run(&page, false).unwrap_err();
+        assert!(format!("{error:#}").contains("edit the file"), "{error:#}");
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        assert!(routing_row(&page, "routing.codex.models").is_some());
+        // An account default effort cannot be written empty either.
+        let settings_path = dir.path().join("effort.json");
+        std::fs::write(&settings_path, r#"{"call_defaults": {"codex": {"effort": "high"}}}"#)?;
+        let page = read_routing_with(Some(dir.path()), Some(&settings_path), &[], &no_models)?;
+        let row = routing_row(&page, "call_defaults.codex.effort").unwrap();
+        let clear = MiscAction::from_text(MiscTab::Routing, &row.key, row.field, "")?;
+        assert!(clear.run(&page, false).is_err());
+        let saved = SettingsFile::load(&settings_path)?;
+        assert_eq!(
+            saved.settings().call_defaults["codex"].effort.as_deref(),
+            Some("high")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_agent_icons_row_sets_every_agent_and_per_agent_styles_stay_possible() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let theme = dir.path().join("theme.toml");
+        std::fs::write(&theme, "# mine\n[icons]\nkimi = \"cli\"\n")?;
+        let mut file = TomlFile::load(&theme)?;
+        assert!(!icons_explicit(&file));
+        write_icons(&mut file, Some("ai"), theme_check)?;
+        let parsed = Theme::parse(file.text()).unwrap();
+        for agent in ICON_AGENTS {
+            assert_eq!(
+                parsed.icons.get(agent).map(|style| style.key()),
+                Some("ai"),
+                "{agent}"
+            );
+        }
+        assert_eq!(appearance_value(&parsed, ICONS_KEY), "ai");
+        // Theme files keep their shape: the per-agent keys, the other keys and the comment stay.
+        assert!(file.text().contains("# mine") && file.text().contains("kimi"));
+        assert!(file.get("icons.claude2").is_some());
+        assert!(icons_explicit(&file));
+        // One agent can still differ in the file; the row then reads mixed.
+        file.set("icons.claude2", "cli".into(), theme_check)?;
+        let parsed = Theme::parse(file.text()).unwrap();
+        assert_eq!(appearance_value(&parsed, ICONS_KEY), MIXED_ICONS);
+        write_icons(&mut file, Some("cli"), theme_check)?;
+        assert_eq!(
+            appearance_value(&Theme::parse(file.text()).unwrap(), ICONS_KEY),
+            "cli"
+        );
+        // Reset removes the agents' keys and leaves the rest.
+        write_icons(&mut file, None, theme_check)?;
+        assert!(!icons_explicit(&file));
+        assert!(file.get("icons.kimi").is_some());
+        assert!(write_icons(&mut file, Some("png"), theme_check).is_err());
+        // Ten rows became one.
+        assert!(APPEARANCE.iter().all(|row| !row.key.starts_with("icons.")));
+        assert_eq!(
+            APPEARANCE.iter().filter(|row| row.key == ICONS_KEY).count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_hardware_file_with_removed_or_advanced_keys_still_loads() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hardware.toml");
+        std::fs::write(
+            &path,
+            "level = \"medium\"\n[custom]\ngraph.label_limit = 42\ngraph.shadow_limit = 10\n\
+             live.poll_scale = 1.25\nmemory.body_cache = 50\nlegacy.removed = 3\n",
+        )?;
+        let config = hardware::load(&path);
+        assert_eq!(config.level, hardware::HardwareLevel::Medium);
+        assert_eq!(config.knobs.graph_label_limit, 42);
+        assert_eq!(config.knobs.memory_body_cache, 50);
+        // The removed key is a warning, never an error, and the page still opens.
+        assert!(
+            config.warnings.iter().all(|warning| warning.contains("legacy")),
+            "{:?}",
+            config.warnings
+        );
+        let file = TomlFile::load(&path)?;
+        assert_eq!(performance_rows(Some(&file)).len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn every_advanced_key_core_lists_has_a_row_here() {
+        for entry in settings::OTHER_ADVANCED {
+            let rows: Vec<&Row> = match entry.file {
+                settings::THEME_FILE => APPEARANCE.iter().chain(DEBUG_FIELDS).collect(),
+                settings::HARDWARE_FILE => PERFORMANCE.iter().collect(),
+                settings::ROUTING_FILE => ROUTING_FIELDS.iter().collect(),
+                _ => CALL_DEFAULT_FIELDS.iter().collect(),
+            };
+            let key = entry.key.replace("ACCOUNT.", "");
+            assert!(rows.iter().any(|row| row.key == key), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_default_row_counts_per_page() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // General: 45 rows before, 24 of them advanced.
+        assert_eq!(every_general_row().len(), 45);
+        assert_eq!(general_rows(None).len(), 21);
+        // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
+        assert_eq!(APPEARANCE.len(), 18);
+        assert_eq!(appearance_rows(None).len(), 16);
+        // Performance: 8 before, 4 now.
+        assert_eq!(PERFORMANCE.len(), 8);
+        assert_eq!(performance_rows(None).len(), 4);
+        // Routing, for a Claude or Codex agent: its two call-default rows and 29 routing rows
+        // before; the model row and 17 routing rows now.
+        standard_room(dir.path())?;
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        for name in ["claude", "codex"] {
+            let group = page.groups.iter().find(|group| group.name == name).unwrap();
+            assert_eq!(2 + routing_fields(name).count(), 31);
+            assert_eq!(group.rows.len(), 18, "{name}");
+        }
+        Ok(())
     }
 
     #[test]

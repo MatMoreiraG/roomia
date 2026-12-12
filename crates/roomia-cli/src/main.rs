@@ -114,6 +114,11 @@ enum Action {
         #[command(subcommand)]
         action: ProfileAction,
     },
+    /// List the settings the Roomia app's Settings window knows.
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
     /// Answer the install questions (everything pre-selected) to write your default profile.
     Setup {
         /// Name of the new profile (asked otherwise; `mine` when accepting every answer).
@@ -472,6 +477,18 @@ enum RoomsAction {
         /// Remove the matching entries from the registry.
         #[arg(long)]
         confirm: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SettingsAction {
+    /// List the settings.json settings the window shows by default. With --all, also the
+    /// advanced settings of every file, marked, with the default and a one-line description. An
+    /// advanced setting appears in the window once its key is in its file.
+    List {
+        /// Include the advanced settings.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -1149,6 +1166,33 @@ fn trust_path(path: Option<PathBuf>, room_path: Option<&Path>) -> Result<PathBuf
     }
 }
 
+/// `roomia settings list [--all]`: one line per setting, grouped by file, an advanced one marked.
+fn print_settings(out: &mut impl io::Write, all: bool) -> Result<()> {
+    let mut file = "";
+    for row in roomia_core::settings::listing(all) {
+        if row.file != file {
+            if !file.is_empty() {
+                writeln!(out)?;
+            }
+            file = row.file;
+            writeln!(out, "{file}")?;
+        }
+        let mark = if row.advanced { "  [advanced]" } else { "" };
+        writeln!(
+            out,
+            "  {}{mark}  default: {}  {}",
+            row.key, row.default, row.help
+        )?;
+    }
+    if !all {
+        writeln!(
+            out,
+            "\nAdvanced settings are left out; `roomia settings list --all` shows them."
+        )?;
+    }
+    Ok(())
+}
+
 fn human_command() -> Result<()> {
     anyhow::ensure!(
         env::var_os("ROOMIA_ROLE").is_none(),
@@ -1403,6 +1447,11 @@ fn run(
                     "only the room's leader may change a room setting"
                 );
                 profiles::set(&Room::open(room_path)?, &setting, &value, &reason, &by)?;
+            }
+        },
+        Action::Settings { action } => match action {
+            SettingsAction::List { all } => {
+                print_settings(&mut io::stdout().lock(), all)?;
             }
         },
         Action::Setup {

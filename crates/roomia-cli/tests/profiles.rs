@@ -115,6 +115,34 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
+fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let plain = fixture.roomia(&["settings", "list"])?;
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    let plain = stdout(&plain);
+    assert!(plain.contains("startup.tab"), "{plain}");
+    assert!(!plain.contains("poll.room_ms") && !plain.contains("[advanced]"));
+    assert!(plain.contains("settings list --all"), "{plain}");
+
+    let all = fixture.roomia(&["settings", "list", "--all"])?;
+    assert!(all.status.success(), "{}", stderr(&all));
+    let all = stdout(&all);
+    let line = |key: &str| all.lines().find(|line| line.trim_start().starts_with(key));
+    let room = line("poll.room_ms").expect("poll.room_ms is listed");
+    assert!(room.contains("[advanced]") && room.contains("default: 1000"), "{room}");
+    assert!(room.len() > "poll.room_ms  [advanced]  default: 1000".len(), "{room}");
+    assert!(!line("startup.tab").unwrap().contains("[advanced]"));
+    for key in ["debug.fps_overlay", "custom.graph.lens", "tiers", "limits.weekly"] {
+        // Keys of the other files are listed under their file's name.
+        if key != "custom.graph.lens" {
+            assert!(line(key).is_some_and(|row| row.contains("[advanced]")), "{key}");
+        }
+    }
+    assert!(all.contains("hardware.toml") && all.contains("routing.toml"), "{all}");
+    Ok(())
+}
+
+#[test]
 fn init_without_a_name_uses_standard_and_matches_a_room_made_before_profiles() -> Result<()> {
     let fixture = Fixture::new()?;
     let output = fixture.roomia(&["init"])?;
