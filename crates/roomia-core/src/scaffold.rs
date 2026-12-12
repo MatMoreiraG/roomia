@@ -2043,6 +2043,34 @@ mod tests {
     }
 
     #[test]
+    fn module_maps_link_non_source_files_that_resolve() {
+        let fx = fixture(&[
+            ("src/lib.rs", "//! The fixture crate.\n\npub mod alpha;\n"),
+            ("src/alpha.rs", "//! Alpha items.\n\npub struct Alpha;\n"),
+            ("src/notes.md", "# Notes\n"),
+            ("src/data.json", "{}\n"),
+        ]);
+        let inv = inventory_of(&fx);
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("scaffold");
+        let files = snapshot(fx.vault.root());
+        let linked = files.values().any(|bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            text.contains("[[notes.md]]") && text.contains("[[data.json]]")
+        });
+        assert!(
+            linked,
+            "no module map links both files: {:?}",
+            files.keys().collect::<Vec<_>>()
+        );
+        let report = fx.vault.lint().expect("lint");
+        assert!(
+            report.broken_links.is_empty(),
+            "broken links: {:?}",
+            report.broken_links
+        );
+    }
+
+    #[test]
     fn a_user_note_on_the_same_path_suppresses_the_stub() {
         let fx = fixture(&[
             ("src/lib.rs", "//! The fixture crate.\n"),

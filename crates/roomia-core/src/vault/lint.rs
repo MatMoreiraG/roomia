@@ -423,15 +423,26 @@ fn resolve(
     names: &HashMap<String, BTreeSet<String>>,
 ) -> Option<String> {
     let key = target.trim().to_lowercase();
-    let key = key.strip_suffix(".md").unwrap_or(&key);
-    if let Some(rel) = paths.get(key) {
+    let bare = key.strip_suffix(".md").unwrap_or(&key);
+    if let Some(rel) = paths.get(bare) {
         return Some(rel.clone());
     }
-    names.get(key).and_then(|candidates| {
-        candidates
-            .iter()
-            .min_by_key(|rel| (rel.matches('/').count(), rel.as_str()))
-            .cloned()
+    let shallowest = |name: &str| {
+        names.get(name).and_then(|candidates| {
+            candidates
+                .iter()
+                .min_by_key(|rel| (rel.matches('/').count(), rel.as_str()))
+                .cloned()
+        })
+    };
+    // A file note for `notes.md` is `files/notes.md.md` with stem `notes.md`, so the full target
+    // is tried last, after the usual `.md`-less lookups.
+    shallowest(bare).or_else(|| {
+        if bare.len() == key.len() {
+            None
+        } else {
+            shallowest(&key).or_else(|| paths.get(&key).cloned())
+        }
     })
 }
 
