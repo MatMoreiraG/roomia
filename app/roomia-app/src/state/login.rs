@@ -104,6 +104,12 @@ pub fn providers(states: &[(Agent, LoginState)]) -> Vec<Provider> {
         .collect()
 }
 
+/// Whether `agent` may add another account once `signed_in` is true. agy keeps one login per
+/// system user, so only its first account works; every other provider can add accounts.
+pub fn can_add_another(agent: Agent, signed_in: bool) -> bool {
+    agent != Agent::Agy || !signed_in
+}
+
 impl Provider {
     pub fn name(&self) -> &'static str {
         self.agent.name()
@@ -131,16 +137,17 @@ impl Provider {
         }
     }
 
-    /// The button's action. It stays after a login, so more accounts can be added.
-    pub fn action(&self) -> &'static str {
-        match self.flow() {
+    /// The button's action, or `None` when the row has none. It stays after a login, so more
+    /// accounts can be added, except for agy, which keeps one login per system user.
+    pub fn action(&self) -> Option<&'static str> {
+        can_add_another(self.agent, self.count.signed_in > 0).then_some(match self.flow() {
             Flow::Primary => "Sign in",
             Flow::Additional => "Add another account",
-        }
+        })
     }
 
     /// The first account runs the provider's own login; once one is signed in, a click adds
-    /// another account.
+    /// another account, except for agy (see [`can_add_another`]).
     pub fn flow(&self) -> Flow {
         if self.count.signed_in == 0 {
             Flow::Primary
@@ -427,13 +434,26 @@ mod tests {
     #[test]
     fn a_signed_in_provider_offers_another_account() {
         let before = provider(Agent::Codex, &[(Agent::Codex, LoggedOut)]);
-        assert_eq!(before.action(), "Sign in");
+        assert_eq!(before.action(), Some("Sign in"));
         assert_eq!(before.flow(), Flow::Primary);
         let after = provider(Agent::Codex, &[(Agent::Codex, LoggedIn)]);
-        assert_eq!(after.action(), "Add another account");
+        assert_eq!(after.action(), Some("Add another account"));
         assert_eq!(after.flow(), Flow::Additional);
         let unknown = provider(Agent::Agy, &[(Agent::Agy, Unknown)]);
-        assert_eq!(unknown.action(), "Sign in");
+        assert_eq!(unknown.action(), Some("Sign in"));
+    }
+
+    #[test]
+    fn agy_offers_no_another_account_once_signed_in() {
+        let signed_in = provider(Agent::Agy, &[(Agent::Agy, LoggedIn)]);
+        assert_eq!(signed_in.action(), None);
+        assert!(!can_add_another(Agent::Agy, true));
+        let signed_out = provider(Agent::Agy, &[(Agent::Agy, LoggedOut)]);
+        assert_eq!(signed_out.action(), Some("Sign in"));
+        assert!(can_add_another(Agent::Agy, false));
+        // Other providers still offer their second account.
+        let codex = provider(Agent::Codex, &[(Agent::Codex, LoggedIn)]);
+        assert_eq!(codex.action(), Some("Add another account"));
     }
 
     #[test]
