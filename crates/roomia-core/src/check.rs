@@ -1520,7 +1520,7 @@ Diff in /work/src/main.rs:12:
             (
                 "mvn -q test",
                 MAVEN_COMPILE_FAILED,
-                "- /home/dev/calc/src/main/java/com/example/Calculator.java:[12,16] cannot find \
+                "- /work/calc/src/main/java/com/example/Calculator.java:[12,16] cannot find \
                  symbol\n  \
                  symbol:   variable y\n  \
                  location: class com.example.Calculator",
@@ -1538,7 +1538,7 @@ Diff in /work/src/main.rs:12:
                 CTEST_FAILED,
                 "- div (Failed)\n  \
                  div(6, 2) = 3, want 2\n  \
-                 /home/dev/calc/tests/div.c:14: assertion failed\n\
+                 /work/calc/tests/div.c:14: assertion failed\n\
                  - parse (Exception: SegFault)",
             ),
             ("ctest", CTEST_MIXED, "- div (Failed)\n- slow (Timeout)"),
@@ -1554,8 +1554,8 @@ Diff in /work/src/main.rs:12:
                 // msbuild prints the error twice; the digest once.
                 "dotnet test",
                 DOTNET_BUILD_FAILED,
-                "- /home/dev/calc/src/Calc/Calculator.cs(12,16): error CS0103: The name 'y' does \
-                 not exist in the current context [/home/dev/calc/src/Calc/Calc.csproj]",
+                "- /work/calc/src/Calc/Calculator.cs(12,16): error CS0103: The name 'y' does \
+                 not exist in the current context [/work/calc/src/Calc/Calc.csproj]",
             ),
         ];
         for (command, excerpt, expected) in cases {
