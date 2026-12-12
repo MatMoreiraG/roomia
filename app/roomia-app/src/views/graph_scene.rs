@@ -152,7 +152,7 @@ const LAND_HOVER_TINT: f32 = 0.06;
 /// The other lands' coast and dot alpha while one is hovered.
 const LAND_DIM: f32 = 0.4;
 /// The continent coastline width, pixels.
-const LAND_STROKE: f32 = 1.4;
+const LAND_STROKE: f32 = 2.0;
 /// Region name size per pixel of the square root of its area on screen, and its limits as
 /// multiples of the small text size.
 const REGION_LABEL_SCALE: f32 = 0.075;
