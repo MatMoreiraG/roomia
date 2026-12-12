@@ -2867,7 +2867,8 @@ mod tests {
         let fx = Fixture::new()?;
         let checkout = workspace::integration_checkout(&fx.room)?;
         let build_file = checkout.path().join("checks/build-output");
-        let host_dir = crate::sandbox_fixture_dir()?;
+        // The merge sandbox masks /tmp and the fixture cache. /var/tmp is visible read-only.
+        let host_dir = tempfile::tempdir_in("/var/tmp")?;
         let outside = host_dir.path().join("outside");
         fs::write(&outside, "host file")?;
         fx.config(&format!(

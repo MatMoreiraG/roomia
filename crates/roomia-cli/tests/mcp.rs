@@ -5065,24 +5065,20 @@ fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()>
 }
 
 #[test]
-fn isolated_merge_lands_the_work_and_preserves_ignored_files() -> Result<()> {
+fn isolated_merge_cleans_job_files_and_preserves_main_ignored_files() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
+    let main_ignored = project.join("ignored/data");
+    fs::create_dir(project.join("ignored"))?;
+    fs::write(&main_ignored, "main copy\n")?;
+
     let result = fixture.call(&["chair-a", "ignored", "--role", "operator"])?;
     assert_eq!(result["text"], "done");
-    assert!(
-        result["warning"]
-            .as_str()
-            .unwrap()
-            .contains("but kept worktree")
-    );
-    // Called agents no longer commit or stage (#98): roomia seals the diff. What stays covered here is
-    // that a merge lands the work and keeps ignored files in the retained checkout.
+    assert_eq!(result["merge"]["state"], "accepted_unverified", "{result}");
+    assert!(result["warning"].is_null(), "{result}");
     assert_eq!(fs::read_to_string(project.join("saved"))?, "merged\n");
-    assert_eq!(
-        fs::read_to_string(fixture.cwd("chair-a")?.join("ignored/data"))?,
-        "keep me\n"
-    );
+    assert_eq!(fs::read_to_string(main_ignored)?, "main copy\n");
+    assert!(!fixture.cwd("chair-a")?.try_exists()?);
     Ok(())
 }
 
