@@ -1211,6 +1211,62 @@ fn preflight_refuses_a_missing_agent_before_a_job_exists() -> Result<()> {
 }
 
 #[test]
+fn a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    write_fixture_script(&dir.path().join("devin"), FAKE_DEVIN)?;
+    let call = |agent: &str, model: &str, dry_run: bool| -> Result<Value> {
+        Ok(transcript(
+            &room,
+            dir.path(),
+            &[tool(
+                1,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":agent,"task":"Fix the parser","model":model,"allow_unknown_model":true,"dry_run":dry_run}),
+            )],
+            false,
+        )?
+        .remove(0))
+    };
+    let refused = call("devin", "swe-2-flash-high", false)?;
+    assert_eq!(refused["result"]["isError"], true);
+    let text = content(&refused);
+    assert!(
+        text.contains("swe-2-flash-high")
+            && text.contains("Free")
+            && text.contains("another model"),
+        "{text}"
+    );
+    assert_eq!(job_records(&room)?, 0);
+
+    let dry = data(&call("devin", "swe-2-flash-high", true)?);
+    assert_eq!(dry["would_start"], false);
+    let refusals = dry["refusals"].to_string();
+    assert!(
+        refusals.contains("swe-2-flash-high") && refusals.contains("Free"),
+        "{refusals}"
+    );
+
+    // The issue's model: `plans.rs` lists adaptive as paid for devin.
+    let adaptive = data(&call("devin", "adaptive", true)?);
+    assert!(
+        adaptive["refusals"].to_string().contains("adaptive"),
+        "{adaptive}"
+    );
+
+    // A free model and a model the research does not list (unknown) are not refused for the plan.
+    for model in ["swe-2-flash", "mystery-model"] {
+        let dry = data(&call("devin", model, true)?);
+        assert!(
+            !dry["refusals"].to_string().contains("plan"),
+            "{model}: {dry}"
+        );
+    }
+    assert_eq!(job_records(&room)?, 0);
+    Ok(())
+}
+
+#[test]
 fn continues_jobs_and_reports_per_call_costs() -> Result<()> {
     let dir = fixture_dir()?;
     let workspace = dir.path().join("workspace");
@@ -1596,7 +1652,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     )?;
     write_call_defaults(
         dir.path(),
-        json!({"opencode": {"model": "example/model-free"}}),
+        json!({"opencode": {"model": "opencode/iceman-free"}}),
     )?;
     let opencode = dir.path().join("opencode");
     fs::write(
@@ -1604,26 +1660,35 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"s\",\"part\":{\"text\":\"done\"}}'\n",
     )?;
     fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
-    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
-    let replies = transcript(
+    let configured_reply = transcript(
         &room,
         dir.path(),
-        &[
-            tool(
-                3,
-                "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files"}),
-            ),
-            tool(
-                4,
-                "call_agent",
-                json!({"plan":"none","agent":"opencode","task":"Format files","model":"example/paid",
-                       "model_reason": "Compare against the paid model.",
-                       "session_hours": 3, "reason": "standalone: This formatting comparison needs the paid model."}),
-            ),
-        ],
+        &[tool(
+            3,
+            "call_agent",
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files"}),
+        )],
         false,
     )?;
+    // A paid model needs a plan that is not Free, so the second call runs on a paid account.
+    fs::write(
+        dir.path().join(".config/roomia/settings.json"),
+        json!({"call_defaults": {"opencode": {"model": "opencode/iceman-free"}}, "plan_labels": {"opencode": "Zen"}}).to_string(),
+    )?;
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
+    let overridden_reply = transcript(
+        &room,
+        dir.path(),
+        &[tool(
+            4,
+            "call_agent",
+            json!({"plan":"none","agent":"opencode","task":"Format files","model":"example/paid",
+                   "model_reason": "Compare against the paid model.",
+                   "session_hours": 3, "reason": "standalone: This formatting comparison needs the paid model."}),
+        )],
+        false,
+    )?;
+    let replies = [configured_reply[0].clone(), overridden_reply[0].clone()];
     approver.join().unwrap()?;
     let configured = data(&replies[0]);
     let overridden = data(&replies[1]);
@@ -1668,7 +1733,7 @@ fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
     )?;
     write_call_defaults(
         dir.path(),
-        json!({"opencode": {"model": "example/open"}, "codex": {"model": "example/codex"}}),
+        json!({"opencode": {"model": "opencode/big-pickle"}, "codex": {"model": "example/codex"}}),
     )?;
     for (name, script) in [
         (
@@ -1698,8 +1763,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     )?;
     let route = data(&response[0]);
     assert_eq!(route["agent"], "opencode");
-    assert_eq!(route["model"], "example/open");
-    assert_eq!(route["ranked"][0]["model"], "example/open");
+    assert_eq!(route["model"], "opencode/big-pickle");
+    assert_eq!(route["ranked"][0]["model"], "opencode/big-pickle");
     assert_eq!(route["ranked"][1]["model"], "example/codex");
     assert_eq!(route["ranked"][1]["agent"], "codex");
     assert_eq!(data(&response[1])["agent"], "codex");
@@ -1717,7 +1782,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             tool(
                 2,
                 "call_agent",
-                json!({"plan":"none","agent":"auto","tier":"junior","task":"Design a cache","model":"example/explicit",
+                json!({"plan":"none","agent":"auto","tier":"junior","task":"Design a cache","model":"opencode/iceman-free",
                        "model_reason": "Exercise the same explicit model on both attempts.",
                        "reason":"standalone: Exercise the same explicit model on both attempts."}),
             ),
@@ -1740,11 +1805,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     let estimate = second["cost_estimate"].as_str().unwrap();
     assert!(estimate.contains("codex: ~31k tok, "), "{estimate}");
     let opencode_args = fs::read_to_string(dir.path().join("opencode-args"))?;
-    assert!(opencode_args.contains("--model\nexample/open\n"));
-    assert!(opencode_args.contains("--model\nexample/explicit\n"));
+    assert!(opencode_args.contains("--model\nopencode/big-pickle\n"));
+    assert!(opencode_args.contains("--model\nopencode/iceman-free\n"));
     let codex_args = fs::read_to_string(room.path().join("codex-args"))?;
     assert!(codex_args.contains("-m\nexample/codex\n"));
-    assert!(codex_args.contains("-m\nexample/explicit\n"));
+    assert!(codex_args.contains("-m\nopencode/iceman-free\n"));
     let costs = || -> Result<Vec<Value>> {
         Ok(fs::read_to_string(room.path().join("costs.log"))?
             .lines()
@@ -1817,7 +1882,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     let costs = costs()?;
     assert_eq!(costs.len(), 5);
     assert_eq!(costs[0]["model"], "example/codex");
-    assert_eq!(costs[1]["model"], "example/explicit");
+    assert_eq!(costs[1]["model"], "opencode/iceman-free");
     assert_eq!(costs[2]["model"], "example/codex");
     assert_eq!(costs[3]["model"], "example/cli");
     assert_eq!(costs[4]["model"], Value::Null);
@@ -9275,7 +9340,7 @@ case "$1" in
         [ -e "$HOME/logged-out" ] && exit 1
         exit 0 ;;
     models)
-        printf 'Available models (2 families)\n\nAdaptive (adaptive)\n  adaptive    Adaptive  [$0.5 / 1M Input]\n\nSWE-2 (swe-2)\n  aliases: swe\n  swe-2-high    SWE-2 High  [$0.5 / 1M Input]\n'
+        printf 'Available models (2 families)\n\nAdaptive (adaptive)\n  adaptive    Adaptive  [$0.5 / 1M Input]\n\nSWE-2 (swe-2)\n  aliases: swe\n  swe-2-flash    SWE-2 Flash  [$0.5 / 1M Input]\n'
         exit 0 ;;
 esac
 log="$HOME/.local/share/devin/calls"
@@ -9362,7 +9427,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     assert!(first.ends_with("write=blocked\n"), "{first}");
 
     // Writing: --permission-mode smart and the call_defaults model, in the workspace.
-    write_call_defaults(root.path(), json!({"devin": {"model": "swe-2-high"}}))?;
+    write_call_defaults(root.path(), json!({"devin": {"model": "swe-2-flash"}}))?;
     let write = call(&["devin", "Write the file"])?;
     assert!(write.status.success(), "{}", stderr(&write));
     assert_eq!(fs::read_to_string(project.join("pwned.txt"))?, "written\n");
@@ -9371,7 +9436,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         second.contains("--permission-mode\nsmart\n--process-model"),
         "{second}"
     );
-    assert!(second.contains("--model\nswe-2-high\n"), "{second}");
+    assert!(second.contains("--model\nswe-2-flash\n"), "{second}");
     assert!(second.ends_with("write=ok\n"), "{second}");
 
     // Usage reaches the cost log from the export's final_metrics.
@@ -9381,7 +9446,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         .collect::<std::result::Result<_, _>>()?;
     assert_eq!(costs.len(), 2);
     assert_eq!(costs[1]["agent"], "devin");
-    assert_eq!(costs[1]["model"], "swe-2-high");
+    assert_eq!(costs[1]["model"], "swe-2-flash");
     assert_eq!(
         [
             &costs[1]["input_tokens"],

@@ -630,6 +630,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             }
         };
         let mut prepare = || -> Result<_> {
+            refuse_model_above_plan(instance, config.model.as_deref())?;
             let choices = Choices::load(instance, &settings);
             let model_warning = choices.model_warning(
                 instance.name(),
@@ -1581,6 +1582,30 @@ fn execute(
         return Ok(result);
     }
     anyhow::bail!("no job attempts")
+}
+
+/// Refuses a model the account's plan cannot use, before a chair or a worktree is taken. Only
+/// `plans::model_is_free` data counts: a model it does not list (`None`) goes through.
+fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<()> {
+    let Some(model) = model else {
+        return Ok(());
+    };
+    let account = instance.account_name();
+    let adapter = instance.adapter().name();
+    let Ok(settings) = roomia_core::settings::SettingsFile::load_default() else {
+        return Ok(());
+    };
+    let plan = roomia_core::plans::plan_label_in(&settings, account, Some(adapter));
+    if plan.as_deref() == Some("Free")
+        && roomia_core::plans::model_is_free(adapter, model) == Some(false)
+    {
+        anyhow::bail!(
+            "{account}: model {model} is not available on its Free plan. Pick another model \
+             or an agent whose plan includes it; no job \
+             was started."
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
