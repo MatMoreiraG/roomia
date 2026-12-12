@@ -48,6 +48,11 @@ impl Adapter for Copilot {
             &self.0,
             prompt,
             |room, config, role, session, prompt| {
+                // A resumed session's record file also holds the earlier turns; count from here.
+                let from = session
+                    .resume
+                    .as_deref()
+                    .map_or(0, |id| session_file_len(&config.home, id));
                 let cmd = headless_cmd(config, room, session.resume.as_deref(), prompt, role);
                 let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
                     state_dirs(&config.home)
@@ -68,6 +73,14 @@ impl Adapter for Copilot {
                     || Ok(()),
                 )?;
                 let mut parsed = parse(&output.stdout);
+                if let Ok(reply) = &mut parsed {
+                    let id = if reply.session_id.is_empty() {
+                        session.observed.clone().unwrap_or_default()
+                    } else {
+                        reply.session_id.clone()
+                    };
+                    reply.usage = session_usage(&config.home, &id, from);
+                }
                 // The result event only says "CLI exited with code N"; the reason is on stderr.
                 let stderr_line = stderr_error(&output.stderr);
                 if let (Err(error), Some(line)) = (&parsed, &stderr_line)
@@ -164,6 +177,43 @@ fn headless_cmd(
         cmd.arg("--deny-tool=write");
     }
     cmd
+}
+
+fn session_file(home: &Path, id: &str) -> PathBuf {
+    home.join(".copilot")
+        .join("session-state")
+        .join(id)
+        .join("events.jsonl")
+}
+
+fn session_file_len(home: &Path, id: &str) -> u64 {
+    fs::metadata(session_file(home, id)).map_or(0, |metadata| metadata.len())
+}
+
+/// Token counts of one call. The headless stream has none, but Copilot writes a
+/// `session.usage_record` per model call into its own session folder. Only those numbers are read,
+/// from byte `from` on. Input includes the cached part, as in the other adapters.
+fn session_usage(home: &Path, id: &str, from: u64) -> Usage {
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        return Usage::default();
+    }
+    let Ok(bytes) = fs::read(session_file(home, id)) else {
+        return Usage::default();
+    };
+    let start = usize::try_from(from).map_or(bytes.len(), |from| from.min(bytes.len()));
+    let mut total = Usage::default();
+    for event in json_lines(&bytes[start..]) {
+        if event["type"].as_str() != Some("session.usage_record") {
+            continue;
+        }
+        let usage = &event["data"]["usage"];
+        total.add(Usage {
+            input_tokens: usage["inputTokens"].as_u64().unwrap_or(0),
+            cached_tokens: usage["cacheReadTokens"].as_u64().unwrap_or(0),
+            output_tokens: usage["outputTokens"].as_u64().unwrap_or(0),
+        });
+    }
+    total
 }
 
 fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
@@ -487,6 +537,49 @@ mod tests {
                 .to_string()
                 .contains("Copilot reported")
         );
+    }
+
+    #[test]
+    fn reads_tokens_from_the_session_records_of_this_call_only() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join(".copilot/session-state/s1");
+        fs::create_dir_all(&dir)?;
+        let record = |input: u64, cached: u64, output: u64| {
+            format!(
+                "{{\"type\":\"session.usage_record\",\"data\":{{\"usage\":{{\"inputTokens\":{input},\"cacheReadTokens\":{cached},\"outputTokens\":{output},\"reasoningTokens\":5}}}}}}\n"
+            )
+        };
+        let first = format!(
+            "{{\"type\":\"assistant.message\"}}\n{}{}",
+            record(100, 40, 10),
+            record(200, 90, 20)
+        );
+        fs::write(dir.join("events.jsonl"), &first)?;
+        let all = session_usage(home.path(), "s1", 0);
+        assert_eq!(
+            all,
+            Usage {
+                input_tokens: 300,
+                cached_tokens: 130,
+                output_tokens: 30
+            }
+        );
+        let resumed = session_file_len(home.path(), "s1");
+        fs::write(
+            dir.join("events.jsonl"),
+            format!("{first}{}", record(50, 10, 5)),
+        )?;
+        assert_eq!(
+            session_usage(home.path(), "s1", resumed),
+            Usage {
+                input_tokens: 50,
+                cached_tokens: 10,
+                output_tokens: 5
+            }
+        );
+        assert_eq!(session_usage(home.path(), "missing", 0), Usage::default());
+        assert_eq!(session_usage(home.path(), "../s1", 0), Usage::default());
+        Ok(())
     }
 
     #[test]
