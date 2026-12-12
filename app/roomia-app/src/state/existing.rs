@@ -183,7 +183,7 @@ mod tests {
     /// A stand-in for another leader: a process this test starts, with a run id. `script` writes
     /// the file `READY` stands for once it is set up.
     fn other_leader(run: &str, script: &str, ready: &Path) -> std::process::Child {
-        let child = Command::new("/bin/sh")
+        let mut child = Command::new("/bin/sh")
             .args([
                 "-c",
                 &script.replace("READY", &format!("'{}'", ready.display())),
@@ -193,8 +193,27 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        assert!(wait_until(Duration::from_secs(5), || ready.exists()));
+        // Poll for the file instead of assuming the child is ready after a fixed time; a loaded
+        // machine can delay the shell by many seconds.
+        if !wait_until(Duration::from_secs(30), || ready.exists()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the stand-in leader (run {run}) did not create its READY file {} within 30 s",
+                ready.display()
+            );
+        }
         child
+    }
+
+    /// Kills and reaps the stand-in leader when the test ends, including when an assertion fails.
+    struct Reaper(std::process::Child);
+
+    impl Drop for Reaper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     fn record(room: &Path, workspace: &Path, pid: u32, run: &str, program: &str) -> Record {
@@ -361,18 +380,20 @@ mod tests {
     fn an_unverified_leader_blocks_resume() {
         let dir = tempfile::tempdir().unwrap();
         let run = leaders::new_run_id();
-        let mut child = other_leader(&run, ": > READY; exec sleep 30", &dir.path().join("ready2"));
+        let mut child = Reaper(other_leader(
+            &run,
+            ": > READY; exec sleep 30",
+            &dir.path().join("ready2"),
+        ));
         let unverified = Record {
             birth: None,
-            ..record(dir.path(), dir.path(), child.id(), &run, "claude")
+            ..record(dir.path(), dir.path(), child.0.id(), &run, "claude")
         };
         let error = end_for_resume(&unverified, Grace::default()).unwrap_err();
         assert!(
             error.contains("not signalled") || error.contains("not verified"),
             "{error}"
         );
-        assert!(child.try_wait().unwrap().is_none(), "it was signalled");
-        child.kill().unwrap();
-        child.wait().unwrap();
+        assert!(child.0.try_wait().unwrap().is_none(), "it was signalled");
     }
 }
