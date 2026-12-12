@@ -1660,7 +1660,7 @@ impl Render for RoomiaApp {
         if let Some(job) = self.memory.sync_preview(self.sidebar_open) {
             self.spawn_card_layout(job, cx);
         }
-        let sidebar = self.sidebar(cx);
+        let sidebar = self.sidebar(window, cx);
         let right = theme.layout.sidebar_side == crate::theme::Side::Right;
         div()
             .relative()

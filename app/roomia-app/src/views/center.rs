@@ -1049,7 +1049,9 @@ impl RoomiaApp {
         };
         let (name, id) = match which {
             TopCard::MergeQueue => ("Merge queue", "top-card-merge"),
-            TopCard::SwitchLeader | TopCard::Setting(_) => ("Switch leader", "switch-leader-card"),
+            TopCard::SwitchLeader | TopCard::Rooms | TopCard::Setting(_) => {
+                ("Switch leader", "switch-leader-card")
+            }
         };
         let (line, line_color, has_items) = match (which, details) {
             (_, None) => (String::new(), c.muted, false),
@@ -1062,7 +1064,7 @@ impl RoomiaApp {
                 };
                 (merge.line(), color, merge.has_items())
             }
-            (TopCard::SwitchLeader | TopCard::Setting(_), Some(details)) => {
+            (TopCard::SwitchLeader | TopCard::Rooms | TopCard::Setting(_), Some(details)) => {
                 (details.name.clone(), c.muted, false)
             }
         };
@@ -1227,7 +1229,7 @@ impl RoomiaApp {
                 merge_rows(&details.merge, &self.merge_diffs, &theme),
                 details.merge.other_rooms_line(),
             ),
-            TopCard::SwitchLeader | TopCard::Setting(_) => {
+            TopCard::SwitchLeader | TopCard::Rooms | TopCard::Setting(_) => {
                 ("Switch leader".to_owned(), Vec::new(), None)
             }
         };
