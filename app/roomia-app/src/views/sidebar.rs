@@ -326,6 +326,10 @@ impl RoomiaApp {
                     .child(new_room_button)
                     .child(open_room_button)
                     .child(filter_button)
+                    .child(
+                        self.head_button("open-accounts", Icon::Lock, "Accounts", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_login(cx))),
+                    )
                     .child(self.settings_button(cx))
                     .child(
                         self.head_button("close-sidebar", Icon::Side, "Collapse sidebar", false)

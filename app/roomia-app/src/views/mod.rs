@@ -8,6 +8,7 @@ mod fps_overlay;
 mod globe;
 mod graph_scene;
 mod jobs;
+mod login;
 mod marquee;
 mod memory;
 mod memory_graph;
@@ -318,6 +319,8 @@ pub struct RoomiaApp {
     close_focus: gpui::FocusHandle,
     /// Takes the keys while the New room dialog is shown.
     new_room_focus: gpui::FocusHandle,
+    /// The Sign in screen while it is open (`login`).
+    login: Option<login::LoginScreen>,
     /// "Resume here and end the other" in progress.
     takeover: Option<existing::Takeover>,
     /// Call approval requests that leaders' calls wait on (`views::approvals`).
@@ -380,6 +383,7 @@ impl RoomiaApp {
                 cx,
             ),
             Self::watch_approvals(cx),
+            Self::watch_login_start(window, cx),
         ];
         if let Some(delay) = options.exit_after {
             let start = Instant::now();
@@ -501,6 +505,7 @@ impl RoomiaApp {
             close_rooms: Vec::new(),
             close_focus: cx.focus_handle(),
             new_room_focus: cx.focus_handle(),
+            login: None,
             takeover: None,
             approvals: Default::default(),
             focus_pending: false,
@@ -1627,6 +1632,7 @@ impl Render for RoomiaApp {
                 self.focus_leader_pane(window, cx);
             }
         }
+        self.sync_login_focus(window, cx);
         if self.memory_editor_focus_pending {
             self.memory_editor_focus_pending = false;
             self.memory_editor_focus.focus(window, cx);
@@ -1672,6 +1678,7 @@ impl Render for RoomiaApp {
                 }
             })
             .children(self.menu_backdrop(cx))
+            .children(self.login_overlay(cx))
             .children(self.approval_overlay(cx))
             .children(self.takeover_overlay(cx))
             .children(self.new_room_overlay(cx))

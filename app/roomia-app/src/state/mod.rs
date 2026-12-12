@@ -31,6 +31,7 @@ pub mod jobs;
 pub mod leader;
 pub mod leader_status;
 pub mod line_input;
+pub mod login;
 pub mod map_level;
 pub mod memory;
 pub mod memory_index;

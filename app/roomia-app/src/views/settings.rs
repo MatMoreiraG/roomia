@@ -113,6 +113,7 @@ impl RoomiaApp {
             theme_overridden: self.theme_overridden,
             file_poll_wake: self.file_poll_wake.clone(),
             settings_source: SettingsSource::new(self.settings_path.clone()),
+            main: cx.entity().downgrade(),
         };
         let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
         let opened = cx.open_window(
@@ -160,11 +161,15 @@ pub struct SettingsWindowStart {
     pub theme_overridden: bool,
     pub file_poll_wake: Rc<FilePollWake>,
     pub settings_source: SettingsSource,
+    /// The main window's view, for the Accounts button.
+    pub main: gpui::WeakEntity<RoomiaApp>,
 }
 
 /// The Settings window's root view: the page state plus the file state it edits.
 pub struct SettingsWindow {
     view: SettingsView,
+    /// The main window's view, where the Accounts button opens Sign in.
+    main: gpui::WeakEntity<RoomiaApp>,
     theme: Arc<Theme>,
     theme_note: ThemeNote,
     /// The settings in use: the last good read of settings.json, else the defaults.
@@ -234,6 +239,7 @@ impl SettingsWindow {
         ];
         Self {
             view: SettingsView::new(),
+            main: start.main,
             theme: start.theme,
             theme_note: start.theme_note,
             theme_choice: start.settings.theme_file.clone(),
@@ -763,6 +769,16 @@ impl SettingsWindow {
                     }))
             }))
             .child(div().flex_1())
+            .child(
+                button(&theme, "settings-accounts", "Accounts", false).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        // Sign in lives in the main window; closing Settings brings it back.
+                        if this.main.update(cx, |app, cx| app.open_login(cx)).is_ok() {
+                            window.remove_window();
+                        }
+                    },
+                )),
+            )
             .child(
                 self.icon_button("close-settings", Icon::Close, cx)
                     .on_click(cx.listener(|_, _, window, _| window.remove_window())),
