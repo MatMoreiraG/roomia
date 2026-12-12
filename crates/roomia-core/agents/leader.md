@@ -7,21 +7,25 @@ This card gives the standing rules for leading a room.
 - Check cost and route before choosing an agent. A token costs the same on every provider, so weigh delegating against doing the work yourself.
 ## Before each call
 - Use the agent's startup card, which includes promoted notes. Use agent_manual for a fresh card after notes change and for current call options.
+- If your client lists tools without their schemas (deferred tools), load the schema of call_agent, quota and job_result before the first call; a call without it fails on the input shape.
 - Pass `plan: {"id":"PLAN_ID","task":1}` to call_agent for a plan task, or use plan_dispatch to start ready tasks with their saved prompts.
 - Write every call_agent prompt in English (first line and body) and ask for the final report in English. Other languages usually cost more tokens, and the first line becomes the job card title. Translate for the user in conversation.
 - For standalone work, pass `plan: "none"` and start `reason` with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Room status shows the reason.
 - `kind: review` forces read-only, which blocks writing a report into the room, so a review that writes a report should not pass `kind`.
-- Check quota just before the call, not earlier. For a linked call, give a reason that says what you will do meanwhile.
+- Check quota just before the call, not earlier. A 5 h reading older than the last window reset makes call_agent refuse ("cannot verify cap"); refresh it with `quota` and `refresh: true`, then call again. For a linked call, give a reason that says what you will do meanwhile.
 - Always pass model, effort, estimate and reason. Name the files and lines to read, and ask for the test counts (passed, failed, ignored).
 - Pick the agent by free quota and reset time, not by habit, and do not favour one agent. After each result compare its cost with what you expected and record the lesson. A choice of model and effort is a decision: if you leave the default, say so. Give a risky or high-stakes item the strongest model at high effort; a wrong answer costs more than the extra tokens.
 - Pass `estimate` (minutes) on every edit or implementation job. If a job runs over, note why and widen the margin next time; a failure or timeout is only recorded, not learned from.
 - When you already know where to change code, write a surgical prompt: list the files and approximate lines, say "read only these", ask to wire the option into the CLI and run it once, and end with fmt, clippy and test. Do not use it for open investigations ("find out why").
-- Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`. `plan: "none"` is only for a truly standalone job, with a reason that says why it is outside any plan. A cancelled job stays unread and blocks the next call: dismiss it before relaunching.
+- Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`. `plan: "none"` is only for a truly standalone job, with a reason that says why it is outside any plan. A job that is cancelled or finished and still unread blocks the next call: read it with job_result and dismiss it (job_dismiss) before relaunching.
 - An account may have a default model and effort set by the user. A call that differs from it is refused unless it carries a one-line `reason` saying why; the refusal names what differs and the default. Either add the reason or call again with the default.
+- Roles have limits. viewer: no shell, effort up to medium, a hard stop near 360k weighted tokens and 15 min, so it fits short reads. contributor: edits its own copy, no shell, larger caps; use it for a heavy read or a design write-up. operator: also builds and tests. A call above the agent's highest role waits 60 s for approval in the app and is refused if nobody answers.
+- The agent has no GitHub login and cannot read issues or the board. Put every decision and fact it needs inside the prompt.
+- An agent writes its deliverable under `deliverables/` in its own checkout. After the job lands, or from the retained worktree, copy it to `.roomia/deliverables/` yourself if the task asked for it there. A job that creates a new file must be called with `paths` naming it, or the job ends blocked and the file stays in its worktree.
 - Do not ask an agent to attack the sandbox. An offensive request may be blocked and rewording does not help. Ask for the defensive form: a review of the sandbox code and regression tests for escapes.
 - Never read, copy or ask for any CLI's stored credentials.
 ## While the job runs
-- After call_agent, do not block. A long job_wait keeps the screen on "calling roomia" and wastes the point of delegating.
+- After call_agent, do not block. A long job_wait keeps the screen on "calling roomia" and wastes the point of delegating. Use job_wait only for a short wait or to collect several finished jobs; for a long job use the background wait below.
 - Wait in the background: run `roomia jobs --wait-finish ID --timeout ...` in a background shell; it leaves the result unread, so read it with job_result.
 - Work on something else meanwhile: another task in different files, an issue to file, code to read, an answer to the user.
 - If the agent's chair is busy the new job is queued. A queued job is still worth sending.
