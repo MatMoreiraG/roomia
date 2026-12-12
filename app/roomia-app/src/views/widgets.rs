@@ -74,6 +74,8 @@ pub enum Icon {
     Folder,
     Close,
     Gear,
+    Plus,
+    Search,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
@@ -160,6 +162,21 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
         Icon::Close => {
             poly(&mut p, &[(3.5, 3.5), (10.5, 10.5)]);
             poly(&mut p, &[(10.5, 3.5), (3.5, 10.5)]);
+        }
+        Icon::Plus => {
+            poly(&mut p, &[(7., 2.5), (7., 11.5)]);
+            poly(&mut p, &[(2.5, 7.), (11.5, 7.)]);
+        }
+        Icon::Search => {
+            // A lens and its handle.
+            let lens: Vec<(f32, f32)> = (0..=16)
+                .map(|step| {
+                    let angle = step as f32 * std::f32::consts::PI / 8.0;
+                    (5.8 + 3.7 * angle.cos(), 5.8 + 3.7 * angle.sin())
+                })
+                .collect();
+            poly(&mut p, &lens);
+            poly(&mut p, &[(8.5, 8.5), (12., 12.)]);
         }
         Icon::Gear => {
             // Eight teeth round a ring, then the hub.
