@@ -90,9 +90,10 @@ figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap
 .model-table { width: 100%; border-collapse: collapse; text-align: left; table-layout: fixed; }
 .model-table th, .model-table td { padding: 2rem 1.5rem 2rem 0; border-bottom: 1px solid #414868; vertical-align: top; }
 .model-table thead th { color: var(--muted); font: .75rem/1.5 ui-monospace, monospace; padding-block: 0 1rem; }
-.model-table th:first-child { width: 55%; }
+.model-table th:first-child { width: 28%; }
+.model-table th:nth-child(2) { width: 34%; }
 .model-table tbody th { font-size: 1.25rem; font-weight: 500; letter-spacing: -.025em; }
-.model-table td { color: var(--muted); }
+.model-table td { color: var(--text); }
 .model-table .limit { padding-right: 0; color: var(--accent); font-size: .9375rem; }
 .dry-prompts { display: grid; grid-template-columns: 3fr 2fr; align-items: center; gap: 6rem; padding-block: 5rem; border-bottom: 1px solid var(--line); }
 .dry-prompts p { max-width: 640px; font-size: 1.125rem; color: var(--muted); }
