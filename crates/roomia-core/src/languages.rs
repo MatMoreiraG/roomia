@@ -53,6 +53,10 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("groovy", include_str!("languages/builtin/groovy.toml")),
     ("haskell", include_str!("languages/builtin/haskell.toml")),
     ("java", include_str!("languages/builtin/java.toml")),
+    (
+        "javascript",
+        include_str!("languages/builtin/javascript.toml"),
+    ),
     ("julia", include_str!("languages/builtin/julia.toml")),
     ("kotlin", include_str!("languages/builtin/kotlin.toml")),
     ("lua", include_str!("languages/builtin/lua.toml")),
@@ -1031,11 +1035,22 @@ mod tests {
         );
         assert_eq!(set.for_path("a/b.rs").unwrap().id, "rust");
         assert_eq!(set.for_path("a/b.TSX").unwrap().id, "typescript");
-        assert!(set.for_path("a/b.js").is_none());
+        assert_eq!(set.for_path("a/b.js").unwrap().id, "javascript");
         assert!(set.ignores_dir("node_modules"));
         assert!(set.ignores_dir("target"));
         assert!(!set.ignores_dir("src"));
         assert_eq!(set.get("rust").unwrap().module_label, "crate");
+    }
+
+    #[test]
+    fn javascript_extensions_resolve_to_javascript() {
+        let set = LanguageSet::built_in();
+        for path in ["a.js", "a.jsx", "a.mjs", "a.cjs"] {
+            assert_eq!(set.for_path(path).unwrap().id, "javascript", "{path}");
+        }
+        for path in ["a.ts", "a.tsx"] {
+            assert_eq!(set.for_path(path).unwrap().id, "typescript", "{path}");
+        }
     }
 
     #[test]

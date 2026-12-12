@@ -15,7 +15,7 @@ on it. The built-in TypeScript file is the reference example:
 Roomia loads language files from three places, in this order:
 
 1. Built in. The files in `crates/roomia-core/src/languages/builtin/` are compiled into the
-   roomia binary. Today there are two: `rust.toml` and `typescript.toml`.
+   roomia binary. Among them are `rust.toml`, `typescript.toml` and `javascript.toml`.
 2. Your config folder: `~/.config/roomia/languages/` (or `$XDG_CONFIG_HOME/roomia/languages/`
    when that variable is set). These apply to every room you open.
 3. The room: `languages/` inside the room folder. For a project room that is

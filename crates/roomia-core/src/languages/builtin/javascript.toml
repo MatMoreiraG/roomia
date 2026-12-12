@@ -1,0 +1,36 @@
+# JavaScript. Built into roomia. TypeScript (.ts, .tsx, .mts, .cts) has its own file,
+# typescript.toml.
+
+name = "JavaScript"
+module_label = "package"
+extensions = ["js", "jsx", "mjs", "cjs"]
+ignore_dirs = ["node_modules", "dist", "coverage", ".next"]
+entry_points = ["package.json"]
+module_roots = ["src"]
+
+# One line at a time. Each pattern names the imported path `path`.
+import_patterns = [
+  # import x from './a'; import { a, b } from './a'
+  '''^\s*import\s+[^'"]*?\s+from\s+['"](?<path>[^'"]+)['"]''',
+  # import './side-effect'
+  '''^\s*import\s+['"](?<path>[^'"]+)['"]''',
+  # export * from './a'; export { a } from './a'
+  '''^\s*export\s+(?:\*|\{[^}]*\})(?:\s+as\s+\w+)?\s+from\s+['"](?<path>[^'"]+)['"]''',
+  # the last line of an import or export spread over several lines: } from './a'
+  '''^\s*\}\s*from\s+['"](?<path>[^'"]+)['"]''',
+  # require('./a') and import('./a')
+  '''\b(?:require|import)\(\s*['"](?<path>[^'"]+)['"]\s*\)''',
+]
+
+doc_comments = ["/** */", "//"]
+
+# Top-level declarations only (no leading spaces), so class members stay out of the outline.
+# `vis` marks exported items: only those go to the file's Defines list.
+outline_patterns = [
+  '''^(?<vis>export\s+)?(?:default\s+)?(?:async\s+)?(?<kind>function)\*?\s+(?<name>[A-Za-z_$][\w$]*)''',
+  '''^(?<vis>export\s+)?(?:default\s+)?(?<kind>class)\s+(?<name>[A-Za-z_$][\w$]*)''',
+  '''^(?<vis>export\s+)(?<kind>const|let)\s+(?<name>[A-Za-z_$][\w$]*)''',
+]
+
+test_markers = ["package.json"]
+test_command = "npm test"

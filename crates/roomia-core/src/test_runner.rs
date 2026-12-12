@@ -1188,7 +1188,9 @@ mod tests {
         )?;
         let langs = LanguageSet::from_dirs(None, Some(&room));
         let found = detect_with(&workspace, &langs, &languages::approved(&room)?);
-        assert_eq!(detected(&found.commands, "web"), None);
+        // The proposal waits for approval; meanwhile the built-in javascript spec shares the
+        // `package.json` marker and keeps the folder on its trusted `npm test`.
+        assert_eq!(detected(&found.commands, "web"), Some("npm test"));
         assert!(found.proposals.iter().any(|p| p.language == "typescript"
             && p.command == "pnpm test"
             && p.folder == Path::new("web")));

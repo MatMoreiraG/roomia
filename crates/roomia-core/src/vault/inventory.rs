@@ -3821,6 +3821,30 @@ mod tests {
     }
 
     #[test]
+    fn javascript_files_are_read_through_the_javascript_spec() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("package.json"), "{}\n").unwrap();
+        fs::write(dir.path().join("src/util.js"), "export const x = 1;\n").unwrap();
+        fs::write(
+            dir.path().join("src/index.js"),
+            "import express from 'express';\nimport { x } from './util';\n\nexport function main() {}\nexport const VERSION = 1;\nfunction hidden() {}\n",
+        )
+        .unwrap();
+        let options = Options {
+            languages: Some(Arc::new(LanguageSet::built_in())),
+            ..Options::default()
+        };
+        let inv = collect(dir.path(), &options).expect("collect js repo");
+        let index = file(&inv, "src/index.js");
+        assert_eq!(index.lang, "javascript");
+        assert!(index.imports.iter().any(|i| i.path == "express"));
+        assert!(has_edge(&inv, "src/index.js", "src/util.js", None));
+        let names: Vec<&str> = index.defines.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["main", "VERSION"]);
+    }
+
+    #[test]
     fn git_repo_uses_ls_files_and_skips_untracked() {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -3962,12 +3986,21 @@ mod tests {
         // The package root comes from the first entry point the spec lists.
         assert_eq!(
             inv.packages,
-            vec![PackageEntry {
-                path: String::new(),
-                lang: "typescript".into(),
-                label: "package".into(),
-                entry_point: "package.json".into(),
-            }]
+            vec![
+                // Both specs list package.json, so the root shows once per language.
+                PackageEntry {
+                    path: String::new(),
+                    lang: "javascript".into(),
+                    label: "package".into(),
+                    entry_point: "package.json".into(),
+                },
+                PackageEntry {
+                    path: String::new(),
+                    lang: "typescript".into(),
+                    label: "package".into(),
+                    entry_point: "package.json".into(),
+                },
+            ]
         );
 
         // No spec: shell and Ruby fall back to resolved generic imports only.
