@@ -1,0 +1,35 @@
+pkgbase = roomia-git
+	pkgdesc = Run several AI coding CLIs in parallel from one leader CLI, with a desktop app
+	pkgver = r0.0000000
+	pkgrel = 1
+	url = https://github.com/MatMoreiraG/roomia
+	arch = x86_64
+	license = GPL-3.0-only
+	makedepends = git
+	makedepends = pkgconf
+	makedepends = rust>=1.89
+	depends = bubblewrap
+	depends = git
+	depends = fontconfig
+	depends = freetype2
+	depends = libx11
+	depends = libxcb
+	depends = libxkbcommon
+	depends = vulkan-icd-loader
+	depends = wayland
+	optdepends = agy: Antigravity CLI (agy) for the agy agent
+	optdepends = claude-code: Claude Code CLI (claude) for the claude agent
+	optdepends = codex: Codex CLI (codex) for the codex agent
+	optdepends = copilot: GitHub Copilot CLI (copilot) for the copilot agent
+	optdepends = cursor-agent: Cursor CLI (agent) for the cursor agent
+	optdepends = devin: Devin CLI (devin) for the devin agent
+	optdepends = github-cli: gh, to read the Copilot quota
+	optdepends = opencode: OpenCode CLI (opencode) for the opencode and local agents
+	optdepends = wl-clipboard: wl-copy, to copy the handoff text on Wayland
+	optdepends = xclip: xclip, to copy the handoff text on X11
+	provides = roomia
+	conflicts = roomia
+	source = roomia::git+https://github.com/MatMoreiraG/roomia.git#branch=main
+	sha256sums = SKIP
+
+pkgname = roomia-git

@@ -1,45 +1,57 @@
-# Draft PKGBUILD for roomia-git. Test with makepkg before publishing anything
-# to the AUR. No maintainer line on purpose: add one before uploading.
+# Maintainer: your name <email>
+#
+# Draft PKGBUILD for roomia-git: one package with the roomia CLI and the
+# roomia-app desktop app, built from the main branch. See NOTES.md here.
 
 _pkgname=roomia
 pkgname=roomia-git
 # One leader CLI delegates jobs to the other agent CLIs (README.md, opening lines).
-pkgdesc="Run several AI coding CLIs in parallel from one leader CLI"
+pkgdesc="Run several AI coding CLIs in parallel from one leader CLI, with a desktop app"
 # Placeholder only; pkgver() replaces it on every build.
 pkgver=r0.0000000
 pkgrel=1
 arch=('x86_64')
 url="https://github.com/MatMoreiraG/roomia"
-# GPL version 3 text in LICENSE; same license as the SPDX id in Cargo.toml.
+# GPL version 3 text in LICENSE; same SPDX id as Cargo.toml and app/Cargo.toml.
 license=('GPL-3.0-only')
 
-# Build tools, from Cargo.toml, crates/*/Cargo.toml and INSTALL.md:
-# - cargo/rust: the workspace needs Rust 1.89 or newer, edition 2024 (Cargo.toml).
-# - git: crates/roomia-cli/build.rs runs git to stamp the binary version, and
-#   the source below is a git clone.
-# - a C toolchain (gcc, make) is needed to build the dependencies (INSTALL.md,
-#   "Required"); makepkg already requires base-devel, so it is not listed here.
-# - no pkg-config, openssl or cmake: no such crate or -sys build dependency in
-#   the workspace manifests or Cargo.lock for the Linux build. The only build
-#   script in the workspace is the git one in crates/roomia-cli/build.rs.
-makedepends=('cargo' 'git' 'rust')
+# Runtime needs. makepkg installs depends before building too, so the app's
+# libraries below are also its build libraries and are not repeated in
+# makedepends.
+# - git: job checkouts are git worktrees (INSTALL.md, "Requirements in short").
+# - bubblewrap: roomia calls the fixed path /usr/bin/bwrap
+#   (crates/roomia-core/src/platform/linux.rs, const BWRAP).
+# - fontconfig freetype2 wayland libxcb libx11 libxkbcommon: the app's Arch
+#   list in INSTALL.md (Path A, step 5), the equivalent of the Ubuntu -dev list
+#   CI installs (.github/workflows/ci.yml). Not proven on Arch by CI.
+# - vulkan-icd-loader: the Vulkan loader the app renders through (INSTALL.md,
+#   Path A, step 5). The GPU driver itself (mesa, vulkan-intel, ...) depends
+#   on the user's card, so it is not listed.
+depends=('bubblewrap'
+         'git'
+         'fontconfig'
+         'freetype2'
+         'libx11'
+         'libxcb'
+         'libxkbcommon'
+         'vulkan-icd-loader'
+         'wayland')
 
-# Runtime needs, from INSTALL.md ("Required") and the code:
-# - git: job checkouts are git worktrees, and the core shells out to git all
-#   over (for example crates/roomia-core/src/vault.rs and merge_queue.rs).
-# - bubblewrap: roomia uses it at the fixed path /usr/bin/bwrap
-#   (crates/roomia-core/src/platform/linux.rs, const BWRAP) and wraps headless
-#   calls in it by default (INSTALL.md, "Required").
-depends=('bubblewrap' 'git')
+# Build tools.
+# - rust>=1.89: rust-version in Cargo.toml and app/Cargo.toml, edition 2024.
+#   The Arch rust package is well past 1.89, and it provides cargo.
+# - git: the source is a git clone, crates/roomia-cli/build.rs runs git to
+#   stamp the version, and the app fetches GPUI from a git revision.
+# - pkgconf: in the INSTALL.md app list; the -sys crates find the system
+#   libraries with pkg-config.
+# - gcc and make come from base-devel, which makepkg assumes.
+makedepends=('git' 'pkgconf' 'rust>=1.89')
 
 # Agent CLIs are found on PATH by name and run with the user's own login
-# (INSTALL.md, "Optional: the agent CLIs"), so none of them is a hard
-# dependency: a user installs at least one leader CLI, and only the ones they
-# have accounts with. The AUR package names below still need checking (see
-# NOTES.md in this folder) -- what matters is the executable each provides.
+# (INSTALL.md, "The agent CLIs"), so none of them is a hard dependency. The
+# package names below still need checking (see NOTES.md).
 # - github-cli: `gh api copilot_internal/user` reads the Copilot quota
-#   (crates/roomia-core/src/quota/copilot.rs); without it roomia falls back
-#   to a local ledger (README.md, Agents table).
+#   (crates/roomia-core/src/quota/copilot.rs).
 # - wl-clipboard / xclip: copy the handoff text (crates/roomia-cli/src/handoff.rs
 #   tries wl-copy, then xclip).
 optdepends=('agy: Antigravity CLI (agy) for the agy agent'
@@ -66,38 +78,52 @@ pkgver() {
 
 prepare() {
   cd "$srcdir/$_pkgname"
+  # Two workspaces: the root one (crates/*, the CLI) and app/ (excluded from
+  # the root, builds GPUI from git). Fetch both, including the GPUI clone.
   cargo fetch --locked
+  cargo fetch --locked --manifest-path app/Cargo.toml
 }
 
 build() {
   cd "$srcdir/$_pkgname"
-  # The root workspace only: Cargo.toml lists crates/* as members and excludes
-  # app/ (the separate graphical app, intentionally not built here).
-  cargo build --frozen --release
+  # One target dir per workspace under $srcdir, so the two builds never share
+  # or clobber a target dir. Without these they would land in target/ and
+  # app/target/ (there is no .cargo/config.toml setting target-dir).
+  CARGO_TARGET_DIR="$srcdir/target-cli" \
+    cargo build --release --locked
+  CARGO_TARGET_DIR="$srcdir/target-app" \
+    cargo build --release --locked --manifest-path app/Cargo.toml
 }
 
-# No check() on purpose: `cargo test --all` runs in CI
-# (.github/workflows/ci.yml) and roughly doubles the compile time, and parts
-# of the suite probe for bubblewrap user namespaces and skip or run depending
-# on the host kernel and container settings (INSTALL.md, "Tests"). It needs
-# no network after the fetch above and no agent logins (the tests use fake
-# CLIs), so add a check() calling `cargo test --frozen --release --all` by
-# hand if the extra build time is wanted.
+# No check() on purpose: the merge queue gate and CI (.github/workflows/ci.yml)
+# run the test suites for both workspaces, and running them here would roughly
+# double the build time. Parts of the CLI suite also depend on the host's
+# bubblewrap user namespace support (INSTALL.md, "Tests").
 
 package() {
   cd "$srcdir/$_pkgname"
-  # The CLI binary: [[bin]] roomia in crates/roomia-cli/Cargo.toml; INSTALL.md
-  # installs target/release/roomia the same way.
-  install -Dm755 target/release/roomia "$pkgdir/usr/bin/roomia"
 
-  # The channel plugin directory (channel-plugin/.claude-plugin/marketplace.json
-  # and channel-plugin/roomia/.claude-plugin/plugin.json). Note the binary also
-  # embeds these two files and writes its own copy under
-  # ~/.local/share/roomia/channel-plugin at run time
-  # (crates/roomia-cli/src/providers/claude_code/channel_plugin.rs); the copy
-  # installed here is the shipped one, for reference or manual installation.
+  # Both binaries in /usr/bin: the app looks for roomia next to itself first,
+  # then on PATH (app/roomia-app/src/state/leader.rs).
+  install -Dm755 "$srcdir/target-cli/release/roomia" "$pkgdir/usr/bin/roomia"
+  install -Dm755 "$srcdir/target-app/release/roomia-app" "$pkgdir/usr/bin/roomia-app"
+
+  # Desktop entry and icons. assets/icon.png is 512x512 (checked with `file`).
+  install -Dm644 packaging/roomia-app.desktop \
+    "$pkgdir/usr/share/applications/roomia-app.desktop"
+  install -Dm644 assets/icon.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/roomia.svg"
+  install -Dm644 assets/icon.png \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/roomia.png"
+
+  # The channel plugin directory. The binary also embeds these files and writes
+  # its own copy under ~/.local/share/roomia/channel-plugin at run time
+  # (crates/roomia-cli/src/providers/claude_code/channel_plugin.rs); this copy
+  # is for reference or manual installation.
   install -d "$pkgdir/usr/share/roomia"
   cp -a channel-plugin "$pkgdir/usr/share/roomia/channel-plugin"
 
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 INSTALL.md "$pkgdir/usr/share/doc/$pkgname/INSTALL.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

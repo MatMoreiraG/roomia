@@ -1,115 +1,111 @@
-# roomia-git PKGBUILD draft: notes
+# roomia-git AUR package: notes
 
-This folder is a draft. Nothing is published from it. The PKGBUILD builds the
-`roomia` CLI and ships the channel plugin directory, from the `main` branch.
-It does not build the graphical app in `app/`.
+This folder is a draft. Nothing is published from it yet.
 
-## Dependencies and why each is there
+## What the package builds
 
-Build (`makedepends`):
+One package, `roomia-git`, built from the `main` branch. It builds both
+workspaces and installs:
 
-- `cargo` and `rust`: the workspace sets `rust-version = "1.89"` and edition
-  2024 (`Cargo.toml` at the repo root, `[workspace.package]`).
-- `git`: the source is a git clone, and `crates/roomia-cli/build.rs` runs git
-  to stamp the version into the binary. It is the only build script in the
-  workspace.
-- `gcc`/`make` are not listed: `INSTALL.md` says a C toolchain is needed to
-  build the dependencies, and makepkg already requires `base-devel`, which
-  provides them.
+- `/usr/bin/roomia`, the CLI, from the root workspace (`crates/*`).
+- `/usr/bin/roomia-app`, the desktop app, from the `app/` workspace (GPUI).
+  Both go in the same folder because the app looks for `roomia` next to
+  itself first, then on `PATH` (`app/roomia-app/src/state/leader.rs`).
+- `/usr/share/applications/roomia-app.desktop`, from
+  `packaging/roomia-app.desktop`.
+- `/usr/share/icons/hicolor/scalable/apps/roomia.svg` from `assets/icon.svg`,
+  and `/usr/share/icons/hicolor/512x512/apps/roomia.png` from
+  `assets/icon.png` (512x512, checked with `file`).
+- `/usr/share/roomia/channel-plugin/`, the `channel-plugin/` directory. The
+  binary embeds the same files and writes its own copy at run time, so this
+  copy is for reference or manual installation.
+- `README.md` and `INSTALL.md` in `/usr/share/doc/roomia-git/`, and `LICENSE`
+  (`GPL-3.0-only`) in `/usr/share/licenses/roomia-git/`.
+
+Users who want only the CLI build it from the repo with cargo (`INSTALL.md`).
+Splitting into a CLI package and an app package comes later.
+
+The name stays `roomia-git` while the package builds the `main` branch, with
+`provides=(roomia)` and `conflicts=(roomia)`. When the first tagged release
+exists, the package becomes `roomia`, built from the tag.
+
+`prepare()` runs `cargo fetch --locked` for both manifests (the app one also
+clones GPUI at the revision pinned in `app/Cargo.toml`). `build()` runs
+`cargo build --release --locked` for each workspace with its own
+`CARGO_TARGET_DIR` under `$srcdir` (`target-cli` and `target-app`), so the
+two never share a target dir. There is no `check()`: the merge queue gate and
+CI run the tests.
+
+## Dependencies
 
 Runtime (`depends`):
 
-- `git`: job checkouts are git worktrees (`INSTALL.md`, "Required"), and the
-  core shells out to git throughout (for example
-  `crates/roomia-core/src/vault.rs`, `crates/roomia-core/src/merge_queue.rs`).
-- `bubblewrap`: headless calls are wrapped in it by default at the fixed path
-  `/usr/bin/bwrap` (`INSTALL.md`, "Required";
-  `crates/roomia-core/src/platform/linux.rs`, `const BWRAP`). Open question
-  for the leader: a trusted room can set the sandbox off, so this could move
-  to `optdepends` if a hard dependency feels too strong.
+- `git`: job checkouts are git worktrees.
+- `bubblewrap`: roomia calls `/usr/bin/bwrap` and sandboxes headless calls by
+  default (`INSTALL.md`; `crates/roomia-core/src/platform/linux.rs`).
+- `fontconfig`, `freetype2`, `wayland`, `libxcb`, `libx11`, `libxkbcommon`:
+  the app libraries from the Arch path in `INSTALL.md` (Path A, step 5).
+- `vulkan-icd-loader`: the Vulkan loader, named in the same step. The GPU
+  driver is left to the user, since it depends on the card.
 
-Optional (`optdepends`, never hard dependencies):
+Build (`makedepends`):
 
-- The agent CLIs, one entry each: `claude-code`, `codex`, `opencode`,
-  `copilot`, `cursor-agent`, `devin`, `agy`. Roomia finds each on `PATH` by
-  the executable name in the table in `INSTALL.md` ("Optional: the agent
-  CLIs") and runs it with the user's own login; it reads no credential
-  files. At least one leader CLI is needed to do anything (`claude`,
-  `codex`, `agy`, `opencode` or `copilot` can lead; `cursor` and `devin`
-  only take delegated calls).
-- `github-cli` (`gh`): reads the Copilot quota with `gh api
-  copilot_internal/user` (`crates/roomia-core/src/quota/copilot.rs`). Without
-  it, Copilot quota falls back to a local ledger.
-- `wl-clipboard` (`wl-copy`) and `xclip`: copy the handoff text
-  (`crates/roomia-cli/src/handoff.rs` tries them in that order).
-- The `local` agent also needs a user-provided `llm-local` control command
-  (`INSTALL.md`); there is no Arch package for it that I know of, so it is
-  not in `optdepends`.
+- `rust>=1.89`: `rust-version` in both `Cargo.toml` files. The Arch `rust`
+  package is well past 1.89 and provides `cargo`.
+- `git`: the git source, the version stamp in `crates/roomia-cli/build.rs`,
+  and the GPUI git dependency.
+- `pkgconf`: in the `INSTALL.md` app list.
+- `gcc` and `make` come from `base-devel`, which makepkg assumes.
+- The app libraries are not repeated here: makepkg installs `depends` before
+  building, so they are present for the build.
 
-Installed files:
+Optional (`optdepends`): the agent CLIs (`claude-code`, `codex`, `opencode`,
+`copilot`, `cursor-agent`, `devin`, `agy`), `github-cli` for the Copilot
+quota, and `wl-clipboard` or `xclip` for copying the handoff text.
 
-- `/usr/bin/roomia`, from `target/release/roomia` (the `[[bin]] roomia` in
-  `crates/roomia-cli/Cargo.toml`; `INSTALL.md` installs it the same way).
-- `/usr/share/roomia/channel-plugin/`, the `channel-plugin/` directory
-  (marketplace and plugin JSON only). The binary also embeds these files and
-  writes its own copy to `~/.local/share/roomia/channel-plugin` at run time
-  (`crates/roomia-cli/src/providers/claude_code/channel_plugin.rs`), so this
-  shipped copy is for reference or manual installation. Leader: decide
-  whether to keep it.
-- `/usr/share/licenses/roomia-git/LICENSE` (`GPL-3.0-only`, from `LICENSE`
-  and `Cargo.toml`).
+## How to test it
 
-## What was left out and why
+- In a clean chroot with devtools: `extra-x86_64-build` from this folder, or
+  `makechrootpkg -c -r "$CHROOT"` with a chroot made by `mkarchroot`.
+- Or copy `PKGBUILD` to a fresh empty folder and run `makepkg -si` there.
+- Then run `namcap PKGBUILD` and `namcap roomia-git-*.pkg.tar.zst`, check
+  `pacman -Ql roomia-git`, run `roomia --help`, and start `roomia-app` from
+  the application menu to see the icon and the desktop entry.
 
-- The app in `app/`: a separate workspace (excluded in the root `Cargo.toml`)
-  using GPUI. Its Wayland/X11/font/Vulkan libraries are listed in the
-  desktop-app section of `INSTALL.md` and are not needed by the CLI.
-- `pkg-config`, `openssl`, `cmake`: nothing in `Cargo.toml`,
-  `crates/*/Cargo.toml` or `Cargo.lock` needs them for the Linux build. The
-  `-sys` crates in the lockfile are for other platforms (windows, wasm,
-  macOS, Haiku), and `linux-raw-sys` is pure Rust bindings. The `cc` crate in
-  the lockfile comes in only through `iana-time-zone-haiku`, which is not
-  built on Linux.
-- `cargo test` in `check()`: the suite needs no network after `cargo fetch
-  --locked` and no agent logins (tests use fake CLIs), and CI runs it
-  (`.github/workflows/ci.yml`). It is left out because it roughly doubles
-  the compile time and parts of it probe for bubblewrap user namespaces and
-  skip or run depending on the host (`INSTALL.md`, "Tests"). Add
-  `check() { cargo test --frozen --release --all; }` by hand if wanted.
-- `ps`/`procps-ng`: on Linux the process code reads `/proc`; the `ps`
-  fallback is `cfg(not(target_os = "linux"))` only.
-- `systemd`: `README.md` calls it optional, but I found no systemd use in
-  the CLI or core code under `crates/`.
-- `scripts/check-doc.sh`: a development doc checker, not part of the install.
-- `glibc`/`gcc-libs`: not listed; the Rust binary links base system
-  libraries. Check with `namcap`/`ldd` and add them if namcap asks.
-- README/INSTALL docs: not installed; the package ships the binary, the
-  plugin directory and the LICENSE only.
+The build needs network in `prepare()`, and the GPUI clone and app build
+take a long time.
 
-## What the leader must verify with makepkg
+## How to publish it to the AUR
 
-1. The source URL. It should be the output of `git remote get-url origin`
-   with no token in it. I had no shell here, so the PKGBUILD uses the public
-   clone URL printed in `site/index.html` and `site/copy.toml`
-   (`https://github.com/MatMoreiraG/roomia.git`, branch `main`). Confirm
-   that matches the remote, and that the repo and branch are public.
-2. A full build, preferably in a clean chroot (`archbuild` or plain
-   `makepkg -si`): `cargo fetch --locked` in `prepare()` needs network at
-   build time; `cargo build --frozen --release` in `build()`; and `pkgver()`
-   both with tags (`git describe`) and without (commit count fallback).
-   The placeholder `pkgver` gets replaced by `pkgver()` on the first run.
-3. The Rust version in the repos must satisfy `rust-version = "1.89"`.
-4. `namcap` on the PKGBUILD and on the built package. In particular: check
-   that every `optdepends` package name exists and provides the executable
-   named in its description (the agent CLI names are my best guess), and
-   settle any `glibc`/`gcc-libs` dependency warnings.
-5. `pacman -Ql roomia-git` shows only `/usr/bin/roomia`,
-   `/usr/share/roomia/channel-plugin/...` and the LICENSE; and
-   `pacman -Ql bubblewrap` shows `/usr/bin/bwrap`, the path the code uses.
-6. Smoke test the installed binary: `roomia --help` (there is no
-   `--version` flag; see `INSTALL.md`), then `roomia init` and `roomia
-   quota` in a scratch directory. A real delegated call needs a logged-in
-   agent CLI and is not part of the packaging test.
-7. Before any AUR upload: add a Maintainer line, generate `.SRCINFO`, and
-   decide the open points above (bubblewrap hard or optional, the shipped
-   plugin copy, and whether to add `check()`).
+1. The AUR package lives in its own git repo:
+   `git clone ssh://aur@aur.archlinux.org/roomia-git.git` (an AUR account
+   with an SSH key is needed; cloning a name that does not exist yet creates
+   it on the first push).
+2. Copy `PKGBUILD` and `.SRCINFO` into that repo. Nothing else is needed: the
+   desktop file and icons come from the source clone.
+3. Replace the placeholder Maintainer line with the real maintainer.
+4. After every change to the PKGBUILD, regenerate the metadata with
+   `makepkg --printsrcinfo > .SRCINFO` and commit both files together. The
+   AUR rejects a push whose `.SRCINFO` is missing or out of date.
+5. `git push` to the AUR remote.
+
+## Not verified
+
+- No makepkg run at all: not `makepkg`, not `makepkg --printsrcinfo`, not
+  `namcap`. `.SRCINFO` was written by hand in the makepkg format, so
+  regenerate it with `makepkg --printsrcinfo > .SRCINFO` before publishing.
+- The Arch app package list. `INSTALL.md` marks it as an unproven
+  equivalent of the Ubuntu list CI uses.
+- Whether Arch's `libxkbcommon` includes the `libxkbcommon-x11` library the
+  app links (`INSTALL.md` flags the same doubt). If the build or start fails
+  on it, check `pacman -Ql libxkbcommon | grep x11` and add the package that
+  provides it to `depends`.
+- Whether GPUI needs more build tools in a clean chroot (for example a
+  shader compiler or `clang`) than the `INSTALL.md` list.
+- Whether `rust>=1.89` is satisfied when `rustup` provides `rust` instead of
+  the Arch `rust` package, since `rustup` may provide it without a version.
+- `vulkan-icd-loader` as a hard dependency; it could move to `optdepends`
+  if the GL fallback is enough.
+- The `optdepends` package names for the agent CLIs.
+- The source URL and that the repo and `main` branch are public.
+- The desktop file was not checked with `desktop-file-validate`.
