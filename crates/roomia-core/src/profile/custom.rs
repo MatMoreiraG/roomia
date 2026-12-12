@@ -127,15 +127,15 @@ impl Difference {
 }
 
 /// Settings the comparison leaves out because the room owns them: the profile link (`profile`
-/// or `[profile]`), `[tests]`, `[limits]` (room quota overrides), the workspace path,
+/// or `[profile]`), `[languages]`, `[tests]`, `[limits]` (room quota overrides), the workspace path,
 /// `[posture] leader`, an agent's `config_dir` and legacy `limits`, and the `adapter` and `label`
 /// of an agent table that has a `config_dir` (a linked account, written by `roomia account
 /// link`). `linked` names those agents. A reset or apply never rewrites these.
 fn owned_by_room(path: &[String], linked: &BTreeSet<String>) -> bool {
     let keys: Vec<&str> = path.iter().map(String::as_str).collect();
     match keys.as_slice() {
-        ["profile", ..]
-        | ["tests", ..]
+        [table, ..] if super::NOT_IN_PROFILES.iter().any(|(name, _)| table == name) => true,
+        ["tests", ..]
         | ["limits", ..]
         | ["workspace", "path"]
         | ["posture", "leader"]
@@ -1082,6 +1082,45 @@ mod tests {
         assert!(!compare(dir.path(), &other, no_accounts)?.is_custom());
         let policy = crate::call_policy::RoomPolicy::load(dir.path())?;
         assert_eq!(policy.chairs, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn save_as_round_trips_vault_settings() -> Result<()> {
+        let (dir, base) = room("")?;
+        let room_file = dir.path().join("room.toml");
+        let text = fs::read_to_string(&room_file)?;
+        fs::write(
+            &room_file,
+            text + r#"
+[vault]
+garden_daily_tokens = 20000000
+
+[languages.approved]
+rust = "cargo check"
+"#,
+        )?;
+        let profiles = tempfile::tempdir()?;
+        let path = crate::profile::save_as_in(
+            profiles.path(),
+            dir.path(),
+            &base,
+            no_accounts,
+            "copy",
+            None,
+        )?;
+        let text = fs::read_to_string(&path)?;
+        let saved = Profile::parse("copy", Source::File(path), &text)?;
+        assert_eq!(
+            saved.room_value("vault.garden_daily_tokens"),
+            Some(&toml::Value::Integer(20_000_000))
+        );
+        let new_room = tempfile::tempdir()?;
+        let rendered = saved.render(new_room.path(), no_accounts)?;
+        fs::write(new_room.path().join("room.toml"), &rendered.room)?;
+        let vault = crate::vault::Vault::at(new_room.path(), new_room.path());
+        assert_eq!(vault.garden_daily_tokens(), 20_000_000);
+        assert!(!rendered.room.contains("[languages.approved]"));
         Ok(())
     }
 

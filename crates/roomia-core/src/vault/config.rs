@@ -1,15 +1,40 @@
 //! The [vault] settings read from room.toml.
 
 use super::Vault;
+use anyhow::{Context, Result, ensure};
+
+const MIN_COVERAGE: &str = "min_coverage";
+const REPORT: &str = "report";
+const GARDEN_DAILY_TOKENS: &str = "garden_daily_tokens";
+const CRITICAL_PATHS: &str = "critical_paths";
 
 impl Vault {
+    pub(crate) const SETTINGS_TABLE: &str = "vault";
+
+    /// Checks the vault keys when validating a profile's room settings.
+    pub(crate) fn validate_settings(root: &toml::Table) -> Result<()> {
+        if let Some(value) = root.get(Self::SETTINGS_TABLE) {
+            let vault = value.as_table().context("vault must be a table")?;
+            for key in vault.keys() {
+                ensure!(
+                    matches!(
+                        key.as_str(),
+                        MIN_COVERAGE | REPORT | GARDEN_DAILY_TOKENS | CRITICAL_PATHS
+                    ),
+                    "unknown setting vault.{key}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The `[vault]` table of `<room>/room.toml`; `None` when the file or table is missing or
     /// unreadable.
     fn settings(&self) -> Option<toml::Table> {
         let room = self.root.parent().unwrap_or(&self.root);
         let text = std::fs::read_to_string(room.join("room.toml")).ok()?;
         let mut table = toml::from_str::<toml::Table>(&text).ok()?;
-        match table.remove("vault")? {
+        match table.remove(Self::SETTINGS_TABLE)? {
             toml::Value::Table(vault) => Some(vault),
             _ => None,
         }
@@ -19,7 +44,7 @@ impl Vault {
     /// `<room>/room.toml`, 0.95 when unset, unreadable or outside 0.0 to 1.0.
     pub fn min_coverage(&self) -> f64 {
         self.settings()
-            .and_then(|vault| vault.get("min_coverage")?.as_float())
+            .and_then(|vault| vault.get(MIN_COVERAGE)?.as_float())
             .filter(|min| (0.0..=1.0).contains(min))
             .unwrap_or(0.95)
     }
@@ -28,7 +53,7 @@ impl Vault {
     /// report suffix replaces the reply footer). True when unset, unreadable or not a boolean.
     pub fn report(&self) -> bool {
         self.settings()
-            .and_then(|vault| vault.get("report")?.as_bool())
+            .and_then(|vault| vault.get(REPORT)?.as_bool())
             .unwrap_or(true)
     }
 
@@ -37,7 +62,7 @@ impl Vault {
     /// whole number of at least 0; 0 stops gardening).
     pub fn garden_daily_tokens(&self) -> u64 {
         self.settings()
-            .and_then(|vault| vault.get("garden_daily_tokens")?.as_integer())
+            .and_then(|vault| vault.get(GARDEN_DAILY_TOKENS)?.as_integer())
             .and_then(|tokens| u64::try_from(tokens).ok())
             .unwrap_or(super::garden::DEFAULT_DAILY_TOKENS)
     }
@@ -47,7 +72,7 @@ impl Vault {
     /// strings are skipped.
     pub fn critical_paths(&self) -> Vec<String> {
         self.settings()
-            .and_then(|vault| match vault.get("critical_paths")? {
+            .and_then(|vault| match vault.get(CRITICAL_PATHS)? {
                 toml::Value::Array(list) => Some(
                     list.iter()
                         .filter_map(|path| path.as_str().map(str::to_owned))
