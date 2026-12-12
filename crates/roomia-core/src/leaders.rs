@@ -1224,7 +1224,7 @@ mod tests {
         let busy = ChildGuard(marked_child(
             &busy_run,
             "/bin/sh",
-            &["-c", "while [ $SECONDS -lt 20 ]; do :; done"],
+            &["-c", "i=0; while [ $i -lt 20000000 ]; do i=$((i+1)); done"],
         ));
         let rec = record(dir.path(), busy.0.id(), &busy_run);
         let seen = activity(&rec, Duration::from_secs(1));
