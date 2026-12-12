@@ -381,7 +381,7 @@ Consent flow at install:
 6. The answer goes to `grants.toml`: plugin id, permission, scope as granted, the module SHA-256
    it was granted for, time, and who (app or terminal).
 
-Revocation: Settings, Plugins, the plugin, a switch per permission; or `roomia plugin revoke ID
+Revocation: the Plugins window, My plugins, the plugin, a switch per permission; or `roomia plugin revoke ID
 PERMISSION` (`--all` for every one). The broker reads grants from memory updated on every change,
 so the next call is refused. A `net.fetch` in flight is aborted. The plugin gets a `revoked`
 event. No restart is needed.
@@ -785,7 +785,7 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
    return `limit`.
 8. Linux sandbox (S). `bwrap` launch and the missing-`bwrap` policy. Done: from inside the
    runtime, a test proves no network, no home and a read-only plugin folder.
-9. App UI (L). Settings, Plugins: list, install dialog with the highlighted dangerous list,
+9. App UI (L). The Plugins window, opened by one button in the sidebar header, a window like Settings with four tabs: Marketplace, Community plugins, Import plugin and My plugins (list, per-permission switches). Install dialog with the highlighted dangerous list,
    per-permission switches, ask-each-time dialog, activity log viewer, quarantine view. Done: the
    whole flow of section 5 works by hand on Linux, and the same build runs `hello` on Windows and
    macOS.
