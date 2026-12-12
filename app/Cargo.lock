@@ -4235,6 +4235,7 @@ dependencies = [
  "gix-glob",
  "nix 0.30.1",
  "proc-macro2",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
