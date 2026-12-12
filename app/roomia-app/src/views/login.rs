@@ -431,63 +431,61 @@ impl RoomiaApp {
             login::providers(&[])
         });
         let read = screen.providers.is_some();
-        let rows =
-            providers.iter().map(|provider| {
-                let agent = provider.agent;
-                let flow = provider.flow();
-                let action = provider.action();
-                let signed = provider.count.signed_in > 0;
-                div()
-                    .id(SharedString::from(format!("login-{}", provider.name())))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .px(px(s.pad_small))
-                    .py(px(s.small))
-                    .rounded(px(theme.radii.button))
-                    .border_1()
-                    .border_color(hsla(if signed { c.good } else { c.line_soft }))
-                    .when(action.is_some(), |el| {
-                        el.cursor_pointer()
-                            .hover(|style| style.bg(hsla(c.hover)))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .font(self.fonts.mono.clone())
-                                    .text_color(hsla(c.text))
-                                    .child(provider.name()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(s.text_small))
-                                    .text_color(hsla(if signed { c.good } else { c.faint }))
-                                    .child(if read {
-                                        provider.count_line()
-                                    } else {
-                                        "Checking...".to_owned()
-                                    }),
-                            ),
-                    )
-                    .when_some(action, |el, action| {
-                        el.child(
+        let rows = providers.iter().map(|provider| {
+            let agent = provider.agent;
+            let flow = provider.flow();
+            let action = provider.action();
+            let signed = provider.count.signed_in > 0;
+            div()
+                .id(SharedString::from(format!("login-{}", provider.name())))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(s.pad_small))
+                .px(px(s.pad_small))
+                .py(px(s.small))
+                .rounded(px(theme.radii.button))
+                .border_1()
+                .border_color(hsla(if signed { c.good } else { c.line_soft }))
+                .when(action.is_some(), |el| {
+                    el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
                             div()
-                                .flex_none()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.accent))
-                                .child(action),
+                                .font(self.fonts.mono.clone())
+                                .text_color(hsla(c.text))
+                                .child(provider.name()),
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_login(agent, flow, window, cx)
-                        }))
-                    })
-            });
+                        .child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(if signed { c.good } else { c.faint }))
+                                .child(if read {
+                                    provider.count_line()
+                                } else {
+                                    "Checking...".to_owned()
+                                }),
+                        ),
+                )
+                .when_some(action, |el, action| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.accent))
+                            .child(action),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_login(agent, flow, window, cx)
+                    }))
+                })
+        });
         let can_continue = login::can_continue(&providers);
         div()
             .flex()

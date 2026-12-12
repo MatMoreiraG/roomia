@@ -2276,8 +2276,10 @@ mod tests {
                 .map(|cable| {
                     cable
                         .fan
-                        .chunks_exact(2)
-                        .map(|strands| [strands[0].from[0] as usize, strands[1].to[0] as usize])
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|[first, second]| [first.from[0] as usize, second.to[0] as usize])
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>()
