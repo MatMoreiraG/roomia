@@ -926,7 +926,7 @@ impl Default for Sizes {
             quota_card_height: 336.0,
             quota_card_min_height: 112.0,
             quota_max_height_fraction: 0.55,
-            memory_card_height: 161.0,
+            memory_card_height: 193.0,
             quota_account_width: 64.0,
             quota_text: text_small,
             quota_line_height: text_small + 4.0,
@@ -948,6 +948,12 @@ impl Default for Sizes {
 impl Sizes {
     pub fn card_strip_height(&self) -> f32 {
         self.card_head_height + 2.0 * self.card_border_width
+    }
+
+    /// Distance between the bottom cards (chairs strip in the center, vault card in the
+    /// sidebar) and the window's bottom edge. Both use it so their lower lines meet.
+    pub fn bottom_edge(&self) -> f32 {
+        self.gap + self.tiny
     }
 
     /// The closed Merge queue card: one line and its border.
@@ -1692,6 +1698,15 @@ impl Loaded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vault_card_and_the_chairs_strip_share_one_bottom_edge() {
+        // The two bottom cards meet on one line only while both read the same size.
+        let sidebar = include_str!("views/sidebar.rs");
+        let center = include_str!("views/center.rs");
+        assert!(sidebar.contains(".mb(px(s.bottom_edge()))"));
+        assert!(center.contains(".pb(px(s.bottom_edge()))"));
+    }
 
     #[test]
     fn parses_colour_forms() {

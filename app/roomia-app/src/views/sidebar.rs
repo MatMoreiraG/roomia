@@ -523,6 +523,9 @@ impl RoomiaApp {
         .flex_none()
         .h(px(s.memory_card_height))
         .m(px(s.pad_small))
+        // Same distance from the window's bottom edge as the chairs strip in the center,
+        // so the two cards end on one line.
+        .mb(px(s.bottom_edge()))
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| {
             this.tab = super::Tab::Memory;

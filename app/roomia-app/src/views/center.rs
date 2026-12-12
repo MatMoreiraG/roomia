@@ -723,7 +723,7 @@ impl RoomiaApp {
             .gap(px(s.gap))
             .pt(px(s.gap))
             .px(px(s.gap + s.tiny))
-            .pb(px(s.gap + s.tiny))
+            .pb(px(s.bottom_edge()))
             .bg(hsla(theme.backdrop(theme.colors.base)))
             .track_focus(&self.center.focus)
             .capture_key_down(cx.listener(Self::pane_shortcut))
