@@ -2,6 +2,7 @@ summary: Gemini via Antigravity: ~10k tokens of fixed overhead per call (about 1
 # agy
 - Fit: large reviews and long-context reading in one call. Check its findings before acting.
 - Use: few big calls, not many small ones. Pass the code inline in the prompt when no tools are needed.
+- Headless runs deny file reads and every other tool; the call then returns empty text. Put all data in the prompt and ask for the answer in the reply.
 - Cost: the CLI adds about 10.9k input to every call, about 1% of the weekly quota. Input costs about 0.10% of the weekly quota per 1k tokens, output about 0.22% per 1k.
 - Thinking is most of the output. Pick a low effort in the model name for light work.
 - Models: three Gemini tiers, `gemini-4-<tier>-<effort>`. carbon is the hardest work and planning, neon the middle, hydrogen the weakest. Effort is low, medium or high; neon and hydrogen also have xhigh. Never pass `--effort`; pass `--model` only. Gemini and Claude models inside agy have separate pools.
