@@ -519,35 +519,35 @@ mod tests {
         };
         assert_eq!(
             line(default.clone()),
-            "cl3 #3 10s deepseek-v4.1-flash-free (viewer)"
+            "cl3 #3 10s DeepSeek v4.1 Flash (viewer)"
         );
         assert_eq!(
             line(Config {
                 show_role: false,
                 ..default.clone()
             }),
-            "cl3 #3 10s deepseek-v4.1-flash-free"
+            "cl3 #3 10s DeepSeek v4.1 Flash"
         );
         assert_eq!(
             line(Config {
                 show_chair: false,
                 ..default.clone()
             }),
-            "cl3 10s deepseek-v4.1-flash-free (viewer)"
+            "cl3 10s DeepSeek v4.1 Flash (viewer)"
         );
         assert_eq!(
             line(Config {
                 show_time: false,
                 ..default.clone()
             }),
-            "cl3 #3 deepseek-v4.1-flash-free (viewer)"
+            "cl3 #3 DeepSeek v4.1 Flash (viewer)"
         );
         assert_eq!(
             line(Config {
                 show_account: false,
                 ..default.clone()
             }),
-            "cl #3 10s deepseek-v4.1-flash-free (viewer)"
+            "cl #3 10s DeepSeek v4.1 Flash (viewer)"
         );
         // Auto hides a model equal to the agent's default, and always shows any present model.
         let mut matched = default.clone();
@@ -560,7 +560,7 @@ mod tests {
         always
             .default_models
             .insert("claude3".into(), "deepseek-v4.1-flash-free".into());
-        assert_eq!(line(always), "cl3 #3 10s deepseek-v4.1-flash-free (viewer)");
+        assert_eq!(line(always), "cl3 #3 10s DeepSeek v4.1 Flash (viewer)");
         Ok(())
     }
 

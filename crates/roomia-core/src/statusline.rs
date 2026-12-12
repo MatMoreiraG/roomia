@@ -7,6 +7,7 @@ use crate::{
     call_policy::{DEFAULT_TIMEOUT, field},
     estimates::{Estimates, Limit, limit},
     jobs::{JobSummary, Status},
+    models,
     settings::{self, SettingsFile},
 };
 
@@ -119,17 +120,19 @@ impl Config {
         config
     }
 
-    /// The model to print for `agent`, shortened to its last path segment. `None` when the mode
+    /// The model to print for `agent`, by its short name. `None` when the mode
     /// or the job's model hides it.
     pub fn shown_model(&self, agent: &str, model: Option<&str>) -> Option<String> {
         let model = model.filter(|model| !model.is_empty())?;
-        let short = short_model(model);
+        let segment = models::last_segment(model);
         match self.model_mode {
-            ModelMode::Always => Some(short.to_owned()),
+            ModelMode::Always => Some(short_model(model)),
             ModelMode::Never => None,
             ModelMode::Auto => match self.default_models.get(agent) {
-                Some(default) if short.eq_ignore_ascii_case(short_model(default)) => None,
-                _ => Some(short.to_owned()),
+                Some(default) if segment.eq_ignore_ascii_case(models::last_segment(default)) => {
+                    None
+                }
+                _ => Some(short_model(model)),
             },
         }
     }
@@ -248,11 +251,8 @@ impl Config {
     }
 }
 
-fn short_model(model: &str) -> &str {
-    model
-        .rsplit(['/', '\\'])
-        .find(|segment| !segment.is_empty())
-        .unwrap_or(model)
+fn short_model(model: &str) -> String {
+    models::display_name(model)
 }
 
 fn prompt_cutoff(job: &JobSummary) -> Option<DateTime<Utc>> {
@@ -630,7 +630,7 @@ mod tests {
         // Another model is shown.
         assert_eq!(
             config.shown_model("opencode", Some("other")).as_deref(),
-            Some("other")
+            Some("Other")
         );
         // The statusline table wins over call_defaults.
         assert_eq!(config.shown_model("claude3", Some("claude-opus-5-5")), None);
@@ -638,12 +638,12 @@ mod tests {
             config
                 .shown_model("claude3", Some("claude-sonnet-5-5"))
                 .as_deref(),
-            Some("claude-sonnet-5-5")
+            Some("Sonnet 5.5")
         );
         // No model in call_defaults means no default: any explicit model shows.
         assert_eq!(
             config.shown_model("codex", Some("gpt-6.2-sol")).as_deref(),
-            Some("gpt-6.2-sol")
+            Some("GPT 6.2 Sol")
         );
         Ok(())
     }
@@ -679,12 +679,12 @@ mod tests {
             config
                 .shown_model("claude3", Some("opencode/deepseek-v4.1-flash-free"))
                 .as_deref(),
-            Some("deepseek-v4.1-flash-free")
+            Some("DeepSeek v4.1 Flash")
         );
         // With no table entry, any explicit model is not the default.
         assert_eq!(
             config.shown_model("codex", Some("openai/gpt-6")).as_deref(),
-            Some("gpt-6")
+            Some("GPT 6")
         );
     }
 
@@ -696,7 +696,7 @@ mod tests {
             config
                 .shown_model("claude3", Some("vendor/model"))
                 .as_deref(),
-            Some("model")
+            Some("Model")
         );
         assert_eq!(config.shown_model("claude3", None), None);
         config.apply("[statusline]\nmodel = 'never'", false)?;

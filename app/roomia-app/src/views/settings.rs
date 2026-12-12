@@ -2039,12 +2039,8 @@ impl SettingsWindow {
                 let (label, detail) = match entry {
                     ModelEntry::NoDefault => ("No default".to_owned(), String::new()),
                     ModelEntry::Model(model) => {
-                        let mut parts = Vec::new();
-                        if model.label != model.id {
-                            parts.push(model.id.clone());
-                        }
-                        parts.extend(model.tier.map(|tier| tier.label().to_owned()));
-                        (model.label.clone(), parts.join(" · "))
+                        let tier = model.tier.map(|tier| tier.label().to_owned());
+                        (model.label.clone(), tier.unwrap_or_default())
                     }
                     ModelEntry::Custom(id) => (id.clone(), "custom".to_owned()),
                     ModelEntry::Other => ("Other...".to_owned(), "type a model id".to_owned()),
@@ -2054,6 +2050,16 @@ impl SettingsWindow {
                 let key = row.key.clone();
                 let field = row.field;
                 let saved = row.value.clone();
+                // The label is short; the id stays one hover away.
+                let tip = match entry {
+                    ModelEntry::Model(model) => Some(wrapped_tip(
+                        model.id.clone().into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                        360.,
+                    )),
+                    _ => None,
+                };
                 div()
                     .id(ElementId::NamedInteger(
                         SharedString::from(format!("model-{}", row.key)),
@@ -2069,6 +2075,7 @@ impl SettingsWindow {
                     .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .when(index == self.model_cursor, |el| el.bg(hsla(c.hover)))
                     .hover(|style| style.bg(hsla(c.hover)))
+                    .when_some(tip, |el, tip| el.tooltip(tip))
                     .child(div().child(label))
                     .when(!detail.is_empty(), |el| {
                         el.child(

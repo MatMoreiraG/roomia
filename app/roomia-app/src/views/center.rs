@@ -18,6 +18,8 @@ use gpui::{
     prelude::*, pulsating_between, px, relative, size,
 };
 
+use roomia_core::models::display_name;
+
 use super::{
     RoomiaApp, Tab, marquee,
     widgets::{
@@ -1946,7 +1948,10 @@ impl RoomiaApp {
             );
         for (index, choice) in details.lead_choices.iter().enumerate() {
             let is_current = choice.account == current;
-            let detail = choice.model.as_deref().unwrap_or("provider default");
+            let detail = choice
+                .model
+                .as_deref()
+                .map_or_else(|| "provider default".to_owned(), display_name);
             let mut row = div()
                 .id(gpui::ElementId::NamedInteger(
                     "switch-leader-choice".into(),
@@ -2439,7 +2444,8 @@ impl RoomiaApp {
             .map(|minutes| (job.elapsed_seconds as f64 / (minutes * 60.0)).clamp(0.0, 1.0) as f32);
         let mut detail = job
             .model
-            .clone()
+            .as_deref()
+            .map(display_name)
             .or_else(|| job.progress.clone())
             .unwrap_or_default();
         if let Some(effort) = job.effort
@@ -2723,8 +2729,11 @@ fn leader_status(theme: &Theme, status: Option<&LeaderStatus>) -> Div {
         return div().text_color(hsla(c.muted)).child("waiting for data");
     };
     let identity = match (&status.model, &status.effort) {
-        (Some(model), Some(effort)) => Some(format!("{model} · {effort}")),
-        (model, effort) => model.as_ref().or(effort.as_ref()).cloned(),
+        (Some(model), Some(effort)) => Some(format!("{} · {effort}", display_name(model))),
+        (model, effort) => model
+            .as_deref()
+            .map(display_name)
+            .or_else(|| effort.clone()),
     };
     let context = status.context.map(|usage| {
         let colour = hsla(usage_colour(theme, usage));

@@ -125,36 +125,97 @@ fn tier_of(id: &str) -> Option<ModelTier> {
     }
 }
 
-/// `gemini-4-carbon-high` -> `Gemini 4 Carbon (high)`, `claude-opus-5-5` -> `Claude Opus 5.5`.
-/// Digits next to each other are a version.
-fn pretty(id: &str) -> String {
+/// Words of a model id whose spelling is not just a capital first letter.
+const SPELLINGS: [(&str, &str); 6] = [
+    ("deepseek", "DeepSeek"),
+    ("glm", "GLM"),
+    ("gpt", "GPT"),
+    ("mimo", "MiMo"),
+    ("minimax", "MiniMax"),
+    ("swe", "SWE"),
+];
+
+/// The part of a model id after its provider prefix: `opencode/big-pickle` -> `big-pickle`.
+pub fn last_segment(id: &str) -> &str {
+    id.rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(id)
+}
+
+fn word(part: &str) -> String {
+    let lower = part.to_ascii_lowercase();
+    if let Some((_, spelled)) = SPELLINGS.iter().find(|(from, _)| *from == lower) {
+        return (*spelled).to_owned();
+    }
+    let mut chars = part.chars();
+    match chars.next() {
+        // `v4.1` and `o3` are written that way.
+        Some('v' | 'o') if chars.clone().next().is_some_and(|c| c.is_ascii_digit()) => {
+            part.to_owned()
+        }
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The short name of a model id, for what the user reads: `claude-opus-5-5` -> `Opus 5.5`,
+/// `gemini-4-carbon-high` -> `Gemini 4 Carbon (high)`, `opencode/deepseek-v4.1-flash-free` ->
+/// `DeepSeek v4.1 Flash`. Storage, logs and job records keep the id. Never empty; text that
+/// already has spaces is a name, not an id, and is kept.
+pub fn display_name(id: &str) -> String {
+    let id = id.trim();
+    if id.is_empty() {
+        return "unknown".to_owned();
+    }
+    if id.contains(char::is_whitespace) {
+        return id.to_owned();
+    }
+    let name = last_segment(id);
+    // A context window such as `[1m]` stays after the name.
+    let (name, window) = name.split_at(name.find('[').unwrap_or(name.len()));
+    let lower = name.to_ascii_lowercase();
+    let name = ["-free", ":free"]
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix))
+        .map_or(name, |rest| &name[..rest.len()]);
+    let mut parts: Vec<&str> = name.split('-').filter(|part| !part.is_empty()).collect();
+    let family = parts.first().map(|part| part.to_ascii_lowercase());
+    let family = family.as_deref().unwrap_or_default();
+    if family == "claude" && parts.len() > 1 {
+        parts.remove(0);
+    }
     let mut words: Vec<String> = Vec::new();
-    let mut after_digit = false;
+    let mut after_number = false;
     let mut effort = None;
-    for part in id.split('-').filter(|part| !part.is_empty()) {
-        let digit = part.chars().all(|c| c.is_ascii_digit());
-        if digit && after_digit {
+    for part in parts {
+        // Short numbers next to each other are a version; a long one is a date.
+        let number = part.len() <= 2 && part.chars().all(|c| c.is_ascii_digit());
+        if number && after_number {
             if let Some(last) = words.last_mut() {
                 last.push('.');
                 last.push_str(part);
+                continue;
             }
-            continue;
         }
-        after_digit = digit;
-        if matches!(part, "low" | "medium" | "high" | "xhigh" | "max") {
+        after_number = number;
+        // Elsewhere `max` is part of the model's name (`gpt-5.1-codex-max`).
+        let is_effort = matches!(part, "low" | "medium" | "high" | "xhigh")
+            || (part == "max" && matches!(family, "claude" | "gemini" | "swe"));
+        if is_effort && !words.is_empty() {
             effort = Some(part);
-            continue;
+        } else {
+            words.push(word(part));
         }
-        let mut chars = part.chars();
-        let word = match chars.next() {
-            Some(first) if !digit => first.to_uppercase().chain(chars).collect(),
-            _ => part.to_owned(),
-        };
-        words.push(word);
+    }
+    if words.is_empty() {
+        return id.to_owned();
     }
     let mut label = words.join(" ");
     if let Some(effort) = effort {
         label.push_str(&format!(" ({effort})"));
+    }
+    if !window.is_empty() {
+        label.push_str(&format!(" {window}"));
     }
     label
 }
@@ -162,11 +223,7 @@ fn pretty(id: &str) -> String {
 fn choice(program: &str, id: &str) -> ModelChoice {
     ModelChoice {
         id: id.to_owned(),
-        label: if matches!(program, "claude" | "agy") {
-            pretty(id)
-        } else {
-            id.to_owned()
-        },
+        label: display_name(id),
         free: plans::model_is_free(program, id),
         tier: tier_of(id),
     }
@@ -281,7 +338,7 @@ mod tests {
                 "claude-fable-5-2"
             ]
         );
-        assert_eq!(models[0].label, "Claude Opus 5.5");
+        assert_eq!(models[0].label, "Opus 5.5");
         assert_eq!(models[0].tier, Some(ModelTier::Opus));
         assert_eq!(models[3].free, Some(false));
         assert_eq!(models[3].tier, None);
@@ -331,12 +388,58 @@ mod tests {
     }
 
     #[test]
-    fn labels_make_ids_readable() {
-        assert_eq!(pretty("gemini-4-neon-xhigh"), "Gemini 4 Neon (xhigh)");
-        assert_eq!(
-            pretty("claude-sonnet-5-5-medium"),
-            "Claude Sonnet 5.5 (medium)"
-        );
-        assert_eq!(pretty("gemini-pro-orchestrator"), "Gemini Pro Orchestrator");
+    fn display_names_are_short_and_readable() {
+        let table = [
+            // claude
+            ("claude-opus-5-5", "Opus 5.5"),
+            ("claude-sonnet-5-5", "Sonnet 5.5"),
+            ("claude-haiku-5-5", "Haiku 5.5"),
+            ("claude-fable-5-2", "Fable 5.2"),
+            ("claude-opus-5-5[1m]", "Opus 5.5 [1m]"),
+            // codex
+            ("gpt-6.1-sol", "GPT 6.1 Sol"),
+            ("gpt-6-sol", "GPT 6 Sol"),
+            ("gpt-6-luna", "GPT 6 Luna"),
+            ("gpt-6-astra", "GPT 6 Astra"),
+            ("gpt-5.6-sol", "GPT 5.6 Sol"),
+            ("gpt-5.6-luna", "GPT 5.6 Luna"),
+            ("gpt-5.5", "GPT 5.5"),
+            ("gpt-5.1-codex-max", "GPT 5.1 Codex Max"),
+            // agy
+            ("gemini-4-carbon-high", "Gemini 4 Carbon (high)"),
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon (xhigh)"),
+            ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (high)"),
+            ("claude-opus-5-5-high", "Opus 5.5 (high)"),
+            ("claude-sonnet-5-5-medium", "Sonnet 5.5 (medium)"),
+            ("gemini-pro-orchestrator", "Gemini Pro Orchestrator"),
+            // cursor and copilot
+            ("auto", "Auto"),
+            ("composer-2.5", "Composer 2.5"),
+            // devin
+            ("swe-2-flash", "SWE 2 Flash"),
+            ("swe-2-flash-medium", "SWE 2 Flash (medium)"),
+            ("swe-2", "SWE 2"),
+            ("adaptive", "Adaptive"),
+            // opencode
+            ("opencode/deepseek-v4.1-flash-free", "DeepSeek v4.1 Flash"),
+            ("opencode/big-pickle", "Big Pickle"),
+            ("opencode/jev-1.13-free", "Jev 1.13"),
+            ("opencode/tinsel-alpha-free", "Tinsel Alpha"),
+            ("opencode/tidepool-alpha-free", "Tidepool Alpha"),
+            ("opencode/seaglass-alpha-free", "Seaglass Alpha"),
+            ("opencode/iceman-free", "Iceman"),
+            ("openrouter/moonshot/kimi-k3.1-pro:free", "Kimi K3.1 Pro"),
+            // unknown
+            ("vendor/mystery_model", "Mystery_model"),
+            ("llama3:8b", "Llama3:8b"),
+            // not ids, or nothing left to show
+            ("Opus (1M context)", "Opus (1M context)"),
+            ("-free", "-free"),
+            ("/", "/"),
+            ("  ", "unknown"),
+        ];
+        for (id, name) in table {
+            assert_eq!(display_name(id), name, "{id}");
+        }
     }
 }

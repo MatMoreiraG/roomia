@@ -147,7 +147,7 @@ impl RoomiaApp {
             )
             .child(who)
             .child(why)
-            .child(mono(request.detail.clone()))
+            .child(mono(pending.detail()))
             .when_some(request.reason.clone(), |el, reason| {
                 el.child(
                     div()

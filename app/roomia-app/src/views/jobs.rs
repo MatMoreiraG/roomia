@@ -9,6 +9,8 @@ use gpui::{
     SharedString, Styled, Window, div, prelude::*, px, uniform_list,
 };
 
+use roomia_core::models::display_name;
+
 use super::{
     RoomiaApp,
     widgets::{Icon, button, hsla, note},
@@ -155,7 +157,14 @@ impl RoomiaApp {
                             .child(row.agent.clone()),
                     )
                     .child(
-                        small(row.model.clone(), s.jobs_model_width).font(self.fonts.mono.clone()),
+                        small(
+                            Some(row.model.as_str())
+                                .filter(|model| !model.is_empty())
+                                .map(display_name)
+                                .unwrap_or_default(),
+                            s.jobs_model_width,
+                        )
+                        .font(self.fonts.mono.clone()),
                     )
                     .child(
                         small(duration(row.seconds(now)), s.jobs_duration_width)
@@ -398,7 +407,10 @@ impl RoomiaApp {
         };
 
         body.child(field("Agent", agent))
-            .child(field("Model", job.model.clone().unwrap_or_else(dash)))
+            .child(field(
+                "Model",
+                job.model.as_deref().map(display_name).unwrap_or_else(dash),
+            ))
             .child(field(
                 "Effort",
                 job.effort
