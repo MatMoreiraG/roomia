@@ -365,6 +365,9 @@ fn render(
             {
                 text.push_str(&format!(" ({role})"));
             }
+            if let Some(phase) = job.phase() {
+                text.push_str(&format!(" ({phase})"));
+            }
             ((job.display_key(), index), text)
         }));
     }
@@ -409,6 +412,36 @@ mod tests {
             Some(&project),
         )?;
         assert_eq!(room_name(room.path()), "room");
+        Ok(())
+    }
+
+    #[test]
+    fn statusline_appends_merge_phase_text() -> anyhow::Result<()> {
+        let room = tempfile::tempdir()?;
+        let jobs = room.path().join("jobs");
+        fs::create_dir(&jobs)?;
+        let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
+        fs::write(
+            jobs.join("working.json"),
+            serde_json::to_vec(&json!({
+                "id": "working", "chair": 1, "agent": "codex", "status": "merging",
+                "started": now - TimeDelta::seconds(30),
+                "merge_started": now - TimeDelta::seconds(10),
+                "phase": "queued behind abcde",
+            }))?,
+        )?;
+        let line = render(
+            vec![own_room(room.path())],
+            &Settings::default(),
+            None,
+            now,
+            Config {
+                text_icons: true,
+                ..Config::default()
+            },
+            true,
+        );
+        assert_eq!(line, "cx #1M 20s (queued behind abcde)");
         Ok(())
     }
 

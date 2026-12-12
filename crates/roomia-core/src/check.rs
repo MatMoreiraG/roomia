@@ -79,6 +79,17 @@ pub(crate) fn run_outcome(
     changed: &[PathBuf],
     cancelled: impl Fn() -> bool,
 ) -> TestOutcome {
+    run_outcome_with_progress(room, policy, checkout, changed, cancelled, |_| {})
+}
+
+pub(crate) fn run_outcome_with_progress(
+    room: &Room,
+    policy: &RoomPolicy,
+    checkout: &Path,
+    changed: &[PathBuf],
+    cancelled: impl Fn() -> bool,
+    starting: impl Fn(&test_runner::TestCmd),
+) -> TestOutcome {
     let cmds = test_runner::plan_for_checkout(room, &policy.tests, checkout, changed);
     if cmds.is_empty() {
         return TestOutcome::unverified("no test command is configured in [tests]");
@@ -111,7 +122,7 @@ pub(crate) fn run_outcome(
         env: policy.tests.env.clone(),
         tail_lines: PARSE_LINES,
     };
-    let mut outcome = test_runner::run_cancellable(
+    let mut outcome = test_runner::run_with_progress(
         checkout,
         &cmds,
         &opts,
@@ -119,6 +130,7 @@ pub(crate) fn run_outcome(
             .as_ref()
             .map(|wrap| wrap as &dyn Fn(Command) -> Command),
         &cancelled,
+        starting,
     );
     if cancelled() {
         outcome.state = TestState::Unverified;

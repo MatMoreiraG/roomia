@@ -123,6 +123,8 @@ pub struct JobView {
     pub effort: Option<Effort>,
     pub role: Option<String>,
     pub status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     pub waiting_on: Option<String>,
     pub task: String,
     /// Full task text for in-process readers. Serialized snapshots use the task summary.

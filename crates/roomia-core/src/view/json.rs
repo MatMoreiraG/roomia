@@ -47,10 +47,14 @@ pub fn status_fields(view: &RoomView, compact: bool, now: DateTime<Utc>) -> Map<
 }
 
 pub fn job_entry(job: &JobView) -> Value {
-    json!({
+    let mut entry = json!({
         "id": job.id, "chair": job.chair, "label": job.label,
         "agent": job.agent, "status": job.status, "waiting_on": job.waiting_on, "task": job.task,
-    })
+    });
+    if let Some(phase) = &job.phase {
+        entry["phase"] = json!(phase);
+    }
+    entry
 }
 
 /// Unread finishes older than this carry `"old": true` in the briefing.

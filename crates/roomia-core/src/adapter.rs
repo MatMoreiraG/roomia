@@ -1664,6 +1664,7 @@ fn check_gate(
     let state = std::cell::RefCell::new((first, head));
     let cancelled = || jobs::cancellable() && jobs::check_cancelled().is_err();
     let mut passed = None;
+    let mut round = 0;
     let mut outcome = crate::check::gate(
         &limits,
         cannot_resume.as_deref(),
@@ -1674,12 +1675,17 @@ fn check_gate(
                 Ok(changed) => changed,
                 Err(error) => return crate::check::CheckRun::Skipped(format!("{error:#}")),
             };
-            let run = crate::check::run_outcome(
+            let run = crate::check::run_outcome_with_progress(
                 call.room,
                 call.policy,
                 &call.worktree.path,
                 &changed,
                 cancelled,
+                |cmd| {
+                    let _ = call
+                        .jobs
+                        .set_phase(call.job, &merge_queue::testing_phase(cmd));
+                },
             );
             // The checkout was sealed before the check, so whatever is dirty now is the
             // check's own output; it must not be committed with the job.
@@ -1700,21 +1706,37 @@ fn check_gate(
             }
         },
         |prompt| {
-            let (session, totals) = {
+            round += 1;
+            let (session, totals, spent) = {
                 let state = state.borrow();
-                (state.0.session_id.clone(), state.0.session_totals)
+                let turn = &state.0;
+                (
+                    turn.session_id.clone(),
+                    turn.session_totals,
+                    turn.usage
+                        .input_tokens
+                        .saturating_add(turn.usage.output_tokens),
+                )
             };
+            let report = |spent| {
+                let _ = call.jobs.set_phase(
+                    call.job,
+                    &format!("fixing round {round} ({spent} tokens spent)"),
+                );
+            };
+            report(spent);
             let mut next = fix_round(call, run, &session, totals, prompt)?;
+            let tokens = next
+                .usage
+                .input_tokens
+                .saturating_add(next.usage.output_tokens);
+            report(spent.saturating_add(tokens));
             let paths = call.jobs.declared_paths(call.job);
             harvest_outbox(call.vault, call.job, call.worktree);
             let head = call
                 .worktree
                 .seal(call.job, &paths)
                 .context(WorktreeSealFailed)?;
-            let tokens = next
-                .usage
-                .input_tokens
-                .saturating_add(next.usage.output_tokens);
             let mut state = state.borrow_mut();
             let (previous, _) = &mut *state;
             next.add_verification_denials(previous.verification_denials.drain(..));
