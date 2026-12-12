@@ -2815,13 +2815,45 @@ fn worktree_git(
     let output = cmd.output().context("could not run git")?;
     ensure!(
         output.status.success(),
-        "git {} failed ({}): {}{}",
-        operation.as_ref().to_string_lossy(),
-        output.status,
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
+        "{}",
+        git_failure_message(
+            &operation.as_ref().to_string_lossy(),
+            &output.status,
+            &String::from_utf8_lossy(&output.stderr),
+            &String::from_utf8_lossy(&output.stdout),
+        )
     );
     Ok(output)
+}
+
+fn git_failure_message(
+    operation: &str,
+    status: &process::ExitStatus,
+    stderr: &str,
+    stdout: &str,
+) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match status.signal() {
+        Some(signal) => format!(
+            "git {operation} failed ({status}): {}\n{stderr}{stdout}",
+            git_signal_explanation(signal)
+        ),
+        None => format!("git {operation} failed ({status}): {stderr}{stdout}"),
+    }
+}
+
+/// Explains a signal that ended a git subprocess.
+fn git_signal_explanation(signal: i32) -> String {
+    match signal {
+        9 => "git was killed by signal 9. This is usually the operating system or a memory limit \
+              ending it (out of memory), or something stopping the process from outside. roomia \
+              did not send it. Check the kernel log (for example `journalctl -k | grep -i -E \
+              \"killed process|oom\"`) and retry with `roomia merge retry`."
+            .into(),
+        15 => "git was stopped by signal 15 (SIGTERM), sent from outside git.".into(),
+        2 => "git was interrupted by signal 2 (SIGINT).".into(),
+        other => format!("git was ended by signal {other}, sent from outside git."),
+    }
 }
 
 pub(crate) fn git_command(path: &Path) -> Command {
@@ -3428,6 +3460,30 @@ fn intersection(a: &Paths, b: &Paths) -> Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_signal_explanations() {
+        assert!(git_signal_explanation(9).contains("memory"));
+        assert!(git_signal_explanation(15).contains("SIGTERM"));
+        assert!(git_signal_explanation(2).contains("SIGINT"));
+        assert!(git_signal_explanation(6).contains("signal 6"));
+    }
+
+    #[test]
+    fn sigkill_import_message_explains_the_signal() -> Result<()> {
+        let status = Command::new("sh").args(["-c", "kill -9 $$"]).status()?;
+        let error = Err::<(), _>(anyhow::anyhow!(git_failure_message("-c", &status, "", "")))
+            .context("could not import the job commit")
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.starts_with("could not import the job commit: git -c failed"));
+        assert!(text.contains("signal 9"));
+        assert!(text.contains("memory"));
+        assert!(text.contains("merge retry"));
+        let ok = Command::new("sh").args(["-c", "exit 3"]).status()?;
+        assert!(!git_failure_message("-c", &ok, "bad", "").contains("signal"));
+        Ok(())
+    }
 
     fn worktree_project() -> Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;
