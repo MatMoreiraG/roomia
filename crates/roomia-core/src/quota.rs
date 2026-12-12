@@ -36,7 +36,7 @@ pub use cursor::{read_cursor, refresh_cursor, refresh_cursor_forced};
 pub(crate) use cursor::{read_cursor_in, record_cursor_limit_in};
 pub use devin::{read_devin, refresh_devin, refresh_devin_forced};
 
-pub(crate) use agy::record_agy;
+pub(crate) use agy::{agy_usage_succeeds, record_agy};
 pub use agy::{read_agy, refresh_agy, refresh_agy_forced};
 
 #[cfg(test)]

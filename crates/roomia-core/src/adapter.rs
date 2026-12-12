@@ -2222,6 +2222,58 @@ pub fn capture(cmd: Command, timeout: Duration) -> Result<Output> {
     )
 }
 
+/// Starts a CLI login check with only the environment needed to find the program and its config.
+pub(crate) fn login_check_command(program: &OsStr) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_STATE_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
+/// Runs a status command without opening a pipe for any of its output.
+pub(crate) fn quiet_exit_code(mut cmd: Command, timeout: Duration) -> Option<i32> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code(),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+    terminate(&mut child);
+    None
+}
+
 pub(crate) fn spawn_checked(
     cmd: Command,
     limits: impl Into<ProcessLimits>,

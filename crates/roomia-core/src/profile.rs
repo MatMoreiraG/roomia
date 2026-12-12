@@ -56,7 +56,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     call_policy::{RoomPolicy, field, known_fields},
-    instances::Instance,
+    instances::{Instance, LoginCheck},
     quota::config_root,
     roles,
     room::Room,
@@ -508,9 +508,8 @@ impl Profile {
         &self.routing
     }
 
-    /// One line per explicitly listed agent that cannot run here. With `readonly`, the login of
-    /// Cursor and Devin is probed every time without using the status cache. Otherwise the
-    /// answer may come from, and go to, that cache.
+    /// One line per explicitly listed agent that cannot run here. With `readonly`, CLI status
+    /// is checked fresh without writing the login cache.
     pub fn missing_agents(
         &self,
         room: &Path,
@@ -531,23 +530,19 @@ impl Profile {
                         return Some(format!("profile {name} names agent {agent}: {error:#}"));
                     }
                 };
-                let logged_out = if readonly {
-                    instance.logged_out_readonly(workspace)
+                let check = if readonly {
+                    LoginCheck::Uncached
                 } else {
-                    instance.logged_out(workspace)
+                    LoginCheck::UseCache
                 };
-                if logged_out {
+                if instance.status_logged_out(workspace, check) {
+                    let login = instance.login_hint();
                     return Some(format!(
-                        "profile {name} names agent {agent}, which is not logged in: `agent status` \
-                         failed. Log in with `agent login`, or remove {agent} from the profile's agents"
+                        "profile {name} names agent {agent}, which is not logged in. Log in with \
+                         `{login}`, or remove {agent} from the profile's agents"
                     ));
                 }
-                let installed = if readonly {
-                    instance.commands_found(workspace)
-                } else {
-                    instance.installed_in(workspace)
-                };
-                (!installed).then(|| {
+                (!instance.commands_found(workspace)).then(|| {
                     let commands = instance
                         .commands()
                         .iter()

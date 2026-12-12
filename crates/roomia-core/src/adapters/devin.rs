@@ -37,12 +37,8 @@ use crate::{
 /// The executable the Devin CLI installs.
 pub const CLI: &str = "devin";
 const MODELS_FILE: &str = "devin-models.json";
-const STATUS_FILE: &str = "devin-status.json";
 /// How long a model list stays fresh before `devin models` runs again.
 const MODELS_TTL: TimeDelta = TimeDelta::hours(24);
-/// How long a logged-in (or logged-out) answer from `devin auth status` is reused.
-const LOGGED_IN_TTL: TimeDelta = TimeDelta::minutes(10);
-const LOGGED_OUT_TTL: TimeDelta = TimeDelta::minutes(1);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
@@ -416,61 +412,9 @@ fn parse_models(text: &str) -> Vec<String> {
     models
 }
 
-#[derive(Deserialize, Serialize)]
-struct Status {
-    checked_at: DateTime<Utc>,
-    logged_in: bool,
-}
-
-/// Whether `devin auth status` exits 0 (logged in), reusing the answer for a few minutes. Only
-/// the exit status is kept; the CLI's output and credentials are never read.
-pub fn logged_in(home: &Path) -> bool {
-    logged_in_with(&cache_dir(home).join(STATUS_FILE), Utc::now(), probe)
-}
-
-/// Runs `devin auth status` now, without reading or writing the status cache.
-pub fn probe() -> bool {
-    let mut cmd = Command::new(CLI);
-    cmd.arg("auth")
-        .arg("status")
-        .env("NO_COLOR", "1")
-        .env_remove("DEVIN_SANDBOX");
-    adapter::capture(cmd, PROBE_TIMEOUT).is_ok_and(|output| output.status.success())
-}
-
-/// The last known login status, regardless of the refresh interval.
+/// The last definitive login state if the shared cache is still fresh.
 pub fn logged_in_cached(home: &Path) -> Option<bool> {
-    read_status(&cache_dir(home).join(STATUS_FILE)).map(|status| status.logged_in)
-}
-
-fn read_status(path: &Path) -> Option<Status> {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok())
-}
-
-fn logged_in_with(path: &Path, now: DateTime<Utc>, check: impl FnOnce() -> bool) -> bool {
-    if let Some(status) = read_status(path) {
-        let ttl = if status.logged_in {
-            LOGGED_IN_TTL
-        } else {
-            LOGGED_OUT_TTL
-        };
-        if status.checked_at <= now && now - status.checked_at < ttl {
-            return status.logged_in;
-        }
-    }
-    let logged_in = check();
-    if let Some(parent) = path.parent()
-        && fs::create_dir_all(parent).is_ok()
-        && let Ok(text) = serde_json::to_vec(&Status {
-            checked_at: now,
-            logged_in,
-        })
-    {
-        let _ = fs::write(path, text);
-    }
-    logged_in
+    crate::instances::cached_default_login(home, crate::instances::Agent::Devin)
 }
 
 #[cfg(test)]
@@ -662,26 +606,6 @@ mod tests {
             models_with(&path, later, || Some(vec!["b".into()])),
             Some(vec!["b".into()])
         );
-        Ok(())
-    }
-
-    #[test]
-    fn login_check_is_cached_briefly() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join(STATUS_FILE);
-        let now = Utc::now();
-        assert!(!logged_in_with(&path, now, || false));
-        // A logged-out answer is rechecked after a minute.
-        assert!(!logged_in_with(&path, now + TimeDelta::seconds(30), || {
-            panic!("cached")
-        }));
-        assert!(logged_in_with(&path, now + TimeDelta::minutes(2), || true));
-        assert!(logged_in_with(&path, now + TimeDelta::minutes(8), || {
-            panic!("cached")
-        }));
-        assert!(!logged_in_with(&path, now + TimeDelta::minutes(13), || {
-            false
-        }));
         Ok(())
     }
 
