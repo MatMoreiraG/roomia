@@ -23,7 +23,7 @@
 "memory.line" = "Even an agent called for a two-line fix has the whole project's context one command away."
 "memory.point_title" = "A wiki of your repo"
 "memory.point" = "What this breaks, what it touches, why it's here, why someone did it the weird way. All of it gets written down and explained to you, so you can follow what the agents decided."
-"free_models.line" = "You can still use Roomia with multiple agents on one paid subscription, or with no subscription at all, with the capabilities of free models."
+"free_models.line" = "You can still use Roomia with multiple agents on one paid subscription, or with no subscription at all, with the capabilities of free models. Use up to 30% fewer tokens of your paid plan."
 "ui.source" = "Provider"
 "ui.model" = "Model"
 "ui.limit" = "Limit"
