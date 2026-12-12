@@ -9,6 +9,7 @@
 //! limits; any limit hit returns the job blocked with the digest.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -23,6 +24,7 @@ use crate::{
     estimates::Estimates,
     platform,
     room::Room,
+    test_output::{self, Runner},
     test_runner::{self, RunOpts, TestOutcome, TestState},
     trust,
 };
@@ -193,7 +195,11 @@ pub fn digest(outcome: &TestOutcome, error_lines: usize) -> String {
             (false, None) => "failed twice".to_owned(),
         };
         lines.push(cut(&format!("`{}`{place} {how}", command.command)));
-        for item in failures(&command.excerpt, error_lines) {
+        for item in failures(
+            &command.excerpt,
+            error_lines,
+            &digest_runners(&command.command),
+        ) {
             if shown == MAX_FAILURES {
                 more += 1;
                 continue;
@@ -232,45 +238,131 @@ fn cut(line: &str) -> String {
     out
 }
 
+/// One failure being read: its lines so far and how many it may keep.
 struct Item {
     lines: Vec<String>,
     limit: usize,
     stop_at_blank: bool,
+    /// Which lines under the first are worth keeping (stack frames are not).
+    keep: fn(&str) -> bool,
+    /// A mocha title spread over several lines, closed by the line ending in `:`.
+    title_open: bool,
+}
+
+impl Item {
+    /// A failing test: its name and up to `error_lines` lines after it.
+    fn test(name: impl Into<String>, error_lines: usize) -> Self {
+        Self {
+            lines: vec![name.into()],
+            limit: 1 + error_lines,
+            stop_at_blank: false,
+            keep: any_line,
+            title_open: false,
+        }
+    }
+
+    /// A compiler error: the line itself and the lines under it, `error_lines` in all, up to
+    /// the next blank line.
+    fn error(line: &str, error_lines: usize) -> Self {
+        Self {
+            lines: vec![line.to_owned()],
+            limit: error_lines.max(1),
+            stop_at_blank: true,
+            keep: any_line,
+            title_open: false,
+        }
+    }
+
+    fn stop_at_blank(mut self) -> Self {
+        self.stop_at_blank = true;
+        self
+    }
+
+    fn keep(mut self, keep: fn(&str) -> bool) -> Self {
+        self.keep = keep;
+        self
+    }
+}
+
+fn any_line(_: &str) -> bool {
+    true
+}
+
+fn no_stack(line: &str) -> bool {
+    !line.starts_with("at ")
+}
+
+/// What a test runner's line means for the digest.
+enum Start {
+    /// A failure starts here; the key names its test, to match it with summary lists.
+    Block(Item, Option<String>),
+    /// A summary list names a failing test, as (key, text); shown when no block has that name.
+    Name(String, String),
+    /// The line closes the failure being read.
+    End,
+    /// The line is used up (a go test's log, kept until the test fails).
+    Skip,
+}
+
+/// What the digest remembers between lines of one output.
+#[derive(Default)]
+struct Scan {
+    /// go -v: the test whose output is being printed, and each test's log lines.
+    go_test: Option<String>,
+    go_logs: BTreeMap<String, Vec<String>>,
+    /// mocha: past `N failing`, where the numbered failures are written out.
+    mocha_failing: bool,
+    /// maven: inside the `Failures:` or `Errors:` list under `Results:`.
+    maven_list: bool,
+    /// ctest: inside the `The following tests FAILED:` list.
+    ctest_list: bool,
+}
+
+/// The runners whose shapes the digest reads for `command`: the ones it may run, or every
+/// known one for a command of no known runner (`make check`, a script).
+fn digest_runners(command: &str) -> Vec<Runner> {
+    let runners = test_output::runners(command);
+    if runners.is_empty() {
+        Runner::ALL.to_vec()
+    } else {
+        runners
+    }
 }
 
 /// The failures in one command's output, each as its first line and up to `error_lines` more.
-fn failures(text: &str, error_lines: usize) -> Vec<Vec<String>> {
+/// Cargo's and rustc's shapes are read for every command; `runners` adds those of the other
+/// test runners (pytest, go test, jest, vitest, mocha, maven, gradle, ctest, dotnet test).
+fn failures(text: &str, error_lines: usize, runners: &[Runner]) -> Vec<Vec<String>> {
+    let text = test_output::strip_ansi(text);
     let mut items: Vec<Vec<String>> = Vec::new();
     let mut current: Option<Item> = None;
     let mut blocks: Vec<String> = Vec::new();
-    let mut failed_tests: Vec<String> = Vec::new();
+    let mut named: Vec<(String, String)> = Vec::new();
+    let mut scan = Scan::default();
+    let maven = runners.contains(&Runner::Maven);
     let flush = |current: &mut Option<Item>, items: &mut Vec<Vec<String>>| {
         if let Some(item) = current.take() {
             items.push(item.lines);
         }
     };
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = if maven {
+            test_output::maven_line(raw.trim())
+        } else {
+            raw.trim()
+        };
         if let Some(name) = line.strip_prefix("---- ").and_then(|rest| {
             rest.strip_suffix(" stdout ----")
                 .or_else(|| rest.strip_suffix(" stderr ----"))
         }) {
             flush(&mut current, &mut items);
             blocks.push(name.to_owned());
-            current = Some(Item {
-                lines: vec![name.to_owned()],
-                limit: 1 + error_lines,
-                stop_at_blank: false,
-            });
+            current = Some(Item::test(name, error_lines));
             continue;
         }
         if error_start(line) {
             flush(&mut current, &mut items);
-            current = Some(Item {
-                lines: vec![line.to_owned()],
-                limit: error_lines.max(1),
-                stop_at_blank: true,
-            });
+            current = Some(Item::error(line, error_lines));
             continue;
         }
         if line.starts_with("Diff in ") {
@@ -282,12 +374,44 @@ fn failures(text: &str, error_lines: usize) -> Vec<Vec<String>> {
             .strip_prefix("test ")
             .and_then(|rest| rest.strip_suffix(" ... FAILED"))
         {
-            failed_tests.push(name.to_owned());
+            named.push((name.to_owned(), name.to_owned()));
             continue;
         }
         if line == "failures:" || line.starts_with("test result:") {
             flush(&mut current, &mut items);
             continue;
+        }
+        // Every runner sees the line (some keep state); the first that starts something wins.
+        let mut ended = false;
+        let mut start = None;
+        for runner in runners {
+            match runner_line(*runner, line, &mut scan, error_lines) {
+                Some(Start::End) => ended = true,
+                Some(found) => {
+                    start = Some(found);
+                    break;
+                }
+                None => {}
+            }
+        }
+        match start {
+            Some(Start::Block(item, key)) => {
+                flush(&mut current, &mut items);
+                blocks.extend(key);
+                current = Some(item);
+                continue;
+            }
+            Some(Start::Name(key, text)) => {
+                flush(&mut current, &mut items);
+                named.push((key, text));
+                continue;
+            }
+            Some(Start::Skip) => continue,
+            Some(Start::End) | None if ended => {
+                flush(&mut current, &mut items);
+                continue;
+            }
+            Some(Start::End) | None => {}
         }
         let Some(item) = current.as_mut() else {
             continue;
@@ -298,16 +422,34 @@ fn failures(text: &str, error_lines: usize) -> Vec<Vec<String>> {
             }
             continue;
         }
-        if !noise(line) && item.lines.len() < item.limit {
+        if item.title_open {
+            let (part, closed) = match line.strip_suffix(':') {
+                Some(part) => (part, true),
+                None => (line, false),
+            };
+            item.lines[0].push(' ');
+            item.lines[0].push_str(part);
+            item.title_open = !closed;
+            continue;
+        }
+        if !noise(line) && (item.keep)(line) && item.lines.len() < item.limit {
             item.lines.push(line.to_owned());
         }
     }
     flush(&mut current, &mut items);
-    for name in failed_tests {
-        if !blocks.contains(&name) {
-            items.push(vec![name]);
+    for (key, text) in named {
+        if !blocks.iter().any(|block| same_test(block, &key)) {
+            items.push(vec![text]);
         }
     }
+    // A failure printed twice (msbuild repeats its errors, jest its failing tests) shows once.
+    let mut unique: Vec<Vec<String>> = Vec::new();
+    for item in items {
+        if !unique.contains(&item) {
+            unique.push(item);
+        }
+    }
+    let mut items = unique;
     if items.is_empty() {
         // Output in no shape we know: its last lines, still capped.
         let mut last: Vec<String> = text
@@ -324,6 +466,371 @@ fn failures(text: &str, error_lines: usize) -> Vec<Vec<String>> {
         }
     }
     items
+}
+
+/// Whether a block and a summary line name the same test: equal, or one is the other with a
+/// module, class or file path in front (`tests/x.py::T::t` and `T.t`).
+fn same_test(block: &str, name: &str) -> bool {
+    let normal = |text: &str| {
+        text.replace("::", ".")
+            .replace(" > ", ".")
+            .replace(" \u{203a} ", ".")
+            .replace('/', ".")
+    };
+    let (block, name) = (normal(block), normal(name));
+    let (long, short) = if block.len() >= name.len() {
+        (&block, &name)
+    } else {
+        (&name, &block)
+    };
+    long == short || long.ends_with(&format!(".{short}"))
+}
+
+/// What `line` means in the output of `runner`.
+fn runner_line(runner: Runner, line: &str, scan: &mut Scan, error_lines: usize) -> Option<Start> {
+    match runner {
+        // Cargo's shapes are read for every command, before the runners.
+        Runner::Cargo => None,
+        Runner::Pytest => pytest_line(line, error_lines),
+        Runner::Go => go_line(line, scan, error_lines),
+        Runner::Jest => jest_line(line, error_lines),
+        Runner::Vitest => vitest_line(line, error_lines),
+        Runner::Mocha => mocha_line(line, scan, error_lines),
+        Runner::Maven => maven_line(line, scan, error_lines),
+        Runner::Gradle => gradle_line(line, error_lines),
+        Runner::Ctest => ctest_line(line, scan, error_lines),
+        Runner::Dotnet => dotnet_line(line, error_lines),
+    }
+}
+
+/// pytest: `____ test_div ____` opens a failure (only its `E` lines and the `file.py:8:` line
+/// are kept); `FAILED tests/x.py::test_div - msg` in the short summary names one.
+fn pytest_line(line: &str, error_lines: usize) -> Option<Start> {
+    if line.starts_with("==") {
+        return Some(Start::End);
+    }
+    let inner = line.trim_matches('_');
+    if line.starts_with('_')
+        && line.ends_with('_')
+        && inner.starts_with(' ')
+        && inner.ends_with(' ')
+        && !inner.trim().is_empty()
+    {
+        let name = inner.trim();
+        let key = [
+            "ERROR at setup of ",
+            "ERROR at teardown of ",
+            "ERROR collecting ",
+        ]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
+        return Some(Start::Block(
+            Item::test(name, error_lines).keep(pytest_keep),
+            Some(key.to_owned()),
+        ));
+    }
+    let rest = line
+        .strip_prefix("FAILED ")
+        .or_else(|| line.strip_prefix("ERROR "))?;
+    let id = rest.split_once(" - ").map_or(rest, |(id, _)| id);
+    Some(Start::Name(id.to_owned(), rest.to_owned()))
+}
+
+fn pytest_keep(line: &str) -> bool {
+    line.starts_with("E ")
+        || line.split_once(": ").is_some_and(|(place, _)| {
+            place
+                .rsplit_once(".py:")
+                .is_some_and(|(_, number)| number.parse::<u64>().is_ok())
+        })
+}
+
+/// go test: `--- FAIL: TestX (0.00s)` opens a failure. Under `-v` a test's log comes before that
+/// line, after `=== RUN   TestX`, so it is kept per test until the test fails. `panic:` and
+/// compiler errors (`./x.go:9:2: undefined: y`) are failures too.
+fn go_line(line: &str, scan: &mut Scan, error_lines: usize) -> Option<Start> {
+    for marker in ["=== RUN", "=== CONT", "=== PAUSE", "=== NAME"] {
+        if let Some(name) = line.strip_prefix(marker) {
+            scan.go_test = Some(name.trim().to_owned());
+            return Some(Start::End);
+        }
+    }
+    if let Some(rest) = line.strip_prefix("--- FAIL: ") {
+        let name = rest.rsplit_once(" (").map_or(rest, |(name, _)| name).trim();
+        let mut item = Item::test(name, error_lines).stop_at_blank();
+        for log in scan.go_logs.remove(name).unwrap_or_default() {
+            if item.lines.len() < item.limit {
+                item.lines.push(log);
+            }
+        }
+        scan.go_test = None;
+        return Some(Start::Block(item, Some(name.to_owned())));
+    }
+    if line.starts_with("--- PASS: ")
+        || line.starts_with("--- SKIP: ")
+        || matches!(line, "PASS" | "FAIL")
+        || line.starts_with("ok ")
+        || line.starts_with("FAIL\t")
+        || line.starts_with("? ")
+    {
+        scan.go_test = None;
+        return Some(Start::End);
+    }
+    if line.starts_with("panic: ") {
+        scan.go_test = None;
+        return Some(Start::Block(
+            Item::test(line, error_lines).stop_at_blank(),
+            None,
+        ));
+    }
+    if go_compile_error(line) {
+        return Some(Start::Block(Item::error(line, error_lines), None));
+    }
+    if let Some(test) = &scan.go_test
+        && !line.is_empty()
+    {
+        let logs = scan.go_logs.entry(test.clone()).or_default();
+        if logs.len() < error_lines {
+            logs.push(line.to_owned());
+        }
+        return Some(Start::Skip);
+    }
+    None
+}
+
+/// `./calc_test.go:9:2: undefined: Mul`: a go file, a line and a column.
+fn go_compile_error(line: &str) -> bool {
+    let Some((place, _)) = line.split_once(": ") else {
+        return false;
+    };
+    let mut parts = place.rsplitn(3, ':');
+    let (Some(column), Some(row), Some(file)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    file.ends_with(".go") && row.parse::<u64>().is_ok() && column.parse::<u64>().is_ok()
+}
+
+/// jest: `● Suite › test` opens a failure; the code frame and stack are left out.
+fn jest_line(line: &str, error_lines: usize) -> Option<Start> {
+    if let Some(name) = line.strip_prefix("\u{25cf} ") {
+        let name = name.trim();
+        return Some(Start::Block(
+            Item::test(name, error_lines).keep(jest_keep),
+            Some(name.to_owned()),
+        ));
+    }
+    [
+        "Test Suites:",
+        "Tests:",
+        "PASS ",
+        "FAIL ",
+        "Summary of all failing tests",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+    .then_some(Start::End)
+}
+
+fn jest_keep(line: &str) -> bool {
+    no_stack(line) && !noise(line.trim_start_matches('>').trim_start())
+}
+
+/// vitest: `FAIL  file > suite > test` opens a failure; `× suite > test 3ms` in the run list
+/// names one.
+fn vitest_line(line: &str, error_lines: usize) -> Option<Start> {
+    if let Some(name) = line.strip_prefix("FAIL ").map(str::trim)
+        && name.contains(" > ")
+    {
+        return Some(Start::Block(
+            Item::test(name, error_lines).keep(vitest_keep),
+            Some(name.to_owned()),
+        ));
+    }
+    if let Some(rest) = line.strip_prefix("\u{d7} ") {
+        let name = rest
+            .rsplit_once(' ')
+            .filter(|(_, time)| {
+                time.ends_with("ms") && time.starts_with(|c: char| c.is_ascii_digit())
+            })
+            .map_or(rest, |(name, _)| name)
+            .trim();
+        return Some(Start::Name(name.to_owned(), name.to_owned()));
+    }
+    (line.starts_with('\u{23af}') || line.starts_with("Test Files ") || line.starts_with("Tests "))
+        .then_some(Start::End)
+}
+
+fn vitest_keep(line: &str) -> bool {
+    no_stack(line) && line != "- Expected" && line != "+ Received"
+}
+
+/// mocha: after `N failing`, `1) Suite` opens a failure whose title runs to the line ending in
+/// `:`.
+fn mocha_line(line: &str, scan: &mut Scan, error_lines: usize) -> Option<Start> {
+    let mut words = line.split_whitespace();
+    if let (Some(count), Some(label)) = (words.next(), words.next())
+        && count.parse::<u64>().is_ok()
+        && matches!(label, "passing" | "failing" | "pending")
+    {
+        scan.mocha_failing |= label == "failing";
+        return Some(Start::End);
+    }
+    if !scan.mocha_failing {
+        return None;
+    }
+    let (number, title) = line.split_once(") ")?;
+    number.parse::<u64>().ok()?;
+    let (title, closed) = match title.strip_suffix(':') {
+        Some(title) => (title, true),
+        None => (title, false),
+    };
+    let mut item = Item::test(title, error_lines).keep(mocha_keep);
+    item.title_open = !closed;
+    Some(Start::Block(item, None))
+}
+
+fn mocha_keep(line: &str) -> bool {
+    no_stack(line) && line != "+ expected - actual"
+}
+
+/// maven surefire (log levels already removed): `Class.test -- Time elapsed: ... <<< FAILURE!`
+/// (surefire 3) or `test(Class)  Time elapsed: ... <<< ERROR!` (surefire 2) opens a failure;
+/// the `Failures:` and `Errors:` lists under `Results:` name them; javac errors
+/// (`Calc.java:[12,16] cannot find symbol`) are failures too.
+fn maven_line(line: &str, scan: &mut Scan, error_lines: usize) -> Option<Start> {
+    if matches!(line, "Failures:" | "Errors:") {
+        scan.maven_list = true;
+        return Some(Start::End);
+    }
+    if line.is_empty() {
+        scan.maven_list = false;
+        return None;
+    }
+    if line.starts_with("Tests run:")
+        || line == "Results:"
+        || line.starts_with("BUILD ")
+        || line.starts_with("Failed to execute goal")
+        || line.starts_with("Running ")
+    {
+        scan.maven_list = false;
+        return Some(Start::End);
+    }
+    if scan.maven_list {
+        let key = line.split_once(':').map_or(line, |(key, _)| key).trim();
+        return Some(Start::Name(key.to_owned(), line.to_owned()));
+    }
+    if line.contains(" <<< FAILURE!") || line.contains(" <<< ERROR!") {
+        let name = line
+            .split("Time elapsed")
+            .next()
+            .unwrap_or(line)
+            .trim()
+            .trim_end_matches('-')
+            .trim();
+        let key = match name.strip_suffix(')').and_then(|name| name.split_once('(')) {
+            Some((method, class)) => format!("{class}.{method}"),
+            None => name.to_owned(),
+        };
+        return Some(Start::Block(
+            Item::test(key.clone(), error_lines)
+                .stop_at_blank()
+                .keep(no_stack),
+            Some(key),
+        ));
+    }
+    (line.contains(".java:[") || line.contains(".kt:["))
+        .then(|| Start::Block(Item::error(line, error_lines), None))
+}
+
+/// gradle: `Class > test() FAILED` opens a failure; javac (`Calc.java:12: error: ...`) and
+/// kotlinc (`e: file.kt:12:5 ...`) errors are failures too.
+fn gradle_line(line: &str, error_lines: usize) -> Option<Start> {
+    if !line.starts_with("> ") && line.contains(" > ") {
+        if let Some(name) = line.strip_suffix(" FAILED") {
+            return Some(Start::Block(
+                Item::test(name, error_lines).stop_at_blank().keep(no_stack),
+                Some(name.to_owned()),
+            ));
+        }
+        if line.ends_with(" PASSED") || line.ends_with(" SKIPPED") {
+            return Some(Start::End);
+        }
+    }
+    if line.starts_with("e: ") || (line.contains(".java:") && line.contains(": error: ")) {
+        return Some(Start::Block(Item::error(line, error_lines), None));
+    }
+    (line.starts_with("FAILURE: ")
+        || line.starts_with("* What went wrong")
+        || line.contains(" tests completed")
+        || line.contains(" test completed"))
+    .then_some(Start::End)
+}
+
+/// ctest: a result line with a failing status opens a failure (with `--output-on-failure` the
+/// test's output follows); the `The following tests FAILED:` list names them.
+fn ctest_line(line: &str, scan: &mut Scan, error_lines: usize) -> Option<Start> {
+    if let Some((name, status)) = test_output::ctest_line(line) {
+        scan.ctest_list = false;
+        if status.starts_with("Passed") || test_output::ctest_not_run(status) {
+            return Some(Start::End);
+        }
+        let status = status.split("  ").next().unwrap_or(status).trim();
+        return Some(Start::Block(
+            Item::test(format!("{name} ({status})"), error_lines).stop_at_blank(),
+            Some(name.to_owned()),
+        ));
+    }
+    if line == "The following tests FAILED:" {
+        scan.ctest_list = true;
+        return Some(Start::End);
+    }
+    if scan.ctest_list {
+        if let Some((number, rest)) = line.split_once(" - ")
+            && number.trim().parse::<u64>().is_ok()
+        {
+            let key = rest.rsplit_once(" (").map_or(rest, |(name, _)| name);
+            return Some(Start::Name(key.to_owned(), rest.to_owned()));
+        }
+        scan.ctest_list = false;
+    }
+    let start = line
+        .strip_prefix("Start ")
+        .and_then(|rest| rest.split_once(':'));
+    (start.is_some_and(|(number, _)| number.trim().parse::<u64>().is_ok())
+        || line.contains("% tests passed, ")
+        || line.starts_with("The following tests did not run")
+        || line.starts_with("Total Test time"))
+    .then_some(Start::End)
+}
+
+/// dotnet test: `Failed Namespace.Class.Test [4 ms]` opens a failure, up to `Stack Trace:`;
+/// compiler errors (`Calc.cs(12,16): error CS0103: ...`, also tsc's) are failures too.
+fn dotnet_line(line: &str, error_lines: usize) -> Option<Start> {
+    if let Some(rest) = line.strip_prefix("Failed ")
+        && rest.ends_with(']')
+        && let Some((name, _)) = rest.rsplit_once(" [")
+    {
+        return Some(Start::Block(
+            Item::test(name, error_lines).keep(dotnet_keep),
+            Some(name.to_owned()),
+        ));
+    }
+    if line.contains("): error ") {
+        return Some(Start::Block(Item::error(line, error_lines), None));
+    }
+    (matches!(line, "Stack Trace:" | "Standard Output Messages:")
+        || line.starts_with("Passed!")
+        || line.starts_with("Failed!")
+        || line.starts_with("Passed ")
+        || line.starts_with("Build FAILED")
+        || line.ends_with("Warning(s)")
+        || line.ends_with("Error(s)"))
+    .then_some(Start::End)
+}
+
+fn dotnet_keep(line: &str) -> bool {
+    no_stack(line) && line != "Error Message:"
 }
 
 /// A compiler or clippy error, leaving out cargo's closing summaries.
@@ -915,6 +1422,175 @@ Diff in /work/src/main.rs:12:
         assert_eq!(
             text,
             "`make check` failed twice (exit 101)\n- line 497\n  line 498\n  line 499"
+        );
+    }
+
+    /// The digest of one failing command, without its header line.
+    fn failure_digest(command: &str, excerpt: &str) -> String {
+        let text = digest(&outcome(TestState::Failed, command, excerpt), 3);
+        let (header, rest) = text.split_once('\n').unwrap_or((&text, ""));
+        assert_eq!(header, format!("`{command}` failed twice (exit 101)"));
+        rest.to_owned()
+    }
+
+    #[test]
+    fn the_digest_points_at_the_failing_test_of_each_runner() {
+        use crate::test_output::fixtures::*;
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "python -m pytest",
+                PYTEST_FAILED,
+                "- test_div\n  \
+                 E       assert 3.0 == 2\n  \
+                 E        +  where 3.0 = div(6, 2)\n  \
+                 tests/test_calc.py:8: AssertionError\n\
+                 - TestCalc.test_sub\n  \
+                 E       assert 2 == 1\n  \
+                 E        +  where 2 = sub(3, 1)\n  \
+                 tests/test_calc.py:13: AssertionError",
+            ),
+            (
+                "pytest",
+                PYTEST_MIXED,
+                "- ERROR at setup of test_query\n  \
+                 E       ConnectionRefusedError: [Errno 111] Connection refused\n  \
+                 tests/conftest.py:6: ConnectionRefusedError\n\
+                 - test_div\n  \
+                 E       assert 3.0 == 2\n  \
+                 tests/test_calc.py:8: AssertionError",
+            ),
+            (
+                "go test -v ./...",
+                GO_MIXED,
+                "- TestDiv\n\
+                 - TestDiv/by_two\n  \
+                 calc_test.go:21: Div(6, 2) = 3, want 2",
+            ),
+            (
+                "go test ./...",
+                GO_QUIET_FAILED,
+                "- TestDiv\n  calc_test.go:14: Div(6, 2) = 3, want 2",
+            ),
+            (
+                "go test ./...",
+                GO_BUILD_FAILED,
+                "- ./calc_test.go:9:2: undefined: Mul",
+            ),
+            (
+                "npx jest",
+                JEST_FAILED,
+                "- Calculator \u{203a} divides\n  \
+                 expect(received).toBe(expected) // Object.is equality\n  \
+                 Expected: 2\n  \
+                 Received: 3",
+            ),
+            (
+                "npx vitest run",
+                VITEST_FAILED,
+                "- src/calc.test.ts > Calculator > divides\n  \
+                 AssertionError: expected 3 to be 2 // Object.is equality\n  \
+                 - 2\n  \
+                 + 3",
+            ),
+            (
+                "npx mocha",
+                MOCHA_MIXED,
+                "- Calculator divides\n  \
+                 AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \
+                 3 !== 2\n\
+                 - Parser rejects letters\n  \
+                 Error: expected parse to throw",
+            ),
+            (
+                "mvn test",
+                MAVEN_FAILED,
+                "- com.example.CalculatorTest.testDivide\n  \
+                 org.opentest4j.AssertionFailedError: expected: <2> but was: <3>\n\
+                 - com.example.CalculatorTest.testSubtract\n  \
+                 org.opentest4j.AssertionFailedError: expected: <1> but was: <2>",
+            ),
+            (
+                "./mvnw test",
+                MAVEN_MIXED,
+                "- com.example.CalculatorTest.testDivide\n  \
+                 org.opentest4j.AssertionFailedError: expected: <2> but was: <3>\n\
+                 - com.example.CalculatorTest.testParse\n  \
+                 java.lang.NumberFormatException: For input string: \"x\"",
+            ),
+            (
+                "mvn -q test",
+                MAVEN_COMPILE_FAILED,
+                "- /home/dev/calc/src/main/java/com/example/Calculator.java:[12,16] cannot find \
+                 symbol\n  \
+                 symbol:   variable y\n  \
+                 location: class com.example.Calculator",
+            ),
+            (
+                "./gradlew test",
+                GRADLE_FAILED,
+                "- CalculatorTest > testDivide()\n  \
+                 org.opentest4j.AssertionFailedError at CalculatorTest.java:27\n\
+                 - CalculatorTest > testSubtract()\n  \
+                 org.opentest4j.AssertionFailedError at CalculatorTest.java:33",
+            ),
+            (
+                "ctest --output-on-failure",
+                CTEST_FAILED,
+                "- div (Failed)\n  \
+                 div(6, 2) = 3, want 2\n  \
+                 /home/dev/calc/tests/div.c:14: assertion failed\n\
+                 - parse (Exception: SegFault)",
+            ),
+            ("ctest", CTEST_MIXED, "- div (Failed)\n- slow (Timeout)"),
+            (
+                "dotnet test",
+                DOTNET_FAILED,
+                "- Calc.Tests.CalculatorTests.Divide\n  \
+                 Assert.Equal() Failure: Values differ\n  \
+                 Expected: 2\n  \
+                 Actual:   3",
+            ),
+            (
+                // msbuild prints the error twice; the digest once.
+                "dotnet test",
+                DOTNET_BUILD_FAILED,
+                "- /home/dev/calc/src/Calc/Calculator.cs(12,16): error CS0103: The name 'y' does \
+                 not exist in the current context [/home/dev/calc/src/Calc/Calc.csproj]",
+            ),
+        ];
+        for (command, excerpt, expected) in cases {
+            assert_eq!(failure_digest(command, excerpt), *expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn the_digest_reads_every_runner_for_an_unknown_command() {
+        use crate::test_output::fixtures::*;
+        // `make test` may run anything: the shapes of every runner are read.
+        assert_eq!(
+            failure_digest("make test", GO_MIXED),
+            failure_digest("go test -v ./...", GO_MIXED)
+        );
+        assert_eq!(
+            failure_digest("make test", JEST_FAILED),
+            failure_digest("npx jest", JEST_FAILED)
+        );
+        assert_eq!(
+            failure_digest("make test", PYTEST_FAILED),
+            failure_digest("pytest", PYTEST_FAILED)
+        );
+        // A package script reads jest, vitest and mocha.
+        assert_eq!(
+            failure_digest("npm test", VITEST_FAILED),
+            failure_digest("npx vitest run", VITEST_FAILED)
+        );
+        // A cargo command reads cargo's shapes only, as before.
+        assert_eq!(
+            failure_digest("cargo test", CARGO_FAILED),
+            "- tests::divides\n  \
+             thread 'tests::divides' panicked at src/lib.rs:20:9:\n  \
+             assertion `left == right` failed\n  \
+             left: 3"
         );
     }
 

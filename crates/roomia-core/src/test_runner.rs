@@ -60,7 +60,8 @@ pub enum TestState {
     Unverified,
 }
 
-/// Cargo's test totals. Only cargo commands fill this in.
+/// Test totals read from the output of a runner roomia knows (`test_output::counts`); a
+/// command of no known runner leaves them out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TestCounts {
     pub passed: u64,
@@ -553,7 +554,7 @@ fn run_one(
         TestState::Failed
     };
 
-    let counts = cargo.then(|| test_counts(&execution.tail)).flatten();
+    let counts = crate::test_output::counts(&cmd.command, &execution.tail);
     let excerpt = if cargo && !execution.success {
         execution
             .failures
@@ -699,35 +700,6 @@ fn collect_failures(failures: &mut Option<String>, line: &str) {
 fn is_cargo_test(command: &str) -> bool {
     let mut words = command.split_whitespace();
     matches!(words.next(), Some("cargo")) && words.any(|word| word == "test")
-}
-
-/// Copy of `jobs::test_counts` (private there, jobs.rs ~2266). It should be deduplicated when
-/// `jobs.rs` makes its parser `pub(crate)`.
-fn test_counts(text: &str) -> Option<TestCounts> {
-    let (mut runs, mut passed, mut failed, mut ignored) = (0, 0u64, 0u64, 0u64);
-    for line in text.lines() {
-        let Some((_, summary)) = line.split_once("test result: ") else {
-            continue;
-        };
-        let mut counts = BTreeMap::new();
-        for part in summary.split(';') {
-            let mut words = part.split_whitespace().rev();
-            if let (Some(label), Some(Ok(count))) = (words.next(), words.next().map(str::parse)) {
-                counts.insert(label, count);
-            }
-        }
-        if let (Some(p), Some(f)) = (counts.get("passed"), counts.get("failed")) {
-            runs += 1;
-            passed += p;
-            failed += f;
-            ignored += counts.get("ignored").copied().unwrap_or_default();
-        }
-    }
-    (runs > 0).then_some(TestCounts {
-        passed,
-        failed,
-        ignored,
-    })
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -1156,7 +1128,45 @@ mod tests {
     }
 
     #[test]
-    fn non_cargo_output_has_no_counts() -> std::io::Result<()> {
+    fn other_runners_fill_in_counts() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = tempfile::tempdir()?;
+        let pytest = bin.path().join("pytest");
+        fs::write(
+            &pytest,
+            "#!/bin/sh\n\
+             echo 'tests/test_calc.py .F.s'\n\
+             echo '==== 1 failed, 2 passed, 1 skipped in 0.04s ===='\n\
+             exit 1\n",
+        )?;
+        fs::set_permissions(&pytest, fs::Permissions::from_mode(0o755))?;
+        let mut env = BTreeMap::new();
+        let path = std::env::var("PATH").unwrap_or_default();
+        env.insert(
+            "PATH".to_string(),
+            format!("{}:{path}", bin.path().display()),
+        );
+        let options = RunOpts {
+            timeout: Duration::from_secs(5),
+            retry_failed: false,
+            env,
+            tail_lines: 40,
+        };
+        let outcome = run(dir.path(), &[cmd("", "pytest -q")], &options);
+        assert_eq!(outcome.state, TestState::Failed);
+        assert_eq!(
+            outcome.counts,
+            Some(TestCounts {
+                passed: 2,
+                failed: 1,
+                ignored: 1,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_runner_output_has_no_counts() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let outcome = run(
             dir.path(),
