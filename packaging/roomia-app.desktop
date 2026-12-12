@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=roomia
+Comment=Run several AI coding CLIs in parallel from one leader
+Exec=roomia-app
+Icon=roomia
+Terminal=false
+Categories=Development;
