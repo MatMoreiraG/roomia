@@ -85,13 +85,12 @@ figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap
 .note-shot img { aspect-ratio: 8 / 5; box-shadow: 0 24px 60px #0006; }
 .note-shot .shot-frame { aspect-ratio: 1.4; background: linear-gradient(120deg, #2a2f45, #1f2335); }
 .free-models { background: #222640; border-block: 1px solid #3d4577; padding-block: 72px 76px; }
-.free-models h2 { color: var(--accent); font-size: clamp(3.4rem, 8vw, 6.75rem); font-weight: 650; letter-spacing: -.075em; line-height: .95; white-space: nowrap; }
+.free-models h2 { color: var(--accent); font-size: clamp(2.4rem, 5.5vw, 4.5rem); font-weight: 650; letter-spacing: -.075em; line-height: .95; }
 .free-models .lead { max-width: 660px; margin-block: 1.75rem 2.75rem; font-size: 1.125rem; }
 .model-table { width: 100%; border-collapse: collapse; text-align: left; table-layout: fixed; }
 .model-table th, .model-table td { padding: 2rem 1.5rem 2rem 0; border-bottom: 1px solid #414868; vertical-align: top; }
 .model-table thead th { color: var(--muted); font: .75rem/1.5 ui-monospace, monospace; padding-block: 0 1rem; }
-.model-table th:first-child { width: 36%; }
-.model-table th:nth-child(2) { width: 39%; }
+.model-table th:first-child { width: 55%; }
 .model-table tbody th { font-size: 1.25rem; font-weight: 500; letter-spacing: -.025em; }
 .model-table td { color: var(--muted); }
 .model-table .limit { padding-right: 0; color: var(--accent); font-size: .9375rem; }
