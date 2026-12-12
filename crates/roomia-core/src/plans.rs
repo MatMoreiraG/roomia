@@ -127,6 +127,13 @@ pub fn model_is_free(agent: &str, model: &str) -> Option<bool> {
     }
 }
 
+/// Whether `plan` cannot use `model`: the Free plan and a model the research lists as paid. A
+/// model it does not list is not refused. The one rule behind the refusal of `roomia call` and
+/// the locked rows of the Default model dropdown.
+pub fn refused_on_plan(plan: &str, agent: &str, model: &str) -> bool {
+    plan == "Free" && model_is_free(agent, model) == Some(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

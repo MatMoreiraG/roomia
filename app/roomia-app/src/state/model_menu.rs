@@ -1,10 +1,11 @@
 //! The Settings "Default model" dropdown as plain state: which entries it lists, which one is
 //! selected, and what picking one means. The view draws it; nothing here knows GPUI.
 //!
-//! The list is `roomia_core::models::models_for` for the account's plan. When that list is empty
-//! (unknown agent or plan) there is no menu and the row keeps its text field.
+//! The list is every model `roomia_core::models` knows for the account's agent; a locked one is
+//! shown but cannot be picked. When the list is empty (unknown agent) there is no menu and the row
+//! keeps its text field.
 
-use roomia_core::models::ModelChoice;
+use roomia_core::models::{ModelChoice, ModelState};
 
 /// One line of the menu.
 #[derive(Clone, Debug, PartialEq)]
@@ -12,10 +13,25 @@ pub enum ModelEntry {
     /// Clears `call_defaults.<account>.model`.
     NoDefault,
     Model(ModelChoice),
-    /// A saved model the plan's list does not have; kept so it is not dropped.
+    /// A saved model the list does not have, unconfirmed; kept so it is not dropped.
     Custom(String),
     /// Opens the text field for a model that is not listed.
     Other,
+}
+
+impl ModelEntry {
+    pub fn locked(&self) -> bool {
+        matches!(self, Self::Model(model) if model.state == ModelState::Locked)
+    }
+
+    /// Whether the line carries the "unconfirmed" tag.
+    pub fn unconfirmed(&self) -> bool {
+        match self {
+            Self::Model(model) => model.state == ModelState::Unconfirmed,
+            Self::Custom(_) => true,
+            Self::NoDefault | Self::Other => false,
+        }
+    }
 }
 
 /// What picking a line does.
@@ -34,7 +50,7 @@ pub struct ModelMenu {
 }
 
 impl ModelMenu {
-    /// The menu for a saved value (empty: none) and the plan's models; `None` when the list is
+    /// The menu for a saved value (empty: none) and the agent's models; `None` when the list is
     /// empty, so the row keeps its text field.
     pub fn new(models: &[ModelChoice], saved: &str) -> Option<Self> {
         if models.is_empty() {
@@ -77,24 +93,29 @@ impl ModelMenu {
     pub fn shown(&self) -> (String, bool) {
         match &self.entries[self.current()] {
             ModelEntry::NoDefault => ("no default".to_owned(), true),
+            entry @ ModelEntry::Model(model) if entry.locked() => {
+                (format!("{} (locked)", model.label), false)
+            }
             ModelEntry::Model(model) => (model.label.clone(), false),
-            ModelEntry::Custom(id) => (format!("{id} (custom)"), false),
+            ModelEntry::Custom(id) => (format!("{id} (unconfirmed)"), false),
             ModelEntry::Other => ("Other...".to_owned(), false),
         }
     }
 
-    /// The cursor after an arrow key; it stops at both ends.
+    /// The cursor after an arrow key; it skips locked lines and stops at both ends.
     pub fn step(&self, cursor: usize, down: bool) -> usize {
-        let last = self.entries.len() - 1;
-        if down {
-            (cursor + 1).min(last)
+        let open = |index: &usize| !self.entries[*index].locked();
+        let next = if down {
+            (cursor + 1..self.entries.len()).find(open)
         } else {
-            cursor.saturating_sub(1)
-        }
+            (0..cursor).rev().find(open)
+        };
+        next.unwrap_or(cursor)
     }
 
+    /// What picking a line does; `None` past the end and for a locked model.
     pub fn pick(&self, index: usize) -> Option<ModelPick> {
-        Some(match self.entries.get(index)? {
+        Some(match self.entries.get(index).filter(|e| !e.locked())? {
             ModelEntry::NoDefault => ModelPick::Save(String::new()),
             ModelEntry::Model(model) => ModelPick::Save(model.id.clone()),
             ModelEntry::Custom(id) => ModelPick::Save(id.clone()),
@@ -152,22 +173,75 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_model_outside_the_list_stays_as_custom() {
-        let models = models_for("agy", "Free");
-        let menu = ModelMenu::new(&models, "gemini-4-carbon-high").unwrap();
+    fn a_saved_model_missing_from_the_list_is_kept_and_unconfirmed() {
+        let models = models_for("agy", "AI Pro");
+        let menu = ModelMenu::new(&models, "gemini-3-gone").unwrap();
         assert_eq!(
             menu.entries()[1],
-            ModelEntry::Custom("gemini-4-carbon-high".to_owned())
+            ModelEntry::Custom("gemini-3-gone".to_owned())
         );
+        assert!(menu.entries()[1].unconfirmed());
+        assert_eq!(menu.saved(), "gemini-3-gone");
         assert_eq!(menu.current(), 1);
         assert_eq!(
             menu.shown(),
-            ("gemini-4-carbon-high (custom)".to_owned(), false)
+            ("gemini-3-gone (unconfirmed)".to_owned(), false)
         );
         // Picking it again saves the same text.
         assert_eq!(
             menu.pick(1),
-            Some(ModelPick::Save("gemini-4-carbon-high".to_owned()))
+            Some(ModelPick::Save("gemini-3-gone".to_owned()))
+        );
+    }
+
+    fn index_of(menu: &ModelMenu, id: &str) -> usize {
+        menu.entries()
+            .iter()
+            .position(|entry| matches!(entry, ModelEntry::Model(model) if model.id == id))
+            .expect(id)
+    }
+
+    #[test]
+    fn a_locked_row_is_listed_and_not_pickable() {
+        let menu = ModelMenu::new(&models_for("agy", "Free"), "gemini-4-carbon-high").unwrap();
+        let carbon = index_of(&menu, "gemini-4-carbon-high");
+        assert!(menu.entries()[carbon].locked());
+        assert_eq!(menu.pick(carbon), None);
+        // A saved model the plan now refuses is still shown, not replaced.
+        assert_eq!(menu.current(), carbon);
+        assert_eq!(
+            menu.shown(),
+            ("Gemini 4 Carbon (high) (locked)".to_owned(), false)
+        );
+        let hydrogen = index_of(&menu, "gemini-4-hydrogen-high");
+        assert_eq!(
+            menu.pick(hydrogen),
+            Some(ModelPick::Save("gemini-4-hydrogen-high".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_keyboard_step_skips_locked_rows() {
+        let menu = ModelMenu::new(&models_for("agy", "Free"), "").unwrap();
+        let hydrogen = index_of(&menu, "gemini-4-hydrogen-high");
+        let other = menu.entries().len() - 1;
+        assert_eq!(menu.step(0, true), hydrogen);
+        assert_eq!(menu.step(hydrogen, true), other);
+        assert_eq!(menu.step(other, false), hydrogen);
+        assert_eq!(menu.step(hydrogen, false), 0);
+    }
+
+    #[test]
+    fn an_id_typed_under_other_is_saved_as_unconfirmed() {
+        let models = models_for("agy", "Free");
+        let menu = ModelMenu::new(&models, "").unwrap();
+        assert_eq!(menu.pick(menu.entries().len() - 1), Some(ModelPick::TypeIn));
+        // The page builds the menu again with the typed text as the saved value.
+        let menu = ModelMenu::new(&models, "  my-model ").unwrap();
+        assert!(menu.entries()[menu.current()].unconfirmed());
+        assert_eq!(
+            menu.pick(menu.current()),
+            Some(ModelPick::Save("my-model".to_owned()))
         );
     }
 

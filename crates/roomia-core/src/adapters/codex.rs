@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -17,7 +17,7 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
         json_lines, spawn, tokens, turn,
     },
-    quota::{Quota, cache_codex_rates, codex_sessions, read_codex_account, rollouts},
+    quota::{Quota, cache_codex_rates, codex_sessions, primary_dir, read_codex_account, rollouts},
     room::Room,
 };
 
@@ -50,6 +50,88 @@ pub fn model_catalog(dir: &Path) -> Option<Vec<Model>> {
     models.sort_by(|a, b| a.slug.cmp(&b.slug));
     models.dedup_by(|a, b| a.slug == b.slug);
     (!models.is_empty()).then_some(models)
+}
+
+const CATALOG_DEADLINE: Duration = Duration::from_secs(20);
+/// The catalog is about 1 MB, as every entry carries its instructions; a longer one is dropped.
+const CATALOG_LIMIT: u64 = 16 << 20;
+
+/// The ids the account's Codex CLI offers in its picker: `codex debug models`, or the account's
+/// `models_cache.json` when that command is missing or fails. A catalog, not what the plan
+/// includes. No model is called.
+pub fn listed_models(config: &Config) -> Option<Vec<String>> {
+    let cmd = command("codex", &std::env::temp_dir());
+    listed_from(cmd, config, CATALOG_DEADLINE, CATALOG_LIMIT)
+}
+
+fn listed_from(
+    mut cmd: Command,
+    config: &Config,
+    deadline: Duration,
+    limit: u64,
+) -> Option<Vec<String>> {
+    config.env_args(&mut cmd, "codex");
+    cmd.args(["debug", "models"]);
+    debug_models(cmd, deadline, limit).or_else(|| {
+        let dir = config.config_dir.clone().or_else(|| primary_dir("codex"))?;
+        Some(model_catalog(&dir)?.into_iter().map(|m| m.slug).collect())
+    })
+}
+
+/// The slugs the command's `{"models": [...]}` marks for listing; nothing else of the output is
+/// kept or printed. `None` when it fails, lists nothing, or passes the deadline or the limit.
+fn debug_models(mut cmd: Command, deadline: Duration, limit: u64) -> Option<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Catalog {
+        models: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        slug: String,
+        #[serde(default)]
+        visibility: String,
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let deadline = Instant::now() + deadline;
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (send, recv) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = stdout.take(limit + 1).read_to_end(&mut bytes);
+        let _ = send.send(read.map(|_| bytes));
+    });
+    let bytes = recv
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .and_then(Result::ok)
+        .filter(|bytes| bytes.len() as u64 <= limit);
+    // With its output read, the process has the rest of the deadline to exit.
+    let mut status = None;
+    while bytes.is_some() && status.is_none() && Instant::now() < deadline {
+        status = child.try_wait().ok().flatten();
+        if status.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if !status?.success() {
+        return None;
+    }
+    let catalog: Catalog = serde_json::from_slice(&bytes?).ok()?;
+    let slugs: Vec<String> = catalog
+        .models
+        .into_iter()
+        .filter(|entry| entry.visibility == "list" && !entry.slug.is_empty())
+        .map(|entry| entry.slug)
+        .collect();
+    (!slugs.is_empty()).then_some(slugs)
 }
 
 impl Codex {
@@ -542,6 +624,78 @@ mod tests {
             .collect::<Vec<_>>()
             .into_iter();
         move || lines.next()
+    }
+
+    /// Runs `script` with sh in place of the codex CLI, for an account whose cache lists
+    /// `cached`.
+    fn listed(script: &str, deadline: Duration, limit: u64) -> Result<Option<Vec<String>>> {
+        let account = tempfile::tempdir()?;
+        fs::write(
+            account.path().join("models_cache.json"),
+            r#"{"models": [{"slug": "cached"}]}"#,
+        )?;
+        let fake = account.path().join("codex");
+        fs::write(&fake, script)?;
+        let config = Config {
+            config_dir: Some(account.path().to_path_buf()),
+            ..Config::default()
+        };
+        let mut cmd = Command::new("sh");
+        cmd.arg(fake);
+        Ok(listed_from(cmd, &config, deadline, limit))
+    }
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn debug_models_lists_only_the_picker_entries_of_the_account() -> Result<()> {
+        // The last entry is printed only if the command and CODEX_HOME are the expected ones.
+        let script = r#"
+[ "$1 $2" = "debug models" ] || exit 2
+[ -f "$CODEX_HOME/models_cache.json" ] || exit 3
+cat <<END
+{"models": [
+  {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "x": 1},
+  {"slug": "gpt-reserve", "display_name": "GPT-Reserve", "visibility": "hide"},
+  {"slug": "no-visibility"},
+  {"slug": "gpt-6-sol", "visibility": "list"}
+]}
+END
+"#;
+        assert_eq!(
+            listed(script, LONG, CATALOG_LIMIT)?,
+            Some(vec!["gpt-6.2-sol".to_owned(), "gpt-6-sol".to_owned()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failing_slow_or_huge_debug_models_falls_back_to_the_cache() -> Result<()> {
+        let list = r#"echo '{"models": [{"slug": "live", "visibility": "list"}]}'"#;
+        let cached = Some(vec!["cached".to_owned()]);
+        let short = Duration::from_millis(300);
+        let cases = [
+            ("exit 2".to_owned(), LONG, CATALOG_LIMIT),
+            (format!("{list}\nexit 1"), LONG, CATALOG_LIMIT),
+            ("echo not-json".to_owned(), LONG, CATALOG_LIMIT),
+            ("exec sleep 30".to_owned(), short, CATALOG_LIMIT),
+            (
+                format!("{list}\nexec >&-\nexec sleep 30"),
+                short,
+                CATALOG_LIMIT,
+            ),
+            (list.to_owned(), LONG, 10),
+        ];
+        for (script, deadline, limit) in cases {
+            let started = Instant::now();
+            assert_eq!(listed(&script, deadline, limit)?, cached, "{script}");
+            assert!(started.elapsed() < Duration::from_secs(10), "{script}");
+        }
+        assert_eq!(
+            listed(list, LONG, CATALOG_LIMIT)?,
+            Some(vec!["live".to_owned()])
+        );
+        Ok(())
     }
 
     #[test]

@@ -1105,25 +1105,23 @@ pub struct AccountModels {
 
 impl AccountModels {
     fn note(&self) -> Option<String> {
-        let plan = self.plan.as_deref()?;
-        (!self.models.is_empty()).then(|| format!("Models of the {plan} plan."))
+        if self.models.is_empty() {
+            return None;
+        }
+        let known = |plan: &&str| models::plan_kind(plan).is_some();
+        let plan = self.plan.as_deref().filter(known).unwrap_or("unknown");
+        Some(format!("Models roomia knows. Plan: {plan}."))
     }
 }
 
 /// What the Default model row offers for `name`: the plan label (the same one the screen shows
-/// next to the account name) and the models of that plan. A registered account uses its service
+/// next to the account name) and the agent's models with their state on that plan. A registered account uses its service
 /// as the program. Lists a CLI or catalog prints for free are read here and cached by their
 /// adapters; unit tests never run a CLI.
 fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
     let account = registered.iter().find(|account| account.name == name);
     let program = account.map_or_else(|| models::program_of(name), |a| a.service.as_str());
     let plan = plan_label::plan_label(name, Some(program));
-    let Some(label) = plan.as_deref() else {
-        return AccountModels {
-            plan,
-            models: Vec::new(),
-        };
-    };
     let home = Config::default().home;
     let listed = if cfg!(test) {
         None
@@ -1132,16 +1130,19 @@ fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
             "cursor" => cursor::models(&home),
             "devin" => devin::models(&home),
             "opencode" => opencode::models(&home),
-            "codex" => account
-                .map(|account| account.dir.clone())
-                .or_else(|| roomia_core::quota::primary_dir("codex"))
-                .and_then(|dir| codex::model_catalog(&dir))
-                .map(|models| models.into_iter().map(|model| model.slug).collect()),
+            "codex" => codex::listed_models(&Config {
+                config_dir: account.map(|account| account.dir.clone()),
+                ..Config::default()
+            }),
             _ => None,
         }
     };
     AccountModels {
-        models: models::models_for_listed(program, label, &listed.unwrap_or_default()),
+        models: models::models_for_listed(
+            program,
+            plan.as_deref().unwrap_or_default(),
+            &listed.unwrap_or_default(),
+        ),
         plan,
     }
 }
@@ -1692,16 +1693,19 @@ mod tests {
 
         // agy is on the AI Pro plan: its list has the Carbon tier.
         let agy = model_row(&page, "agy");
-        assert_eq!(agy.note.as_deref(), Some("Models of the AI Pro plan."));
+        assert_eq!(
+            agy.note.as_deref(),
+            Some("Models roomia knows. Plan: AI Pro.")
+        );
         let menu = ModelMenu::new(&agy.models, &agy.value).expect("a dropdown");
         assert!(menu.entries().iter().any(|entry| matches!(
             entry,
             ModelEntry::Model(model) if model.id == "gemini-4-carbon-high"
         )));
-        // A free account lists no paid-only model.
+        // A free account locks nothing that is free.
         let opencode = model_row(&page, "opencode");
         assert!(!opencode.models.is_empty());
-        assert!(opencode.models.iter().all(|model| model.free == Some(true)));
+        assert!(opencode.models.iter().all(|model| model.reason.is_none()));
         // An account the table does not know keeps the text field.
         let mystery = model_row(&page, "mystery");
         assert!(mystery.models.is_empty());
@@ -1764,7 +1768,7 @@ mod tests {
         let row = model_row(&page, "agy");
         assert_eq!(row.value, "my-model");
         let menu = ModelMenu::new(&row.models, &row.value).unwrap();
-        assert_eq!(menu.shown(), ("my-model (custom)".to_owned(), false));
+        assert_eq!(menu.shown(), ("my-model (unconfirmed)".to_owned(), false));
 
         // "No default" removes the key.
         let Some(ModelPick::Save(none)) = menu.pick(0) else {
