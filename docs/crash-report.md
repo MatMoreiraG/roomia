@@ -5,14 +5,24 @@ roomia-app leaves evidence when it dies. All files are in `~/.local/state/roomia
 
 | File | What it is |
 |---|---|
-| `crashes/<timestamp>-panic.md` | Written by the panic hook. Newest 20 are kept. |
+| `crashes/<timestamp>-panic.md` | Written by the panic hook. Newest 20 crash reports are kept. |
 | `crashes/<timestamp>-stale.md` | Written at the next start when the previous run left its marker behind (killed, power loss, fatal signal). |
-| `crashes/<timestamp>-signal.md` | Written by the SIGSEGV/SIGBUS/SIGABRT handler: signal name and the heartbeat file path only. |
-| `app-run.json` | Run marker (pid, start time, version). Removed on a clean exit. |
-| `app-heartbeat.json` | Rewritten every 5 s: RSS, uptime, last event. |
+| `crashes/<timestamp>-signal.md` | Written by the signal handler for SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTERM, SIGHUP, SIGINT and SIGQUIT: signal, si_code, sender pid and uid, sender name, fault address and a copy of the heartbeat. |
+| `crashes/<timestamp>-exit.md` | Written by the atexit hook when `exit()` runs without a clean finish: backtrace and the report fields. |
+| `app-run.json` | Run marker (pid, start time, version, boot_id, signal report path, exit report path). Removed on a clean exit. |
+| `app-heartbeat.json` | Rewritten every 5 s: RSS, uptime, CPU, load average, AC, battery, NVIDIA runtime_status, last frame, last tick, last event and the last events. |
 | `app.log`, `app.log.1` | stderr of the app; rotated at 5 MB. |
 
-## Template (panic and stale reports)
+For the four stop signals (SIGTERM, SIGHUP, SIGINT and SIGQUIT) the handler restores the
+default action and raises the signal again, so the exit status is what the sender expects.
+
+## Events
+
+The event ring keeps the last 40 events. Events are window created, resize and scale, focus
+gained or lost, display changes, appearance changes, system wake, and frame stalls over 2 s.
+The heartbeat also records an event when AC or an NVIDIA runtime_status changes.
+
+## Template (panic and exit reports)
 
 ```markdown
 # roomia-app crash report: panic
@@ -32,14 +42,35 @@ roomia-app leaves evidence when it dies. All files are in `~/.local/state/roomia
 ## Backtrace
 <forced backtrace>
 
-## Last 50 events
+## Last 40 events
 - +<ms since start> ms: <event>
 ```
+
+## Stale report
+
+The `-stale.md` file has:
+
+- When found, and the old run's pid, start time and version.
+- The last heartbeat, and whether the machine booted again since that run.
+- The old run's exit report path when it exists.
+- A Likely cause section: the signal, exit report, reboot or SIGKILL, and a hung UI thread.
+- The parsed heartbeat, then its last 40 events.
+- The old run's signal report when it wrote one.
+
+A background thread then appends:
+
+- `journalctl -k` lines from shortly before the last heartbeat to now, filtered for kernel,
+  GPU, OOM and kill words.
+- `journalctl --user` lines from the same window, filtered for roomia-app, OOM and kill words.
+- `coredumpctl list` for the old pid.
+
+Each command has a 3 s timeout and keeps at most 200 lines. Startup does not wait for them.
 
 ## Checklist
 
 1. Open the newest file in `~/.local/state/roomia/crashes/`.
-2. If it is a `-signal.md` or `-stale.md` file, also open `app-heartbeat.json` and the end of `app.log`.
+2. If it is a `-signal.md`, `-stale.md` or `-exit.md` file, also open `app-heartbeat.json` and the
+   end of `app.log`. The signal and stale reports already include a heartbeat copy.
 3. Remove personal data before sharing: home folder and user name in paths (replace with `~`),
    room and project names, job text, tokens and account names.
 4. Open a GitHub issue and paste the cleaned report in a code block. Add what you were doing and
@@ -48,9 +79,9 @@ roomia-app leaves evidence when it dies. All files are in `~/.local/state/roomia
 
 ## Limits
 
-- The signal handler only writes a fixed message and the heartbeat path; the backtrace and events
-  are not available there. Read `app-heartbeat.json` for the last event and memory use.
+- The signal handler writes the signal facts and a copy of the heartbeat; the backtrace is not
+  available there.
 - Its alternate stack covers the main thread only; a stack overflow on another thread may leave no
   file (the next start still writes a `-stale.md` report).
 - A kill with SIGKILL or a power loss gives only the `-stale.md` report with the last heartbeat
-  (up to 5 s old).
+  (up to 5 s old). Its journal commands run in the background and may add lines a few seconds later.
