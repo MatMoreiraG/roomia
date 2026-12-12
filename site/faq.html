@@ -20,10 +20,39 @@
     </nav>
     <a class="header-github" href="https://github.com/MatMoreiraG/roomia">GitHub</a>
   </header>
-  <main class="page-stub wrap">
+  <main class="faq wrap">
     <h1>FAQ</h1>
-    <p>This page is not written yet. For now, the repository has the details.</p>
-    <a class="text-link" href="https://github.com/MatMoreiraG/roomia">Open the repository on GitHub</a>
+    <p class="lead">The obvious questions, answered plainly. Anything missing: open an issue on GitHub.</p>
+
+    <h2>The basics</h2>
+      <details><summary>What is roomia?</summary><p>A room where several AI coding agents work on one project at the same time. One agent leads, the others take jobs, every job runs in its own Git copy and is tested before it lands. The state lives in plain files, so any agent can pick up where another stopped.</p></details>
+      <details><summary>Is it an editor, or a model?</summary><p>Neither. roomia does not replace your editor and has no model of its own. It drives the agent CLIs you already have, such as Claude Code, Codex, Copilot, OpenCode, Devin, Cursor, Antigravity or a local model.</p></details>
+      <details><summary>How is it different from Cursor, Zed or OpenCode?</summary><p>Those are editors and agents that talk to one model at a time. roomia sits above them: it hands each task to the agent whose quota and skill fit, runs them in parallel and keeps one shared memory of the project. You can use an editor next to it.</p></details>
+      <details><summary>Does it cost anything?</summary><p>No. roomia is free and open source under GPL-3.0. You pay only for whatever subscriptions you already have with the agents you connect, and you can run it with free models only.</p></details>
+      <details><summary>Which systems does it run on?</summary><p>Linux for now. It is tested on Arch Linux, and the CI builds on Ubuntu, Debian, Fedora and Arch. macOS and Windows are not supported yet.</p></details>
+      <details><summary>Is it ready to use?</summary><p>It is early. The CLI and the core work. The desktop app is being built and is not ready for everyday use. Expect rough edges.</p></details>
+
+    <h2>Your code and your logins</h2>
+      <details><summary>Does roomia send my code anywhere?</summary><p>roomia itself has no network client and sends nothing to us. Your code goes only where the agents you call send it, under each provider's own terms, exactly as if you had used that CLI by hand. A local model keeps it on your machine.</p></details>
+      <details><summary>Does it collect telemetry?</summary><p>No. There is no analytics and no usage reporting. If the app crashes it writes a report to a folder on your own disk, and nothing is uploaded.</p></details>
+      <details><summary>Does roomia read my logins or API keys?</summary><p>No. Each CLI keeps its own token where it always did, and roomia never opens those files. It stores only the path of each account's config folder so it can start the right CLI on the right account. Called agents also run with SSH, GPG, cloud and CLI credential folders hidden.</p></details>
+      <details><summary>Can I use API keys instead of a subscription?</summary><p>Not yet. roomia drives the official CLIs signed in with your own account and does not call model APIs itself.</p></details>
+      <details><summary>Is using several accounts against the rules?</summary><p>Use only accounts you own, and read your provider's terms. By default a retry never moves to another account of the same service. Antigravity is limited to one account, because Google's terms forbid pooling entitlements.</p></details>
+
+    <h2>Agents, models and quota</h2>
+      <details><summary>Can I use it without any subscription?</summary><p>Yes, with the capabilities of free models: the free models of OpenCode, Antigravity, Copilot and Devin, and any model you run locally. The home page lists them and their limits.</p></details>
+      <details><summary>Can I use a local model?</summary><p>Yes, through OpenCode pointed at a server such as LM Studio or llama.cpp. roomia does not set it up for you. The local models guide in the repository explains it, and roomia only checks that the setup is done. On battery it pauses local jobs by default.</p></details>
+      <details><summary>Will it burn through my quota?</summary><p>You decide how much of each window it may spend. roomia shows every agent's quota, simple work goes to free or small models first, and unattended calls stop at the share you set.</p></details>
+      <details><summary>What if I have only one agent?</summary><p>That works. You get the shared memory, the Git copies and the test gate. Parallel work and quota routing show their value from the second agent on.</p></details>
+
+    <h2>Safety</h2>
+      <details><summary>Can a called agent push, delete or break my project?</summary><p>No role commits, pushes or lands. A called agent edits only its own copy of the project, and the room runs your tests before that copy is merged. A job that fails or conflicts keeps its copy for you to inspect. Files such as .env are protected by default.</p></details>
+      <details><summary>How are called agents contained?</summary><p>On Linux they run inside a bubblewrap sandbox, with Git hooks that check the role and a before-and-after comparison that flags any violation. This guards against mistakes and prompt injection from a model. It is not a boundary against a hostile program running as you.</p></details>
+      <details><summary>Who is in charge, then?</summary><p>You and the leader. The leader and you are not restricted by roomia. The limits apply to the agents the leader calls.</p></details>
+
+    <h2>The project</h2>
+      <details><summary>Where do I report a bug or ask for something?</summary><p>On GitHub issues. Say which agent was the leader and which distribution you use, since most testing so far was with Claude Code on Arch.</p></details>
+      <details><summary>How do I install it?</summary><p>Build it from the repository: the INSTALL guide lists the requirements for Arch and Ubuntu 24.04. An AUR package is on the way.</p></details>
   </main>
   <footer class="site-footer wrap">
     <a class="wordmark" href="./"><img src="favicon.svg" width="24" height="24" alt=""><span>roomia</span></a>
