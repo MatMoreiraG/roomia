@@ -430,7 +430,7 @@ impl QuotaWindow {
         };
         let reset = window
             .resets_at
-            .map(|reset| format!("resets {}", short_time(reset, now)));
+            .map(|reset| format!("resets {}", reset_text(reset, now)));
         Self {
             name: window.name.clone(),
             used_percent,
@@ -445,6 +445,12 @@ impl QuotaWindow {
             level,
         }
     }
+}
+
+/// A quota reset in `now`'s time zone: a bare time only within about a day, a weekday and time
+/// within a week, a date beyond that (a monthly window must not read as tomorrow).
+fn reset_text(reset: DateTime<Utc>, now: &DateTime<impl TimeZone<Offset: Display>>) -> String {
+    roomia_core::posture::reset_time_in(reset, now.to_utc(), &now.timezone())
 }
 
 /// `03:04` for a time today, `Sun 03:04` for any other day, in `now`'s time zone.
@@ -1270,6 +1276,18 @@ mod tests {
             panic!("expected an availability line, got {:?}", row.status);
         };
         (status.available, &status.text)
+    }
+
+    #[test]
+    fn reset_text_reads_by_distance_in_a_fixed_zone() {
+        let zone = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 2, 9, 0, 0).unwrap();
+        let text = |after: TimeDelta| reset_text((now + after).to_utc(), &now);
+        assert_eq!(text(TimeDelta::hours(8)), "17:00");
+        assert_eq!(text(TimeDelta::days(3)), "Sat 09:00");
+        let monthly = text(TimeDelta::days(21));
+        assert_eq!(monthly, "Dec 23");
+        assert!(!monthly.contains(':'));
     }
 
     #[test]

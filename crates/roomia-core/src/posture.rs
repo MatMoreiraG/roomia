@@ -601,7 +601,18 @@ pub fn reminder(
 
 /// A reset time in local time, shown as a clock time, a weekday or a date by how far off it is.
 pub fn reset_time(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let local = reset.with_timezone(&Local);
+    reset_time_in(reset, now, &Local)
+}
+
+/// `reset_time` in a given time zone: a bare time only for a reset under 20 hours away, a weekday
+/// and time under 6 days, and a date (`Jan 1`) beyond that, so a monthly reset never reads as
+/// tomorrow.
+pub fn reset_time_in<Tz>(reset: DateTime<Utc>, now: DateTime<Utc>, zone: &Tz) -> String
+where
+    Tz: chrono::TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
+    let local = reset.with_timezone(zone);
     if reset - now < TimeDelta::hours(20) {
         local.format("%H:%M").to_string()
     } else if reset - now < TimeDelta::days(6) {
@@ -758,6 +769,38 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         "2026-12-02T12:00:00Z".parse().unwrap()
+    }
+
+    fn reset_text(after: TimeDelta) -> String {
+        let zone = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
+        reset_time_in(now() + after, now(), &zone)
+    }
+
+    #[test]
+    fn a_reset_under_a_day_away_is_a_bare_time() {
+        assert_eq!(
+            reset_text(TimeDelta::hours(20) - TimeDelta::minutes(1)),
+            "08:59"
+        );
+        assert_eq!(reset_text(TimeDelta::hours(3)), "12:00");
+    }
+
+    #[test]
+    fn a_reset_days_away_carries_a_weekday() {
+        // 2026-12-05 12:00 UTC is a Saturday, 09:00 at UTC-3.
+        assert_eq!(reset_text(TimeDelta::days(3)), "Sat 09:00");
+    }
+
+    #[test]
+    fn a_monthly_reset_carries_a_date_never_a_bare_time() {
+        // 2026-12-23 12:00 UTC, 21 days out.
+        let text = reset_text(TimeDelta::days(21));
+        assert_eq!(text, "Dec 23");
+        assert!(!text.contains(':'));
+        // The Copilot month: Jan 1 00:00 UTC is 21:00 on Dec 31 at UTC-3, and it must say so.
+        let zone = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
+        let first: DateTime<Utc> = "2027-01-01T00:00:00Z".parse().unwrap();
+        assert_eq!(reset_time_in(first, now(), &zone), "Dec 31");
     }
 
     fn window(name: &str, used: f32, resets_in: TimeDelta) -> Window {

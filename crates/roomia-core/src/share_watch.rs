@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 
 use crate::{
     burn::{self, Sample},
@@ -208,7 +208,7 @@ fn reached(
             && limit.reached(window.used)
         {
             let resets = window.resets_at.map_or_else(String::new, |reset| {
-                format!(", resets {}", reset.with_timezone(&Local).format("%H:%M"))
+                format!(", resets {}", crate::posture::reset_time(reset, now))
             });
             return Err(ShareReached(
                 format!(

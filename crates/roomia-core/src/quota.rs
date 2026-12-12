@@ -360,7 +360,7 @@ impl Quota {
         {
             if f64::from(used) >= cap {
                 let resets = reset.map_or_else(String::new, |reset| {
-                    format!(" until {}", reset.with_timezone(&Local).format("%H:%M"))
+                    format!(" until {}", crate::posture::reset_time(reset, now))
                 });
                 warnings.push(format!(
                     "{}: the {}% quota share is already reached{}.",
@@ -381,7 +381,7 @@ impl Quota {
                     String::new()
                 };
                 let resets = reset.map_or_else(String::new, |reset| {
-                    format!(" (resets {})", reset.with_timezone(&Local).format("%H:%M"))
+                    format!(" (resets {})", crate::posture::reset_time(reset, now))
                 });
                 warnings.push(format!(
                     "{}: an estimate of {minutes}m may need about {needed:.0}% of the 5 h window (rough rate), \
@@ -608,21 +608,12 @@ impl Window {
         if self.used == Reading::Limited
             && let Some(reset) = self.resets_at
         {
-            // A monthly window ends days away: a clock time alone would be ambiguous.
-            let format = if reset - now > chrono::Duration::days(1) {
-                "%Y-%m-%d %H:%M"
-            } else {
-                "%H:%M"
-            };
             let word = if agent == "codex" {
                 "exhausted"
             } else {
                 "limited"
             };
-            return format!(
-                "{word} until {}",
-                reset.with_timezone(&Local).format(format)
-            );
+            return format!("{word} until {}", crate::posture::reset_time(reset, now));
         }
         if let Some(credits) = self.credits {
             let reset = self.resets_at.map_or_else(String::new, |reset| {
