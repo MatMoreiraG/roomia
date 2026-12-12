@@ -478,13 +478,41 @@ impl ProjectView {
         })
     }
 
+    /// Height of a listing row: a step above the theme's row.
+    fn list_row_height(&self) -> f32 {
+        self.theme.sizes.row_height + self.theme.sizes.small
+    }
+
+    /// Fixed width of the listing beside an open file; it does not grow with the window.
+    fn list_width(&self) -> f32 {
+        self.theme.sizes.sidebar_width + 3. * self.theme.sizes.gap
+    }
+
     fn remember_scroll(&mut self) {
         let scroll = self.scroll.0.borrow();
-        let row = px(self.theme.sizes.row_height);
+        let row = px(self.list_row_height());
         let top = -scroll.base_handle.offset().y / row;
         self.listing.set_scroll(top.max(0.) as usize);
         let page = scroll.base_handle.bounds().size.height / row;
+        drop(scroll);
         self.listing.set_page(page.floor() as usize);
+    }
+
+    /// A folder row was clicked. Beside an open file only the listing moves and the file stays.
+    fn browse_dir(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listing.file().is_none() {
+            return self.open_dir(dir, window, cx);
+        }
+        self.focus(window, cx);
+        if self.listing.dir() == dir {
+            return;
+        }
+        self.remember_scroll();
+        if let Some(Ok(read)) = &self.read {
+            self.listing.browse_dir(dir, &read.index);
+            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+            cx.notify();
+        }
     }
 
     fn open_dir(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -703,10 +731,10 @@ impl ProjectView {
             },
         };
         self.notice = None;
+        // The listing stays on screen beside a file; the file's page is the one its keys use.
+        self.remember_scroll();
         if in_file {
             self.remember_file_scroll();
-        } else {
-            self.remember_scroll();
         }
         let Some(Ok(read)) = &self.read else { return };
         let before = self.listing.cursor();
@@ -730,10 +758,11 @@ impl ProjectView {
                             ScrollStrategy::Nearest,
                         );
                     }
-                } else if history {
+                } else if history && !in_file {
                     self.scroll
                         .scroll_to_item_strict(self.listing.scroll(), ScrollStrategy::Top);
                 } else {
+                    // A moved selection, or a closed file whose listing stayed on screen.
                     self.scroll
                         .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
                 }
@@ -796,10 +825,16 @@ impl ProjectView {
             .unwrap_or(root.as_os_str())
             .to_string_lossy();
         let dir = self.listing.dir();
-        let file = self
-            .listing
-            .file()
-            .map(|file| file.path().rsplit('/').next().unwrap_or(file.path()));
+        let open = self.listing.file().is_some();
+        // The crumbs follow the listing; the file ends them only when it is in the folder shown.
+        let file =
+            self.listing
+                .file()
+                .map(OpenFile::path)
+                .and_then(|path| match path.rsplit_once('/') {
+                    Some((parent, name)) => (parent == dir).then_some(name),
+                    None => dir.is_empty().then_some(path),
+                });
         let crumbs = std::iter::once(("", root_name.as_ref()))
             .chain(
                 dir.match_indices('/')
@@ -816,7 +851,7 @@ impl ProjectView {
             .min_w_0()
             .overflow_hidden()
             .children(crumbs.enumerate().map(|(ix, (path, label, is_file))| {
-                let current = is_file || (path == dir && file.is_none());
+                let current = is_file || (path == dir && !open);
                 let path = path.to_owned();
                 div()
                     .flex()
@@ -852,6 +887,7 @@ impl ProjectView {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
+        let open = self.listing.file().map(OpenFile::path);
         range
             .filter_map(|ix| self.listing.rows().get(ix).map(|child| (ix, child)))
             .map(|(ix, child)| {
@@ -865,21 +901,39 @@ impl ProjectView {
                 } else {
                     Icon::File
                 };
+                // Beside an open file its row is the highlighted one; otherwise the keyboard's.
+                let highlighted = match open {
+                    Some(open) => child.path == open,
+                    None => ix == self.listing.selected(),
+                };
+                let name = if child.is_dir || highlighted {
+                    c.text
+                } else {
+                    c.muted
+                };
                 div()
                     .id(("project-row", ix))
+                    .w_full()
                     .flex()
                     .items_center()
-                    .h(px(s.row_height))
+                    .h(px(self.list_row_height()))
                     .px(px(s.pad_small))
                     .gap(px(s.icon_gap))
                     .rounded(px(theme.radii.row))
-                    .when(ix == self.listing.selected(), |el| el.bg(hsla(c.raised)))
+                    .text_size(px(s.text_label))
+                    .when(highlighted, |el| el.bg(hsla(c.raised)))
                     .child(icon(
                         glyph,
-                        s.icon_small,
+                        s.icon,
                         if child.is_dir { c.accent } else { c.faint },
                     ))
-                    .child(div().min_w_0().truncate().child(child.name.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(hsla(name))
+                            .child(child.name.clone()),
+                    )
                     .when(changed, |el| {
                         el.child(div().flex_none().text_color(hsla(c.warn)).child("•"))
                     })
@@ -890,7 +944,7 @@ impl ProjectView {
                         let is_dir = child.is_dir;
                         cx.listener(move |view, _, window, cx| {
                             if is_dir {
-                                view.open_dir(&path, window, cx);
+                                view.browse_dir(&path, window, cx);
                             } else {
                                 view.focus(window, cx);
                                 view.open_file(path.clone(), cx);
@@ -1122,7 +1176,7 @@ impl ProjectView {
             }))
     }
 
-    /// The line under the breadcrumb of an open file: what it is, and the buttons.
+    /// The top line of the file pane: the file's name, what it is, and the buttons.
     fn file_bar(&self, file: &OpenFile, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let s = &theme.sizes;
@@ -1159,6 +1213,12 @@ impl ProjectView {
                 facts.push("not UTF-8".to_owned());
             }
         }
+        let name = file
+            .path()
+            .rsplit('/')
+            .next()
+            .unwrap_or(file.path())
+            .to_owned();
         let path = file.path().to_owned();
         let line = self.listing.cursor().max(1);
         div()
@@ -1175,9 +1235,24 @@ impl ProjectView {
             .child(
                 div()
                     .min_w_0()
-                    .truncate()
-                    .text_color(hsla(c.faint))
-                    .child(facts.join(" · ")),
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(hsla(c.text))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(hsla(c.faint))
+                            .child(facts.join(" · ")),
+                    ),
             )
             .child(
                 div()
@@ -1445,38 +1520,31 @@ impl Render for ProjectView {
             _ => None,
         };
 
-        let (file_bar, body) = match file_view {
-            Some((bar, body)) => (Some(bar), body),
-            None => (
-                None,
-                match (&self.source, &self.read) {
-                    (ProjectSource::NoRoom, _) => self
-                        .message("Select a room to browse its project.")
-                        .into_any_element(),
-                    (ProjectSource::Loading, _) => {
-                        self.message("Reading the room…").into_any_element()
-                    }
-                    (ProjectSource::Unavailable, _) => self
-                        .message("Could not read the room's workspace.")
-                        .into_any_element(),
-                    (_, None) => self.message("Reading project…").into_any_element(),
-                    (_, Some(Err(error))) => self.message(error.clone()).into_any_element(),
-                    (_, Some(Ok(_))) if self.listing.rows().is_empty() => {
-                        self.message("This folder is empty.").into_any_element()
-                    }
-                    (_, Some(Ok(_))) => uniform_list(
-                        "project-rows",
-                        self.listing.rows().len(),
-                        cx.processor(|view, range, _, cx| view.rows(range, cx)),
-                    )
-                    .track_scroll(&self.scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .px(px(s.pad_small))
-                    .py(px(s.tiny))
-                    .into_any_element(),
-                },
-            ),
+        let list = match (&self.source, &self.read) {
+            (ProjectSource::NoRoom, _) => self
+                .message("Select a room to browse its project.")
+                .into_any_element(),
+            (ProjectSource::Loading, _) => self.message("Reading the room…").into_any_element(),
+            (ProjectSource::Unavailable, _) => self
+                .message("Could not read the room's workspace.")
+                .into_any_element(),
+            (_, None) => self.message("Reading project…").into_any_element(),
+            (_, Some(Err(error))) => self.message(error.clone()).into_any_element(),
+            (_, Some(Ok(_))) if self.listing.rows().is_empty() => {
+                self.message("This folder is empty.").into_any_element()
+            }
+            (_, Some(Ok(_))) => uniform_list(
+                "project-rows",
+                self.listing.rows().len(),
+                cx.processor(|view, range, _, cx| view.rows(range, cx)),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(s.pad_small))
+            .py(px(s.tiny))
+            .into_any_element(),
         };
         // The listing shows why a file did not open; an open file shows it in its bar.
         let listing_notice = file
@@ -1484,6 +1552,34 @@ impl Render for ProjectView {
             .then(|| self.notice.clone())
             .flatten()
             .map(|notice| self.message(notice).text_color(hsla(c.warn)));
+        let list_pane = div()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .map(|el| {
+                if file_view.is_some() {
+                    el.flex_none().w(px(self.list_width()))
+                } else {
+                    el.flex_1().min_w_0()
+                }
+            })
+            .children(listing_notice)
+            .child(list);
+        // Beside the listing, split from it by a line: the file's bar and its body.
+        let file_pane = file_view.map(|(bar, body)| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .border_l_1()
+                .border_color(hsla(c.line))
+                .child(bar)
+                .child(body)
+        });
         let frame = self.frames.clone().map(|log| {
             canvas(
                 |_, _, _| (),
@@ -1509,12 +1605,17 @@ impl Render for ProjectView {
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
             .children(header)
-            .children(file_bar)
-            .children(listing_notice)
             .when(index.is_some_and(|read| read.index.capped), |el| {
                 el.child(self.message(format!("Showing up to {} paths.", self.file_cap)))
             })
-            .child(body)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(list_pane)
+                    .children(file_pane),
+            )
             .children(frame)
     }
 }
