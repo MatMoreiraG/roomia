@@ -22,7 +22,9 @@ use roomia_core::{
         custom::{self, Seen},
         fields::RoomFieldValue,
     },
-    settings::{SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile},
+    settings::{
+        ICONS_KEY, Row, RowKind, SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
+    },
 };
 
 use super::{
@@ -37,10 +39,9 @@ use crate::{
         model_menu::{ModelEntry, ModelMenu, ModelPick},
         settings::{SettingsSource, ms},
         settings_view::{
-            self, Change, ICONS_KEY, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
-            PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind, SAVE_AS,
-            SettingsView, Status, Value, marker, performance_value, room_folder, room_row,
-            room_value,
+            self, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
+            PROFILE_MENU, Page, RoomAction, RoomPage, SAVE_AS, SettingsView, Status, Value, marker,
+            performance_value, room_folder, room_row, room_value,
         },
     },
     theme::{self, Problem, Theme},
@@ -1027,7 +1028,18 @@ impl SettingsWindow {
                 .child(row.value.clone())
                 .into_any_element()
         };
-        self.row_frame(index, text, None::<AnyElement>, control)
+        let reset = (row.editable && row.default.is_some()).then(|| {
+            let id = ElementId::NamedInteger("misc-reset".into(), index as u64);
+            let action = MiscAction {
+                key: row.key.clone(),
+                value: None,
+            };
+            self.reset_link(id)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_misc_action(action.clone(), false, cx);
+                }))
+        });
+        self.row_frame(index, text, reset, control)
     }
 
     fn run_misc_action(&mut self, action: MiscAction, keep_mine: bool, cx: &mut Context<Self>) {
@@ -1155,14 +1167,14 @@ impl SettingsWindow {
             .overflow_y_scroll()
             .px(px(FILE_PAGE_INSET))
             .pb(px(s.pad));
-        let mut advanced = false;
+        let mut custom_header_shown = false;
         for (index, row) in settings_view::performance_rows(self.hardware_file.as_ref())
             .into_iter()
             .enumerate()
         {
-            if row.key.starts_with("custom.") && !advanced {
-                advanced = true;
-                list = list.child(self.settings_section_header("Advanced"));
+            if row.key.starts_with("custom.") && !custom_header_shown {
+                custom_header_shown = true;
+                list = list.child(self.settings_section_header("Custom overrides"));
             }
             list = list.child(self.setting_row(Page::Performance, index, row, cx));
         }
@@ -1989,7 +2001,7 @@ impl SettingsWindow {
             .as_ref()
             .is_some_and(|(editing, _)| *editing == row.key);
         if typing {
-            let field = settings_view::Row {
+            let field = Row {
                 kind: RowKind::Text,
                 ..row.field
             };
@@ -2079,7 +2091,7 @@ impl SettingsWindow {
     }
 
     /// The Default model list that is open now: its row's key and field, and its menu.
-    fn open_model_menu(&self) -> Option<(String, settings_view::Row, ModelMenu)> {
+    fn open_model_menu(&self) -> Option<(String, Row, ModelMenu)> {
         let TopCard::Setting(SettingCard::Row(open)) = self.dropdown.open()? else {
             return None;
         };
@@ -2120,7 +2132,7 @@ impl SettingsWindow {
     fn pick_model(
         &mut self,
         key: &str,
-        field: settings_view::Row,
+        field: Row,
         pick: ModelPick,
         saved: &str,
         window: &mut Window,
@@ -2379,21 +2391,6 @@ impl SettingsWindow {
             return;
         }
         let label = settings_view::find_row(page, key).map_or(key, |row| row.label);
-        // An advanced row's Reset writes its default: the key stays, so the row stays.
-        let change = match change {
-            Change::Reset => {
-                let text = self.hardware_file.as_ref().map(|file| file.text());
-                match settings_view::reset_change(page, key, text) {
-                    Ok(change) => change,
-                    Err(problem) => {
-                        self.view.status = Some(Status::Problem(problem));
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
-            set => set,
-        };
         let source = if key == THEME_FILE_KEY {
             Page::General
         } else {
@@ -2421,6 +2418,11 @@ impl SettingsWindow {
                             .map_err(|error| SaveError::Invalid(format!("{error:#}"))),
                     };
                     Saved::General(file.and_then(|mut file| {
+                        let change = match change {
+                            Change::Reset => settings_view::reset_change(Page::General, key, None)
+                                .map_err(SaveError::Invalid)?,
+                            set => set,
+                        };
                         match change {
                             Change::Set(value) => file.set(key, value.to_json()),
                             Change::Reset => file.unset(key),
@@ -2450,6 +2452,13 @@ impl SettingsWindow {
                     };
                     let check = |text: &str| Theme::parse(text).map(drop);
                     Saved::Appearance(file.and_then(|mut file| {
+                        let change = match change {
+                            Change::Reset => {
+                                settings_view::reset_change(Page::Appearance, key, None)
+                                    .map_err(SaveError::Invalid)?
+                            }
+                            set => set,
+                        };
                         match (key, change) {
                             // The Agent icons row is the same style on every agent's key.
                             (ICONS_KEY, Change::Set(Value::Text(style))) => {
@@ -2492,6 +2501,15 @@ impl SettingsWindow {
                             .map_err(|error| error.to_string())
                     };
                     Saved::Performance(file.and_then(|mut file| {
+                        let change = match change {
+                            Change::Reset => settings_view::reset_change(
+                                Page::Performance,
+                                key,
+                                Some(file.text()),
+                            )
+                            .map_err(SaveError::Invalid)?,
+                            set => set,
+                        };
                         match change {
                             Change::Set(value) => file.set(key, value.to_toml(), check),
                             Change::Reset => file.unset(key, check),
@@ -2659,6 +2677,8 @@ const SAVE_AS_ROW: Row = Row {
     key: SAVE_AS,
     label: "Save as profile",
     kind: RowKind::Text,
+    advanced: false,
+    default: "",
     restart: false,
     help: "",
     unit: "",

@@ -96,7 +96,14 @@ pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should u
 #[serde(default)]
 pub struct CallDefault {
     pub model: Option<String>,
+    #[serde(deserialize_with = "optional_effort")]
     pub effort: Option<String>,
+}
+
+fn optional_effort<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|text| !text.is_empty()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -869,6 +876,12 @@ fn parse_call_default_key(key: &str) -> Option<(&str, &str)> {
         .then_some((account, field))
 }
 
+fn valid_call_default(field: &str, value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| !text.trim().is_empty() || (field == "effort" && text.is_empty()))
+}
+
 fn is_known_key(key: &str) -> bool {
     field(key).is_some() || float_field(key).is_some() || key == "statusline.default_models"
 }
@@ -887,168 +900,612 @@ pub fn field(key: &str) -> Option<&'static Field> {
     FIELDS.iter().find(|field| field.key == key)
 }
 
-/// An advanced key of a file other than `settings.json`'s scalar fields. The Settings window
-/// marks a row advanced when its file and key are listed here (the app's rows carry no second
-/// list), and `roomia settings list --all` prints them.
-#[derive(Clone, Copy, Debug)]
-pub struct OtherKey {
-    /// The file the key lives in: [`FILE_NAME`], [`THEME_FILE`], [`HARDWARE_FILE`] or
-    /// [`ROUTING_FILE`].
-    pub file: &'static str,
-    /// The dotted key. For routing.toml it is the key inside an agent's table.
-    pub key: &'static str,
-    /// The default, as text.
-    pub default: &'static str,
-    pub help: &'static str,
-}
-
-pub const THEME_FILE: &str = "the theme file";
+pub const THEME_FILE: &str = "theme.toml";
 pub const HARDWARE_FILE: &str = "hardware.toml";
 pub const ROUTING_FILE: &str = "routing.toml";
 
-const fn other(
-    file: &'static str,
+/// What a row holds, and so which control edits it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowKind {
+    Toggle,
+    Choice(&'static [&'static str]),
+    ThemeFile,
+    Whole,
+    Decimal,
+    Text,
+    /// Words or colours separated by commas.
+    List,
+}
+
+/// One setting as the view shows it.
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: RowKind,
+    /// Takes effect at the next start of the app.
+    pub restart: bool,
+    pub help: &'static str,
+    pub advanced: bool,
+    pub default: &'static str,
+    /// The unit after a number (`ms`, `s`...).
+    pub unit: &'static str,
+}
+
+const fn row(
     key: &'static str,
-    default: &'static str,
+    label: &'static str,
+    kind: RowKind,
     help: &'static str,
-) -> OtherKey {
-    OtherKey {
-        file,
+    default: &'static str,
+) -> Row {
+    Row {
         key,
-        default,
+        label,
+        kind,
+        restart: false,
         help,
+        advanced: false,
+        default,
+        unit: "",
     }
 }
 
-/// The advanced keys outside [`FIELDS`]. `call_defaults.ACCOUNT.effort` stands for one key per
-/// account.
-pub const OTHER_ADVANCED: &[OtherKey] = &[
-    other(
-        THEME_FILE,
+impl Row {
+    const fn advanced(mut self) -> Self {
+        self.advanced = true;
+        self
+    }
+
+    pub fn shown(self, present: bool) -> bool {
+        !self.advanced || present
+    }
+}
+
+/// The logo styles an `icons.AGENT` row offers.
+pub const ICON_STYLES: [&str; 2] = ["cli", "ai"];
+
+/// The agents the Agent icons row sets together: one `icons.AGENT` key of the theme file each.
+/// A theme file may still give one agent another style (or an agent not listed here one at all).
+pub const ICON_AGENTS: [&str; 10] = [
+    "claude", "claude2", "claude3", "codex", "agy", "opencode", "copilot", "cursor", "devin",
+    "local",
+];
+
+/// The Appearance row that sets every agent's icon style together. It is not a key of the theme
+/// file: a write puts the same style on each `icons.AGENT` key, and a Reset removes them.
+pub const ICONS_KEY: &str = "icons";
+
+/// The Appearance page: the theme chooser and the common keys of the chosen file.
+pub const APPEARANCE: &[Row] = &[
+    row(
+        THEME_FILE_KEY,
+        "Theme file",
+        RowKind::ThemeFile,
+        "Choose a TOML file from the themes folder in the Roomia config folder.",
+        "(empty)",
+    ),
+    row(
+        "layout.sidebar_open",
+        "Sidebar open",
+        RowKind::Toggle,
+        "At start, and whenever this changes. The sidebar button still hides it for the session.",
+        "true",
+    ),
+    row(
+        "layout.sidebar_side",
+        "Sidebar side",
+        RowKind::Choice(&["left", "right"]),
+        "Side of the room sidebar.",
+        "left",
+    ),
+    row(
+        "layout.tabs",
+        "Room tabs",
+        RowKind::List,
+        "In order, separated by commas: leader, jobs, memory, project. A tab left out is hidden.",
+        "leader, jobs, memory, project",
+    ),
+    row(
         "layout.top_cards",
+        "Cards above the leader",
+        RowKind::List,
+        "In order: merge_queue, switch_leader (the pane-head menu). Left out is hidden.",
         "merge_queue, switch_leader",
-        "Which cards show above the leader, in order.",
+    )
+    .advanced(),
+    row(
+        "layout.quota_card",
+        "Quota card",
+        RowKind::Toggle,
+        "Show the quota card in the sidebar.",
+        "true",
     ),
-    other(
-        THEME_FILE,
+    row(
+        "layout.memory_list_open",
+        "Memory note list",
+        RowKind::Toggle,
+        "The list of notes beside the Memory tab. Its button there saves this too.",
+        "true",
+    ),
+    row(
+        "layout.jobs_panel",
+        "Jobs detail panel side",
+        RowKind::Choice(&["right", "left"]),
+        "Side of the Jobs detail panel.",
+        "right",
+    ),
+    row(
+        "motion.chair_marquee",
+        "Scroll long chair lines",
+        RowKind::Toggle,
+        "Scroll chair lines that are too long to fit.",
+        "true",
+    ),
+    row(
         "graph.lens",
+        "Memory graph lens",
+        RowKind::Decimal,
+        "0 to 1: how much the middle of the graph looks bigger than the corners. 0 is off.",
         "0.6",
-        "How much the middle of the memory graph looks bigger than the corners.",
+    )
+    .advanced(),
+    row(
+        "graph.density",
+        "Memory graph detail",
+        RowKind::Choice(&["auto", "light", "medium", "high", "max"]),
+        "How much the graph draws and simulates. Auto starts at high and steps down while frames are slow.",
+        "auto",
     ),
-    other(
-        THEME_FILE,
-        "debug.fps_overlay",
+    row(
+        "transparency.enabled",
+        "See-through window",
+        RowKind::Toggle,
+        "Allow the window to be see-through where the desktop supports it.",
         "false",
-        "Draw timings in the bottom right corner.",
     ),
-    other(
-        HARDWARE_FILE,
+    row(
+        "transparency.opacity",
+        "Window opacity",
+        RowKind::Decimal,
+        "0 to 1, used when see-through is on.",
+        "0.88",
+    ),
+    row(
+        ICONS_KEY,
+        "Agent icons",
+        RowKind::Choice(&ICON_STYLES),
+        "One style for every agent's icon. cli: the logo of the CLI tool. ai: the logo of the AI itself. Unset, each agent keeps its default. A theme file can still give one agent its own style (icons.AGENT).",
+        "the agent’s built-in style",
+    ),
+    row(
+        "terminal.font_size",
+        "Terminal font size",
+        RowKind::Decimal,
+        "Terminal text size.",
+        "14",
+    ),
+    row(
+        "terminal.cursor_shape",
+        "Terminal cursor shape",
+        RowKind::Choice(&["beam", "block", "underline"]),
+        "Used while the program has not set its own.",
+        "beam",
+    ),
+    Row {
+        key: "sizes.window_width",
+        label: "Window width",
+        kind: RowKind::Decimal,
+        restart: true,
+        help: "Initial window width in pixels.",
+        default: "1440",
+        advanced: false,
+        unit: "px",
+    },
+    Row {
+        key: "sizes.window_height",
+        label: "Window height",
+        kind: RowKind::Decimal,
+        restart: true,
+        help: "Initial window height in pixels.",
+        default: "900",
+        advanced: false,
+        unit: "px",
+    },
+];
+
+/// The level choices a Performance page `level` row offers.
+pub const LEVELS: &[&str] = &["auto", "light", "medium", "high", "max"];
+
+/// The Performance page: `level` of hardware.toml, then the knobs pinned under `[custom]`.
+/// A row's key is the file's dotted path, so `custom.*` rows write into `[custom]`.
+pub const PERFORMANCE: &[Row] = &[
+    row(
+        "level",
+        "Level",
+        RowKind::Choice(LEVELS),
+        "auto bounds the pick between [auto] floor and ceiling; a level picks its preset. \
+         [custom] pins single knobs on top.",
+        "auto",
+    ),
+    row(
         "custom.graph.label_limit",
-        "the level's value",
+        "Graph label limit",
+        RowKind::Whole,
         "Labels drawn on the memory graph.",
-    ),
-    other(
-        HARDWARE_FILE,
+        "the level's value",
+    )
+    .advanced(),
+    row(
         "custom.graph.shadow_limit",
-        "the level's value",
+        "Graph shadow limit",
+        RowKind::Whole,
         "Edges that get a shadow on the memory graph.",
+        "the level's value",
+    )
+    .advanced(),
+    row(
+        "custom.motion.animations",
+        "Animations",
+        RowKind::Toggle,
+        "Motion in the window.",
+        "the level's value",
     ),
-    other(
-        HARDWARE_FILE,
+    row(
+        "custom.effects.shadows",
+        "Shadow style",
+        RowKind::Choice(&["flat", "soft", "full"]),
+        "Shadow style used in the window.",
+        "the level's value",
+    ),
+    row(
         "custom.live.poll_scale",
-        "the level's value",
+        "Live poll scale",
+        RowKind::Decimal,
         "Multiplier on the live poll intervals; lower polls more often.",
-    ),
-    other(
-        HARDWARE_FILE,
-        "custom.memory.body_cache",
         "the level's value",
+    )
+    .advanced(),
+    row(
+        "custom.terminal.scrollback",
+        "Terminal scrollback",
+        RowKind::Whole,
+        "Lines kept per leader terminal.",
+        "the level's value",
+    ),
+    row(
+        "custom.memory.body_cache",
+        "Memory body cache",
+        RowKind::Whole,
         "Note bodies kept in memory.",
+        "the level's value",
+    )
+    .advanced(),
+];
+
+const ASK_HELP: &str = "From this usage a leader's call waits up to 60 s for approval in this \
+    app. Unattended work is not started.";
+const CAP_HELP: &str = "Stop at this usage. No approval passes it.";
+
+pub const BUDGET_FIELDS: &[Row] = &[
+    row(
+        "five_hour_ask",
+        "5 h ask",
+        RowKind::Whole,
+        ASK_HELP,
+        "unset",
     ),
-    other(
-        FILE_NAME,
-        "call_defaults.ACCOUNT.effort",
-        "none (any effort is accepted)",
-        "The effort a leader should use when it calls this account.",
+    row(
+        "five_hour_cap",
+        "5 h cap",
+        RowKind::Whole,
+        CAP_HELP,
+        "unset",
     ),
-    other(
-        ROUTING_FILE,
-        "tiers",
-        "the adapter's tiers",
-        "Junior and senior routing tiers of an agent.",
+    row(
+        "weekly_ask",
+        "Weekly ask",
+        RowKind::Whole,
+        ASK_HELP,
+        "unset",
     ),
-    other(
-        ROUTING_FILE,
-        "weight",
-        "the adapter's weight",
-        "Higher weights rank first in auto routing.",
-    ),
-    other(
-        ROUTING_FILE,
-        "models",
-        "none (any model is accepted)",
-        "The models a call to this agent may use.",
-    ),
-    other(ROUTING_FILE, "args", "[]", "Extra CLI arguments for this agent."),
-    other(
-        ROUTING_FILE,
-        "session",
-        "the room's [calls] setting",
-        "Whether a call continues the agent's last session.",
-    ),
-    other(
-        ROUTING_FILE,
-        "max_context",
-        "the room's [calls] setting",
-        "Context size at which a session stops continuing.",
-    ),
-    other(
-        ROUTING_FILE,
-        "on_max_context",
-        "the room's [calls] setting",
-        "What happens at the maximum context.",
-    ),
-    other(
-        ROUTING_FILE,
-        "reply_lines",
-        "the room's [calls] setting",
-        "Lines a reply may take in the prompt's report.",
-    ),
-    other(
-        ROUTING_FILE,
-        "limits.five_hour",
-        "none (no routing cap)",
-        "A 5 h usage cap for this agent's account; budgets.toml caps apply as well.",
-    ),
-    other(
-        ROUTING_FILE,
-        "limits.weekly",
-        "none (no routing cap)",
-        "A weekly usage cap for this agent's account; budgets.toml caps apply as well.",
-    ),
-    other(
-        ROUTING_FILE,
-        "adapter",
-        "set by roomia account",
-        "The adapter an agent instance uses (read-only in the window).",
-    ),
-    other(
-        ROUTING_FILE,
-        "config_dir",
-        "set by roomia account",
-        "The login folder of an agent instance (read-only in the window).",
+    row(
+        "weekly_cap",
+        "Weekly cap",
+        RowKind::Whole,
+        CAP_HELP,
+        "unset",
     ),
 ];
 
-/// Whether `key` of `file` is advanced: a [`FIELDS`] flag for `settings.json`, else a row of
-/// [`OTHER_ADVANCED`]. A `call_defaults.ACCOUNT.effort` key matches whatever the account.
-pub fn is_advanced(file: &str, key: &str) -> bool {
-    let effort = parse_call_default_key(key).is_some_and(|(_, field)| field == "effort");
-    OTHER_ADVANCED
-        .iter()
-        .any(|entry| entry.file == file && (entry.key == key || (effort && file == FILE_NAME)))
-        || (file == FILE_NAME && field(key).is_some_and(|field| field.advanced))
-}
+pub const CALL_DEFAULT_FIELDS: &[Row] = &[
+    row(
+        "call_defaults.model",
+        "Default model",
+        RowKind::Text,
+        "Default model for this account in settings.json (empty: no default). Calling another model needs model_reason and approval.",
+        "unset",
+    ),
+    row(
+        "call_defaults.effort",
+        "Default effort",
+        RowKind::Text,
+        "Default effort for this account in settings.json (empty: no default). Calling another effort needs model_reason and approval.",
+        "\"\" (no default effort)",
+    ).advanced(),
+];
+
+pub const ROUTING_FIELDS: &[Row] = &[
+    row(
+        "tiers",
+        "Tiers",
+        RowKind::List,
+        "Junior and senior routing tiers.",
+        "the adapter's tiers",
+    )
+    .advanced(),
+    row(
+        "enabled",
+        "Enabled",
+        RowKind::Toggle,
+        "Include this agent in auto routing.",
+        "true",
+    ),
+    row(
+        "weight",
+        "Weight",
+        RowKind::Whole,
+        "Higher weights rank first.",
+        "the adapter's weight",
+    )
+    .advanced(),
+    row(
+        "sandbox",
+        "Sandbox",
+        RowKind::Choice(&["required", "best-effort", "off"]),
+        "Sandbox mode for this agent.",
+        "inherited",
+    ),
+    row(
+        "limits.five_hour",
+        "5 h routing cap",
+        RowKind::Whole,
+        "Room-level 5 h usage cap for this account.",
+        "\"none\"",
+    )
+    .advanced(),
+    row(
+        "limits.weekly",
+        "Weekly routing cap",
+        RowKind::Whole,
+        "Room-level weekly usage cap for this account.",
+        "\"none\"",
+    )
+    .advanced(),
+    row(
+        "plan",
+        "Plan",
+        RowKind::Choice(&[
+            "auto",
+            "free",
+            "pro",
+            "pro+",
+            "max",
+            "business",
+            "enterprise",
+            "custom",
+        ]),
+        "GitHub Copilot plan.",
+        "auto",
+    ),
+    row(
+        "monthly_cap",
+        "Monthly cap",
+        RowKind::Decimal,
+        "Monthly AI credits.",
+        "the plan’s value",
+    ),
+    row(
+        "pace_credits",
+        "Credit pace",
+        RowKind::Decimal,
+        "AI credits per day.",
+        "9.6",
+    ),
+    row(
+        "overage",
+        "Overage",
+        RowKind::Toggle,
+        "Continue counting usage past 100%.",
+        "false",
+    ),
+    row(
+        "backend",
+        "Backend",
+        RowKind::Choice(&["llamacpp", "lmstudio"]),
+        "Local model server backend.",
+        "llamacpp",
+    ),
+    row(
+        "routes",
+        "Routes",
+        RowKind::List,
+        "Kinds of work sent to this agent.",
+        "[]",
+    ),
+    row(
+        "models",
+        "Allowed models",
+        RowKind::Text,
+        "Restrict the models a call may use to this list.",
+        "\"any\"",
+    )
+    .advanced(),
+    row(
+        "args",
+        "Extra arguments",
+        RowKind::Text,
+        "Pass additional CLI arguments to this agent.",
+        "[]",
+    )
+    .advanced(),
+    row(
+        "effort",
+        "Effort",
+        RowKind::Text,
+        "Set the routing agent’s default reasoning effort.",
+        "unset",
+    ),
+    row(
+        "chairs",
+        "Chairs",
+        RowKind::Whole,
+        "Limit how many chairs this agent can use.",
+        "unset",
+    ),
+    row(
+        "role",
+        "Role",
+        RowKind::Text,
+        "Set the agent’s highest role.",
+        "the adapter’s value",
+    ),
+    row(
+        "default_role",
+        "Default role",
+        RowKind::Text,
+        "Set the role the agent normally gets.",
+        "the room’s role policy",
+    ),
+    row(
+        "max_role",
+        "Maximum role",
+        RowKind::Text,
+        "Set the highest role available to the agent.",
+        "the room’s role policy",
+    ),
+    row(
+        "lock_role",
+        "Lock role",
+        RowKind::Toggle,
+        "Prevent changing this agent’s assigned role for a call.",
+        "false",
+    ),
+    row(
+        "roles",
+        "Allowed roles",
+        RowKind::List,
+        "List roles the agent may use.",
+        "the room’s role policy",
+    ),
+    row(
+        "workspace",
+        "Workspace lock",
+        RowKind::Choice(&["exclusive", "shared"]),
+        "Choose shared or exclusive workspace access.",
+        "the room’s lock policy",
+    ),
+    row(
+        "timeout",
+        "Idle timeout",
+        RowKind::Text,
+        "Set the idle timeout for a call.",
+        "the room's [calls] setting",
+    ),
+    row(
+        "hard_timeout",
+        "Hard timeout",
+        RowKind::Text,
+        "Set the hard timeout for a call.",
+        "the room's [calls] setting",
+    ),
+    row(
+        "mode",
+        "Call mode",
+        RowKind::Choice(&["sync", "background", "auto"]),
+        "Choose how a call runs.",
+        "the room's [calls] setting",
+    ),
+    row(
+        "session",
+        "Session",
+        RowKind::Text,
+        "Choose whether a call continues the previous session.",
+        "the room's [calls] setting",
+    )
+    .advanced(),
+    row(
+        "max_context",
+        "Maximum context",
+        RowKind::Whole,
+        "Set the context threshold for starting a new session or compacting.",
+        "the room's [calls] setting",
+    )
+    .advanced(),
+    row(
+        "on_max_context",
+        "At maximum context",
+        RowKind::Text,
+        "Choose what happens at the context threshold.",
+        "the room's [calls] setting",
+    )
+    .advanced(),
+    row(
+        "notes",
+        "Notes mode",
+        RowKind::Choice(&["pointer", "brief", "none"]),
+        "Choose how memory notes are included in the prompt.",
+        "the room's [calls] setting",
+    ),
+    row(
+        "reply_lines",
+        "Reply lines",
+        RowKind::Whole,
+        "Set the line count for the call’s final report.",
+        "the room's [calls] setting",
+    )
+    .advanced(),
+    row(
+        "icon",
+        "Status line icon",
+        RowKind::Text,
+        "Set the agent’s icon in the status line.",
+        "the adapter’s value",
+    ),
+    row(
+        "label",
+        "Label",
+        RowKind::Text,
+        "Set the display label for the agent.",
+        "the agent name",
+    ),
+    row(
+        "adapter",
+        "Adapter",
+        RowKind::Text,
+        "Select the adapter a named routing instance uses.",
+        "the agent name",
+    )
+    .advanced(),
+    row(
+        "config_dir",
+        "Account directory",
+        RowKind::Text,
+        "Set the named instance’s login directory.",
+        "the adapter’s default login directory",
+    )
+    .advanced(),
+];
+
+/// The Debug tab's rows: one section, "Debug options". Every future debug switch is a row here
+/// and a field of the app theme.
+pub const DEBUG_FIELDS: &[Row] = &[row(
+    "debug.fps_overlay",
+    "Show FPS overlay",
+    RowKind::Toggle,
+    "Draw timings in the bottom right corner. The app draws on demand, so 0 renders/s while idle is right. Also: ROOMIA_FPS=1 at start, Ctrl+Shift+F while using.",
+        "false",
+    ).advanced()];
 
 /// One line of `roomia settings list`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1078,7 +1535,7 @@ fn default_text(value: Option<Value>) -> String {
     }
 }
 
-/// Every setting this version names: the default rows, and with `all` the advanced ones too.
+/// Settings window keys, using placeholders for per-account and per-agent entries.
 pub fn listing(all: bool) -> Vec<Listed> {
     let mut rows: Vec<Listed> = FIELDS
         .iter()
@@ -1090,12 +1547,46 @@ pub fn listing(all: bool) -> Vec<Listed> {
             help: one_line(field.help),
         })
         .collect();
-    rows.extend(OTHER_ADVANCED.iter().map(|entry| Listed {
-        file: entry.file,
-        key: entry.key.to_owned(),
-        advanced: true,
-        default: entry.default.to_owned(),
-        help: entry.help.to_owned(),
+    rows.extend(
+        [
+            (FILE_NAME, CALL_DEFAULT_FIELDS),
+            (THEME_FILE, APPEARANCE),
+            (THEME_FILE, DEBUG_FIELDS),
+            (HARDWARE_FILE, PERFORMANCE),
+            (ROUTING_FILE, ROUTING_FIELDS),
+            ("budgets.toml", BUDGET_FIELDS),
+        ]
+        .into_iter()
+        .flat_map(|(file, fields)| {
+            fields
+                .iter()
+                .filter(|field| field.key != THEME_FILE_KEY)
+                .map(move |field| Listed {
+                    file,
+                    key: match file {
+                        FILE_NAME => field
+                            .key
+                            .replace("call_defaults.", "call_defaults.ACCOUNT."),
+                        THEME_FILE if field.key == ICONS_KEY => "icons.AGENT".to_owned(),
+                        "budgets.toml" => format!("ACCOUNT.{}", field.key),
+                        _ => field.key.to_owned(),
+                    },
+                    advanced: field.advanced,
+                    default: field.default.to_owned(),
+                    help: one_line(field.help),
+                })
+        }),
+    );
+    rows.extend(crate::profile::fields::ROOM_FIELDS.iter().map(|field| {
+        Listed {
+            file: "room.toml",
+            key: field.key.to_owned(),
+            advanced: false,
+            default: field
+                .default_value()
+                .map_or_else(|| "unset".to_owned(), |value| value.to_string()),
+            help: one_line(field.help),
+        }
     }));
     if !all {
         rows.retain(|row| !row.advanced);
@@ -1215,8 +1706,8 @@ impl SettingsFile {
             check_value(field, &value).map_err(SaveError::Invalid)?;
         } else if let Some(field) = float_field(key) {
             check_float_value(field, &value).map_err(SaveError::Invalid)?;
-        } else if parse_call_default_key(key).is_some() {
-            if !value.as_str().is_some_and(|text| !text.trim().is_empty()) {
+        } else if let Some((_, field)) = parse_call_default_key(key) {
+            if !valid_call_default(field, &value) {
                 return Err(SaveError::Invalid(format!("{key} must be text")));
             }
         } else {
@@ -1380,7 +1871,7 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
                 if !matches!(key.as_str(), "model" | "effort") {
                     return Err(format!("call_defaults.{agent}.{key} is not a setting"));
                 }
-                if !value.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                if !valid_call_default(key, value) {
                     return Err(format!("call_defaults.{agent}.{key} must be text"));
                 }
             }
@@ -1657,12 +2148,19 @@ mod tests {
             "limits.weekly",
             "call_defaults.ACCOUNT.effort",
         ] {
-            assert!(all.iter().any(|row| row.key == key && row.advanced), "{key}");
+            assert!(
+                all.iter().any(|row| row.key == key && row.advanced),
+                "{key}"
+            );
         }
-        assert!(is_advanced(FILE_NAME, "call_defaults.claude2.effort"));
-        assert!(!is_advanced(FILE_NAME, "call_defaults.claude2.model"));
-        assert!(is_advanced(THEME_FILE, "graph.lens"));
-        assert!(!is_advanced(THEME_FILE, "layout.tabs"));
+        assert!(
+            all.iter()
+                .any(|row| row.key == "graph.lens" && row.advanced)
+        );
+        assert!(
+            all.iter()
+                .any(|row| row.key == "layout.tabs" && !row.advanced)
+        );
     }
 
     #[test]

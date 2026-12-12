@@ -17,7 +17,7 @@ use roomia_core::{
     accounts::{self, account_dir},
     adapter::Config,
     adapters::{codex, cursor, devin, opencode},
-    call_policy::{Continue, OnMaxContext, RoomPolicy},
+    call_policy::{OnMaxContext, RoomPolicy},
     instances,
     models::{self, ModelChoice},
     names::Names,
@@ -31,7 +31,9 @@ use roomia_core::{
     room::Room,
     route,
     settings::{
-        self, Applies, Kind, SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
+        self, APPEARANCE, Applies, BUDGET_FIELDS, CALL_DEFAULT_FIELDS, DEBUG_FIELDS, ICON_AGENTS,
+        ICON_STYLES, ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row, RowKind, SaveError,
+        Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
     },
     trust,
 };
@@ -68,32 +70,6 @@ impl Page {
     }
 }
 
-/// What a row holds, and so which control edits it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RowKind {
-    Toggle,
-    Choice(&'static [&'static str]),
-    ThemeFile,
-    Whole,
-    Decimal,
-    Text,
-    /// Words or colours separated by commas.
-    List,
-}
-
-/// One setting as the view shows it.
-#[derive(Clone, Copy, Debug)]
-pub struct Row {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub kind: RowKind,
-    /// Takes effect at the next start of the app.
-    pub restart: bool,
-    pub help: &'static str,
-    /// The unit after a number (`ms`, `s`...).
-    pub unit: &'static str,
-}
-
 /// The General page's rows for `file`: every default field of settings.json, and an advanced one
 /// once the file has its key.
 pub fn general_rows(file: Option<&SettingsFile>) -> Vec<Row> {
@@ -120,6 +96,8 @@ fn all_general_rows(shown: impl Fn(&settings::Field) -> bool) -> Vec<Row> {
                 key: field.key,
                 label: field.label,
                 kind,
+                advanced: field.advanced,
+                default: "",
                 restart: field.applies == Applies::Restart,
                 help: field.help,
                 unit,
@@ -127,31 +105,6 @@ fn all_general_rows(shown: impl Fn(&settings::Field) -> bool) -> Vec<Row> {
         })
         .collect()
 }
-
-const fn row(key: &'static str, label: &'static str, kind: RowKind, help: &'static str) -> Row {
-    Row {
-        key,
-        label,
-        kind,
-        restart: false,
-        help,
-        unit: "",
-    }
-}
-
-/// The logo styles an `icons.AGENT` row offers.
-pub const ICON_STYLES: [&str; 2] = ["cli", "ai"];
-
-/// The agents the Agent icons row sets together: one `icons.AGENT` key of the theme file each.
-/// A theme file may still give one agent another style (or an agent not listed here one at all).
-pub const ICON_AGENTS: [&str; 10] = [
-    "claude", "claude2", "claude3", "codex", "agy", "opencode", "copilot", "cursor", "devin",
-    "local",
-];
-
-/// The Appearance row that sets every agent's icon style together. It is not a key of the theme
-/// file: a write puts the same style on each `icons.AGENT` key, and a Reset removes them.
-pub const ICONS_KEY: &str = "icons";
 
 /// What the Agent icons row shows when the agents differ.
 pub const MIXED_ICONS: &str = "mixed";
@@ -208,9 +161,7 @@ pub fn write_icons(
                 }
                 return Ok(());
             };
-            let item = document
-                .entry("icons")
-                .or_insert_with(toml_edit::table);
+            let item = document.entry("icons").or_insert_with(toml_edit::table);
             let table = item
                 .as_table_like_mut()
                 .ok_or_else(|| "icons must be a table".to_owned())?;
@@ -223,218 +174,30 @@ pub fn write_icons(
     )
 }
 
-/// The Appearance page: the theme chooser and the common keys of the chosen file.
-pub const APPEARANCE: &[Row] = &[
-    row(
-        THEME_FILE_KEY,
-        "Theme file",
-        RowKind::ThemeFile,
-        "Choose a TOML file from the themes folder in the Roomia config folder.",
-    ),
-    row(
-        "layout.sidebar_open",
-        "Sidebar open",
-        RowKind::Toggle,
-        "At start, and whenever this changes. The sidebar button still hides it for the session.",
-    ),
-    row(
-        "layout.sidebar_side",
-        "Sidebar side",
-        RowKind::Choice(&["left", "right"]),
-        "",
-    ),
-    row(
-        "layout.tabs",
-        "Room tabs",
-        RowKind::List,
-        "In order, separated by commas: leader, jobs, memory. A tab left out is hidden.",
-    ),
-    row(
-        "layout.top_cards",
-        "Cards above the leader",
-        RowKind::List,
-        "In order: merge_queue, switch_leader (the pane-head menu). Left out is hidden.",
-    ),
-    row(
-        "layout.quota_card",
-        "Quota card",
-        RowKind::Toggle,
-        "In the sidebar.",
-    ),
-    row(
-        "layout.memory_list_open",
-        "Memory note list",
-        RowKind::Toggle,
-        "The list of notes beside the Memory tab. Its button there saves this too.",
-    ),
-    row(
-        "layout.jobs_panel",
-        "Jobs detail panel side",
-        RowKind::Choice(&["right", "left"]),
-        "",
-    ),
-    row(
-        "motion.chair_marquee",
-        "Scroll long chair lines",
-        RowKind::Toggle,
-        "Off: a line that does not fit is cut with an ellipsis.",
-    ),
-    row(
-        "graph.lens",
-        "Memory graph lens",
-        RowKind::Decimal,
-        "0 to 1: how much the middle of the graph looks bigger than the corners. 0 is off.",
-    ),
-    row(
-        "graph.density",
-        "Memory graph detail",
-        RowKind::Choice(&["auto", "light", "medium", "high", "max"]),
-        "How much the graph draws and simulates. Auto starts at high and steps down while frames are slow.",
-    ),
-    row(
-        "transparency.enabled",
-        "See-through window",
-        RowKind::Toggle,
-        "Where the desktop supports it.",
-    ),
-    row(
-        "transparency.opacity",
-        "Window opacity",
-        RowKind::Decimal,
-        "0 to 1, used when see-through is on.",
-    ),
-    row(
-        ICONS_KEY,
-        "Agent icons",
-        RowKind::Choice(&ICON_STYLES),
-        "One style for every agent's icon. cli: the logo of the CLI tool. ai: the logo of the AI itself. Unset, each agent keeps its default. A theme file can still give one agent its own style (icons.AGENT).",
-    ),
-    row(
-        "terminal.font_size",
-        "Terminal font size",
-        RowKind::Decimal,
-        "4 to 72.",
-    ),
-    row(
-        "terminal.cursor_shape",
-        "Terminal cursor shape",
-        RowKind::Choice(&["beam", "block", "underline"]),
-        "Used while the program has not set its own.",
-    ),
-    Row {
-        key: "sizes.window_width",
-        label: "Window width",
-        kind: RowKind::Decimal,
-        restart: true,
-        help: "",
-        unit: "px",
-    },
-    Row {
-        key: "sizes.window_height",
-        label: "Window height",
-        kind: RowKind::Decimal,
-        restart: true,
-        help: "",
-        unit: "px",
-    },
-];
-
-/// The level choices a Performance page `level` row offers.
-pub const LEVELS: &[&str] = &["auto", "light", "medium", "high", "max"];
-
-/// The Performance page: `level` of hardware.toml, then the knobs pinned under `[custom]`.
-/// A row's key is the file's dotted path, so `custom.*` rows write into `[custom]`.
-pub const PERFORMANCE: &[Row] = &[
-    row(
-        "level",
-        "Level",
-        RowKind::Choice(LEVELS),
-        "auto bounds the pick between [auto] floor and ceiling; a level picks its preset. \
-         [custom] pins single knobs on top.",
-    ),
-    row(
-        "custom.graph.label_limit",
-        "Graph label limit",
-        RowKind::Whole,
-        "Labels drawn on the memory graph.",
-    ),
-    row(
-        "custom.graph.shadow_limit",
-        "Graph shadow limit",
-        RowKind::Whole,
-        "Edges that get a shadow on the memory graph.",
-    ),
-    row(
-        "custom.motion.animations",
-        "Animations",
-        RowKind::Toggle,
-        "Motion in the window.",
-    ),
-    row(
-        "custom.effects.shadows",
-        "Shadow style",
-        RowKind::Choice(&["flat", "soft", "full"]),
-        "",
-    ),
-    row(
-        "custom.live.poll_scale",
-        "Live poll scale",
-        RowKind::Decimal,
-        "Multiplier on the live poll intervals; lower polls more often.",
-    ),
-    row(
-        "custom.terminal.scrollback",
-        "Terminal scrollback",
-        RowKind::Whole,
-        "Lines kept per leader terminal.",
-    ),
-    row(
-        "custom.memory.body_cache",
-        "Memory body cache",
-        RowKind::Whole,
-        "Note bodies kept in memory.",
-    ),
-];
-
-/// The rows of `rows` a page shows: the default ones, and an advanced one (see
-/// [`settings::is_advanced`]) once `present` says the file has its key.
-fn shown_rows(rows: &[Row], file: &str, present: impl Fn(&str) -> bool) -> Vec<Row> {
+/// The rows of a TOML page, including advanced fields with a key in the file.
+fn shown_rows(rows: &[Row], file: Option<&TomlFile>) -> Vec<Row> {
     rows.iter()
         .copied()
-        .filter(|row| !settings::is_advanced(file, row.key) || present(row.key))
+        .filter(|row| row.shown(file.is_some_and(|file| file.get(row.key).is_some())))
         .collect()
 }
 
 /// The Appearance page's rows for the theme file being edited.
 pub fn appearance_rows(file: Option<&TomlFile>) -> Vec<Row> {
-    shown_rows(APPEARANCE, settings::THEME_FILE, |key| {
-        file.is_some_and(|file| file.get(key).is_some())
-    })
+    shown_rows(APPEARANCE, file)
 }
 
 /// The Performance page's rows for hardware.toml.
 pub fn performance_rows(file: Option<&TomlFile>) -> Vec<Row> {
-    shown_rows(PERFORMANCE, settings::HARDWARE_FILE, |key| {
-        file.is_some_and(|file| file.get(key).is_some())
-    })
+    shown_rows(PERFORMANCE, file)
 }
 
 /// The change a Reset link makes. A row that is not advanced loses its key ([`Change::Reset`]).
 /// An advanced row gets the value that applies while the key is absent, written explicitly, so the
 /// key stays in the file and the row stays on the page; `hardware_text` is hardware.toml, whose
 /// default is the level's own value.
-pub fn reset_change(
-    page: Page,
-    key: &str,
-    hardware_text: Option<&str>,
-) -> Result<Change, String> {
-    let file = match page {
-        Page::General => settings::FILE_NAME,
-        Page::Appearance => settings::THEME_FILE,
-        Page::Performance => settings::HARDWARE_FILE,
-        Page::Room | Page::Misc => return Ok(Change::Reset),
-    };
-    let Some(row) = find_row(page, key).filter(|row| settings::is_advanced(file, row.key)) else {
+pub fn reset_change(page: Page, key: &str, hardware_text: Option<&str>) -> Result<Change, String> {
+    let Some(row) = find_row(page, key).filter(|row| row.advanced) else {
         return Ok(Change::Reset);
     };
     advanced_default(page, row, hardware_text)
@@ -452,7 +215,10 @@ fn advanced_default(page: Page, row: Row, hardware_text: Option<&str>) -> Option
     let text = match page {
         Page::General => general_value(&Settings::default(), row.key),
         Page::Appearance => appearance_value(&Theme::default(), row.key),
-        _ => performance_value(&hardware::parse(&unpinned(hardware_text?, row.key)), row.key),
+        _ => performance_value(
+            &hardware::parse(&unpinned(hardware_text?, row.key)),
+            row.key,
+        ),
     };
     Value::parse(row.kind, &text).ok()
 }
@@ -753,6 +519,8 @@ pub fn room_row(field: &'static RoomField) -> Row {
         key: field.key,
         label: field.label,
         kind,
+        advanced: false,
+        default: "",
         restart: field.applies == Applies::Restart,
         help: field.help,
         unit: "",
@@ -988,163 +756,6 @@ impl MiscTab {
     }
 }
 
-const ASK_HELP: &str = "From this usage a leader's call waits up to 60 s for approval in this \
-    app. Unattended work is not started.";
-const CAP_HELP: &str = "Stop at this usage. No approval passes it.";
-
-const BUDGET_FIELDS: &[Row] = &[
-    row("five_hour_ask", "5 h ask", RowKind::Whole, ASK_HELP),
-    row("five_hour_cap", "5 h cap", RowKind::Whole, CAP_HELP),
-    row("weekly_ask", "Weekly ask", RowKind::Whole, ASK_HELP),
-    row("weekly_cap", "Weekly cap", RowKind::Whole, CAP_HELP),
-];
-
-const CALL_DEFAULT_FIELDS: &[Row] = &[
-    row(
-        "call_defaults.model",
-        "Default model",
-        RowKind::Text,
-        "Default model for this account in settings.json (empty: no default). Calling another model needs model_reason and approval.",
-    ),
-    row(
-        "call_defaults.effort",
-        "Default effort",
-        RowKind::Text,
-        "Default effort for this account in settings.json (empty: no default). Calling another effort needs model_reason and approval.",
-    ),
-];
-
-const ROUTING_FIELDS: &[Row] = &[
-    row(
-        "tiers",
-        "Tiers",
-        RowKind::List,
-        "Junior and senior routing tiers.",
-    ),
-    row(
-        "enabled",
-        "Enabled",
-        RowKind::Toggle,
-        "Include this agent in auto routing.",
-    ),
-    row(
-        "weight",
-        "Weight",
-        RowKind::Whole,
-        "Higher weights rank first.",
-    ),
-    row(
-        "sandbox",
-        "Sandbox",
-        RowKind::Choice(&["required", "best-effort", "off"]),
-        "",
-    ),
-    row(
-        "limits.five_hour",
-        "5 h routing cap",
-        RowKind::Whole,
-        "Usage percentage.",
-    ),
-    row(
-        "limits.weekly",
-        "Weekly routing cap",
-        RowKind::Whole,
-        "Usage percentage.",
-    ),
-    row(
-        "plan",
-        "Plan",
-        RowKind::Choice(&[
-            "auto",
-            "free",
-            "pro",
-            "pro+",
-            "max",
-            "business",
-            "enterprise",
-            "custom",
-        ]),
-        "",
-    ),
-    row(
-        "monthly_cap",
-        "Monthly cap",
-        RowKind::Decimal,
-        "Monthly AI credits.",
-    ),
-    row(
-        "pace_credits",
-        "Credit pace",
-        RowKind::Decimal,
-        "AI credits per day.",
-    ),
-    row(
-        "overage",
-        "Overage",
-        RowKind::Toggle,
-        "Continue counting usage past 100%.",
-    ),
-    row(
-        "backend",
-        "Backend",
-        RowKind::Choice(&["llamacpp", "lmstudio"]),
-        "",
-    ),
-    row(
-        "routes",
-        "Routes",
-        RowKind::List,
-        "Kinds of work sent to this agent.",
-    ),
-    row(
-        "models",
-        "Allowed models",
-        RowKind::Text,
-        "TOML list of model names.",
-    ),
-    row(
-        "args",
-        "Extra arguments",
-        RowKind::Text,
-        "TOML list of CLI arguments.",
-    ),
-    row("effort", "Effort", RowKind::Text, ""),
-    row("chairs", "Chairs", RowKind::Whole, ""),
-    row("role", "Role", RowKind::Text, ""),
-    row("default_role", "Default role", RowKind::Text, ""),
-    row("max_role", "Maximum role", RowKind::Text, ""),
-    row("lock_role", "Lock role", RowKind::Toggle, ""),
-    row("roles", "Allowed roles", RowKind::List, ""),
-    row(
-        "workspace",
-        "Workspace lock",
-        RowKind::Choice(&["exclusive", "shared"]),
-        "",
-    ),
-    row("timeout", "Idle timeout", RowKind::Text, ""),
-    row("hard_timeout", "Hard timeout", RowKind::Text, ""),
-    row(
-        "mode",
-        "Call mode",
-        RowKind::Choice(&["sync", "background", "auto"]),
-        "",
-    ),
-    row("session", "Session", RowKind::Text, ""),
-    row("max_context", "Maximum context", RowKind::Whole, ""),
-    row("on_max_context", "At maximum context", RowKind::Text, ""),
-    row(
-        "notes",
-        "Notes mode",
-        RowKind::Choice(&["pointer", "brief", "none"]),
-        "",
-    ),
-    row("reply_lines", "Reply lines", RowKind::Whole, ""),
-    row("icon", "Status line icon", RowKind::Text, ""),
-    row("label", "Label", RowKind::Text, ""),
-    row("adapter", "Adapter", RowKind::Text, ""),
-    row("config_dir", "Account directory", RowKind::Text, ""),
-];
-
 fn routing_fields(adapter: &str) -> impl Iterator<Item = Row> + '_ {
     ROUTING_FIELDS
         .iter()
@@ -1230,11 +841,7 @@ pub struct MiscRow {
     /// The models the account's plan offers, for the Default model row: the view draws a dropdown
     /// when this is not empty and the text field when it is.
     pub models: Vec<ModelChoice>,
-    /// An advanced row: it is on the page because its key is in the file, and it stays there.
-    /// Clearing it writes [`Self::default`] instead of removing the key.
-    pub advanced: bool,
-    /// What clearing an advanced row writes. `None`: no explicit value means the default, so the
-    /// key can only be removed by editing the file and clearing is refused.
+    /// The value Reset writes for an editable advanced row.
     pub default: Option<toml::Value>,
 }
 
@@ -1249,7 +856,6 @@ impl MiscRow {
             note: None,
             editable,
             models: Vec::new(),
-            advanced: false,
             default: None,
         }
     }
@@ -1333,37 +939,25 @@ impl MiscSource {
     }
 }
 
-/// The Debug tab's rows: one section, "Debug options". Every future debug switch is a row here
-/// and a field of `theme::DebugTheme`.
-const DEBUG_FIELDS: &[Row] = &[row(
-    "debug.fps_overlay",
-    "Show FPS overlay",
-    RowKind::Toggle,
-    "Draw timings in the bottom right corner. The app draws on demand, so 0 renders/s while idle is right. Also: ROOMIA_FPS=1 at start, Ctrl+Shift+F while using.",
-)];
-
 fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
     let file = settings::TomlFile::load(path)?;
-    let rows: Vec<MiscRow> = shown_rows(DEBUG_FIELDS, settings::THEME_FILE, |key| {
-        file.get(key).is_some()
-    })
-    .into_iter()
-    .map(|field| MiscRow {
-        advanced: settings::is_advanced(settings::THEME_FILE, field.key),
-        // Switching off writes false, and clearing writes false too: the key stays.
-        default: Some(toml::Value::Boolean(false)),
-        // Anything but a true boolean reads as off.
-        ..MiscRow::plain(
-            field,
-            field.key.to_owned(),
-            file.get(field.key)
-                .and_then(|item| item.as_bool())
-                .unwrap_or(false)
-                .to_string(),
-            true,
-        )
-    })
-    .collect();
+    let rows: Vec<MiscRow> = shown_rows(DEBUG_FIELDS, Some(&file))
+        .into_iter()
+        .map(|field| MiscRow {
+            // Switching off writes false, and clearing writes false too: the key stays.
+            default: Some(toml::Value::Boolean(false)),
+            // Anything but a true boolean reads as off.
+            ..MiscRow::plain(
+                field,
+                field.key.to_owned(),
+                file.get(field.key)
+                    .and_then(|item| item.as_bool())
+                    .unwrap_or(false)
+                    .to_string(),
+                true,
+            )
+        })
+        .collect();
     let note = rows.is_empty().then(|| {
         "No debug option is set. An option appears here once its key is in the theme file; \
          `roomia settings list --all` names them."
@@ -1552,15 +1146,8 @@ fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
     }
 }
 
-/// What clearing an advanced routing row writes: the value that applies while the key is absent
-/// (the adapter's ranking, the room's `[calls]` settings), so the key stays in routing.toml.
-/// `None` for a key whose absence has no value to write: `models` (an empty list is refused, and
-/// absent means any model) and a session set to one job.
-fn routing_default(
-    key: &str,
-    adapter: &str,
-    policy: Option<&RoomPolicy>,
-) -> Option<toml::Value> {
+/// Explicit defaults for the editable advanced routing rows.
+fn routing_default(key: &str, adapter: &str, policy: Option<&RoomPolicy>) -> Option<toml::Value> {
     let number = |value: u64| toml::Value::Integer(i64::try_from(value).unwrap_or(i64::MAX));
     // The adapter's built-in ranking, not the room's: the room's may be the very value to reset.
     let builtin = route::Settings::default();
@@ -1577,13 +1164,9 @@ fn routing_default(
             .ranking(adapter)
             .map(|(_, _, weight)| toml::Value::Integer(weight)),
         "args" => Some(toml::Value::Array(Vec::new())),
-        // No cap: the window's own ceiling.
-        "limits.five_hour" | "limits.weekly" => Some(toml::Value::Integer(100)),
-        "session" => match &policy?.sessions.continuation {
-            Continue::Latest(true) => Some("continue".into()),
-            Continue::Latest(false) => Some("fresh".into()),
-            Continue::Job(_) => None,
-        },
+        "models" => Some("any".into()),
+        "limits.five_hour" | "limits.weekly" => Some("none".into()),
+        "session" => Some("inherit".into()),
         "max_context" => Some(number(policy?.sessions.max_context)),
         "on_max_context" => Some(
             match policy?.sessions.on_max_context {
@@ -1683,15 +1266,15 @@ fn read_routing_with(
                         _ => String::new(),
                     };
                     // An advanced row is on the page once settings.json has its key.
-                    let advanced = settings::is_advanced(settings::FILE_NAME, &key);
-                    if advanced && value.is_empty() {
+                    let explicit = settings_file.as_ref().and_then(|file| file.explicit(&key));
+                    if !field.shown(explicit.is_some()) {
                         return None;
                     }
                     let account = (sub == "model").then(|| models_for(&name));
                     Some(MiscRow {
                         note: account.as_ref().and_then(|account| account.note()),
                         models: account.map(|account| account.models).unwrap_or_default(),
-                        advanced,
+                        default: field.advanced.then(|| "".into()),
                         ..MiscRow::plain(field, key, value, settings_file.is_some())
                     })
                 })
@@ -1713,8 +1296,7 @@ fn read_routing_with(
                                 None => fields.get(field.key),
                             });
                             // An advanced row is on the page once the agent's table has its key.
-                            let advanced = settings::is_advanced(settings::ROUTING_FILE, field.key);
-                            if advanced && raw.is_none() {
+                            if !field.shown(raw.is_some()) {
                                 return None;
                             }
                             let value = match (field.key, raw) {
@@ -1722,7 +1304,7 @@ fn read_routing_with(
                                 ("config_dir", _) => settings
                                     .config_dir(&name)
                                     .map_or_else(String::new, |dir| dir.display().to_string()),
-                                ("models" | "args", Some(raw)) => raw.to_string(),
+                                ("models" | "args", Some(raw)) if raw.is_array() => raw.to_string(),
                                 ("monthly_cap" | "pace_credits", Some(raw)) => raw.to_string(),
                                 (_, Some(raw)) => room_value(Some(raw)),
                                 ("tiers", None) => settings.ranking(&name).map_or_else(
@@ -1746,8 +1328,8 @@ fn read_routing_with(
                             };
                             Some(MiscRow {
                                 marker,
-                                advanced,
-                                default: advanced
+                                default: field
+                                    .advanced
                                     .then(|| {
                                         routing_default(
                                             field.key,
@@ -1796,6 +1378,10 @@ impl MiscAction {
         let text = text.trim();
         let value = match (tab, row.key, text.is_empty()) {
             (_, _, true) if row.kind != RowKind::List => None,
+            (MiscTab::Routing, "models", _) if text == "any" => Some(text.into()),
+            (MiscTab::Routing, "limits.five_hour" | "limits.weekly", _) if text == "none" => {
+                Some(text.into())
+            }
             (MiscTab::Routing, "args" | "models", _) => {
                 let value = leader::value_from_text(text);
                 ensure!(
@@ -1829,7 +1415,7 @@ impl MiscAction {
                 .groups
                 .iter()
                 .flat_map(|group| &group.rows)
-                .find(|row| row.key == self.key && row.advanced)
+                .find(|row| row.key == self.key && row.field.advanced)
         {
             let value = row.default.clone().with_context(|| {
                 format!(
@@ -2137,7 +1723,7 @@ mod tests {
             .flat_map(|group| &group.rows)
             .find(|row| row.key == "call_defaults.agy.effort")
             .unwrap();
-        assert!(effort.models.is_empty() && effort.advanced);
+        assert!(effort.models.is_empty() && effort.field.advanced);
         Ok(())
     }
 
@@ -2433,28 +2019,16 @@ mod tests {
     fn the_default_pages_list_no_advanced_row() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let general = general_rows(None);
-        assert!(
-            general
-                .iter()
-                .all(|row| !settings::is_advanced(settings::FILE_NAME, row.key))
-        );
+        assert!(general.iter().all(|row| !row.advanced));
         // A settings.json that does not name an advanced key shows none either.
         let path = dir.path().join("settings.json");
         std::fs::write(&path, r#"{"startup": {"tab": "jobs"}}"#)?;
         let file = SettingsFile::load(&path)?;
         assert_eq!(keys(&general_rows(Some(&file))), keys(&general));
         let appearance = appearance_rows(None);
-        assert!(
-            appearance
-                .iter()
-                .all(|row| !settings::is_advanced(settings::THEME_FILE, row.key))
-        );
+        assert!(appearance.iter().all(|row| !row.advanced));
         let performance = performance_rows(None);
-        assert!(
-            performance
-                .iter()
-                .all(|row| !settings::is_advanced(settings::HARDWARE_FILE, row.key))
-        );
+        assert!(performance.iter().all(|row| !row.advanced));
         assert_eq!(
             keys(&performance),
             [
@@ -2468,7 +2042,7 @@ mod tests {
         standard_room(dir.path())?;
         let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
         for row in page.groups.iter().flat_map(|group| &group.rows) {
-            assert!(!row.advanced, "{} is advanced and shown", row.key);
+            assert!(!row.field.advanced, "{} is advanced and shown", row.key);
         }
         for key in ["tiers", "weight", "limits.five_hour", "args", "models"] {
             assert!(
@@ -2507,6 +2081,9 @@ mod tests {
         // The row is a normal one: its value is the file's.
         let settings = file.settings();
         assert_eq!(general_value(settings, "poll.room_ms"), "1500");
+        std::fs::write(&path, r#"{"roomia_binary": ""}"#)?;
+        let file = SettingsFile::load(&path)?;
+        assert!(!keys(&general_rows(Some(&file))).contains(&"poll.room_ms"));
 
         let theme = dir.path().join("theme.toml");
         std::fs::write(&theme, "[graph]\nlens = 0.3\n[layout]\ntop_cards = []\n")?;
@@ -2532,14 +2109,14 @@ mod tests {
         action.run(&page, false)?;
         let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
         let row = routing_row(&page, "routing.codex.weight").unwrap();
-        assert!(row.advanced && row.editable);
+        assert!(row.field.advanced && row.editable);
         assert_eq!(row.value, "13");
         assert!(routing_row(&page, "routing.claude.weight").is_none());
         // settings.json: an effort for an account shows its effort row.
         std::fs::write(&path, r#"{"call_defaults": {"codex": {"effort": "high"}}}"#)?;
         let page = read_routing_with(Some(dir.path()), Some(&path), &[], &no_models)?;
         let row = routing_row(&page, "call_defaults.codex.effort").unwrap();
-        assert!(row.advanced);
+        assert!(row.field.advanced);
         assert_eq!(row.value, "high");
         assert!(routing_row(&page, "call_defaults.claude.effort").is_none());
         Ok(())
@@ -2569,8 +2146,13 @@ mod tests {
         let Ok(MiscData::Editable(page)) = source.read().data else {
             panic!("the debug tab did not read");
         };
-        MiscAction::from_text(MiscTab::Debug, "debug.fps_overlay", DEBUG_FIELDS[0], "false")?
-            .run(&page, false)?;
+        MiscAction::from_text(
+            MiscTab::Debug,
+            "debug.fps_overlay",
+            DEBUG_FIELDS[0],
+            "false",
+        )?
+        .run(&page, false)?;
         let text = std::fs::read_to_string(&theme)?;
         assert!(text.contains("fps_overlay = false"), "{text}");
         let Ok(MiscData::Editable(page)) = source.read().data else {
@@ -2590,7 +2172,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         // General.
         let path = dir.path().join("settings.json");
-        std::fs::write(&path, r#"{"poll": {"room_ms": 1500}, "posture": {"conserve": "x"}}"#)?;
+        std::fs::write(
+            &path,
+            r#"{"poll": {"room_ms": 1500}, "posture": {"conserve": "x"}}"#,
+        )?;
         for (key, expected) in [
             ("poll.room_ms", serde_json::json!(1000)),
             ("posture.conserve", serde_json::json!("")),
@@ -2619,7 +2204,10 @@ mod tests {
         let mut file = TomlFile::load(&theme)?;
         file.set("graph.lens", value.to_toml(), theme_check)?;
         let file = TomlFile::load(&theme)?;
-        assert_eq!(appearance_value(&Theme::parse(file.text()).unwrap(), "graph.lens"), "0.6");
+        assert_eq!(
+            appearance_value(&Theme::parse(file.text()).unwrap(), "graph.lens"),
+            "0.6"
+        );
         assert!(keys(&appearance_rows(Some(&file))).contains(&"graph.lens"));
         assert_eq!(
             reset_change(Page::Appearance, "layout.tabs", None),
@@ -2663,11 +2251,14 @@ mod tests {
         set("routing.codex.args", vec!["--search".to_owned()].into())?;
         set("routing.codex.limits.weekly", toml::Value::Integer(40))?;
         set("routing.codex.models", vec!["gpt".to_owned()].into())?;
+        set("routing.codex.session", "fresh".into())?;
         let default_weight = route::Settings::default().ranking("codex").unwrap().2;
         for (key, expected) in [
             ("weight", toml::Value::Integer(default_weight)),
             ("args", toml::Value::Array(Vec::new())),
-            ("limits.weekly", toml::Value::Integer(100)),
+            ("limits.weekly", "none".into()),
+            ("models", "any".into()),
+            ("session", "inherit".into()),
         ] {
             let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
             let key = format!("routing.codex.{key}");
@@ -2686,31 +2277,44 @@ mod tests {
                 .try_fold(table.get("codex").unwrap(), |value, part| value.get(part));
             assert_eq!(value, Some(&expected), "{key}");
         }
-        // `models` has no explicit default: clearing is refused and the key stays.
-        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
-        let row = routing_row(&page, "routing.codex.models").unwrap();
-        let clear = MiscAction::from_text(MiscTab::Routing, &row.key, row.field, "")?;
-        let error = clear.run(&page, false).unwrap_err();
-        assert!(format!("{error:#}").contains("edit the file"), "{error:#}");
-        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
-        assert!(routing_row(&page, "routing.codex.models").is_some());
-        // An account default effort cannot be written empty either.
+        let routing = route::Settings::load(dir.path())?;
+        assert!(routing.models("codex").is_none());
+        let policy = RoomPolicy::load(dir.path())?;
+        assert_eq!(
+            routing.call_sessions("codex", &policy).continuation,
+            policy.sessions.continuation
+        );
+        let budgets = Budgets::default();
+        assert!(
+            routing
+                .account_limits(dir.path(), "codex", "codex", None, &budgets)
+                .for_period(Period::Weekly)
+                .is_none()
+        );
+
         let settings_path = dir.path().join("effort.json");
-        std::fs::write(&settings_path, r#"{"call_defaults": {"codex": {"effort": "high"}}}"#)?;
+        std::fs::write(
+            &settings_path,
+            r#"{"call_defaults": {"codex": {"effort": "high"}}}"#,
+        )?;
         let page = read_routing_with(Some(dir.path()), Some(&settings_path), &[], &no_models)?;
         let row = routing_row(&page, "call_defaults.codex.effort").unwrap();
         let clear = MiscAction::from_text(MiscTab::Routing, &row.key, row.field, "")?;
-        assert!(clear.run(&page, false).is_err());
+        clear.run(&page, false)?;
         let saved = SettingsFile::load(&settings_path)?;
+        assert_eq!(saved.settings().call_defaults["codex"].effort, None);
         assert_eq!(
-            saved.settings().call_defaults["codex"].effort.as_deref(),
-            Some("high")
+            saved.explicit(&row.key).and_then(serde_json::Value::as_str),
+            Some("")
         );
+        let page = read_routing_with(Some(dir.path()), Some(&settings_path), &[], &no_models)?;
+        assert!(routing_row(&page, "call_defaults.codex.effort").is_some());
         Ok(())
     }
 
     #[test]
-    fn the_agent_icons_row_sets_every_agent_and_per_agent_styles_stay_possible() -> anyhow::Result<()> {
+    fn the_agent_icons_row_sets_every_agent_and_per_agent_styles_stay_possible()
+    -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let theme = dir.path().join("theme.toml");
         std::fs::write(&theme, "# mine\n[icons]\nkimi = \"cli\"\n")?;
@@ -2760,35 +2364,17 @@ mod tests {
         std::fs::write(
             &path,
             "level = \"medium\"\n[custom]\ngraph.label_limit = 42\ngraph.shadow_limit = 10\n\
-             live.poll_scale = 1.25\nmemory.body_cache = 50\nlegacy.removed = 3\n",
+             live.poll_scale = 1.25\nmemory.body_cache = 50\ngraph.curved_edge_limit = 7\n",
         )?;
         let config = hardware::load(&path);
         assert_eq!(config.level, hardware::HardwareLevel::Medium);
         assert_eq!(config.knobs.graph_label_limit, 42);
         assert_eq!(config.knobs.memory_body_cache, 50);
-        // The removed key is a warning, never an error, and the page still opens.
-        assert!(
-            config.warnings.iter().all(|warning| warning.contains("legacy")),
-            "{:?}",
-            config.warnings
-        );
+        assert_eq!(config.knobs.graph_curved_edge_limit, 7);
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
         let file = TomlFile::load(&path)?;
         assert_eq!(performance_rows(Some(&file)).len(), 8);
         Ok(())
-    }
-
-    #[test]
-    fn every_advanced_key_core_lists_has_a_row_here() {
-        for entry in settings::OTHER_ADVANCED {
-            let rows: Vec<&Row> = match entry.file {
-                settings::THEME_FILE => APPEARANCE.iter().chain(DEBUG_FIELDS).collect(),
-                settings::HARDWARE_FILE => PERFORMANCE.iter().collect(),
-                settings::ROUTING_FILE => ROUTING_FIELDS.iter().collect(),
-                _ => CALL_DEFAULT_FIELDS.iter().collect(),
-            };
-            let key = entry.key.replace("ACCOUNT.", "");
-            assert!(rows.iter().any(|row| row.key == key), "{key}");
-        }
     }
 
     #[test]
@@ -2803,10 +2389,18 @@ mod tests {
         // Performance: 8 before, 4 now.
         assert_eq!(PERFORMANCE.len(), 8);
         assert_eq!(performance_rows(None).len(), 4);
-        // Routing, for a Claude or Codex agent: its two call-default rows and 29 routing rows
-        // before; the model row and 17 routing rows now.
         standard_room(dir.path())?;
+        let room = RoomPage::read(dir.path(), false).map_err(|error| anyhow!(error))?;
         let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        let before: usize = page
+            .groups
+            .iter()
+            .map(|group| CALL_DEFAULT_FIELDS.len() + routing_fields(&group.name).count())
+            .sum();
+        let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
+        assert_eq!(room.rows.len(), 50);
+        assert_eq!((before, after), (242, 149));
+        // Claude and Codex each previously had 29 routing rows and two call-default rows.
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
             assert_eq!(2 + routing_fields(name).count(), 31);
@@ -3040,7 +2634,7 @@ mod tests {
     #[test]
     fn the_performance_page_lists_level_and_the_custom_knobs() {
         let level = find_row(Page::Performance, "level").unwrap();
-        assert_eq!(level.kind, RowKind::Choice(LEVELS));
+        assert_eq!(level.kind, RowKind::Choice(settings::LEVELS));
         let keys: Vec<&str> = PERFORMANCE.iter().map(|row| row.key).collect();
         for key in [
             "custom.graph.label_limit",

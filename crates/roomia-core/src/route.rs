@@ -610,11 +610,15 @@ impl Settings {
                             .any(|period| period.key() == key && period.supported(&adapter)),
                         "unknown limits.{key} window for {adapter}"
                     );
+                    // An explicit default keeps the Settings row without imposing a routing cap.
+                    if value.as_str() == Some("none") {
+                        continue;
+                    }
                     let percent = value
                         .as_integer()
                         .filter(|value| (0..=100).contains(value))
                         .with_context(|| {
-                            format!("limits.{key} must be an integer from 0 to 100")
+                            format!("limits.{key} must be an integer from 0 to 100 or \"none\"")
                         })?;
                     strength.limits.insert(key, percent as u8);
                 }
@@ -625,6 +629,9 @@ impl Settings {
                 }
                 if adapter == "copilot" {
                     strength.copilot = CopilotSettings::take(&mut table)?;
+                }
+                if table.get("session").and_then(toml::Value::as_str) == Some("inherit") {
+                    table.remove("session");
                 }
                 strength.calls = Overrides::take(&mut table)?;
                 strength.icon = field::<String>(&mut table, "icon")?;
@@ -639,7 +646,11 @@ impl Settings {
                 // Legacy `routing.<agent>.model` was replaced by per-account `call_defaults` in
                 // settings.json; ignore it so old routing.toml files still load without error.
                 let _ = table.remove("model");
-                strength.models = field::<Vec<String>>(&mut table, "models")?;
+                if table.get("models").and_then(toml::Value::as_str) != Some("any") {
+                    strength.models = field::<Vec<String>>(&mut table, "models")?;
+                } else {
+                    table.remove("models");
+                }
                 if let Some(models) = &mut strength.models {
                     ensure!(
                         !models.is_empty()

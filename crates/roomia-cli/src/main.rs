@@ -482,9 +482,9 @@ enum RoomsAction {
 
 #[derive(Subcommand)]
 enum SettingsAction {
-    /// List the settings.json settings the window shows by default. With --all, also the
-    /// advanced settings of every file, marked, with the default and a one-line description. An
-    /// advanced setting appears in the window once its key is in its file.
+    /// List Settings window keys with their defaults and descriptions.
+    ///
+    /// Use --all to include advanced keys. Routing keys are relative to each agent's table.
     List {
         /// Include the advanced settings.
         #[arg(long)]
@@ -1187,7 +1187,7 @@ fn print_settings(out: &mut impl io::Write, all: bool) -> Result<()> {
     if !all {
         writeln!(
             out,
-            "\nAdvanced settings are left out; `roomia settings list --all` shows them."
+            "\nRun `roomia settings list --all` to include advanced settings."
         )?;
     }
     Ok(())

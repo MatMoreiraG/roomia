@@ -303,6 +303,10 @@ roomia-app --check FILE      # exit 0 when the theme loads, 1 when not
 
 When a theme file is wrong, the active theme stays on reload, and at startup the app falls back to `theme.toml` or the built-in Tokyo Night Storm. A profile that fails is never applied silently: `roomia init` refuses and points at `roomia profile check`. `roomia-app --theme FILE` wins over the choice in Settings > Appearance.
 
+### Advanced settings
+
+Settings shows a small set of rows by default. To see every Settings key with its default and a short description, run `roomia settings list --all`. The listing marks advanced keys and shows which file to edit. Add a key to `settings.json`, `hardware.toml`, the selected theme file, or the room’s `routing.toml` as listed, and its row appears in Settings. Turning a switch off saves `false`. Reset on an advanced row saves its default explicitly, keeping the row visible.
+
 ## Safety
 
 The leader and the user are not restricted. Everything below applies to agents roomia calls.

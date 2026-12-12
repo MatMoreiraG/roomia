@@ -127,18 +127,86 @@ fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
     let all = fixture.roomia(&["settings", "list", "--all"])?;
     assert!(all.status.success(), "{}", stderr(&all));
     let all = stdout(&all);
-    let line = |key: &str| all.lines().find(|line| line.trim_start().starts_with(key));
+    let line = |key: &str| {
+        all.lines()
+            .find(|line| line.split_whitespace().next() == Some(key))
+    };
     let room = line("poll.room_ms").expect("poll.room_ms is listed");
-    assert!(room.contains("[advanced]") && room.contains("default: 1000"), "{room}");
-    assert!(room.len() > "poll.room_ms  [advanced]  default: 1000".len(), "{room}");
-    assert!(!line("startup.tab").unwrap().contains("[advanced]"));
-    for key in ["debug.fps_overlay", "custom.graph.lens", "tiers", "limits.weekly"] {
-        // Keys of the other files are listed under their file's name.
-        if key != "custom.graph.lens" {
-            assert!(line(key).is_some_and(|row| row.contains("[advanced]")), "{key}");
-        }
+    let help = room
+        .trim()
+        .strip_prefix("poll.room_ms  [advanced]  default: 1000  ")
+        .expect("poll.room_ms is marked with its default");
+    assert!(!help.is_empty());
+    for key in [
+        "startup.tab",
+        "layout.tabs",
+        "level",
+        "enabled",
+        "call_defaults.ACCOUNT.model",
+    ] {
+        assert!(!line(key).expect(key).contains("[advanced]"), "{key}");
     }
-    assert!(all.contains("hardware.toml") && all.contains("routing.toml"), "{all}");
+    for key in [
+        "poll.registry_ms",
+        "poll.room_ms",
+        "poll.files_ms",
+        "poll.jobs_ms",
+        "poll.memory_ms",
+        "poll.activity_ms",
+        "switch.timeout_s",
+        "quota.refresh_timeout_s",
+        "quota.error_visible_s",
+        "jobs.cancel_error_visible_s",
+        "jobs.cancel_timeout_s",
+        "jobs.reply_preview_kib",
+        "jobs.progress_bytes",
+        "close.cancel_wait_s",
+        "leader.end_grace_ms",
+        "terminal.quit_grace_ms",
+        "posture.stale_minutes",
+        "posture.remind_minutes",
+        "posture.conserve",
+        "posture.balanced",
+        "posture.spend",
+        "posture.unknown",
+        "statusline.keep_prompts",
+        "roomia_binary",
+        "layout.top_cards",
+        "graph.lens",
+        "debug.fps_overlay",
+        "custom.graph.label_limit",
+        "custom.graph.shadow_limit",
+        "custom.memory.body_cache",
+        "custom.live.poll_scale",
+        "tiers",
+        "weight",
+        "models",
+        "args",
+        "session",
+        "max_context",
+        "on_max_context",
+        "reply_lines",
+        "adapter",
+        "config_dir",
+        "call_defaults.ACCOUNT.effort",
+        "limits.five_hour",
+        "limits.weekly",
+    ] {
+        assert!(
+            line(key).is_some_and(|row| row.contains("[advanced]")),
+            "{key}"
+        );
+    }
+    for file in [
+        "settings.json",
+        "theme.toml",
+        "hardware.toml",
+        "routing.toml",
+        "budgets.toml",
+        "room.toml",
+    ] {
+        assert!(all.lines().any(|line| line == file), "{file}");
+    }
     Ok(())
 }
 
