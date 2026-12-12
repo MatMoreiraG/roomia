@@ -173,19 +173,23 @@ impl RoomiaApp {
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.text))
                         .child(div().flex_1().child(text))
-                        .child(button(&theme, "memory-obsidian-copy", "Copy path", false).on_click(
-                            cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    copy.clone(),
-                                ))
-                            }),
-                        ))
-                        .child(button(&theme, "memory-obsidian-close", "Close", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.memory.obsidian_help = None;
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            button(&theme, "memory-obsidian-copy", "Copy path", false).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy.clone(),
+                                    ))
+                                }),
+                            ),
+                        )
+                        .child(
+                            button(&theme, "memory-obsidian-close", "Close", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.memory.obsidian_help = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 )
             })
             .when_some(message, |el, (text, color)| {
@@ -220,10 +224,7 @@ impl RoomiaApp {
                 // already knows the vault, otherwise "Vault not found" would show.
                 if obsidian_status(&vault) == ObsidianVault::Known {
                     this.memory.obsidian_help = None;
-                    cx.open_url(&format!(
-                        "obsidian://open?path={}",
-                        encode_uri_path(&vault)
-                    ));
+                    cx.open_url(&format!("obsidian://open?path={}", encode_uri_path(&vault)));
                 } else {
                     this.memory.obsidian_help = Some(vault);
                 }
