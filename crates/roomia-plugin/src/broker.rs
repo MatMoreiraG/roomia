@@ -17,12 +17,17 @@ use roomia_plugin_log::{Decision, Entry, Kind, Options, Plugin, Writer, sha256_h
 
 use crate::{
     grants::{self, Grants},
+    install::{self, Paths},
     manifest::{self, Manifest},
+    room_status, secrets,
+    settings::{self, Settings},
+    storage::{self, Storage},
 };
 use frames::{
     Activity, Call, Capability, Event, HostError, Import, ImportValue, Limits, Load, Request,
     Response, Value, read_frame, write_frame,
 };
+use roomia_core::room::Room;
 
 const CAPABILITIES: [Capability; 3] = [Capability::Settings, Capability::Timer, Capability::Net];
 const REVOKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -34,37 +39,24 @@ pub fn default_log_dir() -> Option<PathBuf> {
 /// Select the newest installed version. The directory and manifest must name the same version.
 pub fn installed(plugins: &Path, id: &str) -> Result<(PathBuf, Manifest)> {
     manifest::valid_id(id).map_err(|err| anyhow::anyhow!("invalid plugin ID {id:?}: {err}"))?;
+    let _lock = install::read_lock(plugins)?;
     let root = plugins.join(id);
-    let mut versions = Vec::new();
-    for entry in fs::read_dir(&root).with_context(|| format!("reading {}", root.display()))? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir()
-            && let Some(version) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<semver::Version>().ok())
-        {
-            versions.push((version, entry.path()));
-        }
-    }
-    let (version, dir) = versions
+    ensure!(
+        fs::symlink_metadata(&root)?.is_dir(),
+        "invalid installed plugin directory"
+    );
+    let version = install::installed_versions(&root)?
         .into_iter()
         .max()
         .with_context(|| format!("no installed version of {id}"))?;
-    let manifest = Manifest::read(&dir.join(manifest::FILE_NAME)).map_err(|problems| {
-        anyhow::anyhow!(
-            problems
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    })?;
+    let dir = root.join(version.to_string());
+    let manifest = install::read_manifest(&dir)?;
     ensure!(
         manifest.id == id && manifest.version == version.to_string(),
         "manifest ID/version does not match {}",
         dir.display()
     );
+    install::read_pin(&dir, &manifest)?;
     Ok((dir, manifest))
 }
 
@@ -119,46 +111,170 @@ impl Snapshot {
     }
 }
 
-struct Broker {
+/// Common imports supported by the broker. The host wire protocol currently carries settings.
+pub enum CommonCall {
+    SettingsGet(String),
+    SettingsKeys,
+    StorageGet(String),
+    StorageSet(String, Vec<u8>),
+    StorageDelete(String),
+    StorageList(String),
+    SecretGet(String),
+    Room,
+    Jobs(u16),
+    Quotas,
+}
+
+impl CommonCall {
+    fn permission(&self) -> &'static str {
+        match self {
+            Self::SettingsGet(_) | Self::SettingsKeys => "settings",
+            Self::StorageGet(_)
+            | Self::StorageSet(..)
+            | Self::StorageDelete(_)
+            | Self::StorageList(_) => "storage",
+            Self::SecretGet(_) => "secrets",
+            Self::Room | Self::Jobs(_) | Self::Quotas => "room-status",
+        }
+    }
+}
+
+pub enum CommonValue {
+    Unit,
+    Setting(Option<Value>),
+    Keys(Vec<String>),
+    Bytes(Option<Vec<u8>>),
+    Secret(secrets::Secret),
+    Room(room_status::Room),
+    Jobs(Vec<room_status::Job>),
+    Quotas(Vec<room_status::Quota>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommonError {
+    Denied,
+    Invalid(&'static str),
+    Limit(&'static str),
+    Unavailable,
+    Failed(&'static str),
+}
+
+impl From<storage::Error> for CommonError {
+    fn from(error: storage::Error) -> Self {
+        match error {
+            storage::Error::Invalid(message) => Self::Invalid(message),
+            storage::Error::Limit(message) => Self::Limit(message),
+            storage::Error::Io(_) => Self::Failed("plugin storage operation failed"),
+        }
+    }
+}
+
+pub struct CommonCapabilities {
     grants: Snapshot,
     manifest: Manifest,
-    settings: BTreeMap<String, Value>,
+    settings: Settings,
+    storage: PathBuf,
+    room: Option<Room>,
+}
+
+impl CommonCapabilities {
+    pub fn open(paths: &Paths, manifest: Manifest, room: Option<Room>) -> Result<Self> {
+        let grants = Snapshot::read(paths.grants())?;
+        let mut settings = Settings::new(
+            settings::file_path(&paths.config, &manifest),
+            settings::defaults(&manifest)?,
+        );
+        if let Err(error) = settings.refresh() {
+            eprintln!("{error:#}");
+        }
+        Ok(Self {
+            grants,
+            manifest,
+            settings,
+            storage: paths.storage.clone(),
+            room,
+        })
+    }
+
+    pub fn refresh_settings(&mut self) -> Result<bool> {
+        self.settings.refresh()
+    }
+
+    fn has_grant(&self, permission: &str) -> bool {
+        self.grants
+            .grants
+            .is_granted(&self.manifest, permission, Utc::now())
+    }
+
+    pub fn import(&mut self, call: CommonCall) -> std::result::Result<CommonValue, CommonError> {
+        if self.grants.refresh().is_err() || !self.has_grant(call.permission()) {
+            return Err(CommonError::Denied);
+        }
+        let store = || Storage::new(&self.storage, &self.manifest.id);
+        let room = |limit| {
+            room_status::Snapshot::read(self.room.as_ref().ok_or(CommonError::Unavailable)?, limit)
+                .map_err(|_| CommonError::Failed("could not read the room status"))
+        };
+        Ok(match call {
+            CommonCall::SettingsGet(key) => CommonValue::Setting(self.setting(&key)),
+            CommonCall::SettingsKeys => CommonValue::Keys(self.setting_keys()),
+            CommonCall::StorageGet(key) => CommonValue::Bytes(store()?.get(&key)?),
+            CommonCall::StorageSet(key, bytes) => {
+                store()?.set(&key, &bytes)?;
+                CommonValue::Unit
+            }
+            CommonCall::StorageDelete(key) => {
+                store()?.delete(&key)?;
+                CommonValue::Unit
+            }
+            CommonCall::StorageList(prefix) => CommonValue::Keys(store()?.list(&prefix)?),
+            CommonCall::SecretGet(name) => {
+                let entry = secrets::Entry::new(&self.manifest, &name)
+                    .map_err(|_| CommonError::Invalid("secret name is not declared"))?;
+                CommonValue::Secret(entry.get().map_err(|_| {
+                    CommonError::Failed("secret is missing or the keyring is unavailable")
+                })?)
+            }
+            CommonCall::Room => CommonValue::Room(room(0)?.room),
+            CommonCall::Jobs(limit) => CommonValue::Jobs(room(limit)?.jobs),
+            CommonCall::Quotas => CommonValue::Quotas(room(0)?.quotas),
+        })
+    }
+
+    fn setting(&self, key: &str) -> Option<Value> {
+        self.settings.values.get(key).cloned()
+    }
+
+    fn setting_keys(&self) -> Vec<String> {
+        self.settings.values.keys().cloned().collect()
+    }
+}
+
+struct Broker {
+    common: CommonCapabilities,
+    settings_error: Option<String>,
     log: Writer,
 }
 
 impl Broker {
     fn effective(&mut self) -> Result<BTreeSet<Capability>> {
-        self.grants.refresh()?;
-        let now = Utc::now();
+        self.common.grants.refresh()?;
         Ok(CAPABILITIES
             .into_iter()
-            .filter(|capability| {
-                self.grants
-                    .grants
-                    .is_granted(&self.manifest, capability.permission(), now)
-            })
+            .filter(|capability| self.common.has_grant(capability.permission()))
             .collect())
     }
 
     fn import(&mut self, call: Import, output: &mut impl Write) -> Result<()> {
         let capability = call.capability();
-        let grants = self.grants.refresh();
-        let result = if grants.is_err()
-            || !self
-                .grants
-                .grants
-                .is_granted(&self.manifest, capability.permission(), Utc::now())
-        {
+        let grants = self.common.grants.refresh();
+        let result = if grants.is_err() || !self.common.has_grant(capability.permission()) {
             self.refuse(&call, Decision::Denied, "denied")?;
             Err(HostError::Denied(capability))
         } else {
             match call {
-                Import::SettingsGet(key) => {
-                    Ok(ImportValue::Setting(self.settings.get(&key).cloned()))
-                }
-                Import::SettingsKeys => {
-                    Ok(ImportValue::Keys(self.settings.keys().cloned().collect()))
-                }
+                Import::SettingsGet(key) => Ok(ImportValue::Setting(self.common.setting(&key))),
+                Import::SettingsKeys => Ok(ImportValue::Keys(self.common.setting_keys())),
                 Import::TimerSetInterval | Import::TimerClear => Ok(ImportValue::Unit),
                 Import::NetFetch => {
                     self.refuse(&call, Decision::Unavailable, "unavailable")?;
@@ -168,6 +284,23 @@ impl Broker {
         };
         write_frame(output, &Request::ImportResult(result))?;
         grants
+    }
+
+    fn refresh_settings(&mut self) -> bool {
+        match self.common.refresh_settings() {
+            Ok(changed) => {
+                self.settings_error = None;
+                changed
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                if self.settings_error.as_ref() != Some(&error) {
+                    eprintln!("{error}");
+                    self.settings_error = Some(error);
+                }
+                false
+            }
+        }
     }
 
     fn refuse(&mut self, call: &Import, decision: Decision, result: &str) -> Result<()> {
@@ -213,16 +346,16 @@ impl Broker {
         let mut effective = self.effective()?;
         let declared = CAPABILITIES
             .into_iter()
-            .filter(|capability| grants::declared(&self.manifest, capability.permission()))
+            .filter(|capability| grants::declared(&self.common.manifest, capability.permission()))
             .collect();
         let load = Load {
             component_path,
-            plugin_id: self.manifest.id.clone(),
-            api: self.manifest.api.clone(),
+            plugin_id: self.common.manifest.id.clone(),
+            api: self.common.manifest.api.clone(),
             limits: Limits {
-                memory_mib: self.manifest.limits.memory_mib,
-                call_ms: self.manifest.limits.call_ms,
-                fuel_per_call: self.manifest.limits.call_ms * 100_000,
+                memory_mib: self.common.manifest.limits.memory_mib,
+                call_ms: self.common.manifest.limits.call_ms,
+                fuel_per_call: self.common.manifest.limits.call_ms * 100_000,
             },
             declared,
             granted: BTreeSet::new(),
@@ -233,7 +366,7 @@ impl Broker {
         let mut timers = BTreeMap::new();
         loop {
             for log in activity.logs.drain(..) {
-                eprintln!("[{}] {:?}", self.manifest.id, log.message);
+                eprintln!("[{}] {:?}", self.common.manifest.id, log.message);
             }
             let current = self.effective()?;
             if let Some(revoked) = effective.difference(&current).next().copied() {
@@ -246,6 +379,14 @@ impl Broker {
                 continue;
             }
             effective = current;
+            if effective.contains(&Capability::Settings) && self.refresh_settings() {
+                activity = self.exchange(
+                    input,
+                    output,
+                    Request::Call(Call::OnEvent(Event::SettingsChanged)),
+                )?;
+                continue;
+            }
             if !effective.contains(&Capability::Timer) {
                 break;
             }
@@ -289,6 +430,10 @@ pub fn run(
 ) -> Result<()> {
     roomia_plugin_log::check_id(&manifest.id)?;
     let path = verified_component(dir, &manifest)?;
+    let config = grants_path.parent().unwrap_or(Path::new("."));
+    let mut defaults = settings::defaults(&manifest)?;
+    defaults.extend(settings);
+    let settings = Settings::new(settings::file_path(config, &manifest), defaults);
     let grants = Snapshot::read(grants_path)?;
     fs::create_dir_all(log_dir)?;
     let lock = OpenOptions::new()
@@ -313,11 +458,17 @@ pub fn run(
         Options::default(),
     )?;
     let mut broker = Broker {
-        grants,
-        manifest,
-        settings,
+        common: CommonCapabilities {
+            grants,
+            manifest,
+            settings,
+            storage: Paths::user()?.storage,
+            room: None,
+        },
+        settings_error: None,
         log,
     };
+    broker.refresh_settings();
     let child = Command::new(host)
         .env_clear()
         .stdin(Stdio::piped())
@@ -378,9 +529,17 @@ mod tests {
         )
         .unwrap();
         Broker {
-            grants: Snapshot::read(path).unwrap(),
-            manifest,
-            settings: BTreeMap::from([("name".into(), Value::Str("private-value".into()))]),
+            common: CommonCapabilities {
+                grants: Snapshot::read(path).unwrap(),
+                manifest,
+                settings: Settings::new(
+                    dir.join("hello.toml"),
+                    BTreeMap::from([("name".into(), Value::Str("private-value".into()))]),
+                ),
+                storage: dir.join("plugin-data"),
+                room: None,
+            },
+            settings_error: None,
             log,
         }
     }
@@ -495,5 +654,79 @@ mod tests {
                 .to_string()
                 .contains("SHA-256 mismatch")
         );
+    }
+
+    #[test]
+    fn common_capabilities_check_live_grants_before_effects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&dir.path().join("data"), &dir.path().join("config"));
+        let text = MANIFEST.replace(
+            "common = [\"settings\", \"timer\"]",
+            "common = [\"settings\", \"storage\", \"room-status\", \"secrets\"]",
+        );
+        let manifest = Manifest::parse(
+            Path::new("manifest.toml"),
+            &format!("{text}\n[secrets.names]\ntoken = 'Token'\n[settings]\nsize = 2\n"),
+        )
+        .unwrap();
+        let room = Room::init(dir.path().join("room"))?;
+        let mut common = CommonCapabilities::open(&paths, manifest, Some(room))?;
+        for call in [
+            CommonCall::SettingsKeys,
+            CommonCall::StorageSet("key".into(), b"value".to_vec()),
+            CommonCall::SecretGet("token".into()),
+            CommonCall::Room,
+        ] {
+            assert!(matches!(common.import(call), Err(CommonError::Denied)));
+        }
+        assert!(!paths.storage.exists());
+        Grants::update(&paths.grants(), |grants| {
+            for permission in ["settings", "storage", "secrets", "room-status"] {
+                grants.grant(&common.manifest, permission, By::Terminal, Utc::now())?;
+            }
+            Ok(())
+        })?;
+        assert!(matches!(
+            common.import(CommonCall::SettingsGet("size".into())),
+            Ok(CommonValue::Setting(Some(Value::Int(2))))
+        ));
+        assert!(matches!(
+            common.import(CommonCall::StorageSet("key".into(), b"value".to_vec())),
+            Ok(CommonValue::Unit)
+        ));
+        assert!(matches!(
+            common.import(CommonCall::StorageGet("key".into())),
+            Ok(CommonValue::Bytes(Some(bytes))) if bytes == b"value"
+        ));
+        assert!(matches!(
+            common.import(CommonCall::SecretGet("other".into())),
+            Err(CommonError::Invalid(_))
+        ));
+        assert!(matches!(
+            common.import(CommonCall::Room),
+            Ok(CommonValue::Room(_))
+        ));
+        assert!(matches!(
+            common.import(CommonCall::Jobs(5)),
+            Ok(CommonValue::Jobs(_))
+        ));
+        assert!(matches!(
+            common.import(CommonCall::Quotas),
+            Ok(CommonValue::Quotas(_))
+        ));
+        Grants::update(&paths.grants(), |grants| {
+            assert_eq!(grants.revoke("hello", Some("storage")), 1);
+            assert_eq!(grants.revoke("hello", Some("room-status")), 1);
+            Ok(())
+        })?;
+        assert!(matches!(
+            common.import(CommonCall::StorageDelete("key".into())),
+            Err(CommonError::Denied)
+        ));
+        assert!(matches!(
+            common.import(CommonCall::Room),
+            Err(CommonError::Denied)
+        ));
+        Ok(())
     }
 }

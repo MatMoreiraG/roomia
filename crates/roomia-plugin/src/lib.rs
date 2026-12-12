@@ -1,4 +1,11 @@
 pub mod broker;
+pub mod cli;
+pub mod export;
 pub mod grants;
+pub mod install;
 pub mod manifest;
+pub mod room_status;
+pub mod secrets;
+pub mod settings;
 mod spdx;
+pub mod storage;
