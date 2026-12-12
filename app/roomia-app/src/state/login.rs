@@ -1,0 +1,500 @@
+//! The Sign in screen: which AI provider CLIs have an account signed in, what a click on a
+//! provider runs, and when the screen may close. No GPUI types.
+//!
+//! Login detection is core's [`Instance::login_state`]: the status command's exit code only,
+//! cached for 60 seconds. Nothing here reads, stores or prints a credential, and the login
+//! programs' output stays in the embedded terminal.
+
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use roomia_core::{
+    adapters::{cursor, devin},
+    instances::{self, Agent, Instance, LoginCheck, LoginState},
+    room::Room,
+    route::Settings,
+};
+use roomia_term::Program;
+
+/// The providers the screen lists, in this order. Local models are set up in Settings.
+pub const PROVIDERS: [Agent; 7] = [
+    Agent::Claude,
+    Agent::Codex,
+    Agent::Cursor,
+    Agent::Devin,
+    Agent::Copilot,
+    Agent::Agy,
+    Agent::Opencode,
+];
+
+pub const TITLE: &str = "Sign in";
+pub const LOCAL_NOTE: &str = "Local models are set up in Settings";
+pub const NO_AGENT_NOTE: &str = "No agent can run yet: sign in to at least one provider.";
+pub const WAITING_TITLE: &str = "Waiting for you to sign in";
+pub const SIGNED_IN_TITLE: &str = "Signed in";
+
+/// How often the open waiting view checks the login again.
+pub const POLL_EVERY: Duration = Duration::from_secs(2);
+
+/// What the login states of one provider's accounts add up to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Count {
+    pub signed_in: usize,
+    pub signed_out: usize,
+    /// Accounts whose state roomia cannot establish (no status command, CLI missing, timeout).
+    pub unknown: usize,
+}
+
+/// One button of the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provider {
+    pub agent: Agent,
+    pub count: Count,
+}
+
+/// What a click on a provider runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// The provider's own login for its default account.
+    Primary,
+    /// A new isolated account, created first, then its login.
+    Additional,
+}
+
+/// The account the waiting view watches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The provider's default account (no config directory of its own).
+    Primary,
+    /// A registered account, by name.
+    Account(String),
+}
+
+/// The waiting view's phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Waiting,
+    SignedIn,
+}
+
+/// Counts the states of `agent`'s accounts in `states`.
+pub fn count(agent: Agent, states: &[(Agent, LoginState)]) -> Count {
+    let mut count = Count::default();
+    for (_, state) in states.iter().filter(|(each, _)| *each == agent) {
+        match state {
+            LoginState::LoggedIn => count.signed_in += 1,
+            LoginState::LoggedOut => count.signed_out += 1,
+            LoginState::Unknown => count.unknown += 1,
+        }
+    }
+    count
+}
+
+/// Every listed provider with its count, in [`PROVIDERS`] order.
+pub fn providers(states: &[(Agent, LoginState)]) -> Vec<Provider> {
+    PROVIDERS
+        .into_iter()
+        .map(|agent| Provider {
+            agent,
+            count: count(agent, states),
+        })
+        .collect()
+}
+
+impl Provider {
+    pub fn name(&self) -> &'static str {
+        self.agent.name()
+    }
+
+    /// The line under the name: "2 accounts signed in", "Not signed in" or "Cannot tell".
+    /// OpenCode never tells (its auth listing prints credentials, so core does not run it).
+    pub fn count_line(&self) -> String {
+        let Count {
+            signed_in, unknown, ..
+        } = self.count;
+        if self.agent == Agent::Opencode {
+            return "Cannot tell".to_owned();
+        }
+        let signed = match signed_in {
+            0 => None,
+            1 => Some("1 account signed in".to_owned()),
+            n => Some(format!("{n} accounts signed in")),
+        };
+        match (signed, unknown) {
+            (Some(signed), 0) => signed,
+            (Some(signed), unknown) => format!("{signed}, {unknown} cannot tell"),
+            (None, 0) => "Not signed in".to_owned(),
+            (None, _) => "Cannot tell".to_owned(),
+        }
+    }
+
+    /// The button's action. It stays after a login, so more accounts can be added.
+    pub fn action(&self) -> &'static str {
+        match self.flow() {
+            Flow::Primary => "Sign in",
+            Flow::Additional => "Add another account",
+        }
+    }
+
+    /// The first account runs the provider's own login; once one is signed in, a click adds
+    /// another account.
+    pub fn flow(&self) -> Flow {
+        if self.count.signed_in == 0 {
+            Flow::Primary
+        } else {
+            Flow::Additional
+        }
+    }
+}
+
+/// "Continue" is enabled once any provider has a signed-in account.
+pub fn can_continue(providers: &[Provider]) -> bool {
+    providers
+        .iter()
+        .any(|provider| provider.count.signed_in > 0)
+}
+
+/// The screen opens by itself at start on a first run, or when no account is signed in.
+pub fn opens_on_start(first_run: bool, states: &[(Agent, LoginState)]) -> bool {
+    first_run
+        || !states
+            .iter()
+            .any(|(_, state)| *state == LoginState::LoggedIn)
+}
+
+/// The waiting view moves to "Signed in" once the watched account reads logged in, and stays.
+pub fn poll_step(phase: Phase, state: LoginState) -> Phase {
+    match (phase, state) {
+        (Phase::Waiting, LoginState::LoggedIn) | (Phase::SignedIn, _) => Phase::SignedIn,
+        (Phase::Waiting, _) => Phase::Waiting,
+    }
+}
+
+/// The name for a new account of `service`: `SERVICE2`, `SERVICE3`... the first one `taken`
+/// does not hold, as `roomia account add` picks it.
+pub fn next_account_name(service: &str, taken: &[String]) -> String {
+    (2..)
+        .map(|number| format!("{service}{number}"))
+        .find(|name| !taken.iter().any(|taken| taken == name))
+        .expect("an unused name exists")
+}
+
+/// The provider's own login command for its default account: the program and its arguments.
+/// These are the commands `roomia login` and core's hints use; Copilot signs in through `gh`,
+/// whose login core reads, and agy signs in from its own first start.
+pub fn primary_login(agent: Agent) -> (&'static str, &'static [&'static str]) {
+    match agent {
+        Agent::Claude => ("claude", &["auth", "login"]),
+        Agent::Codex => ("codex", &["login"]),
+        Agent::Cursor => (cursor::CLI, &["login"]),
+        Agent::Devin => (devin::CLI, &["auth", "login"]),
+        Agent::Copilot => ("gh", &["auth", "login"]),
+        Agent::Agy => ("agy", &[]),
+        Agent::Opencode | Agent::Local => ("opencode", &["auth", "login"]),
+    }
+}
+
+/// What a click on a provider starts in the embedded terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginLaunch {
+    pub agent: Agent,
+    pub target: Target,
+    pub program: Program,
+    /// The command as the user would type it, for display.
+    pub display: String,
+}
+
+/// The launch for `flow`. An additional account is created with `roomia account add SERVICE
+/// --name NAME --method login --yes --no-login`, then `roomia login NAME` runs its login. The
+/// shell stays session leader, so `roomia` sees a user terminal; every value goes in as an
+/// argument, never into the script.
+pub fn launch(agent: Agent, flow: Flow, roomia: &Path, taken: &[String]) -> LoginLaunch {
+    match flow {
+        Flow::Primary => {
+            let (program, args) = primary_login(agent);
+            let mut display = program.to_owned();
+            for arg in args {
+                display.push(' ');
+                display.push_str(arg);
+            }
+            LoginLaunch {
+                agent,
+                target: Target::Primary,
+                program: Program::Exec {
+                    program: "/bin/sh".into(),
+                    args: [
+                        OsString::from("-c"),
+                        Program::shell_script(r#""$0" "$@""#).into(),
+                        program.into(),
+                    ]
+                    .into_iter()
+                    .chain(args.iter().map(OsString::from))
+                    .collect(),
+                },
+                display,
+            }
+        }
+        Flow::Additional => {
+            let service = agent.name();
+            let name = next_account_name(service, taken);
+            let script = Program::shell_script(
+                r#"roomia=$0 service=$1 name=$2
+"$roomia" account add "$service" --name "$name" --method login --yes --no-login &&
+"$roomia" login "$name""#,
+            );
+            LoginLaunch {
+                agent,
+                target: Target::Account(name.clone()),
+                program: Program::Exec {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        script.into(),
+                        roomia.as_os_str().to_owned(),
+                        service.into(),
+                        OsString::from(&name),
+                    ],
+                },
+                display: format!(
+                    "roomia account add {service} --name {name} --method login --yes --no-login \
+                     && roomia login {name}"
+                ),
+            }
+        }
+    }
+}
+
+/// Where the accounts are read: the selected room (its routing and workspace) when it opens,
+/// else the home folder with the built-in routing.
+pub struct Scope {
+    pub path: PathBuf,
+    pub workspace: PathBuf,
+    settings: Settings,
+}
+
+impl Scope {
+    pub fn new(room: Option<&Path>) -> Self {
+        if let Some(room) = room.and_then(|room| Room::open(room).ok()) {
+            return Self {
+                path: room.path().to_owned(),
+                workspace: room.workspace(),
+                settings: Settings::load(room.path()).unwrap_or_default(),
+            };
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        Self {
+            path: home.clone(),
+            workspace: home,
+            settings: Settings::default(),
+        }
+    }
+
+    /// The listed providers' accounts: the room's instances and every registered account, one
+    /// per login (two instances on one config folder count once).
+    pub fn instances(&self) -> Vec<Instance> {
+        let mut skipped = Vec::new();
+        let mut seen = Vec::new();
+        instances::quota_instances_or_skip(&self.path, &self.settings, &mut skipped)
+            .into_iter()
+            .filter(|instance| PROVIDERS.contains(&instance.adapter()))
+            .filter(|instance| {
+                let key = instance.quota_key();
+                let new = !seen.contains(&key);
+                seen.push(key);
+                new
+            })
+            .collect()
+    }
+
+    /// Each account's state, with `check` for the cache.
+    pub fn states(&self, check: LoginCheck) -> Vec<(Agent, LoginState)> {
+        self.instances()
+            .iter()
+            .map(|instance| {
+                (
+                    instance.adapter(),
+                    instance.login_state(&self.workspace, check),
+                )
+            })
+            .collect()
+    }
+
+    /// Account and instance names in use, for [`next_account_name`].
+    pub fn taken_names(&self) -> Vec<String> {
+        roomia_core::accounts::all()
+            .into_iter()
+            .map(|account| account.name)
+            .chain(self.settings.agents().map(str::to_owned))
+            .collect()
+    }
+
+    /// One poll of the waiting view: the watched account's state, checked now. An account not
+    /// created yet reads [`LoginState::Unknown`].
+    pub fn target_state(&self, agent: Agent, target: &Target) -> LoginState {
+        self.instances()
+            .into_iter()
+            .find(|instance| match target {
+                Target::Primary => instance.adapter() == agent && instance.dir().is_none(),
+                Target::Account(name) => instance.name() == name,
+            })
+            .map_or(LoginState::Unknown, |instance| {
+                instance.login_state(&self.workspace, LoginCheck::ForceRefresh)
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use LoginState::{LoggedIn, LoggedOut, Unknown};
+
+    fn provider(agent: Agent, states: &[(Agent, LoginState)]) -> Provider {
+        providers(states)
+            .into_iter()
+            .find(|provider| provider.agent == agent)
+            .unwrap()
+    }
+
+    #[test]
+    fn lists_the_seven_providers_without_local() {
+        let names: Vec<_> = providers(&[]).iter().map(Provider::name).collect();
+        assert_eq!(
+            names,
+            [
+                "claude", "codex", "cursor", "devin", "copilot", "agy", "opencode"
+            ]
+        );
+    }
+
+    #[test]
+    fn counts_signed_in_accounts_per_provider() {
+        let states = [
+            (Agent::Claude, LoggedIn),
+            (Agent::Claude, LoggedIn),
+            (Agent::Claude, LoggedOut),
+            (Agent::Codex, LoggedIn),
+            (Agent::Cursor, LoggedOut),
+        ];
+        assert_eq!(
+            provider(Agent::Claude, &states).count_line(),
+            "2 accounts signed in"
+        );
+        assert_eq!(
+            provider(Agent::Codex, &states).count_line(),
+            "1 account signed in"
+        );
+        assert_eq!(
+            provider(Agent::Cursor, &states).count_line(),
+            "Not signed in"
+        );
+        assert_eq!(provider(Agent::Devin, &states).count_line(), "Not signed in");
+    }
+
+    #[test]
+    fn unknown_states_and_opencode_cannot_tell() {
+        let states = [
+            (Agent::Agy, Unknown),
+            (Agent::Copilot, LoggedOut),
+            (Agent::Copilot, Unknown),
+            (Agent::Claude, LoggedIn),
+            (Agent::Claude, Unknown),
+            (Agent::Opencode, LoggedIn),
+        ];
+        assert_eq!(provider(Agent::Agy, &states).count_line(), "Cannot tell");
+        assert_eq!(provider(Agent::Copilot, &states).count_line(), "Cannot tell");
+        assert_eq!(
+            provider(Agent::Claude, &states).count_line(),
+            "1 account signed in, 1 cannot tell"
+        );
+        assert_eq!(
+            provider(Agent::Opencode, &states).count_line(),
+            "Cannot tell"
+        );
+        assert_eq!(provider(Agent::Opencode, &[]).count_line(), "Cannot tell");
+    }
+
+    #[test]
+    fn a_signed_in_provider_offers_another_account() {
+        let before = provider(Agent::Codex, &[(Agent::Codex, LoggedOut)]);
+        assert_eq!(before.action(), "Sign in");
+        assert_eq!(before.flow(), Flow::Primary);
+        let after = provider(Agent::Codex, &[(Agent::Codex, LoggedIn)]);
+        assert_eq!(after.action(), "Add another account");
+        assert_eq!(after.flow(), Flow::Additional);
+        let unknown = provider(Agent::Agy, &[(Agent::Agy, Unknown)]);
+        assert_eq!(unknown.action(), "Sign in");
+    }
+
+    #[test]
+    fn continue_needs_one_signed_in_account() {
+        assert!(!can_continue(&providers(&[])));
+        assert!(!can_continue(&providers(&[
+            (Agent::Claude, LoggedOut),
+            (Agent::Agy, Unknown),
+            (Agent::Opencode, Unknown),
+        ])));
+        assert!(can_continue(&providers(&[
+            (Agent::Claude, LoggedOut),
+            (Agent::Devin, LoggedIn),
+        ])));
+        // Local is not listed, so it never enables Continue.
+        assert!(!can_continue(&providers(&[(Agent::Local, LoggedIn)])));
+    }
+
+    #[test]
+    fn opens_on_first_run_or_with_nobody_signed_in() {
+        assert!(opens_on_start(true, &[(Agent::Claude, LoggedIn)]));
+        assert!(opens_on_start(false, &[]));
+        assert!(opens_on_start(
+            false,
+            &[(Agent::Claude, LoggedOut), (Agent::Agy, Unknown)]
+        ));
+        assert!(!opens_on_start(
+            false,
+            &[(Agent::Claude, LoggedOut), (Agent::Codex, LoggedIn)]
+        ));
+    }
+
+    #[test]
+    fn poll_moves_to_signed_in_once() {
+        assert_eq!(poll_step(Phase::Waiting, LoggedOut), Phase::Waiting);
+        assert_eq!(poll_step(Phase::Waiting, Unknown), Phase::Waiting);
+        assert_eq!(poll_step(Phase::Waiting, LoggedIn), Phase::SignedIn);
+        assert_eq!(poll_step(Phase::SignedIn, LoggedOut), Phase::SignedIn);
+    }
+
+    #[test]
+    fn new_account_names_skip_taken_ones() {
+        assert_eq!(next_account_name("claude", &[]), "claude2");
+        let taken = ["claude2".to_owned(), "claude3".to_owned(), "codex2".to_owned()];
+        assert_eq!(next_account_name("claude", &taken), "claude4");
+        assert_eq!(next_account_name("codex", &taken), "codex3");
+    }
+
+    #[test]
+    fn launches_run_the_provider_login_or_create_an_account_first() {
+        let roomia = Path::new("/opt/roomia");
+        let first = launch(Agent::Claude, Flow::Primary, roomia, &[]);
+        assert_eq!(first.target, Target::Primary);
+        assert_eq!(first.display, "claude auth login");
+        let Program::Exec { program, args } = &first.program else {
+            panic!("an exec launch");
+        };
+        assert_eq!(program, "/bin/sh");
+        assert_eq!(&args[2..], ["claude", "auth", "login"]);
+
+        let extra = launch(Agent::Codex, Flow::Additional, roomia, &["codex2".into()]);
+        assert_eq!(extra.target, Target::Account("codex3".into()));
+        let Program::Exec { args, .. } = &extra.program else {
+            panic!("an exec launch");
+        };
+        assert_eq!(&args[2..], ["/opt/roomia", "codex", "codex3"]);
+        assert!(args[1].to_str().unwrap().contains("--no-login"));
+        assert!(extra.display.ends_with("roomia login codex3"));
+    }
+}
