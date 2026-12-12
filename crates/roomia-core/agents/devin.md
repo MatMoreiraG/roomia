@@ -1,9 +1,10 @@
 summary: Devin CLI (`devin`) for junior coding calls; headless only; quota read from its `/usage` screen.
 # devin
-- Fit: well-scoped edits and reviews when the other agents are busy or spent. Low routing weight (1), and with no quota reading it ranks last on a weight tie.
-- Call: `devin -p PROMPT --respect-workspace-trust false --permission-mode MODE --process-model in-process --export FILE` in the call's workdir (the job's checkout for a writing job). Read-only calls (`--read-only`, kind review) use `--permission-mode normal`, which rejects writes in print mode; writing roles use `smart`, which auto-approves edits and safe commands. `--process-model in-process` keeps the agent loop inside roomia's sandbox (the shared daemon would run tools outside it). Roles that restrict the shell (intern) are refused.
-- Models: `--model ID` with a family slug, alias or UID from `devin models` (cached a day, e.g. adaptive, swe-2, swe-2-flash-high). Explicit model, then `call_defaults` in `settings.json`, then the CLI default. No effort setting.
-- Usage: session id and token totals come from the `--export` file (final_metrics: prompt, completion, cached tokens) and go to the cost log. The reply is stdout's plain text.
-- Quota: `/usage` exists only in the interactive screen, so roomia starts `devin` on a pseudo-terminal in the workspace, types `/usage`, reads the Daily and Weekly lines (percent used, reset in Xh Ym) and kills it. That takes seconds, so `roomia quota` reads it at most every 5 minutes and `--refresh --force` always. If the screen is not recognised the quota stays unknown and shows the error. A "quota exhausted"/"usage limit" failure is reported as a quota refusal so auto routing skips the agent.
+- Fit: well-scoped edits and reviews when the other agents are busy or spent. Routing weight 1; with no quota reading it ranks last on a tie.
+- Runs headless in the call's workdir (the job's checkout for a writing job), with the agent loop inside roomia's sandbox. Read-only calls reject writes; writing roles auto-approve edits and safe commands.
+- Roles without shell access are refused.
+- Models: `--model ID` with a family slug, alias or UID from `devin models` (cached a day, for example adaptive, swe-2, swe-2-flash-high). Order: explicit model, `call_defaults` in `settings.json`, CLI default. No effort setting.
+- Usage: session id and token totals come from the CLI's export file and go to the cost log. The reply is stdout's plain text.
+- Quota: `/usage` exists only in the interactive screen, so roomia opens one on a pseudo-terminal, reads the Daily and Weekly lines and closes it. That takes seconds: roomia reads it at most every 5 minutes; `--refresh --force` always. If the screen is not recognised the quota stays unknown. A "quota exhausted" or "usage limit" failure counts as a quota refusal, so auto routing skips the agent.
 - Login: the user's own Devin account (`devin auth login`). Routing, init and profile checks use it only while `devin auth status` exits 0. roomia never reads the credentials.
-- Not yet: `roomia lead devin`, `roomia open devin`, effort mapping.
+- Not available: `roomia lead devin`, `roomia open devin`, effort mapping.

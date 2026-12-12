@@ -1,9 +1,10 @@
 summary: Cursor CLI (`agent`) for junior coding calls; headless only; quota read from `agent usage`.
 # cursor
-- Fit: well-scoped edits and reviews when the other agents are busy or spent. Low routing weight (1), and with no quota reading it ranks last on a weight tie.
-- Call: `agent -p --trust --output-format json PROMPT` in the call's workdir (the job's checkout for a writing job). Writing roles add `--force` so edits are applied; read-only calls (`--read-only`, kind review) add `--mode ask` and run in roomia's sandbox with the workspace mounted read-only. Roles that restrict the shell (intern) are refused: the CLI cannot turn its shell off headlessly.
-- Models: `--model ID` with an id from `agent --list-models` (cached a day, e.g. auto, composer-2.5, gpt-5.3-codex, claude-sonnet-5-thinking-high). Explicit model, then `call_defaults` in `settings.json`, then the CLI default `auto`. An id missing from the list needs `--allow-unknown-model`. No effort setting.
-- Usage: input, output and cache-read tokens from the result's `usage` go to the cost log. An `is_error` result fails the call with the CLI's message.
-- Quota: `agent usage` (plain text, no model call) gives the plan, one usage percent and a reset. `roomia quota` reads it at most every 10 minutes, `--refresh --force` always. The percent is taken as what is left, not what is used (one constant, `USAGE_IS_REMAINING` in `quota/cursor.rs`; confirmed 2026-12-09: `Usage: 0%` still gets calls refused). If the output does not parse, the quota stays unknown and shows the error. Without a reading, expect refusals without warning.
+- Fit: well-scoped edits and reviews when the other agents are busy or spent. Routing weight 1; with no quota reading it ranks last on a tie.
+- Runs headless in the call's workdir (the job's checkout for a writing job). Read-only calls run in roomia's sandbox with the workspace read-only.
+- Roles without shell access are refused: the CLI cannot turn its shell off headlessly.
+- Models: `--model ID` from `agent --list-models` (cached a day, for example auto, composer-2.5, gpt-5.3-codex, claude-sonnet-5-thinking-high). Order: explicit model, `call_defaults` in `settings.json`, CLI default `auto`. An id missing from the list needs `--allow-unknown-model`. No effort setting.
+- Usage: input, output and cache-read tokens go to the cost log. An `is_error` result fails the call with the CLI's message.
+- Quota: `agent usage` gives the plan, one usage percent and a reset. roomia reads it at most every 10 minutes; `--refresh --force` always. The percent counts what is left, not what is used (`USAGE_IS_REMAINING` in `quota/cursor.rs`). If the output does not parse the quota stays unknown, and calls can be refused without warning.
 - Login: the user's own Cursor account (`agent login`). Routing, init and profile checks use it only while `agent status` exits 0. roomia never reads the credentials and drops `CURSOR_API_KEY`.
-- Not yet: `roomia lead cursor`, `roomia open cursor`, effort mapping.
+- Not available: `roomia lead cursor`, `roomia open cursor`, effort mapping.
