@@ -1383,10 +1383,7 @@ mod tests {
             local_reasons("not now: lid closed, too hot."),
             ["lid closed", "too hot"]
         );
-        assert_eq!(
-            local_reasons("tomada=off; on battery"),
-            ["on battery"]
-        );
+        assert_eq!(local_reasons("tomada=off; on battery"), ["on battery"]);
         assert!(local_reasons("no local server found (tried LM Studio on :1234)").is_empty());
     }
 
