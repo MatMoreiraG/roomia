@@ -4209,7 +4209,7 @@ dependencies = [
 
 [[package]]
 name = "roomia-app"
-version = "2.4.12-prototype"
+version = "3.10.0-prototype"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4227,7 +4227,7 @@ dependencies = [
 
 [[package]]
 name = "roomia-core"
-version = "2.4.12-prototype"
+version = "3.10.0-prototype"
 dependencies = [
  "anyhow",
  "bstr",
@@ -4247,7 +4247,7 @@ dependencies = [
 
 [[package]]
 name = "roomia-term"
-version = "2.4.12-prototype"
+version = "3.10.0-prototype"
 dependencies = [
  "alacritty_terminal",
  "futures",
