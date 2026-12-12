@@ -114,6 +114,14 @@ impl JobState {
     pub fn seated(self) -> bool {
         matches!(self, Self::Working | Self::Waiting)
     }
+
+    /// Whether a job in this state, with this phase text, holds its chair: running, waiting, or
+    /// in the merge queue until it is accepted, blocked or failed. As core's
+    /// `holds_merge_chair`, a merging record without phase text is an older one whose chair
+    /// was already released.
+    pub fn holds_chair(self, phase: Option<&str>) -> bool {
+        self.seated() || (self == Self::Merging && phase.is_some())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,9 +146,27 @@ pub struct JobLine {
     pub finished: Option<DateTime<Utc>>,
     /// The user cleared this finished job from its chair (`roomia job dismiss`).
     pub chair_freed: bool,
+    /// Core's phase text of a running or merging job: `queued behind JOBID`, `testing
+    /// crates/x`, `fixing round 2 (120k tokens)`, `merging`.
+    pub phase: Option<String>,
 }
 
 impl JobLine {
+    /// Whether this job holds its chair now (see [`JobState::holds_chair`]). A dismissed job
+    /// never does (issue 102).
+    pub fn holds_chair(&self) -> bool {
+        self.chair.is_some() && !self.chair_freed && self.state.holds_chair(self.phase.as_deref())
+    }
+
+    /// What the chair tile shows as the job's state: the phase text of a merging job, else
+    /// the state's word.
+    pub fn state_text(&self) -> &str {
+        match (&self.state, &self.phase) {
+            (JobState::Merging, Some(phase)) if !phase.trim().is_empty() => phase,
+            _ => self.state.label(),
+        }
+    }
+
     fn from_view(job: &JobView, state: JobState, workspace: &Path, now: DateTime<Utc>) -> Self {
         Self {
             state,
@@ -159,19 +185,24 @@ impl JobLine {
             progress: job.progress.clone(),
             finished: job.finished,
             chair_freed: job.chair_freed,
+            phase: job.phase.clone(),
         }
     }
 }
 
-/// Fills the chairs: a running or waiting job on a chair wins; otherwise the chair keeps the
+/// Fills the chairs: a running, waiting or merging job on a chair wins; otherwise the chair keeps the
 /// most recently finished job (by finish time) whose record names that chair, unless the user
-/// freed the chair from it; otherwise it is free. Seated jobs beyond the configured count get a
-/// slot of their own after the others. `finished` may hold any jobs; those not finished are
-/// ignored.
+/// freed the chair from it; otherwise it is free. Jobs holding a chair beyond the configured
+/// count get a slot of their own after the others. `finished` may hold any jobs; those not
+/// finished are ignored.
 fn assign_chairs(chairs_total: usize, live: &[JobLine], finished: &[JobLine]) -> Vec<Chair> {
+    // A seated job wins over a merging one should both name the same chair.
     let seated = |number: usize| {
+        let on = |job: &&JobLine| job.holds_chair() && job.chair == Some(number);
         live.iter()
-            .find(|job| job.state.seated() && job.chair == Some(number))
+            .filter(on)
+            .find(|job| job.state.seated())
+            .or_else(|| live.iter().find(on))
     };
     // A freed result does not bring back an older one, as core's `chair_results` does for a
     // dismissed one.
@@ -190,7 +221,7 @@ fn assign_chairs(chairs_total: usize, live: &[JobLine], finished: &[JobLine]) ->
         .collect();
     chairs.extend(
         live.iter()
-            .filter(|job| job.state.seated())
+            .filter(|job| job.holds_chair())
             .filter_map(|job| {
                 let number = job.chair.filter(|&chair| chair > chairs_total)?;
                 Some(Chair {
@@ -202,11 +233,12 @@ fn assign_chairs(chairs_total: usize, live: &[JobLine], finished: &[JobLine]) ->
     chairs
 }
 
-/// Chairs held by a running or waiting job; a finished job left in its chair does not count.
+/// Chairs held by a running, waiting or merging job; a finished job left in its chair does not
+/// count.
 fn busy_chairs(chairs: &[Chair]) -> usize {
     chairs
         .iter()
-        .filter(|chair| chair.job.as_ref().is_some_and(|job| job.state.seated()))
+        .filter(|chair| chair.job.as_ref().is_some_and(JobLine::holds_chair))
         .count()
 }
 
@@ -994,6 +1026,61 @@ mod tests {
         let later = [freed, finished("later", Status::Done, 1, 1, now)];
         let room = details(1, &later, now);
         assert_eq!(slots(&room), [(1, Some("later"))]);
+    }
+
+    #[test]
+    fn a_merging_job_keeps_its_chair_and_shows_its_phase() {
+        let now = Utc::now();
+        let mut testing = job("testing", Status::Merging, Some(1), 9, now);
+        testing.phase = Some("testing crates/x".into());
+        let mut far = job("far", Status::Merging, Some(4), 9, now);
+        far.phase = Some("fixing round 2 (120k tokens)".into());
+        // An older merging record without phase text: its chair was already released.
+        let old = job("old", Status::Merging, Some(2), 9, now);
+        let jobs = [testing, far, old];
+        let results = [finished("done", Status::Done, 1, 20, now)];
+        let room = RoomDetails::new(
+            "/w/p/.roomia".into(),
+            "p".into(),
+            "/w/p".into(),
+            true,
+            None,
+            Leader::None,
+            2,
+            &jobs,
+            &results,
+            now,
+        );
+        assert_eq!(
+            slots(&room),
+            [(1, Some("testing")), (2, None), (4, Some("far"))]
+        );
+        assert_eq!(room.chairs_busy, 2);
+        let shown = room.chairs[0].job.as_ref().unwrap();
+        assert_eq!(shown.state, JobState::Merging);
+        assert_eq!(shown.agent, "work");
+        assert_eq!(shown.state_text(), "testing crates/x");
+        assert_eq!(
+            room.chairs[2].job.as_ref().unwrap().state_text(),
+            "fixing round 2 (120k tokens)"
+        );
+        // Without phase text the tile keeps the state's word.
+        let old = room.jobs.iter().find(|job| job.id == "old").unwrap();
+        assert_eq!(old.state_text(), "merging");
+    }
+
+    /// Issue 102: a dismissed job holds no chair card, whatever its state.
+    #[test]
+    fn a_dismissed_job_holds_no_chair_card() {
+        let now = Utc::now();
+        let mut merging = job("merging", Status::Merging, Some(1), 9, now);
+        merging.phase = Some("merging".into());
+        merging.chair_freed = true;
+        let mut done = finished("done", Status::Done, 2, 1, now);
+        done.chair_freed = true;
+        let room = details(2, &[merging, done], now);
+        assert_eq!(slots(&room), [(1, None), (2, None)]);
+        assert_eq!(room.chairs_busy, 0);
     }
 
     #[test]

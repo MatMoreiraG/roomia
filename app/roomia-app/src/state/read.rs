@@ -309,9 +309,13 @@ mod tests {
         let (pid, birth) = (std::process::id(), own_birth());
         let started = Utc::now() - chrono::Duration::minutes(10);
         let merging = Utc::now() - chrono::Duration::minutes(2);
-        for (id, title) in [("m1", "Fix the panel"), ("m2", "Tidy the board")] {
+        // A merging job keeps its chair until it is accepted, blocked, failed or dismissed.
+        for (id, chair, title, phase) in [
+            ("m1", 1, "Fix the panel", "testing crates/x"),
+            ("m2", 2, "Tidy the board", "queued behind m1"),
+        ] {
             let record = serde_json::json!({
-                "id": id, "status": "merging", "chair": null, "vacated_chairs": {"1": started},
+                "id": id, "status": "merging", "chair": chair, "phase": phase,
                 "agent": "codex", "account": "codex", "model": "gpt-9", "task": title,
                 "started": started, "merge_started": merging, "pid": pid, "birth": birth,
             });
@@ -346,6 +350,40 @@ mod tests {
         assert_ne!(merge.line(), "empty", "{merge:?}");
         assert_eq!(merge.head().map(|entry| entry.id.as_str()), Some("m1"));
         assert_eq!(merge.waiting(), 1);
+        let phases: Vec<_> = merge
+            .entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.phase.as_deref()))
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                ("m1", Some("testing crates/x")),
+                ("m2", Some("queued behind m1"))
+            ]
+        );
+        // Both chairs are held by their merging job, with its agent and phase text.
+        let chairs: Vec<_> = details
+            .chairs
+            .iter()
+            .map(|chair| {
+                let job = chair.job.as_ref().unwrap();
+                (
+                    chair.number,
+                    job.id.as_str(),
+                    job.agent.as_str(),
+                    job.state_text(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            chairs,
+            [
+                (1, "m1", "codex", "testing crates/x"),
+                (2, "m2", "codex", "queued behind m1")
+            ]
+        );
+        assert_eq!(details.chairs_busy, 2);
     }
 
     /// Issue 108, the input that hid the job: `roomia merge retry` of a job blocked in its chair
