@@ -453,8 +453,10 @@ impl Instance {
 
     pub(crate) fn status_logged_out(&self, workspace: &Path, check: LoginCheck) -> bool {
         // Implicit checks do not fetch quota or run the user's installed CLI during unit tests.
+        // Routing and preflight use them only for the agents that always had a status gate;
+        // `login_state` serves the others to the login screen without changing routing.
         !cfg!(test)
-            && self.adapter.status_command().is_some()
+            && matches!(self.adapter, Agent::Cursor | Agent::Devin)
             && self.login_state(workspace, check) == LoginState::LoggedOut
     }
 
@@ -921,6 +923,7 @@ mod tests {
         let (program, args) = agent.status_command().unwrap();
         let program = workspace.join(program);
         let timeout = Duration::from_millis(300);
+        let account = config_dir.display();
         let check = || {
             agent.probe_status(
                 program.as_os_str(),
@@ -945,7 +948,7 @@ mod tests {
                      printf '%s\\n' '{MARKER}'\n\
                      printf '%s\\n' '{MARKER}' >&2\n\
                      test \"$*\" = '{expected_args}' || exit 8\n\
-                     test \"$${variable}\" = \"$PWD/account\" || exit 8\n\
+                     test \"${variable}\" = '{account}' || exit 8\n\
                      {body}\n"
                 ),
             )?;
