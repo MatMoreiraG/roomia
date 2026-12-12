@@ -7,7 +7,11 @@ use gpui::{
     InteractiveText, IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString, Styled,
     StyledText, Window, div, prelude::*, px, uniform_list,
 };
-use roomia_core::vault::{note::Value, stale::Staleness};
+use roomia_core::vault::{
+    note::Value,
+    obsidian::{self, ObsidianVault},
+    stale::Staleness,
+};
 
 use super::{
     RoomiaApp,
@@ -155,6 +159,35 @@ impl RoomiaApp {
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
             .child(heading)
+            .when_some(self.memory.obsidian_help.clone(), |el, vault| {
+                let text = obsidian::help_text(&vault);
+                let copy = vault.display().to_string();
+                el.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.pad_small))
+                        .px(px(s.pad))
+                        .py(px(s.pad_small))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.text))
+                        .child(div().flex_1().child(text))
+                        .child(button(&theme, "memory-obsidian-copy", "Copy path", false).on_click(
+                            cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy.clone(),
+                                ))
+                            }),
+                        ))
+                        .child(button(&theme, "memory-obsidian-close", "Close", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.memory.obsidian_help = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
             .when_some(message, |el, (text, color)| {
                 el.child(
                     div()
@@ -172,18 +205,30 @@ impl RoomiaApp {
     fn obsidian_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme.clone();
         if self.memory.obsidian_installed() {
-            let url = self
-                .memory
-                .vault_root()
-                .map(|path| format!("obsidian://open?path={}", encode_uri_path(path)))
-                .unwrap_or_default();
+            let vault = self.memory.vault_root().map(Path::to_path_buf);
             button(
                 &theme,
                 "memory-obsidian",
                 "Open this vault in Obsidian",
                 false,
             )
-            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let Some(vault) = vault.clone() else {
+                    return;
+                };
+                // Read-only look at Obsidian's config: the link is opened only when Obsidian
+                // already knows the vault, otherwise "Vault not found" would show.
+                if obsidian_status(&vault) == ObsidianVault::Known {
+                    this.memory.obsidian_help = None;
+                    cx.open_url(&format!(
+                        "obsidian://open?path={}",
+                        encode_uri_path(&vault)
+                    ));
+                } else {
+                    this.memory.obsidian_help = Some(vault);
+                }
+                cx.notify();
+            }))
         } else {
             button(
                 &theme,
@@ -1587,6 +1632,18 @@ fn outcome_color(tone: OutcomeTone, theme: &crate::theme::Theme) -> Color {
         OutcomeTone::Bad => theme.colors.bad,
         OutcomeTone::Neutral => theme.colors.faint,
     }
+}
+
+/// Asks the real Obsidian config files (read only) whether `vault` is registered.
+fn obsidian_status(vault: &Path) -> ObsidianVault {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return ObsidianVault::Unreadable;
+    };
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from);
+    let configs = obsidian::config_paths(&home, config_home.as_deref());
+    obsidian::vault_status(&configs, vault)
 }
 
 fn encode_uri_path(path: &Path) -> String {

@@ -2417,6 +2417,9 @@ pub struct MemoryTab {
     graph_indices: Vec<usize>,
     pub editor: Option<Editor>,
     pub saving: bool,
+    /// The vault folder to show the "Open folder as vault" help for, after a click on the
+    /// Obsidian button found the vault unknown or Obsidian's config unreadable. Not persisted.
+    pub obsidian_help: Option<PathBuf>,
     pub error: Option<String>,
     pub graph: GraphState,
     /// The sidebar card's mode. A preference of the app: it survives a change of room.
@@ -2481,6 +2484,7 @@ impl Default for MemoryTab {
             graph_indices: Vec::new(),
             editor: None,
             saving: false,
+            obsidian_help: None,
             error: None,
             graph: GraphState::default(),
             preview: VaultPreview::default(),
