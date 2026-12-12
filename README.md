@@ -104,7 +104,7 @@ In a Git workspace, each writing job gets its own worktree by default. Agents ca
 
 When a job ends, roomia commits its diff in the job's worktree as `Roomia chair job <id>` and lands it with a merge named `Merge roomia chair job <id>`. The job record keeps the agent, model and task for that id. So any change is reversible with plain Git, and `git blame` on a line leads to a job id and from there to the AI that wrote it. You can check this on this repository: its history is mostly those two kinds of commit.
 
-The Project tab of the desktop app, in progress, does that lookup for you. It shows the repository as a file browser, like GitHub's, and opens a file with blame in the gutter, naming the agent, model and job for every line, or saying when the line has no roomia mark. The pieces underneath are merged: the file tree, a streaming `git blame --incremental -M -C`, the attribution chain that reads job subjects, trailers and merge ancestry, a blame cache and syntax highlighting. The tab itself is not built yet.
+The Project tab of the desktop app does that lookup for you. It shows the repository as a file browser, like GitHub's, and opens a file with blame in the gutter, naming the agent, model and job for every line, or saying when the line has no roomia mark. The pieces underneath are merged: the file tree, a streaming `git blame --incremental -M -C`, the attribution chain that reads job subjects, trailers and merge ancestry, a blame cache and syntax highlighting.
 
 ### Tested before it lands
 
@@ -169,7 +169,7 @@ Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go 
 
 Cursor has a free plan. roomia reads its usage screen, but a free Cursor plan once showed 0% while real calls were refused, so treat those readings with care. TODO: the real free-tier numbers for Cursor.
 
-When OpenCode, agy or Devin answers that it hit a usage limit, roomia counts that as a limit and not as a failure, and an automatic call moves to the next agent. Cursor doesn't do this yet.
+When OpenCode, agy or Devin answers that it hit a usage limit, roomia counts that as a limit and not as a failure, and an automatic call moves to the next agent. Cursor works the same way: a usage-limit failure is recorded as a limit, and its quota reads as limited until the saved reset.
 
 The local model runs from the backlog. `roomia backlog add "task" --agent local --repeat` queues a task, and a background worker feeds approved tasks to the model one at a time. Before every job roomia asks your control command (`llm-local ok`) whether the machine may run it, and that is where your power and temperature checks live. Attach a verify command (`backlog add --verify`): a local model on a narrow task is fine most of the time, and once it wrote the wrong output file.
 
@@ -183,13 +183,21 @@ The settings behind this live under `[calls]` in `room.toml`: `session = "fresh"
 
 ## Status
 
-Early. The core and the CLI work on Linux. The desktop app is being built: the leader terminal, the Jobs and Memory tabs and the approval dialog exist, the Project tab is in progress, and it is not ready for everyday use yet.
+Early. The core and the CLI work on Linux. The desktop app is being built: the leader terminal, the Jobs, Memory and Project tabs and the approval dialog exist, and it is not ready for everyday use yet.
 
 Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy) and other distributions should work, but they have had much less use, so expect rough edges and please report them. macOS and Windows are not supported yet.
 
 ## Install
 
-See [INSTALL.md](INSTALL.md) for requirements, building the CLI and the app, and a first run.
+Linux only for now, and early. Copy the snippet below and give your agents a room.
+
+```bash
+git clone https://github.com/MatMoreiraG/roomia.git
+cd roomia
+cargo install --path crates/roomia-cli
+```
+
+See [INSTALL.md](INSTALL.md) for requirements, building the app and a first run.
 
 ## Why
 
@@ -303,6 +311,8 @@ roomia-app --check FILE      # exit 0 when the theme loads, 1 when not
 
 When a theme file is wrong, the active theme stays on reload, and at startup the app falls back to `theme.toml` or the built-in Tokyo Night Storm. A profile that fails is never applied silently: `roomia init` refuses and points at `roomia profile check`. `roomia-app --theme FILE` wins over the choice in Settings > Appearance.
 
+Guides for the files you are most likely to edit: [themes](docs/themes.md), [languages](docs/languages.md) and [crash reports](docs/crash-report.md).
+
 ### Advanced settings
 
 Settings shows a small set of rows by default. To see every Settings key with its default and a short description, run `roomia settings list --all`. The listing marks advanced keys and shows which file to edit. Add a key to `settings.json`, `hardware.toml`, the selected theme file, or the room’s `routing.toml` as listed, and its row appears in Settings. Turning a switch off saves `false`. Reset on an advanced row saves its default explicitly, keeping the row visible.
@@ -353,7 +363,7 @@ A small suite compared agents on tasks with a hidden check. The results are narr
 
 ## Plans
 
-- The desktop app: the leader's terminal in the middle, the rooms on one side, the queue, quota and chairs a glance away. Next is the Project tab described above.
+- The desktop app: the leader's terminal in the middle, the rooms on one side, the queue, quota and chairs a glance away.
 - Windows once Linux is solid.
 
 Platform-specific code lives behind `crates/roomia-core/src/platform/`.
