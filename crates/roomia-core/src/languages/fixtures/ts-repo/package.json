@@ -1,0 +1,7 @@
+{
+  "name": "ts-sample",
+  "private": true,
+  "scripts": {
+    "test": "vitest run"
+  }
+}

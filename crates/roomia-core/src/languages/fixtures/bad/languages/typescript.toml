@@ -1,0 +1,7 @@
+# Bad: the import pattern on line 6 has no `path` capture.
+name = "TypeScript"
+extensions = ["ts"]
+import_patterns = [
+  '''^import\s+.*from\s+['"](?<path>[^'"]+)['"]''',
+  '''^import\s+['"]([^'"]+)['"]''',
+]

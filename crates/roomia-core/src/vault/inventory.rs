@@ -5,6 +5,12 @@
 //! workspace root is a git repository, falling back to a directory walk otherwise), builds each
 //! crate's module tree from `lib.rs` / `main.rs` through `mod` and `#[path]`, expands `use` and
 //! `pub use` trees into file-to-file edges, and extracts settings, screens and programs.
+//!
+//! Other languages are read through their language spec (`crate::languages`, issue 112): the
+//! spec's extensions give a file its `lang`, its `doc_comments` the file doc, its regexes the
+//! imports and outline, its `entry_points` the package roots in [`Inventory::packages`] and its
+//! `ignore_dirs` extra folders to skip. A file with no spec is listed with its line count and,
+//! for code, the imports the generic patterns find and resolve.
 
 // Nothing outside the tests calls the inventory until `roomia vault inventory` (T12) and
 // `scaffold.rs` (T16) wire it in.
@@ -14,6 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result};
@@ -25,12 +32,23 @@ use syn::{
     ItemMod, ItemStruct, ItemTrait, Lit, Meta, UseTree, Visibility, spanned::Spanned,
 };
 
-use crate::room::atomic_write;
+use crate::{
+    languages::{LanguageSet, LanguageSpec, doc_above, leading_doc},
+    room::atomic_write,
+};
 
 use super::project_git;
 
-/// Rust files strictly longer than this many lines receive a full item outline.
+/// Code files strictly longer than this many lines receive a full item outline.
 pub const OUTLINE_MIN_LINES: usize = 900;
+
+/// Files larger than this are listed but not scanned with spec or generic patterns.
+const SCAN_MAX_BYTES: usize = 1024 * 1024;
+/// Lines longer than this (minified code) are not scanned with patterns.
+const SCAN_MAX_LINE: usize = 2_000;
+
+/// Languages from the fixed table that are data or markup: no generic import scan.
+const NOT_CODE: &[&str] = &["toml", "markdown", "json", "yaml", "text", "html", "css"];
 
 /// Directory names skipped by default when walking a workspace.
 const IGNORED_DIRS: &[&str] = &[".git", "target", "fixtures", "node_modules"];
@@ -63,6 +81,9 @@ pub struct Options {
     pub room: Option<PathBuf>,
     /// Optional override for the line count above which files get an outline.
     pub outline_min_lines: Option<usize>,
+    /// Language specs to use. `None` loads them: built-in, user and room specs when `room` is
+    /// set, built-in only otherwise.
+    pub languages: Option<Arc<LanguageSet>>,
 }
 
 /// Complete deterministic inventory of a workspace.
@@ -72,6 +93,8 @@ pub struct Inventory {
     pub files: Vec<FileEntry>,
     pub modules: Vec<ModuleEntry>,
     pub crates: Vec<CrateEntry>,
+    /// Package roots of every language with a spec, from its `entry_points`.
+    pub packages: Vec<PackageEntry>,
     pub edges: Vec<ImportEdge>,
     pub parse_failures: Vec<ParseFailure>,
     pub commands: Vec<CommandEntry>,
@@ -223,6 +246,19 @@ pub struct CrateEntry {
     pub bin_roots: Vec<String>,
 }
 
+/// A folder holding one of a language's `entry_points` (a Cargo crate, an npm package...).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PackageEntry {
+    /// Workspace-relative folder (`""` for the workspace root).
+    pub path: String,
+    /// Language id of the spec that found it.
+    pub lang: String,
+    /// The spec's `module_label` (`crate`, `package`...).
+    pub label: String,
+    /// The entry point found, relative to `path`.
+    pub entry_point: String,
+}
+
 /// A crate or source folder containing inventoried files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleEntry {
@@ -338,21 +374,32 @@ pub fn save(path: &Path, inventory: &Inventory) -> Result<()> {
 /// Walks `workspace` and produces a deterministic [`Inventory`].
 pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
     let outline_min_lines = options.outline_min_lines.unwrap_or(OUTLINE_MIN_LINES);
+    let langs = options.languages.clone().unwrap_or_else(|| {
+        Arc::new(match options.room.as_deref() {
+            Some(room) => LanguageSet::load(Some(room)),
+            None => LanguageSet::built_in(),
+        })
+    });
     let extra_ignores = compile_ignore_patterns(&options.ignore);
-    let raw_files = list_workspace_files(workspace)?;
+    let raw_files = list_workspace_files(workspace, &langs)?;
     let tracked: Vec<String> = raw_files
         .into_iter()
-        .filter(|rel| !is_ignored(rel, &extra_ignores))
+        .filter(|rel| !is_ignored(rel, &extra_ignores, &langs))
         .collect();
     let tracked_set: HashSet<String> = tracked.iter().cloned().collect();
+    let file_langs: HashMap<&str, String> = tracked
+        .iter()
+        .map(|rel| (rel.as_str(), detect_language(rel, &langs)))
+        .collect();
 
     let crates = discover_crates(workspace, &tracked, &tracked_set);
+    let packages = discover_packages(&tracked, &langs);
 
     // Read all Rust files once and parse them with `syn`.
     let mut rust_sources: HashMap<String, String> = HashMap::new();
     let mut parsed_files: HashMap<String, std::result::Result<syn::File, String>> = HashMap::new();
     for rel in &tracked {
-        if rel.ends_with(".rs")
+        if file_langs[rel.as_str()] == "rust"
             && let Ok(text) = fs::read_to_string(workspace.join(rel))
         {
             let parsed = syn::parse_file(&text).map_err(|err| err.to_string());
@@ -369,7 +416,8 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
     let mut reverse_edges: BTreeMap<String, BTreeSet<ImportedByEntry>> = BTreeMap::new();
 
     for rel in &tracked {
-        let lang = detect_language(rel);
+        let lang = file_langs[rel.as_str()].as_str();
+        let spec = langs.get(lang);
         let text = rust_sources.get(rel).map(String::as_str);
         let owned_text;
         let content = match text {
@@ -380,11 +428,7 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
             }
         };
         let lines = content.lines().count();
-        let doc = if lang == "rust" {
-            extract_inner_doc(content)
-        } else {
-            None
-        };
+        let doc = spec.and_then(|spec| leading_doc(content, &spec.doc_comments));
 
         let scope = mod_tree.file_scope.get(rel);
         let crate_name = scope
@@ -490,6 +534,60 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
                 });
             }
             entry.reexported_from = reexported.into_iter().collect();
+        } else if content.len() <= SCAN_MAX_BYTES {
+            // Spec-driven (or, without a spec, generic) imports and outline.
+            let (exts, roots, found) = match spec {
+                Some(spec) => {
+                    let (defines, outline, found) =
+                        scan_with_spec(content, spec, lines > outline_min_lines);
+                    entry.defines = defines;
+                    entry.outline = outline;
+                    (spec.extensions.clone(), spec.module_roots.clone(), found)
+                }
+                None if !NOT_CODE.contains(&lang) => {
+                    let own_ext = Path::new(rel)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase);
+                    let found = scan_imports(content, langs.generic_imports());
+                    (own_ext.into_iter().collect(), Vec::new(), found)
+                }
+                None => (Vec::new(), Vec::new(), Vec::new()),
+            };
+            let package = package_for(rel, lang, &packages);
+            for (path, line) in found {
+                let target_file = resolve_import(rel, &path, &exts, &roots, package, &tracked_set)
+                    .filter(|target| target != rel);
+                if let Some(target) = target_file.as_deref() {
+                    all_edges.insert(ImportEdge {
+                        from: rel.clone(),
+                        to: target.to_owned(),
+                        path: path.clone(),
+                        reexport: false,
+                        alias: None,
+                        glob: false,
+                    });
+                    reverse_edges
+                        .entry(target.to_owned())
+                        .or_default()
+                        .insert(ImportedByEntry {
+                            from_file: rel.clone(),
+                            path: path.clone(),
+                            reexport: false,
+                        });
+                } else if spec.is_none() {
+                    // Without a spec only imports that resolve are kept.
+                    continue;
+                }
+                entry.imports.push(ImportEntry {
+                    path,
+                    target_file,
+                    reexport: false,
+                    alias: None,
+                    glob: false,
+                    line,
+                });
+            }
         }
 
         files.push(entry);
@@ -510,6 +608,7 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
         files,
         modules,
         crates,
+        packages,
         edges: all_edges.into_iter().collect(),
         parse_failures,
         commands: Vec::new(),
@@ -518,6 +617,77 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
         programs,
         agents,
     })
+}
+
+/// What the inventory reads from one file on its own, for `roomia languages scan`: its `lang`,
+/// doc, defines, full outline (whatever its length) and raw imports, unresolved. Rust files go
+/// through `syn` as in [`collect`]; other files through their spec, or the generic import
+/// patterns when they have none.
+pub fn preview(rel: &str, content: &str, langs: &LanguageSet) -> FileEntry {
+    let lang = detect_language(rel, langs);
+    let spec = langs.get(&lang);
+    let mut entry = FileEntry {
+        path: rel.to_owned(),
+        lines: content.lines().count(),
+        doc: spec.and_then(|spec| leading_doc(content, &spec.doc_comments)),
+        lang: lang.clone(),
+        ..FileEntry::default()
+    };
+    let raw_imports = if lang == "rust" {
+        let uses = match syn::parse_file(content) {
+            Ok(ast) => {
+                let line_index = LineIndex::new(content);
+                let mut ctx = ExtractCtx {
+                    source: content,
+                    line_index: &line_index,
+                    need_outline: true,
+                    defines: Vec::new(),
+                    outline: Vec::new(),
+                    uses: Vec::new(),
+                };
+                extract_items(&ast.items, &[], &[], &mut ctx);
+                entry.defines = ctx.defines;
+                entry.outline = ctx.outline;
+                ctx.uses
+            }
+            Err(_) => {
+                entry.syn_failed = true;
+                let (defines, outline, uses) = fallback_scan_rust(content, &[], true);
+                entry.defines = defines;
+                entry.outline = outline;
+                uses
+            }
+        };
+        uses.into_iter()
+            .map(|raw| {
+                (
+                    format_use_path(raw.leading_colon, &raw.segments, raw.glob),
+                    raw.line,
+                )
+            })
+            .collect()
+    } else if let Some(spec) = spec {
+        let (defines, outline, found) = scan_with_spec(content, spec, true);
+        entry.defines = defines;
+        entry.outline = outline;
+        found
+    } else if !NOT_CODE.contains(&lang.as_str()) {
+        scan_imports(content, langs.generic_imports())
+    } else {
+        Vec::new()
+    };
+    entry.imports = raw_imports
+        .into_iter()
+        .map(|(path, line)| ImportEntry {
+            path,
+            target_file: None,
+            reexport: false,
+            alias: None,
+            glob: false,
+            line,
+        })
+        .collect();
+    entry
 }
 
 // ---------------------------------------------------------------------------
@@ -548,12 +718,14 @@ fn compile_ignore_patterns(patterns: &[String]) -> Vec<IgnoreRule> {
     rules
 }
 
-fn is_ignored(rel: &str, extra: &[IgnoreRule]) -> bool {
+fn is_ignored(rel: &str, extra: &[IgnoreRule], langs: &LanguageSet) -> bool {
     let path = Path::new(rel);
-    for component in path.components() {
+    let components: Vec<Component> = path.components().collect();
+    for (index, component) in components.iter().enumerate() {
         if let Component::Normal(name) = component
             && let Some(name) = name.to_str()
-            && IGNORED_DIRS.contains(&name)
+            && (IGNORED_DIRS.contains(&name)
+                || (index + 1 < components.len() && langs.ignores_dir(name)))
         {
             return true;
         }
@@ -589,7 +761,7 @@ fn is_ignored(rel: &str, extra: &[IgnoreRule]) -> bool {
     false
 }
 
-fn list_workspace_files(workspace: &Path) -> Result<Vec<String>> {
+fn list_workspace_files(workspace: &Path, langs: &LanguageSet) -> Result<Vec<String>> {
     if workspace.join(".git").exists()
         && let Ok(out) = project_git(workspace).args(["ls-files", "-z"]).output()
         && out.status.success()
@@ -610,13 +782,18 @@ fn list_workspace_files(workspace: &Path) -> Result<Vec<String>> {
     }
 
     let mut files = Vec::new();
-    walk_dir_files(workspace, workspace, &mut files)?;
+    walk_dir_files(workspace, workspace, langs, &mut files)?;
     files.sort();
     files.dedup();
     Ok(files)
 }
 
-fn walk_dir_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+fn walk_dir_files(
+    root: &Path,
+    dir: &Path,
+    langs: &LanguageSet,
+    out: &mut Vec<String>,
+) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return Ok(()),
@@ -632,10 +809,13 @@ fn walk_dir_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> 
         }
         let path = entry.path();
         if file_type.is_dir() {
-            if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_ref()) {
+            if name.starts_with('.')
+                || IGNORED_DIRS.contains(&name.as_ref())
+                || langs.ignores_dir(&name)
+            {
                 continue;
             }
-            walk_dir_files(root, &path, out)?;
+            walk_dir_files(root, &path, langs, out)?;
         } else if file_type.is_file()
             && let Ok(rel) = path.strip_prefix(root)
             && let Some(rel) = rel.to_str()
@@ -646,7 +826,16 @@ fn walk_dir_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> 
     Ok(())
 }
 
-fn detect_language(rel: &str) -> &'static str {
+/// The id of the spec whose extension `rel` has, else a name from the fixed table below (data
+/// and markup formats, and languages without a spec yet), else `unknown`.
+fn detect_language(rel: &str, langs: &LanguageSet) -> String {
+    match langs.for_path(rel) {
+        Some(spec) => spec.id.clone(),
+        None => fixed_language(rel).to_owned(),
+    }
+}
+
+fn fixed_language(rel: &str) -> &'static str {
     let path = Path::new(rel);
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         match name {
@@ -678,78 +867,323 @@ fn detect_language(rel: &str) -> &'static str {
 
 /// Extracts the first paragraph of leading `//!` (or `/*! ... */`) inner doc comments.
 fn extract_inner_doc(source: &str) -> Option<String> {
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let mut lines = source.lines().peekable();
+    use crate::languages::DocMarker;
+    let markers = [
+        DocMarker::Line("//!".to_owned()),
+        DocMarker::Block {
+            open: "/*!".to_owned(),
+            close: "*/".to_owned(),
+        },
+    ];
+    leading_doc(source, &markers)
+}
 
-    // Skip shebang on line 1 if present (`#!/...`, not `#![...]`).
-    if let Some(first) = lines.peek()
-        && first.starts_with("#!")
-        && !first.starts_with("#![")
-    {
-        lines.next();
-    }
+// ---------------------------------------------------------------------------
+// Spec-driven scanning (languages other than Rust)
+// ---------------------------------------------------------------------------
 
-    let mut para = Vec::new();
-    let mut in_block = false;
-
-    for raw in lines {
-        let trimmed = raw.trim();
-        if in_block {
-            if let Some(before_end) = trimmed.strip_suffix("*/") {
-                let piece = before_end.trim_start_matches('*').trim();
-                if !piece.is_empty() {
-                    para.push(piece.to_owned());
-                }
-                break;
+/// Defines, outline (when `need_outline`) and raw imports `(path, line)` found with `spec`'s
+/// patterns, one line at a time.
+fn scan_with_spec(
+    content: &str,
+    spec: &LanguageSpec,
+    need_outline: bool,
+) -> (Vec<ItemEntry>, Vec<OutlineEntry>, Vec<(String, usize)>) {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut found: Vec<(ItemEntry, bool)> = Vec::new();
+    if !spec.outline_patterns.is_empty() {
+        for (index, line) in lines.iter().enumerate() {
+            if line.len() > SCAN_MAX_LINE {
+                continue;
             }
-            let piece = trimmed.trim_start_matches('*').trim();
-            if piece.is_empty() {
-                if !para.is_empty() {
-                    break;
-                }
-            } else {
-                para.push(piece.to_owned());
+            let Some((pattern, caps)) = spec
+                .outline_patterns
+                .iter()
+                .find_map(|pattern| Some((pattern, pattern.regex.captures(line)?)))
+            else {
+                continue;
+            };
+            let Some(name) = caps.name("name").map(|m| m.as_str().to_owned()) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
             }
-            continue;
+            let kind_text = caps
+                .name("kind")
+                .map(|m| m.as_str())
+                .unwrap_or_else(|| caps.get(0).map_or("", |m| m.as_str()));
+            let visibility = caps
+                .name("vis")
+                .map(|m| m.as_str().trim().to_owned())
+                .unwrap_or_default();
+            let defines = !pattern.has_vis || !visibility.is_empty();
+            let mut signature = collapse_ws(line.trim());
+            if let Some(stripped) = signature.strip_suffix('{') {
+                signature = stripped.trim_end().to_owned();
+            }
+            if signature.chars().count() > 200 {
+                signature = signature.chars().take(200).collect::<String>() + "…";
+            }
+            found.push((
+                ItemEntry {
+                    kind: kind_from_word(kind_text),
+                    name,
+                    visibility,
+                    signature,
+                    doc: doc_above(&lines, index, &spec.doc_comments),
+                    start_line: index + 1,
+                    end_line: index + 1,
+                },
+                defines,
+            ));
         }
-
-        if let Some(rest) = trimmed.strip_prefix("//!") {
-            let text = rest.trim();
-            if text.is_empty() {
-                if !para.is_empty() {
-                    break;
-                }
-            } else {
-                para.push(text.to_owned());
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("/*!") {
-            if !para.is_empty() {
-                break;
-            }
-            if let Some(single) = rest.strip_suffix("*/") {
-                let text = single.trim();
-                if !text.is_empty() {
-                    para.push(text.to_owned());
-                }
-                break;
-            }
-            let text = rest.trim();
-            if !text.is_empty() {
-                para.push(text.to_owned());
-            }
-            in_block = true;
-        } else if trimmed.is_empty() && para.is_empty() {
-            continue;
-        } else {
-            break;
-        }
     }
-
-    if para.is_empty() {
-        None
+    // An item runs until the line before the next one, without trailing blank lines.
+    let starts: Vec<usize> = found.iter().map(|(item, _)| item.start_line).collect();
+    for (at, (item, _)) in found.iter_mut().enumerate() {
+        let mut end = starts.get(at + 1).map_or(lines.len(), |next| next - 1);
+        while end > item.start_line && lines[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+        item.end_line = end.max(item.start_line);
+    }
+    let outline = if need_outline {
+        found
+            .iter()
+            .map(|(item, _)| OutlineEntry {
+                kind: item.kind,
+                name: item.name.clone(),
+                visibility: item.visibility.clone(),
+                signature: item.signature.clone(),
+                doc: item.doc.clone(),
+                start_line: item.start_line,
+                end_line: item.end_line,
+            })
+            .collect()
     } else {
-        Some(para.join(" "))
+        Vec::new()
+    };
+    let defines = found
+        .into_iter()
+        .filter_map(|(item, defines)| defines.then_some(item))
+        .collect();
+    (
+        defines,
+        outline,
+        scan_imports(content, &spec.import_patterns),
+    )
+}
+
+/// Every `path` capture of `patterns`, one line at a time, as `(path, 1-based line)`.
+fn scan_imports(content: &str, patterns: &[regex::Regex]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    if patterns.is_empty() {
+        return out;
     }
+    for (index, line) in content.lines().enumerate() {
+        if line.len() > SCAN_MAX_LINE {
+            continue;
+        }
+        for pattern in patterns {
+            for caps in pattern.captures_iter(line) {
+                if let Some(path) = caps.name("path") {
+                    let path = path.as_str().trim();
+                    if !path.is_empty() && !out.iter().any(|(p, l)| p == path && *l == index + 1) {
+                        out.push((path.to_owned(), index + 1));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The [`ItemKind`] for the first known keyword in `text` (a `kind` capture or the whole
+/// match); [`ItemKind::Fn`] when none is known.
+fn kind_from_word(text: &str) -> ItemKind {
+    for word in text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+    {
+        let kind = match word.to_ascii_lowercase().as_str() {
+            "fn" | "func" | "function" | "def" | "defn" | "method" | "sub" | "proc" => ItemKind::Fn,
+            "class" | "struct" | "record" | "object" | "data" => ItemKind::Struct,
+            "enum" => ItemKind::Enum,
+            "interface" | "trait" | "protocol" => ItemKind::Trait,
+            "type" | "typedef" | "typealias" | "alias" => ItemKind::Type,
+            "const" | "let" | "var" | "val" | "static" => ItemKind::Const,
+            "module" | "mod" | "namespace" | "package" => ItemKind::Mod,
+            "macro" | "defmacro" => ItemKind::Macro,
+            "union" => ItemKind::Union,
+            "impl" | "extension" => ItemKind::Impl,
+            _ => continue,
+        };
+        return kind;
+    }
+    ItemKind::Fn
+}
+
+/// Package roots: folders holding one of a spec's `entry_points`.
+fn discover_packages(tracked: &[String], langs: &LanguageSet) -> Vec<PackageEntry> {
+    let mut out: BTreeSet<PackageEntry> = BTreeSet::new();
+    for spec in langs.specs() {
+        for entry in &spec.entry_points {
+            for rel in tracked {
+                let root = if entry.contains('/') {
+                    if rel == entry {
+                        Some(String::new())
+                    } else {
+                        rel.strip_suffix(entry.as_str())
+                            .and_then(|head| head.strip_suffix('/'))
+                            .map(str::to_owned)
+                    }
+                } else if rel.rsplit('/').next() == Some(entry.as_str()) {
+                    Some(parent_rel(rel))
+                } else {
+                    None
+                };
+                if let Some(path) = root {
+                    out.insert(PackageEntry {
+                        path,
+                        lang: spec.id.clone(),
+                        label: spec.module_label.clone(),
+                        entry_point: entry.clone(),
+                    });
+                }
+            }
+        }
+    }
+    // One entry per folder and language: the first entry point listed wins.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut packages: Vec<PackageEntry> = Vec::new();
+    for spec in langs.specs() {
+        for entry in &spec.entry_points {
+            for package in out
+                .iter()
+                .filter(|p| p.lang == spec.id && &p.entry_point == entry)
+            {
+                if seen.insert((package.path.clone(), package.lang.clone())) {
+                    packages.push(package.clone());
+                }
+            }
+        }
+    }
+    packages.sort();
+    packages
+}
+
+/// The deepest package root of language `lang` holding `rel`.
+fn package_for<'a>(rel: &str, lang: &str, packages: &'a [PackageEntry]) -> Option<&'a str> {
+    packages
+        .iter()
+        .filter(|p| {
+            p.lang == lang && (p.path.is_empty() || rel.starts_with(&format!("{}/", p.path)))
+        })
+        .max_by_key(|p| p.path.len())
+        .map(|p| p.path.as_str())
+}
+
+/// Resolves an import path found by a pattern to a tracked file (see `docs/languages.md`,
+/// "How an import becomes an edge").
+fn resolve_import(
+    from: &str,
+    raw: &str,
+    exts: &[String],
+    roots: &[String],
+    package: Option<&str>,
+    tracked: &HashSet<String>,
+) -> Option<String> {
+    let raw = raw.trim();
+    let dir = parent_rel(from);
+    if raw.is_empty() {
+        return None;
+    }
+    if raw == "." || raw == ".." || raw.starts_with("./") || raw.starts_with("../") {
+        return file_for(&join_rel(&dir, raw), exts, tracked);
+    }
+    if let Some(rest) = raw.strip_prefix('/') {
+        return file_for(rest, exts, tracked);
+    }
+    if raw.starts_with('.') {
+        // Dotted relative import: one dot is this folder, each extra dot one folder up.
+        let dots = raw.chars().take_while(|c| *c == '.').count();
+        let mut base = dir;
+        for _ in 1..dots {
+            base = parent_rel(&base);
+        }
+        let rest = raw[dots..].replace('.', "/");
+        return file_for(&join_rel(&base, &rest), exts, tracked);
+    }
+
+    let mut forms = vec![raw.to_owned()];
+    if !raw.contains('/') && (raw.contains('.') || raw.contains("::")) {
+        forms.push(raw.replace("::", "/").replace('.', "/"));
+    }
+    let package = package.unwrap_or("");
+    let mut bases: Vec<String> = Vec::new();
+    if roots.is_empty() {
+        bases.push(package.to_owned());
+    }
+    for root in roots {
+        bases.push(join_rel(package, root));
+    }
+    if !package.is_empty() {
+        for root in roots {
+            bases.push(join_rel("", root));
+        }
+    }
+    bases.push(dir);
+    let mut tried: HashSet<String> = HashSet::new();
+    for base in &bases {
+        for form in &forms {
+            let candidate = join_rel(base, form);
+            if tried.insert(candidate.clone())
+                && let Some(found) = file_for(&candidate, exts, tracked)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// `base` itself, `base.EXT`, `base` with its extension swapped for each `EXT`, or
+/// `base/index.EXT`, `base/__init__.EXT`, `base/mod.EXT`.
+fn file_for(base: &str, exts: &[String], tracked: &HashSet<String>) -> Option<String> {
+    if base.is_empty() {
+        return None;
+    }
+    if tracked.contains(base) {
+        return Some(base.to_owned());
+    }
+    for ext in exts {
+        let candidate = format!("{base}.{ext}");
+        if tracked.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let name = base.rsplit('/').next().unwrap_or(base);
+    if let Some((stem, _)) = name.rsplit_once('.')
+        && !stem.is_empty()
+    {
+        let head = &base[..base.len() - name.len()];
+        for ext in exts {
+            let candidate = format!("{head}{stem}.{ext}");
+            if tracked.contains(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for index in ["index", "__init__", "mod"] {
+        for ext in exts {
+            let candidate = format!("{base}/{index}.{ext}");
+            if tracked.contains(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -3249,6 +3683,7 @@ mod tests {
             ignore: vec!["generated/".to_owned()],
             room: Some(room.path().to_path_buf()),
             outline_min_lines: None,
+            languages: Some(Arc::new(LanguageSet::built_in())),
         };
         let inv = collect(dir.path(), &opts).expect("collect workspace");
 
@@ -3411,6 +3846,223 @@ mod tests {
         let inv = collect(dir.path(), &Options::default()).expect("collect git repo");
         assert!(inv.files.iter().any(|f| f.path == "src/lib.rs"));
         assert!(!inv.files.iter().any(|f| f.path == "src/untracked.rs"));
+    }
+
+    fn ts_repo() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/languages/fixtures/ts-repo")
+    }
+
+    fn file<'a>(inv: &'a Inventory, path: &str) -> &'a FileEntry {
+        inv.files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("{path} not inventoried"))
+    }
+
+    #[test]
+    fn typescript_repo_is_read_through_its_spec() {
+        let options = Options {
+            languages: Some(Arc::new(LanguageSet::built_in())),
+            ..Options::default()
+        };
+        let inv = collect(&ts_repo(), &options).expect("collect ts repo");
+
+        // `dist` comes from the typescript spec's ignore_dirs; `.roomia` is hidden.
+        assert!(!inv.files.iter().any(|f| f.path.starts_with("dist/")));
+        assert!(!inv.files.iter().any(|f| f.path.starts_with(".roomia/")));
+
+        let index = file(&inv, "src/index.ts");
+        assert_eq!(index.lang, "typescript");
+        assert_eq!(
+            index.doc.as_deref(),
+            Some("Entry point of the sample package. Wires the store to the helpers.")
+        );
+        // Relative, directory (index.ts), baseUrl-style (module_roots) and re-export imports.
+        assert!(has_edge(&inv, "src/index.ts", "src/util.ts", None));
+        assert!(has_edge(&inv, "src/index.ts", "src/types.ts", None));
+        assert!(has_edge(&inv, "src/index.ts", "src/models/index.ts", None));
+        assert!(has_edge(&inv, "src/index.ts", "src/models/user.ts", None));
+        assert!(has_edge(
+            &inv,
+            "src/models/index.ts",
+            "src/models/user.ts",
+            None
+        ));
+        // The closing line of a multi-line import, and a bare path under `src`.
+        assert!(has_edge(&inv, "src/models/user.ts", "src/util.ts", None));
+        assert!(has_edge(&inv, "src/models/user.ts", "src/types.ts", None));
+        // Packages from npm stay unresolved but are listed.
+        let express = index
+            .imports
+            .iter()
+            .find(|i| i.path == "express")
+            .expect("express import");
+        assert_eq!(express.target_file, None);
+        assert_eq!(express.line, 12);
+        assert!(index.imports.iter().any(|i| i.path == "reflect-metadata"));
+
+        // Exported items are defines; the outline only comes past the line limit.
+        let names: Vec<(&str, ItemKind)> = index
+            .defines
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind))
+            .collect();
+        assert_eq!(
+            names,
+            [("main", ItemKind::Fn), ("VERSION", ItemKind::Const)]
+        );
+        let main = &index.defines[0];
+        assert_eq!(main.visibility, "export");
+        assert_eq!(main.doc.as_deref(), Some("Starts the app."));
+        assert_eq!((main.start_line, main.end_line), (18, 21));
+        assert!(
+            main.signature
+                .starts_with("export async function main(id: Id)")
+        );
+        assert!(index.outline.is_empty());
+
+        let user = file(&inv, "src/models/user.ts");
+        let kinds: Vec<(&str, ItemKind)> = user
+            .defines
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("User", ItemKind::Trait),
+                ("UserStore", ItemKind::Struct),
+                ("Role", ItemKind::Enum)
+            ]
+        );
+        assert_eq!(user.doc, None);
+        assert!(
+            file(&inv, "src/util.ts")
+                .imported_by
+                .iter()
+                .any(|i| i.from_file == "src/models/user.ts")
+        );
+
+        // A low outline limit gives every match, exported or not.
+        let small = collect(
+            &ts_repo(),
+            &Options {
+                outline_min_lines: Some(3),
+                ..options.clone()
+            },
+        )
+        .expect("collect with outline");
+        let outline: Vec<&str> = file(&small, "src/util.ts")
+            .outline
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect();
+        assert_eq!(outline, ["add", "internalOnly"]);
+
+        // The package root comes from the first entry point the spec lists.
+        assert_eq!(
+            inv.packages,
+            vec![PackageEntry {
+                path: String::new(),
+                lang: "typescript".into(),
+                label: "package".into(),
+                entry_point: "package.json".into(),
+            }]
+        );
+
+        // No spec: shell and Ruby fall back to resolved generic imports only.
+        assert_eq!(file(&inv, "scripts/build.sh").lang, "shell");
+        assert!(has_edge(&inv, "scripts/build.sh", "scripts/env.sh", None));
+        let report = file(&inv, "lib/report.rb");
+        assert_eq!(report.lang, "unknown");
+        assert_eq!(report.doc, None);
+        assert!(report.defines.is_empty());
+        assert!(has_edge(&inv, "lib/report.rb", "lib/format.rb", None));
+        assert!(report.imports.iter().all(|i| i.target_file.is_some()));
+        assert_eq!(file(&inv, "package.json").lang, "json");
+    }
+
+    #[test]
+    fn a_room_language_file_adds_a_language_to_the_inventory() {
+        let room = ts_repo().join(".roomia");
+        let langs = LanguageSet::from_dirs(None, Some(&room));
+        assert_eq!(langs.invalid(), &[]);
+        let inv = collect(
+            &ts_repo(),
+            &Options {
+                room: Some(room),
+                languages: Some(Arc::new(langs)),
+                ..Options::default()
+            },
+        )
+        .expect("collect with ruby");
+
+        let report = file(&inv, "lib/report.rb");
+        assert_eq!(report.lang, "ruby");
+        assert_eq!(report.doc.as_deref(), Some("Prints a report."));
+        let names: Vec<(&str, ItemKind)> = report
+            .defines
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind))
+            .collect();
+        assert_eq!(
+            names,
+            [("Report", ItemKind::Struct), ("render", ItemKind::Fn)]
+        );
+        assert!(has_edge(&inv, "lib/report.rb", "lib/format.rb", None));
+        let format = file(&inv, "lib/format.rb");
+        assert_eq!(format.defines[0].kind, ItemKind::Mod);
+        assert_eq!(format.defines[1].name, "call");
+    }
+
+    #[test]
+    fn resolve_import_handles_dotted_and_swapped_extensions() {
+        let tracked: HashSet<String> = [
+            "pkg/a/b.py",
+            "pkg/a/__init__.py",
+            "pkg/c.py",
+            "web/src/x.ts",
+            "inc/util.h",
+            "inc/main.c",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let py = ["py".to_owned()];
+        let roots = [".".to_owned()];
+        // `from .b import x` inside pkg/a, `from ..c import y`, absolute dotted `pkg.a.b`.
+        assert_eq!(
+            resolve_import("pkg/a/m.py", ".b", &py, &roots, None, &tracked).as_deref(),
+            Some("pkg/a/b.py")
+        );
+        assert_eq!(
+            resolve_import("pkg/a/m.py", "..c", &py, &roots, None, &tracked).as_deref(),
+            Some("pkg/c.py")
+        );
+        assert_eq!(
+            resolve_import("x.py", "pkg.a.b", &py, &roots, None, &tracked).as_deref(),
+            Some("pkg/a/b.py")
+        );
+        assert_eq!(
+            resolve_import("x.py", "pkg.a", &py, &roots, None, &tracked).as_deref(),
+            Some("pkg/a/__init__.py")
+        );
+        // ESM style `./x.js` that is really x.ts.
+        let ts = ["ts".to_owned()];
+        assert_eq!(
+            resolve_import("web/src/y.ts", "./x.js", &ts, &[], Some("web"), &tracked).as_deref(),
+            Some("web/src/x.ts")
+        );
+        // A bare file name with its extension stays a file name.
+        let c = ["c".to_owned(), "h".to_owned()];
+        assert_eq!(
+            resolve_import("inc/main.c", "util.h", &c, &[], None, &tracked).as_deref(),
+            Some("inc/util.h")
+        );
+        assert_eq!(
+            resolve_import("inc/main.c", "stdio.h", &c, &[], None, &tracked),
+            None
+        );
     }
 
     #[test]

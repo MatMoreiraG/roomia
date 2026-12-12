@@ -1,0 +1,3 @@
+# Bad: not valid TOML (the string on line 3 is never closed).
+name = "Broken"
+extensions = ["brk]

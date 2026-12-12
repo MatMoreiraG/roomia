@@ -18,6 +18,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 use crate::{
     adapter::{CallTimeout, spawn_checked},
     call_policy::TestPolicy,
+    languages::{self, CommandTrust, LanguageSet},
     room::{Room, atomic_write},
 };
 
@@ -285,23 +286,87 @@ fn push_unique(out: &mut Vec<TestCmd>, folder: PathBuf, command: String) {
     }
 }
 
-/// Detect test commands from marker files at the workspace root and up to two levels below it.
-///
-/// A folder with several markers yields one command, in this order: `Cargo.toml`, `package.json`,
-/// `pyproject.toml`, `go.mod`, `Makefile`. Hidden folders, `target`, and `node_modules` are skipped.
+/// A `test_command` from a user or room language file that the room has not approved. It is
+/// shown and stored under `[languages.proposed]`, never run.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Proposal {
+    pub folder: PathBuf,
+    pub language: String,
+    pub command: String,
+}
+
+/// What [`detect_with`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Detection {
+    /// One command per folder, usable as `[tests]` entries.
+    pub commands: Vec<(PathBuf, String)>,
+    pub proposals: Vec<Proposal>,
+}
+
+/// Markers checked after every language spec, for build tools that have no spec yet.
+const OTHER_MARKERS: &[(&str, &str)] = &[
+    ("pyproject.toml", "python -m pytest"),
+    ("go.mod", "go test ./..."),
+    ("Makefile", "make test"),
+];
+
+/// Detect test commands from marker files at the workspace root and up to two levels below it,
+/// with the built-in language specs only.
 pub fn detect(workspace: &Path) -> Vec<(PathBuf, String)> {
-    let mut out = Vec::new();
-    walk(workspace, workspace, 0, &mut out);
-    out.sort();
+    detect_with(workspace, &LanguageSet::built_in(), &BTreeMap::new()).commands
+}
+
+/// Detect test commands with `langs`. Each folder gets at most one command: the specs' markers
+/// are tried in [`LanguageSet::specs`] order (built-in `rust` then `typescript`, then other ids
+/// alphabetically), then [`OTHER_MARKERS`]. A spec's command is used when it is trusted or
+/// `approved` holds that exact command for its language; otherwise it becomes a [`Proposal`]
+/// and the search goes on. Hidden folders, `target`, `node_modules` and every spec's
+/// `ignore_dirs` are skipped.
+pub fn detect_with(
+    workspace: &Path,
+    langs: &LanguageSet,
+    approved: &BTreeMap<String, String>,
+) -> Detection {
+    let mut out = Detection::default();
+    walk(workspace, workspace, 0, langs, approved, &mut out);
+    out.commands.sort();
+    out.proposals.sort();
+    out.proposals.dedup();
     out
 }
 
-/// Renders the detected commands and optionally adds them to `room.toml`.
+/// Renders the detected commands and optionally adds them to `room.toml`. Unapproved commands
+/// from language files are listed as comments and, with `write`, stored as proposals.
 pub fn detect_config(room: &Room, write: bool) -> Result<String> {
-    let detected = detect(&room.workspace());
+    let langs = LanguageSet::load(Some(room.path()));
+    let approved = languages::approved(room.path())?;
+    let Detection {
+        commands: detected,
+        proposals,
+    } = detect_with(&room.workspace(), &langs, &approved);
     let mut proposal = DocumentMut::new();
     proposal["tests"] = Item::Table(Table::new());
     add_detected(&mut proposal, &detected)?;
+    let mut text = proposal.to_string();
+    for item in &proposals {
+        let folder = if item.folder.as_os_str().is_empty() {
+            "the workspace root".to_owned()
+        } else {
+            item.folder.display().to_string()
+        };
+        text.push_str(&format!(
+            "# Not approved: the {} language file proposes `{}` for {folder}. Approve it once \
+             with `roomia languages approve {}`.\n",
+            item.language, item.command, item.language
+        ));
+    }
+    if write && !proposals.is_empty() {
+        let stored: BTreeMap<String, String> = proposals
+            .iter()
+            .map(|item| (item.language.clone(), item.command.clone()))
+            .collect();
+        languages::propose(room.path(), &stored)?;
+    }
     if write && !detected.is_empty() {
         let lock = File::open(room.path())?;
         lock.lock()?;
@@ -320,7 +385,7 @@ pub fn detect_config(room: &Room, write: bool) -> Result<String> {
             atomic_write(&path, updated.as_bytes())?;
         }
     }
-    Ok(proposal.to_string())
+    Ok(text)
 }
 
 fn add_detected(config: &mut DocumentMut, detected: &[(PathBuf, String)]) -> Result<()> {
@@ -352,10 +417,17 @@ fn add_suggestion(table: &mut dyn TableLike, key: &str, command: &str) {
     }
 }
 
-fn walk(workspace: &Path, dir: &Path, depth: usize, out: &mut Vec<(PathBuf, String)>) {
-    if let Some(command) = marker_command(dir) {
-        let folder = dir.strip_prefix(workspace).unwrap_or(dir).to_path_buf();
-        out.push((folder, command));
+fn walk(
+    workspace: &Path,
+    dir: &Path,
+    depth: usize,
+    langs: &LanguageSet,
+    approved: &BTreeMap<String, String>,
+    out: &mut Detection,
+) {
+    let folder = dir.strip_prefix(workspace).unwrap_or(dir).to_path_buf();
+    if let Some(command) = marker_command(dir, &folder, langs, approved, &mut out.proposals) {
+        out.commands.push((folder, command));
     }
     if depth >= 2 {
         return;
@@ -372,7 +444,10 @@ fn walk(workspace: &Path, dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Stri
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules") {
+            if name.starts_with('.')
+                || matches!(name.as_ref(), "target" | "node_modules")
+                || langs.ignores_dir(&name)
+            {
                 return None;
             }
             Some(entry.path())
@@ -380,35 +455,96 @@ fn walk(workspace: &Path, dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Stri
         .collect();
     children.sort();
     for child in children {
-        walk(workspace, &child, depth + 1, out);
+        walk(workspace, &child, depth + 1, langs, approved, out);
     }
 }
 
-fn marker_command(dir: &Path) -> Option<String> {
-    if let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) {
-        return Some(if cargo_workspace(&text) {
-            "cargo test --workspace".into()
-        } else {
-            "cargo test".into()
-        });
+/// The command for `dir`: the first spec (in gate order) with a `test_command` and a marker
+/// present here whose command may run, else the first of [`OTHER_MARKERS`]. Unapproved spec
+/// commands are pushed to `proposals`.
+fn marker_command(
+    dir: &Path,
+    folder: &Path,
+    langs: &LanguageSet,
+    approved: &BTreeMap<String, String>,
+    proposals: &mut Vec<Proposal>,
+) -> Option<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let present = |marker: &str| -> Option<String> {
+        names
+            .iter()
+            .find(|name| marker_matches(marker, name) && marker_counts(dir, name))
+            .cloned()
+    };
+
+    for spec in langs.specs() {
+        let Some(command) = spec.test_command.as_deref() else {
+            continue;
+        };
+        let Some(found) = spec.test_markers.iter().find_map(|marker| present(marker)) else {
+            continue;
+        };
+        match langs.command_trust(spec, approved) {
+            Some(CommandTrust::Trusted | CommandTrust::Approved) => {
+                return Some(refine_command(dir, &found, command));
+            }
+            Some(CommandTrust::Proposed) => proposals.push(Proposal {
+                folder: folder.to_owned(),
+                language: spec.id.clone(),
+                command: command.to_owned(),
+            }),
+            None => {}
+        }
     }
-    if let Ok(text) = fs::read_to_string(dir.join("package.json"))
-        && package_has_test(&text)
+    OTHER_MARKERS
+        .iter()
+        .find(|(marker, _)| present(marker).is_some())
+        .map(|(_, command)| (*command).to_owned())
+}
+
+/// A marker is a file or folder name, or a glob such as `jest.config.*`.
+fn marker_matches(marker: &str, name: &str) -> bool {
+    if marker.contains(['*', '?', '[']) {
+        gix_glob::Pattern::from_bytes(marker.as_bytes()).is_some_and(|glob| {
+            glob.matches(
+                bstr::BStr::new(name.as_bytes()),
+                gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
+            )
+        })
+    } else {
+        marker == name
+    }
+}
+
+/// Two marker names are read, not just found: a `package.json` counts only with a `test`
+/// script and a `Makefile` only with a `test` target.
+fn marker_counts(dir: &Path, name: &str) -> bool {
+    match name {
+        "package.json" => {
+            fs::read_to_string(dir.join(name)).is_ok_and(|text| package_has_test(&text))
+        }
+        "Makefile" => fs::read_to_string(dir.join(name)).is_ok_and(|text| makefile_has_test(&text)),
+        _ => true,
+    }
+}
+
+/// `cargo test` found through a `Cargo.toml` with a `[workspace]` table becomes
+/// `cargo test --workspace`.
+fn refine_command(dir: &Path, marker: &str, command: &str) -> String {
+    if marker == "Cargo.toml"
+        && command == "cargo test"
+        && fs::read_to_string(dir.join(marker)).is_ok_and(|text| cargo_workspace(&text))
     {
-        return Some("npm test".into());
+        return "cargo test --workspace".to_owned();
     }
-    if dir.join("pyproject.toml").is_file() {
-        return Some("python -m pytest".into());
-    }
-    if dir.join("go.mod").is_file() {
-        return Some("go test ./...".into());
-    }
-    if let Ok(text) = fs::read_to_string(dir.join("Makefile"))
-        && makefile_has_test(&text)
-    {
-        return Some("make test".into());
-    }
-    None
+    command.to_owned()
 }
 
 fn cargo_workspace(text: &str) -> bool {
@@ -973,6 +1109,93 @@ mod tests {
         assert_eq!(detected(&found, "deep/nested"), Some("python -m pytest"));
         assert_eq!(detected(&found, "too/deep/nested"), None);
         Ok(())
+    }
+
+    #[test]
+    fn language_file_commands_wait_for_one_approval_per_room() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workspace = dir.path().join("project");
+        let room = dir.path().join("room");
+        fs::create_dir_all(room.join("languages"))?;
+        fs::write(workspace_file(&workspace, "Cargo.toml")?, "[workspace]\n")?;
+        fs::write(
+            workspace_file(&workspace, "web/package.json")?,
+            r#"{"scripts":{"test":"vitest"}}"#,
+        )?;
+        fs::write(
+            workspace_file(&workspace, "py/pyproject.toml")?,
+            "[project]\n",
+        )?;
+        fs::write(workspace_file(&workspace, "cs/App.csproj")?, "<Project/>\n")?;
+        // Skipped through the python spec's ignore_dirs.
+        fs::write(workspace_file(&workspace, "venv/pyproject.toml")?, "")?;
+        fs::write(
+            room.join("languages/python.toml"),
+            "name = \"Python\"\nextensions = [\"py\"]\nignore_dirs = [\"venv\"]\n\
+             test_markers = [\"pyproject.toml\"]\ntest_command = \"uv run pytest\"\n",
+        )?;
+        fs::write(
+            room.join("languages/csharp.toml"),
+            "name = \"C#\"\nextensions = [\"cs\"]\ntest_markers = [\"*.csproj\"]\n\
+             test_command = \"dotnet test\"\n",
+        )?;
+        let langs = LanguageSet::from_dirs(None, Some(&room));
+        assert_eq!(langs.invalid(), &[]);
+
+        // Not approved: python falls back to the old pyproject command, C# has none.
+        let found = detect_with(&workspace, &langs, &BTreeMap::new());
+        assert_eq!(
+            detected(&found.commands, ""),
+            Some("cargo test --workspace")
+        );
+        assert_eq!(detected(&found.commands, "web"), Some("npm test"));
+        assert_eq!(detected(&found.commands, "py"), Some("python -m pytest"));
+        assert_eq!(detected(&found.commands, "cs"), None);
+        assert_eq!(detected(&found.commands, "venv"), None);
+        assert_eq!(
+            found.proposals,
+            vec![
+                Proposal {
+                    folder: "cs".into(),
+                    language: "csharp".into(),
+                    command: "dotnet test".into()
+                },
+                Proposal {
+                    folder: "py".into(),
+                    language: "python".into(),
+                    command: "uv run pytest".into()
+                },
+            ]
+        );
+
+        // Approved once in room.toml: each folder gets its language's command.
+        languages::approve(&room, "python", "uv run pytest")?;
+        languages::approve(&room, "csharp", "dotnet test")?;
+        let found = detect_with(&workspace, &langs, &languages::approved(&room)?);
+        assert_eq!(detected(&found.commands, "py"), Some("uv run pytest"));
+        assert_eq!(detected(&found.commands, "cs"), Some("dotnet test"));
+        assert_eq!(detected(&found.commands, "web"), Some("npm test"));
+        assert!(found.proposals.is_empty());
+
+        // A room override of a built-in with a new command is a proposal too.
+        fs::write(
+            room.join("languages/typescript.toml"),
+            "name = \"TypeScript\"\nextensions = [\"ts\"]\ntest_markers = [\"package.json\"]\n\
+             test_command = \"pnpm test\"\n",
+        )?;
+        let langs = LanguageSet::from_dirs(None, Some(&room));
+        let found = detect_with(&workspace, &langs, &languages::approved(&room)?);
+        assert_eq!(detected(&found.commands, "web"), None);
+        assert!(found.proposals.iter().any(|p| p.language == "typescript"
+            && p.command == "pnpm test"
+            && p.folder == Path::new("web")));
+        Ok(())
+    }
+
+    fn workspace_file(root: &Path, rel: &str) -> std::io::Result<PathBuf> {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap_or(root))?;
+        Ok(path)
     }
 
     #[test]

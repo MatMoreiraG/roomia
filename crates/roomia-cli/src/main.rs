@@ -33,6 +33,7 @@ mod choices;
 mod cost;
 mod handoff;
 mod instances;
+mod languages;
 mod lead;
 mod lesson_log;
 mod manual;
@@ -370,6 +371,12 @@ enum Action {
         #[command(subcommand)]
         action: TestsAction,
     },
+    /// List the language files roomia reads (built in, your config folder, this room), where
+    /// each came from and any file that was skipped and why. See docs/languages.md.
+    Languages {
+        #[command(subcommand)]
+        action: Option<LanguagesAction>,
+    },
     /// Run the room's check ([tests] commands for the changed paths) and print a short digest
     /// of the failures. Exits 1 when it fails and 2 when it could not run.
     Check {
@@ -533,6 +540,26 @@ enum TestsAction {
         /// Add detected commands to room.toml, keeping existing commands.
         #[arg(long)]
         write: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LanguagesAction {
+    /// List every language file, where it came from, its test command and whether that command
+    /// may run, then the skipped files with the reason (the default).
+    List,
+    /// Approve the test_command of language ID from a user or room language file, once for
+    /// this room. Asks at a terminal; agents cannot approve.
+    Approve {
+        /// Language id: the file name without .toml.
+        id: String,
+    },
+    /// Show what roomia reads from each FILE with the current language files: lang, doc,
+    /// outline items and imports.
+    Scan {
+        /// Files to read.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
 }
 
@@ -1914,6 +1941,18 @@ fn run(
             "{}",
             roomia_core::test_runner::detect_config(&Room::open(room_path)?, write)?
         ),
+        Action::Languages { action } => {
+            // Listing and scanning read `<room>/languages` from any existing folder.
+            let room_dir = room_path.is_dir().then_some(room_path);
+            let text = match action.unwrap_or(LanguagesAction::List) {
+                LanguagesAction::List => languages::list(room_dir)?,
+                LanguagesAction::Approve { id } => {
+                    languages::approve(&Room::open(room_path)?, &id)?
+                }
+                LanguagesAction::Scan { files } => languages::scan(room_dir, &files)?,
+            };
+            print!("{text}");
+        }
         Action::Check { dir, base } => {
             let room = Room::open(room_path)?;
             let (text, code) = check_text(roomia_core::check::run_in(

@@ -1,0 +1,8 @@
+# A room file: this room adds Ruby.
+name = "Ruby"
+module_label = "gem"
+extensions = ["rb"]
+entry_points = ["Gemfile"]
+import_patterns = ['''^\s*require_relative\s+['"](?<path>[^'"]+)['"]''']
+doc_comments = ["#"]
+outline_patterns = ['''^\s*(?<kind>class|module|def)\s+(?:self\.)?(?<name>\w+)''']

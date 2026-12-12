@@ -1,0 +1,17 @@
+# Rust. Built into roomia.
+#
+# Rust is the one language roomia reads with a real parser: `syn` gives the items, the `use`
+# imports and the module tree, and crates come from Cargo.toml. So import_patterns and
+# outline_patterns stay empty here; the other fields are used as in any language file.
+
+name = "Rust"
+module_label = "crate"
+extensions = ["rs"]
+ignore_dirs = ["target"]
+entry_points = ["Cargo.toml"]
+module_roots = ["src"]
+import_patterns = []
+doc_comments = ["//!", "/*! */"]
+outline_patterns = []
+test_markers = ["Cargo.toml"]
+test_command = "cargo test"
