@@ -14,6 +14,8 @@ arch=('x86_64')
 url="https://github.com/MatMoreiraG/roomia"
 # GPL version 3 text in LICENSE; same SPDX id as Cargo.toml and app/Cargo.toml.
 license=('GPL-3.0-only')
+# Rust links the C shims of wayland-backend with rust-lld, which cannot read LTO objects.
+options=('!lto')
 
 # Runtime needs. makepkg installs depends before building too, so the app's
 # libraries below are also its build libraries and are not repeated in
