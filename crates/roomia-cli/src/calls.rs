@@ -446,7 +446,7 @@ impl Attempt {
         });
         estimate_message(
             minutes,
-            &self.config.agent(self.agent.name()),
+            self.config.agent(self.agent.name()),
             self.config.hard_timeout,
             role,
         )
