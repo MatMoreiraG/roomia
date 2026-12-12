@@ -1171,6 +1171,49 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
 }
 
 #[test]
+fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    write_fixture_script(&dir.path().join("codex"), "#!/bin/sh\n: > ran\nexit 1\n")?;
+    trust_fixture(&room, dir.path())?;
+    let config = room.path().join("room.toml");
+    let call = |role: Option<&str>, dry_run| -> Result<Value> {
+        let mut args = json!({
+            "plan": "none", "reason": OUTSIDE_REASON, "agent": "codex", "dry_run": dry_run,
+            "task": "Fix the parser.\nRun `cargo test --workspace`."
+        });
+        if let Some(role) = role {
+            args["role"] = json!(role);
+        }
+        Ok(transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?.remove(0))
+    };
+    let refusal = "The merge queue check gate runs this room's tests when the job finishes and \
+                   sends failures back to the agent. Remove the request to run tests or clippy \
+                   from the task. Ask for cargo fmt only. Test counts come from the merge record \
+                   in job_result.\nThe offending line is \"Run `cargo test --workspace`.\"";
+
+    fs::write(&config, "[check]\nenabled = true\n")?;
+    for role in [None, Some("operator"), Some("contributor")] {
+        let preview = data(&call(role, true)?);
+        assert_eq!(preview["would_start"], false, "{preview}");
+        assert_eq!(preview["refusals"], json!([refusal]));
+    }
+    let refused = call(None, false)?;
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(content(&refused), refusal);
+    let viewer = data(&call(Some("viewer"), true)?);
+    assert_eq!(viewer["would_start"], true, "{viewer}");
+
+    fs::write(config, "[check]\nenabled = false\n")?;
+    let allowed = data(&call(None, true)?);
+    assert_eq!(allowed["would_start"], true, "{allowed}");
+    assert_eq!(allowed["refusals"], json!([]));
+    assert_eq!(job_records(&room)?, 0);
+    assert!(!room.path().join("ran").exists() && !dir.path().join("ran").exists());
+    Ok(())
+}
+
+#[test]
 fn preflight_refuses_a_missing_agent_before_a_job_exists() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -2474,7 +2517,12 @@ fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
         };
         rest = rest.split_once(&tag).unwrap().1;
         let card = data(reply);
-        rest = rest.strip_prefix(card["card"].as_str().unwrap()).unwrap();
+        let card = card["card"].as_str().unwrap();
+        if name != "leader" {
+            assert!(card.contains("The check gate runs the tests."), "{card}");
+            assert!(card.contains("the merge record of job_result"), "{card}");
+        }
+        rest = rest.strip_prefix(card).unwrap();
     }
     assert!(instructions.contains("## Room notes\nPromoted room lesson."));
     let output = cli(&room, dir.path())
@@ -2521,6 +2569,8 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
         tool(4, "job_status", json!({})),
     ]);
     let replies = transcript(&room, dir.path(), &requests, false)?;
+    let test_rule = "Never ask a called agent to run the test suite or clippy because the merge \
+                     queue check gate runs them and sends failures back.";
     for (version, reply) in versions.iter().zip(&replies) {
         assert_eq!(reply["result"]["protocolVersion"], *version);
         let instructions = reply["result"]["instructions"].as_str().unwrap();
@@ -2537,7 +2587,8 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "gemini_handoff",
             "verbatim",
             "report unread finishes together.",
-            "Ask agents to run outstanding checks.",
+            "The merge queue check gate runs the checks.",
+            test_rule,
         ] {
             assert!(instructions.contains(fragment));
         }
@@ -2545,13 +2596,13 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
         assert!(rules.split_whitespace().count() < 250, "{rules}");
     }
     let tools = replies[4]["result"]["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|tool| {
-        tool["name"] == "call_agent"
-            && tool["description"]
-                .as_str()
-                .unwrap()
-                .contains("gemini_handoff")
-    }));
+    let call = tools
+        .iter()
+        .find(|tool| tool["name"] == "call_agent")
+        .unwrap();
+    let description = call["description"].as_str().unwrap();
+    assert!(description.contains("gemini_handoff"));
+    assert!(description.contains(test_rule));
     let message = content(&replies[5]);
     let paste = message.strip_prefix("Open agy and paste: ").unwrap();
     assert!(!paste.contains('\n'));

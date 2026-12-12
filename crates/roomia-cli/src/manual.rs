@@ -30,9 +30,8 @@ const LEADER: &str = "leader";
 const LEADER_CARD: &str = include_str!("../../roomia-core/agents/leader.md");
 const OWN_ACCOUNTS: &str =
     "Use accounts you own. Each instance with a separate login is for one of your own accounts.";
-const TEST_COUNTS: &str = "\"Tests pass\" is not a result: a sandbox can skip tests. Ask for passed, \
-     failed and ignored/skipped counts; job_result shows `tests` when the reply quotes cargo's \
-     `test result:` lines.";
+const TEST_COUNTS: &str = "The check gate runs the tests. Do not ask the agent to run tests or \
+     report counts. The counts are in the merge record of job_result.";
 
 fn card(adapter: &str) -> Option<&'static str> {
     Some(match adapter {
@@ -290,7 +289,8 @@ mod tests {
         fs::create_dir_all(&room).unwrap();
         let card = compose("summary: test", Some(&user), &room, "codex");
         assert!(!card.contains("notes"), "{card}");
-        assert!(card.contains("failed and ignored/skipped counts"), "{card}");
+        assert!(card.contains("The check gate runs the tests."), "{card}");
+        assert!(card.contains("the merge record of job_result"), "{card}");
         write_notes(&user, "codex", &"line\n".repeat(100));
         write_notes(&room, "codex", "room line");
         let card = compose("summary: test", Some(&user), &room, "codex");

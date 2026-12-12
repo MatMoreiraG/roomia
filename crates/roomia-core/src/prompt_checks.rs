@@ -1,0 +1,99 @@
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+static SENTENCE_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r";|[.!?](?:\s+|$)").unwrap());
+static TEST_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        \bcargo\s+(?:\+\S+\s+)?(?:test|clippy)(?:[^\w-]|$)
+        | \brun\s+(?:(?:the|all|full|entire|whole|unit|integration|workspace)\s+)*(?:tests|test\s+suites?)\b
+        | \brun\s+(?:the\s+)?(?:full|entire|whole)\s+test\b
+        | \brun\s+clippy\b
+        | \b(?:end|finish)\s+with\s+fmt\s*,\s*clippy\s*,?\s+and\s+tests?\b
+        | \breport\s+(?:the\s+)?test\s+counts\b
+        | \bpassed\s*,\s*failed\s*,?\s+and\s+ignored\b",
+    )
+    .unwrap()
+});
+static NEGATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:do\s+not|don['’]t|never|no\s+need|without)\b").unwrap());
+
+/// Return the first task line asking the agent to run tests or clippy or report test counts.
+pub fn asks_to_run_tests(task: &str) -> Option<String> {
+    task.lines().map(str::trim).find_map(|line| {
+        // Match through common Markdown formatting while keeping the original line for the error.
+        let plain = line.replace(['`', '*'], "");
+        SENTENCE_END
+            .split(&plain)
+            .any(|sentence| {
+                TEST_REQUEST
+                    .find(sentence)
+                    .is_some_and(|request| !NEGATION.is_match(&sentence[..request.start()]))
+            })
+            .then(|| line.to_owned())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asks_to_run_tests;
+
+    #[test]
+    fn flags_requests_to_run_tests_or_report_counts() {
+        for line in [
+            "Run `cargo test --workspace`.",
+            "`CARGO CLIPPY --all-targets`",
+            "Run `cargo +nightly test`.",
+            "Run tests.",
+            "Run the **tests**.",
+            "Run the test suite.",
+            "Run the full test.",
+            "Run all unit tests.",
+            "Run clippy.",
+            "End with fmt, clippy and test.",
+            "Finish with `fmt`, `clippy`, and `test`.",
+            "Report the test counts.",
+            "Include passed, failed and ignored counts.",
+            "Include passed, failed, and ignored/skipped counts.",
+        ] {
+            let task = format!("Update the parser.\n  {line}\nReply in English.");
+            assert_eq!(asks_to_run_tests(&task).as_deref(), Some(line), "{task}");
+        }
+    }
+
+    #[test]
+    fn skips_negated_requests_and_feature_descriptions() {
+        for task in [
+            "Do not run the test suite, clippy or any cargo test.",
+            "Don't run the tests.",
+            "Don’t run the test suite.",
+            "Never run clippy.",
+            "No need to report the test counts.",
+            "Make the change without running cargo test.",
+            "cargo fmt only",
+            "Add a test for an empty response.",
+            "Add a button to run the test server.",
+            "Document the cargo test-runner subcommand.",
+        ] {
+            assert_eq!(asks_to_run_tests(task), None, "{task}");
+        }
+    }
+
+    #[test]
+    fn negation_only_applies_before_a_match_in_the_same_sentence() {
+        for task in [
+            "Do not change the API. Run the tests.",
+            "Don't run clippy! Run the tests.",
+            "Do not change the API; run the tests.",
+            "Run the tests and do not change the API.",
+            "We never run clippy. Run the tests.",
+        ] {
+            assert_eq!(asks_to_run_tests(task).as_deref(), Some(task));
+        }
+        assert_eq!(
+            asks_to_run_tests("Do not run clippy.\nRun the tests.").as_deref(),
+            Some("Run the tests.")
+        );
+    }
+}
