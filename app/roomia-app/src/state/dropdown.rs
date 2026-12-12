@@ -55,7 +55,7 @@ pub struct MenuRow {
     pub title: String,
     pub who: String,
     pub label: &'static str,
-    /// A second line: why a merge is parked.
+    /// A second line: why a merge is parked, or a merging job's phase text.
     pub note: Option<String>,
     /// A line about the job's changes (`3 files · +120 -8`) and one line per file after it.
     pub changes: Option<String>,
@@ -89,7 +89,7 @@ pub fn merge_rows(queue: &MergeSummary, diffs: &MergeDiffs, theme: &Theme) -> Ve
                     QueueState::Parked(reason) | QueueState::LandedOutside(reason) => {
                         Some(reason.clone())
                     }
-                    _ => None,
+                    _ => entry.phase.clone(),
                 },
                 changes: match (diff, &entry.head) {
                     (Some(diff), _) => Some(diff.summary()),
@@ -216,5 +216,37 @@ mod tests {
         assert!(!rows[1].pulse);
         assert_eq!(rows[1].changes.as_deref(), Some("reading the changes..."));
         assert!(rows[1].files.is_empty());
+    }
+
+    #[test]
+    fn merging_rows_carry_their_phase_text() {
+        let mut testing = job("a", Status::Merging);
+        testing.phase = Some("testing crates/x".into());
+        let mut waiting = job("b", Status::Merging);
+        waiting.phase = Some("queued behind a".into());
+        let mut parked = job("p", Status::Blocked);
+        parked.phase = Some("stale".into());
+        let summary = MergeSummary::build(
+            &Ok(queue(
+                &[
+                    ("a", "/r", QueuedState::Testing),
+                    ("b", "/r", QueuedState::Queued),
+                ],
+                &[("p", json!("dirty checkout"))],
+            )),
+            Path::new("/r"),
+            &[testing, waiting, parked],
+        );
+        assert_eq!(summary.entries[2].phase, None);
+        let rows = merge_rows(&summary, &MergeDiffs::default(), &Theme::default());
+        let notes: Vec<_> = rows.iter().map(|row| row.note.as_deref()).collect();
+        assert_eq!(
+            notes,
+            [
+                Some("testing crates/x"),
+                Some("queued behind a"),
+                Some("dirty checkout")
+            ]
+        );
     }
 }

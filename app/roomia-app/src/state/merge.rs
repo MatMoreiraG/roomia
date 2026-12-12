@@ -68,6 +68,9 @@ pub struct MergeEntry {
     /// The model the job ran on, when the record names one.
     pub model: Option<String>,
     pub state: QueueState,
+    /// Core's phase text of a merging job (`queued behind JOBID`, `testing crates/x`, `fixing
+    /// round 2 (120k tokens)`, `merging`), when it has one.
+    pub phase: Option<String>,
     /// The sealed job head, when known: the key of its changed files.
     pub head: Option<String>,
     /// The changed files core recorded with a landing outside the queue, so they show even
@@ -155,6 +158,10 @@ impl MergeSummary {
                 title: job.map_or_else(|| id.to_owned(), |job| title(&job.full_task)),
                 agent: job.map(agent).unwrap_or_default(),
                 model: job.and_then(|job| job.model.clone()),
+                phase: job
+                    .filter(|job| job.status == Status::Merging)
+                    .and_then(|job| job.phase.clone())
+                    .filter(|phase| !phase.trim().is_empty()),
                 state,
                 head,
                 diff: None,
@@ -513,6 +520,7 @@ pub(crate) mod tests {
             merge_started: None,
             estimate_minutes: None,
             handoff: false,
+            phase: None,
             unread: false,
             chair_freed: false,
             stale: false,

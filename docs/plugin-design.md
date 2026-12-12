@@ -381,7 +381,7 @@ Consent flow at install:
 6. The answer goes to `grants.toml`: plugin id, permission, scope as granted, the module SHA-256
    it was granted for, time, and who (app or terminal).
 
-Revocation: Settings, Plugins, the plugin, a switch per permission; or `roomia plugin revoke ID
+Revocation: the Plugins window, My plugins, the plugin, a switch per permission; or `roomia plugin revoke ID
 PERMISSION` (`--all` for every one). The broker reads grants from memory updated on every change,
 so the next call is refused. A `net.fetch` in flight is aborted. The plugin gets a `revoked`
 event. No restart is needed.
@@ -785,7 +785,7 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
    return `limit`.
 8. Linux sandbox (S). `bwrap` launch and the missing-`bwrap` policy. Done: from inside the
    runtime, a test proves no network, no home and a read-only plugin folder.
-9. App UI (L). Settings, Plugins: list, install dialog with the highlighted dangerous list,
+9. App UI (L). The Plugins window, opened by one button in the sidebar header, a window like Settings with tabs Marketplace, Community plugins and My plugins (list, per-permission switches). The first cut has no community store: that tab shows an empty list and a round "+" button in the bottom corner. Clicking it opens, with a short animation, a text field ("Paste custom plugin URL") and a button "Import custom plugin"; it closes the same way. The button floats over the list corner and takes no row, so the store fits later. Install dialog with the highlighted dangerous list,
    per-permission switches, ask-each-time dialog, activity log viewer, quarantine view. Done: the
    whole flow of section 5 works by hand on Linux, and the same build runs `hello` on Windows and
    macOS.
@@ -796,8 +796,15 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 11. Step 0 review (M). The gate of section 10 applied to step 0, with fuzz targets for the
     manifest parser, the frame decoder and the archive reader. Done: the review record exists and
     has no open finding.
-12. Community index (S). Pull request flow and automated checks. Done: a test entry goes from
-    pull request to a signed `community.toml` without a person in the loop.
+12. Community index (S). A separate public repository, `roomia-plugins`, holds `community.toml`: one
+    entry per plugin (id, name, version, source URL, commit, module SHA-256). An author opens an
+    issue from a template with one field, the plugin repository URL. A GitHub Actions robot
+    downloads the module, runs `roomia plugin check` (nothing is executed), and on a pass adds the
+    entry in a commit that names the issue, then comments the result; on a fail it comments the
+    reason. The robot's token can write only to that repository. We host no plugin files, only the
+    list; the VPS fetches the approved list, signs it and serves the static file. Revocation applies
+    to community entries too. Pull requests may be accepted later with the same robot. Done: a test
+    issue goes to a signed `community.toml` without a person in the loop.
 
 ## 12. Open questions for the owner
 
