@@ -785,7 +785,7 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
    return `limit`.
 8. Linux sandbox (S). `bwrap` launch and the missing-`bwrap` policy. Done: from inside the
    runtime, a test proves no network, no home and a read-only plugin folder.
-9. App UI (L). The Plugins window, opened by one button in the sidebar header, a window like Settings with tabs Marketplace, Community plugins and My plugins (list, per-permission switches). The first cut has no community store: that tab shows an empty list and one bar with a text field ("Paste custom plugin URL") and a button "Import custom plugin". Install dialog with the highlighted dangerous list,
+9. App UI (L). The Plugins window, opened by one button in the sidebar header, a window like Settings with tabs Marketplace, Community plugins and My plugins (list, per-permission switches). The first cut has no community store: that tab shows an empty list and one bar with a text field ("Paste custom plugin URL") and a button "Import custom plugin". The bar is a thin strip of fixed height at the bottom of the tab; the list above it takes the rest, so the store and its search fit later. Install dialog with the highlighted dangerous list,
    per-permission switches, ask-each-time dialog, activity log viewer, quarantine view. Done: the
    whole flow of section 5 works by hand on Linux, and the same build runs `hello` on Windows and
    macOS.
