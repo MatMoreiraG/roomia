@@ -284,7 +284,6 @@ fn resolve(name: &str) -> Option<Account> {
 fn check_service(service: &str) -> Result<()> {
     match service {
         "claude" | "codex" => Ok(()),
-        "agy" => bail!("{}", roomia_core::route::AGY_INSTANCE_NOTICE),
         other => bail!("accounts are supported for claude and codex, not {other}"),
     }
 }
@@ -700,7 +699,7 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
             let error = add("agy", None, None, true, true, None)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("Only one agy instance is allowed"));
+            assert!(error.contains("not agy"));
             fs::create_dir_all(home.join(".claude")).unwrap();
             assert!(link("main2", "claude", &home.join(".claude"), true).is_err());
             assert!(add("claude", Some("auto"), Some("login"), true, true, None).is_err());

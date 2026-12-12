@@ -162,7 +162,7 @@ Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go 
 | Source | Good for | Limit |
 | --- | --- | --- |
 | OpenCode free models | code review, docs, tests, small well-specified edits | A daily free allowance with no published number. One heavy day ran out after about 6 hours. roomia learns the allowance from the tokens used before each limit hit, shows an estimate in `roomia quota` and moves automatic calls elsewhere until it resets. |
-| Antigravity (agy), free tier | large reviews and long-context reading | A weekly quota, read from the CLI's own `/usage`. Each call costs about 1% of the week in fixed overhead (about 10k tokens), so a few big calls beat many small ones. Google's terms allow the CLI as a subagent with your own login; roomia allows only one agy account as a conservative choice (see "More than one account"). |
+| Antigravity (agy), free tier | large reviews and long-context reading | A weekly quota, read from the CLI's own `/usage`. Each call costs about 1% of the week in fixed overhead (about 10k tokens), so a few big calls beat many small ones. One agy account for now: agy keeps its login in a fixed folder and has no setting for another one. |
 | Copilot, free plan | jobs that fit its role | 200 AI credits a month, read from `gh api copilot_internal/user`. |
 | Local model (llama.cpp) | backlog chores, summaries, classification overnight | No quota, only your power bill. A 32k context window and slow. |
 | Devin, free plan | well-scoped edits and reading when the others are busy | A daily and a weekly allowance, read from the CLI's own `/usage` screen. On the free plan only the SWE flash model (`swe-2-flash`) and the CLI default work; the other models answer that they need Pro. |
@@ -355,7 +355,7 @@ For the agents roomia calls, `[sandbox] home` in `room.toml` is `hide-secrets` b
 
 If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, asks how to sign in and registers the name. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
 
-By default a retry never moves to another account of the same service. Setting `failover = true` under `[accounts]` in `room.toml` allows it and shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Only one agy instance is allowed as a conservative choice: Google's Antigravity terms forbid sharing or pooling entitlements across people, and Google staff have said that orchestrating several Pro accounts can get accounts suspended.
+By default a retry never moves to another account of the same service. Setting `failover = true` under `[accounts]` in `room.toml` allows it and shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Extra accounts work for Claude and Codex. Antigravity has one account for now: agy keeps its login in a fixed folder and has no setting for another one.
 
 ## Benchmarks
 

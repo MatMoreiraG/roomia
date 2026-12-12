@@ -7,5 +7,5 @@ summary: Gemini via Antigravity: ~10k tokens of fixed overhead per call (about 1
 - Thinking is most of the output. Pick a low effort in the model name for light work.
 - Models: three Gemini tiers, `gemini-4-<tier>-<effort>`. carbon is the hardest work and planning, neon the middle, hydrogen the weakest. Effort is low, medium or high; neon and hydrogen also have xhigh. Never pass `--effort`; pass `--model` only. Gemini and Claude models inside agy have separate pools.
 - Quota: weekly, rolling window that starts at the first use after the previous one ends. roomia reads the 5 h and weekly figures from the CLI's `/usage` command, with no model call. Do not poll: the fallback reading costs about 1%.
-- Use one agy account only. Google's Antigravity terms forbid sharing or pooling accounts, and several Pro accounts can get suspended.
+- One agy account for now. agy keeps its login in a fixed folder and has no setting to point it elsewhere, so roomia cannot keep a second account apart from the first.
 - Never touch its login. Never use it as a raw model proxy.

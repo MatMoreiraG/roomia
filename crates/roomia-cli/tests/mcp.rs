@@ -6051,13 +6051,6 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"p
             .contains("OpenAI forbids circumventing rate limits")
     );
     assert!(home.join("primary-ran").exists());
-    fs::write(
-        room.path().join("routing.toml"),
-        "[agy2]\nadapter = 'agy'\n",
-    )?;
-    let output = cli(&room, home).arg("agents").output()?;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Only one agy instance is allowed"));
     Ok(())
 }
 

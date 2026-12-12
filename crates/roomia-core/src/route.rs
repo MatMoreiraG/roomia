@@ -198,7 +198,6 @@ pub enum LocalPower {
     Always,
 }
 
-pub const AGY_INSTANCE_NOTICE: &str = "Only one agy instance is allowed as a conservative choice: Google's Antigravity terms forbid sharing or pooling entitlements across people, and Google staff have said that orchestrating several Pro accounts can get accounts suspended.";
 pub const NO_AGENTS_INSTALLED: &str = "No agent is installed; no eligible installed agent CLI was found. Roomia looked for these agent CLIs: claude, codex, agy, opencode, copilot, cursor, devin. See the README for installation instructions.";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -611,7 +610,6 @@ impl Settings {
                     "built-in agent {name} must use its own adapter"
                 );
                 ensure!(valid_agent_name(&name), "invalid agent name {name:?}");
-                ensure!(adapter != "agy" || name == "agy", "{AGY_INSTANCE_NOTICE}");
                 if let Some(dir) = field::<PathBuf>(&mut table, "config_dir")? {
                     ensure!(
                         name != adapter

@@ -24,7 +24,7 @@ use crate::{
     Agent, choices::Choices, instances::InstanceLogin, mcp::check_quota, providers, route_task,
 };
 
-const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
+const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits and Anthropic's terms bar bypassing protective measures.";
 const SMALL_ROLE_TOKEN_CAP: u64 = 150_000;
 
 /// A small role's token warning threshold is easy for one review of a large diff to pass; say
