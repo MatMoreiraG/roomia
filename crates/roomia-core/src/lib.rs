@@ -56,32 +56,103 @@ mod workspace_diff;
 #[doc(hidden)]
 pub use state::test_state::StateHome as TestStateHome;
 
-/// The first of `candidates` that the sandbox leaves visible: it masks /tmp, and /var/tmp in
-/// native mode.
-#[cfg(test)]
-fn sandbox_visible(
-    candidates: impl IntoIterator<Item = std::path::PathBuf>,
-) -> Option<std::path::PathBuf> {
-    candidates.into_iter().find_map(|path| {
-        let path = path.canonicalize().ok()?;
-        (!path.starts_with("/tmp") && !path.starts_with("/var/tmp")).then_some(path)
-    })
+/// Agent sandboxes can mask both system temp directories, including for fixture executables.
+#[cfg(any(test, feature = "test-support"))]
+fn visible_fixture_base(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let path = path.canonicalize()?;
+    if path.starts_with("/tmp") || path.starts_with("/var/tmp") {
+        return Err(std::io::Error::other(format!(
+            "the sandbox masks fixture directory {}",
+            path.display()
+        )));
+    }
+    Ok(path)
 }
 
 /// A temporary directory that sandboxed test commands can see, wherever the checkout lives.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn test_fixture_dir(
+    manifest: &std::path::Path,
+    cargo_tmp: Option<&std::path::Path>,
+) -> std::io::Result<tempfile::TempDir> {
+    use std::{
+        collections::BTreeSet,
+        fs,
+        path::PathBuf,
+        sync::{LazyLock, Mutex},
+        time::Duration,
+    };
+
+    const PREFIX: &str = ".tmp-roomia-fixture-";
+    static SWEPT: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+    let sweep = |base: &std::path::Path, legacy: bool| {
+        let mut swept = SWEPT.lock().unwrap();
+        if !swept.insert(base.to_owned()) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(base) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.as_encoded_bytes();
+            let matches = name.starts_with(PREFIX.as_bytes())
+                || (legacy
+                    && name.strip_prefix(b".tmp").is_some_and(|suffix| {
+                        suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric)
+                    }));
+            if matches
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|time| {
+                        time.elapsed()
+                            .is_ok_and(|age| age > Duration::from_secs(24 * 60 * 60))
+                    })
+            {
+                // Another test process may have swept this directory already.
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    };
+
+    if let Ok(manifest) = manifest.canonicalize() {
+        sweep(&manifest, true);
+    }
+    let cache = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| platform::test_fixture_cache(&home));
+    let mut errors = Vec::new();
+    for base in cache
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(cargo_tmp)
+        .chain(std::iter::once(manifest))
+    {
+        let result = fs::create_dir_all(base)
+            .and_then(|()| visible_fixture_base(base))
+            .and_then(|base| {
+                sweep(&base, false);
+                tempfile::Builder::new().prefix(PREFIX).tempdir_in(base)
+            });
+        match result {
+            Ok(dir) => return Ok(dir),
+            Err(error) => errors.push(format!("{} ({error})", base.display())),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "could not create a sandbox-visible fixture directory: {}",
+        errors.join(", ")
+    )))
+}
+
 #[cfg(test)]
 fn sandbox_fixture_dir() -> std::io::Result<tempfile::TempDir> {
-    let base = sandbox_visible(
-        std::iter::once(env!("CARGO_MANIFEST_DIR").into())
-            .chain(std::env::var_os("HOME").map(Into::into)),
-    )
-    .ok_or_else(|| {
-        std::io::Error::other(
-            "sandbox fixtures need a directory outside /tmp and /var/tmp, which the sandbox \
-             masks, but both the checkout and HOME are inside them",
-        )
-    })?;
-    tempfile::tempdir_in(base)
+    test_fixture_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), None)
 }
 
 /// Run real Git against the fixture without user configuration or discovery above its temp root.
@@ -106,13 +177,8 @@ mod tests {
     fn sandbox_fixtures_skip_masked_candidates() -> std::io::Result<()> {
         let masked = tempfile::tempdir_in("/tmp")?;
         let visible = super::sandbox_fixture_dir()?;
-        let path = visible.path().canonicalize()?;
-        assert!(!path.starts_with("/tmp") && !path.starts_with("/var/tmp"));
-        assert_eq!(
-            super::sandbox_visible([masked.path().into(), "/var/tmp".into(), path.clone()]),
-            Some(path)
-        );
-        assert_eq!(super::sandbox_visible([masked.path().into()]), None);
+        assert_eq!(super::visible_fixture_base(visible.path())?, visible.path());
+        assert!(super::visible_fixture_base(masked.path()).is_err());
         Ok(())
     }
 }

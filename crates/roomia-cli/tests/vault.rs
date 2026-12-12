@@ -22,7 +22,11 @@ struct Project {
 
 impl Project {
     fn new() -> Result<Self> {
-        let project = Self::without_git(Path::new("/var/tmp"))?;
+        let project = Self::without_git(
+            tempfile::Builder::new()
+                .prefix("roomia-vault-cli-")
+                .tempdir_in("/var/tmp")?,
+        )?;
         project.git(&["init", "--quiet", "--initial-branch=main"])?;
         project.git(&["add", "--all"])?;
         project.git(&["commit", "--quiet", "-m", "Start"])?;
@@ -30,10 +34,7 @@ impl Project {
         Ok(Self { head, ..project })
     }
 
-    fn without_git(base: &Path) -> Result<Self> {
-        let dir = tempfile::Builder::new()
-            .prefix("roomia-vault-cli-")
-            .tempdir_in(base)?;
+    fn without_git(dir: tempfile::TempDir) -> Result<Self> {
         let project = Self {
             dir,
             head: String::new(),
@@ -773,7 +774,10 @@ fn vault_link_dry_runs_then_applies_with_a_link_commit() -> Result<()> {
 #[cfg(target_os = "linux")]
 fn vault_garden_dispatches_in_background_and_waits_by_id() -> Result<()> {
     // Keep the fake executable outside the temp directories masked by the sandbox.
-    let project = Project::without_git(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
     // Scaffold files this size as stubs so the garden picks one up.
     fs::write(
         project.path().join("src/lib.rs"),

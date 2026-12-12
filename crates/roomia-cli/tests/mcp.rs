@@ -11,7 +11,7 @@ mod job_channel;
 mod terminal;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use roomia_core::{TestStateHome, call_approval, room::Room};
+use roomia_core::{TestStateHome, call_approval, room::Room, test_fixture_dir};
 use serde_json::{Value, json};
 use terminal::terminal_output;
 
@@ -27,31 +27,11 @@ fn tool(id: u32, name: &str, arguments: Value) -> Value {
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
 }
 
-/// The first of `candidates` that the sandbox leaves visible: it masks /tmp, and /var/tmp in
-/// native mode, so a fixture (and the fake agent tools on its PATH) must live elsewhere.
-fn sandbox_visible(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    candidates.into_iter().find_map(|path| {
-        let path = path.canonicalize().ok()?;
-        (!path.starts_with("/tmp") && !path.starts_with("/var/tmp")).then_some(path)
-    })
-}
-
-// Place tools and fixtures where both sandbox modes can see them, wherever the checkout lives.
 fn fixture_dir() -> std::io::Result<FixtureDir> {
-    let base = sandbox_visible(
-        [env!("CARGO_MANIFEST_DIR"), env!("CARGO_TARGET_TMPDIR")]
-            .into_iter()
-            .map(PathBuf::from)
-            .chain(std::env::var_os("HOME").map(PathBuf::from)),
-    )
-    .ok_or_else(|| {
-        std::io::Error::other(
-            "sandbox fixtures need a directory outside /tmp and /var/tmp, which the sandbox \
-             masks, but the checkout, the Cargo target directory and HOME are all inside them; \
-             run from a checkout, CARGO_TARGET_DIR or HOME elsewhere",
-        )
-    })?;
-    let dir = tempfile::tempdir_in(base)?;
+    let dir = test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?;
     // In-process Jobs calls and the fixture's Roomia subprocesses must see the same state.
     let state = TestStateHome::set(dir.path().join("state"));
     Ok(FixtureDir { _state: state, dir })
@@ -71,14 +51,6 @@ impl FixtureDir {
 #[test]
 fn sandbox_fixtures_avoid_the_directories_the_sandbox_masks() -> Result<()> {
     let dir = fixture_dir()?;
-    let masked = tempfile::tempdir_in("/tmp")?;
-    let visible = dir.path().join("visible");
-    fs::create_dir(&visible)?;
-    assert_eq!(
-        sandbox_visible([masked.path().into(), "/var/tmp".into(), visible.clone()]),
-        Some(visible.canonicalize()?)
-    );
-    assert_eq!(sandbox_visible([masked.path().into()]), None);
     let base = dir.path().canonicalize()?;
     assert!(!base.starts_with("/tmp") && !base.starts_with("/var/tmp"));
     Ok(())

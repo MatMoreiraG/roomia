@@ -1904,6 +1904,36 @@ mod tests {
     }
 
     #[test]
+    fn landing_removes_a_checkout_with_an_ignored_nested_worktree() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\n")?;
+        commit(&fx.project, ".gitignore", ".tmp*/\n/.roomia/\n")?;
+        let pending = fx.pending("ignored-fixture", "result", "job change")?;
+        let head = pending.head.clone();
+        let checkout = pending.worktree.path.clone();
+        let fixture = checkout.join("crates/roomia-cli/.tmpFixture");
+        let repo = fixture.join("repo");
+        let nested = fixture.join("state/checkout");
+        fs::create_dir_all(&repo)?;
+        git(&repo, &["init", "-q"])?;
+        commit(&repo, "seed", "fixture")?;
+        git(
+            &repo,
+            &["worktree", "add", "--detach", nested.to_str().unwrap()],
+        )?;
+        assert!(nested.join(".git").is_file());
+        std::os::unix::fs::symlink(fx.room.path(), fixture.join("room-link"))?;
+
+        let outcome = fx.process("ignored-fixture", pending);
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert!(outcome.warning.is_none(), "{outcome:?}");
+        assert!(fx.landed(&head)?);
+        assert!(!checkout.exists());
+        assert!(fx.room.path().join("room.toml").is_file());
+        Ok(())
+    }
+
+    #[test]
     fn an_untracked_file_left_beside_the_real_change_stays_and_nothing_lands() -> Result<()> {
         let fx = Fixture::new()?;
         let before = fx.head()?;
