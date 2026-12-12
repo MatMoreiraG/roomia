@@ -445,12 +445,10 @@ impl Config {
     pub fn takes_effort(adapter: &str, model: Option<&str>) -> bool {
         let base = model.map(|model| model.split_once('#').map_or(model, |(base, _)| base));
         match adapter {
-            "cursor" | "devin" => false,
+            // OpenCode rejects a variant it does not have (`Variant unavailable`, see its agent
+            // card), so roomia never adds one; an explicit effort is still passed through.
+            "cursor" | "devin" | "opencode" => false,
             "copilot" => !matches!(base, None | Some("auto")),
-            "opencode" => !matches!(
-                base,
-                None | Some(crate::adapters::opencode::DEFAULT_FREE_MODEL)
-            ),
             _ => true,
         }
     }
@@ -2577,7 +2575,7 @@ mod tests {
         );
         assert_eq!(
             viewer_effort("opencode", Some("example/model"), None)?,
-            Some(Effort::Medium)
+            None
         );
         let error = viewer_effort("opencode", Some("example/model"), Some(Effort::High));
         assert!(

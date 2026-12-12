@@ -135,13 +135,28 @@ fn review_role_note(
     }
     let scope = |name: &str| policy.capabilities(name).ok().map(|caps| caps.scope());
     let allowed = settings.agent_roles(agent, policy).ok()?.allowed_roles;
+    let adapter = settings.adapter(agent).unwrap_or(agent);
     lighter_role_note(
         role,
         scope(role)?,
         allowed
             .iter()
+            .filter(|name| role_fits_contract(adapter, name))
             .filter_map(|name| Some((name.as_str(), scope(name)?))),
     )
+}
+
+/// Whether the adapter's CLI can run as `role`. Devin and Cursor cannot turn their shell off,
+/// so their contract refuses every role below operator; review work must not be pointed at a
+/// lighter role the preflight would refuse.
+fn role_fits_contract(adapter: &str, role: &str) -> bool {
+    let (Ok(agent), Ok(role)) = (
+        roomia_core::instances::Agent::parse(adapter),
+        role.parse::<Role>(),
+    ) else {
+        return true;
+    };
+    role >= roomia_core::contract::of(agent).min_role
 }
 
 fn is_review_work(task: &str, kind: Option<&str>) -> bool {
@@ -421,18 +436,51 @@ impl Attempt {
         })
     }
 
-    fn estimate_warning(&self) -> Option<String> {
+    fn estimate_warning(&self, policy: &roles::Policy) -> Option<String> {
         let minutes = self.config.estimate?;
-        // The idle timeout only counts silence; the hard cap bounds the whole call.
-        let (limit, kind) = (self.config.hard_timeout, "hard");
-        (minutes * 60.0 > limit.as_secs_f64()).then(|| {
-            format!(
-                "Estimate of {minutes}m exceeds the {} {kind} timeout of {}s.",
-                self.config.agent(self.agent.name()),
-                limit.as_secs_f64()
-            )
-        })
+        // The role's wall time clamps the hard timeout (`Config::apply_role`); name it, so the
+        // estimate is not silently cut short.
+        let role = self.config.role.as_deref().and_then(|role| {
+            let wall = policy.capabilities(role).ok()?.max_time;
+            Some((role, wall))
+        });
+        estimate_message(
+            minutes,
+            &self.config.agent(self.agent.name()),
+            self.config.hard_timeout,
+            role,
+        )
     }
+}
+
+/// The warning for an estimate past the call's hard timeout. The idle timeout only counts
+/// silence; the hard cap bounds the whole call. When the role's wall time is what limits the
+/// call, the text says the call will be stopped there and what to do about it.
+fn estimate_message(
+    minutes: f64,
+    agent: &str,
+    limit: Duration,
+    role: Option<(&str, Duration)>,
+) -> Option<String> {
+    if minutes * 60.0 <= limit.as_secs_f64() {
+        return None;
+    }
+    // Operator and contributor use the standard hour, which is the hard timeout itself; only a
+    // role with a shorter wall time (viewer) clamps the call below it.
+    let standard = Duration::from_secs(3600);
+    Some(
+        match role.filter(|(_, wall)| limit >= *wall && *wall < standard) {
+            Some((role, wall)) => format!(
+                "Estimate of {minutes}m is above the {role} role's wall time of {}m; {agent} will be stopped at {}m, not clamped quietly. Split the job or call a role with a longer wall time.",
+                wall.as_secs_f64() / 60.0,
+                wall.as_secs_f64() / 60.0,
+            ),
+            None => format!(
+                "Estimate of {minutes}m exceeds the {agent} hard timeout of {}s.",
+                limit.as_secs_f64()
+            ),
+        },
+    )
 }
 
 pub fn validate_estimate(minutes: f64) -> Result<f64> {
@@ -916,7 +964,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         .account_failover
         .then_some(FAILOVER_WARNING.to_owned())
         .into_iter()
-        .chain(attempts.iter().filter_map(Attempt::estimate_warning))
+        .chain(
+            attempts
+                .iter()
+                .filter_map(|attempt| attempt.estimate_warning(&roles)),
+        )
         .chain(
             background
                 .then(|| {
@@ -1662,6 +1714,32 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn review_work_is_not_pointed_at_a_role_the_adapter_contract_refuses() {
+        // Devin cannot turn its shell off, so viewer and contributor are refused before a job.
+        assert!(!role_fits_contract("devin", "viewer"));
+        assert!(!role_fits_contract("devin", "contributor"));
+        assert!(role_fits_contract("devin", "operator"));
+        assert!(role_fits_contract("claude", "viewer"));
+        assert!(role_fits_contract("opencode", "viewer"));
+    }
+
+    #[test]
+    fn an_estimate_past_the_role_wall_time_says_so() {
+        let wall = Duration::from_secs(900);
+        let note = estimate_message(20.0, "opencode", wall, Some(("viewer", wall))).unwrap();
+        assert!(note.contains("viewer role's wall time of 15m"), "{note}");
+        assert!(note.contains("20m"), "{note}");
+        assert_eq!(
+            estimate_message(10.0, "opencode", wall, Some(("viewer", wall))),
+            None
+        );
+        // A timeout the user set lower than the role's wall time keeps the plain wording.
+        let low = Duration::from_secs(300);
+        let note = estimate_message(20.0, "claude", low, Some(("viewer", wall))).unwrap();
+        assert!(note.contains("hard timeout of 300s"), "{note}");
     }
 
     fn attempt(agent: Agent, instance: Option<&str>) -> Attempt {

@@ -272,21 +272,32 @@ impl Audit {
     pub(crate) fn capture(role: &super::Resolved) -> Result<Self> {
         let protection = &role.protection;
         let mut room_index = BTreeMap::<String, Vec<String>>::new();
+        // Roomia's own bookkeeping in the room is audited by the writes journal, also for a job
+        // checkout: its room is the real one, outside the checkout, and roomia appends to it while
+        // the job runs.
         let room_writes = (role.capabilities.scope() != EditScope::Workspace
             && !role.capabilities.room_writes
-            && protection.isolated.is_none()
-            && protection.room == protection.workspace.join(".roomia"))
+            && protection
+                .room
+                .file_name()
+                .is_some_and(|name| name == ".roomia"))
         .then(|| -> Result<_> {
             let paths = writes::FILES
                 .iter()
                 .map(|name| format!(".roomia/{name}"))
                 .collect::<Vec<_>>();
-            if let Some(index) = git_output(
-                &protection.workspace,
-                ["ls-files", "--stage", "-z", "--"]
-                    .into_iter()
-                    .chain(paths.iter().map(String::as_str)),
-            )? {
+            // The index only says something about a room inside the workspace.
+            let index = if protection.room == protection.workspace.join(".roomia") {
+                git_output(
+                    &protection.workspace,
+                    ["ls-files", "--stage", "-z", "--"]
+                        .into_iter()
+                        .chain(paths.iter().map(String::as_str)),
+                )?
+            } else {
+                None
+            };
+            if let Some(index) = index {
                 for entry in index.split('\0') {
                     if let Some((stage, path)) = entry.split_once("\t")
                         && let Some(name) = path.strip_prefix(".roomia/")
@@ -862,6 +873,39 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn roomia_appending_to_a_room_outside_the_checkout_is_not_blamed_on_the_job() -> Result<()> {
+        // A real room is a folder named `.roomia`.
+        let base = tempfile::tempdir()?;
+        let room_dir = base.path().join(".roomia");
+        fs::create_dir(&room_dir)?;
+        let room = Room::init(&room_dir)?;
+        let checkout = tempfile::tempdir()?;
+        let mut viewer = role(&room, 0)?;
+        // A job checkout: the room is the real one, outside the workspace the job sees.
+        viewer.protection.workspace = checkout.path().canonicalize()?;
+        let report = || {
+            let mut report = crate::workspace::Report::read_only();
+            report.overlapped = false;
+            report.blame = Some(Default::default());
+            report
+        };
+        let before = Audit::capture(&viewer)?;
+        room.append_minutes("leader", "written while the job runs")?;
+        let after = Audit::capture(&viewer)?;
+        let blamed = before.violation(&after, &viewer, &report());
+        assert!(blamed.is_none(), "{}", blamed.unwrap());
+
+        // A write roomia did not journal is still blamed.
+        let before = Audit::capture(&viewer)?;
+        fs::write(room.path().join("minutes.md"), "edited by hand")?;
+        let after = Audit::capture(&viewer)?;
+        let blamed = before
+            .violation(&after, &viewer, &report())
+            .context("expected a violation for the unjournaled write")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
+        Ok(())
+    }
     #[test]
     fn a_job_that_writes_alone_is_still_blamed() -> Result<()> {
         let (dir, room) = repository()?;
