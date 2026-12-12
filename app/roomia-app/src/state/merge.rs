@@ -520,7 +520,6 @@ pub(crate) mod tests {
             merge_started: None,
             estimate_minutes: None,
             handoff: false,
-            phase: None,
             unread: false,
             chair_freed: false,
             stale: false,
