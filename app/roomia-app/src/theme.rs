@@ -481,6 +481,12 @@ pub struct Sizes {
     pub text_title: f32,
     pub sidebar_width: f32,
     pub bar_height: f32,
+    /// Height of the window's top bar: the sidebar header and the tab bar beside it.
+    pub top_bar_height: f32,
+    /// Side of the logo in the sidebar header.
+    pub sidebar_logo: f32,
+    /// Text size of the title in the sidebar header.
+    pub sidebar_title: f32,
     pub row_height: f32,
     /// Maximum height of the leader takeover dialog's process list.
     pub zone_height: f32,
@@ -877,6 +883,9 @@ impl Default for Sizes {
             text_title: 15.0,
             sidebar_width: 244.0,
             bar_height: 40.0,
+            top_bar_height: 48.0,
+            sidebar_logo: 20.0,
+            sidebar_title: 16.0,
             row_height: 28.0,
             zone_height: 128.0,
             card_border_width: 1.0,
@@ -1109,6 +1118,9 @@ impl Theme {
             ("text_title", s.text_title),
             ("row_height", s.row_height),
             ("bar_height", s.bar_height),
+            ("top_bar_height", s.top_bar_height),
+            ("sidebar_logo", s.sidebar_logo),
+            ("sidebar_title", s.sidebar_title),
             ("canvas_step", s.canvas_step),
             ("leader_context_bar_width", s.leader_context_bar_width),
             ("leader_context_bar_height", s.leader_context_bar_height),

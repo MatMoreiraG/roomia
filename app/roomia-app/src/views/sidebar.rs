@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     state::{
+        line_input::{self, LineInput, Outcome},
         memory::VaultPreview,
         new_room,
         room_usage::{usage_by_room, usage_line},
@@ -25,16 +26,36 @@ use crate::{
 };
 use chrono::{TimeDelta, Utc};
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement,
-    ParentElement, PathPromptOptions, SharedString, Styled, Task, Window, div, ease_in_out,
-    prelude::*, px, uniform_list,
+    Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, PathPromptOptions, SharedString, Styled, Task, Window, div,
+    ease_in_out, prelude::*, px, uniform_list,
 };
+
+/// What the folder picker is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    /// New room: create the room (or reuse the one there) and register it.
+    New,
+    /// Open room: register an existing room, create nothing.
+    Open,
+}
 
 #[derive(Default)]
 pub(super) struct SidebarState {
     usage: HashMap<PathBuf, SharedString>,
-    creating: bool,
+    /// The folder picker is open or its room is being made, and for which button.
+    picking: Option<Pick>,
+    /// Why the last New room or Open room failed, shown under the header.
     creation_error: Option<SharedString>,
+    /// The rooms filter: `Some` while its input under the header is shown.
+    filter: Option<LineInput>,
+}
+
+impl SidebarState {
+    /// The filter text; empty while the filter is off.
+    fn query(&self) -> String {
+        self.filter.as_ref().map(LineInput::text).unwrap_or_default()
+    }
 }
 
 impl RoomiaApp {
@@ -87,11 +108,11 @@ impl RoomiaApp {
         })
     }
 
-    fn pick_room_folder(&mut self, cx: &mut Context<Self>) {
-        if self.sidebar_state.creating {
+    fn pick_room_folder(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        if self.sidebar_state.picking.is_some() {
             return;
         }
-        self.sidebar_state.creating = true;
+        self.sidebar_state.picking = Some(pick);
         self.sidebar_state.creation_error = None;
         cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -101,27 +122,114 @@ impl RoomiaApp {
             prompt: Some("Select folder".into()),
         });
         cx.spawn(async move |this, cx| {
-            let error = match picked.await {
+            let (room, error) = match picked.await {
                 Ok(Ok(paths)) => match paths.and_then(|paths| paths.into_iter().next()) {
-                    Some(folder) => cx
-                        .background_executor()
-                        .spawn(async move { new_room::create_room(&folder) })
-                        .await
-                        .err()
-                        .map(|error| error.to_string()),
-                    None => None,
+                    Some(folder) => {
+                        let made = cx
+                            .background_executor()
+                            .spawn(async move {
+                                match pick {
+                                    Pick::New => new_room::create_room(&folder),
+                                    Pick::Open => new_room::open_room(&folder),
+                                }
+                            })
+                            .await;
+                        match made {
+                            Ok(room) => (Some(room), None),
+                            Err(error) => (None, Some(error.to_string())),
+                        }
+                    }
+                    None => (None, None),
                 },
-                Ok(Err(error)) => Some(error.to_string()),
-                Err(error) => Some(format!("Folder picker closed unexpectedly ({error})")),
+                Ok(Err(error)) => (None, Some(error.to_string())),
+                Err(error) => (
+                    None,
+                    Some(format!("Folder picker closed unexpectedly ({error})")),
+                ),
             };
-            // Creation registers the room, which the regular registry poll picks up.
+            // Either way the room is registered, which the regular registry poll picks up.
             let _ = this.update(cx, |app, cx| {
-                app.sidebar_state.creating = false;
+                app.sidebar_state.picking = None;
                 app.sidebar_state.creation_error = error.map(Into::into);
+                // An opened room is what the user asked to see; a new one is only listed.
+                if let (Pick::Open, Some(room)) = (pick, room) {
+                    app.select(room, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Shows the rooms filter and focuses it, or hides it and so clears it.
+    fn toggle_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_state.filter.take().is_none() {
+            self.sidebar_state.filter = Some(LineInput::default());
+            self.sidebar_filter_focus.focus(window, cx);
+        }
+        self.list_scroll = Default::default();
+        cx.notify();
+    }
+
+    fn filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(input) = &mut self.sidebar_state.filter else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        let typed = line_input::typed(
+            keystroke.key_char.as_deref(),
+            keystroke.modifiers.control,
+            keystroke.modifiers.platform,
+        );
+        match input.key(&keystroke.key, typed) {
+            Outcome::Edited | Outcome::Submit => {}
+            Outcome::Cancel => self.sidebar_state.filter = None,
+        }
+        // The list is shorter or longer now; start it from the top.
+        self.list_scroll = Default::default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// One icon button of the sidebar header: a name in its tooltip, the raised look while its
+    /// window or work is open. Like the other icon buttons it takes no keyboard focus.
+    fn head_button(
+        &self,
+        id: &'static str,
+        glyph: Icon,
+        label: impl Into<SharedString>,
+        active: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        div()
+            .id(id)
+            .size(px(theme.sizes.button))
+            .rounded(px(theme.radii.button))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(active, |el| el.bg(hsla(c.raised)))
+            .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+            .tooltip(tip(label.into(), theme.clone(), self.fonts.ui.clone()))
+            .child(icon(
+                glyph,
+                theme.sizes.icon,
+                if active { c.text } else { c.faint },
+            ))
+    }
+
+    /// The header's Settings button; lit while the Settings window is open.
+    fn settings_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        // A closed window's handle fails to update; the gear then opens a fresh one.
+        let open = match self.settings_window {
+            Some(window) => window.update(cx, |_, _, _| ()).is_ok(),
+            None => false,
+        };
+        self.head_button("open-settings", Icon::Gear, "Settings", open)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx)))
     }
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -130,25 +238,127 @@ impl RoomiaApp {
         let c = &theme.colors;
         let width = s.sidebar_width;
 
+        let picking = self.sidebar_state.picking;
+        let picker = |button: gpui::Stateful<gpui::Div>, pick: Pick| {
+            if picking.is_some() {
+                // One folder at a time; the button that asked shows the work.
+                return button.cursor_default();
+            }
+            button.on_click(cx.listener(move |this, _, _, cx| this.pick_room_folder(pick, cx)))
+        };
+        let new_room_button = picker(
+            self.head_button(
+                "new-room",
+                Icon::Plus,
+                if picking == Some(Pick::New) {
+                    "Opening…"
+                } else {
+                    "New room"
+                },
+                picking == Some(Pick::New),
+            ),
+            Pick::New,
+        );
+        let open_room_button = picker(
+            self.head_button(
+                "open-room",
+                Icon::Folder,
+                if picking == Some(Pick::Open) {
+                    "Opening…"
+                } else {
+                    "Open room"
+                },
+                picking == Some(Pick::Open),
+            ),
+            Pick::Open,
+        );
+        let filter_button = self
+            .head_button(
+                "filter-rooms",
+                Icon::Search,
+                "Filter rooms",
+                self.sidebar_state.filter.is_some(),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_filter(window, cx)));
         let head = div()
-            .h(px(s.bar_height))
+            .h(px(s.top_bar_height))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(s.pad_small))
             .pl(px(s.pad + s.tiny))
             .pr(px(s.pad_small))
-            .child(logo::logo(s.icon + s.tiny, theme.icon_colors()))
+            .child(logo::logo(s.sidebar_logo, theme.icon_colors()))
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(s.sidebar_title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("roomia"),
             )
             .child(
-                self.icon_button("close-sidebar", Icon::Side, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.tiny))
+                    .child(new_room_button)
+                    .child(open_room_button)
+                    .child(filter_button)
+                    .child(self.settings_button(cx))
+                    .child(
+                        self.head_button("close-sidebar", Icon::Side, "Collapse sidebar", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                    ),
             );
+
+        let filter_row = self.sidebar_state.filter.as_ref().map(|input| {
+            let (before, after) = input.split();
+            let empty = before.is_empty() && after.is_empty();
+            div()
+                .id("rooms-filter")
+                .track_focus(&self.sidebar_filter_focus)
+                .flex_none()
+                .h(px(s.button + s.small))
+                .mx(px(s.pad + s.small))
+                .mb(px(s.small))
+                .px(px(s.pad_small))
+                .flex()
+                .items_center()
+                .gap(px(s.tiny))
+                .rounded(px(theme.radii.button))
+                .border_1()
+                .border_color(hsla(c.accent))
+                .cursor_text()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.text))
+                .child(before)
+                .child(div().w(px(1.)).h(px(s.text_small)).bg(hsla(c.accent_2)))
+                .child(after)
+                .when(empty, |el| {
+                    el.child(
+                        div()
+                            .text_color(hsla(c.faint))
+                            .child("Filter by name or path"),
+                    )
+                })
+                .child(div().flex_1())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.sidebar_filter_focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    this.filter_key(event, cx)
+                }))
+        });
 
         let list = &self.shell.list;
         let missing = list.missing;
@@ -179,24 +389,7 @@ impl RoomiaApp {
             .pb(px(s.small))
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
-            .child(
-                div().flex().gap(px(s.small)).child("Rooms").child(
-                    div()
-                        .id("new-room")
-                        .whitespace_nowrap()
-                        .text_color(hsla(c.accent_2))
-                        .child(if self.sidebar_state.creating {
-                            "Opening…"
-                        } else {
-                            "New room"
-                        })
-                        .when(!self.sidebar_state.creating, |el| {
-                            el.cursor_pointer()
-                                .hover(|style| style.text_color(hsla(c.text)))
-                                .on_click(cx.listener(|this, _, _, cx| this.pick_room_folder(cx)))
-                        }),
-                ),
-            )
+            .child("Rooms")
             .child(
                 div()
                     .flex()
@@ -233,6 +426,8 @@ impl RoomiaApp {
         });
 
         let count = list.rows.len();
+        let query = self.sidebar_state.query();
+        let visible = list.matching(&query);
         // Reserve two room rows so a short window shrinks Quota first.
         let usage_height = if self.sidebar_state.usage.is_empty() {
             0.
@@ -260,12 +455,23 @@ impl RoomiaApp {
                 .text_color(hsla(c.faint))
                 .child("No rooms yet.")
                 .into_any_element()
+        } else if visible.is_empty() {
+            div()
+                .flex_1()
+                .min_h(min_rows_height)
+                .overflow_hidden()
+                .px(px(s.pad + s.small))
+                .text_size(px(s.text_label))
+                .text_color(hsla(c.faint))
+                .child("No rooms match the filter.")
+                .into_any_element()
         } else {
+            let shown = visible.len();
             uniform_list(
                 "rooms",
-                count,
+                shown,
                 cx.processor(move |this, range: Range<usize>, _window: &mut Window, cx| {
-                    this.room_rows(range, usage_height, cx)
+                    this.room_rows(range, &visible, usage_height, cx)
                 }),
             )
             .track_scroll(&self.list_scroll)
@@ -336,6 +542,7 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .child(head)
+            .children(filter_row)
             .child(label)
             .when_some(self.sidebar_state.creation_error.clone(), |el, error| {
                 el.child(
@@ -356,8 +563,7 @@ impl RoomiaApp {
             .child(rows)
             .children(footer)
             .children(quota)
-            .child(memory)
-            .child(self.settings_entry(cx));
+            .child(memory);
 
         let open = self.sidebar_open;
         let right = theme.layout.sidebar_side == Side::Right;
@@ -397,46 +603,10 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The sidebar foot: the gear that opens the Settings window.
-    fn settings_entry(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = &self.theme;
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        // A closed window's handle fails to update; the gear then opens a fresh one.
-        let open = match self.settings_window {
-            Some(window) => window.update(cx, |_, _, _| ()).is_ok(),
-            None => false,
-        };
-        div()
-            .id("open-settings")
-            .flex_none()
-            .h(px(s.row_height))
-            .mx(px(s.pad_small))
-            .mb(px(s.pad_small))
-            .px(px(s.pad_small))
-            .flex()
-            .items_center()
-            .gap(px(s.icon_gap))
-            .rounded(px(theme.radii.row))
-            .cursor_pointer()
-            .text_size(px(s.text_label))
-            .text_color(hsla(if open { c.text } else { c.faint }))
-            .when(open, |el| el.bg(hsla(c.raised)))
-            .when(!open, |el| {
-                el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-            })
-            .child(icon(
-                Icon::Gear,
-                s.icon,
-                if open { c.text } else { c.faint },
-            ))
-            .child("Settings")
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx)))
-    }
-
     fn room_rows(
         &mut self,
         range: Range<usize>,
+        visible: &[usize],
         usage_height: f32,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -446,6 +616,7 @@ impl RoomiaApp {
         let selected = self.shell.selected().map(ToOwned::to_owned);
         let selection = self.shell.selection;
         range
+            .filter_map(|at| visible.get(at).copied())
             .filter_map(|ix| self.shell.list.rows.get(ix).cloned().map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let is_selected = selected.as_deref() == Some(row.path.as_path());

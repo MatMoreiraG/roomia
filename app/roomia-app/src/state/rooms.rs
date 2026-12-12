@@ -91,6 +91,13 @@ impl RoomList {
         self.rows.iter().position(|row| row.path == path)
     }
 
+    /// The indexes of the rows the sidebar filter `query` keeps, in list order.
+    pub fn matching(&self, query: &str) -> Vec<usize> {
+        (0..self.rows.len())
+            .filter(|&ix| self.rows[ix].matches(query))
+            .collect()
+    }
+
     /// The summary in the sidebar header, such as `2 of 14 running`.
     pub fn summary(&self) -> String {
         format!("{} of {} running", self.running, self.present)
@@ -98,6 +105,17 @@ impl RoomList {
 }
 
 impl RoomRow {
+    /// Whether the sidebar filter keeps the row: every word of `query` is part of the name or
+    /// the path, ignoring case. An empty query keeps every row.
+    pub fn matches(&self, query: &str) -> bool {
+        let name = self.name.to_lowercase();
+        let path = self.path.to_string_lossy().to_lowercase();
+        query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .all(|word| name.contains(&word) || path.contains(&word))
+    }
+
     /// The sidebar's note for the row. `lead` is this window's leader for the room: `Some(true)`
     /// running, `Some(false)` exited, `None` no terminal here. The registry lists this window's
     /// own leader too, so `running` alone does not mean there is work.
@@ -182,6 +200,24 @@ mod tests {
 
     fn names(list: &RoomList) -> Vec<&str> {
         list.rows.iter().map(|row| row.name.as_str()).collect()
+    }
+
+    #[test]
+    fn the_filter_matches_name_or_path_ignoring_case_and_keeps_the_order() {
+        let entries = [
+            entry("/w/Alpha/.roomia", Some("Alpha"), 1, 1, 3),
+            entry("/w/beta/.roomia", Some("beta"), 0, 0, 2),
+            entry("/lab/gamma/.roomia", Some("gamma"), 0, 0, 1),
+        ];
+        let list = RoomList::build(&entries, false);
+        assert_eq!(list.matching(""), [0, 1, 2]);
+        assert_eq!(list.matching("   "), [0, 1, 2]);
+        assert_eq!(list.matching("ALPHA"), [0]);
+        assert_eq!(list.matching("et"), [1]);
+        assert_eq!(list.matching("lab"), [2]);
+        assert_eq!(list.matching("/w/"), [0, 1]);
+        assert_eq!(list.matching("w bet"), [1]);
+        assert!(list.matching("zeta").is_empty());
     }
 
     #[test]

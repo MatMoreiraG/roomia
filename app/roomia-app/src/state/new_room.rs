@@ -23,6 +23,8 @@ use roomia_core::{
 pub enum NewRoomError {
     FolderMissing(PathBuf),
     NotDirectory(PathBuf),
+    /// Open room: the folder holds no room, and opening must not create one.
+    NotARoom(PathBuf),
     NotWritable(PathBuf, io::Error),
     Initialization(PathBuf, anyhow::Error),
     Index(PathBuf, anyhow::Error),
@@ -33,6 +35,11 @@ impl fmt::Display for NewRoomError {
         match self {
             Self::FolderMissing(path) => write!(f, "Folder does not exist: {}", path.display()),
             Self::NotDirectory(path) => write!(f, "Path is not a folder: {}", path.display()),
+            Self::NotARoom(path) => write!(
+                f,
+                "Not a roomia room: {}. Use New room to create one here.",
+                path.display()
+            ),
             Self::NotWritable(path, error) => {
                 write!(f, "Folder is not writable: {} ({error})", path.display())
             }
@@ -54,8 +61,8 @@ impl fmt::Display for NewRoomError {
 
 impl std::error::Error for NewRoomError {}
 
-/// Returns the canonical room folder. Retrying also retries registration of an existing room.
-pub fn create_room(folder: &Path) -> Result<PathBuf, NewRoomError> {
+/// The folder as a canonical path, or why it cannot be a room folder.
+fn canonical_folder(folder: &Path) -> Result<PathBuf, NewRoomError> {
     let metadata = fs::metadata(folder).map_err(|error| match error.kind() {
         ErrorKind::NotFound => NewRoomError::FolderMissing(folder.to_owned()),
         ErrorKind::NotADirectory => NewRoomError::NotDirectory(folder.to_owned()),
@@ -64,13 +71,38 @@ pub fn create_room(folder: &Path) -> Result<PathBuf, NewRoomError> {
     if !metadata.is_dir() {
         return Err(NewRoomError::NotDirectory(folder.to_owned()));
     }
-    let folder = folder
+    folder
         .canonicalize()
-        .map_err(|error| initialization_error(folder, error.into()))?;
+        .map_err(|error| initialization_error(folder, error.into()))
+}
+
+/// Returns the canonical room folder. Retrying also retries registration of an existing room.
+pub fn create_room(folder: &Path) -> Result<PathBuf, NewRoomError> {
+    let folder = canonical_folder(folder)?;
     let room = prepare_room(&folder).map_err(|error| initialization_error(&folder, error))?;
     register_room(room.path(), Utc::now())
         .map_err(|error| NewRoomError::Index(room.path().to_owned(), error))?;
     Ok(room.path().to_owned())
+}
+
+/// Opens an existing room in the app: registers the room found in `folder` (the folder itself,
+/// `room` or `.roomia` inside it) and returns its path. Creates nothing; a folder without a
+/// room is `NotARoom`.
+pub fn open_room(folder: &Path) -> Result<PathBuf, NewRoomError> {
+    let folder = canonical_folder(folder)?;
+    let found = find_room(&folder).ok_or_else(|| NewRoomError::NotARoom(folder.clone()))?;
+    let room = Room::open(&found).map_err(|error| initialization_error(&found, error))?;
+    register_room(room.path(), Utc::now())
+        .map_err(|error| NewRoomError::Index(room.path().to_owned(), error))?;
+    Ok(room.path().to_owned())
+}
+
+/// The room folder at `folder`, `folder/room` or `folder/.roomia`: the first holding a
+/// `sessions.json`.
+fn find_room(folder: &Path) -> Option<PathBuf> {
+    [folder.to_owned(), folder.join("room"), folder.join(".roomia")]
+        .into_iter()
+        .find(|candidate| candidate.join("sessions.json").is_file())
 }
 
 fn initialization_error(folder: &Path, error: anyhow::Error) -> NewRoomError {
@@ -92,10 +124,8 @@ fn initialization_error(folder: &Path, error: anyhow::Error) -> NewRoomError {
 
 fn prepare_room(folder: &Path) -> Result<Room> {
     let path = folder.join(".roomia");
-    for existing in [folder, &folder.join("room"), &path] {
-        if existing.join("sessions.json").is_file() {
-            return Room::open(existing);
-        }
+    if let Some(existing) = find_room(folder) {
+        return Room::open(existing);
     }
 
     let has_room_config = path.join("room.toml").try_exists()?;
@@ -212,6 +242,48 @@ mod tests {
             file.to_string(),
             format!("Path is not a folder: {}", path.display())
         );
+    }
+
+    #[test]
+    fn opening_a_folder_without_a_room_creates_nothing_and_points_to_new_room() {
+        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let error = open_room(project.path()).unwrap_err();
+        assert!(matches!(error, NewRoomError::NotARoom(_)));
+        let text = error.to_string();
+        assert!(text.starts_with("Not a roomia room: "), "{text}");
+        assert!(text.contains("New room"), "{text}");
+        assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+
+        let path = project.path().join("picked");
+        assert!(matches!(
+            open_room(&path).unwrap_err(),
+            NewRoomError::FolderMissing(_)
+        ));
+        fs::write(&path, "file").unwrap();
+        assert!(matches!(
+            open_room(&path).unwrap_err(),
+            NewRoomError::NotDirectory(_)
+        ));
+    }
+
+    #[test]
+    fn opens_an_existing_room_from_the_project_or_the_room_folder() {
+        if isolated("state::new_room::tests::opens_an_existing_room_from_the_project_or_the_room_folder")
+        {
+            return;
+        }
+        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let room = Room::init_with_workspace(project.path().join(".roomia"), Some(project.path()))
+            .unwrap();
+        let board = room.path().join("board.md");
+        fs::write(&board, "existing board").unwrap();
+        assert!(RoomsIndex::read().unwrap().rooms.is_empty());
+        assert_eq!(open_room(project.path()).unwrap(), room.path());
+        assert_eq!(open_room(room.path()).unwrap(), room.path());
+        assert_eq!(fs::read_to_string(board).unwrap(), "existing board");
+        let index = RoomsIndex::read().unwrap();
+        assert_eq!(index.rooms.len(), 1);
+        assert_eq!(index.rooms[0].room, room.path());
     }
 
     #[test]
