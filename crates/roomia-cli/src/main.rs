@@ -39,6 +39,7 @@ mod lesson_log;
 mod manual;
 mod mcp;
 mod plan;
+mod plugin;
 mod preflight;
 mod profiles;
 mod providers;
@@ -385,6 +386,11 @@ enum Action {
     Languages {
         #[command(subcommand)]
         action: Option<LanguagesAction>,
+    },
+    /// Check a Roomia plugin.
+    Plugin {
+        #[command(subcommand)]
+        action: plugin::Action,
     },
     /// Run the room's check ([tests] commands for the changed paths) and print a short digest
     /// of the failures. Exits 1 when it fails and 2 when it could not run.
@@ -1308,6 +1314,7 @@ fn main() -> Result<()> {
             | Action::Status { .. }
             | Action::Rooms { .. }
             | Action::Statusline { .. }
+            | Action::Plugin { .. }
     );
     let result = run(cli.command, cwd, room_path, explicit_room);
     if notify {
@@ -2014,6 +2021,7 @@ fn run(
             };
             print!("{text}");
         }
+        Action::Plugin { action } => plugin::run(action),
         Action::Check { dir, base } => {
             let room = Room::open(room_path)?;
             let (text, code) = check_text(roomia_core::check::run_in(

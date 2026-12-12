@@ -32,7 +32,7 @@ use serde::Deserialize;
 use toml::Spanned;
 use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
-use crate::{quota::config_root, room::atomic_write};
+use crate::{quota::config_root, room::atomic_write, toml_diagnostic::line_of};
 
 /// Built-in specs as `(id, TOML text)`, in the order the test gate tries their markers.
 /// Every file in `src/languages/builtin/` must be listed here (a test checks it).
@@ -518,14 +518,6 @@ fn valid_id(id: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-}
-
-fn line_of(text: &str, at: usize) -> usize {
-    text.as_bytes()[..at.min(text.len())]
-        .iter()
-        .filter(|b| **b == b'\n')
-        .count()
-        + 1
 }
 
 fn has_glob_meta(text: &str) -> bool {

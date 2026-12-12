@@ -1,0 +1,263 @@
+use std::path::Path;
+
+use roomia_plugin::manifest::{MAX_BYTES, Manifest};
+
+const HELLO: &str = include_str!("../../../examples/plugins/hello/manifest.toml");
+
+const PROVIDES_ONLY: &str = r#"
+schema = 1
+id = "solar-data"
+name = "Solar data"
+version = "1.0.0"
+kind = "plugin"
+description = "Adds a planet."
+code_license = "MIT OR Apache-2.0"
+api = "0.1"
+platforms = ["linux"]
+
+[provides]
+planet = "planet.toml"
+"#;
+
+#[test]
+fn the_hello_example_passes() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/hello/manifest.toml");
+    let manifest = Manifest::read(&path).unwrap();
+    assert_eq!(manifest.id, "hello");
+    assert_eq!(manifest.module.as_deref(), Some("hello.wasm"));
+    assert_eq!(manifest.lease_days, 3);
+    assert_eq!(manifest.limits.memory_mib, 64);
+    assert_eq!(manifest.limits.call_ms, 50);
+    let settings = manifest.settings.unwrap();
+    assert_eq!(settings["greeting"].as_str(), Some("Hello, room!"));
+}
+
+#[test]
+fn a_provides_only_plugin_can_omit_the_module() {
+    let manifest = Manifest::parse(Path::new("manifest.toml"), PROVIDES_ONLY).unwrap();
+    assert!(manifest.module.is_none());
+    assert!(manifest.module_sha256.is_none());
+    assert_eq!(
+        manifest.provides.unwrap().planet.as_deref(),
+        Some("planet.toml")
+    );
+}
+
+#[test]
+fn a_manifest_can_declare_build_details_and_scoped_permissions() {
+    let text = HELLO
+        .replace(
+            "api = \"0.1\"",
+            r#"api = "0.1"
+min_roomia = "3.10.0-prototype"
+source = "https://example.org/plugins/hello.git"
+homepage = "https://example.org/hello"
+lease_days = 2"#,
+        )
+        .replace(
+            "common = [\"settings\", \"timer\"]",
+            r#"common = ["settings", "timer", "secrets", "surface", "data"]
+dangerous = ["net", "notes", "jobs", "files"]"#,
+        )
+        + r#"
+
+[build]
+rev = "4b1d9c0e7a2f3b6d8e1c4a5f9b0d2e7c3a6f8b1d"
+toolchain = "1.93.0"
+target = "wasm32-unknown-unknown"
+command = "cargo build --locked"
+output = "target/hello.wasm"
+
+[permissions.net]
+hosts = ["api.example.org"]
+requests_per_minute = 10
+megabytes_per_day = 5
+
+[permissions.notes]
+folders = ["decisions"]
+
+[permissions.jobs]
+agents = ["codex"]
+max_per_day = 2
+
+[permissions.files]
+paths = ["reports"]
+
+[secrets.names]
+api_key = "API key"
+
+[surface]
+title = "Hello"
+min_width = 128
+min_height = 64
+
+[data]
+files = ["planet.toml"]
+
+[provides]
+theme = "theme.toml"
+icons = "icons"
+planet = "planet.toml"
+continents = "continents"
+
+[paid]
+license = "ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+price = "4.00 USD"
+
+[limits]
+memory_mib = 128
+call_ms = 100
+"#;
+    let manifest = Manifest::parse_marketplace(Path::new("manifest.toml"), &text).unwrap();
+    assert_eq!(manifest.lease_days, 2);
+    assert_eq!(manifest.permissions.net.unwrap().requests_per_minute, 10);
+    assert_eq!(manifest.permissions.jobs.unwrap().max_per_day, 2);
+    assert_eq!(manifest.secrets.unwrap().names["api_key"], "API key");
+    assert_eq!(manifest.build.unwrap().output, "target/hello.wasm");
+    assert_eq!(manifest.surface.unwrap().min_width, 128);
+    assert_eq!(manifest.limits.memory_mib, 128);
+}
+
+#[test]
+fn ten_bad_manifests_report_the_problem_and_suggestion() {
+    let cases = [
+        (
+            "unknown keys",
+            HELLO.replace("name = ", "nmae = ") + "\n[limits]\nmemroy_mib = 64\n",
+            vec![
+                ("unknown field `nmae`", "Did you mean `name`?"),
+                (
+                    "unknown field `limits.memroy_mib`",
+                    "Did you mean `memory_mib`?",
+                ),
+            ],
+        ),
+        (
+            "id",
+            HELLO.replace("id = \"hello\"", &format!("id = \"1_{}\"", "a".repeat(40))),
+            vec![("id has an invalid value", "at most 40 lowercase letters")],
+        ),
+        (
+            "version",
+            HELLO.replace("version = \"0.1.0\"", "version = \"0.1.0-01\""),
+            vec![("version has an invalid value", "Use SemVer")],
+        ),
+        (
+            "kind, description and limits",
+            HELLO
+                .replace("kind = \"plugin\"", "kind = \"theme\"")
+                .replace(
+                    "description = \"Greets the room.\"",
+                    &format!("description = \"{}\"", "é".repeat(161)),
+                )
+                + "\n[limits]\ncall_ms = 1001\n",
+            vec![
+                ("kind has an invalid value", "Use one of plugin, connector."),
+                ("description has an invalid value", "at most 160 characters"),
+                (
+                    "limits.call_ms must be an integer from 1 to 1000",
+                    "Set limits.call_ms",
+                ),
+            ],
+        ),
+        (
+            "platform and lease",
+            HELLO
+                .replace("\"macos\"", "\"darwin\"")
+                .replace("platforms = ", "lease_days = 4\nplatforms = "),
+            vec![
+                (
+                    "platforms has an invalid entry \"darwin\"",
+                    "Use one of linux, windows, macos.",
+                ),
+                (
+                    "lease_days must be an integer from 1 to 3",
+                    "Set lease_days",
+                ),
+            ],
+        ),
+        (
+            "never permissions",
+            HELLO.replace(
+                "common = [\"settings\", \"timer\"]",
+                "common = [\"logins\", \"renderer\"]\ndangerous = [\"process\", \"room-config\"]",
+            ),
+            vec![
+                ("requests never permission \"logins\"", "Remove \"logins\""),
+                (
+                    "requests never permission \"renderer\"",
+                    "Remove \"renderer\"",
+                ),
+                (
+                    "requests never permission \"process\"",
+                    "Remove \"process\"",
+                ),
+                (
+                    "requests never permission \"room-config\"",
+                    "Remove \"room-config\"",
+                ),
+            ],
+        ),
+        (
+            "permission scope",
+            HELLO.replace(
+                "common = [\"settings\", \"timer\"]",
+                "common = [\"net\"]\ndangerous = [\"files\"]",
+            ) + "\n[permissions.files]\npaths = [\"../outside\"]\n",
+            vec![
+                (
+                    "permissions.common has an invalid entry \"net\"",
+                    "Move \"net\" to permissions.dangerous.",
+                ),
+                (
+                    "permissions.files.paths has an invalid entry",
+                    "no parent traversal",
+                ),
+            ],
+        ),
+        (
+            "missing module",
+            PROVIDES_ONLY.replace("kind = \"plugin\"", "kind = \"connector\""),
+            vec![("module is required", "Add module.")],
+        ),
+        (
+            "missing hash",
+            HELLO
+                .lines()
+                .filter(|line| !line.starts_with("module_sha256"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            vec![("module_sha256 is required", "Add module_sha256.")],
+        ),
+        (
+            "file size",
+            format!("{HELLO}\n#{}", "x".repeat(MAX_BYTES)),
+            vec![("the manifest exceeds 64 KiB", "at most 65,536 bytes")],
+        ),
+    ];
+    let path = Path::new("test-plugin/manifest.toml");
+
+    for (name, text, expected) in cases {
+        let problems = Manifest::parse(path, &text).expect_err(name);
+        for (message, suggestion) in expected {
+            assert!(
+                problems.iter().any(|problem| {
+                    problem.file == path
+                        && problem.line > 0
+                        && problem.message.contains(message)
+                        && problem.suggestion.contains(suggestion)
+                }),
+                "{name}: expected {message:?} and {suggestion:?}, got {problems:?}"
+            );
+        }
+        if name == "unknown keys" {
+            let lines: Vec<_> = problems
+                .iter()
+                .filter(|problem| problem.message.starts_with("unknown field"))
+                .map(|problem| problem.line)
+                .collect();
+            assert_eq!(lines, [3, text.lines().count()]);
+        }
+    }
+}
