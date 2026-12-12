@@ -54,7 +54,10 @@ pub(super) struct SidebarState {
 impl SidebarState {
     /// The filter text; empty while the filter is off.
     fn query(&self) -> String {
-        self.filter.as_ref().map(LineInput::text).unwrap_or_default()
+        self.filter
+            .as_ref()
+            .map(LineInput::text)
+            .unwrap_or_default()
     }
 }
 
@@ -355,9 +358,9 @@ impl RoomiaApp {
                         cx.notify();
                     }),
                 )
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    this.filter_key(event, cx)
-                }))
+                .on_key_down(
+                    cx.listener(|this, event: &KeyDownEvent, _, cx| this.filter_key(event, cx)),
+                )
         });
 
         let list = &self.shell.list;

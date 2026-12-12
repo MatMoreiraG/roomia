@@ -100,9 +100,13 @@ pub fn open_room(folder: &Path) -> Result<PathBuf, NewRoomError> {
 /// The room folder at `folder`, `folder/room` or `folder/.roomia`: the first holding a
 /// `sessions.json`.
 fn find_room(folder: &Path) -> Option<PathBuf> {
-    [folder.to_owned(), folder.join("room"), folder.join(".roomia")]
-        .into_iter()
-        .find(|candidate| candidate.join("sessions.json").is_file())
+    [
+        folder.to_owned(),
+        folder.join("room"),
+        folder.join(".roomia"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.join("sessions.json").is_file())
 }
 
 fn initialization_error(folder: &Path, error: anyhow::Error) -> NewRoomError {
@@ -268,8 +272,9 @@ mod tests {
 
     #[test]
     fn opens_an_existing_room_from_the_project_or_the_room_folder() {
-        if isolated("state::new_room::tests::opens_an_existing_room_from_the_project_or_the_room_folder")
-        {
+        if isolated(
+            "state::new_room::tests::opens_an_existing_room_from_the_project_or_the_room_folder",
+        ) {
             return;
         }
         let project = tempfile::tempdir_in("/var/tmp").unwrap();
