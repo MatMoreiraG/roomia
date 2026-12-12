@@ -89,6 +89,8 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # args = []
 # workspace = "exclusive"
 # backend = "llamacpp"
+# url = "http://127.0.0.1:1234"  # an OpenAI-compatible server; omitted: LM Studio on :1234, then llama-server on :8080 and :8085
+# power = "battery_pauses"  # or "always" to use the local model on battery too
 # sandbox = "required"  # otherwise inherits the OpenCode setting
 # tiers = ["junior"]
 # weight = 2
@@ -185,6 +187,17 @@ pub enum LocalBackend {
     Lmstudio,
 }
 
+/// When the local agent may run, by power source (`power` in `[local]`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalPower {
+    /// Unavailable while the machine runs on battery.
+    #[default]
+    BatteryPauses,
+    /// Ignore the power source.
+    Always,
+}
+
 pub const AGY_INSTANCE_NOTICE: &str = "Only one agy instance is allowed as a conservative choice: Google's Antigravity terms forbid sharing or pooling entitlements across people, and Google staff have said that orchestrating several Pro accounts can get accounts suspended.";
 pub const NO_AGENTS_INSTALLED: &str = "No agent is installed; no eligible installed agent CLI was found. Roomia looked for these agent CLIs: claude, codex, agy, opencode, copilot, cursor, devin. See the README for installation instructions.";
 
@@ -206,6 +219,8 @@ struct Strength {
     icon: Option<String>,
     chairs: Option<usize>,
     backend: LocalBackend,
+    url: Option<String>,
+    power: LocalPower,
     workspace: Option<Access>,
     role: roles::Assignment,
     sandbox: Option<SandboxMode>,
@@ -248,6 +263,8 @@ impl Default for Settings {
                         icon: None,
                         chairs: None,
                         backend: LocalBackend::default(),
+                        url: None,
+                        power: LocalPower::default(),
                         workspace: None,
                         role: roles::Assignment::default(),
                         sandbox: None,
@@ -373,6 +390,16 @@ impl Settings {
 
     pub fn local_backend(&self) -> LocalBackend {
         self.0["local"].backend
+    }
+
+    /// `url` in `[local]`: the base URL of an OpenAI-compatible server; `None` detects one.
+    pub fn local_url(&self) -> Option<&str> {
+        self.0["local"].url.as_deref()
+    }
+
+    /// `power` in `[local]`.
+    pub fn local_power(&self) -> LocalPower {
+        self.0["local"].power
     }
 
     pub fn args(&self, agent: &str) -> &[String] {
@@ -626,6 +653,12 @@ impl Settings {
                 strength.sandbox = field(&mut table, "sandbox")?;
                 if adapter == "local" {
                     strength.backend = field(&mut table, "backend")?.unwrap_or_default();
+                    strength.url =
+                        field::<String>(&mut table, "url")?.filter(|url| !url.trim().is_empty());
+                    if let Some(url) = &strength.url {
+                        crate::adapters::local::Server::parse(url)?;
+                    }
+                    strength.power = field(&mut table, "power")?.unwrap_or_default();
                 }
                 if adapter == "copilot" {
                     strength.copilot = CopilotSettings::take(&mut table)?;
@@ -1759,6 +1792,21 @@ effort = "max"
         let policy = roles::Policy::load(&room)?;
         // The old locked list still loads: its highest role is the ceiling.
         assert_eq!(settings.agent_roles("codex", &policy)?.max_role, "operator");
+        Ok(())
+    }
+
+    #[test]
+    fn local_url_and_power_parse_with_defaults() -> Result<()> {
+        let defaults = Settings::parse("[local]\nweight = 2")?;
+        assert_eq!(defaults.local_url(), None);
+        assert_eq!(defaults.local_power(), LocalPower::BatteryPauses);
+        let set = Settings::parse("[local]\nurl = 'http://127.0.0.1:9000/v1'\npower = 'always'")?;
+        assert_eq!(set.local_url(), Some("http://127.0.0.1:9000/v1"));
+        assert_eq!(set.local_power(), LocalPower::Always);
+        assert_eq!(Settings::parse("[local]\nurl = ''")?.local_url(), None);
+        assert!(Settings::parse("[local]\npower = 'never'").is_err());
+        assert!(Settings::parse("[local]\nurl = 'https://example.com'").is_err());
+        assert!(Settings::parse("[codex]\npower = 'always'").is_err());
         Ok(())
     }
 

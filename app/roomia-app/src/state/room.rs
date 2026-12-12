@@ -334,10 +334,12 @@ impl QuotaRow {
 }
 
 /// Raw `tomada=off tampa=closed gpu=91°C` words that stop the local agent, as short reasons.
-/// A stopped server is not one of them: it starts on demand. The temperature limit is the
-/// helper's default.
+/// The English `on battery`, `lid closed` and `too hot` count too when one stands alone between
+/// `,` `;` `:` or a line break. A stopped server is not one of them: it starts on demand. The
+/// temperature limit is the helper's default.
 pub fn local_reasons(raw: &str) -> Vec<&'static str> {
     const TOO_HOT_C: u32 = 87;
+    const ENGLISH: [&str; 3] = ["on battery", "lid closed", "too hot"];
     let mut reasons = Vec::new();
     for word in raw.split_whitespace() {
         let word = word.trim_matches(|ch| ch == '(' || ch == ')');
@@ -353,6 +355,19 @@ pub fn local_reasons(raw: &str) -> Vec<&'static str> {
                 reasons.push("too hot");
             }
             _ => {}
+        }
+    }
+    // Whole phrases only, so core's generic `on battery / lid closed / hot` names none of them.
+    for phrase in raw.split([',', ';', ':', '\n']) {
+        let phrase = phrase
+            .trim()
+            .trim_matches(|ch| ch == '(' || ch == ')' || ch == '.')
+            .trim()
+            .to_lowercase();
+        if let Some(reason) = ENGLISH.iter().find(|reason| **reason == phrase)
+            && !reasons.contains(reason)
+        {
+            reasons.push(*reason);
         }
     }
     reasons
@@ -1362,6 +1377,17 @@ mod tests {
             ["on battery", "lid closed", "too hot"]
         );
         assert!(local_reasons("local model unavailable: on battery / lid closed / hot").is_empty());
+        // Core's own reason and a helper that prints English words.
+        assert_eq!(local_reasons("on battery"), ["on battery"]);
+        assert_eq!(
+            local_reasons("not now: lid closed, too hot."),
+            ["lid closed", "too hot"]
+        );
+        assert_eq!(
+            local_reasons("tomada=off; on battery"),
+            ["on battery"]
+        );
+        assert!(local_reasons("no local server found (tried LM Studio on :1234)").is_empty());
     }
 
     #[test]

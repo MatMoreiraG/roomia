@@ -1325,6 +1325,20 @@ pub const ROUTING_FIELDS: &[Row] = &[
         "llamacpp",
     ),
     row(
+        "url",
+        "Server URL",
+        RowKind::Text,
+        "Base URL of an OpenAI-compatible server, such as `http://127.0.0.1:1234`. Leave it unset to detect LM Studio on port 1234, then llama-server on 8080 and 8085.",
+        "(detect)",
+    ),
+    row(
+        "power",
+        "Power",
+        RowKind::Choice(&["battery_pauses", "always"]),
+        "`battery_pauses` makes the local agent unavailable while the machine runs on battery; `always` ignores power.",
+        "battery_pauses",
+    ),
+    row(
         "routes",
         "Routes",
         RowKind::List,

@@ -762,7 +762,7 @@ fn routing_fields(adapter: &str) -> impl Iterator<Item = Row> + '_ {
         .copied()
         .filter(move |field| match field.key {
             "plan" | "monthly_cap" | "pace_credits" | "overage" => adapter == "copilot",
-            "backend" => adapter == "local",
+            "backend" | "url" | "power" => adapter == "local",
             "limits.five_hour" => Period::FiveHour.supported(adapter),
             "limits.weekly" => Period::Weekly.supported(adapter),
             _ => true,
@@ -1564,6 +1564,8 @@ mod tests {
         assert!(!codex.contains("plan"));
         assert!(keys("copilot").contains("plan"));
         assert!(keys("local").contains("backend"));
+        assert!(keys("local").contains("url") && keys("local").contains("power"));
+        assert!(!keys("codex").contains("url") && !keys("codex").contains("power"));
         assert!(!keys("agy").contains("limits.five_hour"));
     }
 
@@ -2403,7 +2405,7 @@ mod tests {
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
         assert_eq!(room.rows.len(), 50);
-        assert_eq!((before, after), (242, 149));
+        assert_eq!((before, after), (244, 151));
         // Claude and Codex each previously had 29 routing rows and two call-default rows.
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
