@@ -1,0 +1,841 @@
+# Roomia plugin system: design
+
+Status: draft for the owner. Sources read: README.md (Safety, Your logins), docs/themes.md,
+docs/languages.md, crates/NOTES.md. Decisions listed in the brief are taken as fixed and are not
+argued here. Where this document guesses, it says so.
+
+## 1. Goals and non-goals
+
+Goals:
+
+- A plugin is a folder: `manifest.toml`, one `.wasm` module, optional data files.
+- Plugins run in an embedded WASM runtime (`wasmtime`) and behave the same on Linux, Windows and
+  macOS. The runtime is the security boundary.
+- The host API is capability-only. A plugin starts with nothing. Every power it has is a function
+  the host linked in because the manifest asked for it and the user granted it.
+- Every host call is recorded in a hash-chained activity log that roomia can verify.
+- Dangerous powers (network, room notes, jobs and quota, writing files) are granted one by one by
+  the user, at the user's own risk, and can be revoked at once.
+- Reading agent logins or keys is never possible, whatever the manifest says.
+- Delivery in steps. Step 0 makes the system work end to end. Steps 1 to 3 add data, drawing and
+  UI, each opened only after a security review of the step before.
+- Plugin settings are plain TOML files with defaults embedded in the manifest, like themes.
+
+Non-goals:
+
+- Raw access to the app renderer. Never.
+- Native plugins (`.so`, `.dll`, `.dylib`), scripts, or any code that runs outside the WASM
+  runtime.
+- Plugins that change roomia's own safety: trust, roles, protected paths, quota caps, approvals.
+- Plugins that act as the leader, approve calls, or answer approval dialogs.
+- A paid store in the first release. The fields exist; selling waits for legal review of GPL-3.0.
+- The remote relay (passkey login). It becomes a plugin later and is not the first one.
+- Defending against a hostile program already running as the user. Like the role sandbox in the
+  README, the activity log detects tampering by plugins and by mistakes, not by malware with the
+  user's own file access.
+
+## 2. Terms
+
+- plugin: a folder with `manifest.toml`, a `.wasm` module and optional data files. The general
+  term.
+- connector: a plugin that links an outside service. It is a plugin with `kind = "connector"` and
+  almost always the `net` permission.
+- host: the roomia side that loads plugins. It has two parts, the broker and the runtime process.
+- broker: code in roomia (app or CLI) that owns grants, settings, the activity log, the network
+  and every real effect. It never runs plugin code.
+- runtime process: `roomia-plugin-host`, a separate binary that embeds `wasmtime` and runs one
+  plugin. It has no authority of its own. Every host call it receives from WASM is forwarded to
+  the broker.
+- capability: one WIT interface of the host API, such as `roomia:plugin/net`.
+- permission: the manifest's request for a capability, with its scope (hosts, paths, agents).
+- grant: the user's yes to one permission of one plugin, stored in `grants.toml`.
+- common permission: low risk, granted as a group at install.
+- dangerous permission: granted one by one, shown highlighted, off by default.
+- never permission: refused at install. A manifest that asks for one does not install.
+- surface: a rectangle the app reserves for a plugin and renders from the plugin's display list.
+- verified: built from source by the roomia marketplace, hash matched, reviewed by a person,
+  listed in the signed verified index.
+- unverified: anything else, including community plugins and installs from a URL.
+- quarantine: a plugin that is installed but blocked from loading.
+- revocation list: a signed list of plugin hashes and ids that must not run.
+- activity log: one hash-chained JSON Lines file per plugin.
+
+## 3. Architecture: host, runtime, process boundaries
+
+```
+ roomia-app or roomia CLI process (user's normal rights)
+ +-------------------------------------------------------------+
+ | broker (crate roomia-plugin)                                |
+ |  grants.toml, settings, activity log, net client, storage,  |
+ |  consent and ask-each-time prompts, limits, revocation      |
+ +------------------------------+------------------------------+
+                                | pipes: length-prefixed postcard frames
+                                | (stdin/stdout of the child), 4 MiB max
+ +------------------------------v------------------------------+
+ | roomia-plugin-host (one process per running plugin)         |
+ |  wasmtime Engine + Store, linker with only granted imports  |
+ |  fuel, epoch deadline, memory limiter                       |
+ |  Linux: inside bwrap, no network, no home, read-only plugin |
+ +------------------------------+------------------------------+
+                                |
+                         plugin.wasm (component)
+```
+
+Boundaries, from the inside out:
+
+1. WASM sandbox. The module sees only the imports the linker gives it. Linear memory is bounded.
+   No pointers into host memory.
+2. Linker. The runtime process links only the interfaces the manifest declares. A declared but
+   ungranted capability is linked as a stub that returns `denied` and is logged.
+3. Process. `roomia-plugin-host` is a child process. A crash or a `wasmtime` escape lands in a
+   process that holds no files, no network and no secrets. It can only send frames to the broker,
+   and the broker checks every frame against the grants again. The runtime process is not
+   trusted.
+4. Linux only: `bwrap` around the runtime process (section 9).
+
+Why a separate process on every OS: crash isolation, one place to apply OS limits, and the same
+broker code everywhere. On Windows and macOS the process boundary is there but has no OS sandbox
+yet (open question 4).
+
+Who runs the broker: `roomia-app` while it is open. For tests and headless use, `roomia plugin
+run ID` runs the broker in the CLI and asks consent questions in the terminal. Plugins do not run
+when neither is running.
+
+Crates and files:
+
+| Path | Holds |
+|---|---|
+| `crates/roomia-plugin/` | manifest parsing, grants, broker, activity log, marketplace client. No `wasmtime`. |
+| `crates/roomia-plugin-host/` | the `roomia-plugin-host` binary: `wasmtime`, linker, limits, IPC client. |
+| `crates/roomia-plugin-sdk/` | guest side for Rust plugins, built on `wit-bindgen`. |
+| `wit/roomia-plugin/` | the WIT package `roomia:plugin`, the host API's single source of truth. |
+| `examples/plugins/hello/` | the step 0 example plugin used by tests. |
+
+Keeping `wasmtime` out of `roomia-core` and the CLI binary keeps their build time and attack
+surface as they are.
+
+Where files live (Linux paths; Windows and macOS use the matching folders from the `dirs` crate,
+not checked against what roomia uses there today):
+
+| Path | Holds |
+|---|---|
+| `$XDG_DATA_HOME/roomia/plugins/ID/VERSION/` | installed plugin, read-only after install |
+| `$XDG_DATA_HOME/roomia/plugin-data/ID/` | the plugin's private storage |
+| `$XDG_CONFIG_HOME/roomia/plugins/ID.toml` | the user's settings for the plugin |
+| `$XDG_CONFIG_HOME/roomia/plugins/grants.toml` | grants, written only by the app or a terminal |
+| `$XDG_CONFIG_HOME/roomia/plugins/enabled.toml` | which installed plugins load |
+| `$XDG_STATE_HOME/roomia/plugins/log/ID.jsonl` | activity log, plus `ID.head` |
+| `$XDG_STATE_HOME/roomia/plugins/anchors.jsonl` | chain anchors for all plugins |
+| `$XDG_STATE_HOME/roomia/plugins/quarantine/ID/` | quarantined plugins |
+| `$XDG_CACHE_HOME/roomia/plugins/index/` | fetched marketplace indexes and revocation list |
+
+Called agents already get the roomia config folder read-only in the Linux role sandbox
+(crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Like
+`roomia languages approve`, every command that grants refuses to run with `ROOMIA_ROLE` set or
+without a terminal.
+
+## 4. Host API
+
+The API is a WIT package, `roomia:plugin`, used through the `wasmtime` component model. Each
+capability is one interface with its own version. A plugin's component imports name the exact
+interface and version, for example `roomia:plugin/net@0.1.0`, which makes the load-time import
+check (section 9) exact.
+
+Versioning rules:
+
+- Interfaces start at `0.1.0`. The package is versioned with them.
+- Adding a function or a variant case that old guests never see is a minor bump.
+- Changing or removing anything is a major bump with a new interface version. The host keeps
+  linking the previous major for at least one roomia release after the new one ships.
+- The manifest's `api` names the package version the plugin was built against. The host refuses a
+  plugin whose `api` it does not support, with the supported range in the message.
+- `host.api-version` lets a plugin ask at run time.
+
+Shared types (`roomia:plugin/types@0.1.0`):
+
+```wit
+variant error {
+  denied(string),        // no grant, revoked, or refused in ask mode
+  limit(string),         // rate, size, quota or time limit hit
+  invalid(string),       // bad argument
+  unavailable(string),   // capability not live in this step or host state
+  failed(string),        // the effect was tried and failed
+}
+variant value { str(string), int(s64), float(f64), boolean(bool), list(list<string>) }
+```
+
+Strings crossing the boundary are capped at 64 KiB unless a function says otherwise. Every call
+returns within its time limit or gets `limit`.
+
+### Core, always linked, not a permission
+
+```wit
+interface host {   // roomia:plugin/host@0.1.0
+  api-version: func() -> string;
+  plugin-id: func() -> string;
+  enum level { debug, info, warn, error }
+  log: func(level: level, message: string);          // 4 KiB max, 20 per second
+  now-ms: func() -> u64;                              // wall clock, millisecond resolution
+  random: func(len: u32) -> list<u8>;                 // 256 bytes max per call
+}
+```
+
+### Guest exports, the plugin's entry points
+
+```wit
+interface guest {  // exported by the plugin
+  use types.{error};
+  variant event {
+    timer(u32),                    // timer id
+    room-changed,                  // only with room-status
+    settings-changed,
+    granted(string), revoked(string),
+  }
+  init: func() -> result<_, string>;
+  on-event: func(e: event) -> result<_, string>;
+  shutdown: func();
+}
+```
+
+The host calls `init` once, then `on-event` one at a time, never concurrently. Each export call
+counts as an entry in the activity log.
+
+### Common capabilities
+
+```wit
+interface settings {   // permission: settings
+  use types.{value, error};
+  get: func(key: string) -> option<value>;
+  keys: func() -> list<string>;
+}
+
+interface storage {    // permission: storage. Private key-value store, 10 MiB per plugin.
+  use types.{error};
+  get: func(key: string) -> option<list<u8>>;
+  set: func(key: string, data: list<u8>) -> result<_, error>;   // key 256 B, value 1 MiB
+  delete: func(key: string) -> result<_, error>;
+  list: func(prefix: string) -> list<string>;
+}
+
+interface timer {      // permission: timer. 1 s minimum interval, 8 timers.
+  use types.{error};
+  set-interval: func(ms: u32) -> result<u32, error>;
+  clear: func(id: u32);
+}
+
+interface room-status {   // permission: room-status. Read only, no task text, no paths.
+  record job { id: string, agent: string, status: string, started-ms: u64, finished-ms: option<u64> }
+  record quota { account: string, window: string, used-percent: u8 }
+  record room { name: string, chairs-busy: u8, chairs-total: u8 }
+  room: func() -> room;
+  jobs: func(limit: u16) -> list<job>;
+  quotas: func() -> list<quota>;
+}
+
+interface secrets {    // permission: secrets. The plugin's own secrets, declared by name.
+  use types.{error};
+  get: func(name: string) -> result<string, error>;
+}
+```
+
+`secrets` reads values the user typed into the app for this plugin. They live in the OS keyring
+through the `keyring` crate, service `roomia-plugin-ID`, one entry per declared name. Values are
+never written to the activity log; the record holds the name only. This is not access to agent
+logins, which have no API at all.
+
+`storage` is a host-managed store under `plugin-data/ID/`, not file access. The plugin chooses
+keys, the broker chooses file names (hex of the key's SHA-256).
+
+### Dangerous capabilities
+
+```wit
+interface net {        // permission: net. Hosts listed in the manifest only.
+  use types.{error};
+  record request { method: string, url: string, headers: list<tuple<string, string>>, body: list<u8> }
+  record response { status: u16, headers: list<tuple<string, string>>, body: list<u8> }
+  fetch: func(req: request) -> result<response, error>;
+}
+
+interface notes {      // permission: notes. Read only, folders listed in the manifest.
+  use types.{error};
+  record note-ref { path: string, title: string, summary: string, status: string }
+  list: func(folder: string, limit: u16) -> result<list<note-ref>, error>;
+  read: func(path: string) -> result<string, error>;           // 256 KiB max
+}
+
+interface jobs {       // permission: jobs. Starts calls and spends quota.
+  use types.{error};
+  record start { agent: string, task: string, reason: string }
+  start: func(req: start) -> result<string, error>;            // returns the job id
+  status: func(id: string) -> result<string, error>;
+  result: func(id: string) -> result<string, error>;           // the job's report text
+}
+
+interface files {      // permission: files. Write only, inside declared folders.
+  use types.{error};
+  write: func(path: string, data: list<u8>) -> result<_, error>;   // 4 MiB max
+  remove: func(path: string) -> result<_, error>;
+}
+```
+
+Rules the broker applies, whatever the plugin sends:
+
+- `net.fetch`: `https` only. Host must match the manifest's `hosts` exactly (no wildcards in step
+  0). IP literals refused. After DNS, any address in loopback, private, link-local, multicast or
+  unique-local ranges is refused, and the connection uses the checked address, which blocks DNS
+  rebinding. Redirects are followed only to listed hosts, at most 3. The broker sets
+  `User-Agent: roomia-plugin/ID`. Body limits: request 1 MiB, response 8 MiB. Rate: the
+  manifest's `requests_per_minute`, at most 60, and `megabytes_per_day`, at most 100.
+- `notes`: paths are vault-relative, no `..`, inside the manifest's `folders`. `.drafts/`,
+  `.trash/` and `user/` are never readable.
+- `jobs.start`: goes through the same `calls::call` path as any call, so quota caps, ask levels,
+  roles and trust apply. The plugin is never the leader. The role is the agent's default and can
+  never be raised. `agents` and `max_per_day` come from the manifest. Every start also asks in
+  the app the first time each day unless the user ticks "do not ask today".
+- `files.write`: path relative to the workspace, inside the manifest's `paths`, no `..`, no
+  symlink followed (opened with `O_NOFOLLOW` per component on Unix, checked per component on
+  Windows), `[protect].paths` from `room.toml` and `.env*` always refused, `.git/` always refused.
+
+### Step 2: surface
+
+```wit
+interface surface {    // permission: surface (shown as "draw on a surface")
+  record size { width: u32, height: u32, scale: f32 }
+  record color { r: u8, g: u8, b: u8, a: u8 }
+  variant op {
+    rect(tuple<f32, f32, f32, f32, color>),
+    rounded(tuple<f32, f32, f32, f32, f32, color>),
+    circle(tuple<f32, f32, f32, color>),
+    line(tuple<f32, f32, f32, f32, f32, color>),
+    path(tuple<list<tuple<f32, f32>>, bool, color>),       // closed flag
+    text(tuple<f32, f32, string, f32, color>),             // app UI font only
+    image(tuple<string, f32, f32, f32, f32>),              // name of a data file
+    push-clip(tuple<f32, f32, f32, f32>), pop-clip,
+    push-transform(tuple<f32, f32, f32, f32, f32, f32>), pop-transform,
+  }
+  theme-color: func(name: string) -> option<color>;        // reads the active theme's colors
+}
+// export added to guest in step 2:
+//   render: func(size: surface.size, time-ms: u64) -> list<surface.op>;
+```
+
+The host calls `render` at most 60 times per second, only while the surface is visible. A frame
+holds at most 10,000 ops and 256 KiB of text. The app validates each op (finite numbers, clip and
+transform stacks balanced, depth at most 16) and draws it with its own renderer. The plugin never
+sees a GPU handle, a texture id or a font file.
+
+### Step 3: panels, tabs, commands, status bar
+
+```wit
+interface ui {   // permissions: ui.tab, ui.command, ui.status
+  use types.{error};
+  add-tab: func(id: string, title: string) -> result<_, error>;            // tab body is a surface
+  add-command: func(id: string, title: string) -> result<_, error>;        // runs guest on-command
+  set-status: func(text: string) -> result<_, error>;                      // 40 chars, 1 per second
+  toast: func(text: string) -> result<_, error>;                           // 120 chars, 1 per minute
+}
+// exports added in step 3: on-command(id), on-pointer(x, y, kind) for its own surfaces.
+```
+
+## 5. Permissions
+
+| Permission | What it allows | Class | Scope in manifest | From step |
+|---|---|---|---|---|
+| `settings` | read its own settings file | common | none | 0 |
+| `storage` | private key-value store, 10 MiB | common | none | 0 |
+| `timer` | periodic events, 1 s minimum | common | none | 0 |
+| `room-status` | job ids, agents, states, quota percents, chair counts | common | none | 0 |
+| `secrets` | read its own named secrets | common | `names` | 0 |
+| `data` | ship themes, icons, planet and continents | common | `[provides]` | 1 |
+| `surface` | draw on a surface | common | `[surface]` | 2 |
+| `ui.tab` | add a tab with a surface | common | none | 3 |
+| `ui.command` | add commands to the command list | common | none | 3 |
+| `ui.status` | text in the status bar, toasts | common | none | 3 |
+| `net` | HTTPS to listed hosts through the app | dangerous | `hosts`, rates | 0 |
+| `notes` | read room notes, board and minutes | dangerous | `folders` | after its review |
+| `jobs` | start jobs, spend quota | dangerous | `agents`, `max_per_day` | after its review |
+| `files` | write files in the workspace | dangerous | `paths` | after its review |
+| `logins` | agent logins, keys, tokens, CLI config folders | never | refused | never |
+| `renderer` | raw renderer, GPU, window handles | never | refused | never |
+| `process` | start programs | never | refused | never |
+| `room-config` | trust, roles, protect, budgets, approvals | never | refused | never |
+
+`notes`, `jobs` and `files` are defined in the WIT from the start so plugin authors can see them,
+but the broker returns `unavailable` until each has had its own review (open question 2).
+
+Consent flow at install:
+
+1. roomia reads `manifest.toml` before anything runs and checks it (`roomia plugin check`). A never
+   permission, an unknown key or a bad scope stops the install with the reason.
+2. The dialog (app) or the terminal prompt (CLI) shows: name, id, version, publisher, source URL,
+   commit, module SHA-256, and a status line: verified, community (unverified) or "installed from
+   a URL (unverified)". Unverified gets a warning block: "No one at roomia has reviewed this code.
+   It runs in a sandbox, but what you grant below it can use."
+3. Common permissions are listed plainly with one line each. Installing grants them as a group.
+4. Dangerous permissions are shown in a separate highlighted list, each with its scope written
+   out ("send data to api.example.com, up to 30 requests a minute"). Each has its own checkbox, off
+   by default, and the text "at your own risk". Install works with none of them ticked; the
+   plugin then gets `denied` from those calls.
+5. Unverified plugins start in ask-each-time mode (section 9). The dialog says so and offers to
+   turn it off per plugin, which is itself a recorded grant.
+6. The answer goes to `grants.toml`: plugin id, permission, scope as granted, the module SHA-256
+   it was granted for, time, and who (app or terminal).
+
+Revocation: Settings, Plugins, the plugin, a switch per permission; or `roomia plugin revoke ID
+PERMISSION` (`--all` for every one). The broker reads grants from memory updated on every change,
+so the next call is refused. A `net.fetch` in flight is aborted. The plugin gets a `revoked`
+event. No restart is needed.
+
+Updates: a new version with the same permissions and scopes keeps its grants if it is verified.
+For unverified plugins any new module hash resets the dangerous grants. A new permission, or a
+wider scope (one more host, one more path), is never granted automatically; the update waits in
+the app until the user answers.
+
+`grants.toml` example:
+
+```toml
+[solar-system.net]
+scope = { hosts = ["api.le-systeme-solaire.net"], requests_per_minute = 10 }
+module_sha256 = "9f2c...e1"
+at = "2026-12-12T10:04:00Z"
+by = "app"
+```
+
+## 6. manifest.toml
+
+Unknown keys are an error with the nearest real key suggested, as in theme and language files.
+The file may be at most 64 KiB.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `schema` | yes | manifest format version, `1` |
+| `id` | yes | lowercase letters, digits, `-`; starts with a letter; at most 40 chars; unique in the index |
+| `name` | yes | display name |
+| `version` | yes | SemVer |
+| `kind` | yes | `plugin` or `connector` |
+| `description` | yes | one line, at most 160 chars |
+| `authors` | no | list of names |
+| `code_license` | yes | SPDX expression of the plugin's code |
+| `homepage` | no | URL |
+| `source` | yes for marketplace | https git URL of the source |
+| `api` | yes | `roomia:plugin` version built against, such as `"0.1"` |
+| `min_roomia` | no | lowest roomia version |
+| `module` | yes | path of the `.wasm` file inside the folder |
+| `module_sha256` | yes | hex SHA-256 of the module, checked at install and every load |
+| `[build]` | yes for marketplace | how to rebuild the module from `source` |
+| `build.rev` | yes | full git commit |
+| `build.toolchain` | yes | exact Rust toolchain, such as `"1.93.0"` (or the language's tool and version) |
+| `build.target` | yes | `wasm32-unknown-unknown` or `wasm32-wasip2` |
+| `build.command` | yes | one line, run in the build container |
+| `build.output` | yes | path of the built module relative to the source root |
+| `[permissions]` | no | `common` and `dangerous`, lists of permission names |
+| `[permissions.net]` | with `net` | `hosts`, `requests_per_minute`, `megabytes_per_day` |
+| `[permissions.notes]` | with `notes` | `folders` |
+| `[permissions.jobs]` | with `jobs` | `agents`, `max_per_day` |
+| `[permissions.files]` | with `files` | `paths`, folders relative to the workspace |
+| `[secrets]` | with `secrets` | `names`, each with a label shown in the app |
+| `[limits]` | no | `memory_mib` (default 64, max 256), `call_ms` (default 50, max 1000) |
+| `[settings]` | no | every key with its default value; this is the settings schema |
+| `[data]` | no | `files`, list of data files shipped in the folder |
+| `[provides]` | no | step 1 data: `theme`, `icons`, `planet`, `continents` |
+| `[surface]` | with `surface` | `title`, `min_width`, `min_height` |
+| `[paid]` | no | `license`, `price` (section 6, paid) |
+
+Paid fields: `[paid] license` is the public key that signs license keys, as `"ed25519:BASE64"`.
+`[paid] price` is a string such as `"4.00 USD"`, shown only. A license key is an ed25519
+signature (crate `ed25519-dalek`) over `{plugin id, licensee hash, issued, expires?}`, checked
+offline by the broker. The plugin sees only `license.status() -> valid | missing | expired`, in an
+interface linked only when `[paid]` is present. No paid store opens until a lawyer has checked
+GPL-3.0 and the plugin API boundary.
+
+Settings: the user's file is `$XDG_CONFIG_HOME/roomia/plugins/ID.toml`. Every key is optional; a
+missing key keeps the manifest default; an unknown key or a wrong type is reported with file, line
+and the nearest key, and the plugin keeps its last good settings. The app watches the file and
+sends `settings-changed`. `roomia plugin settings ID --print-defaults` prints every key with its
+default. The plugin cannot write this file; it is the user's.
+
+Full example:
+
+```toml
+schema = 1
+id = "solar-system"
+name = "Solar system"
+version = "0.3.1"
+kind = "connector"
+description = "Draws the planets in their current positions, from a public ephemeris service."
+authors = ["Example Author"]
+code_license = "MIT"
+homepage = "https://example.org/solar-system"
+source = "https://github.com/example/roomia-solar-system"
+api = "0.1"
+min_roomia = "0.9.0"
+module = "solar_system.wasm"
+module_sha256 = "9f2c4a0d6b1e8f3a7c5d2e9b0a4f6c8d1e3b5a7c9d0f2e4a6b8c0d1e3f5a7b9e1"
+
+[build]
+rev = "4b1d9c0e7a2f3b6d8e1c4a5f9b0d2e7c3a6f8b1d"
+toolchain = "1.93.0"
+target = "wasm32-unknown-unknown"
+command = "cargo build --locked --release --target wasm32-unknown-unknown"
+output = "target/wasm32-unknown-unknown/release/solar_system.wasm"
+
+[permissions]
+common = ["settings", "storage", "timer", "surface"]
+dangerous = ["net"]
+
+[permissions.net]
+hosts = ["api.le-systeme-solaire.net"]
+requests_per_minute = 10
+megabytes_per_day = 5
+
+[limits]
+memory_mib = 64
+call_ms = 16
+
+[settings]
+refresh_minutes = 60
+show_orbits = true
+units = "au"
+
+[data]
+files = ["textures/earth.png", "textures/mars.png", "bodies.toml"]
+
+[surface]
+title = "Solar system"
+min_width = 240
+min_height = 240
+```
+
+## 7. Activity log
+
+Every host call, every export call the host makes, every grant, revoke, limit hit and load or
+refusal is one record. The broker writes it; the runtime process cannot.
+
+File: `$XDG_STATE_HOME/roomia/plugins/log/ID.jsonl`, one JSON object per line, rotated at 16 MiB
+to `ID.N.jsonl`. A new segment continues the chain from the last record of the previous one.
+
+Record fields, in this order (the order is part of the hash input):
+
+| Field | Meaning |
+|---|---|
+| `seq` | per-plugin counter, starts at 1, no gaps |
+| `at` | RFC 3339 UTC with milliseconds |
+| `plugin` | id |
+| `version` | plugin version |
+| `module` | module SHA-256 |
+| `kind` | `call`, `export`, `grant`, `revoke`, `load`, `refuse`, `limit`, `quarantine`, `anchor` |
+| `call` | `interface.function`, such as `net.fetch` |
+| `decision` | `allowed`, `denied`, `asked-yes`, `asked-no`, `unavailable` |
+| `args` | short summary: for `net.fetch` method, host, path, request bytes; for `files.write` path and bytes; secrets by name only |
+| `args_sha256` | SHA-256 of the full argument bytes |
+| `result` | `ok` or the error variant |
+| `bytes_in`, `bytes_out` | bytes across the boundary |
+| `micros` | time spent in the host |
+| `fuel` | fuel the guest used since the previous record |
+| `prev` | `hash` of the previous record |
+| `hash` | hex SHA-256 |
+
+The chain: `hash = SHA-256(prev_bytes || canonical(record without hash))`. Canonical form is the
+`serde_json` output of the record struct with fields in the order above, no spaces. The first
+record's `prev` is `SHA-256("roomia-plugin-log:" + id + ":" + install time)`, and that install
+time is written in the first record. Hash crate: `sha2`, the same SHA-256 the vault index uses.
+
+Truncation: a chain alone cannot show a cut tail. Two guards:
+
+- `ID.head` holds `{seq, hash}` of the last record, replaced atomically after each batch.
+- Every 1,000 records and every hour, the broker appends `{plugin, seq, hash}` to
+  `anchors.jsonl`, which is itself a hash chain over all plugins.
+
+Writes are buffered and flushed with `fsync` at most once per second. A crash can lose up to one
+second of records. At the next start the broker notices the unclean exit and writes a `load`
+record saying so; `verify` then reports a short tail as "lost in crash", not as tampering.
+
+Frames: step 2 renders up to 60 frames a second. One record per frame would be 216,000 records an
+hour. The plan is one `export` record per surface per second with the frame count and a SHA-256
+over the concatenated frame digests (open question 3).
+
+Commands:
+
+```sh
+roomia plugin log show ID [--since TIME] [--call net.fetch] [--json]
+roomia plugin log verify [ID | --all]
+roomia plugin log export ID FILE
+```
+
+`verify` walks every segment, recomputes every hash, checks `seq` has no gaps, checks the last
+record matches `ID.head`, and checks each anchor in `anchors.jsonl` appears in the plugin's chain.
+It exits 0 when the chain holds, 1 when it is broken (printing the first bad `seq` and why), 2
+when a file cannot be read. A broken chain quarantines the plugin until the user releases it.
+
+What it does not stop: a program running as the user can rewrite the whole log, the head and the
+anchors together. That matches the README's own limit for the role sandbox. Signing heads with a
+key held in the keyring would raise the bar a little; it is left out of step 0.
+
+## 8. Marketplace
+
+Two indexes, both static files served from `roomia.dev`:
+
+- `https://roomia.dev/plugins/verified.toml` and `verified.toml.sig`
+- `https://roomia.dev/plugins/community.toml` and `community.toml.sig`
+- `https://roomia.dev/plugins/revoked.toml` and `revoked.toml.sig`
+
+Each is signed with ed25519. The public key is compiled into roomia. The private key stays
+offline (open question 5). The client fetches them on app start and every 6 hours, keeps the last
+good copy in the cache folder, and refuses an index whose signature fails or whose `generated`
+time is older than the copy it has (rollback guard).
+
+An index entry: `id`, `version`, `source`, `rev`, `module_sha256`, `manifest_sha256`,
+`permissions` (copied from the manifest), `reviewed_at`, `reviewer`, and a download URL for the
+plugin archive.
+
+The verified index starts empty and stays empty until a plugin passes review.
+
+Verification of one plugin version:
+
+1. The author opens a request with the source URL and commit.
+2. The build service clones at `rev`, checks `Cargo.lock` (or the language's lock file), and
+   builds with `build.command` in a container image pinned by digest, with
+   `RUSTFLAGS="--remap-path-prefix=$PWD=/src"`, no network after dependencies are fetched.
+3. It compares the built module's SHA-256 with `module_sha256`. A mismatch is a rejection.
+4. Automated checks: manifest valid, imports match the manifest, no never permission, size under
+   8 MiB, every data file decodes within limits.
+5. A person reviews the source, with extra care for dangerous permissions. Findings are written in
+   the review record.
+6. The entry is signed into `verified.toml`.
+
+I am not sure Rust `wasm32` builds are byte-for-byte reproducible across machines with the same
+toolchain and lock file. They usually are with the path remap, but this must be tested in
+milestone 10 before the verified index promises it.
+
+Install from a URL (porting a plugin from outside):
+
+```sh
+roomia plugin install https://github.com/example/roomia-solar-system [--rev COMMIT]
+```
+
+roomia runs `git clone --depth 1` (https only, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+hooks off, no submodules, no LFS) into `$XDG_CACHE_HOME/roomia/plugin-fetch/RANDOM/`, reads
+`manifest.toml`, takes the prebuilt module at `module`, checks `module_sha256`, copies only the
+manifest, the module and the listed data files into the install folder, and deletes the clone. It
+records the commit. It shows the unverified warning and the full permission list, and installs in
+ask-each-time mode. `--build` rebuilds locally instead of trusting the prebuilt module; that needs
+the toolchain and runs the build inside `bwrap` on Linux.
+
+Also installable: a local folder (`roomia plugin install ./dir`) and an exported archive
+(`roomia plugin install ID-VERSION.roomia-plugin`).
+
+Export: `roomia plugin export ID [--out FILE]` writes `ID-VERSION.roomia-plugin`, a tar file
+(crate `tar`) compressed with `zstd`, entries sorted, times zeroed, holding the manifest, the
+module, the data files and `SHA256SUMS`. Unpacking refuses absolute paths, `..`, links, device
+files, more than 1,000 entries and more than 64 MiB unpacked.
+
+Community marketplace: after step 0 ships. Entries are added by pull request to a public index
+repository. The build service runs steps 2 to 4 above; there is no human review. Community plugins
+show "community, unverified" and start in ask-each-time mode.
+
+Revocation: `revoked.toml` lists module hashes and, for a full ban, plugin ids, each with a
+reason. A match stops the plugin at once and moves it to quarantine. The user sees the reason.
+`roomia plugin quarantine list` and `roomia plugin quarantine release ID` (terminal only, not for
+a revoked hash).
+
+Other quarantine triggers: module hash differs from the manifest or the install record, import
+check fails, `log verify` fails, three traps or limit kills within ten minutes.
+
+## 9. Runtime isolation and limits
+
+Engine setup (`wasmtime::Config`):
+
+- Component model on. Threads, shared memory and the GC proposal off.
+- `consume_fuel(true)`: each export call gets a fuel budget from `call_ms` (calibrated per
+  machine at startup; the exact fuel per millisecond is not yet measured).
+- `epoch_interruption(true)`: a broker-side ticker every 1 ms; deadline is `call_ms` plus 10 ms
+  as a backstop for time spent in the host.
+- `max_wasm_stack(512 KiB)`.
+- `StoreLimitsBuilder`: memory `memory_mib`, 1 memory, 1 instance, tables of 10,000 elements.
+- No compiled module cache in step 0: `Module::deserialize` is unsafe on untrusted bytes, and a
+  cache would be another file to protect. Modules are compiled at load.
+
+Load check:
+
+1. SHA-256 of the module equals `module_sha256` and the install record.
+2. The hash is not in `revoked.toml`.
+3. `wasmparser` lists the component's imports. Each import must be either the core `host`
+   interface, an interface whose permission the manifest declares, or a WASI interface from the
+   fixed list below. Anything else refuses the load and logs a `refuse` record.
+4. Each declared permission without a grant is linked as a stub returning `denied`.
+
+WASI: Rust's `wasm32-wasip2` target imports WASI interfaces even for code that never touches files.
+The host links a `wasmtime-wasi` context with no preopened folders, no environment, no arguments,
+no sockets, stdin empty, and stdout and stderr sent to `host.log`. The allowed list is
+`wasi:cli/*`, `wasi:clocks/*`, `wasi:random/*`, `wasi:io/*` and `wasi:filesystem/*` with zero
+preopens. `wasi:sockets/*` and `wasi:http/*` refuse the load. I am not sure that list is complete
+for every wasip2 toolchain; the SDK targets `wasm32-unknown-unknown` to avoid the question.
+
+Process limits for `roomia-plugin-host`:
+
+- One process per running plugin. Killed and restarted at most 3 times in 10 minutes, then
+  quarantined.
+- Linux: `RLIMIT_AS` at `memory_mib` plus 256 MiB for the runtime, `RLIMIT_NOFILE` 16,
+  `RLIMIT_NPROC` 1 after start.
+- Every frame the runtime sends is parsed with size caps before anything else; the broker treats
+  the runtime process as hostile.
+
+Linux bubblewrap command, built like the role sandbox:
+
+```sh
+bwrap --unshare-all --die-with-parent --new-session \
+  --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
+  --ro-bind "$ROOMIA_PLUGIN_HOST" /run/roomia-plugin-host \
+  --ro-bind "$PLUGIN_DIR" /plugin \
+  --proc /proc --dev /dev --tmpfs /tmp \
+  --clearenv --cap-drop ALL \
+  /run/roomia-plugin-host --plugin /plugin
+```
+
+`--unshare-all` includes the network namespace, so the runtime has no network; `net.fetch` is done
+by the broker outside. No home folder is mounted, so no login or key file is reachable even after
+an escape from `wasmtime`. A seccomp filter passed with `--seccomp` is a later hardening; it is
+not designed here. If `bwrap` is missing, plugins do not run on Linux, unless the user sets
+`[plugins] allow_without_bwrap = true` in `$XDG_CONFIG_HOME/roomia/plugins/host.toml`, which the
+app shows as a warning.
+
+Ask-each-time mode: for unverified plugins, every dangerous call opens a dialog in the app: the
+plugin, the call, the summary that goes to the log ("POST to api.example.com, 2 KB"), Allow once,
+Deny, Allow for this session. No answer in 60 seconds is Deny. The prompt goes over the broker's
+own channel to the app, not through files in the room, so the known weakness of
+`call-approvals/` (a writer to the room folder could answer itself) does not apply. In the CLI
+broker the prompt is a terminal question.
+
+## 10. The steps
+
+Step 0: the system, end to end.
+
+- Ships: manifest and `roomia plugin check`, the runtime process, the broker, core and common
+  capabilities (`host`, `settings`, `storage`, `timer`, `room-status`, `secrets`), the `net`
+  capability with its limits, the consent dialog, grants and revocation, ask-each-time mode, the
+  activity log and `log verify`, install from folder, archive and URL, export, quarantine, the
+  revocation list, the verified index client (empty index), the build service, `bwrap` on Linux,
+  the Rust SDK and the `hello` example.
+- Not live: `notes`, `jobs`, `files` (return `unavailable`), anything visual.
+- Then: the community index.
+
+Step 1: data only.
+
+- Ships: `[provides] theme`, `icons`, `planet`, `continents`. Themes go through the same loader and
+  checks as `roomia-app --check`. Icons and textures are PNG only, decoded by the `image` crate
+  with limits (4096 by 4096 pixels, 8 MiB). No SVG in this step: one more parser is one more
+  attack surface. Planet and continents are TOML; I did not see their current format in the app,
+  so their schema is left to that step.
+- Data files are read by the broker, never by plugin code.
+
+Step 2: drawing.
+
+- Ships: the `surface` permission ("draw on a surface"), the `render` export, the display list
+  and its validation. Example: the solar system plugin above.
+
+Step 3: UI.
+
+- Ships: `ui.tab`, `ui.command`, `ui.status`, pointer events on a plugin's own surfaces.
+
+The security review gate, before each next step opens:
+
+- A written threat model update for what the step adds.
+- Fuzzing with `cargo-fuzz` of every new parser and of the broker's frame decoder, at least 8
+  CPU hours per target, with no open crash.
+- A source review of the step's code by someone who did not write it (a different agent account
+  at minimum, a person for steps that add a dangerous capability).
+- `roomia plugin log verify --all` clean after a week of real use by the owner.
+- Every finding fixed or accepted by the owner in writing.
+- The record goes in `docs/plugins/reviews/step-N.md`. The broker's step switch is a constant in
+  `crates/roomia-plugin/src/steps.rs`, changed only in the commit that adds that record.
+
+The three held dangerous capabilities (`notes`, `jobs`, `files`) each get the same gate on their
+own, in any order, after step 0.
+
+## 11. Build order for step 0
+
+Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands with tests.
+
+1. Manifest and check (S). `crates/roomia-plugin`, `manifest.rs`, `roomia plugin check DIR`.
+   Done: every field in section 6 parsed and validated, unknown keys reported with a suggestion,
+   never permissions refused, the example manifest passes, ten bad manifests fail with the right
+   message.
+2. WIT and SDK (S). `wit/roomia-plugin/` at `0.1.0`, `crates/roomia-plugin-sdk`,
+   `examples/plugins/hello`. Done: `hello` builds for `wasm32-unknown-unknown`, becomes a
+   component with `wasm-tools component new`, and its imports are exactly `host`, `settings`,
+   `timer`.
+3. Runtime process (M). `crates/roomia-plugin-host`: engine config, linker, stubs, import check,
+   fuel, epoch, memory limits, frame IPC with `postcard`. Done: `hello` runs; test plugins that
+   loop forever, allocate without end, recurse deeply, or import an undeclared interface are
+   stopped or refused, each with the right error.
+4. Broker and grants (M). Frame decoding with caps, grants in memory and `grants.toml`, `grant`,
+   `revoke`, `roomia plugin run ID`. Done: a revoked permission is refused on the next call
+   without restart; granting refuses inside a roomia call.
+5. Activity log (M). Records, chain, head, anchors, rotation, `log show`, `log verify`,
+   `log export`. Done: editing, deleting, reordering or truncating any record makes `verify`
+   exit 1 naming the first bad `seq`; a clean log exits 0.
+6. Install, export, settings, storage, secrets, room-status (M). Folder, archive and URL installs,
+   hash pinning, archive limits, `export`, settings file with defaults and `--print-defaults`,
+   storage quota, keyring secrets. Done: a URL install shows the warning and permission list and
+   pins the commit; a tampered archive is refused; a settings typo is reported with line and
+   suggestion.
+7. Network (M). `net.fetch` in the broker with host list, address checks after DNS, redirects,
+   size and rate limits, logging. Done: tests against a local HTTPS server prove that loopback,
+   private ranges, unlisted hosts, IP literals and redirects off-list are refused, and that limits
+   return `limit`.
+8. Linux sandbox (S). `bwrap` launch and the missing-`bwrap` policy. Done: from inside the
+   runtime, a test proves no network, no home and a read-only plugin folder.
+9. App UI (L). Settings, Plugins: list, install dialog with the highlighted dangerous list,
+   per-permission switches, ask-each-time dialog, activity log viewer, quarantine view. Done: the
+   whole flow of section 5 works by hand on Linux, and the same build runs `hello` on Windows and
+   macOS.
+10. Marketplace (M). Signed index and revocation fetch, rollback guard, quarantine on revocation,
+    the build service script and its pinned container, the reproducibility test. Done: an empty
+    verified index loads; a test index with a revoked hash quarantines the plugin; the build
+    service rebuilds `hello` twice on two machines with the same hash.
+11. Step 0 review (M). The gate of section 10 applied to step 0, with fuzz targets for the
+    manifest parser, the frame decoder and the archive reader. Done: the review record exists and
+    has no open finding.
+12. Community index (S). Pull request flow and automated checks. Done: a test entry goes from
+    pull request to a signed `community.toml` without a person in the loop.
+
+## 12. Open questions for the owner
+
+1. Data-only plugins in step 1 have no code to run. May `module` be left out when the manifest
+   only has `[provides]`? Recommended: yes. A plugin without a module has no imports and no
+   runtime process, which is strictly safer than an empty `.wasm`.
+2. Which dangerous permissions are live in step 0? Recommended: only `net`, because connectors
+   need it and it is the one the broker fully mediates. `notes`, `jobs` and `files` stay
+   `unavailable` until each passes its own review.
+3. "Every host call" at 60 frames a second is 216,000 log records an hour. Recommended: one
+   record per surface per second holding the frame count and a digest of all frames; every other
+   call stays one record each.
+4. Windows and macOS have the process split but no OS sandbox around the runtime. Recommended:
+   ship step 0 that way, say so in the install dialog on those systems, and look at AppContainer
+   and `sandbox-exec` after step 1.
+5. Who holds the index signing key, and where does the build service run? Recommended: the key
+   offline on the owner's machine, signing with a `roomia plugin market sign` command; the build
+   service on the Contabo VPS, publishing static files to `roomia.dev/plugins/`.
+6. What happens when the revocation list cannot be fetched for a long time? Recommended: verified
+   plugins keep running; unverified ones fall back to ask-each-time for every dangerous call after
+   7 days without a fresh list.
+7. The brief says "Plugins are version front p4". I read this as: the plugin system is the p4
+   milestone of the app (front end) roadmap. I am not sure. Recommended: confirm, and keep the
+   `roomia:plugin` API version separate from that label.
+8. Plugin secrets (`secrets`) are classed as common, because they are values the user typed for
+   that plugin and can only leave through granted hosts. Recommended: keep them common, but show
+   in the install dialog which secrets a plugin with `net` can send out.
+
+## 13. Owner decisions (2026-12-12)
+
+Answers to section 12 and changes that follow from them.
+
+- Q1: yes. A plugin with only `[provides]` may leave `module` out.
+- Q2: only `net` is live in step 0. `notes`, `jobs` and `files` answer `unavailable` until each passes its own review.
+- Q3: one record per surface per second with the frame count and a digest. Every other call is one record.
+- Q4: the manifest gets a compatibility tag, `platforms = ["linux", "windows", "macos"]`. A universal plugin lists all three. A plugin that works on one system lists only that one, and the app neither offers nor loads it elsewhere. Where there is no OS sandbox around the runtime, the install dialog says so.
+- Q5: the signing key and the build service both run on the VPS. Recorded risk: whoever takes the VPS can sign. A later hardening step moves the key to a separate unprivileged user.
+- Q6: grants for dangerous permissions are leases. At boot the app fetches the revocation list. With a fresh list, a plugin that is not on it has its lease renewed without a prompt. Without internet the app counts from the date of the last good check. When `lease_days` (default 3, the user can lower it) have passed, a window opens at boot: it says the user is at their own risk, names the plugins with dangerous permissions and what they touch (network, and later notes, jobs, files), and says how many days have passed since the last check. If the user authorizes, everything runs as normal until the next check. Nothing pauses on its own. The same test runs while the app stays open, when a lease runs out. Verified and unverified plugins follow the same rule. Common permissions are not affected.
+- Q7: confirmed. Plugins are a product front: versions p4.x.y. The `roomia:plugin` API version stays separate.
+- Q8: secrets stay common. The install dialog shows which secrets a plugin with `net` could send out.
+- Q6, scope in step 0: only `net` is live, and a plugin with `net` can fetch the list, so the window would almost never open. Build the data in step 0: `last_check`, `lease_days` and the lease expiry in `grants.toml`, the renewal on a fresh list, and the boot check. Build the window itself (and its test) in the same change that turns on the first dangerous capability that works offline (`notes`, `files` or `jobs`).
