@@ -5,13 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["runtime"]
+runtime = ["dep:anyhow", "dep:getrandom", "dep:wasmparser", "dep:wasmtime"]
+
+[[bin]]
+name = "roomia-plugin-host"
+required-features = ["runtime"]
+
+[[test]]
+name = "runtime"
+required-features = ["runtime"]
+
 [dependencies]
-anyhow.workspace = true
-getrandom = "0.4"
+anyhow = { workspace = true, optional = true }
+getrandom = { version = "0.4", optional = true }
 postcard = { version = "1", default-features = false }
 serde.workspace = true
-wasmparser = "0.264"
-wasmtime = { version = "36", default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
+wasmparser = { version = "0.264", optional = true }
+wasmtime = { version = "36", optional = true, default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
 
 [dev-dependencies]
 tempfile.workspace = true

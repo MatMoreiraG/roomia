@@ -1,10 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bindings::roomia::plugin::{host, settings, timer};
-use crate::frames::{API_VERSION, Activity, Capability, HostError, Level, Limit, Load, Log, Value};
+use crate::frames::{
+    API_VERSION, Activity, Capability, HostError, Import, ImportValue, Level, Limit, Load, Log,
+    Value,
+};
 use crate::limits::Resources;
 use crate::{check_string, truncate_string};
+
+pub(crate) type Broker = Box<dyn FnMut(Import) -> io::Result<Result<ImportValue, HostError>>>;
 
 pub(crate) struct Host {
     pub resources: Resources,
@@ -13,6 +19,7 @@ pub(crate) struct Host {
     plugin_id: String,
     granted: BTreeSet<Capability>,
     settings: BTreeMap<String, Value>,
+    broker: Option<Broker>,
     logs: Vec<Log>,
     log_times: VecDeque<Instant>,
     denied: BTreeMap<Capability, u64>,
@@ -20,7 +27,7 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub fn new(load: Load, memory_bytes: usize) -> Self {
+    pub fn new(load: Load, memory_bytes: usize, broker: Option<Broker>) -> Self {
         Self {
             resources: Resources { memory_bytes },
             deadline: Instant::now(),
@@ -28,6 +35,7 @@ impl Host {
             plugin_id: load.plugin_id,
             granted: load.granted,
             settings: load.settings,
+            broker,
             logs: Vec::new(),
             log_times: VecDeque::new(),
             denied: BTreeMap::new(),
@@ -50,13 +58,25 @@ impl Host {
         }
     }
 
-    fn require_grant(&mut self, capability: Capability) -> Result<(), HostError> {
-        if self.granted.contains(&capability) {
-            return Ok(());
+    fn import(&mut self, call: Import) -> wasmtime::Result<Result<ImportValue, HostError>> {
+        self.check_deadline()?;
+        if let Some(broker) = &mut self.broker {
+            let result = broker(call)?;
+            self.check_deadline()?;
+            return Ok(result);
         }
-        let count = self.denied.entry(capability).or_default();
-        *count = count.saturating_add(1);
-        Err(HostError::Denied(capability))
+        let capability = call.capability();
+        if !self.granted.contains(&capability) {
+            let count = self.denied.entry(capability).or_default();
+            *count = count.saturating_add(1);
+            return Ok(Err(HostError::Denied(capability)));
+        }
+        Ok(match call {
+            Import::SettingsGet(key) => Ok(ImportValue::Setting(self.settings.get(&key).cloned())),
+            Import::SettingsKeys => Ok(ImportValue::Keys(self.settings.keys().cloned().collect())),
+            Import::TimerSetInterval | Import::TimerClear => Ok(ImportValue::Unit),
+            Import::NetFetch => Err(HostError::Unavailable(capability)),
+        })
     }
 }
 
@@ -117,10 +137,11 @@ impl host::Host for Host {
 // the broker without disclosing whether a setting exists.
 impl settings::Host for Host {
     fn get(&mut self, key: String) -> wasmtime::Result<Option<settings::Value>> {
-        self.check_deadline()?;
-        self.require_grant(Capability::Settings)?;
         check_string(&key)?;
-        Ok(self.settings.get(&key).cloned().map(|value| match value {
+        let ImportValue::Setting(value) = self.import(Import::SettingsGet(key))?? else {
+            return Err(HostError::Invalid("expected a setting from the broker".into()).into());
+        };
+        Ok(value.map(|value| match value {
             Value::Str(value) => settings::Value::Str(value),
             Value::Int(value) => settings::Value::Int(value),
             Value::Float(value) => settings::Value::Float(value),
@@ -130,17 +151,26 @@ impl settings::Host for Host {
     }
 
     fn keys(&mut self) -> wasmtime::Result<Vec<String>> {
-        self.check_deadline()?;
-        self.require_grant(Capability::Settings)?;
-        Ok(self.settings.keys().cloned().collect())
+        let ImportValue::Keys(keys) = self.import(Import::SettingsKeys)?? else {
+            return Err(HostError::Invalid("expected setting keys from the broker".into()).into());
+        };
+        Ok(keys)
     }
 }
 
 impl timer::Host for Host {
     fn set_interval(&mut self, ms: u32) -> wasmtime::Result<Result<u32, timer::Error>> {
-        self.check_deadline()?;
-        if self.require_grant(Capability::Timer).is_err() {
-            return Ok(Err(timer::Error::Denied("timer capability denied".into())));
+        match self.import(Import::TimerSetInterval)? {
+            Ok(ImportValue::Unit) => {}
+            Err(HostError::Denied(Capability::Timer)) => {
+                return Ok(Err(timer::Error::Denied("timer capability denied".into())));
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(
+                    HostError::Invalid("expected a timer permit from the broker".into()).into(),
+                );
+            }
         }
         if ms < 1_000 {
             return Ok(Err(timer::Error::Invalid(
@@ -160,8 +190,11 @@ impl timer::Host for Host {
     }
 
     fn clear(&mut self, id: u32) -> wasmtime::Result<()> {
-        self.check_deadline()?;
-        self.require_grant(Capability::Timer)?;
+        if self.import(Import::TimerClear)?? != ImportValue::Unit {
+            return Err(
+                HostError::Invalid("expected a timer permit from the broker".into()).into(),
+            );
+        }
         self.timers.remove(&id);
         Ok(())
     }
