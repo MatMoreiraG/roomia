@@ -796,8 +796,15 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 11. Step 0 review (M). The gate of section 10 applied to step 0, with fuzz targets for the
     manifest parser, the frame decoder and the archive reader. Done: the review record exists and
     has no open finding.
-12. Community index (S). Pull request flow and automated checks. Done: a test entry goes from
-    pull request to a signed `community.toml` without a person in the loop.
+12. Community index (S). A separate public repository, `roomia-plugins`, holds `community.toml`: one
+    entry per plugin (id, name, version, source URL, commit, module SHA-256). An author opens an
+    issue from a template with one field, the plugin repository URL. A GitHub Actions robot
+    downloads the module, runs `roomia plugin check` (nothing is executed), and on a pass adds the
+    entry in a commit that names the issue, then comments the result; on a fail it comments the
+    reason. The robot's token can write only to that repository. We host no plugin files, only the
+    list; the VPS fetches the approved list, signs it and serves the static file. Revocation applies
+    to community entries too. Pull requests may be accepted later with the same robot. Done: a test
+    issue goes to a signed `community.toml` without a person in the loop.
 
 ## 12. Open questions for the owner
 
