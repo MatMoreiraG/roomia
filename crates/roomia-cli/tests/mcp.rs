@@ -6899,6 +6899,70 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
     Ok(())
 }
 
+/// With the Claude weekly window spent and the Gemini windows free, an agy call is checked
+/// against the window of the model it will use: the given model, else the configured default.
+#[test]
+fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    let agy = home.join("agy");
+    let five = (Utc::now() + Duration::hours(4)).to_rfc3339();
+    let week = (Utc::now() + Duration::days(5)).to_rfc3339();
+    fs::write(
+        home.join("agy-usage"),
+        format!(
+            "Claude and GPT models\tFive Hour Limit Remaining\t90%\t{five}\nClaude and GPT models\tWeekly Limit Remaining\t0%\t{week}\nGemini Models\tFive Hour Limit Remaining\t95%\t{five}\nGemini Models\tWeekly Limit Remaining\t95%\t{week}\n"
+        ),
+    )?;
+    fs::write(
+        &agy,
+        "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$HOME/agy-usage\"\n",
+    )?;
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+    fs::write(room.path().join("routing.toml"), "[agy]\nweight = 1\n")?;
+    // Read the windows once so the cache holds them.
+    let output = cli(&room, home).args(["quota", "agy"]).output()?;
+    assert!(output.status.success());
+    let dry = |extra: Value| -> Result<Value> {
+        let mut args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"agy","task":"Fix the parser","dry_run":true});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Ok(data(
+            &transcript(&room, home, &[tool(1, "call_agent", args)], false)?.remove(0),
+        ))
+    };
+    let quota_refusals = |reply: &Value| -> Vec<String> {
+        reply["refusals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|refusal| refusal.as_str())
+            .filter(|refusal| refusal.contains("quota"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // A Gemini default and no model given: the Gemini windows decide.
+    write_call_defaults(home, json!({"agy": {"model": "gemini-4-hydrogen-high"}}))?;
+    let reply = dry(json!({}))?;
+    assert_eq!(quota_refusals(&reply), Vec::<String>::new(), "{reply}");
+    assert_eq!(reply["would_start"], true, "{reply}");
+
+    // An explicit Claude model is still refused for the spent Claude window.
+    let reply = dry(json!({"model":"claude-opus-5-5-high","model_reason":"fixture"}))?;
+    assert_eq!(reply["would_start"], false, "{reply}");
+    assert!(!quota_refusals(&reply).is_empty(), "{reply}");
+
+    // No model and no default: the tightest window decides, as before.
+    write_call_defaults(home, json!({}))?;
+    let reply = dry(json!({}))?;
+    assert_eq!(reply["would_start"], false, "{reply}");
+    assert!(!quota_refusals(&reply).is_empty(), "{reply}");
+    Ok(())
+}
+
 #[test]
 fn quota_lists_unlinked_accounts_and_shows_both_levels() -> Result<()> {
     let temp = fixture_dir()?;

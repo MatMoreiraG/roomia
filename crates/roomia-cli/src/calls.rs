@@ -802,10 +802,18 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let primary_worktree = attempts
         .first()
         .is_some_and(|attempt| uses_worktree(&roles, &policy, &attempt.config));
+    // The reading of the model the call will use, like the check above.
+    let preflight_quota = primary_quota.as_ref().map(|quota| {
+        quota.for_model(
+            attempts
+                .first()
+                .and_then(|attempt| attempt.config.model.as_deref()),
+        )
+    });
     let mut preflight = crate::preflight::checks(
         room,
         &agents[0],
-        primary_quota.as_ref(),
+        preflight_quota.as_ref(),
         // `git status` on every call is not worth it: a dirty checkout only parks the merge.
         primary_worktree && options.dry_run,
     );
