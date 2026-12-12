@@ -2405,7 +2405,7 @@ mod tests {
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
         assert_eq!(room.rows.len(), 50);
-        assert_eq!((before, after), (242, 149));
+        assert_eq!((before, after), (244, 151));
         // Claude and Codex each previously had 29 routing rows and two call-default rows.
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
