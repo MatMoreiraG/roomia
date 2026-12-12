@@ -197,3 +197,4 @@ code { font: .9375rem/1.9 ui-monospace, "SFMono-Regular", Consolas, monospace; c
 .faq summary::before { content: "+"; display: inline-block; width: 1.4rem; color: var(--accent); }
 .faq details[open] summary::before { content: "\2212"; }
 .faq details p { margin: .75rem 0 .25rem 1.4rem; color: var(--muted); max-width: 640px; }
+.faq .faq-more { margin-top: 2.5rem; color: var(--muted); }
