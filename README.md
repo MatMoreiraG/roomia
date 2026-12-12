@@ -311,7 +311,7 @@ roomia-app --check FILE      # exit 0 when the theme loads, 1 when not
 
 When a theme file is wrong, the active theme stays on reload, and at startup the app falls back to `theme.toml` or the built-in Tokyo Night Storm. A profile that fails is never applied silently: `roomia init` refuses and points at `roomia profile check`. `roomia-app --theme FILE` wins over the choice in Settings > Appearance.
 
-Guides for the files you are most likely to edit: [themes](docs/themes.md), [languages](docs/languages.md) and [crash reports](docs/crash-report.md).
+Guides for the files you are most likely to edit: [themes](docs/themes.md), [languages](docs/languages.md), [local models](docs/local-models.md) and [crash reports](docs/crash-report.md).
 
 ### Advanced settings
 

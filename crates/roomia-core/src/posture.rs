@@ -1184,6 +1184,7 @@ mod tests {
                 server_online: false,
                 reason: "local model unavailable: on battery".into(),
                 busy: crate::adapters::local::Busy::default(),
+                setup: None,
             }),
             worker_status: Some(crate::worker::Status {
                 running: true,
