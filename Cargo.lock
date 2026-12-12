@@ -618,6 +618,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomia-plugin-log"
+version = "3.10.0-prototype"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "roomia-plugin-sdk"
 version = "3.10.0-prototype"
 dependencies = [
