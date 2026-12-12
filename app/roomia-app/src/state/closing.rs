@@ -168,6 +168,7 @@ mod tests {
             effort: None,
             role: None,
             status,
+            phase: None,
             waiting_on: None,
             task: id.into(),
             full_task: id.into(),

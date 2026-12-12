@@ -811,6 +811,7 @@ mod tests {
             effort: None,
             role: None,
             status,
+            phase: None,
             waiting_on: None,
             task: format!("task {id}"),
             full_task: format!("task {id}"),

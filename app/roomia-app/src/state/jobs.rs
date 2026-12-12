@@ -376,6 +376,7 @@ mod tests {
             effort: None,
             role: None,
             status,
+            phase: None,
             waiting_on: None,
             task: String::new(),
             full_task: "\n  Fix   the   panel  \nmore".into(),
