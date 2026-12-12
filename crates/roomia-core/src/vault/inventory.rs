@@ -599,6 +599,7 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
         }
     }
 
+    let listed_packages = one_package_per_root(&packages, &file_langs);
     let modules = build_modules(&files, &crates);
     let settings = collect_settings(workspace);
     let screens = collect_screens(workspace, &parsed_files, &rust_sources);
@@ -608,7 +609,7 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
         files,
         modules,
         crates,
-        packages,
+        packages: listed_packages,
         edges: all_edges.into_iter().collect(),
         parse_failures,
         commands: Vec::new(),
@@ -1071,6 +1072,44 @@ fn discover_packages(tracked: &[String], langs: &LanguageSet) -> Vec<PackageEntr
     }
     packages.sort();
     packages
+}
+
+/// Lists each package root once. When several specs claim a folder (javascript and typescript both
+/// list `package.json`), the language with more source files under it wins; a tie goes to
+/// typescript, then to the lower language id. `package_for` still sees every claim.
+fn one_package_per_root(
+    packages: &[PackageEntry],
+    file_langs: &HashMap<&str, String>,
+) -> Vec<PackageEntry> {
+    let count = |p: &PackageEntry| {
+        file_langs
+            .iter()
+            .filter(|(rel, lang)| {
+                **lang == p.lang && (p.path.is_empty() || rel.starts_with(&format!("{}/", p.path)))
+            })
+            .count()
+    };
+    let mut best: BTreeMap<&str, (&PackageEntry, usize)> = BTreeMap::new();
+    for p in packages {
+        let n = count(p);
+        let wins = match best.get(p.path.as_str()) {
+            None => true,
+            Some((cur, cur_n)) => {
+                (std::cmp::Reverse(n), p.lang != "typescript", &p.lang)
+                    < (
+                        std::cmp::Reverse(*cur_n),
+                        cur.lang != "typescript",
+                        &cur.lang,
+                    )
+            }
+        };
+        if wins {
+            best.insert(p.path.as_str(), (p, n));
+        }
+    }
+    let mut out: Vec<PackageEntry> = best.into_values().map(|(p, _)| p.clone()).collect();
+    out.sort();
+    out
 }
 
 /// The deepest package root of language `lang` holding `rel`.
@@ -3844,6 +3883,61 @@ mod tests {
         assert_eq!(names, ["main", "VERSION"]);
     }
 
+    fn packages_of(files: &[(&str, &str)]) -> Vec<PackageEntry> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (rel, body) in files {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let options = Options {
+            languages: Some(Arc::new(LanguageSet::built_in())),
+            ..Options::default()
+        };
+        collect(dir.path(), &options).expect("collect").packages
+    }
+
+    #[test]
+    fn a_root_with_ts_and_js_files_is_listed_once_under_the_majority_language() {
+        let js_heavy = packages_of(&[
+            ("package.json", "{}\n"),
+            ("src/a.js", "export const a = 1;\n"),
+            ("src/b.js", "export const b = 1;\n"),
+            ("src/c.ts", "export const c = 1;\n"),
+        ]);
+        assert_eq!(js_heavy.len(), 1, "{js_heavy:?}");
+        assert_eq!(js_heavy[0].lang, "javascript");
+        assert_eq!(js_heavy[0].path, "");
+
+        let ts_heavy = packages_of(&[
+            ("package.json", "{}\n"),
+            ("src/a.ts", "export const a = 1;\n"),
+            ("src/b.ts", "export const b = 1;\n"),
+            ("src/c.js", "export const c = 1;\n"),
+        ]);
+        assert_eq!(ts_heavy.len(), 1, "{ts_heavy:?}");
+        assert_eq!(ts_heavy[0].lang, "typescript");
+
+        let tie = packages_of(&[
+            ("package.json", "{}\n"),
+            ("src/a.ts", "export const a = 1;\n"),
+            ("src/b.js", "export const b = 1;\n"),
+        ]);
+        assert_eq!(tie.len(), 1, "{tie:?}");
+        assert_eq!(tie[0].lang, "typescript");
+    }
+
+    #[test]
+    fn a_plain_js_root_is_listed_once_as_javascript() {
+        let packages = packages_of(&[
+            ("work/project/package.json", "{}\n"),
+            ("work/project/src/index.js", "export const x = 1;\n"),
+        ]);
+        assert_eq!(packages.len(), 1, "{packages:?}");
+        assert_eq!(packages[0].lang, "javascript");
+        assert_eq!(packages[0].path, "work/project");
+    }
+
     #[test]
     fn git_repo_uses_ls_files_and_skips_untracked() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3983,24 +4077,15 @@ mod tests {
             .collect();
         assert_eq!(outline, ["add", "internalOnly"]);
 
-        // The package root comes from the first entry point the spec lists.
+        // Both specs list package.json, yet the root shows once, under the majority language.
         assert_eq!(
             inv.packages,
-            vec![
-                // Both specs list package.json, so the root shows once per language.
-                PackageEntry {
-                    path: String::new(),
-                    lang: "javascript".into(),
-                    label: "package".into(),
-                    entry_point: "package.json".into(),
-                },
-                PackageEntry {
-                    path: String::new(),
-                    lang: "typescript".into(),
-                    label: "package".into(),
-                    entry_point: "package.json".into(),
-                },
-            ]
+            vec![PackageEntry {
+                path: String::new(),
+                lang: "typescript".into(),
+                label: "package".into(),
+                entry_point: "package.json".into(),
+            }]
         );
 
         // No spec: shell and Ruby fall back to resolved generic imports only.
