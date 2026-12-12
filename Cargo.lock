@@ -595,6 +595,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomia-plugin-log"
+version = "3.10.0-prototype"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
