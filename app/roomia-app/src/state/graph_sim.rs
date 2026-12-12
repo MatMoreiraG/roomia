@@ -145,6 +145,13 @@ const OPEN_MIN_SEP: f32 = 28.0;
 /// The most a link across regions is stretched for its pull, in units of its rest length:
 /// enough to lean the two notes toward the facing coasts, not to drag them onto the coast.
 const CROSS_STRETCH: f32 = 1.0;
+/// In an open region, the strength all of a note's links to ghosts share at most (each takes
+/// `GHOST_PULL / degree`): a lean toward the coast they cross, not a drag onto it.
+const GHOST_PULL: f32 = 0.25;
+/// Share of an open region's link stiffness counted as a pull toward its core when its
+/// repulsion is scaled: links pull with less than their full stretch (they rest at a length), so
+/// counting all of it presses half the notes onto the coast.
+const LINK_HOLD: f32 = 0.5;
 /// Pull per tick toward the core for a note outside its region. Not cooled by `alpha`, so a note
 /// dropped in the ocean always goes home.
 const WALL_PULL: f32 = 0.02;
@@ -516,6 +523,19 @@ impl GraphSim {
                 } else {
                     (REGION_FILL, self.params.core_strength, REGION_CHARGE.1)
                 };
+                // In an open region the links between its notes, not the core pull, hold them
+                // together: a note linked all over the region is pulled toward the middle about
+                // as hard as the sum of its links' strengths. Counted in, the notes fill the
+                // land instead of a small disc around the core.
+                let mut stiffness = vec![0.0_f32; count];
+                if self.part {
+                    for (link, &(from, to)) in self.edges.iter().enumerate() {
+                        let zone = self.zone_of[from as usize];
+                        if zone == self.zone_of[to as usize] && (zone as usize) < count {
+                            stiffness[zone as usize] += self.link_strength[link];
+                        }
+                    }
+                }
                 self.zones = map
                     .regions
                     .iter()
@@ -524,11 +544,12 @@ impl GraphSim {
                         let area = region.cells as f32 * map.cell * map.cell;
                         let radius2 = area / std::f32::consts::PI * fill * fill;
                         let notes = self.members[id].len().max(1) as f32;
+                        let hold = pull + LINK_HOLD * stiffness[id] / notes;
                         Zone {
                             region: Some(id as u8),
                             core: region.core,
                             pull,
-                            charge: (radius2 * pull / (notes * charge))
+                            charge: (radius2 * hold / (notes * charge))
                                 .clamp(REGION_CHARGE.0, charge_max),
                         }
                     })
@@ -555,9 +576,19 @@ impl GraphSim {
                 } else {
                     // On the whole biome map, cross-continent links must not drag notes onto the
                     // facing coast (continent shape already carries a subtle link tendency). In an
-                    // open region (`self.part`), fixed ghosts off the coast still pull gently.
+                    // open region (`self.part`), fixed ghosts off the coast still pull gently: a
+                    // ghost has few links, so its link would otherwise pull at nearly full
+                    // strength and many of them pile the notes on the coast facing the ghosts.
                     if self.map.is_some() && !self.part {
                         self.link_strength[link] = 0.0;
+                    } else if self.part {
+                        let free = if self.fixed[from as usize].is_some() {
+                            to
+                        } else {
+                            from
+                        };
+                        self.link_strength[link] =
+                            GHOST_PULL / self.degree[free as usize].max(1) as f32;
                     }
                     let rest = self.params.link_distance
                         * link_mult
@@ -2443,7 +2474,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "repro of the drill-in pile, remove when fixed"]
     fn an_open_region_spreads_its_notes_over_its_land() {
         let whole = dense(1_050, 11);
         let mut sim = GraphSim::new(&whole, 5, Params::for_nodes(whole.keys.len()));
