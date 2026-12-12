@@ -190,12 +190,13 @@ pub fn display_name(id: &str) -> String {
     for part in parts {
         // Short numbers next to each other are a version; a long one is a date.
         let number = part.len() <= 2 && part.chars().all(|c| c.is_ascii_digit());
-        if number && after_number {
-            if let Some(last) = words.last_mut() {
-                last.push('.');
-                last.push_str(part);
-                continue;
-            }
+        if number
+            && after_number
+            && let Some(last) = words.last_mut()
+        {
+            last.push('.');
+            last.push_str(part);
+            continue;
         }
         after_number = number;
         // Elsewhere `max` is part of the model's name (`gpt-5.1-codex-max`).
