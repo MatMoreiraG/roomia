@@ -11,8 +11,9 @@ use roomia_core::{
     instances::{self, Instance},
     jobs::{self, Jobs, Submission},
     merge_queue,
+    prompt_checks::asks_to_run_tests,
     quota::{Budgets, LimitReached, Quota},
-    roles::{self, EditScope},
+    roles::{self, EditScope, Role},
     room::Room,
     route::{Settings, Tier, infer_tier},
     workspace::{self, LeftoverState},
@@ -501,6 +502,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let names = roomia_core::names::Names::load();
     let name = instances::id(&settings, &names, name);
     let policy = RoomPolicy::load(room.path())?;
+    let test_request = policy
+        .check
+        .enabled
+        .then(|| asks_to_run_tests(task))
+        .flatten();
     let roles = roles::Policy::load(room)?;
     let jobs = Jobs::new(room);
     // C11: with `[calls] runner = "detached"` every call takes the one door (`submit`), and every
@@ -694,6 +700,26 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             }
             Err(_) => continue,
         };
+        if let Some(line) = &test_request
+            && grant
+                .as_ref()
+                .is_some_and(|grant| matches!(grant.role, Role::Operator | Role::Contributor))
+        {
+            // A routed fallback must also be allowed to take this prompt in its own role.
+            if index != 0 {
+                continue;
+            }
+            let error = anyhow::anyhow!(
+                "The merge queue check gate runs this room's tests when the job finishes and \
+                 sends failures back to the agent. Remove the request to run tests or clippy \
+                 from the task. Ask for cargo fmt only. Test counts come from the merge record \
+                 in job_result.\nThe offending line is \"{line}\""
+            );
+            match dry.as_mut() {
+                Some(dry) => dry.refuse(&error),
+                None => return Err(error),
+            }
+        }
         let fallback_quota = (index != 0 && read_ahead(instance))
             .then(|| instance.quota_in(room.path(), &settings, &budgets, quota_mode));
         let quota = if index == 0 {

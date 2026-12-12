@@ -29,6 +29,7 @@ pub mod plans;
 pub mod platform;
 pub mod posture;
 pub mod profile;
+pub mod prompt_checks;
 pub mod quota;
 pub mod registry;
 pub mod roles;
