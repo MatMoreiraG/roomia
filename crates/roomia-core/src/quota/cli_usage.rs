@@ -49,6 +49,9 @@ struct Cache {
     read_at: Option<DateTime<Utc>>,
     last_attempt: Option<DateTime<Utc>>,
     error: Option<String>,
+    /// A refused call said the usage limit was hit: the quota reads limited until this moment or
+    /// the next reading.
+    limited_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -123,6 +126,7 @@ pub(super) fn refresh(
                     .collect();
                 state.read_at = Some(usage.read_at);
                 state.error = None;
+                state.limited_until = None;
             }
             Err(error) => state.error = Some(format!("{error:#}")),
         }
@@ -131,15 +135,40 @@ pub(super) fn refresh(
     outcome
 }
 
+/// Saves that a call was refused for the usage limit: the quota reads limited until the saved
+/// reset (the soonest one still ahead), or for [`RETRY_INTERVAL`] when no reset is known. The next
+/// reading replaces it.
+pub(super) fn record_limit(cache: &Path, spec: &Spec, now: DateTime<Utc>) -> Result<()> {
+    edit_json(&cache.join(spec.file), |state: &mut Cache| {
+        state.limited_until = Some(
+            state
+                .windows
+                .iter()
+                .filter_map(|window| window.resets_at)
+                .filter(|reset| *reset > now)
+                .min()
+                .unwrap_or(now + RETRY_INTERVAL),
+        );
+        Ok(())
+    })
+}
+
 /// The saved reading as a quota. With nothing saved it is `unknown` (the agent's old fixed
 /// quota), carrying the last refresh error when there is one: never a number that was not read.
-/// A window past its reset shows 0 until the next refresh, like Claude and Codex.
+/// A window past its reset shows 0 until the next refresh, like Claude and Codex. A recorded
+/// limit hit shows every window limited until it ends.
 pub(super) fn status(cache: &Path, spec: &Spec, unknown: Quota, now: DateTime<Utc>) -> Quota {
     let state: Cache = read_json(&cache.join(spec.file)).unwrap_or_default();
+    let limited = state.limited_until.is_some_and(|until| until > now);
     if state.windows.is_empty() {
         let mut quota = unknown;
         if let Some(error) = state.error {
             quota.error = Some(format!("{} quota unknown: {error}", spec.label));
+        }
+        if limited {
+            for window in &mut quota.windows {
+                window.used = Reading::Limited;
+            }
         }
         return quota;
     }
@@ -149,7 +178,9 @@ pub(super) fn status(cache: &Path, spec: &Spec, unknown: Quota, now: DateTime<Ut
             .into_iter()
             .map(|window| Window {
                 name: window.name,
-                used: if window.resets_at.is_some_and(|reset| reset <= now) {
+                used: if limited {
+                    Reading::Limited
+                } else if window.resets_at.is_some_and(|reset| reset <= now) {
                     Reading::Exact(0.0)
                 } else {
                     Reading::Exact(window.used)
@@ -357,5 +388,40 @@ mod tests {
             quota.error.as_deref(),
             Some("Test quota not refreshed: offline")
         );
+    }
+
+    #[test]
+    fn a_recorded_limit_reads_limited_until_the_reset_or_the_next_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = time("2026-12-06T10:00:00Z");
+        refresh(dir.path(), &SPEC, now, false, || Ok(usage(now, 40.0))).unwrap();
+        let hit = now + TimeDelta::minutes(1);
+        record_limit(dir.path(), &SPEC, hit).unwrap();
+        let limited = status(dir.path(), &SPEC, unknown(), hit);
+        assert_eq!(limited.windows[0].used, Reading::Limited);
+        assert!(limited.check_limited().is_err());
+        // The hit lasts until the saved reset, then the window counts as fresh again.
+        let after = now + TimeDelta::days(3) + TimeDelta::minutes(1);
+        assert_eq!(
+            status(dir.path(), &SPEC, unknown(), after).windows[0].used,
+            Reading::Exact(0.0)
+        );
+        // A new reading replaces the hit.
+        refresh(dir.path(), &SPEC, hit, true, || Ok(usage(hit, 40.0))).unwrap();
+        assert_eq!(
+            status(dir.path(), &SPEC, unknown(), hit).windows[0].used,
+            Reading::Exact(40.0)
+        );
+    }
+
+    #[test]
+    fn a_limit_with_no_reading_still_reads_limited_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = time("2026-12-06T10:00:00Z");
+        record_limit(dir.path(), &SPEC, now).unwrap();
+        let limited = status(dir.path(), &SPEC, unknown(), now);
+        assert_eq!(limited.windows[0].used, Reading::Limited);
+        let later = status(dir.path(), &SPEC, unknown(), now + RETRY_INTERVAL);
+        assert_eq!(later.windows[0].used, Reading::Unknown);
     }
 }

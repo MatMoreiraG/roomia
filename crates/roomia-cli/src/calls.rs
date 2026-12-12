@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     action_cost::QuotaForecast,
     adapter::{Config, Effort},
-    adapters::{devin::QuotaRefused, opencode::FreeLimit},
+    adapters::{cursor, devin::QuotaRefused, opencode::FreeLimit},
     call_approval,
     call_policy::{Continue, Mode, RoomPolicy, Runner},
     instances::{self, Instance},
@@ -1525,7 +1525,9 @@ fn execute(
         let turn = match result {
             Ok(turn) => turn,
             Err(error) => {
-                let limited = error.is::<FreeLimit>() || error.is::<QuotaRefused>();
+                let limited = error.is::<FreeLimit>()
+                    || error.is::<QuotaRefused>()
+                    || error.is::<cursor::QuotaRefused>();
                 let reserved = error.is::<LimitReached>();
                 limit_hit |= limited;
                 let failure = format!("{name}: {error:#}");

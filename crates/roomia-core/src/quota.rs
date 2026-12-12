@@ -30,7 +30,10 @@ mod opencode;
 pub use opencode::{FreeAllowance, free_allowance, read_opencode, read_opencode_cached};
 pub(crate) use opencode::{opencode_limited, record_opencode_limit};
 
+pub(crate) use cursor::record_cursor_limit;
 pub use cursor::{read_cursor, refresh_cursor, refresh_cursor_forced};
+#[cfg(test)]
+pub(crate) use cursor::{read_cursor_in, record_cursor_limit_in};
 pub use devin::{read_devin, refresh_devin, refresh_devin_forced};
 
 pub(crate) use agy::record_agy;

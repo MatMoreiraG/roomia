@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
     adapter::{Config, Effort, Usage},
-    adapters::{agy, claude, codex, devin, opencode},
+    adapters::{agy, claude, codex, cursor, devin, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     cost_summary::{self, Comparison},
     estimates::{Estimates, History, dirty_done},
@@ -347,6 +347,7 @@ impl Stop {
             } else if did_work
                 && (error.is::<claude::QuotaRefused>()
                     || error.is::<devin::QuotaRefused>()
+                    || error.is::<cursor::QuotaRefused>()
                     || error.is::<agy::QuotaRefused>()
                     || error.is::<opencode::FreeLimit>())
             {
@@ -355,6 +356,7 @@ impl Stop {
                     .find(|cause| {
                         cause.is::<claude::QuotaRefused>()
                             || cause.is::<devin::QuotaRefused>()
+                            || cause.is::<cursor::QuotaRefused>()
                             || cause.is::<agy::QuotaRefused>()
                             || cause.is::<opencode::FreeLimit>()
                     })
@@ -2727,6 +2729,7 @@ impl Jobs {
                     && !error.is::<crate::adapter::CheckBlocked>()
                     && !error.is::<crate::adapters::opencode::FreeLimit>()
                     && !error.is::<crate::adapters::devin::QuotaRefused>()
+                    && !error.is::<crate::adapters::cursor::QuotaRefused>()
                     && !error.is::<crate::adapters::claude::QuotaRefused>()
                     && !error.is::<crate::quota::LimitReached>()
             })
@@ -4770,6 +4773,7 @@ fn has_retained_worktree(job: &Job) -> bool {
 pub(crate) fn is_limit(error: &anyhow::Error) -> bool {
     error.is::<opencode::FreeLimit>()
         || error.is::<devin::QuotaRefused>()
+        || error.is::<cursor::QuotaRefused>()
         || error.is::<claude::QuotaRefused>()
         || error.is::<agy::QuotaRefused>()
         || error.is::<crate::quota::LimitReached>()
@@ -4784,6 +4788,7 @@ fn stop_lesson(error: &anyhow::Error) -> Option<&'static str> {
         || error.is::<crate::share_watch::ShareReached>()
         || error.is::<opencode::FreeLimit>()
         || error.is::<devin::QuotaRefused>()
+        || error.is::<cursor::QuotaRefused>()
         || error.is::<agy::QuotaRefused>()
         || error.is::<claude::QuotaRefused>()
     {

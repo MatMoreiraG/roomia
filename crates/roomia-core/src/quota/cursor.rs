@@ -49,7 +49,21 @@ fn used_percent(printed: f32) -> f32 {
 }
 
 pub fn read_cursor(home: &Path, now: DateTime<Utc>) -> Quota {
-    cli_usage::status(&cache_dir(home), &SPEC, unknown(), now)
+    read_cursor_in(&cache_dir(home), now)
+}
+
+pub(crate) fn read_cursor_in(cache: &Path, now: DateTime<Utc>) -> Quota {
+    cli_usage::status(cache, &SPEC, unknown(), now)
+}
+
+/// A call was refused for the usage limit: the quota reads `Limited` until the saved reset (or
+/// for ten minutes without one) or until the next reading.
+pub(crate) fn record_cursor_limit(home: &Path, now: DateTime<Utc>) -> Result<()> {
+    record_cursor_limit_in(&cache_dir(home), now)
+}
+
+pub(crate) fn record_cursor_limit_in(cache: &Path, now: DateTime<Utc>) -> Result<()> {
+    cli_usage::record_limit(cache, &SPEC, now)
 }
 
 /// Read `agent usage` when the cached reading is older than the interval or its window has reset.

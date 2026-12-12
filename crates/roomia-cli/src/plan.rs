@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use roomia_core::{
-    adapters::{devin::QuotaRefused, opencode::FreeLimit},
+    adapters::{cursor, devin::QuotaRefused, opencode::FreeLimit},
     call_policy::RoomPolicy,
     jobs::{Jobs, statusline_jobs},
     names::Names,
@@ -245,7 +245,9 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
             }
             Err(error) => {
                 // `calls::call` rechecks the quota at dispatch; a limit hands the task back.
-                let limited = error.is::<FreeLimit>() || error.is::<QuotaRefused>();
+                let limited = error.is::<FreeLimit>()
+                    || error.is::<QuotaRefused>()
+                    || error.is::<cursor::QuotaRefused>();
                 let mut error: String = format!("{error:#}").chars().take(600).collect();
                 if limited {
                     error = format!("{agent} is limited, task not started: {error}");

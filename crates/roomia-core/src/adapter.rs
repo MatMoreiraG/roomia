@@ -1263,6 +1263,7 @@ fn run_call(
     if result.as_ref().is_err_and(|error| {
         error.is::<crate::adapters::opencode::FreeLimit>()
             || error.is::<crate::adapters::devin::QuotaRefused>()
+            || error.is::<crate::adapters::cursor::QuotaRefused>()
             || error.is::<crate::adapters::claude::QuotaRefused>()
     }) {
         jobs.record_limit_hit(&job)?;
@@ -1545,6 +1546,7 @@ fn run_call(
         let refused = error.is::<crate::adapters::local::LocalPowerUnavailable>()
             || error.is::<crate::adapters::agy::QuotaRefused>()
             || error.is::<crate::adapters::devin::QuotaRefused>()
+            || error.is::<crate::adapters::cursor::QuotaRefused>()
             || error.is::<crate::adapters::claude::QuotaRefused>();
         jobs::update_cli(|cli| {
             let can_retry =
@@ -3449,6 +3451,39 @@ mod tests {
         let job = only_job(&room)?;
         assert_eq!(job["status"], "limit_hit", "{job:#}");
         assert!(job.get("stop").is_none() && job.get("work").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_usage_limit_is_a_limit_hit_not_a_plain_failure() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        call(
+            "cursor",
+            &room,
+            &checkout_config(&temp),
+            "Do the task",
+            |run_room, _, _, _, _| {
+                fs::write(run_room.workspace().join("w.rs"), "work\n")?;
+                Err(crate::adapters::cursor::QuotaRefused.into())
+            },
+        )
+        .err()
+        .context("the provider refused")?;
+        assert_stopped(&room, &project, "provider_window", &["w.rs"])?;
+
+        let (temp, room, _project) = git_room()?;
+        call(
+            "cursor",
+            &room,
+            &checkout_config(&temp),
+            "Do the task",
+            |_, _, _, _, _| Err(crate::adapters::cursor::QuotaRefused.into()),
+        )
+        .err()
+        .context("the provider refused")?;
+        let job = only_job(&room)?;
+        assert_eq!(job["status"], "limit_hit", "{job:#}");
+        assert_eq!(job["limit_hit"], true, "{job:#}");
         Ok(())
     }
 

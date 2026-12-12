@@ -79,13 +79,9 @@ impl Adapter for Cursor {
                         totals: None,
                     });
                 }
-                // The result's own message is the most precise; otherwise use the CLI's stderr.
-                if let Err(error) = &parsed
-                    && !error.to_string().starts_with(ERROR_PREFIX)
-                {
-                    output.ensure_success("cursor")?;
-                }
-                parsed
+                finish_call(&output, parsed, || {
+                    crate::quota::record_cursor_limit(&config.home, Utc::now())
+                })
             },
         )
     }
@@ -98,6 +94,52 @@ impl Adapter for Cursor {
         crate::quota::read_cursor(&self.0.home, Utc::now())
     }
 }
+
+fn finish_call(
+    output: &adapter::Output,
+    parsed: Result<Turn>,
+    record_limit: impl FnOnce() -> Result<()>,
+) -> Result<Turn> {
+    if parsed.is_err() {
+        // A usage-limit refusal is not a generic CLI failure: the router skips the agent.
+        if quota_refusal(&output.stdout, &output.stderr) {
+            let _ = record_limit();
+            return Err(QuotaRefused.into());
+        }
+        // The result's own message is the most precise; otherwise use the CLI's stderr.
+        if let Err(error) = &parsed
+            && !error.to_string().starts_with(ERROR_PREFIX)
+        {
+            output.ensure_success("cursor")?;
+        }
+    }
+    parsed
+}
+
+/// The CLI's usage-limit refusal ("You've hit your usage limit ..."), matched on a failed call's
+/// combined output.
+fn quota_refusal(stdout: &[u8], stderr: &[u8]) -> bool {
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    )
+    .to_lowercase();
+    text.contains("hit your usage limit")
+}
+
+/// The CLI's usage-limit refusal, recognized like Devin's so the router can skip the agent
+/// instead of reporting a generic failure.
+#[derive(Debug)]
+pub struct QuotaRefused;
+
+impl std::fmt::Display for QuotaRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cursor usage limit reached")
+    }
+}
+
+impl std::error::Error for QuotaRefused {}
 
 /// The CLI has no headless switch to turn its shell tool off, so a role without a shell (viewer,
 /// contributor) is refused instead of being run with a shell it does not allow.
@@ -617,5 +659,66 @@ mod tests {
         fs::write(home.path().join(".cursor"), "")?;
         assert!(state_dirs(home.path()).is_err());
         Ok(())
+    }
+
+    const LIMIT_TEXT: &str = "You've hit your usage limit. Upgrade or wait until Dec 15";
+
+    #[test]
+    fn quota_refusal_matches_the_usage_limit_text_only() {
+        let result = format!(
+            r#"{{"type":"result","subtype":"error","is_error":true,"result":"{LIMIT_TEXT}"}}"#
+        );
+        assert!(quota_refusal(result.as_bytes(), b""));
+        assert!(quota_refusal(b"", LIMIT_TEXT.as_bytes()));
+        assert!(quota_refusal(
+            b"",
+            "you\u{2019}ve hit your usage limit".as_bytes()
+        ));
+        assert!(!quota_refusal(b"", b"Error: not logged in"));
+        assert!(!quota_refusal(b"Model not available: nope", b""));
+    }
+
+    #[cfg(unix)]
+    fn failed(stdout: &str, stderr: &str) -> crate::adapter::Output {
+        use std::os::unix::process::ExitStatusExt;
+
+        crate::adapter::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_usage_limit_failure_is_a_quota_refusal_and_limits_the_next_call() {
+        let cache = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let record = || crate::quota::record_cursor_limit_in(cache.path(), now);
+        let result = format!(
+            r#"{{"type":"result","subtype":"error","is_error":true,"result":"{LIMIT_TEXT}","session_id":"chat-4"}}"#
+        );
+        for output in [failed(&result, ""), failed("", LIMIT_TEXT)] {
+            let error = finish_call(&output, parse(&output.stdout), record).unwrap_err();
+            assert!(error.is::<QuotaRefused>(), "{error:#}");
+        }
+        let quota = crate::quota::read_cursor_in(cache.path(), now);
+        assert_eq!(quota.windows[0].used, Reading::Limited);
+        assert!(quota.check_limited().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_normal_failure_stays_a_plain_failure() {
+        let cache = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let record = || -> Result<()> { panic!("only a usage limit is recorded") };
+        let result = r#"{"type":"result","subtype":"error","is_error":true,"result":"Model not available: nope"}"#;
+        for output in [failed(result, ""), failed("", "Error: not logged in")] {
+            let error = finish_call(&output, parse(&output.stdout), record).unwrap_err();
+            assert!(!error.is::<QuotaRefused>(), "{error:#}");
+        }
+        let quota = crate::quota::read_cursor_in(cache.path(), now);
+        assert_eq!(quota.windows[0].used, Reading::Unknown);
     }
 }
