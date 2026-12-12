@@ -76,6 +76,9 @@ pub struct Settings {
     pub terminal: Terminal,
     pub render: Render,
     pub editor: Editor,
+    /// The command that opens the previewed file from the Project tab, a template like
+    /// `editor.command`. Empty: $VISUAL, $EDITOR, then zed, code or subl on `PATH`.
+    pub project_editor: String,
     pub profile: ProfileSettings,
     pub posture: PostureSettings,
     /// Maximum running jobs per agent across all rooms.
@@ -649,6 +652,14 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         applies: Applies::Live,
         help: "The command that opens a changed file from the Jobs tab and the merge queue, for example `code -g {file}:{line}`. It is split into arguments without a shell, so `;` and `&` are plain characters; use quotes around an argument with spaces. `{file}` is the full path, and `{line}` and `{col}` are replaced with the position (1 when unknown); a command without `{line}` gets nothing appended. Leave it empty (the default) to use the system's default app for the file.",
+        advanced: false,
+    },
+    Field {
+        key: "project_editor",
+        label: "Project tab editor",
+        kind: Kind::Text,
+        applies: Applies::Live,
+        help: "The command that \"Open in editor\" in the Project tab runs, for example `zed {file}:{line}`, split into arguments without a shell like `editor.command`; leave it empty (the default) to use `$VISUAL`, `$EDITOR`, then `zed`, `code` or `subl` found on `PATH`.",
         advanced: false,
     },
     Field {
@@ -1937,7 +1948,9 @@ fn check_value(field: &Field, value: &Value) -> Result<(), String> {
             None => Err(format!("{key} must be text")),
             Some(text) if key == "startup.room" => check_room(text),
             Some(text) if key == "profile.default" => check_profile_name(text),
-            Some(text) if key == "editor.command" => check_editor_command(text),
+            Some(text) if key == "editor.command" || key == "project_editor" => {
+                check_editor_command(text).map_err(|error| error.replacen("editor.command", key, 1))
+            }
             Some(text)
                 if key == THEME_FILE_KEY && !text.is_empty() && !is_theme_file_name(text) =>
             {

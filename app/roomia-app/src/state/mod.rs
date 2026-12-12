@@ -8,6 +8,7 @@ pub mod blame_cache;
 pub mod chair_x;
 pub mod closing;
 pub mod dropdown;
+pub mod editor;
 pub mod existing;
 pub mod frame_stats;
 pub mod free_tokens;

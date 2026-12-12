@@ -1454,6 +1454,7 @@ impl RoomiaApp {
             every: self.poll_every(self.settings.poll.files_ms),
             file_cap: knobs.project_file_cap,
             editor: self.settings.editor.command.clone(),
+            project_editor: self.settings.project_editor.clone(),
             limits: crate::state::project_file::Limits::from_knobs(
                 knobs.project_max_file_mb,
                 knobs.project_highlight_max_lines,
