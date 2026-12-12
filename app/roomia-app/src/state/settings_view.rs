@@ -27,6 +27,7 @@ use roomia_core::{
         leader,
     },
     quota::{self, Budgets, BudgetsFile, Period},
+    room::Room,
     route,
     settings::{self, Applies, Kind, SaveError, Settings, THEME_FILE_KEY},
     trust,
@@ -533,6 +534,21 @@ impl SettingsView {
         }
     }
 
+    /// Picking an invalid profile reports its reason and leaves the switch dialog closed.
+    pub fn pick_profile(&mut self, profile: &profile::State, chosen: bool) {
+        if !profile.valid {
+            self.switch_to = None;
+            let reason = profile.reason.as_deref().unwrap_or("No reason available.");
+            self.status = Some(Status::Problem(format!(
+                "Profile {} is invalid: {reason}",
+                profile.name
+            )));
+        } else if !chosen {
+            self.switch_to = Some(profile.name.clone());
+            self.status = None;
+        }
+    }
+
     /// Enter in the open input: its text, closing the input. While another save runs the input
     /// stays open with the text and this returns `None`, since the save would be dropped.
     pub fn submit(&mut self) -> Option<String> {
@@ -621,8 +637,8 @@ pub struct RoomPage {
     pub rows: Vec<RoomFieldValue>,
     /// The last logged change of each setting: when, by whom and why.
     pub last_change: BTreeMap<String, String>,
-    /// The profiles the dropdown offers: those that load, by name.
-    pub profiles: Vec<String>,
+    /// Every profile with its validity and any reason the file cannot be used.
+    pub profiles: Vec<profile::State>,
 }
 
 impl RoomPage {
@@ -655,12 +671,7 @@ impl RoomPage {
                 (change.setting, line)
             })
             .collect();
-        let profiles = profile::list()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|entry| entry.error.is_none())
-            .map(|entry| entry.name)
-            .collect();
+        let profiles = profile::states().unwrap_or_default();
         Ok(Self {
             room: room.to_owned(),
             seen,
@@ -743,7 +754,14 @@ impl RoomAction {
                 custom::link(room, &Profile::load(name)?, &seen, by)?;
             }
             RoomAction::Apply(name) => {
-                custom::apply(room, &Profile::load(name)?, account_dir, &seen, by)?;
+                seen.check(room)?;
+                let profile = Profile::load(name)?;
+                let workspace = Room::open(room)?.workspace();
+                let rendered = profile.render(room, account_dir)?;
+                let routing = route::Settings::parse_at(&rendered.routing, room)?;
+                let problems = profile.missing_agents(room, &workspace, &routing, true);
+                ensure!(problems.is_empty(), "{}", problems.join("\n"));
+                custom::apply(room, &profile, account_dir, &seen, by)?;
             }
             RoomAction::SaveAs(name) => {
                 let base = match followed() {
@@ -1652,6 +1670,8 @@ fn budget_percent(key: &str, value: Option<i64>) -> anyhow::Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
+
     use super::*;
 
     #[test]
@@ -2128,6 +2148,125 @@ mod tests {
     fn run(action: RoomAction, page: &RoomPage) -> anyhow::Result<()> {
         let current = page.profile.as_deref();
         action.run(&page.room, Some(page.seen.clone()), current)
+    }
+
+    /// Reruns one test with a private home and PATH without changing other tests' environment.
+    fn isolated_profile_test(test: &str) -> bool {
+        const CHILD: &str = "ROOMIA_SETTINGS_PROFILE_TEST";
+        if env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("XDG_CACHE_HOME", home.path().join("cache"))
+            .env("XDG_STATE_HOME", home.path().join("state"))
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("PATH", home.path().join("bin"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    #[test]
+    fn the_room_picker_shows_invalid_profiles_and_reports_the_reason() -> anyhow::Result<()> {
+        if isolated_profile_test(
+            "state::settings_view::tests::the_room_picker_shows_invalid_profiles_and_reports_the_reason",
+        ) {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let profiles = profile::dir()?;
+        fs::create_dir_all(&profiles)?;
+        fs::write(profiles.join("broken.toml"), "[room\nchairs = 7\n")?;
+        fs::write(profiles.join("ready.toml"), "[room]\nchairs = 7\n")?;
+
+        let page = RoomPage::read(dir.path(), false).map_err(|error| anyhow!(error))?;
+        let ready = page.profiles.iter().find(|p| p.name == "ready").unwrap();
+        let broken = page.profiles.iter().find(|p| p.name == "broken").unwrap();
+        assert!(ready.valid && ready.reason.is_none());
+        assert!(!broken.valid);
+        let reason = broken.reason.as_deref().unwrap();
+        assert!(reason.contains("line 1, column"), "{reason}");
+
+        let mut view = SettingsView::new();
+        view.show(Page::Room);
+        view.pick_profile(ready, false);
+        assert_eq!(view.switch_to.as_deref(), Some("ready"));
+        view.pick_profile(broken, false);
+        assert_eq!(view.switch_to, None);
+        assert_eq!(
+            view.status,
+            Some(Status::Problem(format!(
+                "Profile broken is invalid: {reason}"
+            )))
+        );
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn applying_a_profile_checks_agents_without_writing_status_cache() -> anyhow::Result<()> {
+        if isolated_profile_test(
+            "state::settings_view::tests::applying_a_profile_checks_agents_without_writing_status_cache",
+        ) {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let standard = Profile::load(profile::STANDARD)?.render(room, |_| Ok(None))?;
+        fs::write(room.join("room.toml"), standard.room)?;
+        fs::write(room.join("routing.toml"), standard.routing)?;
+        fs::write(room.join("sessions.json"), "{}")?;
+        let page = RoomPage::read(room, false).map_err(|error| anyhow!(error))?;
+
+        let profiles = profile::dir()?;
+        fs::create_dir_all(&profiles)?;
+        fs::write(
+            profiles.join("next.toml"),
+            "agents = [\"cursor\", \"codex\"]\n[room]\nchairs = 7\n",
+        )?;
+        let bin = PathBuf::from(env::var_os("PATH").unwrap());
+        fs::create_dir(&bin)?;
+        let cursor = bin.join(cursor::CLI);
+        fs::write(&cursor, "#!/bin/sh\nexit 1\n")?;
+        fs::set_permissions(&cursor, fs::Permissions::from_mode(0o755))?;
+        let cache = PathBuf::from(env::var_os("XDG_CACHE_HOME").unwrap());
+
+        let action = RoomAction::Apply("next".into());
+        let error = run(action.clone(), &page).unwrap_err().to_string();
+        assert!(
+            error.contains("codex") && error.contains("not installed"),
+            "{error}"
+        );
+        assert!(
+            error.contains("cursor") && error.contains("not logged in"),
+            "{error}"
+        );
+        assert_eq!(Seen::read(room)?, page.seen);
+        assert_eq!(fs::read_dir(room)?.count(), 3);
+        assert!(!cache.exists());
+
+        let codex = bin.join("codex");
+        fs::write(&codex, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(codex, fs::Permissions::from_mode(0o755))?;
+        fs::write(&cursor, "#!/bin/sh\n[ \"$1\" = status ]\n")?;
+        run(action, &page)?;
+        let applied = RoomPage::read(room, false).map_err(|error| anyhow!(error))?;
+        assert_eq!(applied.profile.as_deref(), Some("next"));
+        assert!(!applied.differs());
+        assert!(!cache.exists());
+        Ok(())
     }
 
     #[test]

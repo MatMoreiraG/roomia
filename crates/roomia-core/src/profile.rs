@@ -26,7 +26,7 @@
 //! (top-level `profile = "NAME"` is also accepted). The room files stay the place every reader
 //! looks, so nothing else changes; the profile file is never rewritten. Before a room comes up,
 //! [`check`] runs every room configuration reader and loads the room's profile, and the CLI adds
-//! the installed-agent check.
+//! [`Profile::missing_agents`].
 //!
 //! Part 2:
 //! - [`setup`]: the install questionnaire's files: `profiles/NAME.toml` and
@@ -56,6 +56,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     call_policy::{RoomPolicy, field, known_fields},
+    instances::Instance,
     quota::config_root,
     roles,
     room::Room,
@@ -469,6 +470,61 @@ impl Profile {
 
     pub(crate) fn routing_table(&self) -> &toml::Table {
         &self.routing
+    }
+
+    /// One line per explicitly listed agent that cannot run here. With `readonly`, the login of
+    /// Cursor and Devin is probed every time without using the status cache. Otherwise the
+    /// answer may come from, and go to, that cache.
+    pub fn missing_agents(
+        &self,
+        room: &Path,
+        workspace: &Path,
+        settings: &Settings,
+        readonly: bool,
+    ) -> Vec<String> {
+        let Some(agents) = &self.agents else {
+            return Vec::new();
+        };
+        let name = &self.name;
+        agents
+            .iter()
+            .filter_map(|agent| {
+                let instance = match Instance::resolve_at(room, settings, agent) {
+                    Ok(instance) => instance,
+                    Err(error) => {
+                        return Some(format!("profile {name} names agent {agent}: {error:#}"));
+                    }
+                };
+                let logged_out = if readonly {
+                    instance.logged_out_readonly(workspace)
+                } else {
+                    instance.logged_out(workspace)
+                };
+                if logged_out {
+                    return Some(format!(
+                        "profile {name} names agent {agent}, which is not logged in: `agent status` \
+                         failed. Log in with `agent login`, or remove {agent} from the profile's agents"
+                    ));
+                }
+                let installed = if readonly {
+                    instance.commands_found(workspace)
+                } else {
+                    instance.installed_in(workspace)
+                };
+                (!installed).then(|| {
+                    let commands = instance
+                        .commands()
+                        .iter()
+                        .map(|command| format!("`{}`", command.to_string_lossy()))
+                        .collect::<Vec<_>>()
+                        .join(" and ");
+                    format!(
+                        "profile {name} names agent {agent}, which is not installed: {commands} not \
+                         found on PATH. Install it, or remove {agent} from the profile's agents"
+                    )
+                })
+            })
+            .collect()
     }
 
     /// The room.toml and routing.toml of a new room at `room`. `account` looks up an agent the
