@@ -1,0 +1,199 @@
+# Writing a theme file
+
+A theme decides how the roomia app looks: colours, fonts, sizes, corner radii, animation times
+and the layout of the window. It is a plain TOML file. This guide lists the sections, the
+colour formats, where files live and how to check a file before you rely on it.
+
+## What a theme file is
+
+Every key is optional. A key you leave out keeps the built-in default, which is Tokyo Night
+Storm, so a theme can be a few keys that change only what you care about.
+
+Unknown keys are an error, so a typo is reported and not silently ignored. The message names
+the key and, when it can, the nearest real one (see "Checking a file").
+
+To print every key with its default value:
+
+```sh
+roomia-app --print-theme
+```
+
+## Sections
+
+Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The top-level key
+`name` is a label for the theme.
+
+- colors: the palette. Besides `base`, `text`, `accent` and `line` it has `sidebar`, `raised`,
+  `hover`, `muted`, `good`, `bad` and `warn`. `colors.folders` gives one colour per vault
+  folder in the Memory graph.
+- fonts: `ui` and `mono` are lists of families. The first installed one wins, and each list
+  needs at least one entry.
+- sizes: text sizes, widths and heights. `top_bar_height` is the window's top bar (the sidebar
+  header and the tab bar beside it). `pane_head_height` is the header of each pane.
+  `sidebar_logo` is the side of the logo in the sidebar header and `sidebar_title` is the text
+  size of the title next to it. Most sizes must be positive numbers.
+- radii: corner radius of each surface: `card`, `pane`, `region`, `row`, `button`, `pill`,
+  `chair` and `logo`.
+- card: the tinted look of cards: a three-stop `wash`, `wash_middle`, `border` and `glow`. Keys
+  with the `pane_` prefix do the same for panes.
+- opacity: how dim things are: `stopped` (stopped rooms), `missing`, `free_chair` and `pill`.
+- transparency: see-through window backgrounds, where the desktop supports it. `enabled` is
+  off by default and `opacity` must be between 0 and 1. Text and cards stay opaque.
+- motion: animation times in milliseconds (`select_ms`, `sidebar_ms`, `merge_pulse_ms`) and the
+  scrolling of long chair lines (`chair_marquee`).
+- graph: the Memory tab's graph. `lens` is the fisheye strength from 0 to 1 (0 turns it off).
+  `density` is `light`, `medium`, `high`, `max` or `auto`.
+- debug: switches, all off by default. A bad value reads as off, so a typo never rejects the
+  theme. The only key is `fps_overlay`.
+- terminal: the leader terminal. It has its own colours; see the next section.
+- layout: where things go and which are shown: `sidebar_open`, `sidebar_side`, `tabs`,
+  `top_cards`, `quota_card` and `jobs_panel`. `tabs` lists `leader`, `jobs`, `memory` and
+  `project`, each at most once, and needs at least one. `top_cards` lists `merge_queue` and
+  `switch_leader`.
+- icons: the logo each agent shows, `cli` (the tool's own) or `ai` (the AI's). The key is an
+  account name or a program, and the account wins. Related: `[tints]` sets one hue per agent
+  program (it adds to the defaults), and `[icon]` has `bg`, `mark` and `accent` for the app
+  icon.
+
+A few of them together:
+
+```toml
+[fonts]
+ui = ["Inter", "Noto Sans"]
+
+[sizes]
+sidebar_logo = 22
+sidebar_title = 16
+
+[card]
+border = 0.2
+
+[motion]
+chair_marquee = false
+
+[graph]
+density = "medium"
+
+[icons]
+claude = "ai"
+```
+
+## The terminal section
+
+The terminal has its own palette: `background`, `foreground`, `cursor`, `selection` and `ansi`.
+It does not follow `colors`, so changing `colors.base` leaves the terminal alone.
+
+```toml
+[terminal]
+background = "#11111b"
+foreground = "#cdd6f4"
+cursor = "#f5e0dc"
+cursor_shape = "block"
+selection = "#89b4fa66"
+ansi = [
+  "#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#bac2de",
+  "#585b70", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8",
+]
+```
+
+`ansi` needs exactly 16 colours: black, red, green, yellow, blue, magenta, cyan and white, then
+the bright ones in the same order. Colours are opaque and their alpha is ignored, except
+`selection`, which is laid over `background`. `cursor_shape` is `beam`, `block` or `underline`.
+The section also has `font`, `font_size` (4 to 72) and `line_height` (0.8 to 3).
+
+## Colour formats
+
+A colour is a string in one of these forms:
+
+```toml
+a = "#abc"                   # short form, same as #aabbcc
+b = "#1e1e2e"                # red, green, blue
+c = "#1e1e2e80"              # red, green, blue, alpha
+d = "rgb(30, 30, 46)"        # channels from 0 to 255
+e = "rgba(30, 30, 46, 0.5)"  # alpha from 0.0 to 1.0
+```
+
+In the 8-digit form the last two digits are the alpha, so `80` is about half. Names such as
+`red` are refused.
+
+## Where files live
+
+Themes live in the roomia config folder: `$XDG_CONFIG_HOME/roomia`, or `~/.config/roomia` when
+that variable is not set.
+
+| File | Use |
+|---|---|
+| `theme.toml` | the default theme the app reads |
+| `themes/NAME.toml` | extra themes you can pick in Settings |
+
+To pick one, open Settings, go to Appearance and choose the file. The app watches the file, so
+saving it applies the change at once. You can also start the app with a file of your own:
+
+```sh
+roomia-app --theme PATH
+```
+
+The `--theme PATH` flag wins over the choice in Settings.
+
+If a file is wrong while the app runs, the active theme stays and the problem is shown. At
+startup a wrong file falls back to `theme.toml`, or to the built-in Tokyo Night Storm.
+
+## Checking a file
+
+```sh
+roomia-app --check FILE
+```
+
+It exits 0 when the theme loads and 1 when it does not. For a good file it prints one line:
+
+```
+example.toml: ok, theme "Dusk"
+```
+
+If a text colour is hard to read on its background it also prints a warning with the contrast
+ratio. A warning never makes the check fail.
+
+For an unknown key it prints the file, line and column, the dotted key and a suggestion:
+
+```
+unknown.toml:4:1: error: colors.accnt: unknown field `accnt`
+  did you mean `accent`?
+```
+
+For a bad colour it names the key and the value:
+
+```
+badcolor.toml:4:10: error: colors.accent: "red" is not a colour (use #rrggbb, #rrggbbaa or rgba(r, g, b, a))
+```
+
+## A complete example
+
+This file passes `roomia-app --check`. Everything not listed keeps its default.
+
+```toml
+name = "Dusk"
+
+[colors]
+base = "#1e1e2e"
+sidebar = "#181825"
+text = "#cdd6f4"
+accent = "#89b4fa"
+line = "rgba(205, 214, 244, 0.12)"
+
+[sizes]
+top_bar_height = 44
+pane_head_height = 28
+
+[transparency]
+enabled = true
+opacity = 0.92
+
+[terminal]
+background = "#11111b"
+foreground = "#cdd6f4"
+cursor = "#f5e0dc"
+selection = "#89b4fa66"
+
+[layout]
+tabs = ["leader", "jobs", "project"]
+```
