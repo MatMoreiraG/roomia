@@ -575,7 +575,11 @@ impl RoomiaApp {
                             .into_iter()
                             .filter_map(move |job| {
                                 let number = job.chair?;
-                                JobState::of(job.status).filter(|state| state.seated())?;
+                                JobState::of(job.status)
+                                    .filter(|state| state.holds_chair(job.phase()))?;
+                                if job.dismissed.is_some() {
+                                    return None;
+                                }
                                 Some(BusyChair {
                                     room: room.clone(),
                                     number,
@@ -2434,13 +2438,16 @@ impl RoomiaApp {
         // A finished job stays until another job takes the chair: its result and final
         // duration replace the clock, and nothing on the tile moves.
         let finished = matches!(job.state, JobState::Finished(_));
+        // The estimate is for the agent's work; a merge past it keeps the merging colour.
+        let merging = job.state == JobState::Merging;
         let over = !finished
+            && !merging
             && job
                 .estimate_minutes
                 .is_some_and(|minutes| job.elapsed_seconds as f64 > minutes * 60.0);
         let progress = job
             .estimate_minutes
-            .filter(|minutes| !finished && *minutes > 0.0)
+            .filter(|minutes| !finished && !merging && *minutes > 0.0)
             .map(|minutes| (job.elapsed_seconds as f64 / (minutes * 60.0)).clamp(0.0, 1.0) as f32);
         let mut detail = job
             .model
@@ -2575,7 +2582,7 @@ impl RoomiaApp {
                                                 .bg(hsla(fg)),
                                         )
                                     })
-                                    .child(job.state.label())
+                                    .child(job.state_text().to_owned())
                                     .child(div().font(self.fonts.mono.clone()).child(
                                         if finished {
                                             duration(job.elapsed_seconds)
