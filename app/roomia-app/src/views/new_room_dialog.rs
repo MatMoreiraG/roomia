@@ -1,0 +1,505 @@
+//! New room: after the folder is picked, a dialog asks which profile the room starts from. It can
+//! also save a copy of the standard profile under a new name first.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use gpui::{
+    AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, ParentElement, SharedString,
+    Styled, Window, div, prelude::*, px,
+};
+use roomia_core::profile::{self, Source, setup};
+
+use super::{
+    RoomiaApp,
+    widgets::{button, hsla, tint_dot},
+};
+use crate::state::{
+    line_input::{self, LineInput, Outcome},
+    new_room,
+};
+
+/// One profile of the list.
+struct Choice {
+    name: String,
+    /// Where the profile comes from, in a word.
+    source: &'static str,
+    description: Option<String>,
+    /// Why the profile cannot be used, when it cannot.
+    error: Option<String>,
+}
+
+impl Choice {
+    fn new(name: String, source: &Source, description: Option<String>) -> Self {
+        Self {
+            name,
+            source: match source {
+                Source::Builtin => "built in",
+                Source::File(_) => "your profile",
+            },
+            description,
+            error: None,
+        }
+    }
+}
+
+/// What the dialog is waiting for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Busy {
+    No,
+    /// A copy of the standard profile is being saved.
+    Saving,
+    /// The room is being made.
+    Creating,
+}
+
+/// The open dialog: the picked folder, the profiles to choose from and what is typed.
+pub(super) struct Dialog {
+    folder: PathBuf,
+    choices: Vec<Choice>,
+    selected: String,
+    /// The name of a new profile while its field is shown.
+    naming: Option<LineInput>,
+    error: Option<SharedString>,
+    busy: Busy,
+}
+
+impl Dialog {
+    /// Reads the profiles for a room in `folder`. Runs off the UI thread.
+    pub(super) fn load(folder: PathBuf) -> Result<Self> {
+        let choices: Vec<Choice> = profile::list()?
+            .into_iter()
+            .map(|entry| {
+                let mut choice = Choice::new(entry.name, &entry.source, entry.description);
+                choice.error = entry.error;
+                choice
+            })
+            .collect();
+        // `standard` unless it is missing; then the profile a plain New room would use.
+        let selected = if choices.iter().any(|c| c.name == profile::STANDARD) {
+            profile::STANDARD.to_owned()
+        } else {
+            profile::default_name()?
+        };
+        Ok(Self {
+            folder,
+            choices,
+            selected,
+            naming: None,
+            error: None,
+            busy: Busy::No,
+        })
+    }
+
+    fn selectable(&self, name: &str) -> bool {
+        self.choices
+            .iter()
+            .any(|choice| choice.name == name && choice.error.is_none())
+    }
+
+    /// Moves the selection `by` rows over the profiles that can be used.
+    fn step(&mut self, by: isize) {
+        let usable: Vec<&Choice> = self.choices.iter().filter(|c| c.error.is_none()).collect();
+        let at = usable.iter().position(|c| c.name == self.selected);
+        let next = match at {
+            Some(at) => at
+                .saturating_add_signed(by)
+                .min(usable.len().saturating_sub(1)),
+            None => 0,
+        };
+        if let Some(choice) = usable.get(next) {
+            self.selected = choice.name.clone();
+        }
+    }
+}
+
+impl RoomiaApp {
+    /// Shows the dialog for a freshly picked folder and takes the keys.
+    pub(super) fn open_new_room_dialog(
+        &mut self,
+        dialog: Dialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_state.new_room = Some(dialog);
+        self.dropdown.close();
+        self.new_room_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Cancel: nothing is created. Ignored while something is being written.
+    fn cancel_new_room(&mut self, cx: &mut Context<Self>) {
+        if self
+            .sidebar_state
+            .new_room
+            .as_ref()
+            .is_some_and(|dialog| dialog.busy == Busy::No)
+        {
+            self.sidebar_state.new_room = None;
+            self.focus_pending = true;
+            cx.notify();
+        }
+    }
+
+    fn select_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.sidebar_state.new_room
+            && dialog.busy == Busy::No
+            && dialog.selectable(name)
+        {
+            dialog.selected = name.to_owned();
+            dialog.error = None;
+            cx.notify();
+        }
+    }
+
+    /// The Create profile button: shows the name field, or saves the name typed in it.
+    fn create_profile(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.sidebar_state.new_room else {
+            return;
+        };
+        if dialog.busy != Busy::No {
+            return;
+        }
+        let Some(input) = &dialog.naming else {
+            dialog.naming = Some(LineInput::default());
+            dialog.error = None;
+            cx.notify();
+            return;
+        };
+        let name = input.text();
+        if !profile::valid_name(&name) {
+            dialog.error = Some(
+                format!("Invalid profile name {name:?}: use lowercase letters, digits, - and _")
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        dialog.busy = Busy::Saving;
+        dialog.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    setup::check_new_name(&name)?;
+                    let (_, text) = profile::read(profile::STANDARD)?;
+                    let path = setup::save(&name, &text)?;
+                    Ok::<_, anyhow::Error>((name, path))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(dialog) = &mut app.sidebar_state.new_room {
+                    dialog.busy = Busy::No;
+                    match saved {
+                        Ok((name, path)) => {
+                            dialog.choices.push(Choice::new(
+                                name.clone(),
+                                &Source::File(path),
+                                None,
+                            ));
+                            dialog.selected = name;
+                            dialog.naming = None;
+                        }
+                        Err(error) => dialog.error = Some(format!("{error:#}").into()),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Create room: makes the room with the selected profile off the UI thread, then opens it.
+    /// A failure goes to the sidebar's error line like the other ways to add a room.
+    fn start_new_room(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.sidebar_state.new_room else {
+            return;
+        };
+        if dialog.busy != Busy::No || !dialog.selectable(&dialog.selected) {
+            return;
+        }
+        dialog.busy = Busy::Creating;
+        dialog.error = None;
+        let folder = dialog.folder.clone();
+        let profile_name = dialog.selected.clone();
+        self.sidebar_state.creation_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let made = cx
+                .background_executor()
+                .spawn(async move { new_room::create_room_with(&folder, &profile_name) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.sidebar_state.new_room = None;
+                match made {
+                    Ok(room) => app.select(room, cx),
+                    Err(error) => app.sidebar_state.creation_error = Some(error.to_string().into()),
+                }
+                app.focus_pending = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn new_room_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        cx.stop_propagation();
+        let Some(dialog) = &mut self.sidebar_state.new_room else {
+            return;
+        };
+        if dialog.busy != Busy::No {
+            return;
+        }
+        if let Some(input) = &mut dialog.naming {
+            let typed = line_input::typed(
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers.control,
+                keystroke.modifiers.platform,
+            );
+            match input.key(&keystroke.key, typed) {
+                Outcome::Edited => dialog.error = None,
+                Outcome::Submit => self.create_profile(cx),
+                // Escape drops the name; the dialog stays.
+                Outcome::Cancel => {
+                    dialog.naming = None;
+                    dialog.error = None;
+                }
+            }
+        } else {
+            match keystroke.key.as_str() {
+                "escape" => self.cancel_new_room(cx),
+                "enter" => self.start_new_room(cx),
+                "up" => dialog.step(-1),
+                "down" => dialog.step(1),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// The dialog, drawn over the window.
+    pub(super) fn new_room_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.sidebar_state.new_room.as_ref()?;
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let busy = dialog.busy != Busy::No;
+
+        let rows = dialog.choices.iter().map(|choice| {
+            let picked = choice.name == dialog.selected;
+            let usable = choice.error.is_none();
+            let name = choice.name.clone();
+            div()
+                .id(SharedString::from(format!(
+                    "new-room-profile-{}",
+                    choice.name
+                )))
+                .flex_none()
+                .flex()
+                .items_start()
+                .gap(px(s.pad_small))
+                .px(px(s.pad_small))
+                .py(px(s.small))
+                .rounded(px(theme.radii.button))
+                .border_1()
+                .border_color(if picked {
+                    hsla(c.accent)
+                } else {
+                    hsla(c.line_soft)
+                })
+                .when(picked, |el| el.bg(hsla(c.raised)))
+                .when(usable && !picked && !busy, |el| {
+                    el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
+                })
+                .child(
+                    div()
+                        .pt(px(s.tiny))
+                        .child(tint_dot(theme, c.accent, picked)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(s.pad_small))
+                                .child(
+                                    div()
+                                        .font(self.fonts.mono.clone())
+                                        .text_color(hsla(if usable { c.text } else { c.faint }))
+                                        .child(choice.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.faint))
+                                        .child(choice.source),
+                                ),
+                        )
+                        .children(choice.description.clone().map(|text| {
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(text)
+                        }))
+                        .children(choice.error.clone().map(|text| {
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.bad))
+                                .child(text)
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.select_profile(&name, cx)))
+        });
+
+        let naming = dialog.naming.as_ref().map(|input| {
+            let (before, after) = input.split();
+            let empty = before.is_empty() && after.is_empty();
+            div()
+                .h(px(s.button + s.small))
+                .px(px(s.pad_small))
+                .flex()
+                .items_center()
+                .gap(px(s.tiny))
+                .rounded(px(theme.radii.button))
+                .border_1()
+                .border_color(hsla(c.accent))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.text))
+                .child(before)
+                .child(div().w(px(1.)).h(px(s.text_small)).bg(hsla(c.accent_2)))
+                .child(after)
+                .when(empty, |el| {
+                    el.child(
+                        div()
+                            .text_color(hsla(c.faint))
+                            .child("Name for a copy of the standard profile"),
+                    )
+                })
+        });
+
+        let card = div()
+            .w(px(s.sidebar_width * 1.8))
+            .max_h_full()
+            .p(px(s.pad + s.small))
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.line))
+            .bg(hsla(c.card_base))
+            .when(super::motion::shadow(), |el| {
+                el.shadow(vec![
+                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
+                        .blur_radius(px(theme.card.shadow_blur)),
+                ])
+            })
+            .text_size(px(s.text_label))
+            .text_color(hsla(c.muted))
+            // A click on the card is not a click outside it.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(s.text_title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .child("New room"),
+            )
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font(self.fonts.mono.clone())
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.text))
+                    .child(dialog.folder.display().to_string()),
+            )
+            .child("Profile for the new room:")
+            .child(
+                div()
+                    .id("new-room-profiles")
+                    .flex()
+                    .flex_col()
+                    .gap(px(s.small))
+                    .max_h(px(s.sidebar_width))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .children(naming)
+            .when_some(dialog.error.clone(), |el, error| {
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.bad))
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .pt(px(s.small))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(
+                        button(theme, "new-room-create-profile", "Create profile", false)
+                            .when(busy, |el| el.cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.create_profile(cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button(theme, "new-room-cancel", "Cancel", false)
+                            .when(busy, |el| el.cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_new_room(cx))),
+                    )
+                    .child(
+                        button(
+                            theme,
+                            "new-room-create",
+                            if dialog.busy == Busy::Creating {
+                                "Creating..."
+                            } else {
+                                "Create room"
+                            },
+                            true,
+                        )
+                        .when(busy, |el| el.cursor_default())
+                        .on_click(cx.listener(|this, _, _, cx| this.start_new_room(cx))),
+                    ),
+            );
+        Some(
+            div()
+                .id("new-room-dialog")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(s.pad))
+                .bg(hsla(c.shadow))
+                .track_focus(&self.new_room_focus)
+                .on_key_down(
+                    cx.listener(|this, event: &KeyDownEvent, _, cx| this.new_room_key(event, cx)),
+                )
+                // A click outside the card means Cancel.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.cancel_new_room(cx)),
+                )
+                // Keep clicks and scrolls from reaching the window under the dialog.
+                .occlude()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}

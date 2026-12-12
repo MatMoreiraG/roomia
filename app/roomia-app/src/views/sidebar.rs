@@ -13,6 +13,7 @@ use std::{
 use super::{
     RoomiaApp,
     center::RoomPaneDrag,
+    new_room_dialog::Dialog,
     widgets::{Icon, card, card_head, hsla, icon, tip},
 };
 use crate::{
@@ -31,6 +32,14 @@ use gpui::{
     ease_in_out, prelude::*, px, uniform_list,
 };
 
+/// What the folder picker found.
+enum Picked {
+    /// An existing room to open.
+    Room(PathBuf),
+    /// A folder for a new room: the dialog asks for its profile.
+    Profile(Dialog),
+}
+
 /// What the folder picker is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pick {
@@ -46,7 +55,9 @@ pub(super) struct SidebarState {
     /// The folder picker is open or its room is being made, and for which button.
     picking: Option<Pick>,
     /// Why the last New room or Open room failed, shown under the header.
-    creation_error: Option<SharedString>,
+    pub(super) creation_error: Option<SharedString>,
+    /// The New room dialog, open after the folder is picked until a profile is chosen.
+    pub(super) new_room: Option<super::new_room_dialog::Dialog>,
     /// The rooms filter: `Some` while its input under the header is shown.
     filter: Option<LineInput>,
 }
@@ -111,7 +122,7 @@ impl RoomiaApp {
         })
     }
 
-    fn pick_room_folder(&mut self, pick: Pick, cx: &mut Context<Self>) {
+    fn pick_room_folder(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_state.picking.is_some() {
             return;
         }
@@ -124,39 +135,41 @@ impl RoomiaApp {
             multiple: false,
             prompt: Some("Select folder".into()),
         });
-        cx.spawn(async move |this, cx| {
-            let (room, error) = match picked.await {
+        cx.spawn_in(window, async move |this, cx| {
+            let made = match picked.await {
                 Ok(Ok(paths)) => match paths.and_then(|paths| paths.into_iter().next()) {
-                    Some(folder) => {
-                        let made = cx
-                            .background_executor()
+                    Some(folder) => Some(
+                        cx.background_executor()
                             .spawn(async move {
                                 match pick {
-                                    Pick::New => new_room::create_room(&folder),
-                                    Pick::Open => new_room::open_room(&folder),
+                                    // The profile is chosen next, in the dialog.
+                                    Pick::New => Dialog::load(folder)
+                                        .map(Picked::Profile)
+                                        .map_err(|error| format!("{error:#}")),
+                                    Pick::Open => new_room::open_room(&folder)
+                                        .map(Picked::Room)
+                                        .map_err(|error| error.to_string()),
                                 }
                             })
-                            .await;
-                        match made {
-                            Ok(room) => (Some(room), None),
-                            Err(error) => (None, Some(error.to_string())),
-                        }
-                    }
-                    None => (None, None),
+                            .await,
+                    ),
+                    None => None,
                 },
-                Ok(Err(error)) => (None, Some(error.to_string())),
-                Err(error) => (
-                    None,
-                    Some(format!("Folder picker closed unexpectedly ({error})")),
-                ),
+                Ok(Err(error)) => Some(Err(error.to_string())),
+                Err(error) => Some(Err(format!("Folder picker closed unexpectedly ({error})"))),
             };
-            // Either way the room is registered, which the regular registry poll picks up.
-            let _ = this.update(cx, |app, cx| {
+            // An opened room is registered, which the regular registry poll picks up.
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.sidebar_state.picking = None;
-                app.sidebar_state.creation_error = error.map(Into::into);
-                // An opened room is what the user asked to see; a new one is only listed.
-                if let (Pick::Open, Some(room)) = (pick, room) {
-                    app.select(room, cx);
+                app.sidebar_state.creation_error = None;
+                match made {
+                    Some(Ok(Picked::Room(room))) => app.select(room, cx),
+                    // A new room is made, and opened, once the dialog has its profile.
+                    Some(Ok(Picked::Profile(dialog))) => {
+                        app.open_new_room_dialog(dialog, window, cx)
+                    }
+                    Some(Err(error)) => app.sidebar_state.creation_error = Some(error.into()),
+                    None => {}
                 }
                 cx.notify();
             });
@@ -247,7 +260,9 @@ impl RoomiaApp {
                 // One folder at a time; the button that asked shows the work.
                 return button.cursor_default();
             }
-            button.on_click(cx.listener(move |this, _, _, cx| this.pick_room_folder(pick, cx)))
+            button.on_click(
+                cx.listener(move |this, _, window, cx| this.pick_room_folder(pick, window, cx)),
+            )
         };
         let new_room_button = picker(
             self.head_button(
