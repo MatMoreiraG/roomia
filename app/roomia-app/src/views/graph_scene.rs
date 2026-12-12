@@ -1,6 +1,6 @@
 //! The graph scene: what is on screen for a frame, built from the graph state and painted.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{cmp::Reverse, collections::BTreeMap, path::Path, time::Duration};
 
 use gpui::{
     Bounds, BoxShadow, ContentMask, Corners, FillOptions, FillRule, FontWeight, PathBuilder,
@@ -46,7 +46,7 @@ const LABEL_CHAR_WIDTH: f32 = 1.05;
 /// Start replacing the overview cables with single links before leaving the Map level.
 const EDGE_BUNDLE_FADE: f32 = 0.10;
 const EDGE_BUNDLE_ZOOM: f32 = MAP_ZOOM - EDGE_BUNDLE_FADE;
-const BUNDLE_MAX_LINKS: usize = 100;
+const BUNDLE_MAX_LINKS: usize = 20;
 /// How much of its colour an open region's ghost (a linked note of another region) and its
 /// links keep.
 pub(super) const GHOST_ALPHA: f32 = 0.3;
@@ -775,8 +775,15 @@ fn place_label(placed: &mut Vec<[f32; 4]>, label: &LabelDraw) -> bool {
     clear
 }
 
-/// Both ends are visible map dots, each with its region id.
-type MapLink = ((Vec2, u8), (Vec2, u8));
+#[derive(Clone, Copy)]
+struct MapDot {
+    node: usize,
+    region: u8,
+    at: Vec2,
+    in_view: bool,
+}
+
+type MapLink = [MapDot; 2];
 
 fn map_edges(
     links: impl Iterator<Item = MapLink>,
@@ -784,7 +791,7 @@ fn map_edges(
     hover: Option<u8>,
     limit: usize,
     muted: Color,
-    region: impl Fn(u8) -> (Vec2, Color),
+    region_color: impl Fn(u8) -> Color,
 ) -> (Vec<EdgeBatch>, Vec<CableDraw>) {
     let mut edges = Vec::new();
     let mut cables = Vec::new();
@@ -794,38 +801,48 @@ fn map_edges(
     let single_alpha = ((zoom - EDGE_BUNDLE_ZOOM) / (MAP_ZOOM - EDGE_BUNDLE_ZOOM)).clamp(0.0, 1.0);
     let bundle_alpha = 1.0 - single_alpha;
     let mut singles = Vec::new();
-    let mut pairs: BTreeMap<(u8, u8), Vec<[Vec2; 2]>> = BTreeMap::new();
-    for ((a, ra), (b, rb)) in links {
-        if bundle_alpha > 0.0 && ra != rb {
-            let (pair, ends) = if ra < rb {
-                ((ra, rb), [a, b])
-            } else {
-                ((rb, ra), [b, a])
-            };
-            pairs.entry(pair).or_default().push(ends);
+    let mut single_count = 0;
+    let mut pairs: BTreeMap<(u8, u8), Vec<MapLink>> = BTreeMap::new();
+    for [a, b] in links {
+        if bundle_alpha > 0.0 && a.region != b.region {
+            let [start, end] = if a.region < b.region { [a, b] } else { [b, a] };
+            pairs
+                .entry((start.region, end.region))
+                .or_default()
+                .push([start, end]);
         }
-        if single_alpha > 0.0 && singles.len() < limit {
-            singles.push(((a, ra), (b, rb)));
+        if single_alpha > 0.0 {
+            single_count += 1;
+            if a.in_view && b.in_view && singles.len() < limit {
+                singles.push([a, b]);
+            }
             if bundle_alpha == 0.0 && singles.len() == limit {
                 break;
             }
         }
     }
 
-    // Reserve the trunks before spending any of the budget on individual links or their fans.
-    let trunk_count = pairs
-        .values()
-        .map(|links| links.len().div_ceil(BUNDLE_MAX_LINKS))
-        .sum::<usize>()
-        .min(limit);
-    singles.truncate(limit - trunk_count);
-    let mut fan_budget = limit - trunk_count - singles.len();
-    for ((a, ra), (b, rb)) in singles {
+    let mut groups = Vec::new();
+    for (&pair, links) in &mut pairs {
+        links.sort_unstable_by_key(|link| link.map(|end| end.node));
+        groups.extend(links.chunks(BUNDLE_MAX_LINKS).map(|group| (pair, group)));
+    }
+    // Keep the largest trunks first. The stable sort breaks ties by region pair, then by
+    // the notes in each chunk. Panning and simulation affect neither key.
+    groups.sort_by_key(|(_, group)| Reverse(group.len()));
+    groups.truncate(limit);
+
+    // Reserve singles during the cross-fade using the full link count so their appearing
+    // at the viewport edge cannot evict a fan.
+    let single_budget = single_count.min(limit - groups.len());
+    let mut fan_budget = limit - groups.len() - single_budget;
+    for [a, b] in singles.into_iter().take(single_budget) {
+        let (ra, rb) = (a.region, b.region);
         let touches_hover = hover.is_some_and(|h| h == ra || h == rb);
         let (color, alpha) = match (ra == rb, touches_hover, hover.is_some()) {
-            (true, true, _) => (region(ra).1, 0.42),
-            (true, false, true) => (region(ra).1, 0.06),
-            (true, false, false) => (region(ra).1, 0.22),
+            (true, true, _) => (region_color(ra), 0.42),
+            (true, false, true) => (region_color(ra), 0.06),
+            (true, false, false) => (region_color(ra), 0.22),
             (false, true, _) => (muted, 0.28),
             (false, false, true) => (muted, 0.03),
             (false, false, false) => (muted, 0.11),
@@ -834,99 +851,61 @@ fn map_edges(
             &mut edges,
             color.alpha(alpha * single_alpha),
             EdgeShape {
-                from: a,
-                to: b,
+                from: a.at,
+                to: b.at,
                 start_width: 0.75,
                 end_width: 0.75,
                 bow: 0.0,
             },
         );
     }
-    for ((ra, rb), mut links) in pairs {
-        if cables.len() == trunk_count {
-            break;
-        }
-        let (a, ca) = region(ra);
-        let (b, cb) = region(rb);
-        sort_bundle_links(&mut links, a, b);
-        let mut color = blend_region_colors(hsla(ca), hsla(cb));
+    for ((ra, rb), group) in groups {
+        let mut color = blend_region_colors(hsla(region_color(ra)), hsla(region_color(rb)));
         let alpha = match hover {
             Some(h) if h == ra || h == rb => 0.88,
             Some(_) => 0.35,
             None => 0.66,
         };
         color.a = alpha * bundle_alpha;
-        for group in links
-            .chunks(BUNDLE_MAX_LINKS)
-            .take(trunk_count - cables.len())
-        {
-            let mut from = [0.0; 2];
-            let mut to = [0.0; 2];
-            for [a, b] in group {
-                for axis in 0..2 {
-                    from[axis] += a[axis];
-                    to[axis] += b[axis];
-                }
+        let mut from = [0.0; 2];
+        let mut to = [0.0; 2];
+        for [a, b] in group {
+            for axis in 0..2 {
+                from[axis] += a.at[axis];
+                to[axis] += b.at[axis];
             }
-            let count = group.len() as f32;
-            from = from.map(|sum| sum / count);
-            to = to.map(|sum| sum / count);
-            let tie = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
-            let mut fan = Vec::new();
-            let strands = 2 * group.len();
-            if strands <= fan_budget {
-                fan_budget -= strands;
-                fan.reserve(strands);
-                for &[a, b] in group {
-                    for (from, to) in [(a, from), (to, b)] {
-                        fan.push(EdgeShape {
-                            from,
-                            to,
-                            start_width: 0.55,
-                            end_width: 0.55,
-                            bow: 0.0,
-                        });
-                    }
-                }
-            }
-            cables.push(CableDraw {
-                from,
-                to,
-                tie,
-                links: group.len(),
-                color,
-                fan,
-            });
         }
+        let count = group.len() as f32;
+        from = from.map(|sum| sum / count);
+        to = to.map(|sum| sum / count);
+        let tie = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
+        let mut fan = Vec::new();
+        let strands = 2 * group.len();
+        if strands <= fan_budget {
+            fan_budget -= strands;
+            fan.reserve(strands);
+            for [a, b] in group {
+                for (from, to) in [(a.at, from), (to, b.at)] {
+                    fan.push(EdgeShape {
+                        from,
+                        to,
+                        start_width: 0.55,
+                        end_width: 0.55,
+                        bow: 0.0,
+                    });
+                }
+            }
+        }
+        cables.push(CableDraw {
+            from,
+            to,
+            tie,
+            links: group.len(),
+            color,
+            fan,
+        });
     }
     (edges, cables)
-}
-
-fn sort_bundle_links(links: &mut [[Vec2; 2]], a: Vec2, b: Vec2) {
-    let axis = [b[0] - a[0], b[1] - a[1]];
-    let length = axis[0].hypot(axis[1]);
-    let across = if length > 0.0 {
-        [-axis[1] / length, axis[0] / length]
-    } else {
-        [0.0, 1.0]
-    };
-    let project =
-        |p: Vec2, center: Vec2| (p[0] - center[0]) * across[0] + (p[1] - center[1]) * across[1];
-    // Sort across the direction of the cable, grouping nearby starts into strips so the
-    // finish position can bring nearby finishes together within each strip.
-    let order = |ends: &[Vec2; 2]| {
-        let start = project(ends[0], a);
-        let finish = project(ends[1], b);
-        ((start / 16.0).floor(), finish, start)
-    };
-    links.sort_unstable_by(|a, b| {
-        let (band_a, finish_a, start_a) = order(a);
-        let (band_b, finish_b, start_b) = order(b);
-        band_a
-            .total_cmp(&band_b)
-            .then(finish_a.total_cmp(&finish_b))
-            .then(start_a.total_cmp(&start_b))
-    });
 }
 
 fn blend_region_colors(a: gpui::Hsla, b: gpui::Hsla) -> gpui::Hsla {
@@ -1011,12 +990,14 @@ pub(super) fn build_map_scene(
             .max()
             .unwrap_or(0)
     };
-    let mut dot_pos: Vec<Option<(Vec2, u8)>> = vec![None; max_node];
+    let mut dot_pos = vec![None; max_node];
+    let bundle_links = zoom < MAP_ZOOM && !dot_pos.is_empty();
     for (id, notes) in level.regions.iter().enumerate() {
         let Some(region) = map.regions.get(id) else {
             continue;
         };
-        if notes.dots.is_empty() || !box_shown(region.bbox) {
+        let region_shown = box_shown(region.bbox);
+        if notes.dots.is_empty() || (!region_shown && !bundle_links) {
             continue;
         }
         let color = c.folder_color(&region.name);
@@ -1028,11 +1009,19 @@ pub(super) fn build_map_scene(
                 world_radius(dot.score),
                 zoom * view.lens.scale(size, unlensed),
             );
-            if !inside(at, r + 2.0) {
-                continue;
-            }
+            let in_view = region_shown && inside(at, r + 2.0);
+            // Bundle the prepared dots even off screen. The content mask clips the finished
+            // path, so a crossing survives when either end leaves.
             if let Some(slot) = dot_pos.get_mut(dot.node) {
-                *slot = Some((at, id as u8));
+                *slot = Some(MapDot {
+                    node: dot.node,
+                    region: id as u8,
+                    at,
+                    in_view,
+                });
+            }
+            if !in_view {
+                continue;
             }
             let mut fill = color;
             if dot.faded {
@@ -1058,19 +1047,16 @@ pub(super) fn build_map_scene(
     let links = view
         .edges
         .iter()
-        .filter_map(|&(from, to)| Some(((*dot_pos.get(from)?)?, (*dot_pos.get(to)?)?)));
+        .filter_map(|&(from, to)| Some([(*dot_pos.get(from)?)?, (*dot_pos.get(to)?)?]));
     let (edges, cables) = map_edges(
         links,
         zoom,
         hover,
         budget.edge_limit.min(budget.point_edges),
         c.muted,
-        |id| {
-            let region = &map.regions[id as usize];
-            (screen(region.core), c.folder_color(&region.name))
-        },
+        |id| c.folder_color(&map.regions[id as usize].name),
     );
-    dots.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    dots.sort_by_key(|(rank, _)| Reverse(*rank));
     // A crowded map (many regions at a high density) bins its dots per screen cell as the
     // Region level's point mode does: one plain point per cell, the cell's best note.
     if dots.len() > budget.point_limit.min(budget.max_nodes) {
@@ -1349,23 +1335,6 @@ pub(super) fn paint_scene(
             if let Some(path) = cable_path(cable, origin) {
                 window.paint_path(path, cable.color);
             }
-        }
-        for cable in &scene.cables {
-            let radius = cable.width() * 0.5 + 1.8;
-            let mut fill_color = cable.color;
-            fill_color.a = 0.0;
-            let mut ring = cable.color;
-            ring.l = if ring.l > 0.65 {
-                ring.l - 0.3
-            } else {
-                ring.l + 0.3
-            };
-            window.paint_quad(
-                fill(disc(origin, cable.tie, radius), fill_color)
-                    .corner_radii(px(radius))
-                    .border_widths(px(1.25))
-                    .border_color(ring),
-            );
         }
         for node in &scene.nodes {
             let area = disc(origin, node.at, node.radius);
@@ -2200,24 +2169,32 @@ mod tests {
         assert!((MAP_ZOOM - (LABEL_ZOOM - 0.1 - LABEL_FADE)).abs() < 1e-6);
     }
 
+    fn map_link_end(node: usize, region: u8, at: Vec2) -> MapDot {
+        MapDot {
+            node,
+            region,
+            at,
+            in_view: true,
+        }
+    }
+
     #[test]
-    fn map_links_form_cables_of_at_most_a_hundred_and_fade_to_single_edges() {
+    fn map_links_form_cables_of_at_most_twenty_and_fade_to_single_edges() {
         let theme = crate::theme::Theme::default();
         let colors = &theme.colors;
-        let region = |id| {
-            let (x, name) = if id == 0 {
-                (25.0, "files")
-            } else {
-                (225.0, "decisions")
-            };
-            ([x, 0.0], colors.folder_color(name))
-        };
+        let region = |id| colors.folder_color(["notes", "files", "decisions"][id as usize]);
         let links = || {
-            (0..250).rev().map(|row| {
-                let from = ([25.0, row as f32], 0);
-                let to = ([225.0, row as f32 + 10.0], 1);
-                if row % 2 == 0 { (from, to) } else { (to, from) }
-            })
+            (0..250)
+                .rev()
+                .map(|row| {
+                    let from = map_link_end(row, 1, [25.0, row as f32]);
+                    let to = map_link_end(row + 250, 2, [225.0, row as f32 + 10.0]);
+                    if row % 2 == 0 { [from, to] } else { [to, from] }
+                })
+                .chain([[
+                    map_link_end(0, 1, [25.0, 0.0]),
+                    map_link_end(10, 1, [25.0, 10.0]),
+                ]])
         };
         let count_edges =
             |edges: &[EdgeBatch]| edges.iter().map(|batch| batch.edges.len()).sum::<usize>();
@@ -2232,32 +2209,115 @@ mod tests {
         assert!(edges.is_empty());
         assert_eq!(
             cables.iter().map(|cable| cable.links).collect::<Vec<_>>(),
-            [100, 100, 50]
+            [20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 10]
         );
-        assert_eq!(cables[0].from, [25.0, 49.5]);
-        assert_eq!(cables[0].to, [225.0, 59.5]);
-        assert_eq!(cables[0].tie, [125.0, 54.5]);
-        assert_eq!(cables[0].fan.len(), 200);
-        assert!(cables[0].width() > cables[2].width());
+        assert_eq!(cables[0].from, [25.0, 9.5]);
+        assert_eq!(cables[0].to, [225.0, 19.5]);
+        assert_eq!(cables[0].tie, [125.0, 14.5]);
+        assert_eq!(cables[0].fan.len(), 40);
+        assert!(cables[0].width() > cables[12].width());
         assert!(cables[0].color.a >= 0.35 && cables[0].color.s > 0.0);
         assert!(cable_path(&cables[0], Point::default()).is_some());
 
         let zoom = (EDGE_BUNDLE_ZOOM + MAP_ZOOM) * 0.5;
         let (edges, fading) = map_edges(links(), zoom, None, 1_000, colors.muted, region);
-        assert_eq!(count_edges(&edges), 250);
-        assert_eq!(fading.len(), 3);
+        assert_eq!(count_edges(&edges), 251);
+        assert_eq!(fading.len(), 13);
         assert!((fading[0].color.a * 2.0 - cables[0].color.a).abs() < 1e-5);
 
         let (edges, cables) = map_edges(links(), MAP_ZOOM, None, 1_000, colors.muted, region);
-        assert_eq!(count_edges(&edges), 250);
+        assert_eq!(count_edges(&edges), 251);
         assert!(cables.is_empty());
 
-        let links = links().chain([(([25.0, 0.0], 0), ([25.0, 10.0], 0))]);
+        let links = links().chain([[
+            map_link_end(500, 0, [5.0, 0.0]),
+            map_link_end(0, 1, [25.0, 0.0]),
+        ]]);
         let (edges, cables) =
             map_edges(links, EDGE_BUNDLE_ZOOM * 0.8, None, 3, colors.muted, region);
         assert!(edges.is_empty());
         assert_eq!(cables.len(), 3);
-        assert!(cables.iter().all(|cable| cable.fan.is_empty()));
+        for (index, cable) in cables.iter().enumerate() {
+            assert_eq!(cable.links, 20);
+            assert_eq!(cable.from, [25.0, 9.5 + 20.0 * index as f32]);
+            assert!(cable.fan.is_empty());
+        }
+    }
+
+    #[test]
+    fn moving_map_dots_preserves_members_of_each_cable() {
+        let theme = crate::theme::Theme::default();
+        let colors = &theme.colors;
+        let cables = |offset: f32| {
+            let links = (0..41).rev().map(|node| {
+                // Move neighbours on either side of a chunk boundary past each other.
+                let y = node as f32 + if node % 2 == 0 { -offset } else { offset };
+                [
+                    map_link_end(node, 0, [node as f32, y]),
+                    map_link_end(node + 41, 1, [(node + 41) as f32, y]),
+                ]
+            });
+            map_edges(links, EDGE_BUNDLE_ZOOM, None, 100, colors.muted, |_| {
+                colors.muted
+            })
+            .1
+        };
+        let members = |cables: &[CableDraw]| {
+            cables
+                .iter()
+                .map(|cable| {
+                    cable
+                        .fan
+                        .chunks_exact(2)
+                        .map(|strands| [strands[0].from[0] as usize, strands[1].to[0] as usize])
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = cables(0.0);
+        let after = cables(0.75);
+        assert_eq!(members(&before)[0].len(), 20);
+        assert_eq!(members(&before), members(&after));
+        assert_ne!(before[2].from, after[2].from);
+    }
+
+    #[test]
+    fn a_map_cable_crossing_the_view_survives_panning_its_end_off_screen() {
+        let theme = crate::theme::Theme::default();
+        let notes = map_notes(300, &MAP_FOLDERS);
+        let level = map_level_of(&notes);
+        let mut dots = level.regions.iter().filter_map(|r| r.dots.first());
+        let from = dots.next().unwrap().node;
+        let to = dots.next().unwrap().node;
+        let edges = [(from, to)];
+        let mut view = map_view(&level, 1.0);
+        let [width, height] = view.camera.viewport;
+        view.camera.zoom = view.camera.zoom.min(EDGE_BUNDLE_ZOOM);
+        let mut positions = vec![[0.0; 2]; notes.len()];
+        positions[from] = view.camera.to_world([12.0, height * 0.5]);
+        positions[to] = view.camera.to_world([width * 0.75, height * 0.5]);
+        view.positions = &positions;
+        view.edges = &edges;
+        let budget = budget(Density::High);
+
+        let before = build_map_scene(&level, &view, None, &theme, &budget);
+        view.camera.pan_by([-48.0, 0.0]);
+        let after = build_map_scene(&level, &view, None, &theme, &budget);
+        assert_eq!(before.cables.len(), 1);
+        assert_eq!(after.cables.len(), 1);
+        assert!(before.cables[0].from[0] > 0.0);
+        assert!(after.cables[0].from[0] < 0.0 && after.cables[0].to[0] > 0.0);
+        assert_eq!(before.cables[0].color, after.cables[0].color);
+        let path = cable_path(&after.cables[0], Point::default()).unwrap();
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: Point::default(),
+                size: size(px(width), px(height)),
+            },
+        };
+        assert!(
+            gpui::PaintedPath::new(path, 1.0, mask, after.cables[0].color.into()).tile_count() > 0
+        );
     }
 
     #[test]
