@@ -1,13 +1,12 @@
 //! Rust guest bindings for the Roomia plugin API.
 //!
 //! Implement [`Guest`] and call [`export!`] with the implementing type to
-//! expose the plugin's entry points. Host calls are available on `wasm32`.
+//! expose the plugin's entry points. The host API can be compiled on native
+//! targets, where calling a host function panics.
 
-#[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
 pub mod abi;
 
-#[cfg(target_arch = "wasm32")]
 pub use abi::{host, settings, timer};
 
 pub mod types {
@@ -64,6 +63,9 @@ pub trait Guest {
 #[macro_export]
 macro_rules! export {
     ($guest:ty) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        const _: fn() -> Result<(), String> = <$guest as $crate::Guest>::init;
+
         #[cfg(target_arch = "wasm32")]
         const _: () = {
             #[used]
