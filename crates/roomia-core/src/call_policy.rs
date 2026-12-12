@@ -496,8 +496,8 @@ pub struct CheckPolicy {
     pub max_resumes: usize,
     /// Stop when a fix round leaves exactly the same failures.
     pub stop_without_progress: bool,
-    /// Count fix rounds against the job's token budget (median job tokens of the agent times
-    /// its learned overrun factor).
+    /// Limit the fix rounds to their own token allowance (`check::fix_allowance`: the larger of
+    /// 300k and half the first run's tokens); the first run is never counted against it.
     pub token_budget: bool,
     /// Lines kept per failure in the digest sent to the agent and the leader.
     pub error_lines: usize,

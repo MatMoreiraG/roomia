@@ -481,9 +481,17 @@ failures in a row give a digest: per failing command its line, then per failure 
 Roomia then resumes the agent's session (the adapter's own `session.resume`, as `continue`
 does) with the digest; each fix round is audited, logged in `costs.log` with the note `check
 fix round` and sealed. Limits: `max_resumes` (default 2), `stop_without_progress` (an identical
-digest after a round), `token_budget` (input plus output tokens of the job against the median
-job tokens of the agent, else the room, times the learned overrun factor from
-`estimates.json`; no history means no budget). Agents that cannot resume headless (local),
+digest after a round), `token_budget` (the fix rounds' own allowance, `check::fix_allowance`:
+the input plus output tokens of all fix rounds of one check stay under the larger of
+`FIX_ALLOWANCE_FLOOR` (300k) and the first run's tokens / `FIX_ALLOWANCE_DIVISOR` (2); a round
+that starts finishes, and the next starts only while the rounds so far are under it; `false`
+means no token limit). The first run never counts against it: the old whole-job budget (median
+job tokens times the overrun factor) refused the first round to every job big enough to need
+one (4kgbb, thpew, rvkwr, 80j9c), and there is no whole-job ceiling any more, since the first
+run's tokens are already spent when the gate starts. The stop reason names the limit that
+stopped (`max_resumes`, `stop_without_progress`, fix allowance). In the `check` record,
+`tokens` is still the whole job, the new `fix_tokens` the rounds alone, and `budget` is now the
+fix allowance, not a whole-job budget. Agents that cannot resume headless (local),
 roles without `session_continue`, or a missing session id are blocked on the first real
 failure. A stop ends the job `blocked` with `check` in its result and the digest in its error;
 the checkout stays and `roomia merge retry ID` still lands it through the queue, which tests it.
@@ -491,7 +499,7 @@ On a pass, the queue skips its tests when the candidate is a fast-forward to the
 (`PendingMerge::checked`); a merge commit is tested as before. `roomia check [--dir DIR]
 [--base REV]` runs the plan for the paths changed in DIR (default the workspace) and exits 0
 passed, 1 failed, 2 did not run. Left open: fix rounds run without the quota share watch of the
-first round (they are bounded by `max_resumes`, the budget and the role token cap), shared
+first round (they are bounded by `max_resumes`, the fix allowance and the role token cap), shared
 checkout jobs (`worktrees = false`) are not gated, and nothing reports progress while the check
 runs.
 

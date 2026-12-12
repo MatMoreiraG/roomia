@@ -67,7 +67,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # enabled = false
 # max_resumes = 2  # fix rounds: the agent's session resumed with the failure digest
 # stop_without_progress = true  # stop when a fix round leaves the same failures
-# token_budget = true  # fix rounds stop at median job tokens times the overrun factor
+# token_budget = true  # fix rounds stop once they spend max(300k, first run / 2) tokens
 # error_lines = 3  # lines kept per failure in the digest
 # [calls]
 # mode = "sync"
