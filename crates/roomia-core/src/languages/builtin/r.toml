@@ -1,0 +1,24 @@
+# R. Covers .r (extensions are compared in lowercase, so .R and .r both match). source("a.R")
+# is followed; library(pkg) and require(pkg) list packages that stay unresolved.
+# R Markdown (.rmd) is left out.
+
+name = "R"
+module_label = "package"
+extensions = ["r"]
+ignore_dirs = ["renv"]
+entry_points = ["DESCRIPTION"]
+module_roots = ["R", "."]
+import_patterns = [
+  '''\bsource\(\s*['"](?<path>[^'"]+)['"]''',
+  '''^\s*(?:library|require|requireNamespace)\(\s*['"]?(?<path>[A-Za-z][\w.]*)['"]?''',
+]
+doc_comments = ["#'", "#"]
+outline_patterns = [
+  # name <- function(...)  /  name = function(...)
+  '''^(?<name>[A-Za-z.][\w.]*)\s*(?:<-|=)\s*(?<kind>function)\b''',
+  '''^`(?<name>[^`]+)`\s*(?:<-|=)\s*(?<kind>function)\b''',
+  # setClass("Name", ...); setRefClass("Name", ...)
+  '''^(?:[A-Za-z.][\w.]*\s*(?:<-|=)\s*)?set(?:Ref)?(?<kind>Class)\(\s*['"](?<name>[^'"]+)['"]''',
+]
+test_markers = ["testthat"]
+test_command = 'Rscript -e "testthat::test_local()"'

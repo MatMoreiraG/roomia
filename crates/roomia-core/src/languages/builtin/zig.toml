@@ -1,0 +1,26 @@
+# Zig. Top-level functions, `const X = struct/enum/union` types, other const/var, and test
+# blocks. `pub` items go to Defines; private items and tests are outline only.
+# `@import("std")` and other non-file imports stay unresolved.
+
+name = "Zig"
+module_label = "package"
+extensions = ["zig"]
+ignore_dirs = [".zig-cache", "zig-cache", "zig-out"]
+entry_points = ["build.zig", "build.zig.zon"]
+module_roots = ["src"]
+import_patterns = [
+  '''@import\(\s*"(?<path>[^"]+)"\s*\)''',
+]
+doc_comments = ["//!", "///"]
+outline_patterns = [
+  # test "name" { ... }  (outline only)
+  '''^(?<vis>)(?<kind>test)\s+"(?<name>[^"]+)"''',
+  # pub fn / fn / export fn / inline fn / extern "c" fn
+  '''^(?<vis>pub\s+)?(?:export\s+|inline\s+|noinline\s+|extern\s+(?:"[^"]*"\s+)?)?(?<kind>fn)\s+(?<name>[A-Za-z_]\w*)''',
+  # const Foo = struct {  /  packed struct / enum / union
+  '''^(?<vis>pub\s+)?const\s+(?<name>[A-Za-z_]\w*)\s*=\s*(?:packed\s+|extern\s+)?(?<kind>struct|enum|union)\b''',
+  # const x = ...;  var y: T = ...;
+  '''^(?<vis>pub\s+)?(?<kind>const|var)\s+(?<name>[A-Za-z_]\w*)''',
+]
+test_markers = ["build.zig"]
+test_command = "zig build test"

@@ -1,0 +1,21 @@
+# Lua. require "a.b" resolves a/b.lua (dots become slashes) under the package root, src/ or lua/.
+# Covers .lua only; rockspec files are left out. No test_command: busted/luaunit setups vary.
+
+name = "Lua"
+module_label = "rock"
+extensions = ["lua"]
+ignore_dirs = ["lua_modules", ".luarocks"]
+module_roots = ["src", "lua", "."]
+import_patterns = [
+  # local x = require("a.b"); require 'a.b'; require"a.b"
+  '''\brequire\s*\(?\s*['"](?<path>[^'"]+)['"]''',
+  # dofile("a.lua"); loadfile("a.lua")
+  '''\b(?:dofile|loadfile)\s*\(\s*['"](?<path>[^'"]+)['"]''',
+]
+doc_comments = ["--[[ ]]", "--"]
+outline_patterns = [
+  # local function f; function M.f; function M:f
+  '''^\s*(?:local\s+)?(?<kind>function)\s+(?<name>[A-Za-z_][\w.:]*)''',
+  # M.f = function(...)
+  '''^\s*(?:local\s+)?(?<name>[A-Za-z_][\w.]*)\s*=\s*(?<kind>function)\s*\(''',
+]

@@ -1,0 +1,20 @@
+# Java.
+
+name = "Java"
+module_label = "module"
+extensions = ["java"]
+ignore_dirs = []
+entry_points = ["pom.xml", "build.gradle", "build.gradle.kts"]
+module_roots = ["src/main/java", "src/test/java", "src"]
+import_patterns = [
+  # import a.b.C; import static a.b.C.m; import a.b.*;
+  '''^\s*import\s+(?:static\s+)?(?<path>[\w.]*\w)''',
+]
+doc_comments = ["/** */"]
+# Top-level types only. `public` ones go to Defines.
+outline_patterns = [
+  '''^(?<vis>public\s+)?(?:(?:abstract|final|sealed|non-sealed|static|strictfp)\s+)*(?<kind>class|interface|enum|record)\s+(?<name>[A-Za-z_]\w*)''',
+  '''^(?<vis>public\s+)?(?:(?:abstract|sealed|strictfp)\s+)*@(?<kind>interface)\s+(?<name>[A-Za-z_]\w*)''',
+]
+test_markers = ["pom.xml"]
+test_command = "mvn test"

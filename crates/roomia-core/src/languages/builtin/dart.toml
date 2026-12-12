@@ -1,0 +1,29 @@
+# Dart. Top-level declarations only. Names starting with `_` are private (outline only);
+# the others go to Defines.
+#
+# `package:` imports: the `package:name/` prefix is dropped from the path so imports inside
+# the project resolve under `lib`. This cannot tell the project's own package from another
+# one, so `package:other/util.dart` may link to a local `lib/util.dart` if one exists.
+# Functions without a return type or with a signature split over lines are not found.
+
+name = "Dart"
+module_label = "package"
+extensions = ["dart"]
+ignore_dirs = [".dart_tool"]
+entry_points = ["pubspec.yaml"]
+module_roots = ["lib"]
+import_patterns = [
+  # import 'a.dart'; export 'a.dart'; part 'a.g.dart'; import 'package:x/a.dart' as a;
+  '''^\s*(?:import|export|part)\s+['"](?:package:[\w.]+/)?(?<path>[^'"]+)['"]''',
+]
+doc_comments = ["///", "/** */"]
+outline_patterns = [
+  # private (underscore) declarations: outline only
+  '''^(?<vis>)(?:(?:abstract|base|final|sealed|interface|mixin)\s+)*(?<kind>class|enum|mixin|extension|typedef)\s+(?<name>_\w*)''',
+  '''^(?<vis>)(?:[A-Za-z_][\w<>,?.\[\]]*\s+)+(?<name>_\w*)\s*(?<kind>\()(?:.*[^;\s])?\s*$''',
+  # public declarations
+  '''^(?:(?:abstract|base|final|sealed|interface|mixin)\s+)*(?<kind>class|enum|mixin|extension|typedef)\s+(?<name>[A-Za-z]\w*)''',
+  '''^(?:[A-Za-z_][\w<>,?.\[\]]*\s+)+(?<name>[A-Za-z]\w*)\s*(?<kind>\()(?:.*[^;\s])?\s*$''',
+]
+test_markers = ["pubspec.yaml"]
+test_command = "dart test"

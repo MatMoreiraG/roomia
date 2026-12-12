@@ -1,0 +1,25 @@
+# C#. Namespaces, types and records are in the outline; members are not. Types marked
+# `public` or `internal` go to Defines.
+#
+# Left out on purpose: entry_points cannot use globs, so *.csproj and *.sln are not package
+# roots (they are test markers); `bin` is not in ignore_dirs because it is often a real folder.
+
+name = "C#"
+module_label = "project"
+extensions = ["cs"]
+ignore_dirs = ["obj", ".vs", "TestResults"]
+entry_points = ["global.json", "Directory.Build.props"]
+module_roots = ["."]
+import_patterns = [
+  # using System.Text;  global using Foo.Bar;  using static System.Math;
+  '''^\s*(?:global\s+)?using\s+(?:static\s+)?(?<path>[A-Za-z_][\w.]*)\s*;''',
+  # using Alias = Foo.Bar;
+  '''^\s*(?:global\s+)?using\s+\w+\s*=\s*(?<path>[A-Za-z_][\w.]*)\s*;''',
+]
+doc_comments = ["///"]
+outline_patterns = [
+  '''^\s*(?<kind>namespace)\s+(?<name>[A-Za-z_][\w.]*)''',
+  '''^\s*(?:(?<vis>public|internal)\s+|(?:private|protected)\s+)?(?:(?:static|abstract|sealed|partial|unsafe|readonly|new|file|ref)\s+)*(?<kind>class|struct|interface|enum|record)\s+(?:class\s+|struct\s+)?(?<name>[A-Za-z_]\w*)''',
+]
+test_markers = ["*.csproj", "*.sln", "*.slnx"]
+test_command = "dotnet test"

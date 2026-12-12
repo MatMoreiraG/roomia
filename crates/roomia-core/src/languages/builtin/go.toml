@@ -1,0 +1,25 @@
+# Go.
+
+name = "Go"
+module_label = "module"
+extensions = ["go"]
+ignore_dirs = ["vendor"]
+entry_points = ["go.mod"]
+module_roots = ["."]
+import_patterns = [
+  # import "fmt"; import alias "a/b"; import . "a/b"; import _ "a/b"
+  '''^\s*import\s+(?:[\w.]+\s+)?"(?<path>[^"]+)"''',
+  # a line inside import ( ... ): "a/b" or alias "a/b"
+  '''^\s+(?:[\w.]+\s+)?"(?<path>[^"]+)"\s*(?://.*)?$''',
+]
+doc_comments = ["//", "/* */"]
+outline_patterns = [
+  # methods: func (r *T) Name(
+  '''^(?<kind>func)\s+\([^)]*\)\s*(?<name>\w+)''',
+  '''^(?<kind>func)\s+(?<name>\w+)''',
+  '''^type\s+(?<name>\w+)(?:\[[^\]]*\])?\s+(?<kind>struct|interface)\b''',
+  '''^(?<kind>type)\s+(?<name>\w+)''',
+  '''^(?<kind>const|var)\s+(?<name>\w+)''',
+]
+test_markers = ["go.mod"]
+test_command = "go test ./..."

@@ -1,0 +1,25 @@
+# OCaml. Covers .ml and .mli. open/include/module X = Y name modules, while dune file names are
+# lowercase, so most of these stay listed without a target. Only top-level (column 0)
+# definitions are in the outline.
+
+name = "OCaml"
+module_label = "library"
+extensions = ["ml", "mli"]
+ignore_dirs = ["_build", "_opam"]
+entry_points = ["dune-project"]
+module_roots = ["src", "lib", "bin", "."]
+import_patterns = [
+  '''^\s*(?:open!?|include)\s+(?<path>[A-Z][\w.']*)''',
+  '''^\s*module\s+[A-Z]\w*\s*=\s*(?<path>[A-Z][\w.']*)\s*$''',
+]
+doc_comments = ["(** *)"]
+outline_patterns = [
+  '''^(?<kind>let)\s+(?:rec\s+)?(?<name>[a-z_][\w']*)''',
+  '''^(?<kind>val)\s+(?<name>[a-z_][\w']*)''',
+  '''^(?<kind>type)\s+(?:nonrec\s+)?(?:'\w+\s+|\([^)]*\)\s+)?(?<name>[a-z_][\w']*)''',
+  '''^(?<kind>module)\s+(?:type\s+)?(?<name>[A-Z][\w']*)''',
+  '''^(?<kind>exception)\s+(?<name>[A-Z][\w']*)''',
+  '''^(?<kind>external)\s+(?<name>[a-z_][\w']*)''',
+]
+test_markers = ["dune-project"]
+test_command = "dune test"

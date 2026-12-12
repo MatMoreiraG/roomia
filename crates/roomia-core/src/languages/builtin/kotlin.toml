@@ -1,0 +1,21 @@
+# Kotlin.
+
+name = "Kotlin"
+module_label = "module"
+extensions = ["kt", "kts"]
+ignore_dirs = []
+entry_points = ["build.gradle.kts", "build.gradle", "pom.xml"]
+module_roots = ["src/main/kotlin", "src/main/java", "src/test/kotlin", "src"]
+import_patterns = [
+  # import a.b.C; import a.b.C as D; import a.b.*
+  '''^\s*import\s+(?<path>[\w.]*\w)''',
+]
+doc_comments = ["/** */"]
+# Top-level declarations. Kotlin is public by default, so the first pattern catches private
+# and internal items with a `vis` that never takes part: they stay out of Defines.
+outline_patterns = [
+  '''^(?:@\w+(?:\([^)]*\))?\s+)*(?:private|internal)\s+(?:(?:abstract|open|sealed|data|enum|annotation|value|inline|const|suspend|tailrec|operator|infix|override|lateinit)\s+)*(?<kind>class|interface|object|typealias|fun|val|var)\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?(?<name>[A-Za-z_]\w*)(?<vis>\b\B)?''',
+  '''^(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|protected)\s+)?(?:(?:abstract|open|sealed|data|enum|annotation|value|inline|const|suspend|tailrec|operator|infix|override|lateinit)\s+)*(?<kind>class|interface|object|typealias|fun|val|var)\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?(?<name>[A-Za-z_]\w*)''',
+]
+test_markers = ["build.gradle.kts", "build.gradle"]
+test_command = "gradle test"

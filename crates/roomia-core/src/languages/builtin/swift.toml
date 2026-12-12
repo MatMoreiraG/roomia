@@ -1,0 +1,23 @@
+# Swift. Indented declarations are read too, so methods and nested types appear in the
+# outline. Only `public`, `open` and `package` items go to Defines. Not covered: `actor`
+# (its kind would read as a function), top-level `let`/`var`, `init`, `subscript`.
+
+name = "Swift"
+module_label = "package"
+extensions = ["swift"]
+ignore_dirs = [".build", ".swiftpm", "DerivedData"]
+entry_points = ["Package.swift"]
+module_roots = ["Sources"]
+import_patterns = [
+  # import Foundation; @testable import MyLib; import struct Foo.Bar
+  '''^\s*(?:@\w+\s+)*import\s+(?:(?:struct|class|enum|protocol|typealias|func|var|let)\s+)?(?<path>[A-Za-z_][\w.]*)''',
+]
+doc_comments = ["/** */", "///"]
+outline_patterns = [
+  # public / open / package: defined
+  '''^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?<vis>public|open|package)\s+(?:(?:final|static|class|override|mutating|nonmutating|indirect|nonisolated|convenience|required|lazy|dynamic)\s+)*(?<kind>func|class|struct|enum|protocol|extension|typealias)\s+(?<name>[A-Za-z_]\w*)''',
+  # everything else: outline only (empty vis)
+  '''^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?<vis>)(?:(?:private|fileprivate|internal)\s+)?(?:(?:final|static|class|override|mutating|nonmutating|indirect|nonisolated|convenience|required|lazy|dynamic)\s+)*(?<kind>func|class|struct|enum|protocol|extension|typealias)\s+(?<name>[A-Za-z_]\w*)''',
+]
+test_markers = ["Package.swift"]
+test_command = "swift test"

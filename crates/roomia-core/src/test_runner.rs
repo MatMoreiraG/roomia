@@ -1137,7 +1137,7 @@ mod tests {
         fs::write(
             room.join("languages/csharp.toml"),
             "name = \"C#\"\nextensions = [\"cs\"]\ntest_markers = [\"*.csproj\"]\n\
-             test_command = \"dotnet test\"\n",
+             test_command = \"dotnet test --nologo\"\n",
         )?;
         let langs = LanguageSet::from_dirs(None, Some(&room));
         assert_eq!(langs.invalid(), &[]);
@@ -1158,7 +1158,7 @@ mod tests {
                 Proposal {
                     folder: "cs".into(),
                     language: "csharp".into(),
-                    command: "dotnet test".into()
+                    command: "dotnet test --nologo".into()
                 },
                 Proposal {
                     folder: "py".into(),
@@ -1170,10 +1170,13 @@ mod tests {
 
         // Approved once in room.toml: each folder gets its language's command.
         languages::approve(&room, "python", "uv run pytest")?;
-        languages::approve(&room, "csharp", "dotnet test")?;
+        languages::approve(&room, "csharp", "dotnet test --nologo")?;
         let found = detect_with(&workspace, &langs, &languages::approved(&room)?);
         assert_eq!(detected(&found.commands, "py"), Some("uv run pytest"));
-        assert_eq!(detected(&found.commands, "cs"), Some("dotnet test"));
+        assert_eq!(
+            detected(&found.commands, "cs"),
+            Some("dotnet test --nologo")
+        );
         assert_eq!(detected(&found.commands, "web"), Some("npm test"));
         assert!(found.proposals.is_empty());
 

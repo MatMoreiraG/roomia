@@ -42,6 +42,34 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         "typescript",
         include_str!("languages/builtin/typescript.toml"),
     ),
+    ("c", include_str!("languages/builtin/c.toml")),
+    ("clojure", include_str!("languages/builtin/clojure.toml")),
+    ("cpp", include_str!("languages/builtin/cpp.toml")),
+    ("csharp", include_str!("languages/builtin/csharp.toml")),
+    ("dart", include_str!("languages/builtin/dart.toml")),
+    ("elixir", include_str!("languages/builtin/elixir.toml")),
+    ("erlang", include_str!("languages/builtin/erlang.toml")),
+    ("go", include_str!("languages/builtin/go.toml")),
+    ("groovy", include_str!("languages/builtin/groovy.toml")),
+    ("haskell", include_str!("languages/builtin/haskell.toml")),
+    ("java", include_str!("languages/builtin/java.toml")),
+    ("julia", include_str!("languages/builtin/julia.toml")),
+    ("kotlin", include_str!("languages/builtin/kotlin.toml")),
+    ("lua", include_str!("languages/builtin/lua.toml")),
+    (
+        "objective-c",
+        include_str!("languages/builtin/objective-c.toml"),
+    ),
+    ("ocaml", include_str!("languages/builtin/ocaml.toml")),
+    ("perl", include_str!("languages/builtin/perl.toml")),
+    ("php", include_str!("languages/builtin/php.toml")),
+    ("python", include_str!("languages/builtin/python.toml")),
+    ("r", include_str!("languages/builtin/r.toml")),
+    ("ruby", include_str!("languages/builtin/ruby.toml")),
+    ("scala", include_str!("languages/builtin/scala.toml")),
+    ("shell", include_str!("languages/builtin/shell.toml")),
+    ("swift", include_str!("languages/builtin/swift.toml")),
+    ("zig", include_str!("languages/builtin/zig.toml")),
 ];
 
 /// The folder name for user and room specs.
@@ -999,7 +1027,7 @@ mod tests {
                 .iter()
                 .map(|s| s.id.as_str())
                 .collect::<Vec<_>>(),
-            ["rust", "typescript"]
+            BUILT_IN.iter().map(|(id, _)| *id).collect::<Vec<_>>()
         );
         assert_eq!(set.for_path("a/b.rs").unwrap().id, "rust");
         assert_eq!(set.for_path("a/b.TSX").unwrap().id, "typescript");
@@ -1016,9 +1044,10 @@ mod tests {
         let set = LanguageSet::from_dirs(Some(&root.join("config")), Some(&root.join("room")));
         assert_eq!(set.invalid(), &[]);
 
-        // The user adds python; the room then replaces the built-in typescript.
+        // The user replaces the built-in python; the room replaces the built-in typescript.
         let python = set.get("python").expect("user python");
         assert!(matches!(python.origin, Origin::User(_)));
+        assert_eq!(python.replaces, vec![Origin::BuiltIn]);
         assert_eq!(set.for_path("x/y.py").unwrap().id, "python");
 
         let ts = set.get("typescript").expect("room typescript");
@@ -1028,9 +1057,10 @@ mod tests {
         // The room file claims .js too and wins it.
         assert_eq!(set.for_path("a.js").unwrap().id, "typescript");
 
-        // Gate order: built-in ids first, then the rest by id.
+        // Gate order: the built-in order, replaced ids keep their place.
         let ids: Vec<&str> = set.specs().iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["rust", "typescript", "python"]);
+        let built_in: Vec<&str> = BUILT_IN.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, built_in);
     }
 
     #[test]
@@ -1060,7 +1090,7 @@ mod tests {
             unknown_field.reason.contains("unknown field"),
             "{unknown_field}"
         );
-        assert!(unknown_field.action.contains("no ruby language is loaded"));
+        assert!(unknown_field.action.contains("kept the built-in ruby spec"));
 
         let syntax = find("broken.toml");
         assert!(syntax.line.is_some(), "{syntax}");
@@ -1080,7 +1110,7 @@ mod tests {
                 .iter()
                 .map(|s| s.id.as_str())
                 .collect::<Vec<_>>(),
-            ["rust", "typescript"]
+            BUILT_IN.iter().map(|(id, _)| *id).collect::<Vec<_>>()
         );
         assert!(set.get("typescript").unwrap().origin.is_built_in());
     }

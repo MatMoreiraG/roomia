@@ -1,0 +1,26 @@
+# Julia. Covers .jl. include("a.jl") is followed; using/import name modules or packages, which
+# stay listed without a target unless a file of that name sits under src/.
+
+name = "Julia"
+module_label = "package"
+extensions = ["jl"]
+entry_points = ["Project.toml"]
+module_roots = ["src"]
+import_patterns = [
+  '''^\s*include\(\s*"(?<path>[^"]+)"''',
+  # using Foo, import Foo.Bar, using .Local, import Foo: a, b
+  '''^\s*(?:using|import)\s+(?<path>\.*[A-Za-z_][\w.]*)''',
+]
+doc_comments = ['""" """', "#"]
+outline_patterns = [
+  '''^\s*(?:bare)?(?<kind>module)\s+(?<name>[A-Za-z_]\w*)''',
+  '''^\s*(?:mutable\s+)?(?<kind>struct)\s+(?<name>[A-Za-z_]\w*)''',
+  '''^\s*abstract\s+(?<kind>type)\s+(?<name>[A-Za-z_]\w*)''',
+  '''^\s*(?<kind>macro)\s+(?<name>[A-Za-z_]\w*)''',
+  '''^\s*(?<kind>function)\s+(?:[A-Za-z_][\w.]*\.)?(?<name>[A-Za-z_]\w*!?)''',
+  # short form: f(x) = x + 1
+  '''^(?<name>[A-Za-z_]\w*!?)\([^)]*\)\s*(?:::\s*[\w.{}]+\s*)?=[^=]''',
+  '''^(?<kind>const)\s+(?<name>[A-Za-z_]\w*)''',
+]
+test_markers = ["Project.toml"]
+test_command = "julia --project -e 'using Pkg; Pkg.test()'"

@@ -1,0 +1,21 @@
+# Groovy.
+#
+# No test_command: Groovy projects are built with Gradle or Maven, which java.toml and
+# kotlin.toml already cover, and a script has no standard test runner.
+
+name = "Groovy"
+module_label = "module"
+extensions = ["groovy", "gvy", "gy", "gsh"]
+ignore_dirs = []
+entry_points = ["build.gradle", "pom.xml"]
+module_roots = ["src/main/groovy", "src/test/groovy", "src/main/java", "src"]
+import_patterns = [
+  # import a.b.C; import static a.b.C.m; import a.b.*; import a.b.C as D
+  '''^\s*import\s+(?:static\s+)?(?<path>[\w.]*\w)''',
+]
+doc_comments = ["/** */"]
+# Top-level types and `def` functions. private/protected stay out of Defines.
+outline_patterns = [
+  '''^(?:(?:abstract|final|static|@\w+)\s+)*(?:private|protected)\s+(?:(?:abstract|final|static)\s+)*(?<kind>class|interface|trait|enum|def)\s+(?<name>[A-Za-z_]\w*)(?<vis>\b\B)?''',
+  '''^(?:(?:abstract|final|static|@\w+)\s+)*(?:public\s+)?(?:(?:abstract|final|static)\s+)*(?<kind>class|interface|trait|enum|def)\s+(?<name>[A-Za-z_]\w*)''',
+]

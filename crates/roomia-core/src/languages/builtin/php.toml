@@ -1,0 +1,27 @@
+# PHP. Covers .php files. `use` imports are namespaced names (App\Models\User); they resolve
+# when the namespace path matches a folder under a module root (PSR-4 style src/ or app/).
+# require/include with a plain string literal are followed too. A file that opens with <?php
+# has no file doc (the docblock is not the first line). Left out: .phtml, .inc.
+
+name = "PHP"
+module_label = "package"
+extensions = ["php"]
+ignore_dirs = ["vendor"]
+entry_points = ["composer.json"]
+module_roots = ["src", "app", "."]
+import_patterns = [
+  # use App\Models\User; use function App\helper; use App\Models\User as U;
+  '''^\s*use\s+(?:function\s+|const\s+)?(?<path>\\?[A-Za-z_][\w\\]*\w)''',
+  # require 'a.php'; include("a.php"). `__DIR__ . '/a.php'` is not matched: its path would be
+  # read as relative to the project root.
+  '''\b(?:require|require_once|include|include_once)\b\s*\(?\s*['"](?<path>[^'"]+)['"]''',
+]
+doc_comments = ["/** */", "//"]
+outline_patterns = [
+  '''^\s*(?:(?:abstract|final|readonly)\s+)*(?<kind>class|interface|trait|enum)\s+(?<name>[A-Za-z_]\w*)''',
+  '''^\s*(?<kind>namespace)\s+(?<name>[A-Za-z_][\w\\]*)''',
+  '''^\s*(?:(?:public|protected|private|static|final|abstract)\s+)*(?<kind>function)\s+&?(?<name>[A-Za-z_]\w*)''',
+  '''^\s*(?<kind>const)\s+(?<name>[A-Za-z_]\w*)\s*=''',
+]
+test_markers = ["phpunit.xml", "phpunit.xml.dist"]
+test_command = "vendor/bin/phpunit"

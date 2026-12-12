@@ -1,0 +1,20 @@
+# Scala.
+
+name = "Scala"
+module_label = "project"
+extensions = ["scala", "sc"]
+ignore_dirs = []
+entry_points = ["build.sbt", "build.sc", "pom.xml"]
+module_roots = ["src/main/scala", "src/test/scala", "src/main/java", "src"]
+import_patterns = [
+  # import a.b.C; import a.b.{C, D}; import a.b._; import a.b.*
+  '''^\s*import\s+(?<path>[\w.]*\w)''',
+]
+doc_comments = ["/** */"]
+# Top-level declarations. private/protected items stay out of Defines (see kotlin.toml).
+outline_patterns = [
+  '''^(?:(?:final|sealed|abstract|case|implicit|lazy|override|inline|open|opaque|transparent)\s+)*(?:private|protected)(?:\[\w+\])?\s+(?:(?:final|sealed|abstract|case|implicit|lazy|override|inline|open|opaque|transparent)\s+)*(?<kind>class|object|trait|enum|type|def|val|var|given)\s+(?<name>[A-Za-z_]\w*)(?<vis>\b\B)?''',
+  '''^(?:(?:final|sealed|abstract|case|implicit|lazy|override|inline|open|opaque|transparent)\s+)*(?<kind>class|object|trait|enum|type|def|val|var|given)\s+(?<name>[A-Za-z_]\w*)''',
+]
+test_markers = ["build.sbt"]
+test_command = "sbt test"

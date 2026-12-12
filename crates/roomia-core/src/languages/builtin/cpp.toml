@@ -1,0 +1,35 @@
+# C++. Header extensions .hpp .hh .hxx are claimed here. Plain `.h` is left to c.toml
+# (it cannot be told apart from C by name); objective-c.toml owns `.m` and `.mm`.
+#
+# Outline covers top-level (column 0) namespaces, classes, structs, enums, unions, and
+# function definitions with the return type on the same line, plus `A::B(` out-of-line
+# constructors and methods. Members indented inside a class are left out. Forward
+# declarations (`class Foo;`) are skipped. Functions marked `static` are outline only.
+
+name = "C++"
+module_label = "project"
+extensions = ["cpp", "cc", "cxx", "hpp", "hh", "hxx"]
+ignore_dirs = ["CMakeFiles", "cmake-build-*"]
+entry_points = ["CMakeLists.txt", "meson.build"]
+module_roots = ["src", "include", "."]
+import_patterns = [
+  '''^\s*#\s*include\s+"(?<path>[^"]+)"''',
+  '''^\s*#\s*include\s+<(?<path>[^>]+)>''',
+  # import std; export import foo.bar; import :partition;
+  '''^\s*(?:export\s+)?import\s+(?<path>[\w.:]+)\s*;''',
+]
+doc_comments = ["/** */", "/*! */", "///", "//!"]
+outline_patterns = [
+  # namespace app {   namespace a::b {
+  '''^(?<kind>namespace)\s+(?<name>[A-Za-z_][\w:]*)\s*\{''',
+  # class Foo ..., struct Foo ..., enum class Foo ... (not forward declarations)
+  '''^(?:template\s*<[^>]*>\s*)?(?<kind>class|struct|enum|union)\s+(?:class\s+|struct\s+)?(?<name>[A-Za-z_]\w*)[^;]*$''',
+  # static functions: outline only (empty vis)
+  '''^(?<vis>)(?:template\s*<[^>]*>\s*)?static\s+(?:(?:inline|constexpr)\s+)*(?:[A-Za-z_][\w:<>,]*[\s\*&]+)+(?<name>[A-Za-z_~][\w:~]*)\s*(?<kind>\()(?:.*[^;\s])?\s*$''',
+  # other functions: defined
+  '''^(?:template\s*<[^>]*>\s*)?(?:(?:inline|constexpr|extern|virtual)\s+)*(?:[A-Za-z_][\w:<>,]*[\s\*&]+)+(?<name>[A-Za-z_~][\w:~]*)\s*(?<kind>\()(?:.*[^;\s])?\s*$''',
+  # Foo::Foo(...) and Foo::~Foo() out of line, no return type
+  '''^(?<name>[A-Za-z_]\w*::~?[A-Za-z_]\w*)\s*(?<kind>\()(?:.*[^;\s])?\s*$''',
+]
+test_markers = ["CMakeLists.txt"]
+test_command = "ctest --test-dir build --output-on-failure"

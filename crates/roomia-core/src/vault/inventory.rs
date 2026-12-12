@@ -3974,9 +3974,9 @@ mod tests {
         assert_eq!(file(&inv, "scripts/build.sh").lang, "shell");
         assert!(has_edge(&inv, "scripts/build.sh", "scripts/env.sh", None));
         let report = file(&inv, "lib/report.rb");
-        assert_eq!(report.lang, "unknown");
-        assert_eq!(report.doc, None);
-        assert!(report.defines.is_empty());
+        assert_eq!(report.lang, "ruby");
+        assert_eq!(report.doc.as_deref(), Some("Prints a report."));
+        assert!(!report.defines.is_empty(), "{:?}", report.defines);
         assert!(has_edge(&inv, "lib/report.rb", "lib/format.rb", None));
         assert!(report.imports.iter().all(|i| i.target_file.is_some()));
         assert_eq!(file(&inv, "package.json").lang, "json");

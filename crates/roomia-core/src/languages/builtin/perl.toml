@@ -1,0 +1,25 @@
+# Perl. Covers .pl and .pm (not .t test files or .pod). `use Foo::Bar` becomes Foo/Bar under
+# lib/; pragmas (strict, warnings) are skipped by requiring a capitalised module name.
+# require "a.pl" / do "a.pl" are followed.
+
+name = "Perl"
+module_label = "distribution"
+extensions = ["pl", "pm"]
+ignore_dirs = ["blib"]
+entry_points = ["Makefile.PL", "Build.PL", "cpanfile"]
+module_roots = ["lib", "."]
+import_patterns = [
+  # use Foo::Bar; use Foo::Bar qw(x); require Foo::Bar;
+  '''^\s*(?:use|require)\s+(?<path>[A-Z]\w*(?:::\w+)*)\s*(?:[;(]|qw|\d|$)''',
+  # use parent -norequire, 'Foo'; use base 'Foo'; use parent qw(Foo)
+  '''^\s*use\s+(?:parent|base)\s+(?:-norequire\s*,\s*)?(?:qw\s*[(/]\s*|['"])(?<path>[A-Za-z]\w*(?:::\w+)*)''',
+  # require "a.pl"; do 'a.pl'
+  '''^\s*(?:require|do)\s+['"](?<path>[^'"]+)['"]''',
+]
+doc_comments = ["#"]
+outline_patterns = [
+  '''^\s*(?<kind>package)\s+(?<name>[A-Za-z_]\w*(?:::\w+)*)''',
+  '''^\s*(?<kind>sub)\s+(?<name>[A-Za-z_]\w*)''',
+]
+test_markers = ["Makefile.PL", "Build.PL", "cpanfile"]
+test_command = "prove -lr t"

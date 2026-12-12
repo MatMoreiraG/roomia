@@ -1,0 +1,22 @@
+# Python.
+
+name = "Python"
+module_label = "package"
+extensions = ["py", "pyi"]
+ignore_dirs = ["__pycache__", ".venv", "venv", "*.egg-info", ".pytest_cache", ".mypy_cache", ".tox", ".ruff_cache"]
+entry_points = ["pyproject.toml", "setup.py", "setup.cfg"]
+module_roots = ["src", "."]
+import_patterns = [
+  # from a.b import c; from . import c; from ..x import y
+  '''^\s*from\s+(?<path>\.*[\w.]*)\s+import\b''',
+  # import a.b, import a.b as c
+  '''^\s*import\s+(?<path>[\w.]+)''',
+]
+doc_comments = ['""" """', "#"]
+# Classes and functions, methods too (leading spaces allowed).
+outline_patterns = [
+  '''^\s*(?<kind>class)\s+(?<name>[A-Za-z_]\w*)''',
+  '''^\s*(?:async\s+)?(?<kind>def)\s+(?<name>[A-Za-z_]\w*)''',
+]
+test_markers = ["pyproject.toml", "pytest.ini", "tox.ini"]
+test_command = "python -m pytest"

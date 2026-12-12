@@ -1,0 +1,27 @@
+# Haskell. Covers .hs and .lhs. Module names (Data.Map, App.Core) become paths under src/,
+# app/ or the package root. Package imports from Hackage stay unresolved.
+# Outline: top-level declarations and type signatures at column 0.
+
+name = "Haskell"
+module_label = "package"
+extensions = ["hs", "lhs"]
+ignore_dirs = ["dist-newstyle", ".stack-work"]
+entry_points = ["package.yaml", "stack.yaml", "cabal.project"]
+module_roots = ["src", "app", "lib", "."]
+import_patterns = [
+  # import qualified Data.Map as M; import Data.List (sort); import safe Foo
+  '''^import\s+(?:safe\s+)?(?:qualified\s+)?(?:"[^"]*"\s+)?(?<path>[A-Z][\w.']*)''',
+]
+# "-- |" cannot be a marker (a space makes it a block pair), so Haddock lines keep a leading "|".
+doc_comments = ["{-| -}", "--"]
+outline_patterns = [
+  '''^(?<kind>module)\s+(?<name>[A-Z][\w.']*)''',
+  '''^(?<kind>data)\s+(?:family\s+|instance\s+)?(?<name>[A-Z][\w']*)''',
+  '''^new(?<kind>type)\s+(?<name>[A-Z][\w']*)''',
+  '''^(?<kind>type)\s+(?:family\s+|instance\s+)?(?<name>[A-Z][\w']*)''',
+  '''^(?<kind>class)\s+(?:\(.*\)\s*=>\s*|[A-Z]\w*\s+[a-z]\w*\s*=>\s*)?(?<name>[A-Z][\w']*)''',
+  # type signature: name :: Type
+  '''^(?<name>[a-z_][\w']*)\s*::''',
+]
+test_markers = ["package.yaml", "stack.yaml", "cabal.project"]
+test_command = "cabal test"

@@ -1,0 +1,23 @@
+# Elixir. Covers .ex and .exs. alias/import/require/use name modules (App.Foo.Bar); roomia tries
+# them as App/Foo/Bar under lib/ (file names are lowercase snake_case, so most stay unresolved).
+# Multi-alias forms (alias App.{A, B}) give the prefix only.
+
+name = "Elixir"
+module_label = "app"
+extensions = ["ex", "exs"]
+ignore_dirs = ["_build", "deps", ".elixir_ls"]
+entry_points = ["mix.exs"]
+module_roots = ["lib", "."]
+import_patterns = [
+  '''^\s*(?:alias|import|require|use)\s+(?<path>[A-Z][\w.]*\w)''',
+]
+doc_comments = ["#"]
+outline_patterns = [
+  # `def` sits outside the kind capture so that defmodule reads as Mod and defprotocol as Trait
+  '''^\s*def(?<kind>module)\s+(?<name>[A-Z][\w.]*)''',
+  '''^\s*def(?<kind>protocol)\s+(?<name>[A-Z][\w.]*)''',
+  '''^\s*(?<kind>defmacro)p?\s+(?<name>[a-z_]\w*[?!]?)''',
+  '''^\s*(?<kind>defp?)\s+(?<name>[a-z_]\w*[?!]?)''',
+]
+test_markers = ["mix.exs"]
+test_command = "mix test"

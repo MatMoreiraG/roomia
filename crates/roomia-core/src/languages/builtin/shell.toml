@@ -1,0 +1,17 @@
+# Shell scripts (sh, bash, zsh). The id matches the label roomia already gives these files.
+# No test_command: shell has no standard test runner.
+
+name = "Shell"
+module_label = "script"
+extensions = ["sh", "bash", "zsh"]
+import_patterns = [
+  # source ./lib.sh; . ./lib.sh  (the dot form needs a following space)
+  '''^\s*(?:source|\.)\s+["']?(?<path>[^\s"';&|]+)''',
+]
+doc_comments = ["#"]
+outline_patterns = [
+  # function name { ... }; function name() { ... }
+  '''^\s*(?<kind>function)\s+(?<name>[A-Za-z_][\w:.-]*)''',
+  # name() { ... }
+  '''^\s*(?<name>[A-Za-z_][\w:.-]*)\s*\(\)\s*(?:\{|$)''',
+]

@@ -1,0 +1,30 @@
+# Objective-C. Claims `.m` and `.mm`; plain `.h` stays with c.toml (see report).
+#
+# No test_command: `xcodebuild test` needs a scheme and a destination that no file name can
+# tell, so there is no standard command to propose.
+
+name = "Objective-C"
+module_label = "project"
+extensions = ["m", "mm"]
+ignore_dirs = ["Pods", "DerivedData"]
+entry_points = ["Podfile", "Package.swift"]
+module_roots = ["."]
+import_patterns = [
+  # #import "A.h"  #include "A.h"
+  '''^\s*#\s*(?:import|include)\s+"(?<path>[^"]+)"''',
+  # #import <Foundation/Foundation.h>
+  '''^\s*#\s*(?:import|include)\s+<(?<path>[^>]+)>''',
+  # @import UIKit;
+  '''^\s*@import\s+(?<path>[\w.]+)\s*;''',
+]
+doc_comments = ["/** */", "/*! */", "///", "//!"]
+outline_patterns = [
+  # @interface Foo : NSObject   @interface Foo (Category)   @implementation Foo   @protocol P
+  '''^@(?<kind>interface|implementation|protocol)\s+(?<name>[A-Za-z_]\w*)[^;]*$''',
+  # typedef NS_ENUM(NSInteger, Kind) {   typedef NS_OPTIONS(...)
+  '''^typedef\s+NS_(?<kind>ENUM|OPTIONS)\(\s*[\w\s]+,\s*(?<name>[A-Za-z_]\w*)''',
+  # - (void)doThing:(int)x {   + (instancetype)shared {
+  '''^(?<kind>[-+])\s*\([^)]*\)\s*(?<name>[A-Za-z_]\w*)''',
+  # C functions
+  '''^(?:static\s+|extern\s+|inline\s+)*(?:[A-Za-z_]\w*[\s\*]+)+(?<name>[A-Za-z_]\w*)\s*(?<kind>\()(?:.*[^;\s])?\s*$''',
+]

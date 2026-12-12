@@ -1,0 +1,24 @@
+# Erlang. Covers .erl and .hrl. -include("x.hrl") and -include_lib("app/include/x.hrl") are
+# followed; -import(mod, [...]) names a module. Function clauses are matched at column 0, so
+# every clause of a function is a separate outline item.
+
+name = "Erlang"
+module_label = "app"
+extensions = ["erl", "hrl"]
+ignore_dirs = ["_build"]
+entry_points = ["rebar.config"]
+module_roots = ["src", "include", "."]
+import_patterns = [
+  '''^-\s*(?:include|include_lib)\s*\(\s*"(?<path>[^"]+)"''',
+  '''^-\s*import\s*\(\s*(?<path>[a-z]\w*)\s*,''',
+]
+doc_comments = ["%%"]
+outline_patterns = [
+  '''^-\s*(?<kind>module)\s*\(\s*(?<name>[a-z]\w*)''',
+  '''^-\s*(?<kind>record)\s*\(\s*(?<name>[a-z]\w*)''',
+  '''^-\s*(?<kind>type|opaque)\s+(?<name>[a-z]\w*)''',
+  '''^-\s*(?<kind>define)\s*\(\s*(?<name>[A-Za-z_]\w*)''',
+  '''^(?<name>[a-z]\w*)\s*\(.*\)\s*(?:when\b.*)?->''',
+]
+test_markers = ["rebar.config"]
+test_command = "rebar3 eunit"

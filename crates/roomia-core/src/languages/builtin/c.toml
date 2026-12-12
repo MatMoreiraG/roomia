@@ -1,0 +1,31 @@
+# C. Plain `.h` headers are claimed here; cpp.toml and objective-c.toml leave `h` out.
+#
+# Outline covers top-level (column 0) struct/enum/union declarations, typedefs on one line
+# and function definitions whose return type is on the same line. `static` functions are
+# outline only; the others go to Defines. Macros and `} name;` typedef endings are left out.
+
+name = "C"
+module_label = "project"
+extensions = ["c", "h"]
+ignore_dirs = ["CMakeFiles", "cmake-build-*"]
+entry_points = ["CMakeLists.txt", "meson.build"]
+module_roots = ["src", "include", "."]
+import_patterns = [
+  # #include "local.h"
+  '''^\s*#\s*include\s+"(?<path>[^"]+)"''',
+  # #include <sys/types.h>
+  '''^\s*#\s*include\s+<(?<path>[^>]+)>''',
+]
+doc_comments = ["/** */", "/*! */", "///", "//!"]
+outline_patterns = [
+  # struct foo { ...   enum bar {   typedef struct baz {
+  '''^(?:typedef\s+)?(?<kind>struct|enum|union)\s+(?<name>[A-Za-z_]\w*)\s*(?:\{.*)?$''',
+  # typedef unsigned long size_type;
+  '''^(?<kind>typedef)\s+[^({]*?\b(?<name>[A-Za-z_]\w*)\s*;''',
+  # static functions: outline only (empty vis)
+  '''^(?<vis>)static\s+(?:inline\s+)?(?:[A-Za-z_]\w*[\s\*]+)+(?<name>[A-Za-z_]\w*)\s*(?<kind>\()(?:.*[^;\s])?\s*$''',
+  # other functions: defined
+  '''^(?:extern\s+|inline\s+)*(?:[A-Za-z_]\w*[\s\*]+)+(?<name>[A-Za-z_]\w*)\s*(?<kind>\()(?:.*[^;\s])?\s*$''',
+]
+test_markers = ["CMakeLists.txt"]
+test_command = "ctest --test-dir build --output-on-failure"

@@ -242,7 +242,8 @@ mod tests {
         let bad = fixtures.join("bad");
         let set = LanguageSet::from_dirs(None, Some(&bad));
         let text = render(&set, &BTreeMap::new(), Some(&bad));
-        assert!(text.starts_with("2 languages."), "{text}");
+        let count = roomia_core::languages::BUILT_IN.len();
+        assert!(text.starts_with(&format!("{count} languages.")), "{text}");
         assert!(text.contains("typescript: TypeScript (package), built in\n"));
         assert!(text.contains("`npm test` in folders with package.json (trusted)"));
         assert!(text.contains("6 language files were skipped:"), "{text}");

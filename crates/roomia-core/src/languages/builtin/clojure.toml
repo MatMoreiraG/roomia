@@ -1,0 +1,27 @@
+# Clojure and ClojureScript. Covers .clj, .cljs, .cljc. Namespace names (my.app.core) become
+# paths under src/ (dashes are not turned into underscores, so such namespaces stay
+# unresolved). Only the first libspec on a (:require ...) line and libspec vectors that start a
+# line are matched.
+
+name = "Clojure"
+module_label = "project"
+extensions = ["clj", "cljs", "cljc"]
+ignore_dirs = [".cpcache", ".shadow-cljs"]
+entry_points = ["project.clj", "deps.edn"]
+module_roots = ["src", "test", "."]
+import_patterns = [
+  # (:require [my.app.core :as core]) and following lines  [my.app.util :refer [x]]
+  '''(?:\(:(?:require|use)\s+|^\s+)\[(?<path>[a-z][\w.*+!?<>=-]*)[\s\]]''',
+  # (require '[my.app.core :as core]) / (require 'my.app.core)
+  '''\(require\s+'\[?(?<path>[a-z][\w.*+!?<>=-]*)''',
+]
+doc_comments = [";;"]
+outline_patterns = [
+  '''^\((?<kind>ns)\s+(?<name>[A-Za-z][\w.*+!?<>=-]*)''',
+  '''^\((?<kind>defn-?|defmulti|defmethod)\s+(?:\^[\w.:]+\s+)*(?<name>[A-Za-z_*+!?<>=-][\w.*+!?<>=-]*)''',
+  # `def` sits outside the kind capture so defrecord reads as Struct, defprotocol as Trait
+  '''^\(def(?<kind>macro|record|protocol|type|interface)\s+(?:\^[\w.:]+\s+)*(?<name>[A-Za-z_*+!?<>=-][\w.*+!?<>=-]*)''',
+  '''^\((?<kind>def|defonce)\s+(?:\^[\w.:]+\s+)*(?<name>[A-Za-z_*+!?<>=-][\w.*+!?<>=-]*)''',
+]
+test_markers = ["project.clj"]
+test_command = "lein test"
