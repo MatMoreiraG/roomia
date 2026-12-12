@@ -3,6 +3,7 @@
 
 use super::merge::{Diff, MergeDiffs, MergeSummary, QueueState};
 use crate::theme::{Color, Theme};
+use roomia_core::models::display_name;
 
 /// A dropdown: one of the Leader tab's cards, or a setting's choices in the Settings view (by
 /// its key).
@@ -78,7 +79,9 @@ pub fn merge_rows(queue: &MergeSummary, diffs: &MergeDiffs, theme: &Theme) -> Ve
                 lead: entry.id.clone(),
                 title: entry.title.clone(),
                 who: match (&entry.agent, &entry.model) {
-                    (agent, Some(model)) if !agent.is_empty() => format!("{agent} · {model}"),
+                    (agent, Some(model)) if !agent.is_empty() => {
+                        format!("{agent} · {}", display_name(model))
+                    }
                     (agent, _) => agent.clone(),
                 },
                 label: entry.state.label(),
@@ -202,7 +205,7 @@ mod tests {
         );
         let rows = merge_rows(&summary, &diffs, &theme);
         assert_eq!(rows[0].label, "testing");
-        assert_eq!(rows[0].who, "work · gpt-9");
+        assert_eq!(rows[0].who, "work · GPT 9");
         assert!(rows[0].pulse);
         assert_eq!(rows[0].note, None);
         assert_eq!(rows[0].changes.as_deref(), Some("1 file · +4 -1"));

@@ -10,6 +10,7 @@ use std::{
 use chrono::{DateTime, Local, Utc};
 use roomia_core::{
     jobs::{Status, elapsed},
+    models::display_name,
     view::{JobView, QuotaAttemptView, UsageChange},
 };
 
@@ -175,8 +176,8 @@ pub fn quota_line(attempt: &QuotaAttemptView) -> String {
     let mut parts = vec![attempt.account.clone()];
     if let Some(model) = &attempt.model {
         parts.push(match attempt.effort {
-            Some(effort) => format!("{model} {}", effort.name()),
-            None => model.clone(),
+            Some(effort) => format!("{} {}", display_name(model), effort.name()),
+            None => display_name(model),
         });
     }
     let change = |name: &str, change: Option<UsageChange>| {
@@ -488,7 +489,7 @@ mod tests {
         };
         assert_eq!(
             quota_line(&attempt),
-            "work · m1 high · 5 h 17% → 44% · weekly 2% at start"
+            "work · M1 high · 5 h 17% → 44% · weekly 2% at start"
         );
         attempt.five_hour = None;
         attempt.weekly = None;
