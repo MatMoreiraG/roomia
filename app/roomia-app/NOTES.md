@@ -232,7 +232,9 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   edges and visual flags for retired or stale notes and traps or rules.
 - **New note** creates an unstructured text file in `user/`, opens its editor and saves it to the
   vault repository as `user`. Agent notes are never editable. Obsidian opens the selected room's
-  vault when its command is installed; otherwise the button explains why it is disabled. Mark,
+  vault when its command is installed and its `obsidian.json` (read only, never written) lists the
+  vault folder; otherwise a help line says to choose "Open folder as vault", with the path and a
+  copy button (`roomia_core::vault::obsidian`). A missing command disables the button. Mark,
   comment and copy actions are intentionally disabled pending the `roomia note` commands.
 - **Graph cost (T45).** The physics (`graph_sim::SimRunner`, its own thread) steps only while the
   Memory tab's Graph view is on screen: `render` calls `GraphState::hide` for every other tab or

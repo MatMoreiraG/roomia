@@ -31,6 +31,7 @@ mod link;
 pub mod lint;
 pub mod metrics;
 pub mod note;
+pub mod obsidian;
 mod outbox;
 pub mod retrieve;
 mod route;
