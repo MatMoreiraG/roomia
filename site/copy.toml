@@ -30,7 +30,7 @@
 "free_models.rows.1.name" = "OpenCode"
 "free_models.rows.1.model" = "DeepSeek V4.1 Flash"
 "free_models.rows.1.limit" = "an undisclosed daily limit"
-"free_models.rows.5.name" = "Antigravity (agy)"
+"free_models.rows.5.name" = "Antigravity"
 "free_models.rows.5.model" = "Gemini 4 Hydrogen"
 "free_models.rows.5.limit" = "weekly quota"
 "free_models.rows.2.name" = "Copilot"
