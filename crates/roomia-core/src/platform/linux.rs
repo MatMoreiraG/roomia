@@ -200,8 +200,27 @@ pub(super) fn prepare_test_sandbox(
     Ok(sandbox)
 }
 
+const APPARMOR_USERNS: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+
 fn probe_sandbox(probe: Command) -> Result<()> {
-    crate::adapter::spawn(probe, Duration::from_secs(5), |_| Ok(()))?.ensure_success("bubblewrap")
+    crate::adapter::spawn(probe, Duration::from_secs(5), |_| Ok(()))
+        .and_then(|output| output.ensure_success("bubblewrap"))
+        .map_err(
+            |err| match apparmor_hint(fs::read_to_string(APPARMOR_USERNS).ok().as_deref()) {
+                Some(hint) => anyhow::anyhow!("{err:#}\n{hint}"),
+                None => err,
+            },
+        )
+}
+
+/// A hint for a failed bubblewrap probe, given the content of the AppArmor sysctl file (`None`
+/// when the file does not exist). Ubuntu 24.04 sets it to 1, which blocks bubblewrap's user
+/// namespaces.
+fn apparmor_hint(content: Option<&str>) -> Option<&'static str> {
+    (content?.trim() == "1").then_some(
+        "AppArmor restricts unprivileged user namespaces, which bubblewrap needs. Fix: \
+         `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (see INSTALL.md).",
+    )
 }
 
 fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command> {
@@ -596,6 +615,16 @@ pub fn install_worker_shutdown() -> Result<()> {
 mod tests {
     use super::*;
     use crate::adapter::spawn;
+
+    #[test]
+    fn a_failed_probe_hints_at_apparmor_only_when_the_sysctl_reads_one() {
+        let hint = apparmor_hint(Some("1\n")).unwrap();
+        assert!(hint.contains("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"));
+        assert!(hint.contains("INSTALL.md"));
+        assert_eq!(apparmor_hint(Some("0\n")), None);
+        assert_eq!(apparmor_hint(Some("")), None);
+        assert_eq!(apparmor_hint(None), None);
+    }
 
     #[test]
     fn isolated_native_sandbox_lets_codex_create_its_tmp_git_mount_point() -> Result<()> {

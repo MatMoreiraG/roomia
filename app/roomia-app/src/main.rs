@@ -309,7 +309,8 @@ mod gpu {
             match text {
                 "discrete" => Self::Discrete,
                 "auto" => Self::Auto,
-                _ => Self::Integrated,
+                "integrated" => Self::Integrated,
+                _ => Self::Auto,
             }
         }
 
@@ -604,7 +605,8 @@ mod gpu {
                 pick(&[nvidia.clone(), apu.clone()], Preference::Integrated),
                 Some(&apu)
             );
-            assert_eq!(Preference::parse("bogus"), Preference::Integrated);
+            assert_eq!(Preference::parse("integrated"), Preference::Integrated);
+            assert_eq!(Preference::parse("bogus"), Preference::Auto);
         }
 
         #[test]
