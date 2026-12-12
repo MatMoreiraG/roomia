@@ -17,14 +17,15 @@ use roomia_core::{
 };
 
 /// The listing: every language, where it came from, its test command and its trust, then the
-/// skipped files and notes.
-pub fn list(room: Option<&Room>) -> Result<String> {
-    let set = LanguageSet::load(room.map(Room::path));
+/// skipped files and notes. `room` is the room folder; it need not be a full room, so a folder
+/// holding only `languages/` can be checked with `--room`.
+pub fn list(room: Option<&Path>) -> Result<String> {
+    let set = LanguageSet::load(room);
     let approved = match room {
-        Some(room) => languages::approved(room.path())?,
+        Some(room) => languages::approved(room)?,
         None => BTreeMap::new(),
     };
-    Ok(render(&set, &approved, room.map(Room::path)))
+    Ok(render(&set, &approved, room))
 }
 
 fn render(set: &LanguageSet, approved: &BTreeMap<String, String>, room: Option<&Path>) -> String {
@@ -170,9 +171,9 @@ pub fn approve(room: &Room, id: &str) -> Result<String> {
     ))
 }
 
-/// What roomia reads from each file with the current language files.
-pub fn scan(room: Option<&Room>, files: &[std::path::PathBuf]) -> Result<String> {
-    let set = LanguageSet::load(room.map(Room::path));
+/// What roomia reads from each file with the current language files (`room` as in [`list`]).
+pub fn scan(room: Option<&Path>, files: &[std::path::PathBuf]) -> Result<String> {
+    let set = LanguageSet::load(room);
     let mut out = String::new();
     for path in files {
         let text = fs::read_to_string(path)
@@ -226,4 +227,44 @@ pub fn scan(room: Option<&Room>, files: &[std::path::PathBuf]) -> Result<String>
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn the_listing_shows_each_language_and_every_skipped_file() {
+        let fixtures =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../roomia-core/src/languages/fixtures");
+        let bad = fixtures.join("bad");
+        let set = LanguageSet::from_dirs(None, Some(&bad));
+        let text = render(&set, &BTreeMap::new(), Some(&bad));
+        assert!(text.starts_with("2 languages."), "{text}");
+        assert!(text.contains("typescript: TypeScript (package), built in\n"));
+        assert!(text.contains("`npm test` in folders with package.json (trusted)"));
+        assert!(text.contains("6 language files were skipped:"), "{text}");
+        assert!(text.contains("typescript.toml line 6: pattern"), "{text}");
+        assert!(
+            text.contains("kept the built-in typescript spec."),
+            "{text}"
+        );
+        assert!(text.contains("unclosed group. Roomia skipped"), "{text}");
+
+        let set = LanguageSet::from_dirs(
+            Some(&fixtures.join("override/config")),
+            Some(&fixtures.join("override/room")),
+        );
+        let text = render(&set, &BTreeMap::new(), None);
+        assert!(text.contains("replaces built in"), "{text}");
+        assert!(
+            text.contains(
+                "not approved, never run until you approve it with `roomia languages approve \
+                 python`"
+            ),
+            "{text}"
+        );
+    }
 }

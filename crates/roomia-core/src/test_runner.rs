@@ -1150,7 +1150,10 @@ mod tests {
             workspace_file(&workspace, "web/package.json")?,
             r#"{"scripts":{"test":"vitest"}}"#,
         )?;
-        fs::write(workspace_file(&workspace, "py/pyproject.toml")?, "[project]\n")?;
+        fs::write(
+            workspace_file(&workspace, "py/pyproject.toml")?,
+            "[project]\n",
+        )?;
         fs::write(workspace_file(&workspace, "cs/App.csproj")?, "<Project/>\n")?;
         // Skipped through the python spec's ignore_dirs.
         fs::write(workspace_file(&workspace, "venv/pyproject.toml")?, "")?;
@@ -1169,7 +1172,10 @@ mod tests {
 
         // Not approved: python falls back to the old pyproject command, C# has none.
         let found = detect_with(&workspace, &langs, &BTreeMap::new());
-        assert_eq!(detected(&found.commands, ""), Some("cargo test --workspace"));
+        assert_eq!(
+            detected(&found.commands, ""),
+            Some("cargo test --workspace")
+        );
         assert_eq!(detected(&found.commands, "web"), Some("npm test"));
         assert_eq!(detected(&found.commands, "py"), Some("python -m pytest"));
         assert_eq!(detected(&found.commands, "cs"), None);

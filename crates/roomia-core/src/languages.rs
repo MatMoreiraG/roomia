@@ -38,7 +38,10 @@ use crate::{quota::config_root, room::atomic_write};
 /// Every file in `src/languages/builtin/` must be listed here (a test checks it).
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("rust", include_str!("languages/builtin/rust.toml")),
-    ("typescript", include_str!("languages/builtin/typescript.toml")),
+    (
+        "typescript",
+        include_str!("languages/builtin/typescript.toml"),
+    ),
 ];
 
 /// The folder name for user and room specs.
@@ -534,9 +537,9 @@ fn parse_spec(id: &str, text: &str, origin: Origin) -> std::result::Result<Langu
             ));
         }
         if text.is_empty()
-            || !text
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '+'))
+            || !text.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '+')
+            })
         {
             return Err(problem(
                 ext,
@@ -632,7 +635,10 @@ fn limited<'a>(
     if list.len() > MAX_LIST {
         return Err(problem(
             &list[MAX_LIST],
-            format!("{field} has {} entries; at most {MAX_LIST} are allowed.", list.len()),
+            format!(
+                "{field} has {} entries; at most {MAX_LIST} are allowed.",
+                list.len()
+            ),
         ));
     }
     Ok(list)
@@ -693,10 +699,15 @@ fn compile(
         .build()
         .map_err(|error| {
             let detail = error.to_string();
-            let last = detail.lines().last().unwrap_or_default().trim().to_owned();
+            let last = detail.lines().last().unwrap_or_default().trim();
+            let last = last.strip_prefix("error:").unwrap_or(last).trim();
             problem(
                 pattern,
-                format!("pattern {:?} is not a valid regex: {last}", pattern.get_ref()),
+                format!(
+                    "pattern {:?} is not a valid regex: {}.",
+                    pattern.get_ref(),
+                    last.trim_end_matches('.')
+                ),
             )
         })?;
     let names: Vec<&str> = regex.capture_names().flatten().collect();
@@ -971,7 +982,8 @@ mod tests {
             .flatten()
             .filter_map(|entry| {
                 let path = entry.path();
-                (path.extension()? == "toml").then(|| path.file_stem()?.to_str().map(str::to_owned))?
+                (path.extension()? == "toml")
+                    .then(|| path.file_stem()?.to_str().map(str::to_owned))?
             })
             .collect();
         on_disk.sort();
@@ -983,7 +995,10 @@ mod tests {
         assert_eq!(set.invalid(), &[], "built-in specs must load");
         assert_eq!(set.notes(), &[] as &[String]);
         assert_eq!(
-            set.specs().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            set.specs()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
             ["rust", "typescript"]
         );
         assert_eq!(set.for_path("a/b.rs").unwrap().id, "rust");
@@ -1041,7 +1056,10 @@ mod tests {
 
         let unknown_field = find("ruby.toml");
         assert_eq!(unknown_field.line, Some(4), "{unknown_field}");
-        assert!(unknown_field.reason.contains("unknown field"), "{unknown_field}");
+        assert!(
+            unknown_field.reason.contains("unknown field"),
+            "{unknown_field}"
+        );
         assert!(unknown_field.action.contains("no ruby language is loaded"));
 
         let syntax = find("broken.toml");
@@ -1058,7 +1076,10 @@ mod tests {
 
         // The built-ins are untouched and nothing else from the folder loaded.
         assert_eq!(
-            set.specs().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            set.specs()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
             ["rust", "typescript"]
         );
         assert!(set.get("typescript").unwrap().origin.is_built_in());
@@ -1087,8 +1108,11 @@ mod tests {
             DocMarker::Line("//".into()),
         ];
         assert_eq!(
-            leading_doc("/**\n * Hello there.\n * More.\n *\n * Later.\n */\nexport {}\n", &ts)
-                .as_deref(),
+            leading_doc(
+                "/**\n * Hello there.\n * More.\n *\n * Later.\n */\nexport {}\n",
+                &ts
+            )
+            .as_deref(),
             Some("Hello there. More.")
         );
         assert_eq!(
@@ -1133,7 +1157,10 @@ mod tests {
             "name = \"Rust\"\nextensions = [\"rs\"]\ntest_markers = [\"Cargo.toml\"]\n\
              test_command = \"cargo test\"\n",
         )?;
-        fs::write(room.path().join("room.toml"), "# My room\n[tests]\ncommand = ''\n")?;
+        fs::write(
+            room.path().join("room.toml"),
+            "# My room\n[tests]\ncommand = ''\n",
+        )?;
         let set = LanguageSet::from_dirs(None, Some(room.path()));
         let python = set.get("python").unwrap();
         let rust = set.get("rust").unwrap();
@@ -1142,7 +1169,10 @@ mod tests {
         let none = approved(room.path())?;
         assert_eq!(set.command_trust(ts, &none), Some(CommandTrust::Trusted));
         assert_eq!(set.command_trust(rust, &none), Some(CommandTrust::Trusted));
-        assert_eq!(set.command_trust(python, &none), Some(CommandTrust::Proposed));
+        assert_eq!(
+            set.command_trust(python, &none),
+            Some(CommandTrust::Proposed)
+        );
 
         propose(
             room.path(),

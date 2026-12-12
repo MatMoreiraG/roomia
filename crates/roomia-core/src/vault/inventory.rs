@@ -556,9 +556,8 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
             };
             let package = package_for(rel, lang, &packages);
             for (path, line) in found {
-                let target_file =
-                    resolve_import(rel, &path, &exts, &roots, package, &tracked_set)
-                        .filter(|target| target != rel);
+                let target_file = resolve_import(rel, &path, &exts, &roots, package, &tracked_set)
+                    .filter(|target| target != rel);
                 if let Some(target) = target_file.as_deref() {
                     all_edges.insert(ImportEdge {
                         from: rel.clone(),
@@ -810,7 +809,9 @@ fn walk_dir_files(
         }
         let path = entry.path();
         if file_type.is_dir() {
-            if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_ref()) || langs.ignores_dir(&name)
+            if name.starts_with('.')
+                || IGNORED_DIRS.contains(&name.as_ref())
+                || langs.ignores_dir(&name)
             {
                 continue;
             }
@@ -988,8 +989,7 @@ fn scan_imports(content: &str, patterns: &[regex::Regex]) -> Vec<(String, usize)
             for caps in pattern.captures_iter(line) {
                 if let Some(path) = caps.name("path") {
                     let path = path.as_str().trim();
-                    if !path.is_empty() && !out.iter().any(|(p, l)| p == path && *l == index + 1)
-                    {
+                    if !path.is_empty() && !out.iter().any(|(p, l)| p == path && *l == index + 1) {
                         out.push((path.to_owned(), index + 1));
                     }
                 }
@@ -1007,9 +1007,7 @@ fn kind_from_word(text: &str) -> ItemKind {
         .filter(|word| !word.is_empty())
     {
         let kind = match word.to_ascii_lowercase().as_str() {
-            "fn" | "func" | "function" | "def" | "defn" | "method" | "sub" | "proc" => {
-                ItemKind::Fn
-            }
+            "fn" | "func" | "function" | "def" | "defn" | "method" | "sub" | "proc" => ItemKind::Fn,
             "class" | "struct" | "record" | "object" | "data" => ItemKind::Struct,
             "enum" => ItemKind::Enum,
             "interface" | "trait" | "protocol" => ItemKind::Trait,
@@ -3884,7 +3882,12 @@ mod tests {
         assert!(has_edge(&inv, "src/index.ts", "src/types.ts", None));
         assert!(has_edge(&inv, "src/index.ts", "src/models/index.ts", None));
         assert!(has_edge(&inv, "src/index.ts", "src/models/user.ts", None));
-        assert!(has_edge(&inv, "src/models/index.ts", "src/models/user.ts", None));
+        assert!(has_edge(
+            &inv,
+            "src/models/index.ts",
+            "src/models/user.ts",
+            None
+        ));
         // The closing line of a multi-line import, and a bare path under `src`.
         assert!(has_edge(&inv, "src/models/user.ts", "src/util.ts", None));
         assert!(has_edge(&inv, "src/models/user.ts", "src/types.ts", None));
@@ -3904,12 +3907,18 @@ mod tests {
             .iter()
             .map(|d| (d.name.as_str(), d.kind))
             .collect();
-        assert_eq!(names, [("main", ItemKind::Fn), ("VERSION", ItemKind::Const)]);
+        assert_eq!(
+            names,
+            [("main", ItemKind::Fn), ("VERSION", ItemKind::Const)]
+        );
         let main = &index.defines[0];
         assert_eq!(main.visibility, "export");
         assert_eq!(main.doc.as_deref(), Some("Starts the app."));
         assert_eq!((main.start_line, main.end_line), (18, 21));
-        assert!(main.signature.starts_with("export async function main(id: Id)"));
+        assert!(
+            main.signature
+                .starts_with("export async function main(id: Id)")
+        );
         assert!(index.outline.is_empty());
 
         let user = file(&inv, "src/models/user.ts");

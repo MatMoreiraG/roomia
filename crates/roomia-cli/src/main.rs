@@ -543,6 +543,26 @@ enum TestsAction {
     },
 }
 
+#[derive(Subcommand)]
+enum LanguagesAction {
+    /// List every language file, where it came from, its test command and whether that command
+    /// may run, then the skipped files with the reason (the default).
+    List,
+    /// Approve the test_command of language ID from a user or room language file, once for
+    /// this room. Asks at a terminal; agents cannot approve.
+    Approve {
+        /// Language id: the file name without .toml.
+        id: String,
+    },
+    /// Show what roomia reads from each FILE with the current language files: lang, doc,
+    /// outline items and imports.
+    Scan {
+        /// Files to read.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum WaitUntil {
     First,
@@ -1921,6 +1941,18 @@ fn run(
             "{}",
             roomia_core::test_runner::detect_config(&Room::open(room_path)?, write)?
         ),
+        Action::Languages { action } => {
+            // Listing and scanning read `<room>/languages` from any existing folder.
+            let room_dir = room_path.is_dir().then_some(room_path);
+            let text = match action.unwrap_or(LanguagesAction::List) {
+                LanguagesAction::List => languages::list(room_dir)?,
+                LanguagesAction::Approve { id } => {
+                    languages::approve(&Room::open(room_path)?, &id)?
+                }
+                LanguagesAction::Scan { files } => languages::scan(room_dir, &files)?,
+            };
+            print!("{text}");
+        }
         Action::Check { dir, base } => {
             let room = Room::open(room_path)?;
             let (text, code) = check_text(roomia_core::check::run_in(
