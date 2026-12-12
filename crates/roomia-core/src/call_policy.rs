@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{platform::SandboxHome, workspace::Access};
+use crate::{platform::SandboxHome, profile::ROOM_TOML_TABLES, workspace::Access};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -666,6 +666,13 @@ impl RoomPolicy {
     pub(crate) fn parse(text: &str) -> Result<Self> {
         let mut policy = Self::default();
         let mut root: toml::Table = toml::from_str(text)?;
+        for key in root.keys() {
+            ensure!(
+                ROOM_TOML_TABLES.contains(&key.as_str()),
+                "unknown room.toml setting {key}; expected one of {}",
+                ROOM_TOML_TABLES.join(", ")
+            );
+        }
         let mut room = field(&mut root, "room")?.unwrap_or_default();
         policy.chairs = field(&mut room, "chairs")?.unwrap_or(policy.chairs);
         ensure!(policy.chairs > 0, "[room].chairs must be positive");
@@ -1099,6 +1106,7 @@ hide = [
 
     #[test]
     fn config_sections_reject_unknown_keys() {
+        assert!(error("[unknown]\nsetting = 1").contains("unknown room.toml setting unknown"));
         assert!(error("[merge]\nunknown = 1").contains("unknown setting merge.unknown"));
         assert!(error("[tests]\nunknown = 1").contains("unknown setting tests.unknown"));
     }

@@ -9,7 +9,7 @@
 //!   refuses to start; built-in agents left out are written to routing.toml as disabled. Without
 //!   the list every built-in agent is in and routing skips the missing ones, as before profiles.
 //! - the room.toml tables ([`ROOM_TABLES`]) with the room.toml keys, including `[workspace] path`,
-//!   `[tests]`, `[check]`, `[posture] leader` and `[limits.AGENT]`.
+//!   `[tests]`, `[check]`, `[posture] leader`, `[limits.AGENT]` and `[vault]`.
 //! - `[routing.AGENT]`: the routing.toml keys of an agent. A registered account (`claude2`) needs
 //!   no `adapter`; its adapter and directory come from the user's account list at `roomia init`.
 //! - `leader_may_change = ["room.chairs"]`: the 'leader may change' checkbox of each setting
@@ -17,9 +17,9 @@
 //!   the sandbox, commit or push permission, `[tests]`, the workspace path and `[posture] leader`
 //!   are never offered to the leader even though a profile may set them.
 //!
-//! Only `profile` (the room's link to its profile), an account's `config_dir` (derived from
-//! `roomia account`) and legacy `routing.AGENT.limits` (use `[limits.AGENT]`) are refused in a
-//! profile.
+//! The room keeps its own `profile` link and `[languages]` approvals and proposals. Profiles
+//! also refuse an account's `config_dir` (derived from `roomia account`) and legacy
+//! `routing.AGENT.limits` (use `[limits.AGENT]`).
 //!
 //! `roomia init [NAME]` renders the profile into the new room's room.toml and routing.toml
 //! ([`Profile::render`]) and records the profile in room.toml as `[profile] name = "NAME"`
@@ -62,6 +62,7 @@ use crate::{
     room::Room,
     route::{self, Settings, valid_agent_name},
     settings::{self, SettingsFile},
+    vault::Vault,
 };
 
 /// The profile roomia ships; it gives the settings a room had before profiles existed.
@@ -69,7 +70,7 @@ pub const STANDARD: &str = "standard";
 const STANDARD_TEXT: &str = include_str!("../profiles/standard.toml");
 
 /// The room.toml tables a profile may set.
-pub const ROOM_TABLES: [&str; 17] = [
+pub const ROOM_TABLES: [&str; 18] = [
     "room",
     "workspace",
     "calls",
@@ -87,6 +88,42 @@ pub const ROOM_TABLES: [&str; 17] = [
     "sandbox",
     "protect",
     "roles",
+    Vault::SETTINGS_TABLE,
+];
+
+/// Top-level names accepted by the room.toml readers, including room-owned tables.
+pub(crate) const ROOM_TOML_TABLES: [&str; 20] = [
+    "room",
+    "workspace",
+    "calls",
+    "mcp",
+    "merge",
+    "tests",
+    "check",
+    "leader",
+    "accounts",
+    "limits",
+    "lessons",
+    "statusline",
+    "on_finish",
+    "posture",
+    "sandbox",
+    "protect",
+    "roles",
+    Vault::SETTINGS_TABLE,
+    "profile",
+    "languages",
+];
+
+const NOT_IN_PROFILES: [(&str, &str); 2] = [
+    (
+        "profile",
+        "profile belongs in a room's room.toml, not in a profile",
+    ),
+    (
+        "languages",
+        "[languages] holds local test command approvals and proposals",
+    ),
 ];
 
 /// The 'leader may change' checkbox: the settings (`room.chairs`) the leader may change.
@@ -381,10 +418,9 @@ impl Profile {
                 format!("{LEADER_MAY_CHANGE} must be an array of settings such as \"room.chairs\"")
             })?
             .unwrap_or_default();
-        ensure!(
-            !root.contains_key("profile"),
-            "profile belongs in a room's room.toml, not in a profile"
-        );
+        for (table, reason) in NOT_IN_PROFILES {
+            ensure!(!root.contains_key(table), "{reason}");
+        }
         if let Some(value) = root.get("workspace") {
             ensure!(
                 value.is_table(),
@@ -642,6 +678,7 @@ fn check_room_settings(root: &toml::Table) -> Result<()> {
     crate::call_policy::sandbox_settings(&mut root.clone())?;
     crate::lessons::max_lines_in(&text)?;
     crate::quota::limits::validate_room_limits(root)?;
+    Vault::validate_settings(root)?;
     if let Some(toml::Value::Table(posture)) = root.get("posture")
         && let Some(value) = posture.get("leader")
     {
@@ -826,6 +863,31 @@ mod tests {
     }
 
     #[test]
+    fn room_toml_tables_are_profile_settings_or_documented_exceptions() {
+        for table in ROOM_TOML_TABLES {
+            let excepted = NOT_IN_PROFILES.iter().any(|(name, _)| *name == table);
+            assert_ne!(
+                ROOM_TABLES.contains(&table),
+                excepted,
+                "{table} must be in ROOM_TABLES or have a reason in NOT_IN_PROFILES"
+            );
+        }
+        for table in ROOM_TABLES {
+            assert!(
+                ROOM_TOML_TABLES.contains(&table),
+                "unknown room table {table}"
+            );
+        }
+        for (table, reason) in NOT_IN_PROFILES {
+            assert!(
+                ROOM_TOML_TABLES.contains(&table),
+                "unknown exception {table}"
+            );
+            assert!(!reason.trim().is_empty(), "missing reason for {table}");
+        }
+    }
+
+    #[test]
     fn standard_renders_the_files_a_room_had_before_profiles() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let legacy = Room::init(dir.path().join("legacy"))?;
@@ -975,8 +1037,16 @@ weekly_cap = 80
                 "account's directory",
             ),
             ("[rooom]\nchairs = 2\n", "unknown setting rooom"),
+            (
+                "[languages.approved]\nrust = 'cargo check'\n",
+                "local test command approvals and proposals",
+            ),
             ("[room]\nchairs = 0\n", "chairs must be positive"),
             ("[room]\nchair = 2\n", "unknown setting room.chair"),
+            (
+                "[vault]\ngarden_daily_token = 20000000\n",
+                "unknown setting vault.garden_daily_token",
+            ),
             ("[calls]\ntimeout = \"soon\"\n", "timeout"),
             ("[routing.codex]\nweight = \"high\"\n", "weight"),
             ("[routing.nope]\nadapter = \"nope\"\n", "unknown adapter"),
