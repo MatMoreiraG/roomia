@@ -1,0 +1,708 @@
+//! Consent and lease data stored in grants.toml.
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::Path,
+};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, TimeDelta, Utc};
+use roomia_core::toml_diagnostic::line_of;
+use tempfile::NamedTempFile;
+use toml_edit::{Document, DocumentMut, InlineTable, Item, Table, TableLike, Value};
+
+use crate::manifest::{COMMON, DANGEROUS, DEFAULT_LEASE_DAYS, Manifest, valid_id};
+
+pub const FILE_NAME: &str = "grants.toml";
+const LEASE_KEYS: &[&str] = &["last_check", "lease_days", "expiry"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    App,
+    Terminal,
+}
+
+impl By {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScopeValue {
+    Text(String),
+    Number(i64),
+    List(Vec<String>),
+    Labels(BTreeMap<String, String>),
+}
+
+impl ScopeValue {
+    fn parse(key: &str, value: &Value) -> Option<Self> {
+        match key {
+            "hosts" | "folders" | "agents" | "paths" => Some(Self::List(
+                value
+                    .as_array()?
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<_>>()?,
+            )),
+            "requests_per_minute"
+            | "megabytes_per_day"
+            | "max_per_day"
+            | "min_width"
+            | "min_height" => value.as_integer().filter(|v| *v > 0).map(Self::Number),
+            "names" => Some(Self::Labels(
+                value
+                    .as_inline_table()?
+                    .iter()
+                    .map(|(name, label)| Some((name.to_owned(), label.as_str()?.to_owned())))
+                    .collect::<Option<_>>()?,
+            )),
+            _ => Some(Self::Text(value.as_str()?.to_owned())),
+        }
+    }
+
+    fn to_toml(&self) -> Value {
+        match self {
+            Self::Text(text) => Value::from(text.as_str()),
+            Self::Number(number) => Value::from(*number),
+            Self::List(items) => Value::Array(items.iter().map(String::as_str).collect()),
+            Self::Labels(labels) => Value::InlineTable(
+                labels
+                    .iter()
+                    .map(|(name, label)| (name.as_str(), label.as_str()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Scope(BTreeMap<String, ScopeValue>);
+
+impl Scope {
+    fn to_toml(&self) -> InlineTable {
+        self.0
+            .iter()
+            .map(|(key, value)| (key, value.to_toml()))
+            .collect()
+    }
+}
+
+fn scope_keys(permission: &str) -> &[&str] {
+    match permission {
+        "net" => &["hosts", "requests_per_minute", "megabytes_per_day"],
+        "notes" => &["folders"],
+        "jobs" => &["agents", "max_per_day"],
+        "files" => &["paths"],
+        "secrets" => &["names"],
+        "surface" => &["title", "min_width", "min_height"],
+        "data" => &["theme", "icons", "planet", "continents"],
+        _ => &[],
+    }
+}
+
+fn available(permission: &str) -> bool {
+    matches!(
+        permission,
+        "settings" | "storage" | "timer" | "room-status" | "secrets" | "net"
+    )
+}
+
+pub fn declared(manifest: &Manifest, permission: &str) -> bool {
+    available(permission)
+        && if permission == "net" {
+            manifest
+                .permissions
+                .dangerous
+                .iter()
+                .any(|p| p == permission)
+        } else {
+            manifest.permissions.common.iter().any(|p| p == permission)
+        }
+}
+
+fn manifest_scope(manifest: &Manifest, permission: &str) -> Scope {
+    let mut scope = BTreeMap::new();
+    match permission {
+        "net" => {
+            if let Some(net) = &manifest.permissions.net {
+                scope.insert("hosts".into(), ScopeValue::List(net.hosts.clone()));
+                scope.insert(
+                    "requests_per_minute".into(),
+                    ScopeValue::Number(net.requests_per_minute as i64),
+                );
+                scope.insert(
+                    "megabytes_per_day".into(),
+                    ScopeValue::Number(net.megabytes_per_day as i64),
+                );
+            }
+        }
+        "secrets" => {
+            if let Some(secrets) = &manifest.secrets {
+                scope.insert("names".into(), ScopeValue::Labels(secrets.names.clone()));
+            }
+        }
+        _ => {}
+    }
+    Scope(scope)
+}
+
+pub fn requested_scope(manifest: &Manifest, permission: &str) -> InlineTable {
+    manifest_scope(manifest, permission).to_toml()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Grant {
+    scope: Scope,
+    module_sha256: String,
+    at: DateTime<Utc>,
+    by: By,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub last_check: DateTime<Utc>,
+    pub lease_days: u64,
+    pub expiry: DateTime<Utc>,
+}
+
+impl Lease {
+    fn new(last_check: DateTime<Utc>, lease_days: u64) -> Result<Self> {
+        ensure!(
+            (1..=DEFAULT_LEASE_DAYS).contains(&lease_days),
+            "lease_days must be between 1 and {DEFAULT_LEASE_DAYS}"
+        );
+        let expiry = last_check
+            .checked_add_signed(TimeDelta::days(lease_days as i64))
+            .context("lease expiry is out of range")?;
+        Ok(Self {
+            last_check,
+            lease_days,
+            expiry,
+        })
+    }
+
+    pub fn expired(&self, now: DateTime<Utc>) -> bool {
+        now < self.last_check || now >= self.expiry
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PluginGrants {
+    lease: Lease,
+    grants: BTreeMap<String, Grant>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grants(BTreeMap<String, PluginGrants>);
+
+impl Grants {
+    pub fn read(path: &Path) -> Result<Self> {
+        Self::parse(path, &read_text(path)?)
+    }
+
+    pub fn parse(path: &Path, text: &str) -> Result<Self> {
+        let source = Source { path, text };
+        let document = Document::parse(text)
+            .map_err(|error| source.error(error.span().map(|span| span.start), error.message()))?;
+        let mut plugins = BTreeMap::new();
+        for (id, item) in document.iter() {
+            let offset = key_offset(document.as_table(), id);
+            valid_id(id)
+                .map_err(|err| source.error(offset, format!("invalid plugin ID {id:?}: {err}")))?;
+            let table = item
+                .as_table()
+                .ok_or_else(|| source.error(offset, "expected a plugin table"))?;
+            plugins.insert(id.to_owned(), source.plugin(table, offset)?);
+        }
+        Ok(Self(plugins))
+    }
+
+    /// Atomically replace the file. Use update for read-modify-write operations.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let parent = parent(path);
+        fs::create_dir_all(parent)?;
+        let mut temp = NamedTempFile::new_in(parent)?;
+        temp.write_all(self.to_toml().as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)
+            .with_context(|| format!("replacing {}", path.display()))?;
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Serialize changes from separate terminal and app processes.
+    pub fn update<T>(path: &Path, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        fs::create_dir_all(parent(path))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut grants = Self::read(path)?;
+        let result = change(&mut grants)?;
+        grants.write(path)?;
+        Ok(result)
+    }
+
+    pub fn lease(&self, id: &str) -> Option<&Lease> {
+        self.0.get(id).map(|plugin| &plugin.lease)
+    }
+
+    pub fn lease_expired(&self, manifest: &Manifest, now: DateTime<Utc>) -> bool {
+        self.lease(&manifest.id).is_some_and(|lease| {
+            lease.expired(now)
+                || now.signed_duration_since(lease.last_check)
+                    >= TimeDelta::days(manifest.lease_days as i64)
+        })
+    }
+
+    /// Record a new successful lease check without changing any of the grants.
+    pub fn renew(&mut self, manifest: &Manifest, now: DateTime<Utc>) -> Result<()> {
+        let lease = Lease::new(now, manifest.lease_days)?;
+        self.0
+            .entry(manifest.id.clone())
+            .and_modify(|plugin| plugin.lease = lease.clone())
+            .or_insert_with(|| PluginGrants {
+                lease,
+                grants: BTreeMap::new(),
+            });
+        Ok(())
+    }
+
+    pub fn grant(
+        &mut self,
+        manifest: &Manifest,
+        permission: &str,
+        by: By,
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        ensure!(
+            declared(manifest, permission),
+            "{} does not declare an available {permission} permission",
+            manifest.id
+        );
+        let hash = manifest
+            .module_sha256
+            .as_deref()
+            .context("plugin has no module SHA-256")?;
+        if !self.0.contains_key(&manifest.id) {
+            self.renew(manifest, at)?;
+        }
+        self.0
+            .get_mut(&manifest.id)
+            .expect("lease exists")
+            .grants
+            .insert(
+                permission.to_owned(),
+                Grant {
+                    scope: manifest_scope(manifest, permission),
+                    module_sha256: hash.to_ascii_lowercase(),
+                    at,
+                    by,
+                },
+            );
+        Ok(())
+    }
+
+    pub fn revoke(&mut self, id: &str, permission: Option<&str>) -> usize {
+        let Some(plugin) = self.0.get_mut(id) else {
+            return 0;
+        };
+        match permission {
+            Some(permission) => usize::from(plugin.grants.remove(permission).is_some()),
+            None => {
+                let count = plugin.grants.len();
+                plugin.grants.clear();
+                count
+            }
+        }
+    }
+
+    pub fn is_granted(&self, manifest: &Manifest, permission: &str, now: DateTime<Utc>) -> bool {
+        let Some(plugin) = self.0.get(&manifest.id) else {
+            return false;
+        };
+        if !declared(manifest, permission) || self.lease_expired(manifest, now) {
+            return false;
+        }
+        plugin.grants.get(permission).is_some_and(|grant| {
+            manifest
+                .module_sha256
+                .as_deref()
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&grant.module_sha256))
+                && grant.scope == manifest_scope(manifest, permission)
+        })
+    }
+
+    fn to_toml(&self) -> String {
+        let mut document = DocumentMut::new();
+        for (id, plugin) in &self.0 {
+            let mut table = Table::new();
+            table.insert(
+                "last_check",
+                toml_edit::value(plugin.lease.last_check.to_rfc3339()),
+            );
+            table.insert(
+                "lease_days",
+                toml_edit::value(plugin.lease.lease_days as i64),
+            );
+            table.insert("expiry", toml_edit::value(plugin.lease.expiry.to_rfc3339()));
+            for (permission, grant) in &plugin.grants {
+                let mut record = Table::new();
+                if !grant.scope.0.is_empty() {
+                    record.insert("scope", toml_edit::value(grant.scope.to_toml()));
+                }
+                record.insert("module_sha256", toml_edit::value(&grant.module_sha256));
+                record.insert("at", toml_edit::value(grant.at.to_rfc3339()));
+                record.insert("by", toml_edit::value(grant.by.as_str()));
+                table.insert(permission, Item::Table(record));
+            }
+            document.insert(id, Item::Table(table));
+        }
+        document.to_string()
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub(crate) fn read_text(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn key_offset(table: &dyn TableLike, key: &str) -> Option<usize> {
+    table
+        .key(key)
+        .and_then(|key| key.span())
+        .map(|span| span.start)
+}
+
+struct Source<'a> {
+    path: &'a Path,
+    text: &'a str,
+}
+
+impl Source<'_> {
+    fn error(&self, offset: Option<usize>, message: impl std::fmt::Display) -> anyhow::Error {
+        anyhow::anyhow!(
+            "{}:{}: {message}",
+            self.path.display(),
+            offset.map_or(1, |at| line_of(self.text, at))
+        )
+    }
+
+    fn plugin(&self, table: &Table, offset: Option<usize>) -> Result<PluginGrants> {
+        let mut grants = BTreeMap::new();
+        for (permission, item) in table.iter() {
+            if LEASE_KEYS.contains(&permission) {
+                continue;
+            }
+            let at = key_offset(table, permission);
+            if !COMMON.contains(&permission) && !DANGEROUS.contains(&permission) {
+                return Err(self.error(at, format!("unknown permission or key {permission:?}")));
+            }
+            let grant = item
+                .as_table()
+                .ok_or_else(|| self.error(at, "expected a permission table"))?;
+            grants.insert(permission.to_owned(), self.grant(permission, grant, at)?);
+        }
+        let lease = if LEASE_KEYS.iter().any(|key| table.contains_key(key)) {
+            let last_check = self.timestamp(table, "last_check", offset)?;
+            let days_at = key_offset(table, "lease_days").or(offset);
+            let days = table
+                .get("lease_days")
+                .and_then(Item::as_integer)
+                .and_then(|days| u64::try_from(days).ok())
+                .ok_or_else(|| self.error(days_at, "expected an integer lease_days"))?;
+            let lease = Lease::new(last_check, days).map_err(|err| self.error(days_at, err))?;
+            if self.timestamp(table, "expiry", offset)? != lease.expiry {
+                return Err(self.error(
+                    key_offset(table, "expiry"),
+                    "expiry must equal last_check plus lease_days",
+                ));
+            }
+            lease
+        } else {
+            let first = grants
+                .values()
+                .map(|grant| grant.at)
+                .min()
+                .ok_or_else(|| self.error(offset, "expected lease or grant data"))?;
+            Lease::new(first, DEFAULT_LEASE_DAYS).map_err(|err| self.error(offset, err))?
+        };
+        Ok(PluginGrants { lease, grants })
+    }
+
+    fn grant(&self, permission: &str, table: &Table, offset: Option<usize>) -> Result<Grant> {
+        for (key, _) in table.iter() {
+            if !["scope", "module_sha256", "at", "by"].contains(&key) {
+                return Err(
+                    self.error(key_offset(table, key), format!("unknown grant key {key:?}"))
+                );
+            }
+        }
+        let mut scope = BTreeMap::new();
+        if let Some(item) = table.get("scope") {
+            let at = key_offset(table, "scope");
+            let inline = item
+                .as_inline_table()
+                .ok_or_else(|| self.error(at, "expected an inline scope table"))?;
+            for (key, value) in inline.iter() {
+                let at = key_offset(inline, key).or(at);
+                if !scope_keys(permission).contains(&key) {
+                    return Err(self.error(at, format!("unknown scope key {key:?}")));
+                }
+                let value = ScopeValue::parse(key, value).ok_or_else(|| {
+                    self.error(at, format!("invalid value for scope key {key:?}"))
+                })?;
+                scope.insert(key.to_owned(), value);
+            }
+        }
+        let hash = self.string(table, "module_sha256", offset)?;
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(self.error(
+                key_offset(table, "module_sha256"),
+                "expected a hexadecimal SHA-256",
+            ));
+        }
+        let by = match self.string(table, "by", offset)? {
+            "app" => By::App,
+            "terminal" => By::Terminal,
+            _ => {
+                return Err(
+                    self.error(key_offset(table, "by"), "expected by to be app or terminal")
+                );
+            }
+        };
+        Ok(Grant {
+            scope: Scope(scope),
+            module_sha256: hash.to_ascii_lowercase(),
+            at: self.timestamp(table, "at", offset)?,
+            by,
+        })
+    }
+
+    fn string<'a>(&self, table: &'a Table, key: &str, offset: Option<usize>) -> Result<&'a str> {
+        table.get(key).and_then(Item::as_str).ok_or_else(|| {
+            self.error(
+                key_offset(table, key).or(offset),
+                format!("expected a string for {key}"),
+            )
+        })
+    }
+
+    fn timestamp(&self, table: &Table, key: &str, offset: Option<usize>) -> Result<DateTime<Utc>> {
+        self.string(table, key, offset)?.parse().map_err(|err| {
+            self.error(
+                key_offset(table, key),
+                format!("invalid {key} timestamp: {err}"),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) const MANIFEST: &str = r#"schema = 1
+id = "hello"
+name = "Hello"
+version = "0.1.0"
+kind = "plugin"
+description = "Greets the room."
+code_license = "MIT"
+api = "0.1"
+platforms = ["linux"]
+module = "plugin.wasm"
+module_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[permissions]
+common = ["settings", "timer"]
+dangerous = ["net"]
+
+[permissions.net]
+hosts = ["example.test"]
+requests_per_minute = 10
+megabytes_per_day = 2
+"#;
+
+    pub(crate) fn manifest() -> Manifest {
+        Manifest::parse(Path::new("manifest.toml"), MANIFEST).unwrap()
+    }
+
+    fn time() -> DateTime<Utc> {
+        "2026-12-12T10:04:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn reserved_anchors_id_reports_the_manifest_line() {
+        let text = MANIFEST.replace("id = \"hello\"", "id = \"anchors\"");
+        let problems = Manifest::parse(Path::new("manifest.toml"), &text).unwrap_err();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].line, 2);
+        assert!(problems[0].suggestion.contains("reserved name anchors"));
+    }
+
+    #[test]
+    fn grant_round_trip_preserves_identity_scope_time_and_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let manifest = manifest();
+        let mut grants = Grants::read(&path).unwrap();
+        grants.grant(&manifest, "net", By::App, time()).unwrap();
+        grants
+            .grant(&manifest, "settings", By::Terminal, time())
+            .unwrap();
+        grants.write(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[hello.net]"));
+        assert!(text.contains("hosts = [\"example.test\"]"));
+        assert!(text.contains("lease_days = 3"));
+        assert_eq!(Grants::read(&path).unwrap(), grants);
+        assert!(grants.is_granted(&manifest, "net", time()));
+        assert!(grants.is_granted(&manifest, "settings", time()));
+        assert!(!grants.is_granted(&manifest, "timer", time()));
+    }
+
+    #[test]
+    fn grants_are_bound_to_the_module_and_scope() {
+        let mut manifest = manifest();
+        let mut grants = Grants::default();
+        grants
+            .grant(&manifest, "net", By::Terminal, time())
+            .unwrap();
+        manifest
+            .permissions
+            .net
+            .as_mut()
+            .unwrap()
+            .hosts
+            .push("more.test".into());
+        assert!(!grants.is_granted(&manifest, "net", time()));
+        manifest.permissions.net.as_mut().unwrap().hosts.pop();
+        manifest.module_sha256 = Some("b".repeat(64));
+        assert!(!grants.is_granted(&manifest, "net", time()));
+    }
+
+    #[test]
+    fn unknown_keys_report_the_line_at_each_level() {
+        let path = Path::new(FILE_NAME);
+        let mut grants = Grants::default();
+        grants.grant(&manifest(), "net", By::App, time()).unwrap();
+        let text = grants.to_toml();
+        for (field, typo) in [
+            ("lease_days", "lease_day"),
+            ("[hello.net]", "[hello.nte]"),
+            ("module_sha256", "module_sha25"),
+            ("requests_per_minute", "request_per_minute"),
+        ] {
+            let line = 1 + text.lines().position(|line| line.contains(field)).unwrap();
+            let error = Grants::parse(path, &text.replace(field, typo)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("grants.toml:{line}: unknown")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn old_grant_layout_uses_a_three_day_lease() {
+        let text = format!(
+            "[hello.timer]\nmodule_sha256 = \"{}\"\nat = \"2026-12-12T10:04:00Z\"\nby = \"terminal\"\n",
+            "a".repeat(64),
+        );
+        let grants = Grants::parse(Path::new(FILE_NAME), &text).unwrap();
+        assert_eq!(grants.lease("hello").unwrap().lease_days, 3);
+        assert!(grants.is_granted(&manifest(), "timer", time() + TimeDelta::days(2)));
+        assert!(!grants.is_granted(&manifest(), "timer", time() + TimeDelta::days(3)));
+    }
+
+    #[test]
+    fn expired_lease_denies_common_and_dangerous_grants_until_renewal() {
+        let text = MANIFEST.replace("schema = 1", "schema = 1\nlease_days = 1");
+        let manifest = Manifest::parse(Path::new("manifest.toml"), &text).unwrap();
+        let mut grants = Grants::default();
+        let at = time();
+        for permission in ["timer", "net"] {
+            grants
+                .grant(&manifest, permission, By::Terminal, at)
+                .unwrap();
+        }
+        let expiry = at + TimeDelta::days(1);
+        assert_eq!(grants.lease("hello").unwrap().expiry, expiry);
+        assert!(grants.is_granted(&manifest, "timer", expiry - TimeDelta::nanoseconds(1)));
+        assert!(!grants.is_granted(&manifest, "timer", expiry));
+        assert!(!grants.is_granted(&manifest, "net", expiry));
+        grants
+            .grant(&manifest, "net", By::Terminal, expiry)
+            .unwrap();
+        assert!(!grants.is_granted(&manifest, "net", expiry));
+
+        grants.renew(&manifest, expiry).unwrap();
+        let lease = grants.lease("hello").unwrap();
+        assert_eq!(lease.last_check, expiry);
+        assert_eq!(lease.lease_days, 1);
+        assert_eq!(lease.expiry, expiry + TimeDelta::days(1));
+        assert!(grants.is_granted(&manifest, "net", expiry));
+        assert!(grants.is_granted(&manifest, "timer", expiry));
+    }
+
+    #[test]
+    fn updates_serialize_and_failed_changes_leave_the_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        std::thread::scope(|thread| {
+            for permission in ["settings", "timer", "net"] {
+                let path = &path;
+                thread.spawn(move || {
+                    Grants::update(path, |grants| {
+                        grants.grant(&manifest(), permission, By::App, time())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+
+        let before = fs::read(&path).unwrap();
+        let error = Grants::update(&path, |grants| -> Result<()> {
+            assert_eq!(grants.revoke("hello", None), 3);
+            anyhow::bail!("aborted grant update");
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "aborted grant update");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        Grants::update(&path, |grants| {
+            assert_eq!(grants.revoke("hello", Some("settings")), 1);
+            assert!(grants.is_granted(&manifest(), "timer", time()));
+            assert_eq!(grants.revoke("hello", None), 2);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !Grants::read(&path)
+                .unwrap()
+                .is_granted(&manifest(), "timer", time())
+        );
+    }
+}

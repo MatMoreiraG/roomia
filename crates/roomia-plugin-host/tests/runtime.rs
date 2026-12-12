@@ -5,8 +5,8 @@ use std::process::{Command, Stdio};
 
 use roomia_plugin_host::Runtime;
 use roomia_plugin_host::frames::{
-    API_VERSION, Call, Capability, Event, HostError, Limit, Limits, Load, MAX_FRAME_BYTES, Request,
-    Response, Value, read_frame, write_frame,
+    API_VERSION, Call, Capability, Event, HostError, Import, ImportValue, Limit, Limits, Load,
+    MAX_FRAME_BYTES, Request, Response, Value, read_frame, write_frame,
 };
 
 const COMPONENT: &str = r#"
@@ -23,6 +23,7 @@ const COMPONENT: &str = r#"
                 {init}
                 i32.const 0)
             (func (export "on-event") (param i32 i32 i32) (result i32)
+                {on_event}
                 i32.const 0)
             (func (export "shutdown"))
         )
@@ -55,6 +56,7 @@ fn component(imports: &str, extra: &str, init: &str) -> String {
         .replace("{pages}", "1")
         .replace("{extra}", extra)
         .replace("{init}", init)
+        .replace("{on_event}", "")
 }
 
 fn write_component(path: &Path, wat: &str) {
@@ -172,9 +174,8 @@ fn undeclared_and_inexact_imports_are_refused_before_start() {
     }
 }
 
-#[test]
-fn declared_timer_without_grant_is_linked_and_denied() {
-    let wat = COMPONENT
+fn timer_component() -> String {
+    COMPONENT
         .replace(
             "{imports}",
             r#"
@@ -191,10 +192,15 @@ fn declared_timer_without_grant_is_linked_and_denied() {
         .replace("{instance_args}", r#"(with "timer" (instance $imports))"#)
         .replace("{pages}", "1")
         .replace("{extra}", "")
-        .replace("{init}", "(call $clear (i32.const 1))");
+        .replace("{init}", "(call $clear (i32.const 1))")
+        .replace("{on_event}", "(call $clear (i32.const 1))")
+}
+
+#[test]
+fn declared_timer_without_grant_is_linked_and_denied() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("plugin.wasm");
-    write_component(&path, &wat);
+    write_component(&path, &timer_component());
     let mut load = load_request(path);
     load.declared.insert(Capability::Timer);
 
@@ -205,6 +211,49 @@ fn declared_timer_without_grant_is_linked_and_denied() {
         reply.activity.denied,
         BTreeMap::from([(Capability::Timer, 1)])
     );
+}
+
+#[test]
+fn brokered_host_checks_again_after_a_grant_is_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plugin.wasm");
+    write_component(&path, &timer_component());
+    let mut load = load_request(path);
+    load.declared.insert(Capability::Timer);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roomia-plugin-host"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    write_frame(&mut input, &Request::BrokeredLoad(load)).unwrap();
+    assert!(matches!(
+        read_frame(&mut output).unwrap(),
+        Some(Response::Loaded(Ok(_)))
+    ));
+    for (call, decision) in [
+        (Call::Init, Ok(ImportValue::Unit)),
+        (
+            Call::OnEvent(Event::Revoked("timer".into())),
+            Err(HostError::Denied(Capability::Timer)),
+        ),
+    ] {
+        write_frame(&mut input, &Request::Call(call)).unwrap();
+        assert_eq!(
+            read_frame(&mut output).unwrap(),
+            Some(Response::Import(Import::TimerClear))
+        );
+        let result = decision.as_ref().map(|_| ()).map_err(Clone::clone);
+        write_frame(&mut input, &Request::ImportResult(decision)).unwrap();
+        let Some(Response::Called(reply)) = read_frame(&mut output).unwrap() else {
+            panic!("expected a call reply");
+        };
+        assert_eq!(reply.result, result);
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -275,15 +324,8 @@ fn hello_component() {
         .map(|path| example.join(path))
         .unwrap_or_else(|| example.join("target"));
     let path = target_dir.join("wasm32-unknown-unknown/release/plugin.wasm");
-    match path.try_exists() {
-        Ok(false) => {
-            eprintln!(
-                "Skipping hello_component: {} is missing. Build it with examples/plugins/hello/build.sh.",
-                path.display()
-            );
-            return;
-        }
-        result => assert!(result.unwrap()),
+    if !path.try_exists().unwrap() && !build_hello(&example, &path) {
+        return;
     }
 
     let mut load = load_request(path.clone());
@@ -321,4 +363,75 @@ fn hello_component() {
         BTreeMap::from([(Capability::Timer, 1)])
     );
     assert!(init.activity.timers.is_empty());
+}
+
+fn build_hello(example: &Path, output: &Path) -> bool {
+    let wasm_tools = std::env::var_os("WASM_TOOLS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local/bin/wasm-tools"))
+                .filter(|path| path.is_file())
+                .unwrap_or_else(|| PathBuf::from("wasm-tools"))
+        });
+    let version = match Command::new(&wasm_tools)
+        .arg("--version")
+        .current_dir(example)
+        .status()
+    {
+        Ok(status) => status,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            eprintln!("Skipping hello_component: wasm-tools is missing.");
+            return false;
+        }
+        Err(err) => panic!("starting wasm-tools: {err}"),
+    };
+    assert!(version.success(), "wasm-tools --version failed");
+
+    let target = "wasm32-unknown-unknown";
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let libdir = Command::new(rustc)
+        .args(["--target", target, "--print", "target-libdir"])
+        .current_dir(example)
+        .output()
+        .expect("running rustc to find the wasm32 target");
+    assert!(
+        libdir.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&libdir.stderr)
+    );
+    let libdir = String::from_utf8(libdir.stdout).unwrap();
+    let has_core = match std::fs::read_dir(libdir.trim()) {
+        Ok(entries) => entries.map(Result::unwrap).any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("libcore-") && name.ends_with(".rlib")
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => panic!("reading the Rust target libraries: {err}"),
+    };
+    if !has_core {
+        eprintln!("Skipping hello_component: the Rust target {target} is missing.");
+        return false;
+    }
+
+    let build = Command::new("sh")
+        .arg("build.sh")
+        .current_dir(example)
+        .env("WASM_TOOLS", wasm_tools)
+        .output()
+        .expect("running examples/plugins/hello/build.sh");
+    assert!(
+        build.status.success(),
+        "examples/plugins/hello/build.sh failed ({}):\n{}\n{}",
+        build.status,
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(
+        output.is_file(),
+        "build did not produce {}",
+        output.display()
+    );
+    true
 }

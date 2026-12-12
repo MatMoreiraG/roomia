@@ -20,7 +20,7 @@ pub const FILE_NAME: &str = "manifest.toml";
 pub const MAX_BYTES: usize = 64 * 1024;
 
 const PLATFORMS: &[&str] = &["linux", "windows", "macos"];
-const COMMON: &[&str] = &[
+pub(crate) const COMMON: &[&str] = &[
     "settings",
     "storage",
     "timer",
@@ -32,9 +32,9 @@ const COMMON: &[&str] = &[
     "ui.command",
     "ui.status",
 ];
-const DANGEROUS: &[&str] = &["net", "notes", "jobs", "files"];
+pub(crate) const DANGEROUS: &[&str] = &["net", "notes", "jobs", "files"];
 const NEVER: &[&str] = &["logins", "renderer", "process", "room-config"];
-const DEFAULT_LEASE_DAYS: u64 = 3;
+pub(crate) const DEFAULT_LEASE_DAYS: u64 = 3;
 
 #[derive(Debug)]
 pub struct Manifest {
@@ -585,7 +585,11 @@ fn pinned_toolchain(value: &str) -> bool {
         .is_some_and(|(tool, version)| !tool.trim().is_empty() && api_version(version))
 }
 
-fn valid_id(id: &str) -> Rule {
+pub(crate) fn valid_id(id: &str) -> Rule {
+    rule(
+        id != "anchors",
+        "Choose an ID other than the reserved name anchors.",
+    )?;
     rule(
         id.len() <= 40
             && id.starts_with(|c: char| c.is_ascii_lowercase())

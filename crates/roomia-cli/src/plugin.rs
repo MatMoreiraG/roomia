@@ -1,9 +1,21 @@
-//! Check a plugin manifest before installing the plugin.
+//! Check, grant permissions to, and run local plugins.
 
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    env,
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+};
 
+use anyhow::{Context, Result, bail, ensure};
+use chrono::Utc;
 use clap::Subcommand;
-use roomia_plugin::manifest::{FILE_NAME, Manifest};
+use roomia_core::quota::config_root;
+use roomia_plugin::{
+    broker,
+    grants::{self, By, Grants},
+    manifest::{FILE_NAME, Manifest},
+};
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -12,18 +24,273 @@ pub enum Action {
         #[arg(value_name = "DIR")]
         dir: PathBuf,
     },
+    /// Grant a declared permission to the installed plugin.
+    Grant { id: String, permission: String },
+    /// Revoke one or all permissions from a plugin.
+    Revoke {
+        id: String,
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        permission: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Run an installed plugin in roomia-plugin-host.
+    Run { id: String },
 }
 
 pub fn run(action: Action) {
-    let Action::Check { dir } = action;
-    let path = dir.join(FILE_NAME);
-    match Manifest::read(&path) {
-        Ok(_) => println!("{}: ok", path.display()),
-        Err(problems) => {
-            for problem in problems {
-                eprintln!("{problem}");
+    if let Err(error) = execute(action) {
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn execute(action: Action) -> Result<()> {
+    match action {
+        Action::Check { dir } => {
+            let path = dir.join(FILE_NAME);
+            match Manifest::read(&path) {
+                Ok(_) => println!("{}: ok", path.display()),
+                Err(problems) => {
+                    for problem in problems {
+                        eprintln!("{problem}");
+                    }
+                    std::process::exit(1);
+                }
             }
-            std::process::exit(1);
         }
+        Action::Grant { id, permission } => {
+            require_terminal(
+                env::var_os("ROOMIA_ROLE").is_some(),
+                io::stdin().is_terminal(),
+            )?;
+            let (dir, manifest) = broker::installed(&plugins_dir()?, &id)?;
+            ensure!(
+                grants::declared(&manifest, &permission),
+                "{id} does not declare an available {permission} permission"
+            );
+            broker::verified_component(&dir, &manifest)?;
+            show_plugin(&manifest);
+            if ask(&consent_question(&manifest, &permission))? {
+                let expired = Grants::update(&grants_path()?, |grants| {
+                    let now = Utc::now();
+                    grants.grant(&manifest, &permission, By::Terminal, now)?;
+                    Ok(grants.lease_expired(&manifest, now))
+                })?;
+                if expired {
+                    eprintln!("The grant was saved. Its lease has expired.");
+                }
+            }
+        }
+        Action::Revoke {
+            id,
+            permission,
+            all: _,
+        } => {
+            require_terminal(
+                env::var_os("ROOMIA_ROLE").is_some(),
+                io::stdin().is_terminal(),
+            )?;
+            let count = Grants::update(&grants_path()?, |grants| {
+                Ok(grants.revoke(&id, permission.as_deref()))
+            })?;
+            println!("Revoked {count} grant(s) for {id}.");
+        }
+        Action::Run { id } => {
+            let (dir, manifest) = broker::installed(&plugins_dir()?, &id)?;
+            let host = host_binary()?;
+            let path = grants_path()?;
+            let log_dir = broker::default_log_dir()
+                .context("could not locate the plugin activity log directory")?;
+            if env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {
+                broker::verified_component(&dir, &manifest)?;
+                run_consent(&manifest, &path)?;
+            }
+            broker::run(&host, &dir, manifest, path, &log_dir, BTreeMap::new())?;
+        }
+    }
+    Ok(())
+}
+
+fn require_terminal(role_set: bool, terminal: bool) -> Result<()> {
+    ensure!(
+        !role_set && terminal,
+        "changing plugin grants needs a person at a terminal outside a Roomia call"
+    );
+    Ok(())
+}
+
+fn plugins_dir() -> Result<PathBuf> {
+    let data = env::var_os("XDG_DATA_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .context("could not locate the installed plugins directory")?;
+    Ok(data.join("roomia/plugins"))
+}
+
+fn grants_path() -> Result<PathBuf> {
+    Ok(config_root()
+        .context("could not locate the Roomia config directory")?
+        .join("plugins")
+        .join(grants::FILE_NAME))
+}
+
+fn host_binary() -> Result<PathBuf> {
+    let name = format!("roomia-plugin-host{}", env::consts::EXE_SUFFIX);
+    let sibling = env::current_exe()?.with_file_name(&name);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    // Resolve PATH before the broker clears the child's environment.
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            let binary = dir.join(&name);
+            if binary.is_file() {
+                return Ok(binary.canonicalize()?);
+            }
+        }
+    }
+    bail!("could not find {name} next to roomia or in PATH")
+}
+
+fn run_consent(manifest: &Manifest, path: &Path) -> Result<()> {
+    let grants = Grants::read(path)?;
+    let now = Utc::now();
+    if grants.lease_expired(manifest, now) {
+        eprintln!("The permission lease for {} has expired.", manifest.id);
+        return Ok(());
+    }
+    let common: Vec<_> = manifest
+        .permissions
+        .common
+        .iter()
+        .filter(|permission| {
+            grants::declared(manifest, permission) && !grants.is_granted(manifest, permission, now)
+        })
+        .collect();
+    let ask_net = grants::declared(manifest, "net") && !grants.is_granted(manifest, "net", now);
+    if common.is_empty() && !ask_net {
+        return Ok(());
+    }
+    show_plugin(manifest);
+    let mut approved = Vec::new();
+    if !common.is_empty() {
+        eprintln!("Common permissions");
+        for permission in &common {
+            eprintln!("  {}", permission_summary(manifest, permission));
+        }
+        if ask("Grant these common permissions?")? {
+            approved.extend(common.into_iter().map(String::as_str));
+        }
+    }
+    if ask_net && ask(&consent_question(manifest, "net"))? {
+        approved.push("net");
+    }
+    if !approved.is_empty() {
+        Grants::update(path, |grants| {
+            let now = Utc::now();
+            for permission in approved {
+                grants.grant(manifest, permission, By::Terminal, now)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn show_plugin(manifest: &Manifest) {
+    eprintln!(
+        "{:?} ({}, {}) is a local installation (unverified).",
+        manifest.name, manifest.id, manifest.version
+    );
+    if !manifest.authors.is_empty() {
+        eprintln!("Publisher {:?}", manifest.authors.join(", "));
+    }
+    if let Some(source) = &manifest.source {
+        eprintln!("Source {source:?}");
+    }
+    if let Some(build) = &manifest.build {
+        eprintln!("Commit {}", build.rev);
+    }
+    if let Some(hash) = &manifest.module_sha256 {
+        eprintln!("Module SHA-256 {hash}");
+    }
+}
+
+fn permission_summary(manifest: &Manifest, permission: &str) -> String {
+    let scope = grants::requested_scope(manifest, permission);
+    if scope.is_empty() {
+        permission.to_owned()
+    } else {
+        format!("{permission} {scope}")
+    }
+}
+
+fn consent_question(manifest: &Manifest, permission: &str) -> String {
+    let scope = permission_summary(manifest, permission);
+    if permission == "net" {
+        format!("Grant dangerous permission {scope} at your own risk?")
+    } else {
+        format!("Grant common permission {scope}?")
+    }
+}
+
+fn ask(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        action: Action,
+    }
+
+    #[test]
+    fn grant_and_revoke_require_a_person_at_a_terminal() {
+        assert!(require_terminal(false, true).is_ok());
+        assert!(require_terminal(false, false).is_err());
+        assert!(require_terminal(true, true).is_err());
+        assert!(require_terminal(true, false).is_err());
+    }
+
+    #[test]
+    fn plugin_commands_parse_and_revoke_requires_exactly_one_selector() {
+        assert!(matches!(
+            Cli::try_parse_from(["plugin", "grant", "hello", "timer"]).unwrap().action,
+            Action::Grant { id, permission } if id == "hello" && permission == "timer"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["plugin", "run", "hello"]).unwrap().action,
+            Action::Run { id } if id == "hello"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["plugin", "revoke", "hello", "--all"])
+                .unwrap()
+                .action,
+            Action::Revoke {
+                permission: None,
+                all: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["plugin", "revoke", "hello", "timer"]).unwrap().action,
+            Action::Revoke { permission: Some(permission), all: false, .. } if permission == "timer"
+        ));
+        assert!(Cli::try_parse_from(["plugin", "revoke", "hello"]).is_err());
+        assert!(Cli::try_parse_from(["plugin", "revoke", "hello", "timer", "--all"]).is_err());
     }
 }

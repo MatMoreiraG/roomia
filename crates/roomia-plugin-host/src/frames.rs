@@ -2,6 +2,7 @@
 //! four-byte little-endian payload length followed by one postcard value.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
@@ -14,6 +15,8 @@ pub const API_VERSION: &str = "0.1.0";
 pub enum Request {
     Load(Load),
     Call(Call),
+    BrokeredLoad(Load),
+    ImportResult(Result<ImportValue, HostError>),
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -42,6 +45,53 @@ pub struct Limits {
 pub enum Capability {
     Settings,
     Timer,
+    Net,
+}
+
+impl Capability {
+    pub fn permission(self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::Timer => "timer",
+            Self::Net => "net",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Import {
+    SettingsGet(String),
+    SettingsKeys,
+    TimerSetInterval,
+    TimerClear,
+    NetFetch,
+}
+
+impl Import {
+    pub fn capability(&self) -> Capability {
+        match self {
+            Self::SettingsGet(_) | Self::SettingsKeys => Capability::Settings,
+            Self::TimerSetInterval | Self::TimerClear => Capability::Timer,
+            Self::NetFetch => Capability::Net,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::SettingsGet(_) => "settings.get",
+            Self::SettingsKeys => "settings.keys",
+            Self::TimerSetInterval => "timer.set-interval",
+            Self::TimerClear => "timer.clear",
+            Self::NetFetch => "net.fetch",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum ImportValue {
+    Unit,
+    Setting(Option<Value>),
+    Keys(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,6 +123,7 @@ pub enum Event {
 pub enum Response {
     Loaded(Result<Activity, LoadFailure>),
     Called(CallReply),
+    Import(Import),
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -129,7 +180,37 @@ pub enum HostError {
     Guest(String),
     Trap(String),
     Load(String),
+    Unavailable(Capability),
 }
+
+impl fmt::Display for HostError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UndeclaredImport(name) => {
+                write!(formatter, "undeclared component import {name:?}")
+            }
+            Self::UnsupportedApi(api) => write!(
+                formatter,
+                "unsupported plugin API {api:?}, supported API is {API_VERSION}"
+            ),
+            Self::Denied(capability) => {
+                write!(formatter, "{} capability denied", capability.permission())
+            }
+            Self::Unavailable(capability) => write!(
+                formatter,
+                "{} capability unavailable",
+                capability.permission()
+            ),
+            Self::Limit(limit) => write!(formatter, "{limit:?} limit exceeded"),
+            Self::Invalid(message)
+            | Self::Guest(message)
+            | Self::Trap(message)
+            | Self::Load(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Limit {

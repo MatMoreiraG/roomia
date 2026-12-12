@@ -6,9 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 base64 = "0.22"
 chrono.workspace = true
 roomia-core = { path = "../roomia-core" }
+roomia-plugin-host = { path = "../roomia-plugin-host", default-features = false }
+roomia-plugin-log = { path = "../roomia-plugin-log" }
 semver = "1"
+tempfile.workspace = true
 toml_edit = "0.25"
 url = "2.5"

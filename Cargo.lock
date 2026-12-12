@@ -1126,10 +1126,14 @@ dependencies = [
 name = "roomia-plugin"
 version = "3.10.0-prototype"
 dependencies = [
+ "anyhow",
  "base64",
  "chrono",
  "roomia-core",
+ "roomia-plugin-host",
+ "roomia-plugin-log",
  "semver",
+ "tempfile",
  "toml_edit",
  "url",
 ]

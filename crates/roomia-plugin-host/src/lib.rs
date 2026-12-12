@@ -1,20 +1,34 @@
 pub mod frames;
+#[cfg(feature = "runtime")]
 mod imports;
+#[cfg(feature = "runtime")]
 mod limits;
 
+#[cfg(feature = "runtime")]
+use std::cell::RefCell;
+#[cfg(feature = "runtime")]
 use std::collections::BTreeSet;
-use std::fmt;
+#[cfg(feature = "runtime")]
 use std::io::{self, Read, Write};
+#[cfg(feature = "runtime")]
+use std::rc::Rc;
 
+#[cfg(feature = "runtime")]
 use frames::{
     Activity, Call, CallReply, Capability, Event, HostError, Load, LoadFailure, Request, Response,
 };
-use imports::Host;
+#[cfg(feature = "runtime")]
+use imports::{Broker, Host};
+#[cfg(feature = "runtime")]
 use limits::{EpochTicker, ExecutionLimits};
+#[cfg(feature = "runtime")]
 use wasmparser::{ComponentTypeRef, Encoding, Parser, Payload};
+#[cfg(feature = "runtime")]
 use wasmtime::component::{Component, HasSelf, Linker};
+#[cfg(feature = "runtime")]
 use wasmtime::{Config, Engine, Store, Trap, UpdateDeadline};
 
+#[cfg(feature = "runtime")]
 mod bindings {
     wasmtime::component::bindgen!({
         path: "../../wit/roomia-plugin",
@@ -23,14 +37,21 @@ mod bindings {
     });
 }
 
+#[cfg(feature = "runtime")]
 use bindings::exports::roomia::plugin::guest;
+#[cfg(feature = "runtime")]
 use bindings::roomia::plugin::{host, settings, timer};
 
+#[cfg(feature = "runtime")]
 const HOST_INTERFACE: &str = "roomia:plugin/host@0.1.0";
+#[cfg(feature = "runtime")]
 const SETTINGS_INTERFACE: &str = "roomia:plugin/settings@0.1.0";
+#[cfg(feature = "runtime")]
 const TIMER_INTERFACE: &str = "roomia:plugin/timer@0.1.0";
+#[cfg(feature = "runtime")]
 const MAX_STRING_BYTES: usize = 64 * 1024;
 
+#[cfg(feature = "runtime")]
 pub struct Runtime {
     plugin: bindings::Plugin,
     store: Store<Host>,
@@ -40,16 +61,25 @@ pub struct Runtime {
 }
 
 #[derive(PartialEq, Eq)]
+#[cfg(feature = "runtime")]
 enum State {
     Loaded,
     Running,
     Stopped,
 }
 
+#[cfg(feature = "runtime")]
 impl Runtime {
     /// Load a binary component using the manifest declarations and grants
     /// supplied by the broker.
     pub fn load(load: Load) -> Result<(Self, Activity), LoadFailure> {
+        Self::load_with_broker(load, None)
+    }
+
+    fn load_with_broker(
+        load: Load,
+        broker: Option<Broker>,
+    ) -> Result<(Self, Activity), LoadFailure> {
         if !matches!(load.api.as_str(), "0.1" | frames::API_VERSION) {
             return Err(HostError::UnsupportedApi(load.api).into());
         }
@@ -104,7 +134,7 @@ impl Runtime {
         let pre = linker.instantiate_pre(&component).map_err(load_error)?;
         let pre = bindings::PluginPre::new(pre).map_err(load_error)?;
 
-        let mut store = Store::new(&engine, Host::new(load, limits.memory_bytes));
+        let mut store = Store::new(&engine, Host::new(load, limits.memory_bytes, broker));
         store.limiter(|host| &mut host.resources);
         store.epoch_deadline_callback(|store| {
             store.data().check_deadline()?;
@@ -191,12 +221,14 @@ impl Runtime {
 }
 
 /// Serve one plugin session. Standard output is reserved for protocol frames.
-pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+#[cfg(feature = "runtime")]
+pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -> io::Result<()> {
     use frames::{read_frame, write_frame};
 
-    let load = match read_frame(&mut input)? {
-        Some(Request::Load(load)) => load,
-        Some(Request::Call(_)) => {
+    let (load, brokered) = match read_frame(&mut input)? {
+        Some(Request::Load(load)) => (load, false),
+        Some(Request::BrokeredLoad(load)) => (load, true),
+        Some(_) => {
             return write_frame(
                 &mut output,
                 &Response::Loaded(Err(HostError::Invalid(
@@ -207,24 +239,44 @@ pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
         }
         None => return Ok(()),
     };
-    let (mut runtime, activity) = match Runtime::load(load) {
+    let pipes = Rc::new(RefCell::new((input, output)));
+    let broker = brokered.then(|| {
+        let pipes = Rc::clone(&pipes);
+        Box::new(move |call| {
+            let (input, output) = &mut *pipes.borrow_mut();
+            write_frame(output, &Response::Import(call))?;
+            match read_frame(input)? {
+                Some(Request::ImportResult(result)) => Ok(result),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected broker import result",
+                )),
+            }
+        }) as Broker
+    });
+    let (mut runtime, activity) = match Runtime::load_with_broker(load, broker) {
         Ok(loaded) => loaded,
-        Err(error) => return write_frame(&mut output, &Response::Loaded(Err(error))),
+        Err(error) => return write_frame(&mut pipes.borrow_mut().1, &Response::Loaded(Err(error))),
     };
-    write_frame(&mut output, &Response::Loaded(Ok(activity)))?;
-    while let Some(request) = read_frame(&mut input)? {
+    write_frame(&mut pipes.borrow_mut().1, &Response::Loaded(Ok(activity)))?;
+    loop {
+        // Drop the pipe borrow before invoking the guest, which can call back to the broker.
+        let request = read_frame(&mut pipes.borrow_mut().0)?;
+        let Some(request) = request else {
+            return Ok(());
+        };
         let reply = match request {
             Request::Call(call) => runtime.call(call),
-            Request::Load(_) => CallReply {
-                result: Err(HostError::Invalid("component already loaded".into())),
+            _ => CallReply {
+                result: Err(HostError::Invalid("expected a guest call".into())),
                 activity: runtime.store.data_mut().take_activity(),
             },
         };
-        write_frame(&mut output, &Response::Called(reply))?;
+        write_frame(&mut pipes.borrow_mut().1, &Response::Called(reply))?;
     }
-    Ok(())
 }
 
+#[cfg(feature = "runtime")]
 fn check_imports(bytes: &[u8], declared: &BTreeSet<Capability>) -> Result<(), HostError> {
     let mut depth = 0;
     for payload in Parser::new(0).parse_all(bytes) {
@@ -260,6 +312,7 @@ fn check_imports(bytes: &[u8], declared: &BTreeSet<Capability>) -> Result<(), Ho
     Ok(())
 }
 
+#[cfg(feature = "runtime")]
 fn guest_event(event: Event) -> Result<guest::Event, HostError> {
     Ok(match event {
         Event::Timer(id) => guest::Event::Timer(id),
@@ -276,6 +329,7 @@ fn guest_event(event: Event) -> Result<guest::Event, HostError> {
     })
 }
 
+#[cfg(feature = "runtime")]
 fn check_string(value: &str) -> Result<(), HostError> {
     if value.len() > MAX_STRING_BYTES {
         return Err(HostError::Invalid("string exceeds 64 KiB".into()));
@@ -283,6 +337,7 @@ fn check_string(value: &str) -> Result<(), HostError> {
     Ok(())
 }
 
+#[cfg(feature = "runtime")]
 fn truncate_string(value: &mut String, max_bytes: usize) {
     let mut end = max_bytes.min(value.len());
     while !value.is_char_boundary(end) {
@@ -291,12 +346,14 @@ fn truncate_string(value: &mut String, max_bytes: usize) {
     value.truncate(end);
 }
 
+#[cfg(feature = "runtime")]
 fn load_error(error: anyhow::Error) -> HostError {
     let mut message = format!("{error:#}");
     truncate_string(&mut message, MAX_STRING_BYTES);
     HostError::Load(message)
 }
 
+#[cfg(feature = "runtime")]
 fn execution_error(error: &anyhow::Error) -> Option<HostError> {
     use frames::Limit;
 
@@ -311,26 +368,3 @@ fn execution_error(error: &anyhow::Error) -> Option<HostError> {
     };
     Some(HostError::Limit(limit))
 }
-
-impl fmt::Display for HostError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UndeclaredImport(name) => {
-                write!(formatter, "undeclared component import {name:?}")
-            }
-            Self::UnsupportedApi(api) => write!(
-                formatter,
-                "unsupported plugin API {api:?}, supported API is {}",
-                frames::API_VERSION
-            ),
-            Self::Denied(capability) => write!(formatter, "{capability:?} capability denied"),
-            Self::Limit(limit) => write!(formatter, "{limit:?} limit exceeded"),
-            Self::Invalid(message)
-            | Self::Guest(message)
-            | Self::Trap(message)
-            | Self::Load(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for HostError {}
