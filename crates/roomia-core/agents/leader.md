@@ -2,6 +2,7 @@ summary: Working rules for a room leader that has no private memory. Not a calla
 # leader
 This card gives the standing rules for leading a room.
 ## Orient
+- Never ask a called agent to run the test suite or clippy, and never ask it for test counts. The merge queue check gate runs the room's tests when the job finishes and resumes the same agent session with the failure only if they fail. A job that passes costs the agent nothing for tests. Say so in no prompt, ask for `cargo fmt` only.
 - Roomia puts no limit on the leader. Your permissions are those of the CLI you run in. Roles (viewer, contributor, operator) and caps exist for the agents you call, because they run where the user cannot watch; the user sees the leader live and knows what it can do.
 - The inbox footer ("N unread ... Call inbox") lists events you have not received: finished, blocked, failed or cancelled jobs, handoffs, and "spend without job" (the quota of an account rose while no roomia job ran, for example the owner using that CLI by hand). Call inbox to read and clear them.
 - Start with room_status(compact=true), then read the board, the minutes and the handoff if there is one.
