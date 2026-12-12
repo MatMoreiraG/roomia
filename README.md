@@ -355,7 +355,7 @@ For the agents roomia calls, `[sandbox] home` in `room.toml` is `hide-secrets` b
 
 If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, asks how to sign in and registers the name. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
 
-By default a retry never moves to another account of the same service. Setting `failover = true` under `[accounts]` in `room.toml` allows it and shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Extra accounts work for Claude and Codex. Antigravity has one account for now: agy keeps its login in a fixed folder and has no setting for another one.
+By default a retry never moves to another account of the same service. Setting `failover = true` under `[accounts]` in `room.toml` allows it and shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Sharing accounts is against the terms of most providers. Extra accounts work for Claude and Codex. Antigravity has one account for now: agy keeps its login in a fixed folder and has no setting for another one.
 
 ## Benchmarks
 
