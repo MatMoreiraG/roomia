@@ -283,6 +283,26 @@ room/
 
 Workers don't listen in real time. Before a task they read the minutes and the board, do the work and leave the result in `deliverables/`. The leader reads it and moves on. The state lives in the room and not in the leader's head, so you can change leaders and the new one picks up from the files.
 
+## Your files
+
+Profiles and themes live in the roomia config folder, `$XDG_CONFIG_HOME/roomia` or `~/.config/roomia` on a default setup.
+
+| File | What it holds |
+| --- | --- |
+| `profiles/NAME.toml` | a room profile: every room setting except quota in one file, used by `roomia init NAME`. `standard` is built in; the rest are yours |
+| `theme.toml` | the default theme file the app reads |
+| `themes/NAME.toml` | extra themes offered in Settings > Appearance |
+| `settings.json` | your default profile and the theme picked in Settings > Appearance (`theme_file`) |
+
+Check a file before it bites:
+
+```bash
+roomia profile check NAME    # "file valid" and "ready here" are separate answers
+roomia-app --check FILE      # exit 0 when the theme loads, 1 when not
+```
+
+When a theme file is wrong, the active theme stays on reload, and at startup the app falls back to `theme.toml` or the built-in Tokyo Night Storm. A profile that fails is never applied silently: `roomia init` refuses and points at `roomia profile check`. `roomia-app --theme FILE` wins over the choice in Settings > Appearance.
+
 ## Safety
 
 The leader and the user are not restricted. Everything below applies to agents roomia calls.
