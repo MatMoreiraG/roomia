@@ -280,7 +280,9 @@ fn prepare_record(
             && includes
                 .stdout
                 .split(|byte| *byte == 0)
-                .filter(|value| *value == old_include.as_os_str().as_bytes())
+                .filter(|value| {
+                    *value == &*roomia_platform::fs::os_str_to_bytes(old_include.as_os_str())
+                })
                 .count()
                 == 1,
         "the job's Git config lost its project include or has multiple copies"

@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`fs`], [`lock`], [`shell`], [`desktop`].
+//! Modules: [`dirs`], [`process`], [`fs`], [`lock`], [`shell`], [`pty`], [`desktop`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -300,6 +300,13 @@ pub mod process {
         imp::exit_signal(status)
     }
 
+    /// Make the spawned `cmd` lead a new session with its stdin (a pty slave) as the
+    /// controlling terminal (`setsid` and `TIOCSCTTY` on Unix). Windows has no controlling
+    /// terminals: a documented no-op there.
+    pub fn take_terminal(cmd: &mut Command) {
+        imp::take_terminal(cmd);
+    }
+
     /// The exit code, or 128 + the signal that ended the process (shell convention).
     pub fn exit_code(status: &ExitStatus) -> i32 {
         status
@@ -313,6 +320,7 @@ pub mod process {
 pub mod fs {
     use std::{
         borrow::Cow,
+        ffi::OsStr,
         fs::{File, Metadata, OpenOptions},
         io,
         path::{Path, PathBuf},
@@ -356,9 +364,73 @@ pub mod fs {
         imp::open_nofollow(path, options)
     }
 
+    /// Open the directory `path` for reading (to lock it), refusing a symlink at `path` and
+    /// anything that is not a directory.
+    pub fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+        imp::open_dir_nofollow(path)
+    }
+
+    /// Make `options` create the file private to the user (mode 0o600 on Unix). Windows keeps
+    /// the folder's inherited ACL: a documented no-op there.
+    pub fn create_private(options: &mut OpenOptions) -> &mut OpenOptions {
+        imp::create_private(options)
+    }
+
+    /// The Unix `st_mode` (file type and permission bits). Windows synthesizes it: the type
+    /// bits (`0o100000` file, `0o040000` directory, `0o120000` symlink) and `0o444` or `0o666`
+    /// from the read-only attribute (`0o555`/`0o777` for directories and symlinks).
+    pub fn file_mode(meta: &Metadata) -> u32 {
+        imp::file_mode(meta)
+    }
+
+    /// Set the permission bits of `path` to `mode`. On Windows only the owner write bit
+    /// (`0o200`) has an equivalent: without it the file is made read-only.
+    pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+        imp::set_mode(path, mode)
+    }
+
+    /// Seconds and nanoseconds of the last status change (`ctime`). Windows has no change
+    /// time in `std`; it reports the last write time instead.
+    pub fn change_time(meta: &Metadata) -> (i64, i64) {
+        imp::change_time(meta)
+    }
+
+    /// Seconds and nanoseconds of the last content change (`mtime`, last write time on
+    /// Windows), counted from the Unix epoch.
+    pub fn modified_time(meta: &Metadata) -> (i64, i64) {
+        imp::modified_time(meta)
+    }
+
+    /// Raw bytes as an OS string (git `-z` output): the bytes as they are on Unix, UTF-8
+    /// (lossy) on Windows.
+    pub fn os_str_from_bytes(bytes: &[u8]) -> Cow<'_, OsStr> {
+        match path_from_bytes(bytes) {
+            Cow::Borrowed(path) => Cow::Borrowed(path.as_os_str()),
+            Cow::Owned(path) => Cow::Owned(path.into_os_string()),
+        }
+    }
+
+    /// The bytes of an OS string, as git and other byte-oriented tools want them: the raw
+    /// bytes on Unix, UTF-8 (lossy, from the wide string) on Windows.
+    pub fn os_str_to_bytes(text: &OsStr) -> Cow<'_, [u8]> {
+        imp::os_str_to_bytes(text)
+    }
+
     /// Identifies a file across hard links.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct FileKey(u64, u64);
+
+    impl FileKey {
+        /// The device (`st_dev`).
+        pub fn device(self) -> u64 {
+            self.0
+        }
+
+        /// The inode (`st_ino`).
+        pub fn inode(self) -> u64 {
+            self.1
+        }
+    }
 
     /// The device and inode of a file; `None` where the platform has none.
     pub fn file_key(meta: &Metadata) -> Option<FileKey> {
@@ -540,6 +612,27 @@ pub mod shell {
         let mut command = imp::posix_shell()?;
         command.arg("-c").arg(script);
         Ok(command)
+    }
+}
+
+/// Pseudo-terminals, for driving a full-screen CLI.
+pub mod pty {
+    use std::{fs::File, io};
+
+    use crate::imp;
+
+    /// Both ends of a pseudo-terminal.
+    pub struct Pty {
+        /// The side roomia reads and writes.
+        pub master: File,
+        /// The side given to the child as its terminal.
+        pub slave: File,
+    }
+
+    /// Open a pseudo-terminal of `rows` by `cols`. Linux only for now: other Unix systems and
+    /// Windows (which would need ConPTY) report `ErrorKind::Unsupported`.
+    pub fn open(rows: u16, cols: u16) -> io::Result<Pty> {
+        imp::open_pty(rows, cols)
     }
 }
 

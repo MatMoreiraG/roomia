@@ -2,11 +2,9 @@
 //! every path-keyed store in place, so older writers can keep using them until relocation lands.
 
 use std::{
-    ffi::OsStr,
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -88,9 +86,11 @@ pub(crate) struct DirectoryId {
 impl DirectoryId {
     pub(crate) fn of(metadata: &fs::Metadata) -> Result<Self> {
         ensure!(metadata.is_dir(), "expected a room or workspace directory");
+        let key = roomia_platform::fs::file_key(metadata)
+            .context("this platform cannot identify a directory")?;
         Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            device: key.device(),
+            inode: key.inode(),
         })
     }
 }
@@ -366,7 +366,7 @@ fn keep_out_of_git(room: &Path) -> Result<()> {
         "could not locate the Git exclude file"
     );
     let mut lines = output.stdout.split(|byte| *byte == b'\n');
-    let exclude = Path::new(OsStr::from_bytes(lines.next().unwrap_or_default()));
+    let exclude: &Path = &roomia_platform::fs::path_from_bytes(lines.next().unwrap_or_default());
     let prefix = lines.next().context("Git did not report the room prefix")?;
     ensure!(
         exclude.is_absolute() && lines.all(<[u8]>::is_empty) && !prefix.contains(&b'\r'),

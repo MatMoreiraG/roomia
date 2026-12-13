@@ -6,7 +6,6 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     hash::{BuildHasher, RandomState},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
@@ -4934,18 +4933,11 @@ fn handoff_finished(path: &Path, started: DateTime<Utc>) -> Option<DateTime<Utc>
 }
 
 fn read_handoff_reply(path: &Path) -> Result<String> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-    }
     ensure!(
         path.symlink_metadata()?.is_file(),
         "handoff reply must be a regular file"
     );
-    let mut file = options.open(path)?;
+    let mut file = roomia_platform::fs::open_nofollow(path, OpenOptions::new().read(true))?;
     ensure!(
         file.metadata()?.is_file(),
         "handoff reply must be a regular file"
@@ -4958,15 +4950,16 @@ fn read_handoff_reply(path: &Path) -> Result<String> {
 fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
     let executable = |path: &Path| {
         path.metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .is_ok_and(|meta| roomia_platform::fs::is_executable(path, &meta))
     };
     if let Some(current) = current {
         let current = current.as_os_str();
-        let real = current
-            .as_bytes()
-            .strip_suffix(b" (deleted)")
-            .map_or(current, OsStr::from_bytes);
-        let real = Path::new(real);
+        let bytes = roomia_platform::fs::os_str_to_bytes(current);
+        let real = match bytes.strip_suffix(b" (deleted)") {
+            Some(real) => roomia_platform::fs::path_from_bytes(real).into_owned(),
+            None => PathBuf::from(current),
+        };
+        let real = real.as_path();
         if executable(real) {
             return Some(real.to_owned());
         }
@@ -7282,14 +7275,14 @@ mod tests {
         fs::write(&fallback, "")?;
         let path = Some(fallback_dir.into_os_string());
         assert_eq!(runner_path(Some(&deleted), path.clone()), None);
-        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700))?;
+        roomia_platform::fs::set_mode(&fallback, 0o700)?;
         assert_eq!(
             runner_path(Some(&deleted), path.clone()),
             Some(fallback.clone())
         );
         assert_eq!(runner_path(None, path.clone()), Some(fallback));
         fs::write(&replacement, "")?;
-        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700))?;
+        roomia_platform::fs::set_mode(&replacement, 0o700)?;
         assert_eq!(runner_path(Some(&deleted), path), Some(replacement));
         Ok(())
     }

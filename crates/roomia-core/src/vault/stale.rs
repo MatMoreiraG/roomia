@@ -16,7 +16,6 @@ use std::{
     ffi::OsStr,
     fs,
     ops::Range,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -209,7 +208,7 @@ impl Project {
             let Some(path) = record.get(3..).filter(|path| !path.is_empty()) else {
                 continue;
             };
-            let path = repo.top.join(OsStr::from_bytes(path));
+            let path = repo.top.join(roomia_platform::fs::path_from_bytes(path));
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
             };
@@ -219,8 +218,9 @@ impl Project {
                 }
             } else {
                 hasher.update(metadata.len().to_le_bytes());
-                hasher.update(metadata.mtime().to_le_bytes());
-                hasher.update(metadata.mtime_nsec().to_le_bytes());
+                let (mtime, mtime_nsec) = roomia_platform::fs::modified_time(&metadata);
+                hasher.update(mtime.to_le_bytes());
+                hasher.update(mtime_nsec.to_le_bytes());
             }
         }
         Some(format!(
@@ -602,7 +602,10 @@ fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
             return;
         }
         let name = entry.file_name();
-        if name.as_bytes().starts_with(b".") || name == "target" || name == "node_modules" {
+        if roomia_platform::fs::os_str_to_bytes(&name).starts_with(b".")
+            || name == "target"
+            || name == "node_modules"
+        {
             continue;
         }
         let Ok(kind) = entry.file_type() else {

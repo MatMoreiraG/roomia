@@ -64,17 +64,8 @@ fn mem_available(meminfo: &str) -> Option<u64> {
 
 /// Hand the terminal to an interactive CLI: replace this process with `cmd`, so the CLI gets the
 /// terminal's signals directly. Returns only on failure.
-pub fn exec(mut cmd: Command) -> std::io::Error {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.exec()
-    }
-    #[cfg(not(unix))]
-    match cmd.status() {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(error) => error,
-    }
+pub fn exec(cmd: Command) -> std::io::Error {
+    roomia_platform::process::exec_replace(cmd)
 }
 
 pub trait Platform {

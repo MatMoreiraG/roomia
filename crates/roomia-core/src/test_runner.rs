@@ -780,7 +780,7 @@ fn execute(
     let mut killed = false;
     let (success, status, timed_out, mut tail) = match result {
         Ok(output) => {
-            killed = std::os::unix::process::ExitStatusExt::signal(&output.status) == Some(9);
+            killed = roomia_platform::process::exit_signal(&output.status) == Some(9);
             // The launcher can write to stderr before the shell merges the two streams.
             for line in String::from_utf8_lossy(&output.stderr).split_inclusive('\n') {
                 if limit == 0 {

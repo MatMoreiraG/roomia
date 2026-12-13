@@ -228,6 +228,46 @@ pub(crate) fn exit_signal(status: &ExitStatus) -> Option<i32> {
     status.signal()
 }
 
+pub(crate) fn take_terminal(cmd: &mut Command) {
+    // SAFETY: only async-signal-safe calls (setsid, ioctl) run between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+// ---- pty ----
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_pty(rows: u16, cols: u16) -> io::Result<crate::pty::Pty> {
+    let size = nix::pty::Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = nix::pty::openpty(Some(&size), None).map_err(io::Error::from)?;
+    Ok(crate::pty::Pty {
+        master: File::from(pty.master),
+        slave: File::from(pty.slave),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn open_pty(_rows: u16, _cols: u16) -> io::Result<crate::pty::Pty> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "pseudo-terminals are implemented only on Linux",
+    ))
+}
+
 // ---- fs ----
 
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -275,6 +315,37 @@ pub(crate) fn open_nofollow(path: &Path, options: &mut OpenOptions) -> io::Resul
     options
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
+}
+
+pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+}
+
+pub(crate) fn create_private(options: &mut OpenOptions) -> &mut OpenOptions {
+    options.mode(0o600)
+}
+
+pub(crate) fn file_mode(meta: &Metadata) -> u32 {
+    meta.mode()
+}
+
+pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+pub(crate) fn change_time(meta: &Metadata) -> (i64, i64) {
+    (meta.ctime(), meta.ctime_nsec())
+}
+
+pub(crate) fn modified_time(meta: &Metadata) -> (i64, i64) {
+    (meta.mtime(), meta.mtime_nsec())
+}
+
+pub(crate) fn os_str_to_bytes(text: &OsStr) -> Cow<'_, [u8]> {
+    Cow::Borrowed(text.as_bytes())
 }
 
 pub(crate) fn file_key(meta: &Metadata) -> Option<(u64, u64)> {

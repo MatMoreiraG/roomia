@@ -1,8 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     fs, io,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     process::{Command, Stdio},
     time::SystemTime,
@@ -29,12 +27,13 @@ impl Change {
         Self {
             status,
             metadata: fs::symlink_metadata(path).ok().map(|metadata| {
+                let (ctime, ctime_nsec) = roomia_platform::fs::change_time(&metadata);
                 (
                     metadata.len(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec(),
-                    metadata.mode(),
-                    metadata.ino(),
+                    ctime,
+                    ctime_nsec,
+                    roomia_platform::fs::file_mode(&metadata),
+                    roomia_platform::fs::file_key(&metadata).map_or(0, |key| key.inode()),
                 )
             }),
         }
@@ -86,11 +85,18 @@ impl WorkspaceDiff {
             for line in status.split(|byte| *byte == 0) {
                 if let [x, y, b' ', path @ ..] = line
                     && let Some(path) = path.strip_prefix(prefix)
-                    && !ignored(workspace, Path::new(OsStr::from_bytes(path)), state)
+                    && !ignored(
+                        workspace,
+                        &roomia_platform::fs::path_from_bytes(path),
+                        state,
+                    )
                 {
                     files.push((
                         path.to_vec(),
-                        Change::new([*x, *y], &workspace.join(OsStr::from_bytes(path))),
+                        Change::new(
+                            [*x, *y],
+                            &workspace.join(roomia_platform::fs::path_from_bytes(path)),
+                        ),
                     ));
                 }
             }
@@ -157,7 +163,10 @@ impl WorkspaceDiff {
                         .split(|byte| *byte == 0)
                         .filter(|path| {
                             !path.is_empty()
-                                && !room_state(workspace, Path::new(OsStr::from_bytes(path)))
+                                && !room_state(
+                                    workspace,
+                                    &roomia_platform::fs::path_from_bytes(path),
+                                )
                         })
                         .map(<[u8]>::to_vec),
                 );
@@ -224,7 +233,7 @@ fn walk(
             walk(workspace, &path, state, files)?;
         } else {
             files.push((
-                relative.as_os_str().as_bytes().to_vec(),
+                roomia_platform::fs::os_str_to_bytes(relative.as_os_str()).into_owned(),
                 Change::new(*b"??", &path),
             ));
         }
@@ -335,8 +344,8 @@ fn room_state(workspace: &Path, relative: &Path) -> bool {
         .ancestors()
         .take_while(|path| !path.as_os_str().is_empty())
         .any(|path| {
-            let name = path.file_name().unwrap_or_default().as_bytes();
-            if matches!(name, b"vault" | b"vault-index.json")
+            let name = roomia_platform::fs::os_str_to_bytes(path.file_name().unwrap_or_default());
+            if matches!(&*name, b"vault" | b"vault-index.json")
                 && let Some(room) = path.parent().map(|dir| workspace.join(dir))
                 && room.join("sessions.json").is_file()
                 && room.join("vault/.git").exists()
@@ -344,7 +353,7 @@ fn room_state(workspace: &Path, relative: &Path) -> bool {
                 return true;
             }
             let internal = matches!(
-                name,
+                &*name,
                 b"jobs" | b"costs.log" | b"sessions.json" | b"minutes.md"
             ) || name.starts_with(b".roomia-") && name.ends_with(b".tmp")
                 || [

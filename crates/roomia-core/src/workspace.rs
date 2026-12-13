@@ -1,10 +1,10 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Write},
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     sync::Mutex,
@@ -399,9 +399,9 @@ pub(crate) fn same_paths(dir: &Path, head: &str, current: &str, names: &[u8]) ->
 }
 
 /// NUL-separated Git paths in groups of at most 64 KiB, to pass after `--`.
-pub(crate) fn path_chunks(nul_paths: &[u8]) -> Vec<Vec<&OsStr>> {
+pub(crate) fn path_chunks(nul_paths: &[u8]) -> Vec<Vec<Cow<'_, OsStr>>> {
     const CHUNK: usize = 64 * 1024;
-    let mut chunks: Vec<Vec<&OsStr>> = Vec::new();
+    let mut chunks: Vec<Vec<Cow<'_, OsStr>>> = Vec::new();
     let mut size = CHUNK;
     for path in nul_paths.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
         if size + path.len() > CHUNK {
@@ -410,7 +410,7 @@ pub(crate) fn path_chunks(nul_paths: &[u8]) -> Vec<Vec<&OsStr>> {
         }
         size += path.len() + 1;
         if let Some(chunk) = chunks.last_mut() {
-            chunk.push(OsStr::from_bytes(path));
+            chunk.push(roomia_platform::fs::os_str_from_bytes(path));
         }
     }
     chunks
@@ -717,7 +717,7 @@ impl Worktree {
                     .split(|byte| *byte == b'\n')
                     .filter(|line| !line.is_empty())
                     .all(|line| {
-                        Path::new(OsStr::from_bytes(line))
+                        roomia_platform::fs::path_from_bytes(line)
                             .canonicalize()
                             .is_ok_and(|path| path == shared_objects)
                     }),
@@ -967,7 +967,8 @@ impl Worktree {
                 continue;
             }
             let raw = &field[3..];
-            let path = PathBuf::from(OsStr::from_bytes(raw.strip_suffix(b"/").unwrap_or(raw)));
+            let path = roomia_platform::fs::path_from_bytes(raw.strip_suffix(b"/").unwrap_or(raw))
+                .into_owned();
             if let Some(folder) = self.nested_git_folder(&path, raw.ends_with(b"/")) {
                 nested.insert(folder);
                 continue;
@@ -1346,7 +1347,7 @@ impl Worktree {
             .stdout
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())
-            .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+            .map(|path| roomia_platform::fs::path_from_bytes(path).into_owned())
             .collect())
     }
 
@@ -1387,7 +1388,7 @@ impl Worktree {
                 continue;
             }
             if field[0] == b'?' && field[1] == b'?' {
-                let path = PathBuf::from(OsStr::from_bytes(&field[3..]));
+                let path = roomia_platform::fs::path_from_bytes(&field[3..]).into_owned();
                 if !kept.contains(&path) {
                     leftovers.push(path);
                 }
@@ -1691,7 +1692,7 @@ impl Worktree {
                         OsStr::new("-z"),
                         OsStr::new("--others"),
                         OsStr::new("--"),
-                        OsStr::from_bytes(path),
+                        &roomia_platform::fs::os_str_from_bytes(path),
                     ],
                 )?
                 .stdout
@@ -2134,7 +2135,7 @@ pub fn checkout_estimate(room: &Room) -> Result<CheckoutEstimate> {
 /// Allocated bytes under `root`, counting hard links once and never following symlinks.
 /// Stops after `limit` entries and then reports `false`.
 fn disk_use(root: &Path, limit: usize) -> (u64, bool) {
-    use std::os::unix::fs::MetadataExt;
+    use roomia_platform::fs::{allocated_bytes, file_key, link_count};
 
     let mut total = 0;
     let mut seen = std::collections::HashSet::new();
@@ -2148,10 +2149,10 @@ fn disk_use(root: &Path, limit: usize) -> (u64, bool) {
         if visited > limit {
             return (total, false);
         }
-        if meta.nlink() > 1 && !meta.is_dir() && !seen.insert((meta.dev(), meta.ino())) {
+        if link_count(&meta) > 1 && !meta.is_dir() && !seen.insert(file_key(&meta)) {
             continue;
         }
-        total += meta.blocks() * 512;
+        total += allocated_bytes(&meta);
         if meta.is_dir()
             && let Ok(entries) = fs::read_dir(&path)
         {
@@ -2332,7 +2333,7 @@ fn overlapping(paths: &BTreeSet<Vec<u8>>, landed: &BTreeSet<Vec<u8>>) -> Vec<Str
 }
 
 fn entry(root: &Path, path: &[u8]) -> Result<Option<fs::FileType>> {
-    match fs::symlink_metadata(root.join(OsStr::from_bytes(path))) {
+    match fs::symlink_metadata(root.join(roomia_platform::fs::path_from_bytes(path))) {
         Ok(meta) => Ok(Some(meta.file_type())),
         // A path below a regular file cannot exist; its parent is reported instead.
         Err(error)
@@ -2718,7 +2719,7 @@ fn nul_paths(bytes: &[u8]) -> Vec<PathBuf> {
     bytes
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
-        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+        .map(|path| roomia_platform::fs::path_from_bytes(path).into_owned())
         .collect()
 }
 
@@ -2845,8 +2846,7 @@ fn git_failure_message(
     stderr: &str,
     stdout: &str,
 ) -> String {
-    use std::os::unix::process::ExitStatusExt;
-    match status.signal() {
+    match roomia_platform::process::exit_signal(status) {
         Some(signal) => format!(
             "git {operation} failed ({status}): {}\n{stderr}{stdout}",
             git_signal_explanation(signal)

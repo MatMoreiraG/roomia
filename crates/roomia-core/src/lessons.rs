@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{ErrorKind, Read},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -105,11 +104,7 @@ pub(crate) fn max_lines_in(text: &str) -> Result<usize> {
 }
 
 fn read_regular(path: &Path) -> Result<Option<String>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
-    {
+    let file = match roomia_platform::fs::open_nofollow(path, OpenOptions::new().read(true)) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -146,10 +141,7 @@ impl AgentsDir {
             Err(error) => return Err(error.into()),
         };
         ensure!(metadata.is_dir(), "{} must be a directory", path.display());
-        let lock = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
-            .open(&path)?;
+        let lock = roomia_platform::fs::open_dir_nofollow(&path)?;
         lock.lock()?;
         Ok(Some(Self {
             path,

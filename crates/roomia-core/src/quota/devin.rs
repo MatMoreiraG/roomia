@@ -12,14 +12,14 @@
 //! `/usage` costs nothing but starting devin takes seconds, so [`refresh_devin`] runs it at most
 //! every [`READ_INTERVAL`]; [`refresh_devin_forced`] always. Reading is cache-only.
 //!
-//! The pty comes from `nix` (already a dependency; only its `term` feature is added): a
+//! The pty comes from `roomia_platform::pty` (`nix` `openpty` on Linux; Windows reports it
+//! unsupported, as it would need ConPTY): a
 //! `portable-pty` dependency would be new weight in core for one `openpty`, and `script -qc`
 //! cannot set the terminal size a full-screen UI draws for.
 
 use std::{
     fs::File,
-    io::{self, Read, Write},
-    os::unix::process::CommandExt,
+    io::{Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -29,11 +29,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeDelta, Utc};
-use nix::{
-    pty::{Winsize, openpty},
-    sys::signal::{Signal, killpg},
-    unistd::Pid,
-};
+use roomia_platform::process::{Identity, Stop, stop_group};
 
 use super::{
     Quota, cache_dir,
@@ -97,27 +93,12 @@ fn read_screen(
     timeout: Duration,
     done: impl Fn(&str) -> bool,
 ) -> Result<String> {
-    let size = Winsize {
-        ws_row: 40,
-        ws_col: 120,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let pty = openpty(Some(&size), None).context("could not open a pseudo-terminal")?;
-    let slave = File::from(pty.slave);
+    let pty = roomia_platform::pty::open(40, 120).context("could not open a pseudo-terminal")?;
+    let slave = pty.slave;
     cmd.stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
-    // SAFETY: only async-signal-safe calls (setsid, ioctl) run between fork and exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            nix::unistd::setsid()?;
-            if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    roomia_platform::process::take_terminal(&mut cmd);
     let program = cmd.get_program().to_string_lossy().into_owned();
     let child = cmd
         .spawn()
@@ -125,7 +106,7 @@ fn read_screen(
     // The parent's copies of the slave go with `cmd`, so the master sees the end of the child.
     drop(cmd);
     let session = Session(child);
-    let mut writer = File::from(pty.master);
+    let mut writer = pty.master;
     let mut reader = writer.try_clone()?;
     let (sender, chunks) = mpsc::channel();
     thread::spawn(move || {
@@ -196,18 +177,21 @@ struct Session(Child);
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let group = Pid::from_raw(self.0.id() as i32);
-        let _ = killpg(group, Signal::SIGTERM);
+        let group = Identity {
+            pid: self.0.id(),
+            birth: None,
+        };
+        let _ = stop_group(group, Stop::Terminate);
         let grace = Instant::now();
         while grace.elapsed() < Duration::from_secs(1) {
             if matches!(self.0.try_wait(), Ok(Some(_))) {
                 // The leader is gone; anything it left behind in the group goes too.
-                let _ = killpg(group, Signal::SIGKILL);
+                let _ = stop_group(group, Stop::Kill);
                 return;
             }
             thread::sleep(Duration::from_millis(25));
         }
-        let _ = killpg(group, Signal::SIGKILL);
+        let _ = stop_group(group, Stop::Kill);
         let _ = self.0.wait();
     }
 }
