@@ -194,7 +194,7 @@ struct Layout {
 
 impl Layout {
     fn new(room: &Room, id: &str) -> Result<Self> {
-        let project = room.workspace().canonicalize()?;
+        let project = crate::room_locator::checkout_project(room)?;
         let directory = state::directory("worktrees")?;
         Self::in_directory(room, id, project, &directory)
     }
@@ -229,7 +229,7 @@ pub(crate) fn job_checkout(room: &Room, id: &str) -> Option<PathBuf> {
         .join("worktrees")
         .canonicalize()
         .ok()?;
-    let project = room.workspace().canonicalize().ok()?;
+    let project = crate::room_locator::checkout_project(room).ok()?;
     let layout = Layout::in_directory(room, id, project, &directory).ok()?;
     let record = fs::symlink_metadata(layout.job_dir().join(RECORD)).ok()?;
     (record.is_file() && layout.path.is_dir()).then_some(layout.path)
@@ -285,7 +285,7 @@ pub(crate) fn sealed_git(room: &Room, id: &str) -> Result<(PathBuf, MergeSource)
         .join("worktrees")
         .canonicalize()
         .context("no job checkouts")?;
-    let project = room.workspace().canonicalize()?;
+    let project = crate::room_locator::checkout_project(room)?;
     let layout = Layout::in_directory(room, id, project, &directory)?;
     let record_path = layout.job_dir().join(RECORD);
     ensure!(
@@ -545,13 +545,14 @@ impl Worktree {
         };
         ensure_untracked_room(room, &project, &base)?;
         let (shared_git_dir, shared_objects) = shared_git(&project)?;
+        let directory = state::directory("worktrees")?;
         let Layout {
+            project,
             path,
             common_git_dir,
             branch,
             base_ref,
-            ..
-        } = Layout::new(room, id)?;
+        } = Layout::in_directory(room, id, project, &directory)?;
         let job_dir = path
             .parent()
             .context("missing job state directory")?
@@ -686,6 +687,10 @@ impl Worktree {
     #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
     pub(crate) fn load(room: &Room, id: &str) -> Result<Self> {
         let layout = Layout::new(room, id)?;
+        Self::load_at(&layout, id)
+    }
+
+    fn load_at(layout: &Layout, id: &str) -> Result<Self> {
         let record_path = layout.job_dir().join(RECORD);
         ensure!(
             fs::symlink_metadata(&record_path)
@@ -702,7 +707,7 @@ impl Worktree {
             record.version
         );
         let worktree = record.worktree;
-        worktree.verify_layout(&layout, id)?;
+        worktree.verify_layout(layout, id)?;
         ensure_checkout_root(&layout.project)?;
         let (shared_git_dir, shared_objects) = shared_git(&layout.project)?;
         ensure!(
@@ -1056,7 +1061,7 @@ impl Worktree {
     /// The job can write its own admin directory. Roomia runs Git there outside the
     /// sandbox, so refuse when the job redirected it or planted per-worktree config
     /// (filters, hooks, fsmonitor) that Git would execute.
-    fn verify_admin(&self) -> Result<()> {
+    pub(crate) fn verify_admin(&self) -> Result<()> {
         let common = fs::read_to_string(self.git_dir.join("commondir"))
             .context("the job worktree lost its commondir file")?;
         ensure!(
@@ -1927,6 +1932,7 @@ pub enum LeftoverState {
 /// Job worktrees and pins this room left behind (after a crash, a blocked merge, or a
 /// failed cleanup). The integration checkout is not listed.
 pub fn list_leftovers(room: &Room) -> Result<Vec<Leftover>> {
+    let project = crate::room_locator::checkout_project(room)?;
     let directory = state::directory("worktrees")?;
     state::external(&directory, room)?;
     let prefix = format!(
@@ -1962,7 +1968,6 @@ pub fn list_leftovers(room: &Room) -> Result<Vec<Leftover>> {
             },
         );
     }
-    let project = room.workspace().canonicalize()?;
     let namespace = "refs/roomia/worktrees/";
     if let Ok(output) = worktree_git(&project, ["for-each-ref", "--format=%(refname)", namespace]) {
         for name in String::from_utf8_lossy(&output.stdout).lines() {
@@ -2444,7 +2449,7 @@ fn saved_patch_path(room: &Room, id: &str) -> Result<PathBuf> {
 
 /// Whether the project branch `roomia/job/<id>` exists and points at `commit`.
 pub(crate) fn saved_branch_at(room: &Room, id: &str, commit: &str) -> bool {
-    let Ok(project) = room.workspace().canonicalize() else {
+    let Ok(project) = crate::room_locator::checkout_project(room) else {
         return false;
     };
     git_text(

@@ -5,7 +5,50 @@ use crate::room_locator::{RoomLocation, journal::FileEdit};
 pub(crate) struct Repair {
     records: Vec<String>,
     git_pins: Option<BTreeMap<String, String>>,
-    pub(crate) files: Vec<FileEdit>,
+    // Version 2 stored a flat list of file edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<FileEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steps: Option<Vec<Step>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Step {
+    File(FileEdit),
+    Checkout(CheckoutRepair),
+}
+
+#[derive(Deserialize, Serialize)]
+struct CheckoutRepair {
+    id: String,
+    checks: Vec<FileCheck>,
+    edits: Vec<FileEdit>,
+}
+
+/// Metadata with the same verified contents on both sides of the rename.
+#[derive(Deserialize, Serialize)]
+struct FileCheck {
+    path: PathBuf,
+    digest: String,
+}
+
+impl FileCheck {
+    fn new(path: PathBuf, bytes: &[u8]) -> Self {
+        Self {
+            path,
+            digest: state::digest(bytes),
+        }
+    }
+
+    fn verify(&self) -> Result<()> {
+        ensure!(
+            state::digest(&FileEdit::read(&self.path)?) == self.digest,
+            "rename repair preimage changed at {}",
+            self.path.display()
+        );
+        Ok(())
+    }
 }
 
 impl Repair {
@@ -17,15 +60,19 @@ impl Repair {
         let directory = root.join("worktrees");
         let records = record_ids(&directory, room_key)?;
         let project = &location.recorded_workspace;
-        let mut files = Vec::new();
+        let mut steps = Vec::new();
         let git = project.join(".git");
         match fs::symlink_metadata(&git) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 ensure!(
                     records.is_empty(),
-                    "retained worktrees require the project's Git directory"
+                    "retained worktrees require the project's Git directory (jobs {})",
+                    records.join(", ")
                 );
-                return Ok(Self::default());
+                return Ok(Self {
+                    steps: Some(steps),
+                    ..Self::default()
+                });
             }
             metadata => {
                 let kind = metadata?.file_type();
@@ -35,7 +82,7 @@ impl Repair {
                 );
                 ensure_checkout_root(project)?;
                 if kind.is_file() {
-                    files.push(prepare_linked_project(location, &git)?);
+                    steps.push(Step::File(prepare_linked_project(location, &git)?));
                 } else {
                     ensure!(
                         fs::symlink_metadata(git.join("worktrees"))
@@ -50,7 +97,8 @@ impl Repair {
             return Ok(Self {
                 records,
                 git_pins: Some(pins),
-                files,
+                steps: Some(steps),
+                ..Self::default()
             });
         }
         let directory = directory.canonicalize()?;
@@ -72,12 +120,10 @@ impl Repair {
                 location,
                 scratch.path(),
             ) {
-                Ok(edits) => files.extend(edits),
+                Ok(repair) => steps.push(Step::Checkout(repair)),
                 Err(error) => {
                     rejected += 1;
-                    first_error.get_or_insert_with(|| {
-                        format!("{}: {error:#}", layout.job_dir().display())
-                    });
+                    first_error.get_or_insert_with(|| format!("job {id}: {error:#}"));
                 }
             }
         }
@@ -90,8 +136,72 @@ impl Repair {
         Ok(Self {
             records,
             git_pins: Some(pins),
-            files,
+            steps: Some(steps),
+            ..Self::default()
         })
+    }
+
+    pub(crate) fn append_files(&mut self, files: Vec<FileEdit>) {
+        self.steps
+            .as_mut()
+            .expect("new repair has an ordered list")
+            .extend(files.into_iter().map(Step::File));
+    }
+
+    fn steps(&self) -> &[Step] {
+        self.steps.as_deref().unwrap_or_default()
+    }
+
+    fn checkouts(&self) -> impl Iterator<Item = &CheckoutRepair> {
+        self.steps().iter().filter_map(|step| match step {
+            Step::Checkout(checkout) => Some(checkout),
+            Step::File(_) => None,
+        })
+    }
+
+    pub(crate) fn has_ordered_steps(&self) -> bool {
+        self.steps.is_some()
+            && self.files.is_empty()
+            && self.checkouts().map(|step| &step.id).eq(&self.records)
+    }
+
+    pub(crate) fn edits(&self) -> impl Iterator<Item = &FileEdit> {
+        self.files
+            .iter()
+            .chain(self.steps().iter().flat_map(|step| match step {
+                Step::File(edit) => std::slice::from_ref(edit),
+                Step::Checkout(checkout) => &checkout.edits,
+            }))
+    }
+
+    pub(crate) fn verify_checks(&self) -> Result<()> {
+        for checkout in self.checkouts() {
+            for check in &checkout.checks {
+                check
+                    .verify()
+                    .with_context(|| format!("rename job {}", checkout.id))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_repaired(
+        &self,
+        root: &Path,
+        room_key: &str,
+        project: &Path,
+    ) -> Result<()> {
+        if self.records.is_empty() {
+            return Ok(());
+        }
+        let directory = root.join("worktrees").canonicalize()?;
+        for id in &self.records {
+            let layout = Layout::for_key(room_key, id, project.to_owned(), &directory);
+            Worktree::load_at(&layout, id)
+                .and_then(|worktree| worktree.verify_admin())
+                .with_context(|| format!("verifying repaired worktree for job {id}"))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn verify_inventory(&self, root: &Path, room_key: &str) -> Result<()> {
@@ -104,10 +214,14 @@ impl Repair {
 
     pub(crate) fn verify_pins(&self, project: &Path, room_key: &str) -> Result<()> {
         if let Some(expected) = &self.git_pins {
-            ensure!(
-                git_pins(project, room_key)? == *expected,
-                "Roomia worktree pins changed after rename intent"
-            );
+            let actual = git_pins(project, room_key)?;
+            if let Some(name) = expected
+                .keys()
+                .chain(actual.keys())
+                .find(|name| expected.get(*name) != actual.get(*name))
+            {
+                anyhow::bail!("Roomia worktree pin {name} changed after rename intent");
+            }
         }
         Ok(())
     }
@@ -119,19 +233,23 @@ fn git_pins(project: &Path, room_key: &str) -> Result<BTreeMap<String, String>> 
         project,
         &[
             "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            "refs/roomia/worktrees",
+            "--format=%(refname) %(objectname) %(objecttype)",
+            &format!("{prefix}*"),
         ],
     )?
     .lines()
     .map(|line| {
-        let (name, commit) = line
+        let (name, object) = line
             .split_once(' ')
             .context("invalid Roomia worktree ref")?;
         ensure!(
-            name.strip_prefix(&prefix).is_some_and(valid_id) && is_commit_id(commit),
-            "rename requires repair of unrelated Roomia worktree ref {name}"
+            name.strip_prefix(&prefix).is_some_and(valid_id),
+            "invalid Roomia worktree pin {name}"
         );
+        let commit = object
+            .strip_suffix(" commit")
+            .filter(|commit| is_commit_id(commit))
+            .with_context(|| format!("Roomia worktree pin {name} must point to a commit"))?;
         Ok((name.to_owned(), commit.to_owned()))
     })
     .collect()
@@ -189,10 +307,14 @@ fn prepare_linked_project(location: &RoomLocation, gitfile: &Path) -> Result<Fil
         "linked project Git back-pointer changed"
     );
     let new_gitfile = location.workspace.join(".git");
-    let path = new_gitfile
-        .to_str()
-        .context("linked project path must be UTF-8")?;
+    let path = git_path_text(&new_gitfile)?;
     FileEdit::new(location, &back, &before, format!("{path}\n").into_bytes())
+}
+
+fn git_path_text(path: &Path) -> Result<&str> {
+    let text = path.to_str().context("Git metadata path must be UTF-8")?;
+    ensure!(!text.contains('\n'), "Git metadata path contains a newline");
+    Ok(text)
 }
 
 fn prepare_record(
@@ -202,7 +324,7 @@ fn prepare_record(
     pins: &BTreeMap<String, String>,
     location: &RoomLocation,
     scratch: &Path,
-) -> Result<Vec<FileEdit>> {
+) -> Result<CheckoutRepair> {
     let path = layout.job_dir().join(RECORD);
     let before = FileEdit::read(&path)?;
     let record: Record<Worktree> = serde_json::from_slice(&before)?;
@@ -226,13 +348,25 @@ fn prepare_record(
             "unexpected checkout or Git admin directory"
         );
     }
+    let mut checks = Vec::new();
     for file in [
         worktree.path.join(".git"),
         worktree.git_dir.join("gitdir"),
         worktree.git_dir.join("commondir"),
+        worktree.git_dir.join("HEAD"),
     ] {
-        FileEdit::read(&file)?;
+        let bytes = FileEdit::read(&file)?;
+        checks.push(FileCheck::new(file, &bytes));
     }
+    // The private mirror still records the branch that was checked out when the job began.
+    // The project can be on a different branch by the time the job is retained.
+    let target_head = worktree.common_git_dir.join("HEAD");
+    let target = FileEdit::read(&target_head)?;
+    ensure!(
+        target == format!("ref: {}\n", worktree.target).into_bytes(),
+        "the job's target branch disagrees with the private mirror"
+    );
+    checks.push(FileCheck::new(target_head, &target));
     worktree.verify_admin()?;
     let alternates = layout.common_git_dir.join("objects/info/alternates");
     let old_alternates = FileEdit::read(&alternates)?;
@@ -250,7 +384,7 @@ fn prepare_record(
     let new_objects = location.remap_path(objects);
     let mut edits = Vec::new();
     // Use the canonical object path even when the clone recorded a symlink spelling.
-    let new_alternates = format!("{}\n", new_objects.display()).into_bytes();
+    let new_alternates = format!("{}\n", git_path_text(&new_objects)?).into_bytes();
     if new_alternates != old_alternates {
         edits.push(FileEdit::new(
             location,
@@ -258,6 +392,8 @@ fn prepare_record(
             &old_alternates,
             new_alternates.clone(),
         )?);
+    } else {
+        checks.push(FileCheck::new(alternates, &old_alternates));
     }
 
     let config = layout.common_git_dir.join("config");
@@ -303,7 +439,10 @@ fn prepare_record(
             &old_config,
             fs::read(scratch)?,
         )?);
+    } else {
+        checks.push(FileCheck::new(config, &old_config));
     }
+    worktree.verified_head()?;
 
     let mut desired: serde_json::Value = serde_json::from_slice(&before)?;
     desired["project"] = serde_json::to_value(&location.workspace)?;
@@ -316,5 +455,9 @@ fn prepare_record(
         &before,
         serde_json::to_vec_pretty(&desired)?,
     )?);
-    Ok(edits)
+    Ok(CheckoutRepair {
+        id: id.to_owned(),
+        checks,
+        edits,
+    })
 }

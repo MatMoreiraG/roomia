@@ -100,6 +100,24 @@ pub fn locate(id: &RoomId, candidates: Candidates<'_>) -> Result<RoomLocation> {
     locate_in(&registry::identity_directory()?, id, candidates)
 }
 
+/// Resolve the published project backing a job checkout. Legacy rooms still use their configured
+/// workspace. An enrolled checkout must use the verified binding and respect its journal fence.
+pub(crate) fn checkout_project(room: &Room) -> Result<PathBuf> {
+    let workspace = room.workspace().canonicalize()?;
+    let Some(id) = room.id()? else {
+        return Ok(workspace);
+    };
+    let location = locate(
+        &id,
+        Candidates {
+            room: Some(room.path()),
+            workspace: Some(&workspace),
+        },
+    )?;
+    anyhow::ensure!(!location.moved(), "room {id} requires rename repair");
+    Ok(location.workspace)
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn check_pending(id: &RoomId) -> Result<()> {
     if let Ok(directory) = registry::identity_directory() {
