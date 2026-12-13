@@ -41,6 +41,7 @@ mod bindings {
                 import roomia:plugin/storage@0.1.0;
                 import roomia:plugin/secrets@0.1.0;
                 import roomia:plugin/room-status@0.1.0;
+                import roomia:plugin/net@0.1.0;
             }
         ",
         world: "roomia:plugin-host/runtime",
@@ -51,7 +52,7 @@ mod bindings {
 #[cfg(feature = "runtime")]
 use bindings::exports::roomia::plugin::guest;
 #[cfg(feature = "runtime")]
-use bindings::roomia::plugin::{host, room_status, secrets, settings, storage, timer};
+use bindings::roomia::plugin::{host, net, room_status, secrets, settings, storage, timer};
 
 #[cfg(feature = "runtime")]
 const HOST_INTERFACE: &str = "roomia:plugin/host@0.1.0";
@@ -65,6 +66,8 @@ const STORAGE_INTERFACE: &str = "roomia:plugin/storage@0.1.0";
 const SECRETS_INTERFACE: &str = "roomia:plugin/secrets@0.1.0";
 #[cfg(feature = "runtime")]
 const ROOM_STATUS_INTERFACE: &str = "roomia:plugin/room-status@0.1.0";
+#[cfg(feature = "runtime")]
+const NET_INTERFACE: &str = "roomia:plugin/net@0.1.0";
 #[cfg(feature = "runtime")]
 const TYPES_INTERFACE: &str = "roomia:plugin/types@0.1.0";
 #[cfg(feature = "runtime")]
@@ -168,6 +171,9 @@ impl Runtime {
         if load.declared.contains(&Capability::RoomStatus) {
             room_status::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
                 .map_err(load_error)?;
+        }
+        if load.declared.contains(&Capability::Net) {
+            net::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host).map_err(load_error)?;
         }
         let pre = linker.instantiate_pre(&component).map_err(load_error)?;
         let pre = bindings::RuntimePre::new(pre).map_err(load_error)?;
@@ -316,7 +322,9 @@ pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -
 
 #[cfg(feature = "runtime")]
 fn uses_shared_types(declared: &BTreeSet<Capability>) -> bool {
-    declared.contains(&Capability::Storage) || declared.contains(&Capability::Secrets)
+    declared.contains(&Capability::Storage)
+        || declared.contains(&Capability::Secrets)
+        || declared.contains(&Capability::Net)
 }
 
 #[cfg(feature = "runtime")]
@@ -342,7 +350,7 @@ fn check_imports(
                 for import in imports {
                     let import = import.map_err(|error| HostError::Load(error.to_string()))?;
                     let name = import.name.full_name();
-                    // Storage and secrets use the shared WIT error type. Its
+                    // Storage, secrets and net use the shared WIT error type. Its
                     // dependencies can import types without importing functions.
                     let type_only_dependency = || {
                         uses_shared_types(declared)
@@ -364,6 +372,7 @@ fn check_imports(
                         STORAGE_INTERFACE => declared.contains(&Capability::Storage),
                         SECRETS_INTERFACE => declared.contains(&Capability::Secrets),
                         ROOM_STATUS_INTERFACE => declared.contains(&Capability::RoomStatus),
+                        NET_INTERFACE => declared.contains(&Capability::Net),
                         _ => false,
                     };
                     if !allowed || !matches!(import.ty, ComponentTypeRef::Instance(_)) {
