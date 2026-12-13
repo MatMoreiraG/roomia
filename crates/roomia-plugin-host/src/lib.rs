@@ -15,7 +15,8 @@ use std::rc::Rc;
 
 #[cfg(feature = "runtime")]
 use frames::{
-    Activity, Call, CallReply, Capability, Event, HostError, Load, LoadFailure, Request, Response,
+    Activity, Call, CallReply, Capability, Event, HostError, Load, LoadFailure, MAX_STRING_BYTES,
+    Request, Response,
 };
 #[cfg(feature = "runtime")]
 use imports::{Broker, Host};
@@ -70,8 +71,12 @@ const ROOM_STATUS_INTERFACE: &str = "roomia:plugin/room-status@0.1.0";
 const NET_INTERFACE: &str = "roomia:plugin/net@0.1.0";
 #[cfg(feature = "runtime")]
 const TYPES_INTERFACE: &str = "roomia:plugin/types@0.1.0";
+/// The guard after the linear memory (and, by Wasmtime's default, before it).
+/// Set explicitly with `memory_reservation` so the address space the engine
+/// reserves per memory is known for `RLIMIT_AS`: guard + reservation + guard.
+/// 64 KiB is a first value; the final size is still to be measured.
 #[cfg(feature = "runtime")]
-const MAX_STRING_BYTES: usize = 64 * 1024;
+const MEMORY_GUARD_BYTES: u64 = 64 * 1024;
 
 #[cfg(feature = "runtime")]
 pub struct Runtime {
@@ -137,28 +142,23 @@ impl Runtime {
             .epoch_interruption(true)
             .max_wasm_stack(512 * 1024)
             .memory_reservation(limits.memory_bytes as u64)
+            .memory_guard_size(MEMORY_GUARD_BYTES)
             .memory_reservation_for_growth(0);
         let engine = Engine::new(&config).map_err(load_error)?;
         let component = Component::new(&engine, &bytes).map_err(load_error)?;
         check_imports(&bytes, &load.declared, &engine, &component)?;
 
         let mut linker = Linker::new(&engine);
-        let uses_shared_types = uses_shared_types(&load.declared);
         host::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host).map_err(load_error)?;
+        // The shared types have no functions, so linking them grants nothing.
+        linker.instance(TYPES_INTERFACE).map_err(load_error)?;
         if load.declared.contains(&Capability::Settings) {
             settings::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
                 .map_err(load_error)?;
-        } else if uses_shared_types {
-            linker.instance(SETTINGS_INTERFACE).map_err(load_error)?;
         }
         if load.declared.contains(&Capability::Timer) {
             timer::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
                 .map_err(load_error)?;
-        } else if uses_shared_types {
-            linker.instance(TIMER_INTERFACE).map_err(load_error)?;
-        }
-        if uses_shared_types {
-            linker.instance(TYPES_INTERFACE).map_err(load_error)?;
         }
         if load.declared.contains(&Capability::Storage) {
             storage::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
@@ -194,13 +194,10 @@ impl Runtime {
                 store.data().check_deadline()?;
                 Ok(plugin)
             });
-        let mut activity = store.data_mut().take_activity();
+        let activity = store.data_mut().take_activity();
         let plugin = match result {
             Ok(plugin) => plugin,
-            Err(error) => {
-                activity.timers.clear();
-                return Err(LoadFailure { error, activity });
-            }
+            Err(error) => return Err(LoadFailure { error, activity }),
         };
         Ok((
             Self {
@@ -257,9 +254,6 @@ impl Runtime {
             (Err(HostError::Guest(_)) | Ok(()), true) => State::Running,
             _ => State::Stopped,
         };
-        if self.state == State::Stopped {
-            self.store.data_mut().timers.clear();
-        }
         result
     }
 }
@@ -321,13 +315,6 @@ pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -
 }
 
 #[cfg(feature = "runtime")]
-fn uses_shared_types(declared: &BTreeSet<Capability>) -> bool {
-    declared.contains(&Capability::Storage)
-        || declared.contains(&Capability::Secrets)
-        || declared.contains(&Capability::Net)
-}
-
-#[cfg(feature = "runtime")]
 fn check_imports(
     bytes: &[u8],
     declared: &BTreeSet<Capability>,
@@ -350,25 +337,20 @@ fn check_imports(
                 for import in imports {
                     let import = import.map_err(|error| HostError::Load(error.to_string()))?;
                     let name = import.name.full_name();
-                    // Storage, secrets and net use the shared WIT error type. Its
-                    // dependencies can import types without importing functions.
-                    let type_only_dependency = || {
-                        uses_shared_types(declared)
-                            && matches!(
-                                component_type.get_import(engine, name.as_ref()),
-                                Some(ComponentItem::ComponentInstance(instance))
-                                    if instance.exports(engine).all(|(_, item)| matches!(item, ComponentItem::Type(_)))
-                            )
+                    // Every capability uses the shared WIT types. Their interface
+                    // may be imported for its types, never for functions.
+                    let types_only = || {
+                        matches!(
+                            component_type.get_import(engine, name.as_ref()),
+                            Some(ComponentItem::ComponentInstance(instance))
+                                if instance.exports(engine).all(|(_, item)| matches!(item, ComponentItem::Type(_)))
+                        )
                     };
                     let allowed = match name.as_ref() {
                         HOST_INTERFACE => true,
-                        SETTINGS_INTERFACE => {
-                            declared.contains(&Capability::Settings) || type_only_dependency()
-                        }
-                        TIMER_INTERFACE => {
-                            declared.contains(&Capability::Timer) || type_only_dependency()
-                        }
-                        TYPES_INTERFACE => type_only_dependency(),
+                        TYPES_INTERFACE => types_only(),
+                        SETTINGS_INTERFACE => declared.contains(&Capability::Settings),
+                        TIMER_INTERFACE => declared.contains(&Capability::Timer),
                         STORAGE_INTERFACE => declared.contains(&Capability::Storage),
                         SECRETS_INTERFACE => declared.contains(&Capability::Secrets),
                         ROOM_STATUS_INTERFACE => declared.contains(&Capability::RoomStatus),
