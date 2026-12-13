@@ -101,7 +101,13 @@ pub fn model_is_free(agent: &str, model: &str) -> Option<bool> {
         }
         "opencode" => {
             let name = model.strip_prefix("opencode/").unwrap_or(model);
-            Some(OPENCODE_FREE.contains(&name))
+            // A provider-prefixed model runs on the user's own key, so the free list does not
+            // apply to it.
+            if name.contains('/') {
+                None
+            } else {
+                Some(OPENCODE_FREE.contains(&name))
+            }
         }
         "copilot" => Some(model == "auto"),
         "cursor" => {
@@ -193,7 +199,19 @@ mod tests {
             model_is_free("opencode", "opencode/deepseek-v4.1-flash-free"),
             Some(true)
         );
+        assert_eq!(model_is_free("opencode", "groq/openai/gpt-oss-120b"), None);
+        assert_eq!(
+            model_is_free("opencode", "openrouter/~deepseek/deepseek-flash-latest"),
+            None
+        );
+        for model in [
+            "groq/openai/gpt-oss-120b",
+            "openrouter/~deepseek/deepseek-flash-latest",
+        ] {
+            assert!(!refused_on_plan("Free", "opencode", model));
+        }
         assert_eq!(model_is_free("opencode", "kimi-k3.1-pro"), Some(false));
+        assert!(!refused_on_plan("Free", "opencode", "groq/qwen/qwen3.8-27b"));
         assert_eq!(model_is_free("copilot", "auto"), Some(true));
         assert_eq!(model_is_free("copilot", "gpt-6"), Some(false));
         assert_eq!(model_is_free("cursor", "composer-2.5"), Some(true));
