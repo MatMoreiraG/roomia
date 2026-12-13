@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use roomia_plugin_host::Runtime;
 use roomia_plugin_host::frames::{
@@ -620,12 +622,23 @@ fn runtime_refuses_a_broker_reply_with_a_list_over_its_bound() {
 
 #[test]
 fn hello_component() {
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/hello");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sdk = root.join("crates/roomia-plugin-sdk");
+    let example = root.join("examples/plugins/hello");
+    let inputs = [
+        root.join("wit"),
+        sdk.join("src"),
+        sdk.join("Cargo.toml"),
+        example.join("src"),
+        example.join("Cargo.toml"),
+    ];
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(|path| example.join(path))
         .unwrap_or_else(|| example.join("target"));
     let path = target_dir.join("wasm32-unknown-unknown/release/plugin.wasm");
-    if hello_is_stale(&path) && !build_hello(&example, &path) {
+    if wasm_is_stale(&path, &inputs).expect("checking hello plugin timestamps")
+        && !build_hello(&example, &path)
+    {
         return;
     }
 
@@ -751,35 +764,60 @@ fn build_hello(example: &Path, output: &Path) -> bool {
     true
 }
 
-/// True when `plugin.wasm` is missing or older than any file under the WIT
-/// files, the SDK or the example plugin.
-fn hello_is_stale(output: &Path) -> bool {
-    let Some(built) = std::fs::metadata(output)
-        .ok()
-        .map(|metadata| metadata.modified().unwrap())
-    else {
-        return true;
+/// True when the wasm is missing or older than any input file.
+fn wasm_is_stale(output: &Path, inputs: &[PathBuf]) -> io::Result<bool> {
+    let built = match fs::metadata(output) {
+        Ok(metadata) => metadata.modified()?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(err),
     };
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
-    ["wit", "crates/roomia-plugin-sdk", "examples/plugins/hello"]
-        .iter()
-        .any(|dir| newer_than(&root.join(dir), built, target.as_deref()))
+    for input in inputs {
+        if newer_than(input, built)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-fn newer_than(path: &Path, built: std::time::SystemTime, skip: Option<&Path>) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if metadata.is_dir() {
-        let name = path.file_name().and_then(|name| name.to_str());
-        if name == Some("target") || skip.is_some_and(|skip| path.ends_with(skip)) {
-            return false;
-        }
-        return std::fs::read_dir(path)
-            .unwrap()
-            .map(Result::unwrap)
-            .any(|entry| newer_than(&entry.path(), built, skip));
+fn newer_than(path: &Path, built: SystemTime) -> io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(metadata.modified()? > built);
     }
-    metadata.modified().unwrap() > built
+    for entry in fs::read_dir(path)? {
+        if newer_than(&entry?.path(), built)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[test]
+fn wasm_is_stale_when_missing_or_older_than_an_input() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("plugin.wasm");
+    let inputs = [dir.path().join("wit"), dir.path().join("Cargo.toml")];
+    let nested = inputs[0].join("roomia-plugin");
+    fs::create_dir_all(&nested).unwrap();
+    let older = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let newer = older + Duration::from_secs(60);
+    let wit = fs::File::create(nested.join("plugin.wit")).unwrap();
+    wit.set_modified(newer).unwrap();
+    let manifest = fs::File::create(&inputs[1]).unwrap();
+    manifest.set_modified(older).unwrap();
+
+    assert!(wasm_is_stale(&output, &inputs).unwrap());
+    let wasm = fs::File::create(&output).unwrap();
+    wasm.set_modified(older).unwrap();
+    assert!(wasm_is_stale(&output, &inputs).unwrap());
+    wasm.set_modified(newer).unwrap();
+    assert!(!wasm_is_stale(&output, &inputs).unwrap());
+    manifest
+        .set_modified(newer + Duration::from_secs(60))
+        .unwrap();
+    assert!(wasm_is_stale(&output, &inputs).unwrap());
+    wasm.set_modified(newer + Duration::from_secs(120)).unwrap();
+    assert!(!wasm_is_stale(&output, &inputs).unwrap());
 }
