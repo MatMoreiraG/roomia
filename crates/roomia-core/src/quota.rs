@@ -27,8 +27,11 @@ pub use limits::{
 };
 mod opencode;
 
-pub use opencode::{FreeAllowance, free_allowance, read_opencode, read_opencode_cached};
-pub(crate) use opencode::{opencode_limited, record_opencode_limit};
+pub use opencode::{
+    FreeAllowance, ProviderState, ProviderStatus, free_allowance, learn_opencode_providers,
+    model_provider, opencode_providers, read_opencode, read_opencode_cached, return_time,
+};
+pub(crate) use opencode::{opencode_limited, record_opencode_limit, record_provider_outcome};
 
 pub(crate) use cursor::record_cursor_limit;
 pub use cursor::{read_cursor, refresh_cursor, refresh_cursor_forced};

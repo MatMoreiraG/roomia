@@ -18,7 +18,10 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, Turn, Usage, command,
         json_lines, spawn_checked, tokens, turn,
     },
-    quota::{Quota, cache_dir, opencode_limited, read_opencode, record_opencode_limit},
+    quota::{
+        Quota, cache_dir, opencode_limited, read_opencode, record_opencode_limit,
+        record_provider_outcome,
+    },
     room::Room,
 };
 
@@ -150,6 +153,23 @@ pub(super) fn call(
             parsed
         },
     );
+    // A provider model (`groq/...`) keeps its own availability: a limit-like failure marks the
+    // provider, a success clears it. Roomia's own refusals never reached the provider.
+    if agent == "opencode" {
+        let error = match &result {
+            Ok(_) => None,
+            Err(error) if error.is::<FreeLimit>() || error.is::<crate::quota::LimitReached>() => {
+                Some(String::new())
+            }
+            Err(error) => Some(format!("{error:#}")),
+        };
+        let _ = record_provider_outcome(
+            config,
+            config.model.as_deref(),
+            error.as_deref(),
+            Utc::now(),
+        );
+    }
     result.map_err(limit_first)
 }
 

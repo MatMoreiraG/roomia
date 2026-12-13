@@ -219,6 +219,9 @@ pub struct AccountQuota {
     /// OpenCode's free plan right now, for in-process readers; not part of the JSON output.
     #[serde(skip)]
     pub free_allowance: Option<FreeAllowance>,
+    /// OpenCode only: one state per provider; not part of the JSON output.
+    #[serde(skip)]
+    pub providers: Vec<crate::quota::ProviderStatus>,
 }
 
 impl AccountQuota {
@@ -234,6 +237,7 @@ impl AccountQuota {
             adapter: group.adapter,
             quota: group.quota,
             free_allowance: group.free_allowance,
+            providers: group.providers,
         }
     }
 }
