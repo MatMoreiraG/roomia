@@ -507,15 +507,26 @@ pub(crate) fn refresh_catalog(config: &Config) -> Option<Models> {
 
 fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Models> {
     catalog_with(&catalog_path(config), Utc::now(), ttl, || {
-        let mut cmd = Command::new("opencode");
-        cmd.env("NO_COLOR", "1").args(["models", "--verbose"]);
-        config.env_args(&mut cmd, "opencode");
-        let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
-        output
-            .status
-            .success()
-            .then(|| parse_catalog(&String::from_utf8_lossy(&output.stdout)))
-            .filter(|catalog| !catalog.models.is_empty())
+        // `--verbose` adds the cost of each model. An OpenCode without that flag exits with an
+        // error, so fall back to the plain list: the providers still show, only the costs are
+        // unknown.
+        let run = |args: &[&str]| {
+            let mut cmd = Command::new("opencode");
+            cmd.env("NO_COLOR", "1").args(args);
+            config.env_args(&mut cmd, "opencode");
+            let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
+            output
+                .status
+                .success()
+                .then(|| parse_catalog(&String::from_utf8_lossy(&output.stdout)))
+                .filter(|catalog| !catalog.models.is_empty())
+        };
+        run(&["models", "--verbose"]).or_else(|| {
+            run(&["models"]).map(|mut catalog| {
+                catalog.has_catalog_costs = false;
+                catalog
+            })
+        })
     })
 }
 
