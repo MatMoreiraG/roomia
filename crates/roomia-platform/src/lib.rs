@@ -274,6 +274,12 @@ pub mod process {
         imp::detach(cmd);
     }
 
+    /// Close every descriptor above stderr on exec, without changing the parent's descriptors.
+    #[cfg(target_os = "linux")]
+    pub fn close_extra_fds_on_exec(cmd: &mut Command) {
+        crate::linux::close_extra_fds_on_exec(cmd);
+    }
+
     /// Replace this process with `cmd`. Returns only on failure.
     pub fn exec_replace(cmd: Command) -> io::Error {
         imp::exec_replace(cmd)
