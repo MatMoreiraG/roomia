@@ -535,6 +535,8 @@ pub fn forget_room(room: &Room) -> Result<bool> {
     if !dir.is_dir() {
         return Ok(false);
     }
+    let dir = dir.canonicalize()?;
+    state::external(&dir, room)?;
     let _lock = lock_updates(&dir)?;
     let path = keyed_entry(&dir, &key_for_path(&dir, room.path())?);
     let Some(entry) = read_entry(&path) else {

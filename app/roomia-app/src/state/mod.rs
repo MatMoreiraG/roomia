@@ -152,11 +152,13 @@ impl Shell {
     }
 
     /// The ids of listed rooms, read with the registry, for matching the hidden list.
-    pub fn set_room_ids(&mut self, ids: HashMap<PathBuf, String>) {
-        if self.room_ids != ids {
-            self.room_ids = ids;
-            self.rebuild();
+    pub fn set_room_ids(&mut self, ids: HashMap<PathBuf, String>) -> bool {
+        if self.room_ids == ids {
+            return false;
         }
+        self.room_ids = ids;
+        self.rebuild();
+        true
     }
 
     /// One room's id, read when it is hidden, before the next registry read brings all of them.
@@ -177,7 +179,10 @@ impl Shell {
 
     pub fn is_hidden(&self, room: &Path) -> bool {
         !self.hidden.is_empty()
-            && (self.room_ids.get(room).is_some_and(|id| self.hidden.contains(id))
+            && (self
+                .room_ids
+                .get(room)
+                .is_some_and(|id| self.hidden.contains(id))
                 || self.hidden.iter().any(|key| Path::new(key) == room))
     }
 

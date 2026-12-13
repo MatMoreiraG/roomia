@@ -666,12 +666,13 @@ pub fn repair_history_located(
 /// were removed; another room's session under a shared key is kept.
 pub fn forget_history_located(
     dir: &Path,
-    room: &Path,
-    room_id: Option<&str>,
+    room: &crate::room::Room,
     paths: &RoomPaths,
 ) -> Result<usize> {
-    let room = canonical(room);
-    let blocking = super::blocking_for(dir, &room, room_id, paths);
+    let path = room.path();
+    let room_id = room.id()?.map(|id| id.to_string());
+    let room_id = room_id.as_deref();
+    let blocking = super::blocking_for(dir, path, room_id, paths);
     ensure!(
         blocking.is_empty(),
         "a leader of this room still runs (PID {})",
@@ -682,24 +683,37 @@ pub fn forget_history_located(
             .join(", ")
     );
     let mut removed = 0;
-    for key in located_keys(&room, room_id, paths) {
+    for key in located_keys(path, room_id, paths) {
         let history = history_at(dir, &key);
-        for path in session_files(&history).collect::<Vec<_>>() {
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        let history = match history.canonicalize() {
+            Ok(history) => history,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        crate::state::external(&history, room)?;
+        ensure!(
+            history == history_at(&dir.canonicalize()?, &key),
+            "leader history directory crosses a symbolic link"
+        );
+        for entry in fs::read_dir(&history)? {
+            let file = entry?.path();
+            let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
-            let ours = read_json::<LastSession>(&path)
-                .and_then(|saved| located(saved, paths))
-                .is_none_or(|saved| {
-                    saved.room == room
-                        || (room_id.is_some() && saved.room_id.as_deref() == room_id)
-                });
-            if !ours {
+            if !file.extension().is_some_and(|ext| ext == "json") {
                 continue;
             }
             let _lock = lock_in(&history, stem)?;
-            fs::remove_file(&path)
-                .with_context(|| format!("could not remove {}", path.display()))?;
+            let ours = read_json::<LastSession>(&file).is_some_and(|saved| {
+                saved.room == path
+                    || (room_id.is_some() && saved.room_id.as_deref() == room_id)
+                    || located(saved, paths).is_some_and(|saved| saved.room == path)
+            });
+            if !ours {
+                continue;
+            }
+            fs::remove_file(&file)
+                .with_context(|| format!("could not remove {}", file.display()))?;
             removed += 1;
         }
     }

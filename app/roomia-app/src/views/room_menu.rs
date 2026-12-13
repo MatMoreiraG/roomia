@@ -2,16 +2,17 @@
 //! pointer. Rename and Delete open a dialog; Hide saves `sidebar.hidden_rooms` at once. What each
 //! does on disk is in `state::room_actions`, run on background threads.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, KeyDownEvent, MouseButton, ParentElement, Pixels,
-    Point, SharedString, Styled, Window, div, prelude::*, px,
+    AnyElement, Bounds, BoxShadow, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Point, Render, SharedString, Styled, TitlebarOptions, WeakEntity,
+    Window, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*, px, size,
 };
 
 use super::{
     RoomiaApp,
-    widgets::{button, hsla},
+    widgets::{Fonts, button, hsla},
 };
 use crate::{
     state::{
@@ -35,10 +36,15 @@ pub(super) struct RenameDialog {
     input: LineInput,
     error: Option<SharedString>,
     busy: bool,
+    renamed: bool,
 }
 
 /// The Delete dialog.
 pub(super) struct DeleteDialog {
+    main: WeakEntity<RoomiaApp>,
+    theme: Arc<Theme>,
+    fonts: Fonts,
+    focus: FocusHandle,
     room: PathBuf,
     /// The name to type to confirm.
     name: String,
@@ -49,20 +55,6 @@ pub(super) struct DeleteDialog {
     busy: bool,
     /// The steps' results once Delete ran.
     steps: Option<Vec<Step>>,
-}
-
-pub(super) enum RoomDialog {
-    Rename(RenameDialog),
-    Delete(DeleteDialog),
-}
-
-impl RoomDialog {
-    fn busy(&self) -> bool {
-        match self {
-            RoomDialog::Rename(dialog) => dialog.busy,
-            RoomDialog::Delete(dialog) => dialog.busy,
-        }
-    }
 }
 
 /// A key's typed text, as the other line inputs read it.
@@ -104,18 +96,18 @@ fn dialog_card(theme: &Theme) -> gpui::Div {
     let s = &theme.sizes;
     div()
         .w(px(s.dialog_width))
-        .max_h_full()
+        .max_w_full()
         .p(px(s.pad + s.small))
         .flex()
         .flex_col()
         .gap(px(s.pad_small))
         .rounded(px(theme.radii.card))
-        .border_1()
+        .border(px(s.card_border_width))
         .border_color(hsla(c.line))
         .bg(hsla(c.card_base))
         .when(super::motion::shadow(), |el| {
             el.shadow(vec![
-                BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
+                BoxShadow::new(Pixels::ZERO, px(theme.card.shadow_offset), hsla(c.shadow))
                     .blur_radius(px(theme.card.shadow_blur)),
             ])
         })
@@ -134,10 +126,19 @@ impl RoomiaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar_state.room_dialog.is_some() {
+        if self.sidebar_state.rename_dialog.is_some() {
             return;
         }
         self.dropdown.close();
+        let sizes = &self.theme.sizes;
+        let viewport = window.viewport_size();
+        let height = sizes.row_height * 3.0 + 2.0 * (sizes.tiny + sizes.card_border_width);
+        let last_x = (f32::from(viewport.width) - sizes.room_menu_width).max(0.0);
+        let last_y = (f32::from(viewport.height) - height).max(0.0);
+        let at = point(
+            px(f32::from(at.x).clamp(0.0, last_x)),
+            px(f32::from(at.y).clamp(0.0, last_y)),
+        );
         self.sidebar_state.room_menu = Some(RoomMenu { room, at });
         self.room_menu_focus.focus(window, cx);
         cx.notify();
@@ -145,7 +146,7 @@ impl RoomiaApp {
 
     fn close_room_menu(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_state.room_menu.take().is_some() {
-            if self.sidebar_state.room_dialog.is_none() {
+            if self.sidebar_state.rename_dialog.is_none() {
                 self.focus_pending = true;
             }
             cx.notify();
@@ -155,11 +156,11 @@ impl RoomiaApp {
     fn close_room_dialog(&mut self, cx: &mut Context<Self>) {
         if self
             .sidebar_state
-            .room_dialog
+            .rename_dialog
             .as_ref()
-            .is_some_and(|dialog| !dialog.busy())
+            .is_some_and(|dialog| !dialog.busy)
         {
-            self.sidebar_state.room_dialog = None;
+            self.sidebar_state.rename_dialog = None;
             self.focus_pending = true;
             cx.notify();
         }
@@ -197,62 +198,97 @@ impl RoomiaApp {
         let Some(menu) = self.sidebar_state.room_menu.take() else {
             return;
         };
-        let name = self.room_name(&menu.room);
-        self.sidebar_state.room_dialog = Some(RoomDialog::Rename(RenameDialog {
+        let name = self
+            .shell
+            .entries()
+            .iter()
+            .find(|entry| entry.room == menu.room)
+            .and_then(|entry| entry.project.clone())
+            .unwrap_or_else(|| self.room_name(&menu.room));
+        self.sidebar_state.rename_dialog = Some(RenameDialog {
             room: menu.room,
             input: LineInput::new(&name),
             error: None,
             busy: false,
-        }));
+            renamed: false,
+        });
         self.room_menu_focus.focus(window, cx);
         cx.notify();
     }
 
-    fn start_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_delete(&mut self, cx: &mut Context<Self>) {
         let Some(menu) = self.sidebar_state.room_menu.take() else {
             return;
         };
-        let name = self.room_name(&menu.room);
-        let room = menu.room.clone();
-        self.sidebar_state.room_dialog = Some(RoomDialog::Delete(DeleteDialog {
-            room: menu.room,
-            name,
-            choice: Choice::default(),
-            typed: LineInput::default(),
-            error: None,
-            busy: false,
-            steps: None,
-        }));
-        self.room_menu_focus.focus(window, cx);
+        self.focus_pending = true;
         cx.notify();
-        // Say at once when a leader or job of the room runs; Delete checks again when it runs.
-        let live = self.registry_live_jobs(&room);
-        cx.spawn(async move |this, cx| {
-            let busy = cx
-                .background_executor()
-                .spawn({
-                    let room = room.clone();
-                    async move {
-                        roomia_core::room::Room::open(&room)
-                            .ok()
-                            .and_then(|opened| room_actions::busy(&opened, live))
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if let Some(RoomDialog::Delete(dialog)) = &mut app.sidebar_state.room_dialog
-                    && dialog.room == room
-                    && !dialog.busy
-                {
-                    dialog.error = busy.map(Into::into);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        if let Some(handle) = self.delete_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let name = self.room_name(&menu.room);
+        let live = self.registry_live_jobs(&menu.room);
+        let theme = self.theme.clone();
+        let fonts = self.fonts.clone();
+        let main = cx.entity().downgrade();
+        let bounds = Bounds::centered(
+            None,
+            size(
+                px(theme.sizes.dialog_width + theme.sizes.pad * 2.0),
+                px(theme.sizes.dialog_height),
+            ),
+            cx,
+        );
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(text::DELETE_TITLE.into()),
+                    ..Default::default()
+                }),
+                kind: WindowKind::Floating,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    focus.focus(window, cx);
+                    let dialog = DeleteDialog {
+                        main,
+                        theme,
+                        fonts,
+                        focus,
+                        room: menu.room,
+                        name,
+                        choice: Choice::default(),
+                        typed: LineInput::default(),
+                        error: None,
+                        busy: false,
+                        steps: None,
+                    };
+                    dialog.read_busy(live, cx);
+                    dialog
+                });
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.read_with(cx, |dialog, _| !dialog.busy).unwrap_or(true)
+                });
+                view
+            },
+        );
+        match opened {
+            Ok(window) => self.delete_window = Some(window),
+            Err(error) => {
+                self.sidebar_state.creation_error =
+                    Some(format!("Could not open the Delete dialog: {error:#}").into());
+            }
+        }
     }
 
-    /// Hide: the room leaves the list now; Settings > General shows it again.
+    /// Hide: the room leaves the list now; Settings > Rooms shows it again.
     fn hide_room(&mut self, cx: &mut Context<Self>) {
         let Some(menu) = self.sidebar_state.room_menu.take() else {
             return;
@@ -260,7 +296,8 @@ impl RoomiaApp {
         self.focus_pending = true;
         cx.notify();
         let Some(path) = self.settings_path.clone() else {
-            self.sidebar_state.creation_error = Some("No config folder to save settings in.".into());
+            self.sidebar_state.creation_error =
+                Some("No config folder to save settings in.".into());
             return;
         };
         let room = menu.room;
@@ -299,7 +336,7 @@ impl RoomiaApp {
         .detach();
     }
 
-    /// The hidden rooms for Settings > General: each key with the room's name and folder when the
+    /// The hidden rooms for Settings > Rooms: each key with the room's name and folder when the
     /// registry lists it, else the key itself.
     pub(super) fn hidden_room_labels(&self) -> Vec<(String, String)> {
         self.shell
@@ -310,9 +347,13 @@ impl RoomiaApp {
                     .shell
                     .entries()
                     .iter()
-                    .find(|entry| self.shell.hide_key(&entry.room) == *key)
-                    .map(|entry| {
-                        format!("{}  {}", self.room_name(&entry.room), entry.room.display())
+                    .find(|entry| {
+                        self.shell.hide_key(&entry.room) == *key
+                            || entry.room == std::path::Path::new(key)
+                    })
+                    .map(|entry| match &entry.project {
+                        Some(name) => format!("{}  {}", name, entry.room.display()),
+                        None => entry.room.display().to_string(),
                     })
                     .unwrap_or_else(|| key.clone());
                 (key.clone(), label)
@@ -320,16 +361,11 @@ impl RoomiaApp {
             .collect()
     }
 
-    /// Show a hidden room again (Settings > General). The list shows it at once; a failed save
-    /// puts back the list the settings hold.
+    /// Show a hidden room again after saving the change to settings.json.
     pub(super) fn show_hidden_room(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(path) = self.settings_path.clone() else {
             return;
         };
-        let mut hidden = self.shell.hidden().to_vec();
-        hidden.retain(|item| *item != key);
-        self.shell.set_hidden(hidden);
-        cx.notify();
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
@@ -339,8 +375,6 @@ impl RoomiaApp {
                 match saved {
                     Ok(list) => app.shell.set_hidden(list),
                     Err(error) => {
-                        app.shell
-                            .set_hidden(app.settings.sidebar.hidden_rooms.clone());
                         app.sidebar_state.creation_error =
                             Some(format!("Could not show the room: {error}").into());
                     }
@@ -352,10 +386,19 @@ impl RoomiaApp {
     }
 
     fn run_rename(&mut self, cx: &mut Context<Self>) {
-        let Some(RoomDialog::Rename(dialog)) = &mut self.sidebar_state.room_dialog else {
+        let Some(dialog) = &mut self.sidebar_state.rename_dialog else {
             return;
         };
-        if dialog.busy {
+        if dialog.busy || dialog.renamed {
+            return;
+        }
+        if self
+            .leaders
+            .get(&dialog.room)
+            .is_some_and(|leader| leader.live())
+        {
+            dialog.error = Some(text::ACTIVE_LEADER.into());
+            cx.notify();
             return;
         }
         // `rename` checks the name against the project folder's own and says what is wrong.
@@ -373,17 +416,20 @@ impl RoomiaApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                let Some(RoomDialog::Rename(dialog)) = &mut app.sidebar_state.room_dialog else {
+                let Some(dialog) = &mut app.sidebar_state.rename_dialog else {
                     return;
                 };
                 dialog.busy = false;
                 match renamed {
                     Ok(renamed) => {
                         if let Some(warning) = renamed.warning {
-                            app.sidebar_state.creation_error = Some(warning.into());
+                            dialog.room = renamed.room.clone();
+                            dialog.renamed = true;
+                            dialog.error = Some(warning.into());
+                        } else {
+                            app.sidebar_state.rename_dialog = None;
+                            app.focus_pending = true;
                         }
-                        app.sidebar_state.room_dialog = None;
-                        app.focus_pending = true;
                         // Panes, the selection and the remembered room follow the room.
                         let moved = HashMap::from([(old, Some(renamed.room))]);
                         app.sync_pane_rooms(&moved, cx);
@@ -397,119 +443,31 @@ impl RoomiaApp {
         .detach();
     }
 
-    fn run_delete(&mut self, cx: &mut Context<Self>) {
-        let live = match &self.sidebar_state.room_dialog {
-            Some(RoomDialog::Delete(dialog)) => self.registry_live_jobs(&dialog.room),
-            _ => return,
-        };
-        let Some(RoomDialog::Delete(dialog)) = &mut self.sidebar_state.room_dialog else {
-            return;
-        };
-        if dialog.busy
-            || dialog.steps.is_some()
-            || !dialog.choice.can_run(&dialog.typed.text(), &dialog.name)
-        {
-            return;
-        }
-        dialog.busy = true;
-        dialog.error = None;
-        let room = dialog.room.clone();
-        let choice = dialog.choice.clone();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let ran = cx
-                .background_executor()
-                .spawn({
-                    let room = room.clone();
-                    async move { room_actions::delete(&room, &choice, live) }
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                let Some(RoomDialog::Delete(dialog)) = &mut app.sidebar_state.room_dialog else {
-                    return;
-                };
-                dialog.busy = false;
-                match ran {
-                    Ok(steps) => dialog.steps = Some(steps),
-                    Err(error) => dialog.error = Some(error.into()),
-                }
-                app.reread_rooms(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn pick_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
-        if let Some(RoomDialog::Delete(dialog)) = &mut self.sidebar_state.room_dialog
-            && !dialog.busy
-            && dialog.steps.is_none()
-        {
-            dialog.choice = Choice::preset(preset);
-            cx.notify();
-        }
-    }
-
-    fn toggle_item(&mut self, item: Item, cx: &mut Context<Self>) {
-        if let Some(RoomDialog::Delete(dialog)) = &mut self.sidebar_state.room_dialog
-            && !dialog.busy
-            && dialog.steps.is_none()
-        {
-            dialog.choice.toggle(item);
-            cx.notify();
-        }
-    }
-
-    fn toggle_group(&mut self, group: Group, cx: &mut Context<Self>) {
-        if let Some(RoomDialog::Delete(dialog)) = &mut self.sidebar_state.room_dialog
-            && !dialog.busy
-            && dialog.steps.is_none()
-        {
-            dialog.choice.toggle_group(group);
-            cx.notify();
-        }
-    }
-
     fn room_menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        let key = &event.keystroke.key;
         if self.sidebar_state.room_menu.is_some() {
-            if event.keystroke.key == "escape" {
+            if key == "escape" {
                 self.close_room_menu(cx);
             }
             return;
         }
-        let key = event.keystroke.key.clone();
-        let typed = typed(event);
-        match &mut self.sidebar_state.room_dialog {
-            Some(RoomDialog::Rename(dialog)) if !dialog.busy => {
-                match dialog.input.key(&key, typed) {
-                    Outcome::Edited => dialog.error = None,
-                    Outcome::Submit => self.run_rename(cx),
-                    Outcome::Cancel => self.close_room_dialog(cx),
+        if let Some(dialog) = &mut self.sidebar_state.rename_dialog
+            && !dialog.busy
+        {
+            if dialog.renamed {
+                if key == "escape" || key == "enter" {
+                    self.close_room_dialog(cx);
                 }
+                return;
             }
-            Some(RoomDialog::Delete(dialog)) if !dialog.busy => {
-                if dialog.steps.is_some() {
-                    if key == "escape" || key == "enter" {
-                        self.close_room_dialog(cx);
-                    }
-                } else if dialog.choice.needs_name() {
-                    match dialog.typed.key(&key, typed) {
-                        Outcome::Edited => {}
-                        Outcome::Submit => self.run_delete(cx),
-                        Outcome::Cancel => self.close_room_dialog(cx),
-                    }
-                } else {
-                    match key.as_str() {
-                        "escape" => self.close_room_dialog(cx),
-                        "enter" => self.run_delete(cx),
-                        _ => {}
-                    }
-                }
+            match dialog.input.key(key, typed(event)) {
+                Outcome::Edited => dialog.error = None,
+                Outcome::Submit => self.run_rename(cx),
+                Outcome::Cancel => self.close_room_dialog(cx),
             }
-            _ => {}
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// The flyout, over an invisible layer that closes it on a click outside or Escape.
@@ -536,6 +494,7 @@ impl RoomiaApp {
             .absolute()
             .left(menu.at.x)
             .top(menu.at.y)
+            .w(px(s.room_menu_width))
             .flex()
             .flex_col()
             .py(px(s.tiny))
@@ -546,15 +505,15 @@ impl RoomiaApp {
             .text_color(hsla(c.text))
             .when(super::motion::shadow(), |el| {
                 el.shadow(vec![
-                    BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
+                    BoxShadow::new(Pixels::ZERO, px(theme.card.shadow_offset), hsla(c.shadow))
                         .blur_radius(px(theme.card.shadow_blur)),
                 ])
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
-                row("room-menu-rename", text::MENU_RENAME).on_click(cx.listener(
-                    |this, _, window, cx| this.start_rename(window, cx),
-                )),
+                row("room-menu-rename", text::MENU_RENAME)
+                    .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx))),
             )
             .child(
                 row("room-menu-hide", text::MENU_HIDE)
@@ -563,7 +522,7 @@ impl RoomiaApp {
             .child(
                 row("room-menu-delete", text::MENU_DELETE)
                     .text_color(hsla(c.bad))
-                    .on_click(cx.listener(|this, _, window, cx| this.start_delete(window, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.start_delete(cx))),
             );
         Some(
             div()
@@ -588,39 +547,6 @@ impl RoomiaApp {
         )
     }
 
-    /// A one-line text field, the caret where the cursor is.
-    fn room_input(&self, input: &LineInput, placeholder: &'static str) -> gpui::Div {
-        let theme = &self.theme;
-        let c = &theme.colors;
-        let s = &theme.sizes;
-        let (before, after) = input.split();
-        let empty = before.is_empty() && after.is_empty();
-        div()
-            .h(px(s.button + s.small))
-            .px(px(s.pad_small))
-            .flex()
-            .items_center()
-            .rounded(px(theme.radii.button))
-            .border_1()
-            .border_color(hsla(c.accent))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .font(self.fonts.mono.clone())
-            .text_size(px(s.text_small))
-            .text_color(hsla(c.text))
-            .child(before)
-            .child(
-                div()
-                    .w(px(s.card_border_width))
-                    .h(px(s.text_small))
-                    .bg(hsla(c.accent_2)),
-            )
-            .child(after)
-            .when(empty, |el| {
-                el.child(div().text_color(hsla(c.faint)).child(placeholder))
-            })
-    }
-
     fn rename_card(&self, dialog: &RenameDialog, cx: &mut Context<Self>) -> gpui::Div {
         let theme = &self.theme;
         let c = &theme.colors;
@@ -643,8 +569,10 @@ impl RoomiaApp {
                     .text_color(hsla(c.text))
                     .child(dialog.room.display().to_string()),
             )
-            .child(text::RENAME_HINT)
-            .child(self.room_input(&dialog.input, ""))
+            .when(!dialog.renamed, |el| {
+                el.child(text::RENAME_HINT)
+                    .child(room_input(theme, &self.fonts, &dialog.input))
+            })
             .when_some(dialog.error.clone(), |el, error| {
                 el.child(
                     div()
@@ -660,44 +588,227 @@ impl RoomiaApp {
                     .justify_end()
                     .gap(px(s.pad_small))
                     .child(
-                        button(theme, "room-rename-cancel", text::CANCEL, false)
-                            .when(dialog.busy, |el| el.cursor_default())
-                            .on_click(cx.listener(|this, _, _, cx| this.close_room_dialog(cx))),
-                    )
-                    .child(
                         button(
                             theme,
-                            "room-rename-run",
-                            if dialog.busy {
-                                text::RENAMING
+                            "room-rename-cancel",
+                            if dialog.renamed {
+                                text::CLOSE
                             } else {
-                                text::RENAME_BUTTON
+                                text::CANCEL
                             },
-                            true,
+                            dialog.renamed,
                         )
                         .when(dialog.busy, |el| el.cursor_default())
-                        .on_click(cx.listener(|this, _, _, cx| this.run_rename(cx))),
-                    ),
+                        .on_click(cx.listener(|this, _, _, cx| this.close_room_dialog(cx))),
+                    )
+                    .when(!dialog.renamed, |el| {
+                        el.child(
+                            button(
+                                theme,
+                                "room-rename-run",
+                                if dialog.busy {
+                                    text::RENAMING
+                                } else {
+                                    text::RENAME_BUTTON
+                                },
+                                true,
+                            )
+                            .when(dialog.busy, |el| el.cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.run_rename(cx))),
+                        )
+                    }),
             )
     }
 
-    fn delete_card(&self, dialog: &DeleteDialog, cx: &mut Context<Self>) -> gpui::Div {
+    /// The Rename dialog, drawn over the window.
+    pub(super) fn room_dialog_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.sidebar_state.rename_dialog.as_ref()?;
+        let theme = &self.theme;
+        let card = self.rename_card(dialog, cx);
+        Some(
+            div()
+                .id("room-dialog")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(theme.sizes.pad))
+                .bg(hsla(theme.colors.shadow))
+                .track_focus(&self.room_menu_focus)
+                .on_key_down(
+                    cx.listener(|this, event: &KeyDownEvent, _, cx| this.room_menu_key(event, cx)),
+                )
+                // A click outside the card means Cancel.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_room_dialog(cx)),
+                )
+                .occlude()
+                .child(
+                    div()
+                        .id("room-dialog-scroll")
+                        .max_h_full()
+                        .overflow_y_scroll()
+                        .child(card),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// A one-line text field, the caret where the cursor is.
+fn room_input(theme: &Theme, fonts: &Fonts, input: &LineInput) -> gpui::Div {
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let (before, after) = input.split();
+    div()
+        .h(px(s.button + s.small))
+        .px(px(s.pad_small))
+        .flex()
+        .items_center()
+        .rounded(px(theme.radii.button))
+        .border(px(s.card_border_width))
+        .border_color(hsla(c.accent))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font(fonts.mono.clone())
+        .text_size(px(s.text_small))
+        .text_color(hsla(c.text))
+        .child(before)
+        .child(
+            div()
+                .w(px(s.card_border_width))
+                .h(px(s.text_small))
+                .bg(hsla(c.accent_2)),
+        )
+        .child(after)
+}
+
+impl DeleteDialog {
+    fn read_busy(&self, live: usize, cx: &mut Context<Self>) {
+        let room = self.room.clone();
+        cx.spawn(async move |this, cx| {
+            let error = cx
+                .background_executor()
+                .spawn(async move {
+                    match roomia_core::room::Room::open(&room) {
+                        Ok(room) => room_actions::busy(&room, live),
+                        Err(error) => Some(format!("{error:#}")),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |dialog, cx| {
+                if !dialog.busy && dialog.steps.is_none() && dialog.error.is_none() {
+                    dialog.error = error.map(Into::into);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy {
+            window.remove_window();
+            cx.stop_propagation();
+        }
+    }
+
+    fn can_run(&self) -> bool {
+        !self.busy && self.steps.is_none() && self.choice.can_run(&self.typed.text(), &self.name)
+    }
+
+    fn run_delete(&mut self, cx: &mut Context<Self>) {
+        if !self.can_run() {
+            return;
+        }
+        let Ok((leader, live)) = self.main.read_with(cx, |app, _| {
+            (
+                app.leader_state(&self.room),
+                app.registry_live_jobs(&self.room),
+            )
+        }) else {
+            return;
+        };
+        if leader == Some(true) {
+            self.error = Some(text::ACTIVE_LEADER.into());
+            cx.notify();
+            return;
+        }
+        let room = self.room.clone();
+        let choice = self.choice.clone();
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ran = cx
+                .background_executor()
+                .spawn(async move { room_actions::delete(&room, &choice, live) })
+                .await;
+            let _ = this.update(cx, |dialog, cx| {
+                dialog.busy = false;
+                match ran {
+                    Ok(steps) => dialog.steps = Some(steps),
+                    Err(error) => dialog.error = Some(error.into()),
+                }
+                let _ = dialog.main.update(cx, |app, cx| app.reread_rooms(cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
+        self.choice = Choice::preset(preset);
+        cx.notify();
+    }
+
+    fn toggle_item(&mut self, item: Item, cx: &mut Context<Self>) {
+        self.choice.toggle(item);
+        cx.notify();
+    }
+
+    fn toggle_group(&mut self, group: Group, cx: &mut Context<Self>) {
+        self.choice.toggle_group(group);
+        cx.notify();
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if self.busy {
+            return;
+        }
+        let key = &event.keystroke.key;
+        match key.as_str() {
+            "escape" => self.close(window, cx),
+            "enter" if self.steps.is_some() => self.close(window, cx),
+            "enter" => self.run_delete(cx),
+            _ if self.steps.is_none() && self.choice.needs_name() => {
+                self.typed.key(key, typed(event));
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn card(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
-        let locked = dialog.busy || dialog.steps.is_some();
+        let locked = self.busy || self.steps.is_some();
         let presets = div()
             .flex()
             .flex_wrap()
             .gap(px(s.pad_small))
             .children(Preset::ALL.map(|preset| {
-                let picked = dialog.choice == Choice::preset(preset);
+                let picked = self.choice == Choice::preset(preset);
                 div()
                     .id(preset.id())
                     .px(px(s.pad_small))
                     .py(px(s.tiny))
                     .rounded(px(theme.radii.button))
-                    .border_1()
+                    .border(px(s.card_border_width))
                     .border_color(hsla(if picked { c.accent } else { c.line_soft }))
                     .when(picked, |el| el.bg(hsla(c.raised)).text_color(hsla(c.text)))
                     .when(!locked, |el| {
@@ -719,7 +830,7 @@ impl RoomiaApp {
                     el.cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(group, cx)))
                 })
-                .child(check_box(theme, dialog.choice.group_state(group)))
+                .child(check_box(theme, self.choice.group_state(group)))
                 .child(
                     div()
                         .flex_1()
@@ -745,7 +856,7 @@ impl RoomiaApp {
                             .hover(|style| style.bg(hsla(c.hover)))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(item, cx)))
                     })
-                    .child(check_box(theme, Some(dialog.choice.ticked(item))))
+                    .child(check_box(theme, Some(self.choice.ticked(item))))
                     .child(
                         div()
                             .flex_1()
@@ -761,7 +872,7 @@ impl RoomiaApp {
                 .child(head)
                 .children(items)
         });
-        let steps = dialog.steps.as_ref().map(|steps| {
+        let steps = self.steps.as_ref().map(|steps| {
             div()
                 .flex()
                 .flex_col()
@@ -770,7 +881,7 @@ impl RoomiaApp {
                 .children(steps.iter().map(|step| {
                     let (line, color) = match &step.outcome {
                         Ok(done) => (done.clone(), c.text),
-                        Err(error) => (error.clone(), c.bad),
+                        Err(error) => (format!("{} failed. {error}", step.item.label()), c.bad),
                     };
                     div().text_color(hsla(color)).child(line)
                 }))
@@ -778,14 +889,12 @@ impl RoomiaApp {
                     el.child(div().text_color(hsla(c.good)).child(text::DELETE_DONE))
                 })
         });
-        let needs_name = dialog.choice.needs_name() && dialog.steps.is_none();
-        let can_run = dialog.error.is_none()
-            && !locked
-            && dialog.choice.can_run(&dialog.typed.text(), &dialog.name);
-        let run_label: SharedString = if dialog.busy {
+        let needs_name = self.choice.needs_name() && self.steps.is_none();
+        let can_run = self.can_run();
+        let run_label: SharedString = if self.busy {
             text::DELETE_RUNNING.into()
         } else {
-            dialog.choice.button().into()
+            self.choice.button().into()
         };
         dialog_card(theme)
             .child(
@@ -793,7 +902,7 @@ impl RoomiaApp {
                     .text_size(px(s.text_title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child(format!("{} {}", text::DELETE_TITLE, dialog.name)),
+                    .child(format!("{} {}", text::DELETE_TITLE, self.name)),
             )
             .child(
                 div()
@@ -803,17 +912,16 @@ impl RoomiaApp {
                     .font(self.fonts.mono.clone())
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.text))
-                    .child(dialog.room.display().to_string()),
+                    .child(self.room.display().to_string()),
             )
-            .child(div().text_size(px(s.text_small)).child(text::DELETE_SAFE))
             .child(presets)
             .children(groups)
             .when(needs_name, |el| {
                 el.child(text::DELETE_NAME_HINT)
-                    .child(self.room_input(&dialog.typed, ""))
+                    .child(room_input(theme, &self.fonts, &self.typed))
             })
             .children(steps)
-            .when_some(dialog.error.clone(), |el, error| {
+            .when_some(self.error.clone(), |el, error| {
                 el.child(
                     div()
                         .text_size(px(s.text_small))
@@ -827,58 +935,44 @@ impl RoomiaApp {
                     .flex()
                     .justify_end()
                     .gap(px(s.pad_small))
-                    .when(dialog.steps.is_some(), |el| {
+                    .when(self.steps.is_some(), |el| {
                         el.child(
                             button(theme, "room-delete-close", text::CLOSE, true).on_click(
-                                cx.listener(|this, _, _, cx| this.close_room_dialog(cx)),
+                                cx.listener(|this, _, window, cx| this.close(window, cx)),
                             ),
                         )
                     })
-                    .when(dialog.steps.is_none(), |el| {
+                    .when(self.steps.is_none(), |el| {
                         el.child(
                             button(theme, "room-delete-cancel", text::CANCEL, false)
-                                .when(dialog.busy, |el| el.cursor_default())
-                                .on_click(cx.listener(|this, _, _, cx| this.close_room_dialog(cx))),
+                                .when(self.busy, |el| el.cursor_default())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close(window, cx)),
+                                ),
                         )
                         .child(
                             button(theme, "room-delete-run", run_label, can_run)
-                                .when(!can_run, |el| el.cursor_default().opacity(theme.opacity.stopped))
+                                .when(!can_run, |el| {
+                                    el.cursor_default().opacity(theme.opacity.stopped)
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| this.run_delete(cx))),
                         )
                     }),
             )
     }
+}
 
-    /// The Rename or Delete dialog, drawn over the window.
-    pub(super) fn room_dialog_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let dialog = self.sidebar_state.room_dialog.as_ref()?;
-        let theme = &self.theme;
-        let card = match dialog {
-            RoomDialog::Rename(dialog) => self.rename_card(dialog, cx),
-            RoomDialog::Delete(dialog) => self.delete_card(dialog, cx),
-        };
-        Some(
-            div()
-                .id("room-dialog")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(theme.sizes.pad))
-                .bg(hsla(theme.colors.shadow))
-                .track_focus(&self.room_menu_focus)
-                .on_key_down(
-                    cx.listener(|this, event: &KeyDownEvent, _, cx| this.room_menu_key(event, cx)),
-                )
-                // A click outside the card means Cancel.
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.close_room_dialog(cx)),
-                )
-                .occlude()
-                .child(div().id("room-dialog-scroll").max_h_full().overflow_y_scroll().child(card))
-                .into_any_element(),
-        )
+impl Render for DeleteDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("delete-room-window")
+            .size_full()
+            .overflow_y_scroll()
+            .p(px(self.theme.sizes.pad))
+            .bg(hsla(self.theme.colors.base))
+            .font(self.fonts.ui.clone())
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(self.card(cx))
     }
 }

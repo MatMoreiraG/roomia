@@ -14,14 +14,11 @@ use std::{
 };
 
 use roomia_core::{
-    jobs::Status,
     leaders,
     registry::{self, RoomPaths},
     room::Room,
     trust, workspace,
 };
-
-use super::{job_read, jobs::cancellable};
 
 /// The dialog's strings, in one place (the app has no text table).
 pub mod text {
@@ -29,16 +26,15 @@ pub mod text {
     pub const MENU_HIDE: &str = "Hide";
     pub const MENU_DELETE: &str = "Delete";
     pub const RENAME_TITLE: &str = "Rename room";
-    pub const RENAME_HINT: &str = "New name of the project folder (same parent folder):";
+    pub const RENAME_HINT: &str = "New name for the project folder";
     pub const RENAME_BUTTON: &str = "Rename";
     pub const RENAMING: &str = "Renaming...";
     pub const DELETE_TITLE: &str = "Delete room";
-    pub const DELETE_SAFE: &str =
-        "Roomia never deletes the project folder or any project file. Only the parts ticked below go.";
-    pub const DELETE_NAME_HINT: &str = "Type the room name to confirm:";
+    pub const DELETE_NAME_HINT: &str = "Type the room name to confirm";
     pub const DELETE_RUNNING: &str = "Deleting...";
     pub const DELETE_DONE: &str = "Done.";
     pub const SELECT_ALL: &str = "Select all";
+    pub const ACTIVE_LEADER: &str = "A leader is running in this room. End it first.";
     pub const CANCEL: &str = "Cancel";
     pub const CLOSE: &str = "Close";
     pub const HIDDEN_ROOMS: &str = "Hidden rooms";
@@ -58,27 +54,23 @@ pub enum Item {
     Sessions,
     /// `jobs/` and the kept job checkouts in the state folder.
     Jobs,
-    /// `vault/`: the notes and the memory graph built from them.
-    Notes,
-    Minutes,
-    Deliverables,
+    /// `vault/`, `minutes.md`, and `deliverables/`.
+    Vault,
 }
 
 impl Item {
-    pub const ALL: [Item; 7] = [
+    pub const ALL: [Item; 5] = [
         Item::ListEntry,
         Item::Settings,
         Item::Sessions,
         Item::Jobs,
-        Item::Notes,
-        Item::Minutes,
-        Item::Deliverables,
+        Item::Vault,
     ];
 
     pub fn group(self) -> Group {
         match self {
             Item::ListEntry | Item::Settings | Item::Sessions | Item::Jobs => Group::Room,
-            Item::Notes | Item::Minutes | Item::Deliverables => Group::Vault,
+            Item::Vault => Group::Vault,
         }
     }
 
@@ -94,9 +86,18 @@ impl Item {
             }
             Item::Sessions => "Saved leader sessions and leader history. Cannot come back.",
             Item::Jobs => "Job records, logs and kept job checkouts. Cannot come back.",
-            Item::Notes => "Notes and memory graph (vault folder). Cannot come back.",
-            Item::Minutes => "Minutes (minutes.md). Cannot come back.",
-            Item::Deliverables => "Deliverables (deliverables folder). Cannot come back.",
+            Item::Vault => "Vault notes, memory graph, minutes and deliverables. Cannot come back.",
+        }
+    }
+
+    /// Short name used when this step fails.
+    pub fn label(self) -> &'static str {
+        match self {
+            Item::ListEntry => "Remove from the list",
+            Item::Settings => "Reset room settings",
+            Item::Sessions => "Delete saved leader sessions",
+            Item::Jobs => "Delete jobs and kept checkouts",
+            Item::Vault => "Delete vault data",
         }
     }
 
@@ -107,9 +108,7 @@ impl Item {
             Item::Settings => "delete-item-settings",
             Item::Sessions => "delete-item-sessions",
             Item::Jobs => "delete-item-jobs",
-            Item::Notes => "delete-item-notes",
-            Item::Minutes => "delete-item-minutes",
-            Item::Deliverables => "delete-item-deliverables",
+            Item::Vault => "delete-item-vault",
         }
     }
 
@@ -120,9 +119,7 @@ impl Item {
             Item::Settings => "Settings reset; trust record and usage history removed.",
             Item::Sessions => "Saved leader sessions removed.",
             Item::Jobs => "Job records and kept checkouts removed.",
-            Item::Notes => "Notes and memory graph removed.",
-            Item::Minutes => "Minutes removed.",
-            Item::Deliverables => "Deliverables removed.",
+            Item::Vault => "Vault notes, memory graph, minutes and deliverables removed.",
         }
     }
 }
@@ -152,7 +149,9 @@ impl Group {
     }
 
     pub fn items(self) -> impl Iterator<Item = Item> {
-        Item::ALL.into_iter().filter(move |item| item.group() == self)
+        Item::ALL
+            .into_iter()
+            .filter(move |item| item.group() == self)
     }
 }
 
@@ -257,7 +256,7 @@ impl Choice {
 
     /// Whether the button runs: something is ticked and, when needed, `typed` is the room name.
     pub fn can_run(&self, typed: &str, name: &str) -> bool {
-        !self.is_empty() && (!self.needs_name() || typed.trim() == name)
+        !self.is_empty() && (!self.needs_name() || typed == name)
     }
 
     /// The button text, saying what goes.
@@ -290,12 +289,10 @@ pub struct Step {
 
 /// The order steps run: data first and the list entry last, so a failure leaves the room listed
 /// where the dialog can be opened again.
-const ORDER: [Item; 7] = [
+const ORDER: [Item; 5] = [
     Item::Sessions,
     Item::Jobs,
-    Item::Notes,
-    Item::Minutes,
-    Item::Deliverables,
+    Item::Vault,
     Item::Settings,
     Item::ListEntry,
 ];
@@ -315,23 +312,25 @@ fn text_of(error: anyhow::Error) -> String {
 /// Why the room cannot be renamed or deleted now: a leader of it runs, or one of its jobs runs,
 /// waits or is queued. `registry_live_jobs` is the live count the sidebar's registry read has.
 pub fn busy(room: &Room, registry_live_jobs: usize) -> Option<String> {
-    if let Ok(dir) = leaders::directory() {
-        let id = room.id().ok().flatten().map(|id| id.to_string());
-        let blocking = leaders::blocking_for(&dir, room.path(), id.as_deref(), &RoomPaths::read());
-        if !blocking.is_empty() {
-            return Some(leader_refusal(&blocking));
-        }
+    let dir = match leaders::directory() {
+        Ok(dir) => dir,
+        Err(error) => return Some(text_of(error)),
+    };
+    let id = match room.id() {
+        Ok(id) => id.map(|id| id.to_string()),
+        Err(error) => return Some(text_of(error)),
+    };
+    let blocking = leaders::blocking_for(&dir, room.path(), id.as_deref(), &RoomPaths::read());
+    if !blocking.is_empty() {
+        return Some(leader_refusal(&blocking));
     }
     let mut running = registry_live_jobs;
     if room.path().join("jobs").is_dir() {
-        match job_read::history(room.path()) {
+        match roomia_core::view::job_history(room, chrono::Utc::now()) {
             Ok(rows) => {
-                let active = |row: &&super::jobs::JobRow| {
-                    cancellable(row.status) || row.status == Status::Merging
-                };
-                running = running.max(rows.iter().filter(active).count());
+                running = running.max(rows.iter().filter(|job| job.status.pending()).count())
             }
-            Err(error) => return Some(format!("Could not read the room's jobs: {error}")),
+            Err(error) => return Some(format!("Could not read the room's jobs: {error:#}")),
         }
     }
     (running > 0).then(|| {
@@ -364,9 +363,10 @@ pub fn delete(
     if let Some(reason) = busy(&room, registry_live_jobs) {
         return Err(reason);
     }
+    let project = project_of(&room)?;
     let mut steps = Vec::new();
     for item in ORDER.into_iter().filter(|item| choice.ticked(*item)) {
-        let outcome = run_step(&room, item);
+        let outcome = run_step(&room, &project, item);
         let failed = outcome.is_err();
         steps.push(Step { item, outcome });
         if failed {
@@ -376,7 +376,7 @@ pub fn delete(
     Ok(steps)
 }
 
-fn run_step(room: &Room, item: Item) -> Result<String, String> {
+fn run_step(room: &Room, project: &Path, item: Item) -> Result<String, String> {
     let done = || item.done().to_owned();
     match item {
         Item::ListEntry => registry::forget_room(room).map_err(text_of).map(|removed| {
@@ -388,45 +388,71 @@ fn run_step(room: &Room, item: Item) -> Result<String, String> {
         }),
         Item::Sessions => {
             let dir = leaders::directory().map_err(text_of)?;
-            let id = room.id().map_err(text_of)?.map(|id| id.to_string());
             let removed =
-                leaders::forget_history_located(&dir, room.path(), id.as_deref(), &RoomPaths::read())
-                    .map_err(text_of)?;
+                leaders::forget_history_located(&dir, room, &RoomPaths::read()).map_err(text_of)?;
             Ok(format!("{removed} saved leader session(s) removed."))
         }
         Item::Jobs => {
-            remove_in_room(room, &["jobs"])?;
             let checkouts = workspace::job_checkout_dirs(room).map_err(text_of)?;
-            for checkout in &checkouts {
-                check_outside_project(room, checkout)?;
-                remove_path(checkout)?;
+            remove_in_room(room, project, &["jobs"])?;
+            for (removed, checkout) in checkouts.iter().enumerate() {
+                check_outside_project(room, project, checkout)
+                    .and_then(|()| remove_path(checkout).map(|_| ()))
+                    .map_err(|error| {
+                        format!("Job records and {removed} kept checkout(s) removed. {error}")
+                    })?;
             }
             Ok(format!(
                 "Job records removed; {} kept checkout(s) removed.",
                 checkouts.len()
             ))
         }
-        Item::Notes => remove_in_room(room, &["vault"]).map(|_| done()),
-        Item::Minutes => remove_in_room(room, &["minutes.md"]).map(|_| done()),
-        Item::Deliverables => remove_in_room(room, &["deliverables"]).map(|_| done()),
-        Item::Settings => reset_settings(room).map(|()| done()),
+        Item::Vault => {
+            remove_in_room(room, project, &["vault", "minutes.md", "deliverables"]).map(|_| done())
+        }
+        Item::Settings => reset_settings(room, project).map(|()| done()),
     }
 }
 
-/// The project folder as the room reads it, canonical when it exists.
-fn project_of(room: &Room) -> PathBuf {
-    room.workspace()
-        .canonicalize()
-        .unwrap_or_else(|_| room.workspace().to_owned())
+fn project_of(room: &Room) -> Result<PathBuf, String> {
+    let workspace = room.workspace();
+    let workspace = workspace.canonicalize().map_err(|error| {
+        format!(
+            "Could not resolve project folder {}: {error}",
+            workspace.display()
+        )
+    })?;
+    if let Some(id) = room.id().map_err(text_of)? {
+        let location = roomia_core::room_locator::locate(
+            &id,
+            roomia_core::room_locator::Candidates {
+                room: Some(room.path()),
+                workspace: Some(&workspace),
+            },
+        )
+        .map_err(text_of)?;
+        if location.moved() {
+            return Err(
+                "The room or project moved. Relink the room before deleting its data.".into(),
+            );
+        }
+    }
+    Ok(workspace)
 }
 
 /// Refuses `target` unless it is strictly inside the room folder, written without `..`, and the
-/// room folder lies apart from the project: a room folder that is the project or holds it is
-/// refused whole, so no step can reach a project file.
+/// room folder is outside the project or under its `.roomia`. Refuse a room that contains
+/// the project, including when the room and project paths coincide.
 pub fn check_in_room(room: &Path, project: &Path, target: &Path) -> Result<(), String> {
     if project.starts_with(room) {
         return Err(format!(
             "The room folder {} holds the project, so Roomia deletes nothing in it.",
+            room.display()
+        ));
+    }
+    if room.starts_with(project) && !room.starts_with(project.join(".roomia")) {
+        return Err(format!(
+            "The room folder {} is inside the project outside .roomia.",
             room.display()
         ));
     }
@@ -445,12 +471,15 @@ pub fn check_in_room(room: &Path, project: &Path, target: &Path) -> Result<(), S
 }
 
 /// Refuses a state-folder path that is in, or holds, the project or the room.
-fn check_outside_project(room: &Room, target: &Path) -> Result<(), String> {
-    let project = project_of(room);
-    if target.starts_with(&project)
-        || target.starts_with(room.path())
-        || project.starts_with(target)
-        || room.path().starts_with(target)
+fn check_outside_project(room: &Room, project: &Path, target: &Path) -> Result<(), String> {
+    let actual = target
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve {}: {error}", target.display()))?;
+    if actual != target
+        || actual.starts_with(project)
+        || actual.starts_with(room.path())
+        || project.starts_with(&actual)
+        || room.path().starts_with(&actual)
     {
         return Err(format!(
             "Refused to remove {}: it is inside the project or the room.",
@@ -460,18 +489,22 @@ fn check_outside_project(room: &Room, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes the named entries of the room folder that exist. Returns how many were removed.
-fn remove_in_room(room: &Room, names: &[&str]) -> Result<usize, String> {
-    let project = project_of(room);
-    let mut removed = 0;
+/// Removes the named entries of the room folder that exist.
+fn remove_in_room(room: &Room, project: &Path, names: &[&str]) -> Result<(), String> {
+    if room.path().canonicalize().ok().as_deref() != Some(room.path()) {
+        return Err(format!("Room folder changed at {}.", room.path().display()));
+    }
+    let mut removed = Vec::new();
     for name in names {
         let target = room.path().join(name);
-        check_in_room(room.path(), &project, &target)?;
-        if remove_path(&target)? {
-            removed += 1;
+        match check_in_room(room.path(), project, &target).and_then(|()| remove_path(&target)) {
+            Ok(true) => removed.push(*name),
+            Ok(false) => {}
+            Err(error) if removed.is_empty() => return Err(error),
+            Err(error) => return Err(format!("Removed {}. {error}", removed.join(", "))),
         }
     }
-    Ok(removed)
+    Ok(())
 }
 
 /// Removes a file, a folder with its content, or a link (never what it points to). `false` when
@@ -494,10 +527,12 @@ fn remove_path(target: &Path) -> Result<bool, String> {
 /// Settings back to defaults: room.toml keeps only where the project is (so the room stays bound
 /// to it), the other settings files and the usage history go, and the project is no longer
 /// trusted.
-fn reset_settings(room: &Room) -> Result<(), String> {
-    let project = project_of(room);
+fn reset_settings(room: &Room, project: &Path) -> Result<(), String> {
     let config = room.path().join("room.toml");
-    check_in_room(room.path(), &project, &config)?;
+    check_in_room(room.path(), project, &config)?;
+    if room.path().canonicalize().ok().as_deref() != Some(room.path()) {
+        return Err(format!("Room folder changed at {}.", room.path().display()));
+    }
     let kept = match fs::read_to_string(&config) {
         Ok(text) => workspace_only(&text)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -509,9 +544,9 @@ fn reset_settings(room: &Room) -> Result<(), String> {
             remove_path(&config)?;
         }
     }
-    remove_in_room(room, &SETTINGS_FILES)?;
+    remove_in_room(room, project, &SETTINGS_FILES)?;
     if project.is_dir() {
-        trust::set(&project, false).map_err(text_of)?;
+        trust::set(project, false).map_err(text_of)?;
     }
     Ok(())
 }
@@ -630,18 +665,24 @@ pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
     )
     .map_err(text_of)?;
     let outcome = room_locator::rename(&room, name).map_err(text_of)?;
-    let warning = leaders::commit_history_move(&dir, &history, &staged)
-        .err()
-        .map(|error| {
-            format!(
-                "The room was renamed, but its saved leader sessions stayed under the old name: \
-                 {error:#}"
-            )
-        });
+    let history_result = (|| {
+        leaders::commit_history_move(&dir, &history, &staged)?;
+        let room = Room::open(&new_room)?;
+        leaders::repair_history_located(&dir, &room, &RoomPaths::read())
+    })();
+    let (sessions, warning) = match history_result {
+        Ok(repaired) => (staged.len() + repaired, None),
+        Err(error) => (
+            0,
+            Some(format!(
+                "The project was renamed, but moving saved leader sessions could not finish: {error:#}"
+            )),
+        ),
+    };
     Ok(Renamed {
         room: new_room,
         workspace: outcome.workspace,
-        sessions: if warning.is_none() { staged.len() } else { 0 },
+        sessions,
         warning,
     })
 }
@@ -677,7 +718,8 @@ mod tests {
         assert!(reset.needs_name());
         assert!(!reset.can_run("", "app"));
         assert!(!reset.can_run("ap", "app"));
-        assert!(reset.can_run(" app ", "app"));
+        assert!(!reset.can_run(" app ", "app"));
+        assert!(reset.can_run("app", "app"));
         // The user can change what a preset ticked.
         reset.toggle_group(Group::Vault);
         assert_eq!(reset.group_state(Group::Vault), Some(false));
@@ -711,6 +753,8 @@ mod tests {
         assert!(check_in_room(room, project, project).is_err());
         // A room that is its own project (or holds it) is refused whole.
         assert!(check_in_room(project, project, &project.join("jobs")).is_err());
+        let legacy = project.join("room");
+        assert!(check_in_room(&legacy, project, &legacy.join("jobs")).is_err());
         assert!(check_in_room(Path::new("/w"), project, Path::new("/w/jobs")).is_err());
         // A room kept outside its project is fine.
         let apart = Path::new("/rooms/app");
@@ -797,18 +841,6 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
-    /// This process's start time (`/proc/self/stat` field 22), as core records a runner's birth.
-    fn own_birth() -> u64 {
-        let stat = fs::read_to_string("/proc/self/stat").unwrap();
-        let fields: Vec<&str> = stat
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .collect();
-        fields[19].parse().unwrap()
-    }
-
     /// A project with code, Git files and files named like the room's own, and a `.roomia` room
     /// with data in every part the dialog offers.
     fn project_with_room(root: &Path) -> (PathBuf, Room) {
@@ -881,11 +913,6 @@ mod tests {
         ) {
             return;
         }
-        let (project, _room) = project_with_room(temp.path());
-        let inside = project.join(".roomia");
-        let before = tree(&project, &inside);
-        assert!(before.contains_key(&project.join("src/main.rs")));
-        assert!(trust::entries().unwrap().contains(&project));
         let mut choices: Vec<Choice> = Item::ALL
             .into_iter()
             .map(|item| {
@@ -896,24 +923,79 @@ mod tests {
             })
             .collect();
         choices.extend(Preset::ALL.map(Choice::preset));
-        for choice in &choices {
-            let steps = delete(&inside, choice, 0).unwrap();
+        for (index, choice) in choices.iter().enumerate() {
+            // Start every option and preset with a full room, including a kept checkout.
+            let (project, room) = project_with_room(&temp.path().join(index.to_string()));
+            let inside = room.path();
+            let before = tree(&project, inside);
+            assert!(before.contains_key(&project.join("src/main.rs")));
+            assert!(trust::entries().unwrap().contains(&project));
+            let checkout = kept_checkout(&room);
+
+            let steps = delete(inside, choice, 0).unwrap();
+            assert_eq!(steps.len(), choice.ticked.len());
             for step in &steps {
                 assert!(step.outcome.is_ok(), "{choice:?}: {step:?}");
             }
-            assert_eq!(tree(&project, &inside), before, "{choice:?}");
+            assert_eq!(tree(&project, inside), before, "{choice:?}");
+
+            for (item, name) in [
+                (Item::Jobs, "jobs"),
+                (Item::Vault, "vault"),
+                (Item::Vault, "minutes.md"),
+                (Item::Vault, "deliverables"),
+                (Item::Settings, "routing.toml"),
+                (Item::Settings, "costs.log"),
+            ] {
+                assert_eq!(
+                    inside.join(name).exists(),
+                    !choice.ticked(item),
+                    "{choice:?}: {name}"
+                );
+            }
+            assert_eq!(checkout.exists(), !choice.ticked(Item::Jobs));
+            let reopened = Room::open(inside).unwrap();
+            assert_eq!(reopened.workspace().canonicalize().unwrap(), project);
+            assert_eq!(
+                trust::entries().unwrap().contains(&project),
+                !choice.ticked(Item::Settings)
+            );
+            let dir = leaders::directory().unwrap();
+            assert_eq!(
+                leaders::sessions_for(&dir, inside).is_empty(),
+                choice.ticked(Item::Sessions),
+            );
+            assert_eq!(
+                registry::forget_room(&reopened).unwrap(),
+                !choice.ticked(Item::ListEntry)
+            );
         }
-        // Everything the last preset ticked is gone from the room, which stays a room bound to
-        // the same project.
-        for name in ["jobs", "vault", "minutes.md", "deliverables", "routing.toml", "costs.log"] {
-            assert!(!inside.join(name).exists(), "{name}");
-        }
-        let reopened = Room::open(&inside).unwrap();
-        assert_eq!(reopened.workspace().canonicalize().unwrap(), project);
-        assert!(!trust::entries().unwrap().contains(&project));
-        let dir = leaders::directory().unwrap();
-        assert!(leaders::sessions_for(&dir, &inside).is_empty());
-        assert!(!registry::forget_room(&reopened).unwrap());
+
+        // A room in a legacy project directory called "room" may contain project files.
+        let project = temp.path().join("legacy");
+        fs::create_dir(&project).unwrap();
+        let legacy = Room::init_with_workspace(project.join("room"), Some(&project)).unwrap();
+        write(&legacy.path().join("vault/note.md"), "keep");
+        let before = tree(&project, &project.join(".roomia"));
+        let steps = delete(legacy.path(), &Choice::preset(Preset::RemoveAll), 0).unwrap();
+        assert!(steps.last().unwrap().outcome.is_err());
+        assert_eq!(tree(&project, &project.join(".roomia")), before);
+    }
+
+    fn kept_checkout(room: &Room) -> PathBuf {
+        let location = RoomPaths::read().current(room.path()).unwrap();
+        let state = trust::path().unwrap();
+        let checkout = state
+            .parent()
+            .unwrap()
+            .join("worktrees")
+            .join(format!("{}-done1", location.room_key));
+        write(&checkout.join("src/main.rs"), "checkout");
+        assert_eq!(
+            workspace::job_checkout_dirs(room).unwrap(),
+            [checkout.canonicalize().unwrap()]
+        );
+        checkout
     }
 
     #[test]
@@ -933,12 +1015,15 @@ mod tests {
             &serde_json::json!({
                 "id": "run1", "status": "running", "chair": 1, "agent": "codex",
                 "task": "Still working", "started": Utc::now(),
-                "pid": std::process::id(), "birth": own_birth(),
+                "pid": std::process::id(),
             })
             .to_string(),
         );
+        let runner = fs::File::create(inside.join("jobs/run1.run")).unwrap();
+        runner.lock().unwrap();
         let all = Choice::preset(Preset::RemoveAll);
         let error = delete(&inside, &all, 0).unwrap_err();
+        drop(runner);
         assert!(error.contains("job"), "{error}");
         assert!(inside.join("jobs/run1.json").is_file());
         assert!(inside.join("vault/notes/a.md").is_file());
@@ -946,7 +1031,11 @@ mod tests {
         fs::remove_file(inside.join("jobs/run1.json")).unwrap();
         let error = delete(&inside, &Choice::default(), 1).unwrap_err();
         assert!(error.contains("job"), "{error}");
-        assert!(delete(&inside, &Choice::default(), 0).unwrap()[0].outcome.is_ok());
+        assert!(
+            delete(&inside, &Choice::default(), 0).unwrap()[0]
+                .outcome
+                .is_ok()
+        );
     }
 
     /// The folder holding `git`, for the child's PATH: the rename journal checks the room marker
@@ -978,6 +1067,25 @@ mod tests {
         let fixture = Room::init(temp.path().join("first")).unwrap();
         fixture.enroll().unwrap();
         registry::register_room(fixture.path(), Utc::now()).unwrap();
+        fixture
+            .log_cost(roomia_core::room::CostEntry {
+                time: Utc::now(),
+                agent: "codex".into(),
+                account: None,
+                role: None,
+                model: None,
+                effort: None,
+                note: None,
+                input_tokens: 12,
+                cached_tokens: 0,
+                output_tokens: 3,
+                seconds: 1.0,
+                session: "kept".into(),
+                job: None,
+                metrics: Default::default(),
+                session_totals: None,
+            })
+            .unwrap();
         let other = Room::init(temp.path().join("other")).unwrap();
         let old = fixture.path().to_owned();
         let mut layout = panes::Layout::single(other.path().to_owned());
@@ -1035,5 +1143,8 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].session, record.session);
         assert!(leaders::sessions_for(&dir, &old).is_empty());
+        let reopened = Room::open(&new).unwrap();
+        let usage = reopened.cost_history().unwrap();
+        assert_eq!((usage[0].input_tokens, usage[0].output_tokens), (12, 3));
     }
 }

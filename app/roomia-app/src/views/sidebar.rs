@@ -63,8 +63,8 @@ pub(super) struct SidebarState {
     filter: LineInput,
     /// The room menu (right click on a room) while it is open.
     pub(super) room_menu: Option<super::room_menu::RoomMenu>,
-    /// The room menu's Rename or Delete dialog while it is open.
-    pub(super) room_dialog: Option<super::room_menu::RoomDialog>,
+    /// The room menu's Rename dialog while it is open.
+    pub(super) rename_dialog: Option<super::room_menu::RenameDialog>,
 }
 
 impl SidebarState {

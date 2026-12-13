@@ -192,8 +192,14 @@ mod tests {
         let path = dir.path().join("settings.json");
         fs::write(&path, "{\"poll\": {\"room_ms\": 400}}").unwrap();
         assert_eq!(set_room_hidden(&path, "id-a", true).unwrap(), ["id-a"]);
-        assert_eq!(set_room_hidden(&path, "/w/b", true).unwrap(), ["id-a", "/w/b"]);
-        assert_eq!(set_room_hidden(&path, "id-a", true).unwrap(), ["id-a", "/w/b"]);
+        assert_eq!(
+            set_room_hidden(&path, "/w/b", true).unwrap(),
+            ["id-a", "/w/b"]
+        );
+        assert_eq!(
+            set_room_hidden(&path, "id-a", true).unwrap(),
+            ["id-a", "/w/b"]
+        );
         let file = SettingsFile::load(&path).unwrap();
         assert_eq!(file.settings().poll.room_ms, 400);
         assert_eq!(file.settings().sidebar.hidden_rooms, ["id-a", "/w/b"]);

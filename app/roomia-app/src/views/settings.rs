@@ -223,6 +223,7 @@ pub struct SettingsWindow {
     settings_input_focus: gpui::FocusHandle,
     home: Option<PathBuf>,
     _tasks: Vec<Task<()>>,
+    _main_rooms: Option<gpui::Subscription>,
 }
 
 impl SettingsWindow {
@@ -243,6 +244,13 @@ impl SettingsWindow {
             Self::watch_room(cx),
             Self::watch_misc(cx),
         ];
+        let main_rooms = start.main.upgrade().map(|main| {
+            cx.observe(&main, |settings, _, cx| {
+                if settings.view.page == Page::Rooms {
+                    cx.notify();
+                }
+            })
+        });
         Self {
             view: SettingsView::new(),
             main: start.main,
@@ -279,6 +287,7 @@ impl SettingsWindow {
             settings_input_focus: cx.focus_handle(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             _tasks: tasks,
+            _main_rooms: main_rooms,
         }
     }
 
@@ -796,6 +805,14 @@ impl SettingsWindow {
             Page::Appearance => self.file_page(Page::Appearance, cx),
             Page::Performance => self.performance_page(cx),
             Page::Room => self.room_page_view(cx),
+            Page::Rooms => div()
+                .id("settings-hidden-rooms")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(s.pad))
+                .child(self.hidden_rooms_section(cx))
+                .into_any_element(),
             Page::Misc => self.misc_page(cx),
             Page::About => self.about_page(cx),
         };
@@ -1280,7 +1297,9 @@ impl SettingsWindow {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let key = key.clone();
-                            let _ = this.main.update(cx, |app, cx| app.show_hidden_room(key, cx));
+                            let _ = this
+                                .main
+                                .update(cx, |app, cx| app.show_hidden_room(key, cx));
                             cx.notify();
                         })),
                     )
@@ -1310,10 +1329,7 @@ impl SettingsWindow {
                 rows.into_iter()
                     .enumerate()
                     .map(|(index, row)| self.setting_row(page, index, row, cx)),
-            )
-            .when(matches!(page, Page::General), |el| {
-                el.child(self.hidden_rooms_section(cx))
-            });
+            );
         div()
             .flex_1()
             .min_h_0()
@@ -1404,7 +1420,7 @@ impl SettingsWindow {
                 _ => None,
             },
             Page::Misc => self.misc_read.as_ref()?.path.clone(),
-            Page::About => None,
+            Page::Rooms | Page::About => None,
         }
     }
 
@@ -1591,7 +1607,7 @@ impl SettingsWindow {
                 _ => None,
             },
             Page::Misc => self.misc_read.as_ref()?.data.as_ref().err().cloned(),
-            Page::About => None,
+            Page::Rooms | Page::About => None,
         }
     }
 
@@ -2740,7 +2756,7 @@ impl SettingsWindow {
                 self.run_room_action(action, keep_mine, cx);
                 return;
             }
-            Page::Misc | Page::About => return,
+            Page::Rooms | Page::Misc | Page::About => return,
         };
         self.view.busy = true;
         cx.notify();
@@ -2834,7 +2850,7 @@ impl SettingsWindow {
                             TomlFile::load(&path).ok(),
                             crate::state::hardware::load(&path),
                         ),
-                        Page::Appearance | Page::Room | Page::Misc | Page::About => {
+                        Page::Appearance | Page::Room | Page::Rooms | Page::Misc | Page::About => {
                             unreachable!("handled above")
                         }
                     }

@@ -237,6 +237,7 @@ pub struct RoomiaApp {
     roomia_flag: Option<PathBuf>,
     /// The Settings window while it is open; the gear focuses it instead of opening another.
     settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
+    delete_window: Option<gpui::WindowHandle<room_menu::DeleteDialog>>,
     /// The theme file the app reads and watches, whether or not it exists.
     theme_path: Option<PathBuf>,
     theme_overridden: bool,
@@ -324,8 +325,7 @@ pub struct RoomiaApp {
     close_focus: gpui::FocusHandle,
     /// Takes the keys while the New room dialog is shown.
     new_room_focus: gpui::FocusHandle,
-    /// Takes the keys while the room menu (right click on a room) or its Rename or Delete dialog
-    /// is shown.
+    /// Takes the keys while the room menu or its Rename dialog is shown.
     room_menu_focus: gpui::FocusHandle,
     /// The Sign in screen while it is open (`login`).
     login: Option<login::LoginScreen>,
@@ -461,6 +461,7 @@ impl RoomiaApp {
             settings_path,
             roomia_flag: options.roomia,
             settings_window: None,
+            delete_window: None,
             theme_path,
             theme_overridden,
             file_poll_wake,
@@ -596,14 +597,14 @@ impl RoomiaApp {
                 startup &= entries.is_err();
                 let alive = this.update(cx, |app, cx| {
                     app.index_took = Some(took);
-                    if let Some(room_ids) = room_ids {
-                        app.shell.set_room_ids(room_ids);
-                    }
+                    let ids_changed = room_ids.is_some_and(|ids| app.shell.set_room_ids(ids));
                     let first = !app.shell.index_loaded();
                     if app.shell.set_entries(entries) || first || !moved.is_empty() {
                         if app.shell.index_error().is_none() {
                             app.sync_pane_rooms(&moved, cx);
                         }
+                        cx.notify();
+                    } else if ids_changed {
                         cx.notify();
                     }
                 });
@@ -1664,7 +1665,9 @@ impl Render for RoomiaApp {
             self.applied_appearance = Some(appearance);
         }
         let shown = self.shown_tab();
-        if self.focus_pending {
+        let room_menu_focused =
+            self.sidebar_state.room_menu.is_some() || self.sidebar_state.rename_dialog.is_some();
+        if self.focus_pending && !room_menu_focused {
             self.focus_pending = false;
             if shown.on_show().focus_project {
                 self.project
