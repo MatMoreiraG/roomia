@@ -661,6 +661,51 @@ pub fn repair_history_located(
     Ok(moved)
 }
 
+/// Delete the room's saved leader sessions: every session under its current, original and
+/// recorded keys that belongs to it. Refused while a leader of the room runs. Returns how many
+/// were removed; another room's session under a shared key is kept.
+pub fn forget_history_located(
+    dir: &Path,
+    room: &Path,
+    room_id: Option<&str>,
+    paths: &RoomPaths,
+) -> Result<usize> {
+    let room = canonical(room);
+    let blocking = super::blocking_for(dir, &room, room_id, paths);
+    ensure!(
+        blocking.is_empty(),
+        "a leader of this room still runs (PID {})",
+        blocking
+            .iter()
+            .map(|leader| leader.pid.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut removed = 0;
+    for key in located_keys(&room, room_id, paths) {
+        let history = history_at(dir, &key);
+        for path in session_files(&history).collect::<Vec<_>>() {
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let ours = read_json::<LastSession>(&path)
+                .and_then(|saved| located(saved, paths))
+                .is_none_or(|saved| {
+                    saved.room == room
+                        || (room_id.is_some() && saved.room_id.as_deref() == room_id)
+                });
+            if !ours {
+                continue;
+            }
+            let _lock = lock_in(&history, stem)?;
+            fs::remove_file(&path)
+                .with_context(|| format!("could not remove {}", path.display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

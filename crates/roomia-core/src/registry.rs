@@ -526,6 +526,36 @@ pub fn register_room(room: &Path, now: DateTime<Utc>) -> Result<()> {
     record(room, &[], now)
 }
 
+/// Removes the room's entry from the user-wide registry, so the rooms index stops listing it.
+/// The room folder, its identity binding and every store stay; the next job event, `roomia
+/// init` or the app's Open room registers it again. Refused while the entry lists a live job.
+/// Returns whether there was an entry to remove.
+pub fn forget_room(room: &Room) -> Result<bool> {
+    let dir = directory()?;
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let _lock = lock_updates(&dir)?;
+    let path = keyed_entry(&dir, &key_for_path(&dir, room.path())?);
+    let Some(entry) = read_entry(&path) else {
+        return Ok(false);
+    };
+    ensure!(
+        entry.room == room.path(),
+        "room registry entry {} belongs to {}",
+        path.display(),
+        entry.room.display()
+    );
+    for (id, process) in &entry.jobs {
+        ensure!(
+            !process.alive(room.path(), id),
+            "job {id} of this room still runs"
+        );
+    }
+    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    Ok(true)
+}
+
 /// Records job events of `room`. Reads the entry and writes it only when something changed.
 pub(crate) fn record(room: &Path, events: &[Event], now: DateTime<Utc>) -> Result<()> {
     let dir = directory()?;
