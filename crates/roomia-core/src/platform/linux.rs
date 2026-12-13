@@ -1,6 +1,6 @@
 use std::{
     ffi::OsStr,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -17,20 +17,6 @@ use super::{HomeMounts, Platform, SandboxHome, SandboxPolicy};
 use crate::roles::{Action, EditScope};
 
 pub struct Linux;
-
-pub(crate) fn read_resource_counters() -> io::Result<[String; 3]> {
-    let meminfo = fs::read_to_string("/proc/meminfo")?;
-    let cpu = read_pressure("/proc/pressure/cpu")?;
-    let memory = read_pressure("/proc/pressure/memory")?;
-    Ok([meminfo, cpu, memory])
-}
-
-fn read_pressure(path: &str) -> io::Result<String> {
-    match fs::read_to_string(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        result => result,
-    }
-}
 
 /// Verify that a foreground command inherited its controlling terminal from a non-agent shell.
 pub fn user_terminal() -> Result<fs::File> {
