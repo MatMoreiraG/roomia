@@ -865,7 +865,7 @@ additionalContextLimit = 0
 
 ### Gemini CLI and Antigravity
 
-Section 6 of the Google Antigravity Terms of Service permits using the unmodified Antigravity CLI headlessly through its supported interface. Keep Antigravity credentials and OAuth tokens inside its runtime; do not modify or bypass the runtime or use it as a raw model proxy. Sharing, pooling, or reselling a subscription across multiple users is prohibited.
+Section 6 of the [Google Antigravity Terms of Service](https://antigravity.google/terms) permits using the unmodified Antigravity CLI headlessly through its supported interface. Keep Antigravity credentials and OAuth tokens inside its runtime; do not modify or bypass the runtime or use it as a raw model proxy. Sharing, pooling, or reselling a subscription across multiple users is prohibited.
 
 If you prefer to run Gemini yourself, use MCP `gemini_handoff` or `roomia handoff gemini "Describe the task"`. Open agy and paste the returned line. Roomia tracks the handoff until the result file appears under `deliverables/handoff/`.
 
