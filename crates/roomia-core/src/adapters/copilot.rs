@@ -162,7 +162,7 @@ fn headless_cmd(
             Effort::Low => "low",
             Effort::Medium => "medium",
             Effort::High => "high",
-            Effort::Xhigh | Effort::Max => "xhigh",
+            Effort::Xhigh | Effort::Max | Effort::Ultra => "xhigh",
         };
         cmd.args(["--reasoning-effort", level]);
     }

@@ -18,8 +18,9 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, Turn, Usage, command,
         json_lines, spawn_checked, tokens, turn,
     },
+    models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
     quota::{
-        ProviderState, ProviderStatus, Quota, cache_dir, opencode_limited, read_opencode,
+        ProviderState, ProviderStatus, Quota, opencode_limited, read_opencode,
         record_opencode_limit, record_provider_outcome,
     },
     room::Room,
@@ -417,6 +418,8 @@ pub(crate) struct Models {
     pub(crate) zero_cost: Vec<String>,
     #[serde(default)]
     pub(crate) has_catalog_costs: bool,
+    #[serde(default)]
+    picker: CatalogCache<Catalog>,
 }
 
 impl Models {
@@ -490,12 +493,72 @@ fn read_models(home: &Path, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Vec<
 }
 
 fn catalog_path(config: &Config) -> PathBuf {
-    let cache = cache_dir(&config.home);
-    match &config.config_dir {
-        Some(dir) => cache.join("accounts").join(crate::state::path_digest(dir)),
-        None => cache,
+    models::account_cache(&config.home, config.config_dir.as_deref()).join(MODELS_FILE)
+}
+
+pub(crate) fn picker_catalog(config: &Config, refresh: bool) -> Option<Catalog> {
+    let path = catalog_path(config);
+    let cache: Models = if refresh {
+        models::update_cache(&path, |cache: &mut Models| {
+            cache.picker.refresh(Utc::now(), || {
+                let mut cmd = models::catalog_command("opencode", config);
+                cmd.args(["api", "GET", "/api/model"]);
+                models::capture_catalog(cmd, parse_api_models, CATALOG_TIMEOUT)
+            })
+        })
+    } else {
+        read_catalog_file(&path)
+    };
+    cache.picker.current().cloned()
+}
+
+fn parse_api_models(text: &str) -> Option<Catalog> {
+    #[derive(Deserialize)]
+    struct Response {
+        data: Vec<Entry>,
     }
-    .join(MODELS_FILE)
+
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(rename = "providerID")]
+        provider_id: String,
+        #[serde(rename = "modelID")]
+        model_id: String,
+        variants: Option<Vec<Variant>>,
+    }
+
+    #[derive(Deserialize)]
+    struct Variant {
+        id: String,
+    }
+
+    let response: Response = serde_json::from_str(text).ok()?;
+    let mut entries = Vec::new();
+    for entry in response.data {
+        let variants = entry.variants.unwrap_or_default();
+        if !model_id(&entry.provider_id)
+            || !model_id(&entry.model_id)
+            || variants.iter().any(|variant| !model_id(&variant.id))
+        {
+            return None;
+        }
+        let id = format!("{}/{}", entry.provider_id, entry.model_id);
+        if entries.iter().any(|entry: &CatalogModel| entry.id == id) {
+            continue;
+        }
+        let efforts: Vec<String> = variants.into_iter().map(|variant| variant.id).collect();
+        let variants = efforts
+            .iter()
+            .map(|effort| (effort.clone(), format!("{id}#{effort}")))
+            .collect();
+        entries.push(CatalogModel {
+            id,
+            efforts,
+            variants,
+            ..CatalogModel::default()
+        });
+    }
+    Catalog::from_entries(entries)
 }
 
 pub(crate) fn cached_catalog(config: &Config) -> Models {
@@ -503,6 +566,7 @@ pub(crate) fn cached_catalog(config: &Config) -> Models {
 }
 
 pub(crate) fn refresh_catalog(config: &Config) -> Option<Models> {
+    let _ = picker_catalog(config, true);
     read_catalog(config, |_| MODELS_TTL)
 }
 
@@ -532,10 +596,7 @@ fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option
 }
 
 fn read_catalog_file(path: &Path) -> Models {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    models::read_cache(path)
 }
 
 fn catalog_with(
@@ -544,27 +605,22 @@ fn catalog_with(
     ttl: impl Fn(&[String]) -> TimeDelta,
     fetch: impl FnOnce() -> Option<Models>,
 ) -> Option<Models> {
-    let cached = read_catalog_file(path);
-    let fresh = cached
-        .read_at
-        .is_some_and(|at| at <= now && now - at < ttl(&cached.models));
-    if fresh && cached.has_catalog_costs && !cached.models.is_empty() {
-        return Some(cached);
-    }
-    match fetch() {
-        Some(mut entry) => {
-            entry.read_at = Some(now);
-            if let Some(parent) = path.parent()
-                && fs::create_dir_all(parent).is_ok()
-                && let Ok(text) = serde_json::to_vec(&entry)
-            {
-                let _ = crate::room::atomic_write(path, &text);
-            }
-            Some(entry)
+    let cached = models::update_cache(path, |cached: &mut Models| {
+        let fresh = cached
+            .read_at
+            .is_some_and(|at| at <= now && now - at < ttl(&cached.models));
+        if fresh && cached.has_catalog_costs && !cached.models.is_empty() {
+            return false;
         }
-        // A stale list beats none.
-        None => (!cached.models.is_empty()).then_some(cached),
-    }
+        let Some(mut entry) = fetch() else {
+            return false;
+        };
+        entry.read_at = Some(now);
+        entry.picker = std::mem::take(&mut cached.picker);
+        *cached = entry;
+        true
+    });
+    (!cached.models.is_empty()).then_some(cached)
 }
 
 /// Verbose output prints each model id followed by its catalog entry.
@@ -806,6 +862,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn api_models_includes_models_with_and_without_variants() {
+        let catalog = parse_api_models(
+            r#"{"data": [
+          {"providerID": "custom", "modelID": "vendor/reasoner", "variants": [
+            {"id": "low"}, {"id": "high"}, {"id": "max"}]},
+          {"providerID": "opencode", "modelID": "big-pickle", "variants": []}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.efforts_for("opencode", "custom/vendor/reasoner#high"),
+            ["low", "high", "max"]
+        );
+        assert!(catalog.takes_no_effort("opencode", "opencode/big-pickle"));
+        let choices = catalog.choices("opencode", "Pro");
+        assert_eq!(
+            choices[0].variants[1],
+            ("high".into(), "custom/vendor/reasoner#high".into())
+        );
+        assert!(choices[1].variants.is_empty());
+        assert!(parse_api_models(r#"{"data": []}"#).is_none());
+    }
+
+    #[test]
     fn model_list_is_parsed_and_cached_for_a_day() -> Result<()> {
         let text = "opencode/big-pickle\nINFO starting\n\nopencode/deepseek-v4.1-flash-free\nopencode/big-pickle\n";
         let ids = parse_catalog(text).models;
@@ -834,6 +914,13 @@ mod tests {
             None
         );
 
+        let picker =
+            parse_api_models(r#"{"data":[{"providerID":"opencode","modelID":"reasoner"}]}"#)
+                .unwrap();
+        let _: Models = models::update_cache(&path, |cache: &mut Models| {
+            cache.picker.refresh(now, || Some(picker))
+        });
+
         // The local check reads a list without a `local/` id again after a few minutes, and a
         // list with one keeps for the day.
         let soon = now + TimeDelta::minutes(6);
@@ -847,6 +934,11 @@ mod tests {
                 "fetched"
             )),
             Some(with_local)
+        );
+        let saved = read_catalog_file(&path);
+        assert_eq!(
+            saved.picker.current().unwrap().choices("opencode", "Pro")[0].id,
+            "opencode/reasoner"
         );
         Ok(())
     }

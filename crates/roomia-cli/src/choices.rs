@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use roomia_core::{
     adapter::{Config, Effort},
     adapters::{codex, cursor, devin, opencode::DEFAULT_FREE_MODEL},
+    models::Catalog,
     route::Settings,
 };
 
@@ -12,6 +13,7 @@ pub struct Choices<'a> {
     adapter: Agent,
     configured: Option<&'a [String]>,
     catalog: Option<Vec<codex::Model>>,
+    reported: Catalog,
 }
 
 impl<'a> Choices<'a> {
@@ -43,10 +45,18 @@ impl<'a> Choices<'a> {
             }),
             _ => None,
         };
+        let reported = if instance.adapter() == Agent::Codex && !cfg!(test) {
+            let mut config = Config::default();
+            instance.configure(&mut config);
+            Catalog::cached("codex", &config)
+        } else {
+            Catalog::default()
+        };
         Self {
             adapter: instance.adapter(),
             configured: settings.models(instance.name()),
             catalog,
+            reported,
         }
     }
 
@@ -78,6 +88,9 @@ impl<'a> Choices<'a> {
         allow_unknown: bool,
     ) -> Result<Option<String>> {
         let Some(model) = model else { return Ok(None) };
+        if self.configured.is_none() && self.reported.reported_efforts(model).is_some() {
+            return Ok(None);
+        }
         let Some(models) = self.models() else {
             return Ok(Some(format!(
                 "{agent}: no model list available to verify {model:?}."
@@ -124,18 +137,26 @@ impl<'a> Choices<'a> {
                 .iter()
                 .find(|model| model.slug == slug)
         });
+        let reported = model.and_then(|model| self.reported.reported_efforts(model));
+        let allowed = |effort: Effort| {
+            effort.allowed_by(self.adapter.name(), max)
+                && if let Some(levels) = reported {
+                    levels.iter().any(|level| level == effort.name())
+                } else if let Some(model) =
+                    levels.filter(|model| !model.supported_reasoning_levels.is_empty())
+                {
+                    model
+                        .supported_reasoning_levels
+                        .iter()
+                        .any(|level| level.effort == effort.name())
+                } else {
+                    effort != Effort::Ultra
+                }
+        };
         Effort::ALL
             .into_iter()
-            .filter(|effort| {
-                *effort <= max
-                    && levels.is_none_or(|model| {
-                        model.supported_reasoning_levels.is_empty()
-                            || model
-                                .supported_reasoning_levels
-                                .iter()
-                                .any(|level| level.effort == effort.name())
-                    })
-            })
+            .chain([Effort::Ultra])
+            .filter(|&effort| allowed(effort))
             .collect()
     }
 
@@ -169,9 +190,10 @@ mod tests {
         let choices = Choices {
             adapter: Agent::Codex,
             configured: None,
+            reported: Catalog::default(),
             catalog: Some(vec![codex::Model {
                 slug: "test".into(),
-                supported_reasoning_levels: ["medium", "high"]
+                supported_reasoning_levels: ["medium", "high", "ultra"]
                     .map(|effort| codex::ReasoningLevel {
                         effort: effort.into(),
                     })
@@ -190,6 +212,11 @@ mod tests {
                 .unwrap(),
             Effort::Medium
         );
+        assert_eq!(
+            choices.efforts(Some("test"), Effort::Max),
+            [Effort::Medium, Effort::High, Effort::Ultra]
+        );
+        assert_eq!(choices.efforts(None, Effort::Max), Effort::ALL);
         assert!(choices.model_warning("codex2", Some("new"), false).is_err());
         assert!(
             choices

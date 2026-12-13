@@ -5,10 +5,7 @@
 //! shown but cannot be picked. When the list is empty (unknown agent) there is no menu and the row
 //! keeps its text field.
 
-use roomia_core::models::{
-    ModelChoice, ModelState, compose_agy_model, efforts_for, fit_effort, split_agy_model,
-    takes_no_effort,
-};
+use roomia_core::models::{Catalog, ModelChoice, ModelState, fit_effort};
 
 /// One line of the menu.
 #[derive(Clone, Debug, PartialEq)]
@@ -120,11 +117,19 @@ impl ModelMenu {
     pub fn pick(&self, index: usize) -> Option<ModelPick> {
         Some(match self.entries.get(index).filter(|e| !e.locked())? {
             ModelEntry::NoDefault => ModelPick::Save(String::new()),
-            // Agy's tiers are saved with an effort: the current one if the new tier takes it.
             ModelEntry::Model(model) if model.effort_in_id => {
-                let current = split_agy_model(&self.saved).map(|(_, effort)| effort);
-                let effort = fit_effort(current, &efforts_for("agy", &model.id))?;
-                ModelPick::Save(compose_agy_model(&model.id, effort)?)
+                let current = self.entries.iter().find_map(|entry| match entry {
+                    ModelEntry::Model(model) => selected_effort(model, &self.saved),
+                    _ => None,
+                });
+                let valid: Vec<&str> = model
+                    .variants
+                    .iter()
+                    .map(|(effort, _)| effort.as_str())
+                    .collect();
+                let effort = fit_effort(current, &valid)?;
+                let (_, id) = model.variants.iter().find(|(name, _)| name == effort)?;
+                ModelPick::Save(id.clone())
             }
             ModelEntry::Model(model) => ModelPick::Save(model.id.clone()),
             ModelEntry::Custom(id) => ModelPick::Save(id.clone()),
@@ -133,33 +138,53 @@ impl ModelMenu {
     }
 }
 
-/// Whether `saved` is this entry's model. Agy's tiers are saved with their effort at the end; an
-/// id that does not split into a tier and one of its efforts is a custom one.
+/// The effort encoded by the saved model id.
+pub fn selected_effort<'a>(model: &'a ModelChoice, saved: &str) -> Option<&'a str> {
+    let saved = saved.trim();
+    model
+        .variants
+        .iter()
+        .find(|(_, id)| id == saved)
+        .map(|(effort, _)| effort.as_str())
+}
+
 fn holds(model: &ModelChoice, saved: &str) -> bool {
-    if model.effort_in_id {
-        split_agy_model(saved).is_some_and(|(base, _)| base == model.id)
-    } else {
-        model.id == saved
-    }
+    (!model.effort_in_id && model.id == saved) || selected_effort(model, saved).is_some()
 }
 
 /// The effort dropdown under the model one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffortMenu {
-    pub efforts: Vec<&'static str>,
-    /// Agy's tiers carry the effort at the end of the model id: the id without it. `None` for the
-    /// agents that save the effort under its own key.
-    pub base: Option<&'static str>,
+    pub efforts: Vec<String>,
+    /// The model whose callable id carries the effort.
+    pub model: Option<ModelChoice>,
 }
 
 impl EffortMenu {
-    /// Label and saved value of each line. Agy's tiers have no "no default": their id needs an
-    /// effort.
-    pub fn choices(&self) -> Vec<(&'static str, &'static str)> {
-        let none = self.base.is_none().then_some(("no default", ""));
-        none.into_iter()
-            .chain(self.efforts.iter().map(|&effort| (effort, effort)))
-            .collect()
+    /// Label and saved value of each line.
+    pub fn choices(&self) -> impl Iterator<Item = (&str, &str)> {
+        let none = self
+            .model
+            .as_ref()
+            .is_none_or(|model| !model.effort_in_id)
+            .then_some(("no default", ""));
+        none.into_iter().chain(
+            self.efforts
+                .iter()
+                .map(|effort| (effort.as_str(), effort.as_str())),
+        )
+    }
+
+    pub fn model_id(&self, effort: &str) -> Option<&str> {
+        let model = self.model.as_ref()?;
+        if effort.is_empty() && !model.effort_in_id {
+            return Some(&model.id);
+        }
+        model
+            .variants
+            .iter()
+            .find(|(name, _)| name == effort)
+            .map(|(_, id)| id.as_str())
     }
 }
 
@@ -174,24 +199,23 @@ pub enum EffortRow {
 }
 
 impl EffortRow {
-    /// For the program behind an account and its saved model (empty: none).
-    pub fn new(program: &str, model: &str) -> Self {
-        let menu = if program == "agy" {
-            split_agy_model(model).map(|(base, _)| EffortMenu {
-                efforts: efforts_for(program, base),
-                base: Some(base),
-            })
-        } else {
-            let efforts = efforts_for(program, model);
-            (!efforts.is_empty()).then_some(EffortMenu {
+    pub fn new(program: &str, model: &str, catalog: &Catalog, models: &[ModelChoice]) -> Self {
+        let model = model.trim();
+        let composed = models.iter().find(|choice| {
+            !choice.variants.is_empty()
+                && (selected_effort(choice, model).is_some()
+                    || (program != "agy" && choice.id == model))
+        });
+        let efforts = catalog.efforts_for(program, model);
+        if !efforts.is_empty() && (program != "agy" || composed.is_some()) {
+            Self::Menu(EffortMenu {
                 efforts,
-                base: None,
+                model: composed.cloned(),
             })
-        };
-        match menu {
-            Some(menu) => Self::Menu(menu),
-            None if takes_no_effort(program, model) => Self::Hidden,
-            None => Self::Text,
+        } else if catalog.takes_no_effort(program, model) {
+            Self::Hidden
+        } else {
+            Self::Text
         }
     }
 }
@@ -201,6 +225,15 @@ mod tests {
     use roomia_core::models::models_for;
 
     use super::*;
+
+    fn effort_row(program: &str, model: &str) -> EffortRow {
+        EffortRow::new(
+            program,
+            model,
+            &Catalog::default(),
+            &models_for(program, ""),
+        )
+    }
 
     #[test]
     fn an_empty_list_has_no_menu_and_keeps_the_text_field() {
@@ -347,30 +380,33 @@ mod tests {
     #[test]
     fn the_effort_row_follows_the_agent_and_the_model() {
         for model in ["", "opencode/big-pickle", "my-model"] {
-            assert_eq!(EffortRow::new("opencode", model), EffortRow::Hidden);
+            assert_eq!(effort_row("opencode", model), EffortRow::Hidden);
         }
-        assert_eq!(EffortRow::new("claude", "my-model"), EffortRow::Text);
+        assert_eq!(effort_row("claude", "my-model"), EffortRow::Text);
         assert_eq!(
-            EffortRow::new("agy", "claude-sonnet-5-5-medium"),
+            effort_row("agy", "claude-sonnet-5-5-medium"),
             EffortRow::Hidden
         );
         assert_eq!(
-            EffortRow::new("agy", "gemini-pro-orchestrator"),
+            effort_row("agy", "gemini-pro-orchestrator"),
             EffortRow::Hidden
         );
-        let EffortRow::Menu(carbon) = EffortRow::new("agy", "gemini-4-carbon-low") else {
+        let EffortRow::Menu(carbon) = effort_row("agy", "gemini-4-carbon-low") else {
             panic!("carbon has efforts");
         };
-        assert_eq!(carbon.base, Some("gemini-4-carbon"));
         assert_eq!(
-            carbon.choices(),
+            carbon.model.as_ref().map(|model| model.id.as_str()),
+            Some("gemini-4-carbon")
+        );
+        assert_eq!(
+            carbon.choices().collect::<Vec<_>>(),
             [("low", "low"), ("medium", "medium"), ("high", "high")]
         );
-        let EffortRow::Menu(codex) = EffortRow::new("codex", "") else {
+        let EffortRow::Menu(codex) = effort_row("codex", "") else {
             panic!("codex has efforts");
         };
-        assert_eq!(codex.base, None);
-        assert_eq!(codex.choices()[0], ("no default", ""));
+        assert_eq!(codex.model, None);
+        assert_eq!(codex.choices().collect::<Vec<_>>()[0], ("no default", ""));
     }
 
     #[test]

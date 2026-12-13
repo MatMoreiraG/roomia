@@ -1,20 +1,24 @@
 //! The models the Settings "Default model" dropdown knows for an account, and what is known about
 //! the account's access to each ([`ModelState`]).
 //!
-//! Built from what the room already knows, never from a model call:
-//!
-//! - the static tables in [`crate::plans`] (`model_is_free` and the lists behind it) and the ids seen
-//!   in agy's `swarm models` readings (`tests/fixtures/agy-quota-paid.json`), for agents with no
-//!   list the CLI can print for free (claude, agy, copilot, and the fallback of the others);
-//! - a list the caller read at no cost (`listed`: codex's `models_cache.json`, `agent --list-models`,
-//!   `devin models`, `opencode models`, each cached), for codex, cursor, devin and opencode.
-//!
-//! [`models_for`] is pure. An unknown agent gives an empty list, and the app then shows the
-//! free-text field it had before. An unknown plan keeps every model, all unconfirmed.
+//! Settings refreshes the CLI catalogs at most once a day. Picker lookups use the resulting
+//! snapshot or the static tables when data is unavailable.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    adapter::{Config, Effort},
+    adapter::{self, Config, Effort},
+    adapters::{codex, devin, opencode},
     plans::{self, CODEX_INCLUDED, OPENCODE_FREE},
+    quota::cache_dir,
 };
 
 /// What is known about the account's access to a model.
@@ -62,9 +66,10 @@ pub struct ModelChoice {
     pub state: ModelState,
     /// Why a locked model cannot be picked, short enough for its row.
     pub reason: Option<&'static str>,
-    /// Agy's Gemini 4 tiers: [`Self::id`] is the base model, and the id saved and called is
-    /// `<id>-<effort>` ([`compose_agy_model`]).
+    /// Selecting this model requires an effort-specific id.
     pub effort_in_id: bool,
+    /// Effort label and exact callable id when the model id carries the effort.
+    pub variants: Vec<(String, String)>,
 }
 
 /// The kind of a plan the research knows.
@@ -135,34 +140,31 @@ const AGY_TIERS: [(&str, &[&str]); 3] = [
     ("gemini-4-hydrogen", &UP_TO_XHIGH),
 ];
 
-fn agy_tier(base: &str) -> Option<(&'static str, &'static [&'static str])> {
-    AGY_TIERS.into_iter().find(|(name, _)| *name == base)
+fn agy_tier(base: &str) -> Option<&'static [&'static str]> {
+    AGY_TIERS
+        .iter()
+        .find(|(name, _)| *name == base)
+        .map(|(_, efforts)| *efforts)
 }
 
-/// `gemini-4-carbon-medium` -> (`gemini-4-carbon`, `medium`). `None` for any other id, including
-/// a tier with an effort it does not take.
-pub fn split_agy_model(id: &str) -> Option<(&'static str, &'static str)> {
-    let (base, effort) = id.trim().rsplit_once('-')?;
-    let (base, efforts) = agy_tier(base)?;
-    let effort = efforts.iter().find(|known| **known == effort)?;
-    Some((base, effort))
+/// `gemini-4-carbon-medium` -> (`gemini-4-carbon`, `medium`) for a known tier and effort.
+pub fn split_agy_model(id: &str) -> Option<(&str, &str)> {
+    Catalog::cached("agy", &Config::default()).split_agy_model(id)
 }
 
-/// The inverse of [`split_agy_model`]: `None` when `base` is not a tier or does not take
-/// `effort`.
+/// The inverse of [`split_agy_model`].
 pub fn compose_agy_model(base: &str, effort: &str) -> Option<String> {
-    let (base, efforts) = agy_tier(base)?;
-    efforts
-        .contains(&effort)
-        .then(|| format!("{base}-{effort}"))
+    Catalog::cached("agy", &Config::default()).compose_agy_model(base, effort)
 }
 
-/// The efforts `program` (or an account name) takes with `model`; an empty `model` is the CLI's
-/// default. Empty when there is nothing to choose from: the model takes none
-/// ([`takes_no_effort`]), or roomia does not know it, and then any text stays valid.
-pub fn efforts_for(program: &str, model: &str) -> Vec<&'static str> {
-    let model = model.trim();
-    let efforts: &[&str] = match program_of(program.trim()) {
+/// Efforts from the cached catalog for the primary account, or the built-in table.
+pub fn efforts_for(program: &str, model: &str) -> Vec<String> {
+    let program = program_of(program.trim());
+    Catalog::cached(program, &Config::default()).efforts_for(program, model)
+}
+
+fn fallback_efforts(program: &str, model: &str) -> &'static [&'static str] {
+    match program {
         "claude" => {
             let name = model.strip_prefix("claude-").unwrap_or(model);
             let known = ["opus", "sonnet", "haiku", "fable"]
@@ -176,34 +178,35 @@ pub fn efforts_for(program: &str, model: &str) -> Vec<&'static str> {
         }
         "codex" if model.is_empty() || model.starts_with("gpt-") => &ALL_EFFORTS,
         "copilot" if !model.is_empty() && model != "auto" => &UP_TO_XHIGH,
-        "agy" => {
-            let base = split_agy_model(model).map_or(model, |(base, _)| base);
-            agy_tier(base).map_or(&[], |(_, efforts)| efforts)
-        }
+        "agy" => agy_tier(model)
+            .or_else(|| {
+                let (base, effort) = model.rsplit_once('-')?;
+                agy_tier(base).filter(|efforts| efforts.contains(&effort))
+            })
+            .unwrap_or_default(),
         _ => &[],
-    };
-    efforts.to_vec()
+    }
 }
 
-/// Whether `program` has no effort to set for `model`, listed or typed.
+/// Whether the model has no effort setting, listed or typed.
 pub fn takes_no_effort(program: &str, model: &str) -> bool {
     let program = program_of(program.trim());
-    let model = Some(model.trim()).filter(|model| !model.is_empty());
-    // The orchestrator picks for itself. `takes_effort` covers the rest, agy's ids that carry
-    // the effort in the name included.
-    (program == "agy" && model == Some("gemini-pro-orchestrator"))
-        || !Config::takes_effort(program, model)
+    Catalog::cached(program, &Config::default()).takes_no_effort(program, model)
 }
 
-/// The effort to use with a model that takes `valid`: `current` if it is one of them, else
-/// `medium`, else the highest one below `medium`. `None` when `valid` is empty.
-pub fn fit_effort(current: Option<&str>, valid: &[&'static str]) -> Option<&'static str> {
-    let find = |wanted: &str| valid.iter().copied().find(|effort| *effort == wanted);
+/// Keep `current` if valid, then prefer medium, low, or the first reported effort.
+pub fn fit_effort<'a, T: AsRef<str>>(current: Option<&str>, valid: &'a [T]) -> Option<&'a str> {
+    let find = |wanted: &str| {
+        valid
+            .iter()
+            .map(AsRef::as_ref)
+            .find(|effort| *effort == wanted)
+    };
     current
         .and_then(find)
         .or_else(|| find(Effort::Medium.name()))
         .or_else(|| find(Effort::Low.name()))
-        .or_else(|| valid.first().copied())
+        .or_else(|| valid.first().map(AsRef::as_ref))
 }
 
 const CLAUDE: [&str; 4] = [
@@ -240,7 +243,7 @@ fn lists_the_account(program: &str) -> bool {
 /// Whether a list the caller read overrides the fallback: only for agents whose CLI or cache
 /// gives a real list.
 fn has_real_list(program: &str) -> bool {
-    matches!(program, "codex" | "cursor" | "devin" | "opencode")
+    matches!(program, "agy" | "codex" | "cursor" | "devin" | "opencode")
 }
 
 fn tier_of(id: &str) -> Option<ModelTier> {
@@ -374,6 +377,15 @@ fn choice(program: &str, plan: &str, id: &str, confirmed: bool) -> ModelChoice {
         id: id.to_owned(),
         label: display_name(name),
         effort_in_id: program == "agy" && agy_tier(id).is_some(),
+        variants: if program == "agy" {
+            agy_tier(id)
+                .into_iter()
+                .flatten()
+                .map(|effort| ((*effort).to_owned(), format!("{id}-{effort}")))
+                .collect()
+        } else {
+            Vec::new()
+        },
         free: plans::model_is_free(program, id),
         tier: tier_of(id),
         state,
@@ -381,16 +393,13 @@ fn choice(program: &str, plan: &str, id: &str, confirmed: bool) -> ModelChoice {
     }
 }
 
-/// Every model known for `agent`, best first, with its state on `plan`. `agent` is a program or an
-/// account name (`claude2`); `plan` is the label shown next to the account name, empty when
-/// there is none. Empty for an unknown agent.
+/// Models known for the program behind `agent`, from the primary cache or the fallback table.
 pub fn models_for(agent: &str, plan: &str) -> Vec<ModelChoice> {
-    models_for_listed(agent, plan, &[])
+    let program = program_of(agent.trim());
+    Catalog::cached(program, &Config::default()).choices(program, plan)
 }
 
-/// Like [`models_for`], with the ids a free list gave (codex's catalog, `agent --list-models`,
-/// `devin models`, `opencode models`). A non-empty list replaces the fallback table for those
-/// four agents; for the others it is ignored.
+/// Like [`models_for`], with the ids of an available CLI list.
 pub fn models_for_listed(agent: &str, plan: &str, listed: &[String]) -> Vec<ModelChoice> {
     let program = program_of(agent.trim());
     let plan = plan.trim();
@@ -414,12 +423,499 @@ pub fn models_for_listed(agent: &str, plan: &str, listed: &[String]) -> Vec<Mode
     models
 }
 
+/// A snapshot of the models and efforts reported by a CLI.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Catalog {
+    entries: Vec<CatalogModel>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(crate) struct CatalogModel {
+    pub id: String,
+    pub label: Option<String>,
+    pub efforts: Vec<String>,
+    pub variants: Vec<(String, String)>,
+    #[serde(default)]
+    pub requires_variant: bool,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+impl Catalog {
+    pub(crate) fn from_entries(entries: Vec<CatalogModel>) -> Option<Self> {
+        (!entries.is_empty()).then_some(Self { entries })
+    }
+
+    /// Refresh a supported account's picker catalog if the cached attempt is a day old.
+    pub fn load(program: &str, config: &Config) -> Self {
+        match program {
+            "agy" | "codex" => {
+                let mut cmd = catalog_command(program, config);
+                let parse = if program == "agy" {
+                    cmd.arg("models");
+                    parse_agy
+                } else {
+                    cmd.args(["debug", "models"]);
+                    codex::parse_debug_models
+                };
+                update_cache::<CatalogCache<Self>>(&catalog_path(program, config), |cache| {
+                    cache.refresh(Utc::now(), || capture_catalog(cmd, parse, CATALOG_TIMEOUT))
+                })
+                .current()
+                .cloned()
+            }
+            "devin" => devin::picker_catalog(&config.home, true),
+            "opencode" => opencode::picker_catalog(config, true),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+
+    /// Read the account catalog without running a CLI.
+    pub fn cached(program: &str, config: &Config) -> Self {
+        if cfg!(test) {
+            return Self::default();
+        }
+        match program {
+            "agy" | "codex" => read_cache::<CatalogCache<Self>>(&catalog_path(program, config))
+                .current()
+                .cloned(),
+            "devin" => devin::picker_catalog(&config.home, false),
+            "opencode" => opencode::picker_catalog(config, false),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+
+    pub fn choices(&self, program: &str, plan: &str) -> Vec<ModelChoice> {
+        if self.entries.iter().all(|entry| entry.hidden) {
+            return models_for_listed(program, plan, &[]);
+        }
+        let confirmed = lists_the_account(program) && plan_kind(plan).is_some();
+        self.entries
+            .iter()
+            .filter(|entry| !entry.hidden)
+            .map(|entry| {
+                let mut choice = choice(program, plan, &entry.id, confirmed);
+                if let Some(label) = &entry.label {
+                    choice.label.clone_from(label);
+                }
+                choice.variants.clone_from(&entry.variants);
+                choice.effort_in_id = entry.requires_variant;
+                choice
+            })
+            .collect()
+    }
+
+    fn find(&self, model: &str) -> Option<&CatalogModel> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == model || entry.variants.iter().any(|(_, id)| id == model))
+    }
+
+    pub fn reported_efforts(&self, model: &str) -> Option<&[String]> {
+        self.find(model).map(|entry| entry.efforts.as_slice())
+    }
+
+    fn accepts_agy_effort(&self, base: &str, effort: &str) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == base)
+            .map_or_else(
+                || agy_tier(base).is_some_and(|efforts| efforts.contains(&effort)),
+                |entry| entry.efforts.iter().any(|known| known == effort),
+            )
+    }
+
+    fn split_agy_model<'a>(&self, id: &'a str) -> Option<(&'a str, &'a str)> {
+        let (base, effort) = id.trim().rsplit_once('-')?;
+        self.accepts_agy_effort(base, effort)
+            .then_some((base, effort))
+    }
+
+    fn compose_agy_model(&self, base: &str, effort: &str) -> Option<String> {
+        self.accepts_agy_effort(base, effort)
+            .then(|| format!("{base}-{effort}"))
+    }
+
+    pub fn efforts_for(&self, program: &str, model: &str) -> Vec<String> {
+        let model = model.trim();
+        if let Some(entry) = self.find(model) {
+            return entry.efforts.clone();
+        }
+        if program == "agy"
+            && let Some((base, _)) = model.rsplit_once('-')
+            && self
+                .find(base)
+                .is_some_and(|entry| !entry.variants.is_empty())
+        {
+            return Vec::new();
+        }
+        fallback_efforts(program, model)
+            .iter()
+            .map(|effort| (*effort).to_owned())
+            .collect()
+    }
+
+    pub fn takes_no_effort(&self, program: &str, model: &str) -> bool {
+        let model = model.trim();
+        if let Some(entry) = self.find(model) {
+            return entry.efforts.is_empty();
+        }
+        (program == "agy" && model == "gemini-pro-orchestrator")
+            || !Config::takes_effort(program, Some(model).filter(|model| !model.is_empty()))
+    }
+}
+
+pub(crate) fn model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
+}
+
+fn parse_agy(text: &str) -> Option<Catalog> {
+    let mut entries: Vec<CatalogModel> = Vec::new();
+    for line in text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+    {
+        if line == "Fetching available models..." {
+            continue;
+        }
+        let (id, label) = line.split_once('\t')?;
+        if !model_id(id) || label.trim().is_empty() {
+            return None;
+        }
+        // Gemini tiers spell the effort in both the UID and the trailing parenthesized label.
+        // Claude UIDs and orchestrators stay standalone, as in the built-in list.
+        let variant = id.rsplit_once('-').filter(|(base, effort)| {
+            base.starts_with("gemini-")
+                && !base.starts_with("gemini-pro-orchestrator")
+                && (ALL_EFFORTS.contains(effort)
+                    || label.rsplit_once(" (").is_some_and(|(_, suffix)| {
+                        suffix
+                            .strip_suffix(')')
+                            .is_some_and(|name| name.eq_ignore_ascii_case(effort))
+                    }))
+        });
+        if let Some((base, effort)) = variant {
+            let entry = catalog_entry(&mut entries, base);
+            if !entry.efforts.iter().any(|known| known == effort) {
+                entry.label = Some(
+                    label
+                        .rsplit_once(" (")
+                        .map_or_else(|| display_name(base), |(name, _)| name.to_owned()),
+                );
+                entry.requires_variant = true;
+                entry.efforts.push(effort.to_owned());
+                entry.variants.push((effort.to_owned(), id.to_owned()));
+            }
+        } else {
+            catalog_entry(&mut entries, id).label = Some(label.to_owned());
+        }
+    }
+    Catalog::from_entries(entries)
+}
+
+pub(crate) fn catalog_entry<'a>(
+    entries: &'a mut Vec<CatalogModel>,
+    id: &str,
+) -> &'a mut CatalogModel {
+    let index = entries
+        .iter()
+        .position(|entry| entry.id == id)
+        .unwrap_or_else(|| {
+            entries.push(CatalogModel {
+                id: id.to_owned(),
+                ..CatalogModel::default()
+            });
+            entries.len() - 1
+        });
+    &mut entries[index]
+}
+
+fn catalog_path(program: &str, config: &Config) -> PathBuf {
+    let account = config.config_dir.as_deref().filter(|_| program == "codex");
+    account_cache(&config.home, account).join(format!("{program}-models.json"))
+}
+
+pub(crate) fn account_cache(home: &Path, account: Option<&Path>) -> PathBuf {
+    let cache = cache_dir(home);
+    account.map_or_else(
+        || cache.clone(),
+        |dir| cache.join("accounts").join(crate::state::path_digest(dir)),
+    )
+}
+
+pub(crate) fn catalog_command(program: &str, config: &Config) -> Command {
+    let mut cmd = adapter::login_check_command(program.as_ref());
+    // Use only the account directory. Config::env may carry sign-in variables for calls.
+    let config_dir = if program == "codex" {
+        config
+            .config_dir
+            .clone()
+            .or_else(|| crate::quota::primary_dir(program))
+    } else {
+        config.config_dir.clone()
+    };
+    Config {
+        config_dir,
+        ..Config::default()
+    }
+    .env_args(&mut cmd, program);
+    if program == "codex" {
+        cmd.current_dir(std::env::temp_dir());
+    }
+    cmd.env("NO_COLOR", "1");
+    cmd
+}
+
+pub(crate) const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn capture_catalog<T>(
+    cmd: Command,
+    parse: impl FnOnce(&str) -> Option<T>,
+    timeout: Duration,
+) -> Option<T> {
+    let output = adapter::capture_model_catalog(cmd, timeout).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct CatalogCache<T> {
+    read_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub models: T,
+    #[serde(default)]
+    failed: bool,
+}
+
+impl<T: Default> CatalogCache<T> {
+    pub fn refresh(&mut self, now: DateTime<Utc>, fetch: impl FnOnce() -> Option<T>) -> bool {
+        if self
+            .read_at
+            .is_some_and(|at| at <= now && now - at < TimeDelta::days(1))
+        {
+            return false;
+        }
+        match fetch() {
+            Some(models) => {
+                self.models = models;
+                self.failed = false;
+            }
+            None => self.failed = true,
+        }
+        self.read_at = Some(now);
+        true
+    }
+
+    pub fn current(&self) -> Option<&T> {
+        (!self.failed).then_some(&self.models)
+    }
+}
+
+pub(crate) fn read_cache<T: Default + DeserializeOwned>(path: &Path) -> T {
+    crate::state::read_json(path).unwrap_or_default()
+}
+
+/// Update the same JSON file atomically, serializing refreshes across Roomia processes.
+pub(crate) fn update_cache<T: Default + DeserializeOwned + Serialize>(
+    path: &Path,
+    update: impl FnOnce(&mut T) -> bool,
+) -> T {
+    let lock = path.with_extension("lock");
+    let guard = path.parent().and_then(|parent| {
+        fs::create_dir_all(parent).ok()?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock)
+            .ok()?;
+        file.lock().ok()?;
+        Some(file)
+    });
+    let mut cache = read_cache(path);
+    if guard.is_some()
+        && update(&mut cache)
+        && let Ok(bytes) = serde_json::to_vec(&cache)
+    {
+        let _ = crate::room::atomic_write(path, &bytes);
+    }
+    cache
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ids(models: &[ModelChoice]) -> Vec<&str> {
         models.iter().map(|model| model.id.as_str()).collect()
+    }
+
+    #[test]
+    fn agy_groups_gemini_tiers_and_keeps_orchestrator_ids() {
+        let catalog = parse_agy(
+            "Fetching available models...\n\
+             gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n\
+             gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\
+             gemini-4-carbon-high\tGemini 4 Carbon (High)\n\
+             gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+             gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+             gemini-4-neon-high\tGemini 4 Neon (High)\n\
+             gemini-4-neon-xhigh\tGemini 4 Neon (Xhigh)\n\
+             gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
+             gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n\
+             gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+             gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (Xhigh)\n\
+             gemini-5-argon-turbo\tGemini 5 Argon (Turbo)\n\
+             claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+             gemini-pro-orchestrator-neon\tGemini Pro Orchestrator Neon\n\
+             gemini-pro-orchestrator\tGemini Pro Orchestrator\n\
+             gemini-pro-orchestrator-argon\tGemini Pro Orchestrator Argon\n",
+        )
+        .unwrap();
+        let choices = catalog.choices("agy", "AI Pro");
+        assert_eq!(
+            ids(&choices),
+            [
+                "gemini-4-carbon",
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-5-argon",
+                "claude-opus-5-5-high",
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator",
+                "gemini-pro-orchestrator-argon"
+            ]
+        );
+        assert_eq!(choices[0].label, "Gemini 4 Carbon");
+        assert_eq!(
+            choices[3].variants,
+            [("turbo".into(), "gemini-5-argon-turbo".into())]
+        );
+        assert_eq!(
+            catalog.efforts_for("agy", "gemini-4-carbon-medium"),
+            ["medium", "low", "high"]
+        );
+        for tier in ["gemini-4-neon", "gemini-4-hydrogen"] {
+            assert_eq!(catalog.efforts_for("agy", tier), UP_TO_XHIGH);
+        }
+        assert_eq!(
+            catalog.split_agy_model("gemini-5-argon-turbo"),
+            Some(("gemini-5-argon", "turbo"))
+        );
+        assert_eq!(
+            catalog
+                .compose_agy_model("gemini-5-argon", "turbo")
+                .as_deref(),
+            Some("gemini-5-argon-turbo")
+        );
+        assert_eq!(
+            catalog.compose_agy_model("gemini-5-argon-turbo", "turbo"),
+            None
+        );
+        assert!(
+            catalog
+                .efforts_for("agy", "gemini-4-carbon-xhigh")
+                .is_empty()
+        );
+        assert!(catalog.takes_no_effort("agy", "gemini-pro-orchestrator-neon"));
+        assert!(parse_agy("Fetching available models...\ninvalid").is_none());
+    }
+
+    #[test]
+    fn codex_catalog_keeps_each_models_own_reasoning_levels() {
+        let catalog = codex::parse_debug_models(
+            r#"{"models": [
+          {"slug": "gpt-6.2-sol", "visibility": "list", "supported_reasoning_levels": [
+            {"effort": "low", "description": "Fast"}, {"effort": "ultra"}]},
+          {"slug": "gpt-6-sol", "visibility": "list", "supported_reasoning_levels": [
+            {"effort": "medium"}, {"effort": "high"}]}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ids(&catalog.choices("codex", "Plus")),
+            ["gpt-6.2-sol", "gpt-6-sol"]
+        );
+        assert_eq!(
+            catalog.efforts_for("codex", "gpt-6.2-sol"),
+            ["low", "ultra"]
+        );
+        assert_eq!(
+            catalog.efforts_for("codex", "gpt-6-sol"),
+            ["medium", "high"]
+        );
+        assert_eq!(catalog.efforts_for("codex", "gpt-other"), ALL_EFFORTS);
+        assert!(codex::parse_debug_models(r#"{"models":[{"slug":"gpt-6-sol"}]}"#).is_none());
+    }
+
+    #[test]
+    fn failed_catalog_command_falls_back_and_is_cached_for_a_day() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("agy-models.json");
+        let now = Utc::now();
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "printf 'gemini-5-argon-high\\tGemini 5 Argon (High)\\n'; exit 1",
+        ]);
+        let cache = update_cache::<CatalogCache<Catalog>>(&path, |cache| {
+            cache.refresh(now, || capture_catalog(cmd, parse_agy, CATALOG_TIMEOUT))
+        });
+        let catalog = cache.current().cloned().unwrap_or_default();
+        assert_eq!(
+            catalog.choices("agy", "AI Pro"),
+            models_for("agy", "AI Pro")
+        );
+        assert_eq!(
+            catalog.efforts_for("agy", "gemini-4-carbon"),
+            ["low", "medium", "high"]
+        );
+        let cache = update_cache::<CatalogCache<Catalog>>(&path, |cache| {
+            cache.refresh(now + TimeDelta::hours(1), || panic!("retried too early"))
+        });
+        assert!(cache.current().is_none());
+        let cache = update_cache::<CatalogCache<Catalog>>(&path, |cache| {
+            cache.refresh(now + TimeDelta::days(1), || {
+                parse_agy("gemini-5-argon-high\tGemini 5 Argon (High)")
+            })
+        });
+        assert_eq!(
+            cache
+                .current()
+                .unwrap()
+                .efforts_for("agy", "gemini-5-argon"),
+            ["high"]
+        );
+        let cache = update_cache::<CatalogCache<Catalog>>(&path, |cache| {
+            cache.refresh(now + TimeDelta::days(2), || None)
+        });
+        assert!(cache.current().is_none());
+        assert_eq!(
+            cache.models.choices("agy", "AI Pro")[0].id,
+            "gemini-5-argon"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_and_timed_out_catalog_commands_return_no_data() {
+        let missing = Command::new("/roomia-test-missing-catalog-command");
+        assert!(capture_catalog(missing, parse_agy, CATALOG_TIMEOUT).is_none());
+
+        let mut slow = Command::new("sh");
+        slow.args([
+            "-c",
+            "printf 'gemini-4-carbon-medium\\tGemini 4 Carbon (Medium)\\n'; exec sleep 30",
+        ]);
+        assert!(capture_catalog(slow, parse_agy, Duration::from_millis(50)).is_none());
     }
 
     #[test]
@@ -686,7 +1182,7 @@ mod tests {
         assert_eq!(fit_effort(Some("xhigh"), &carbon), Some("medium"));
         assert_eq!(fit_effort(None, &carbon), Some("medium"));
         assert_eq!(fit_effort(Some("high"), &["low"]), Some("low"));
-        assert_eq!(fit_effort(Some("high"), &[]), None);
+        assert_eq!(fit_effort::<&str>(Some("high"), &[]), None);
     }
 
     #[test]

@@ -17,18 +17,17 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, TimeDelta, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
 use serde_json::Value;
 
 use crate::{
     adapter::{
         self, Adapter, Config, MeasuredUsage, SessionRun, Turn, Usage, command, spawn_checked, turn,
     },
+    models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, catalog_entry, model_id},
     quota::{Quota, Reading, Window, cache_dir},
     roles::{EditScope, Resolved},
     room::Room,
@@ -37,9 +36,6 @@ use crate::{
 /// The executable the Devin CLI installs.
 pub const CLI: &str = "devin";
 const MODELS_FILE: &str = "devin-models.json";
-/// How long a model list stays fresh before `devin models` runs again.
-const MODELS_TTL: TimeDelta = TimeDelta::hours(24);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub struct Devin(pub Config);
@@ -316,75 +312,68 @@ pub fn quota() -> Quota {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
-struct Models {
-    read_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    models: Vec<String>,
-}
-
-/// The model ids `devin models` accepts (family slugs, aliases and member UIDs), cached in
-/// `$XDG_CACHE_HOME/roomia` for a day. `None` when the CLI never gave a list (not installed,
-/// logged out).
+/// The full model ids, including aliases and member UIDs, used for call validation.
 pub fn models(home: &Path) -> Option<Vec<String>> {
-    models_with(&cache_dir(home).join(MODELS_FILE), Utc::now(), || {
-        let mut cmd = Command::new(CLI);
-        cmd.arg("models")
-            .env("NO_COLOR", "1")
-            .env_remove("DEVIN_SANDBOX");
-        let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
-        output
-            .status
-            .success()
-            .then(|| parse_models(&String::from_utf8_lossy(&output.stdout)))
-            .filter(|models| !models.is_empty())
-    })
+    let cache = list_cache(home, true);
+    (!cache.models.is_empty()).then_some(cache.models)
 }
 
-fn models_with(
-    path: &Path,
-    now: DateTime<Utc>,
-    fetch: impl FnOnce() -> Option<Vec<String>>,
-) -> Option<Vec<String>> {
-    let cached: Models = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    let fresh = cached
-        .read_at
-        .is_some_and(|at| at <= now && now - at < MODELS_TTL);
-    if fresh && !cached.models.is_empty() {
-        return Some(cached.models);
+pub(crate) fn picker_catalog(home: &Path, refresh: bool) -> Option<Catalog> {
+    let cache = list_cache(home, refresh);
+    catalog_from_ids(cache.current()?)
+}
+
+fn list_cache(home: &Path, refresh: bool) -> CatalogCache<Vec<String>> {
+    let path = cache_dir(home).join(MODELS_FILE);
+    if refresh {
+        models::update_cache(&path, |cache: &mut CatalogCache<Vec<String>>| {
+            cache.refresh(Utc::now(), || {
+                let mut cmd = models::catalog_command(CLI, &Config::default());
+                cmd.arg("models");
+                models::capture_catalog(cmd, parse_models, CATALOG_TIMEOUT)
+            })
+        })
+    } else {
+        models::read_cache(&path)
     }
-    match fetch() {
-        Some(models) => {
-            let entry = Models {
-                read_at: Some(now),
-                models,
-            };
-            if let Some(parent) = path.parent()
-                && fs::create_dir_all(parent).is_ok()
-                && let Ok(text) = serde_json::to_vec(&entry)
-            {
-                let _ = fs::write(path, text);
-            }
-            Some(entry.models)
+}
+
+fn catalog_from_ids(ids: &[String]) -> Option<Catalog> {
+    let mut entries = Vec::new();
+    for id in ids {
+        let variant = ["-lightning", "-priority", ""]
+            .into_iter()
+            .find_map(|speed| {
+                let (base, effort) = id.strip_suffix(speed)?.rsplit_once('-')?;
+                (base.starts_with("swe-")
+                    && crate::adapter::Effort::ALL
+                        .iter()
+                        .any(|known| known.name() == effort))
+                .then(|| (format!("{base}{speed}"), effort))
+            });
+        if let Some((base, effort)) = variant {
+            let entry = catalog_entry(&mut entries, &base);
+            entry.efforts.push(effort.to_owned());
+            entry.variants.push((effort.to_owned(), id.clone()));
+        } else {
+            catalog_entry(&mut entries, id);
         }
-        // A stale list beats none.
-        None => (!cached.models.is_empty()).then_some(cached.models),
     }
-}
-
-fn model_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+    // A family without an unqualified callable id needs an effort, even on its first selection.
+    for entry in &mut entries {
+        if !ids.contains(&entry.id)
+            && let Some((_, id)) = entry.variants.first()
+        {
+            entry.id.clone_from(id);
+            entry.requires_variant = true;
+        }
+    }
+    Catalog::from_entries(entries)
 }
 
 /// Ids from `devin models`: family headers `Name (slug)`, indented member lines whose first
 /// token is the model UID, and `aliases: a, b` lines. Headers, prices and the footer are skipped.
-fn parse_models(text: &str) -> Vec<String> {
+fn parse_models(text: &str) -> Option<Vec<String>> {
     let mut models = Vec::new();
     let mut push = |id: &str| {
         let id = id.trim();
@@ -392,25 +381,34 @@ fn parse_models(text: &str) -> Vec<String> {
             models.push(id.to_owned());
         }
     };
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let bare_ids = lines.clone().all(model_id) && lines.clone().any(|id| id.starts_with("swe-"));
+    let mut in_family = false;
+    let mut has_header = false;
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(aliases) = trimmed.strip_prefix("aliases:") {
+        if trimmed.starts_with("Available models") {
+            has_header = true;
+            in_family = false;
+        } else if let Some(aliases) = trimmed.strip_prefix("aliases:").filter(|_| in_family) {
             for alias in aliases.split(',') {
                 push(alias);
             }
-        } else if line.starts_with(char::is_whitespace) {
-            // A member line: `  model-uid   Label  [price]`.
-            if let Some(id) = trimmed.split_whitespace().next() {
-                push(id);
-            }
-        } else if trimmed.ends_with(')')
-            && let Some((_, slug)) = trimmed.rsplit_once('(')
+        } else if has_header
+            && trimmed.ends_with(')')
+            && let Some((name, slug)) = trimmed.rsplit_once('(')
+            && !name.trim().is_empty()
+            && model_id(slug.trim_end_matches(')'))
         {
-            // A family header: `Family Name (family-slug)`.
             push(slug.trim_end_matches(')'));
+            in_family = true;
+        } else if (bare_ids || (in_family && line.starts_with(char::is_whitespace)))
+            && let Some(id) = trimmed.split_whitespace().next()
+        {
+            push(id);
         }
     }
-    models
+    (!models.is_empty()).then_some(models)
 }
 
 /// The last definitive login state if the shared cache is still fresh.
@@ -599,32 +597,32 @@ mod tests {
     fn reads_model_ids_from_the_models_list() {
         let text = "Available models (3 families)\n\nAdaptive (adaptive)\n  adaptive    Adaptive  [$0.5 / 1M Input]\n\nSWE-2 (swe-2)\n  aliases: swe\n  swe-2-high    SWE-2 High  [$0.5 / 1M Input]\n  swe-2-medium  SWE-2 Medium  [$0.5 / 1M Input]\n\nPass a family slug, alias, or model UID to `--model`.\n";
         assert_eq!(
-            parse_models(text),
+            parse_models(text).unwrap(),
             ["adaptive", "swe-2", "swe", "swe-2-high", "swe-2-medium"]
         );
     }
 
     #[test]
-    fn model_list_is_cached_for_a_day_and_kept_when_a_refresh_fails() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("cache").join(MODELS_FILE);
-        let now = Utc::now();
-        assert_eq!(models_with(&path, now, || None), None);
-        let first = models_with(&path, now, || Some(vec!["adaptive".into(), "a".into()]));
-        assert_eq!(first.as_deref(), Some(&["adaptive".into(), "a".into()][..]));
-        // Fresh: the CLI is not asked again.
-        let cached = models_with(&path, now + TimeDelta::hours(1), || {
-            panic!("a fresh list must not run the CLI")
-        });
-        assert_eq!(cached, first);
-        // Stale: asked again; a failure keeps the old list.
-        let later = now + TimeDelta::hours(25);
-        assert_eq!(models_with(&path, later, || None), first);
+    fn model_list_groups_swe_efforts_and_speed_variants() {
+        let ids = parse_models("Available models (1 family)\n\nSWE-2.1 (swe-2-1)\n  swe-2-1-low    SWE-2.1 Low\n  swe-2-1-medium\n  swe-2-1\n  swe-2-1-high\n  swe-2-1-xhigh\n  swe-2-1-max\n  swe-2-1-lightning\n  swe-2-1-low-lightning\n  swe-2-1-high-lightning\n  swe-2-1-priority\n  swe-2-1-max-priority\n").unwrap();
+        let catalog = catalog_from_ids(&ids).unwrap();
         assert_eq!(
-            models_with(&path, later, || Some(vec!["b".into()])),
-            Some(vec!["b".into()])
+            catalog.efforts_for("devin", "swe-2-1"),
+            ["low", "medium", "high", "xhigh", "max"]
         );
-        Ok(())
+        assert_eq!(
+            catalog.efforts_for("devin", "swe-2-1-high-lightning"),
+            ["low", "high"]
+        );
+        assert_eq!(catalog.efforts_for("devin", "swe-2-1-priority"), ["max"]);
+        let models = catalog.choices("devin", "Pro");
+        assert_eq!(models[0].variants[0], ("low".into(), "swe-2-1-low".into()));
+        assert_eq!(models.len(), 3);
+        assert!(parse_models("Error (Unauthorized)").is_none());
+        assert_eq!(
+            parse_models("adaptive\nswe-2-1-high\n").unwrap(),
+            ["adaptive", "swe-2-1-high"]
+        );
     }
 
     #[test]

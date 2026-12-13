@@ -32,6 +32,7 @@ pub(crate) fn model_names_effort(model: Option<&str>) -> bool {
         ["-low", "-medium", "-high", "-xhigh", "-max"]
             .iter()
             .any(|suffix| model.ends_with(suffix))
+            || crate::models::split_agy_model(model).is_some()
     })
 }
 

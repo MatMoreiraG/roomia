@@ -207,7 +207,7 @@ enum Action {
         /// Role for the call: intern, junior or senior.
         #[arg(long)]
         role: Option<String>,
-        /// Effort level for the call (low, medium, high, xhigh or max).
+        /// Effort level for the call. Codex can also use ultra on a model that reports it.
         #[arg(long)]
         effort: Option<String>,
         /// Expected duration in minutes, used for quota sizing.
