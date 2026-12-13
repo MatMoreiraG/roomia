@@ -110,15 +110,15 @@ Changed 2026-12-13
   - Runtime to broker (`Response`): 2 MiB. The largest frames are a `net.fetch` request (body
     1 MiB, `MAX_NET_REQUEST_BODY_BYTES`, plus a 64 KiB head), a `storage.set` (key 256 B, value
     1 MiB), and the logs of one call.
-  - Today `frames.rs` has a single `MAX_FRAME_BYTES` of 9 MiB for both directions; the runtime to
-    broker cap must be split out to match this.
+  - `frames.rs` sets the two caps separately: `MAX_REQUEST_FRAME_BYTES` and
+    `MAX_RESPONSE_FRAME_BYTES`.
 - Decoding bounds every list and string length inside a frame, not only the frame as a whole: a
   length larger than its field's limit, or larger than the bytes left in the frame, is a protocol
   fault before anything is allocated.
 - Timers live in the broker. The runtime asks the broker to set a timer (id and interval) or to
   clear one by id, and the broker keeps the table, applies the 1 s minimum and the limit of 8, and
-  sends `timer` events. The runtime never sends a timer table. Today `Activity.timers` in
-  `frames.rs` does send one after each call; that field goes away.
+  sends `timer` events. The runtime never sends a timer table. `Activity` in `frames.rs` has no
+  timer field.
 
 Who runs the broker: `roomia-app` while it is open. For tests and headless use, `roomia plugin
 run ID` runs the broker in the CLI and asks consent questions in the terminal. Plugins do not run
@@ -211,10 +211,11 @@ Changed 2026-12-13
   returns `denied` and never traps; the plugin keeps running.
 - Traps stay for faults the plugin cannot handle in its own code: fuel, deadline, memory, call
   depth, and protocol faults (a frame the broker or runtime cannot decode or does not expect).
-- The WIT below shows the result types. `wit/roomia-plugin/plugin.wit` today still has plain
-  returns for `settings.get`, `settings.keys`, `storage.get`, `storage.list`, `timer.clear` and the
-  three `room-status` functions. The WIT must change before `0.1.0` is frozen, since after that
-  the change is a major bump.
+- The host returns these errors and does not trap on them (`crates/roomia-plugin-host/src/imports.rs`,
+  the `Reply` type and `capability_error`). `wit/roomia-plugin/plugin.wit` already has the result
+  types shown below.
+- Milestones 1 to 8 of section 11 have landed: manifest, WIT and SDK, runtime process, broker and
+  grants, activity log, install with storage and secrets, `net.fetch`, and the `bwrap` sandbox.
 
 ### Core, always linked, not a permission
 
@@ -690,16 +691,21 @@ Install from a URL (porting a plugin from outside):
 roomia plugin install https://github.com/example/roomia-solar-system [--rev COMMIT]
 ```
 
-roomia runs `git clone --depth 1` (https only, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
-hooks off, no submodules, no LFS) into `$XDG_CACHE_HOME/roomia/plugin-fetch/RANDOM/`, reads
-`manifest.toml`, takes the prebuilt module at `module`, checks `module_sha256`, copies only the
-manifest, the module and the listed data files into the install folder, and deletes the clone. It
-records the commit. It shows the unverified warning and the full permission list, and installs in
-ask-each-time mode. `--build` rebuilds locally instead of trusting the prebuilt module; that needs
-the toolchain and runs the build inside `bwrap` on Linux.
+The URL must point to an archive, not a Git repository. roomia downloads it with `curl`
+(`crates/roomia-plugin/src/install.rs`, `download`): https only, no credentials in the URL, at most
+3 redirects and only to https, 60 seconds, and a size limit. It does not run `git clone`.
 
-Also installable: a local folder (`roomia plugin install ./dir`) and an exported archive
-(`roomia plugin install ID-VERSION.roomia-plugin`).
+The archive is a plain tar or a gzip-compressed tar (`extract`). Extraction refuses links and
+special files, duplicate names (compared in lower case), bad paths (`package_path`: no `..`, no
+absolute path, no control characters, no Windows reserved names, at most 16 components), more than
+1,024 entries and more than 64 MiB. It reads `manifest.toml`, checks the module and its
+`module_sha256`, and copies only the manifest, the module and the declared data files into the
+install folder. The commit comes from `build.rev` or a `.roomia-pin.toml` in the package. It shows
+the unverified warning and the full permission list. Ask-each-time mode and `--build` are not
+implemented yet.
+
+Also installable: a local folder (`roomia plugin install ./dir`, symlinks and special files are
+refused) and a local archive in the same tar format.
 
 Export: `roomia plugin export ID [--out FILE]` writes `ID-VERSION.roomia-plugin`, a tar file
 (crate `tar`) compressed with `zstd`, entries sorted, times zeroed, holding the manifest, the
@@ -924,6 +930,17 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 8. Plugin secrets (`secrets`) are classed as common, because they are values the user typed for
    that plugin and can only leave through granted hosts. Recommended: keep them common, but show
    in the install dialog which secrets a plugin with `net` can send out.
+9. Grants carry a lease of about 3 days. Only install renews it (`install.rs` line 171), and a
+   reinstall of the same version is refused (`install.rs` lines 146 to 151). So a plugin loses its
+   grants 3 days after install and nothing can renew them. Recommended: renew the lease on an
+   explicit grant, or on a user click in the Plugins window. Never renew it silently.
+10. `build.target` allows `wasm32-wasip2` and section 9 lists a wildcard `wasi:*` allowlist, but the
+    runtime refuses every `wasi:` import and links no `wasmtime-wasi`. Recommended: drop
+    `wasm32-wasip2` and the wildcard list until WASI is implemented with explicit stubs and limits.
+11. `validate_url` in `install.rs` accepts IP literals, so curl can follow a redirect to a private
+    or loopback host. The `notes` rules say nothing about symlinks or case folding, unlike
+    `files.write`. Recommended: refuse IP literals and local hosts in `validate_url`, and add
+    no-follow per component and a case-insensitive denylist to the `notes` rules.
 
 ## 13. Owner decisions (2026-12-12)
 
