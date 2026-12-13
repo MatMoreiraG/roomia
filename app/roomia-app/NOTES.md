@@ -29,6 +29,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/mod.rs` | no | `Shell`: entries, selection, details; drops reads for a room no longer selected |
 | `src/state/read.rs` | no | the two blocking reads (`rooms`, `room`), run on background threads |
 | `src/state/quota_refresh.rs` | no | manual quota command and button state |
+| `src/state/updates.rs` | no | Check for updates: latest release from the GitHub releases API through the system `curl`, version compare, no download |
 | `src/state/jobs.rs` | no | Jobs tab: history rows, durations, result colours, side panel and its detail cache |
 | `src/state/job_read.rs` | no | job history and one job's detail through core, final reply, `roomia job cancel` |
 | `src/state/plans.rs` | no | saved plans joined with their jobs: task states, progress, the Plan card's line |
