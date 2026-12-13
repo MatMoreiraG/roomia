@@ -7666,7 +7666,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":3100000,"output_
         stderr.contains("hard token cap exceeded: 3101000 > 3000000"),
         "{stderr}"
     );
-    assert!(stderr.contains("usable result may exist"), "{stderr}");
+    assert!(stderr.contains("deliverables kept on disk"), "{stderr}");
     assert!(stderr.contains("deliverables/report.md"), "{stderr}");
 
     let output = cli(&room, home)
