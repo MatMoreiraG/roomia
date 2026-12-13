@@ -9,7 +9,7 @@ use gpui::{
     SharedString, Styled, Window, div, prelude::*, px, uniform_list,
 };
 
-use roomia_core::models::display_name;
+use roomia_core::{jobs::Status, models::display_name};
 
 use super::{
     RoomiaApp,
@@ -145,7 +145,9 @@ impl RoomiaApp {
                             .rounded(px(theme.radii.row))
                             .bg(hsla(c.accent.alpha(theme.opacity.pill)))
                     })
-                    .when(row.status != Status::Merging, |el| el.text_color(hsla(c.faint)))
+                    .when(row.status != Status::Merging, |el| {
+                        el.text_color(hsla(c.faint))
+                    })
                     .child(state_text);
                 div()
                     .id(ElementId::NamedInteger("job".into(), ix as u64))
