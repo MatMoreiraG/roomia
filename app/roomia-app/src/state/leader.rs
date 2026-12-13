@@ -8,7 +8,7 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::OsString,
-    fs, io,
+    io,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -442,6 +442,7 @@ pub fn end_room_session(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     #[cfg(target_os = "linux")]
     use std::thread;
     use std::time::{Duration, Instant};
