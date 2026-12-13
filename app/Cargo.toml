@@ -27,4 +27,5 @@ tempfile = "3"
 # Core is read in process; the app never becomes a dependency of core.
 roomia-core = { path = "../crates/roomia-core" }
 roomia-platform = { path = "../crates/roomia-platform" }
+roomia-plugin = { path = "../crates/roomia-plugin" }
 roomia-term = { path = "roomia-term" }

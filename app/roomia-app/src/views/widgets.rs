@@ -75,6 +75,7 @@ pub enum Icon {
     Close,
     Gear,
     Lock,
+    Plug,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
@@ -180,6 +181,23 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
                     (9.2, 6.5),
                 ],
             );
+        }
+        Icon::Plug => {
+            poly(
+                &mut p,
+                &[
+                    (3.5, 5.),
+                    (10.5, 5.),
+                    (10.5, 8.),
+                    (8.5, 10.),
+                    (5.5, 10.),
+                    (3.5, 8.),
+                    (3.5, 5.),
+                ],
+            );
+            poly(&mut p, &[(5., 2.), (5., 5.)]);
+            poly(&mut p, &[(9., 2.), (9., 5.)]);
+            poly(&mut p, &[(7., 10.), (7., 12.5)]);
         }
         Icon::Gear => {
             // Eight teeth round a ring, then the hub.

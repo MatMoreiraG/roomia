@@ -1,0 +1,617 @@
+//! The Plugins window, its community import placeholder and installed permission switches.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use chrono::Utc;
+use gpui::{
+    Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, FocusHandle, FontWeight,
+    KeyDownEvent, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, div, ease_in_out, prelude::*, px, size,
+};
+use roomia_plugin::{install::Paths, manifest::Manifest};
+
+use super::{
+    RoomiaApp,
+    widgets::{Fonts, Icon, button, hsla, icon, note, tip, toggle},
+};
+use crate::{
+    state::{
+        line_input::{self, LineInput, Outcome},
+        plugins::{self, PermissionRow, PluginRow},
+    },
+    theme::Theme,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Marketplace,
+    Community,
+    Mine,
+}
+
+impl Tab {
+    const ALL: [Self; 3] = [Self::Marketplace, Self::Community, Self::Mine];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Marketplace => "Marketplace",
+            Self::Community => "Community plugins",
+            Self::Mine => "My plugins",
+        }
+    }
+}
+
+impl RoomiaApp {
+    pub(super) fn open_plugins(&mut self, cx: &mut Context<Self>) {
+        self.dropdown.close();
+        if let Some(handle) = self.plugins_window
+            && handle
+                .update(cx, |plugins, window, cx| {
+                    window.activate_window();
+                    if plugins.tab == Tab::Mine {
+                        plugins.refresh(cx);
+                    }
+                })
+                .is_ok()
+        {
+            return;
+        }
+        let theme = self.theme.clone();
+        let fonts = self.fonts.clone();
+        let s = &theme.sizes;
+        let bounds = Bounds::centered(
+            None,
+            size(px(s.plugins_window_width), px(s.plugins_window_height)),
+            cx,
+        );
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(
+                    px(s.plugins_window_min_width),
+                    px(s.plugins_window_min_height),
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Plugins".into()),
+                    ..Default::default()
+                }),
+                kind: WindowKind::Floating,
+                app_id: Some("roomia-plugins".into()),
+                ..Default::default()
+            },
+            move |_, cx| cx.new(|cx| PluginsWindow::new(theme, fonts, cx)),
+        );
+        self.plugins_window = match opened {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!("could not open the Plugins window: {error:#}");
+                None
+            }
+        };
+        cx.notify();
+    }
+}
+
+pub(super) struct PluginsWindow {
+    theme: Arc<Theme>,
+    fonts: Fonts,
+    applied_appearance: Option<WindowBackgroundAppearance>,
+    tab: Tab,
+    rows: Vec<PluginRow>,
+    busy: bool,
+    error: Option<String>,
+    import_open: bool,
+    import_attempted: bool,
+    import_moves: u64,
+    import_moved_at: Option<Instant>,
+    url: LineInput,
+    url_focus: FocusHandle,
+}
+
+impl PluginsWindow {
+    fn new(theme: Arc<Theme>, fonts: Fonts, cx: &mut Context<Self>) -> Self {
+        Self {
+            theme,
+            fonts,
+            applied_appearance: None,
+            tab: Tab::Marketplace,
+            rows: Vec::new(),
+            busy: false,
+            error: None,
+            import_open: false,
+            import_attempted: false,
+            import_moves: 0,
+            import_moved_at: None,
+            url: LineInput::default(),
+            url_focus: cx.focus_handle(),
+        }
+    }
+
+    pub(super) fn sync_theme(&mut self, theme: Arc<Theme>, fonts: Fonts, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.fonts = fonts;
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.update_rows(|_| Ok(()), cx);
+    }
+
+    fn update_rows(
+        &mut self,
+        change: impl FnOnce(&Paths) -> Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let read = cx.background_executor().spawn(async move {
+            let paths = Paths::user()?;
+            let changed = change(&paths);
+            let rows = plugins::read_rows(&paths, Utc::now());
+            let (rows, error) = match rows {
+                Ok(rows) => (rows, changed.err()),
+                Err(error) => (Vec::new(), Some(changed.err().unwrap_or(error))),
+            };
+            Ok::<_, anyhow::Error>((rows, error))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |plugins, cx| {
+                let (rows, error) = result.unwrap_or_else(|error| (Vec::new(), Some(error)));
+                plugins.rows = rows;
+                plugins.error = error.map(|error| format!("{error:#}"));
+                plugins.busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_open = !self.import_open;
+        self.import_moves += 1;
+        self.import_moved_at = Some(Instant::now());
+        if self.import_open {
+            self.import_attempted = false;
+            self.url_focus.focus(window, cx);
+        } else if self.url_focus.is_focused(window) {
+            window.blur(cx);
+        }
+        cx.notify();
+    }
+
+    fn url_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if key.key == "v" && (key.modifiers.control || key.modifiers.platform) {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let line = text.lines().find(|line| !line.trim().is_empty());
+                self.url = LineInput::new(line.unwrap_or_default().trim());
+            }
+        } else {
+            let typed = line_input::typed(
+                key.key_char.as_deref(),
+                key.modifiers.control,
+                key.modifiers.platform,
+            );
+            match self.url.key(&key.key, typed) {
+                Outcome::Edited => {}
+                Outcome::Submit => self.import_attempted = true,
+                Outcome::Cancel => self.toggle_import(window, cx),
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn tabs(&self, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .h(px(s.bar_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .px(px(s.pad_small))
+            .bg(hsla(theme.backdrop(c.bar)))
+            .border_b(px(s.card_border_width))
+            .border_color(hsla(c.line))
+            .children(Tab::ALL.map(|tab| {
+                let active = tab == self.tab;
+                div()
+                    .id(tab.label())
+                    .h(px(s.row_height))
+                    .px(px(s.pad_small + s.tiny))
+                    .rounded(px(theme.radii.row))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(if active { c.text } else { c.faint }))
+                    .when(active, |el| el.bg(hsla(c.raised)))
+                    .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .child(tab.label())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.tab == tab {
+                            return;
+                        }
+                        if this.url_focus.is_focused(window) {
+                            window.blur(cx);
+                        }
+                        this.import_moved_at = None;
+                        this.tab = tab;
+                        if tab == Tab::Mine {
+                            this.refresh(cx);
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("close-plugins")
+                    .flex()
+                    .flex_none()
+                    .size(px(s.button))
+                    .rounded(px(theme.radii.button))
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .tooltip(tip(
+                        "Close".into(),
+                        self.theme.clone(),
+                        self.fonts.ui.clone(),
+                    ))
+                    .child(icon(Icon::Close, s.icon, c.faint))
+                    .on_click(|_, window, _| window.remove_window()),
+            )
+    }
+
+    fn community(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("community-plugin-list")
+                    .size_full()
+                    .overflow_y_scroll(),
+            )
+            .children(self.import_form(window, cx))
+            .child(
+                div()
+                    .id("toggle-custom-import")
+                    .absolute()
+                    .bottom(px(s.pad))
+                    .right(px(s.pad))
+                    .size(px(s.bar_height))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(c.accent))
+                    .text_size(px(s.text_title))
+                    .text_color(hsla(c.text))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hsla(c.accent_2)))
+                    .tooltip(tip(
+                        "Import custom plugin".into(),
+                        self.theme.clone(),
+                        self.fonts.ui.clone(),
+                    ))
+                    .child("+")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_import(window, cx))),
+            )
+    }
+
+    fn import_form(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let open = self.import_open;
+        let duration = Duration::from_millis(theme.motion.plugin_import_ms);
+        let animating = !cx.reduce_motion()
+            && self
+                .import_moved_at
+                .is_some_and(|at| at.elapsed() < duration);
+        if !open && !animating {
+            return None;
+        }
+        let (before, after) = self.url.split();
+        let empty = before.is_empty() && after.is_empty();
+        let focused = open && self.url_focus.is_focused(window);
+        let field = div()
+            .id("custom-plugin-url")
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .rounded(px(theme.radii.button))
+            .border(px(s.card_border_width))
+            .border_color(hsla(if focused { c.accent } else { c.line }))
+            .bg(hsla(c.base))
+            .font(self.fonts.mono.clone())
+            .text_size(px(s.text_small))
+            .cursor_text()
+            .when(open, |el| {
+                el.track_focus(&self.url_focus)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.url_focus.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(Self::url_key))
+            })
+            .child(before)
+            .when(focused, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .w(px(s.card_border_width))
+                        .h(px(s.text_small))
+                        .bg(hsla(c.accent_2)),
+                )
+            })
+            .child(after)
+            .when(empty, |el| {
+                el.child(
+                    div()
+                        .text_color(hsla(c.faint))
+                        .child("Paste custom plugin URL"),
+                )
+            });
+        let bottom = s.pad + s.bar_height + s.pad_small;
+        let form =
+            div()
+                .absolute()
+                .bottom(px(bottom))
+                .right(px(s.pad))
+                .w(px(s.dialog_width))
+                .max_w_full()
+                .p(px(s.pad))
+                .rounded(px(theme.radii.row))
+                .border(px(s.card_border_width))
+                .border_color(hsla(c.line))
+                .bg(hsla(c.raised))
+                .flex()
+                .flex_col()
+                .gap(px(s.pad_small))
+                .when(open, |el| el.occlude())
+                .child(field)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.pad_small))
+                        .child(
+                            button(theme, "import-custom-plugin", "Import custom plugin", true)
+                                .when(open, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.import_attempted = true;
+                                        cx.notify();
+                                    }))
+                                }),
+                        )
+                        .when(self.import_attempted, |el| {
+                            el.child(note(theme, "Not available yet"))
+                        }),
+                );
+        Some(if animating {
+            let offset = s.pad_small;
+            form.with_animation(
+                ElementId::NamedInteger("custom-import".into(), self.import_moves),
+                Animation::new(duration).with_easing(ease_in_out),
+                move |el, t| {
+                    let shown = if open { t } else { 1. - t };
+                    el.opacity(shown).bottom(px(bottom - offset * (1. - shown)))
+                },
+            )
+            .into_any_element()
+        } else {
+            form.into_any_element()
+        })
+    }
+
+    fn my_plugins(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .id("installed-plugins")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p(px(s.pad))
+                    .gap(px(s.gap))
+                    .when_some(self.error.clone(), |el, error| {
+                        el.child(div().text_color(hsla(c.bad)).child(error))
+                    })
+                    .when(self.rows.is_empty() && self.error.is_none(), |el| {
+                        el.child(note(
+                            theme,
+                            if self.busy {
+                                "Reading plugins…"
+                            } else {
+                                "No installed plugins"
+                            },
+                        ))
+                    })
+                    .children(self.rows.iter().map(|row| {
+                        let manifest = &row.manifest;
+                        div()
+                            .id(SharedString::from(manifest.id.clone()))
+                            .flex()
+                            .flex_col()
+                            .p(px(s.pad))
+                            .gap(px(s.small))
+                            .rounded(px(theme.radii.row))
+                            .border(px(s.card_border_width))
+                            .border_color(hsla(c.line))
+                            .bg(hsla(c.card_base))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(s.text_title))
+                                    .child(manifest.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(hsla(c.muted))
+                                    .child(format!("{} · {}", manifest.version, manifest.id)),
+                            )
+                            .when(row.lease_expired, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(hsla(c.warn))
+                                        .child("Permission lease expired"),
+                                )
+                            })
+                            .children(
+                                row.permissions
+                                    .iter()
+                                    .map(|permission| self.permission(manifest, permission, cx)),
+                            )
+                    })),
+            )
+    }
+
+    fn permission(
+        &self,
+        manifest: &Arc<Manifest>,
+        permission: &PermissionRow,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let disabled = self.busy || permission.unavailable.is_some();
+        let granted = permission.granted;
+        let name = permission.name.clone();
+        let net_scope = manifest
+            .permissions
+            .net
+            .as_ref()
+            .filter(|_| name == "net")
+            .map(|net| {
+                format!(
+                    "Requested HTTPS scope · {} · {} requests/min · {} MiB/day",
+                    net.hosts.join(", "),
+                    net.requests_per_minute,
+                    net.megabytes_per_day
+                )
+            });
+        let manifest = manifest.clone();
+        let switch = toggle(theme, SharedString::from(name.clone()), granted)
+            .when(disabled, |el| {
+                el.cursor_default()
+                    .opacity(theme.opacity.stopped)
+                    .hover(|style| style.border_color(hsla(c.line)))
+            })
+            .when(!disabled, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| {
+                    let manifest = manifest.clone();
+                    let name = name.clone();
+                    this.update_rows(
+                        move |paths| {
+                            anyhow::ensure!(
+                                std::env::var_os("ROOMIA_ROLE").is_none(),
+                                "Changing plugin grants requires a person outside a Roomia call"
+                            );
+                            plugins::set_permission(paths, &manifest, &name, !granted, Utc::now())
+                        },
+                        cx,
+                    );
+                }))
+            });
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(s.pad))
+            .px(px(s.pad_small))
+            .py(px(s.small))
+            .rounded(px(theme.radii.row))
+            .when(permission.dangerous, |el| {
+                el.bg(hsla(c.warn.fade(theme.opacity.pill_soft)))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(hsla(if permission.dangerous { c.warn } else { c.text }))
+                    .child(permission.name.clone())
+                    .when_some(permission.unavailable, |el, reason| {
+                        el.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(reason),
+                        )
+                    })
+                    .when_some(net_scope, |el, scope| {
+                        el.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(scope),
+                        )
+                    }),
+            )
+            .child(switch)
+    }
+}
+
+impl Render for PluginsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let appearance = if theme.transparency.enabled {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
+        if self.applied_appearance != Some(appearance) {
+            window.set_background_appearance(appearance);
+            self.applied_appearance = Some(appearance);
+        }
+        let content = match self.tab {
+            Tab::Marketplace => div()
+                .id("marketplace-plugin-list")
+                .flex_1()
+                .px(px(theme.sizes.pad))
+                .overflow_y_scroll()
+                .child(note(theme, "No verified index yet"))
+                .into_any_element(),
+            Tab::Community => self.community(window, cx).into_any_element(),
+            Tab::Mine => self.my_plugins(cx).into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(theme.backdrop(theme.colors.base)))
+            .font(self.fonts.ui.clone())
+            .text_size(px(theme.sizes.text))
+            .text_color(hsla(theme.colors.text))
+            .child(self.tabs(cx))
+            .child(content)
+    }
+}
