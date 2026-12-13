@@ -569,7 +569,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   last landing (`vault-marks.json`). The queue is `vault-queue.json` (`vault/garden.rs`,
   types in `route.rs`): one entry per note, priority 0 marked, 1 contradicted, 2 stale, 3
   facts, 4 stub. Each landing re-runs the full inventory (syn over the workspace).
-- **Garden** (`vault/garden.rs`, CLI `roomia vault garden [--apply] [--only PATH] [--packet N]`).
+- **Garden** (`vault/garden.rs`, CLI `roomia vault garden [--apply] [--only PATH] [--packet N] [--count N]`).
   Every collective note that is a `stub` or queued is put in a batch: files by source folder
   (≤3,000 source lines, ≤8 notes, the module note last), a file over 900 lines alone as an
   outline (signatures, `//!` doc, bodies of items other files import, ≤2,000 lines), CLI
@@ -594,6 +594,13 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   `[vault] garden_daily_tokens` (default 300,000; 0 turns gardening off). Left open: calls run
   one at a time, not in parallel up to the free chairs; nothing starts a batch by itself when 8
   notes of one folder are queued; refreshes send `git diff checked..HEAD` only when ≤300 lines.
+  `--count N` keeps the first N notes in plan order (`garden::take_notes`: whole batches, then
+  `Batch::only` of the next one under its own id). The app's Memory tab button "Refresh notes with
+  AI" (`NoteRefresh` in `state/memory.rs`) computes `GardenPlan` off the UI thread
+  (`Vault::garden_costs` measures each note's packet once, so `garden_summary(plan, N)` prices any
+  count without files), starts at `GardenPlan::fitting_count`, and Run spawns `roomia vault garden
+  --apply --count N`, reading `vault-garden.jsonl` each second for progress. Estimates leave out
+  retries and reviews.
 - **Outbox** (`vault/outbox.rs`, T29). `Worktree::create` makes `<checkout>/.roomia-outbox/` and
   adds `/.roomia-outbox/` to the file `git rev-parse --git-path info/exclude` names (a worktree's
   `.git` is a file; the line lands in the job's private common Git dir). Right before both

@@ -632,6 +632,7 @@ pub fn garden(
     apply: bool,
     only: Option<&Path>,
     packet: Option<usize>,
+    count: Option<usize>,
 ) -> Result<String> {
     let workspace = room.workspace();
     let vault = Vault::at(room.path(), &workspace);
@@ -641,7 +642,10 @@ pub fn garden(
     let only = only
         .map(|path| workspace_relative(&workspace, cwd, path))
         .transpose()?;
-    let batches = vault.garden_plan(&found, only.as_deref())?;
+    let mut batches = vault.garden_plan(&found, only.as_deref())?;
+    if let Some(count) = count {
+        batches = garden::take_notes(&batches, count);
+    }
     if let Some(number) = packet {
         let batch = number
             .checked_sub(1)
@@ -656,19 +660,7 @@ pub fn garden(
         limit: vault.garden_daily_tokens(),
     };
     let settings = roomia_core::route::Settings::load(room.path())?;
-    let gardeners: Vec<String> = settings
-        .agents()
-        .filter(|agent| {
-            settings
-                .routes(agent)
-                .iter()
-                .any(|kind| kind == garden::ROUTE_KIND)
-                && settings
-                    .ranking(agent)
-                    .is_some_and(|(_, enabled, _)| enabled)
-        })
-        .map(str::to_owned)
-        .collect();
+    let gardeners = garden::gardeners(&settings);
     let notes: usize = batches.iter().map(|batch| batch.items.len()).sum();
     let mut out = format!(
         "Garden: {} batches, {notes} notes; today {} of {} tokens spent.\n",
