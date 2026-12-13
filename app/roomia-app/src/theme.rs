@@ -531,6 +531,7 @@ pub struct Sizes {
     pub jobs_agent_width: f32,
     pub jobs_model_width: f32,
     pub jobs_duration_width: f32,
+    pub jobs_state_width: f32,
     /// Height of the one line inside the closed Merge queue card.
     pub top_card_height: f32,
     /// The tallest the Merge queue dropdown grows before it scrolls.
@@ -919,6 +920,7 @@ impl Default for Sizes {
             jobs_agent_width: 96.0,
             jobs_model_width: 150.0,
             jobs_duration_width: 64.0,
+            jobs_state_width: 120.0,
             top_card_height: 24.0,
             top_menu_max_height: 360.0,
             top_menu_who_width: 170.0,
@@ -1137,6 +1139,7 @@ impl Theme {
             ("jobs_agent_width", s.jobs_agent_width),
             ("jobs_model_width", s.jobs_model_width),
             ("jobs_duration_width", s.jobs_duration_width),
+            ("jobs_state_width", s.jobs_state_width),
             ("top_card_height", s.top_card_height),
             ("top_menu_max_height", s.top_menu_max_height),
             ("top_menu_who_width", s.top_menu_who_width),
