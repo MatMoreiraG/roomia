@@ -33,6 +33,7 @@ mod plans;
 mod watch;
 
 pub use crate::{
+    adapters::opencode::ModelClasses,
     landed_outside::OutsideLanding,
     merge_queue::{
         MergeQueueView, OutsideMerge, ParkedMerge, QueueHead, QueuedMerge, QueuedState, job_changes,
@@ -219,7 +220,7 @@ pub struct AccountQuota {
     /// OpenCode's free plan right now, for in-process readers; not part of the JSON output.
     #[serde(skip)]
     pub free_allowance: Option<FreeAllowance>,
-    /// OpenCode only: one state per provider; not part of the JSON output.
+    /// OpenCode only: provider class, cooldown and learned capacity for in-process readers.
     #[serde(skip)]
     pub providers: Vec<crate::quota::ProviderStatus>,
 }
@@ -345,6 +346,9 @@ impl RoomView {
         let profile = profile_view(room, mode);
         let merge_queue =
             merge_queue::snapshot_with_records(room, merges).map_err(|error| format!("{error:#}"));
+        if mode == Mode::Refresh {
+            instances::learn_opencode_providers(&quota_agents);
+        }
         let quotas = instances::quotas_at(path, &settings, &quota_agents, mode, now)
             .into_iter()
             .map(|group| AccountQuota::with_names(group, &names))

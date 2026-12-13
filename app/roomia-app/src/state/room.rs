@@ -11,7 +11,7 @@ use roomia_core::{
     instances::Agent,
     jobs::Status,
     leaders::LastSession,
-    quota::{FreeAllowance, Limit, ProviderState, Reading, Window},
+    quota::{FreeAllowance, Limit, Reading, Window},
     view::{AccountQuota, JobView, LeaderView, LocalView, RoomView},
 };
 
@@ -369,16 +369,7 @@ impl QuotaRow {
             .providers
             .iter()
             .map(|provider| {
-                let (available, text) = match provider.state {
-                    ProviderState::Until(until) if until > now.to_utc() => (
-                        false,
-                        format!("Not available until {}", short_time(until, now)),
-                    ),
-                    ProviderState::Unavailable => (false, "Not available".to_owned()),
-                    ProviderState::Until(_) | ProviderState::Available => {
-                        (true, "Available".to_owned())
-                    }
-                };
+                let (available, text) = provider.availability(now.to_utc());
                 Self {
                     account: format!("{} {}", account.account, provider.name),
                     program: program_of(&account.quota.agent).to_owned(),
