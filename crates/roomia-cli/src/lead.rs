@@ -189,34 +189,8 @@ pub fn session_args(
     }
 }
 
-/// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server. For
-/// Claude Code, `channel` is what `job_channel::prepare` set up for the channel (`false` is
-/// none). `session` comes from [`session_args`].
-#[allow(clippy::too_many_arguments)]
-pub fn command(
-    lead: &Lead,
-    room: &Path,
-    exe: &Path,
-    home: &Path,
-    extra: &[String],
-    channel: impl Into<Channel>,
-    session: &SessionArgs,
-    run: &str,
-) -> Result<Command> {
-    configure(
-        base(lead),
-        lead,
-        room,
-        exe,
-        home,
-        extra,
-        channel.into(),
-        session,
-        run,
-    )
-}
-
-/// [`command`] running in `cwd`, the leader's verified folder ([`verified_cwd`]).
+/// The interactive CLI command for `lead` in the verified `cwd`, with `exe` as roomia's
+/// MCP server. For Claude Code, `channel` is the result of `job_channel::prepare`.
 #[allow(clippy::too_many_arguments)]
 pub fn command_in(
     lead: &Lead,

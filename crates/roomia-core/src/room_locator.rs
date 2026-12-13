@@ -7,7 +7,9 @@ pub use path_config::{ConfigEdit, ConfigRebase, prepare_config_rebase};
 pub(crate) mod journal;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[doc(hidden)]
-pub use journal::{RenameOutcome, recover_rename, rename};
+pub use journal::{
+    RenameOutcome, RenameParticipant, recover_rename, recover_rename_with, rename, rename_with,
+};
 
 use std::{
     fs, io,
