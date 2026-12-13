@@ -200,7 +200,7 @@ impl Package {
     }
 }
 
-fn install_lock(plugins: &Path) -> Result<File> {
+pub fn install_lock(plugins: &Path) -> Result<File> {
     fs::create_dir_all(plugins)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -223,7 +223,7 @@ pub(crate) fn read_lock(plugins: &Path) -> Result<Option<File>> {
     }
 }
 
-pub(crate) fn installed_versions(dir: &Path) -> Result<Vec<semver::Version>> {
+pub fn installed_versions(dir: &Path) -> Result<Vec<semver::Version>> {
     let mut versions = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -769,7 +769,7 @@ fn make_removable(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn set_readonly(path: &Path, readonly: bool) -> io::Result<()> {
+pub fn set_readonly(path: &Path, readonly: bool) -> io::Result<()> {
     let mut permissions = fs::symlink_metadata(path)?.permissions();
     #[cfg(unix)]
     {

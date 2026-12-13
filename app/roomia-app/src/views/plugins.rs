@@ -1,11 +1,11 @@
-//! The Plugins window, its community import placeholder and installed permission switches.
+//! The Plugins window, custom imports and installed permission switches.
 
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use chrono::Utc;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, FocusHandle, FontWeight,
@@ -15,13 +15,13 @@ use gpui::{
 use roomia_plugin::{install::Paths, manifest::Manifest};
 
 use super::{
-    RoomiaApp,
+    RoomiaApp, plugin_install,
     widgets::{Fonts, Icon, button, hsla, icon, note, tip, toggle},
 };
 use crate::{
     state::{
         line_input::{self, LineInput, Outcome},
-        plugins::{self, PermissionRow, PluginRow},
+        plugins::{self, InstallReview, PermissionRow, PluginRow},
     },
     theme::Theme,
 };
@@ -43,6 +43,15 @@ impl Tab {
             Self::Mine => "My plugins",
         }
     }
+}
+
+#[derive(Default)]
+enum Import {
+    #[default]
+    Idle,
+    Downloading,
+    Review(InstallReview),
+    Installing,
 }
 
 impl RoomiaApp {
@@ -105,11 +114,13 @@ pub(super) struct PluginsWindow {
     busy: bool,
     error: Option<String>,
     import_open: bool,
-    import_attempted: bool,
+    import: Import,
+    import_error: Option<String>,
     import_moves: u64,
     import_moved_at: Option<Instant>,
     url: LineInput,
     url_focus: FocusHandle,
+    install_focus: FocusHandle,
 }
 
 impl PluginsWindow {
@@ -123,11 +134,13 @@ impl PluginsWindow {
             busy: false,
             error: None,
             import_open: false,
-            import_attempted: false,
+            import: Import::Idle,
+            import_error: None,
             import_moves: 0,
             import_moved_at: None,
             url: LineInput::default(),
             url_focus: cx.focus_handle(),
+            install_focus: cx.focus_handle(),
         }
     }
 
@@ -176,11 +189,14 @@ impl PluginsWindow {
     }
 
     fn toggle_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.import, Import::Idle) {
+            return;
+        }
         self.import_open = !self.import_open;
         self.import_moves += 1;
         self.import_moved_at = Some(Instant::now());
         if self.import_open {
-            self.import_attempted = false;
+            self.import_error = None;
             self.url_focus.focus(window, cx);
         } else if self.url_focus.is_focused(window) {
             window.blur(cx);
@@ -189,6 +205,11 @@ impl PluginsWindow {
     }
 
     fn url_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if !matches!(self.import, Import::Idle) {
+            return;
+        }
+        self.import_error = None;
         let key = &event.keystroke;
         if key.key == "v" && (key.modifiers.control || key.modifiers.platform) {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -203,12 +224,118 @@ impl PluginsWindow {
             );
             match self.url.key(&key.key, typed) {
                 Outcome::Edited => {}
-                Outcome::Submit => self.import_attempted = true,
+                Outcome::Submit => self.download_plugin(window, cx),
                 Outcome::Cancel => self.toggle_import(window, cx),
             }
         }
-        cx.stop_propagation();
         cx.notify();
+    }
+
+    fn download_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.import_open || !matches!(self.import, Import::Idle) {
+            return;
+        }
+        let url = self.url.text();
+        self.import = Import::Downloading;
+        self.import_error = None;
+        cx.notify();
+        let download = cx
+            .background_executor()
+            .spawn(async move { InstallReview::download(url.trim()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = download.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(review) => {
+                        this.import = Import::Review(review);
+                        this.install_focus.focus(window, cx);
+                    }
+                    Err(error) => this.show_import_error(error, window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_import_error(
+        &mut self,
+        error: anyhow::Error,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import = Import::Idle;
+        self.import_error = Some(format!("{error:#}"));
+        self.tab = Tab::Community;
+        self.url_focus.focus(window, cx);
+    }
+
+    pub(super) fn toggle_install_permission(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Import::Review(review) = &mut self.import
+            && let Some(row) = review.permissions.get_mut(index)
+            && row.unavailable.is_none()
+        {
+            row.granted = !row.granted;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.import, Import::Review(_)) {
+            return;
+        }
+        if let Import::Review(review) = std::mem::take(&mut self.import) {
+            // Dropping the package removes its temporary directory.
+            cx.background_executor()
+                .spawn(async move { drop(review) })
+                .detach();
+            self.tab = Tab::Community;
+            self.url_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn install_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !matches!(self.import, Import::Review(_)) {
+            return;
+        }
+        let Import::Review(review) = std::mem::replace(&mut self.import, Import::Installing) else {
+            unreachable!();
+        };
+        self.tab = Tab::Community;
+        self.busy = true;
+        window.blur(cx);
+        cx.notify();
+        let install = cx.background_executor().spawn(async move {
+            plugins::require_person()?;
+            let paths = Paths::user()?;
+            review.install(&paths).context("Installing plugin")?;
+            Ok::<_, anyhow::Error>(plugins::read_rows(&paths, Utc::now()))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = install.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(rows) => {
+                        this.import = Import::Idle;
+                        this.import_open = false;
+                        this.import_moved_at = None;
+                        this.url = LineInput::default();
+                        this.tab = Tab::Mine;
+                        let (rows, error) = match rows {
+                            Ok(rows) => (rows, None),
+                            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+                        };
+                        this.rows = rows;
+                        this.error = error;
+                    }
+                    Err(error) => this.show_import_error(error, window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn tabs(&self, cx: &mut Context<Self>) -> Div {
@@ -241,7 +368,7 @@ impl PluginsWindow {
                     .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.tab == tab {
+                        if this.tab == tab || matches!(this.import, Import::Installing) {
                             return;
                         }
                         if this.url_focus.is_focused(window) {
@@ -333,7 +460,13 @@ impl PluginsWindow {
         }
         let (before, after) = self.url.split();
         let empty = before.is_empty() && after.is_empty();
-        let focused = open && self.url_focus.is_focused(window);
+        let editable = open && matches!(self.import, Import::Idle);
+        let focused = editable && self.url_focus.is_focused(window);
+        let import_label = match self.import {
+            Import::Downloading => "Downloading...",
+            Import::Installing => "Installing...",
+            _ => "Import custom plugin",
+        };
         let field = div()
             .id("custom-plugin-url")
             .h(px(s.button + s.small))
@@ -348,9 +481,9 @@ impl PluginsWindow {
             .bg(hsla(c.base))
             .font(self.fonts.mono.clone())
             .text_size(px(s.text_small))
-            .cursor_text()
-            .when(open, |el| {
-                el.track_focus(&self.url_focus)
+            .when(editable, |el| {
+                el.cursor_text()
+                    .track_focus(&self.url_focus)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.url_focus.focus(window, cx);
                         cx.notify();
@@ -376,41 +509,38 @@ impl PluginsWindow {
                 )
             });
         let bottom = s.pad + s.bar_height + s.pad_small;
-        let form =
-            div()
-                .absolute()
-                .bottom(px(bottom))
-                .right(px(s.pad))
-                .w(px(s.dialog_width))
-                .max_w_full()
-                .p(px(s.pad))
-                .rounded(px(theme.radii.row))
-                .border(px(s.card_border_width))
-                .border_color(hsla(c.line))
-                .bg(hsla(c.raised))
-                .flex()
-                .flex_col()
-                .gap(px(s.pad_small))
-                .when(open, |el| el.occlude())
-                .child(field)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(s.pad_small))
-                        .child(
-                            button(theme, "import-custom-plugin", "Import custom plugin", true)
-                                .when(open, |el| {
-                                    el.on_click(cx.listener(|this, _, _, cx| {
-                                        this.import_attempted = true;
-                                        cx.notify();
-                                    }))
-                                }),
-                        )
-                        .when(self.import_attempted, |el| {
-                            el.child(note(theme, "Not available yet"))
+        let form = div()
+            .absolute()
+            .bottom(px(bottom))
+            .right(px(s.pad))
+            .w(px(s.dialog_width))
+            .max_w_full()
+            .p(px(s.pad))
+            .rounded(px(theme.radii.row))
+            .border(px(s.card_border_width))
+            .border_color(hsla(c.line))
+            .bg(hsla(c.raised))
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .when(open, |el| el.occlude())
+            .child(field)
+            .child(
+                div().flex().child(
+                    button(theme, "import-custom-plugin", import_label, true)
+                        .when(editable, |el| {
+                            el.on_click(
+                                cx.listener(|this, _, window, cx| this.download_plugin(window, cx)),
+                            )
+                        })
+                        .when(!editable, |el| {
+                            el.cursor_default().opacity(theme.opacity.stopped)
                         }),
-                );
+                ),
+            )
+            .when_some(self.import_error.clone(), |el, error| {
+                el.child(div().text_color(hsla(c.bad)).child(error))
+            });
         Some(if animating {
             let offset = s.pad_small;
             form.with_animation(
@@ -532,10 +662,7 @@ impl PluginsWindow {
                     let name = name.clone();
                     this.update_rows(
                         move |paths| {
-                            anyhow::ensure!(
-                                std::env::var_os("ROOMIA_ROLE").is_none(),
-                                "Changing plugin grants requires a person outside a Roomia call"
-                            );
+                            plugins::require_person()?;
                             plugins::set_permission(paths, &manifest, &name, !granted, Utc::now())
                         },
                         cx,
@@ -604,6 +731,7 @@ impl Render for PluginsWindow {
             Tab::Mine => self.my_plugins(cx).into_any_element(),
         };
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -613,5 +741,15 @@ impl Render for PluginsWindow {
             .text_color(hsla(theme.colors.text))
             .child(self.tabs(cx))
             .child(content)
+            .children(match &self.import {
+                Import::Review(review) => Some(plugin_install::dialog(
+                    review,
+                    &self.install_focus,
+                    self.busy,
+                    theme,
+                    cx,
+                )),
+                _ => None,
+            })
     }
 }

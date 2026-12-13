@@ -1,13 +1,13 @@
-//! Installed plugin rows and permission changes. The view runs disk operations in the background.
+//! Plugin import, installed rows and permission changes.
 
-use std::sync::Arc;
+use std::{ffi::OsStr, fs, io, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use roomia_plugin::{
     broker,
     grants::{self, By, Grants},
-    install::{self, Paths},
+    install::{self, Package, Paths},
     manifest::Manifest,
 };
 
@@ -24,6 +24,110 @@ pub struct PermissionRow {
     pub unavailable: Option<&'static str>,
 }
 
+pub struct InstallReview {
+    package: Package,
+    pub permissions: Vec<PermissionRow>,
+}
+
+impl InstallReview {
+    pub fn download(url: &str) -> Result<Self> {
+        require_person()?;
+        ensure!(
+            url.split_once("://")
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
+            "Enter an HTTPS plugin archive URL"
+        );
+        Ok(Self::new(Package::open(OsStr::new(url))?))
+    }
+
+    fn new(package: Package) -> Self {
+        let permissions = permission_rows(package.manifest(), |_| false);
+        Self {
+            package,
+            permissions,
+        }
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        self.package.manifest()
+    }
+
+    pub fn source_url(&self) -> Option<String> {
+        let mut url = self.package.url()?.clone();
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(url.to_string())
+    }
+
+    pub fn commit(&self) -> &str {
+        self.package.commit()
+    }
+
+    pub fn install(self, paths: &Paths) -> Result<()> {
+        let _lock = install::install_lock(&paths.plugins)?;
+        let manifest = self.package.manifest();
+        let id_dir = paths.plugins.join(&manifest.id);
+        match fs::create_dir(&id_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    fs::symlink_metadata(&id_dir)?.is_dir(),
+                    "Invalid installed plugin directory"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if let Some(current) = install::installed_versions(&id_dir)?.into_iter().max() {
+            let version = manifest.version.parse()?;
+            ensure!(
+                current.cmp(&version).is_lt(),
+                "Installed version {current} is at least as new as {version}"
+            );
+        }
+        let destination = id_dir.join(&manifest.version);
+        // The shared installer grants common permissions. Keep its grants isolated
+        // while it prepares and freezes the package on the destination filesystem.
+        let stage = tempfile::tempdir_in(&paths.plugins)?;
+        let staging = Paths::from_roots(stage.path(), stage.path());
+        let id = manifest.id.clone();
+        let package = self.package.install(&staging, By::App, &[])?;
+        let mut published = false;
+        let result = broker::installed(&staging.plugins, &id).and_then(|(_, manifest)| {
+            Grants::update(&paths.grants(), |grants| {
+                let now = Utc::now();
+                grants.revoke(&id, None);
+                grants.renew(&manifest, now)?;
+                for permission in self.permissions.iter().filter(|row| row.granted) {
+                    grants.grant(&manifest, &permission.name, By::App, now)?;
+                }
+                // Moving a directory to a different parent requires write access
+                // to its root. Its contents stay read-only throughout the move.
+                install::set_readonly(&package, false).context("Preparing plugin for publish")?;
+                fs::rename(&package, &destination).context("Publishing plugin")?;
+                published = true;
+                install::set_readonly(&destination, true).context("Freezing installed plugin")?;
+                Ok(())
+            })
+        });
+        if result.is_err() {
+            if published {
+                install::set_readonly(&destination, false).context("Preparing plugin rollback")?;
+                fs::rename(&destination, &package).context("Rolling back plugin install")?;
+            }
+            install::remove(&staging, &id).context("Cleaning up plugin install")?;
+        }
+        result
+    }
+}
+
+pub fn require_person() -> Result<()> {
+    ensure!(
+        std::env::var_os("ROOMIA_ROLE").is_none(),
+        "Changing plugin grants requires a person outside a Roomia call"
+    );
+    Ok(())
+}
+
 pub fn read_rows(paths: &Paths, now: DateTime<Utc>) -> Result<Vec<PluginRow>> {
     let installed = install::list(paths).context("Reading installed plugins")?;
     let grants = Grants::read(&paths.grants()).context("Reading plugin grants")?;
@@ -33,35 +137,33 @@ pub fn read_rows(paths: &Paths, now: DateTime<Utc>) -> Result<Vec<PluginRow>> {
 fn rows(installed: Vec<Manifest>, grants: &Grants, now: DateTime<Utc>) -> Vec<PluginRow> {
     installed
         .into_iter()
-        .map(|manifest| {
-            // `declared` only accepts available permissions. The manifest also lists the
-            // declarations meant for a later step, which still need a row.
-            let permissions = manifest
-                .permissions
-                .dangerous
-                .iter()
-                .map(|name| (name, true))
-                .chain(manifest.permissions.common.iter().map(|name| (name, false)))
-                .map(|(name, dangerous)| PermissionRow {
-                    name: name.clone(),
-                    dangerous,
-                    granted: grants.is_granted(&manifest, name, now),
-                    unavailable: (!grants::declared(&manifest, name)).then_some(
-                        match name.as_str() {
-                            "notes" | "jobs" | "files" => "Unavailable pending review",
-                            "data" => "Available from step 1",
-                            "surface" => "Available from step 2",
-                            "ui.tab" | "ui.command" | "ui.status" => "Available from step 3",
-                            _ => "Unavailable in this version",
-                        },
-                    ),
-                })
-                .collect();
-            PluginRow {
-                lease_expired: grants.lease_expired(&manifest, now),
-                manifest: Arc::new(manifest),
-                permissions,
-            }
+        .map(|manifest| PluginRow {
+            permissions: permission_rows(&manifest, |name| grants.is_granted(&manifest, name, now)),
+            lease_expired: grants.lease_expired(&manifest, now),
+            manifest: Arc::new(manifest),
+        })
+        .collect()
+}
+
+fn permission_rows(manifest: &Manifest, granted: impl Fn(&str) -> bool) -> Vec<PermissionRow> {
+    // Keep rows for declared permissions that the broker does not support yet.
+    manifest
+        .permissions
+        .dangerous
+        .iter()
+        .map(|name| (name, true))
+        .chain(manifest.permissions.common.iter().map(|name| (name, false)))
+        .map(|(name, dangerous)| PermissionRow {
+            name: name.clone(),
+            dangerous,
+            granted: granted(name),
+            unavailable: (!grants::declared(manifest, name)).then_some(match name.as_str() {
+                "notes" | "jobs" | "files" => "Unavailable pending review",
+                "data" => "Available from step 1",
+                "surface" => "Available from step 2",
+                "ui.tab" | "ui.command" | "ui.status" => "Available from step 3",
+                _ => "Unavailable in this version",
+            }),
         })
         .collect()
 }
@@ -115,8 +217,6 @@ fn change_permission(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
 
     const MANIFEST: &str = r#"
@@ -153,6 +253,74 @@ folders = ["docs"]
         fs::write(folder.join("manifest.toml"), MANIFEST).unwrap();
         fs::write(folder.join("plugin.wasm"), b"").unwrap();
         (root, paths)
+    }
+
+    fn review_source() -> tempfile::TempDir {
+        let source = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("manifest.toml"), MANIFEST).unwrap();
+        fs::write(source.path().join("plugin.wasm"), b"").unwrap();
+        fs::write(
+            source.path().join(".roomia-pin.toml"),
+            concat!(
+                "commit = '1234567890123456789012345678901234567890'\n",
+                "module_sha256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'\n",
+            ),
+        )
+        .unwrap();
+        source
+    }
+
+    #[test]
+    fn review_rows_put_dangerous_permissions_first_with_switches_off() {
+        let source = review_source();
+        let review = InstallReview::new(Package::open(source.path().as_os_str()).unwrap());
+        let switches = review
+            .permissions
+            .iter()
+            .map(|row| (row.name.as_str(), row.dangerous, row.granted))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            switches,
+            [
+                ("net", true, false),
+                ("notes", true, false),
+                ("settings", false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn review_install_writes_only_enabled_grants() {
+        let source = review_source();
+        for enabled in [None, Some("net"), Some("settings")] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = Paths::from_roots(&root.path().join("data"), &root.path().join("config"));
+            let mut review = InstallReview::new(Package::open(source.path().as_os_str()).unwrap());
+            for row in &mut review.permissions {
+                row.granted = enabled == Some(row.name.as_str());
+            }
+            review.install(&paths).unwrap();
+            let installed = paths.plugins.join("test-plugin/1.0.0");
+            for path in [installed.clone(), installed.join("plugin.wasm")] {
+                assert!(fs::metadata(path).unwrap().permissions().readonly());
+            }
+            let rows = read_rows(&paths, Utc::now()).unwrap();
+            assert_eq!(rows[0].manifest.id, "test-plugin");
+            let granted = rows[0]
+                .permissions
+                .iter()
+                .filter(|row| row.granted)
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(granted.as_slice(), enabled.as_slice());
+            let grants = fs::read_to_string(paths.grants()).unwrap();
+            assert_eq!(
+                grants.matches("by = \"app\"").count(),
+                enabled.as_slice().len()
+            );
+            assert_eq!(grants.matches("by = ").count(), enabled.as_slice().len());
+            install::remove(&paths, "test-plugin").unwrap();
+        }
     }
 
     #[test]
