@@ -4,7 +4,8 @@
 //! One page is one file. General lists `roomia_core::settings::FIELDS` (settings.json); Appearance
 //! lists [`APPEARANCE`] (the theme file); Performance lists [`PERFORMANCE`] (hardware.toml); Room
 //! lists `roomia_core::profile::fields` for the selected room's room.toml, compared with the
-//! room's profile ([`RoomPage`]). Misc has one sub-tab per file.
+//! room's profile ([`RoomPage`]). Misc has one sub-tab per file. About has no file: the build and the
+//! update check (`super::updates`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,15 +49,18 @@ pub enum Page {
     Appearance,
     Performance,
     Misc,
+    /// The build and the update check; no file.
+    About,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [
+    pub const ALL: [Page; 6] = [
         Page::General,
         Page::Room,
         Page::Appearance,
         Page::Performance,
         Page::Misc,
+        Page::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -66,6 +70,7 @@ impl Page {
             Page::Appearance => "Appearance",
             Page::Performance => "Performance",
             Page::Misc => "Misc",
+            Page::About => "About",
         }
     }
 }
@@ -496,7 +501,7 @@ pub fn find_row(page: Page, key: &str) -> Option<Row> {
         Page::Appearance => APPEARANCE.iter().copied().find(|row| row.key == key),
         Page::Performance => PERFORMANCE.iter().copied().find(|row| row.key == key),
         Page::Room => fields::room_field(key).map(room_row),
-        Page::Misc => None,
+        Page::Misc | Page::About => None,
     }
 }
 

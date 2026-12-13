@@ -1,0 +1,276 @@
+//! The Settings About page's update check, with no GPUI types: the build's facts (embedded by
+//! `build.rs`), the newest release on GitHub, and how the two compare.
+//!
+//! The request goes through the system `curl` (no shell): it sends no cookie, no token and no
+//! room or user data, only the User-Agent `roomia-app`. [`check`] takes the fetch as an argument
+//! so tests feed it fixed JSON text.
+
+use std::process::Command;
+
+use chrono::{DateTime, FixedOffset};
+use serde::Deserialize;
+
+/// Newest release first; pre-releases are included.
+pub const RELEASES_URL: &str =
+    "https://api.github.com/repos/MatMoreiraG/roomia/releases?per_page=1";
+/// What `build.rs` writes when git or the tags are missing.
+pub const UNKNOWN: &str = "unknown";
+const TIMEOUT_SECS: u32 = 10;
+
+/// What this binary was built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Build {
+    pub version: &'static str,
+    /// The nearest git tag.
+    pub tag: &'static str,
+    pub commit: &'static str,
+    /// The commit date, RFC 3339.
+    pub date: &'static str,
+}
+
+pub const BUILD: Build = Build {
+    version: env!("CARGO_PKG_VERSION"),
+    tag: env!("ROOMIA_GIT_TAG"),
+    commit: env!("ROOMIA_GIT_COMMIT"),
+    date: env!("ROOMIA_GIT_DATE"),
+};
+
+impl Build {
+    /// The About page's build line.
+    pub fn line(&self) -> String {
+        format!(
+            "Version {}, tag {}, commit {}, {}",
+            self.version, self.tag, self.commit, self.date
+        )
+    }
+}
+
+/// The newest published release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub published: DateTime<FixedOffset>,
+}
+
+/// What a check found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    UpToDate,
+    Newer(String),
+    NoReleases,
+    Failed(String),
+}
+
+impl Outcome {
+    /// The About page's result line.
+    pub fn text(&self) -> String {
+        match self {
+            Outcome::UpToDate => "Already up to date".into(),
+            Outcome::Newer(tag) => format!("New build available: {tag}"),
+            Outcome::NoReleases => "No releases published yet".into(),
+            Outcome::Failed(reason) => format!("Could not check: {reason}"),
+        }
+    }
+}
+
+/// Gets the text at a URL.
+pub trait Fetch {
+    fn get(&self, url: &str) -> Result<String, String>;
+}
+
+/// The system curl: `-q` skips any `.curlrc`, so no cookie or credential from it is sent.
+pub struct Curl;
+
+impl Fetch for Curl {
+    fn get(&self, url: &str) -> Result<String, String> {
+        let output = Command::new("curl")
+            .args([
+                "-q",
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--location",
+                "--proto",
+                "=https",
+                "--max-time",
+                &TIMEOUT_SECS.to_string(),
+                "--user-agent",
+                "roomia-app",
+                "--header",
+                "Accept: application/vnd.github+json",
+                url,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("cannot run curl: {error}"))?;
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            let message = message.trim().trim_start_matches("curl: ");
+            return Err(if message.is_empty() {
+                format!("curl exited with {}", output.status)
+            } else {
+                message.to_owned()
+            });
+        }
+        String::from_utf8(output.stdout).map_err(|_| "the reply is not UTF-8".into())
+    }
+}
+
+/// Fetches the newest release and compares it with `build`. Blocking: run it off the UI thread.
+pub fn check(fetch: &impl Fetch, build: &Build) -> Outcome {
+    match fetch.get(RELEASES_URL).and_then(|text| parse(&text)) {
+        Ok(None) => Outcome::NoReleases,
+        Ok(Some(release)) => compare(&release, build),
+        Err(reason) => Outcome::Failed(reason),
+    }
+}
+
+#[derive(Deserialize)]
+struct RawRelease {
+    tag_name: Option<String>,
+    published_at: Option<String>,
+}
+
+/// The newest release in the releases list, or `None` when the list is empty.
+pub fn parse(text: &str) -> Result<Option<Release>, String> {
+    let list: Vec<RawRelease> =
+        serde_json::from_str(text).map_err(|error| format!("unexpected reply ({error})"))?;
+    let Some(raw) = list.into_iter().next() else {
+        return Ok(None);
+    };
+    let tag = raw
+        .tag_name
+        .filter(|tag| !tag.is_empty())
+        .ok_or("the release has no tag_name")?;
+    let published = raw.published_at.ok_or("the release has no published_at")?;
+    let published = DateTime::parse_from_rfc3339(&published)
+        .map_err(|error| format!("bad published_at ({error})"))?;
+    Ok(Some(Release { tag, published }))
+}
+
+/// Up to date when the release is the build's tag, or was published before the build's commit.
+pub fn compare(release: &Release, build: &Build) -> Outcome {
+    if build.tag != UNKNOWN && release.tag == build.tag {
+        return Outcome::UpToDate;
+    }
+    match DateTime::parse_from_rfc3339(build.date) {
+        Ok(built) if release.published < built => Outcome::UpToDate,
+        _ => Outcome::Newer(release.tag.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUILT: Build = Build {
+        version: "3.10.0",
+        tag: "v3.10.0",
+        commit: "abc1234",
+        date: "2026-12-10T12:00:00+01:00",
+    };
+
+    struct Fixed(Result<String, String>);
+
+    impl Fetch for Fixed {
+        fn get(&self, url: &str) -> Result<String, String> {
+            assert_eq!(url, RELEASES_URL);
+            self.0.clone()
+        }
+    }
+
+    fn reply(tag: &str, published: &str) -> String {
+        format!(r#"[{{"tag_name":"{tag}","published_at":"{published}","name":"x","draft":false}}]"#)
+    }
+
+    fn run(text: &str, build: &Build) -> Outcome {
+        check(&Fixed(Ok(text.to_owned())), build)
+    }
+
+    #[test]
+    fn the_build_tag_is_up_to_date() {
+        let text = reply("v3.10.0", "2026-12-11T00:00:00Z");
+        assert_eq!(run(&text, &BUILT), Outcome::UpToDate);
+    }
+
+    #[test]
+    fn a_release_older_than_the_commit_is_up_to_date() {
+        let text = reply("v3.9.0", "2026-12-10T10:59:59Z");
+        assert_eq!(run(&text, &BUILT), Outcome::UpToDate);
+    }
+
+    #[test]
+    fn a_later_release_is_newer() {
+        let text = reply("v3.11.0", "2026-12-10T11:00:01Z");
+        assert_eq!(run(&text, &BUILT), Outcome::Newer("v3.11.0".into()));
+        assert_eq!(
+            Outcome::Newer("v3.11.0".into()).text(),
+            "New build available: v3.11.0"
+        );
+    }
+
+    #[test]
+    fn an_empty_list_has_no_releases() {
+        assert_eq!(run("[]", &BUILT), Outcome::NoReleases);
+        assert_eq!(Outcome::NoReleases.text(), "No releases published yet");
+    }
+
+    #[test]
+    fn bad_json_and_a_failed_fetch_cannot_check() {
+        assert!(matches!(run("{not json", &BUILT), Outcome::Failed(_)));
+        // GitHub's error body (rate limit) is an object, not a list.
+        assert!(matches!(
+            run(r#"{"message":"API rate limit exceeded"}"#, &BUILT),
+            Outcome::Failed(_)
+        ));
+        let failed = check(&Fixed(Err("timed out".into())), &BUILT);
+        assert_eq!(failed, Outcome::Failed("timed out".into()));
+        assert_eq!(failed.text(), "Could not check: timed out");
+    }
+
+    #[test]
+    fn missing_fields_cannot_check() {
+        let no_tag = r#"[{"published_at":"2026-12-11T00:00:00Z"}]"#;
+        assert_eq!(
+            run(no_tag, &BUILT),
+            Outcome::Failed("the release has no tag_name".into())
+        );
+        let no_date = r#"[{"tag_name":"v3.11.0"}]"#;
+        assert_eq!(
+            run(no_date, &BUILT),
+            Outcome::Failed("the release has no published_at".into())
+        );
+        let bad_date = reply("v3.11.0", "yesterday");
+        assert!(matches!(run(&bad_date, &BUILT), Outcome::Failed(_)));
+    }
+
+    #[test]
+    fn a_build_with_an_unknown_tag_compares_by_date_only() {
+        let untagged = Build {
+            tag: UNKNOWN,
+            ..BUILT
+        };
+        let unknown_release = reply(UNKNOWN, "2026-12-11T00:00:00Z");
+        assert_eq!(
+            run(&unknown_release, &untagged),
+            Outcome::Newer(UNKNOWN.into())
+        );
+        let older = reply("v3.9.0", "2026-12-01T00:00:00Z");
+        assert_eq!(run(&older, &untagged), Outcome::UpToDate);
+        // Neither tag nor date known: a release is reported, never hidden.
+        let blind = Build {
+            tag: UNKNOWN,
+            date: UNKNOWN,
+            ..BUILT
+        };
+        assert_eq!(run(&older, &blind), Outcome::Newer("v3.9.0".into()));
+    }
+
+    #[test]
+    fn the_build_line_names_every_fact() {
+        assert_eq!(
+            BUILT.line(),
+            "Version 3.10.0, tag v3.10.0, commit abc1234, 2026-12-10T12:00:00+01:00"
+        );
+    }
+}
