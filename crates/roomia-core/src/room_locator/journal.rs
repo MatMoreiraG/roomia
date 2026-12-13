@@ -75,6 +75,8 @@ struct Journal {
     worktrees: Option<worktree_rename::Repair>,
     #[serde(default)]
     shared: Option<SharedRepair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    participant: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -698,8 +700,27 @@ fn check_workspace_marker(base: &Path, marker: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Additional CLI-owned state that follows the workspace rename under its transaction gate.
+/// Each mutation must accept a replay using the same snapshot.
+#[doc(hidden)]
+pub trait RenameParticipant {
+    fn prepare(&self, locations: &[&RoomLocation]) -> Result<Option<serde_json::Value>>;
+    fn clear(&self, snapshot: &serde_json::Value) -> Result<()>;
+    fn restore(&self, snapshot: &serde_json::Value) -> Result<()>;
+    fn finish(&self, snapshot: &serde_json::Value) -> Result<()>;
+}
+
 #[doc(hidden)]
 pub fn rename(room: &Room, name: &str) -> Result<RenameOutcome> {
+    rename_with(room, name, None)
+}
+
+#[doc(hidden)]
+pub fn rename_with(
+    room: &Room,
+    name: &str,
+    participant: Option<&dyn RenameParticipant>,
+) -> Result<RenameOutcome> {
     room.verify_directory()?;
     let id = room.id()?.context("room must be enrolled before rename")?;
     start(
@@ -708,6 +729,7 @@ pub fn rename(room: &Room, name: &str) -> Result<RenameOutcome> {
         room.path(),
         name,
         |_| {},
+        participant,
     )
 }
 
@@ -717,6 +739,7 @@ fn start(
     room: &Path,
     name: &str,
     mut checkpoint: impl FnMut(Checkpoint),
+    participant: Option<&dyn RenameParticipant>,
 ) -> Result<RenameOutcome> {
     let mut parts = Path::new(name).components();
     ensure!(
@@ -764,6 +787,7 @@ fn start(
         parent: parent_id,
         transfer_trust: Some(false),
         worktrees: None,
+        participant: None,
         shared: Some(SharedRepair {
             workspace_key,
             room_key,
@@ -825,6 +849,10 @@ fn start(
         .get_mut(&journal.before.id)
         .expect("prepared primary room")
         .append_files(merge_edits);
+    if let Some(participant) = participant {
+        let locations: Vec<_> = members.iter().map(|member| &member.location).collect();
+        journal.participant = participant.prepare(&locations)?;
+    }
     journal.worktrees = repairs.remove(&journal.before.id);
     for peer in &mut journal.shared.as_mut().expect("shared rename").peers {
         peer.worktrees = repairs.remove(&peer.before.id).expect("prepared peer");
@@ -850,23 +878,56 @@ fn start(
     sync_parent(&probe)?;
     let path = store.journal(&journal.operation);
     ensure!(!occupied(&path)?, "rename operation ID is already in use");
-    write_synced(&path, &serde_json::to_vec(&journal)?)?;
+    write_journal(&path, &journal)?;
     checkpoint(Checkpoint::Intent);
-    replay(store, &mut journal, &parent, &location, checkpoint)
+    replay(
+        store,
+        &mut journal,
+        &parent,
+        &location,
+        checkpoint,
+        participant,
+    )
 }
 
 #[doc(hidden)]
 pub fn recover_rename(operation: &str) -> Result<RenameOutcome> {
-    recover(&Store::new(registry::identity_directory()?)?, operation)
+    recover_rename_with(operation, None)
 }
 
-fn recover(store: &Store, operation: &str) -> Result<RenameOutcome> {
+#[doc(hidden)]
+pub fn recover_rename_with(
+    operation: &str,
+    participant: Option<&dyn RenameParticipant>,
+) -> Result<RenameOutcome> {
+    recover(
+        &Store::new(registry::identity_directory()?)?,
+        operation,
+        participant,
+    )
+}
+
+fn recover(
+    store: &Store,
+    operation: &str,
+    participant: Option<&dyn RenameParticipant>,
+) -> Result<RenameOutcome> {
     let _transaction = store.lock()?;
     let mut journal = read_journal(store, operation)?;
     let location = journal.location()?;
+    ensure!(
+        journal.participant.is_none() || participant.is_some(),
+        "rename {operation} requires `roomia rooms recover-rename {operation}`"
+    );
     if journal.phase == Phase::Committed {
         let _trust = trust::try_lock_updates(&store.root)?;
-        store.clear_markers(&journal, &location)?;
+        if journal.participant.is_some() {
+            ensure!(
+                matches_workspace(&location.workspace, &journal)?,
+                "workspace target identity changed"
+            );
+        }
+        finish(store, &mut journal, &location, participant)?;
         return Ok(journal.outcome(location.workspace));
     }
     let parent_path = location
@@ -890,7 +951,7 @@ fn recover(store: &Store, operation: &str) -> Result<RenameOutcome> {
     let _rooms = guard_members(&members, before_move)?;
     let _registry = store.registry_locks()?;
     let _trust = trust::try_lock_updates(&store.root)?;
-    replay(store, &mut journal, &parent, &location, |_| {})
+    replay(store, &mut journal, &parent, &location, |_| {}, participant)
 }
 
 fn read_journal(store: &Store, operation: &str) -> Result<Journal> {
@@ -938,13 +999,62 @@ fn replay(
     parent: &File,
     location: &RoomLocation,
     mut checkpoint: impl FnMut(Checkpoint),
+    participant: Option<&dyn RenameParticipant>,
 ) -> Result<RenameOutcome> {
-    replay_steps(store, journal, parent, location, &mut checkpoint)
+    let mut cleared = false;
+    let mut clear = |snapshot: &serde_json::Value| {
+        let participant = participant.context("rename participant is missing")?;
+        // The snapshot must also cover a failure partway through clear.
+        cleared = true;
+        participant.clear(snapshot)
+    };
+    let result = replay_steps(
+        store,
+        journal,
+        parent,
+        location,
+        &mut checkpoint,
+        &mut clear,
+    );
+    let result = match result {
+        Err(error)
+            if cleared
+                && matches_workspace(&location.recorded_workspace, journal).unwrap_or(false)
+                && !matches_workspace(&location.workspace, journal).unwrap_or(true) =>
+        {
+            let (participant, snapshot) = participant.zip(journal.participant.as_ref()).unwrap();
+            match participant.restore(snapshot) {
+                Ok(()) => Err(error),
+                Err(restore) => {
+                    Err(error.context(format!("restoring rename snapshot failed: {restore:#}")))
+                }
+            }
+        }
+        result => result,
+    };
+    result.and_then(|()| finish(store, journal, location, participant))
         .with_context(|| format!(
             "rename {} is pending; run `roomia rooms recover-rename {}` after resolving the reported error",
             journal.operation, journal.operation
         ))?;
     Ok(journal.outcome(location.workspace.clone()))
+}
+
+fn finish(
+    store: &Store,
+    journal: &mut Journal,
+    location: &RoomLocation,
+    participant: Option<&dyn RenameParticipant>,
+) -> Result<()> {
+    if let Some((participant, snapshot)) = participant.zip(journal.participant.as_ref()) {
+        participant.finish(snapshot).with_context(|| format!(
+            "rename {} committed with provider state pending; run `roomia rooms recover-rename {}`",
+            journal.operation, journal.operation
+        ))?;
+        journal.participant = None;
+        write_journal(&store.journal(&journal.operation), journal)?;
+    }
+    store.clear_markers(journal, location)
 }
 
 fn replay_steps(
@@ -953,6 +1063,7 @@ fn replay_steps(
     parent: &File,
     location: &RoomLocation,
     checkpoint: &mut impl FnMut(Checkpoint),
+    clear: &mut impl FnMut(&serde_json::Value) -> Result<()>,
 ) -> Result<()> {
     let journal_path = store.journal(&journal.operation);
     if journal.phase == Phase::Prepared {
@@ -973,7 +1084,7 @@ fn replay_steps(
         }
         store.prepare_markers(journal, location)?;
         journal.phase = Phase::Ready;
-        write_synced(&journal_path, &serde_json::to_vec(journal)?)?;
+        write_journal(&journal_path, journal)?;
         checkpoint(Checkpoint::Marked);
     }
     store.verify_markers(journal, location)?;
@@ -1024,6 +1135,9 @@ fn replay_steps(
                 )?;
             }
             checkpoint(Checkpoint::TrustRevoked);
+            if let Some(snapshot) = &journal.participant {
+                clear(snapshot)?;
+            }
             let old = location
                 .recorded_workspace
                 .file_name()
@@ -1043,7 +1157,7 @@ fn replay_steps(
             "workspace target identity changed"
         );
         journal.phase = Phase::Moved;
-        write_synced(&journal_path, &serde_json::to_vec(journal)?)?;
+        write_journal(&journal_path, journal)?;
         checkpoint(Checkpoint::Moved);
     }
 
@@ -1145,9 +1259,9 @@ fn replay_steps(
     }
     checkpoint(Checkpoint::Published);
     journal.phase = Phase::Committed;
-    write_synced(&journal_path, &serde_json::to_vec(journal)?)?;
+    write_journal(&journal_path, journal)?;
     checkpoint(Checkpoint::Committed);
-    store.clear_markers(journal, location)
+    Ok(())
 }
 
 fn verify_members(
@@ -1497,6 +1611,16 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+fn write_journal(path: &Path, journal: &Journal) -> Result<()> {
+    // Provider snapshots can contain private project settings and MCP environment values.
+    let parent = path.parent().context("rename journal has no parent")?;
+    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(staged.as_file(), journal)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    sync_parent(path)
+}
+
 fn write_synced(path: &Path, data: &[u8]) -> Result<()> {
     room::atomic_write(path, data)?;
     sync_parent(path)
@@ -1581,14 +1705,21 @@ mod tests {
         }
         let id = room.id()?.context("fixture has no ID")?;
         let store = Store::new(identities)?;
-        start(&store, &id, room.path(), "new", |checkpoint| {
-            if format!("{checkpoint:?}") == action {
-                fs::write(root.join("ready"), "").unwrap();
-                loop {
-                    thread::park();
+        start(
+            &store,
+            &id,
+            room.path(),
+            "new",
+            |checkpoint| {
+                if format!("{checkpoint:?}") == action {
+                    fs::write(root.join("ready"), "").unwrap();
+                    loop {
+                        thread::park();
+                    }
                 }
-            }
-        })?;
+            },
+            None,
+        )?;
         bail!("rename finished without reaching {action}")
     }
 
@@ -1763,7 +1894,7 @@ mod tests {
             while_held.try_lock(),
             Err(TryLockError::WouldBlock)
         ));
-        let error = start(&store, &id, room.path(), "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, room.path(), "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("chair 1 in the shared checkout"));
         drop(second);
         assert!(matches!(
@@ -1777,7 +1908,7 @@ mod tests {
         drop(first);
 
         let writer = Workspace::lock(&peer, Access::Exclusive)?;
-        let error = start(&store, &id, room.path(), "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, room.path(), "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("chair 1 in the shared checkout"));
         assert!(matches!(
             while_held.try_lock_shared(),
@@ -1804,7 +1935,7 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         trust::set(&old, true)?;
 
-        let new = start(&store, &id, room.path(), "new", |_| {})?.workspace;
+        let new = start(&store, &id, room.path(), "new", |_| {}, None)?.workspace;
         let moved = Room::open(new.join(".roomia"))?;
         let moved_peer = Room::open(peer.path())?;
         let locations =
@@ -1932,7 +2063,7 @@ mod tests {
             slots.get_mut(&old).context("missing retired slot")?.retired = false;
             let conflicting = serde_json::to_vec(&slots)?;
             fs::write(&path, &conflicting)?;
-            let error = recover(&store, &operation).unwrap_err();
+            let error = recover(&store, &operation, None).unwrap_err();
             assert!(format!("{error:#}").contains("workspace binding changed after rename intent"));
             assert_eq!(fs::read(&path)?, conflicting);
             fs::write(&path, expected)?;
@@ -1942,14 +2073,14 @@ mod tests {
             let expected = fs::read(&path)?;
             let conflicting = serde_json::to_vec(&[&old, &new])?;
             fs::write(&path, &conflicting)?;
-            let error = recover(&store, &operation).unwrap_err();
+            let error = recover(&store, &operation, None).unwrap_err();
             assert!(format!("{error:#}").contains("workspace trust changed after rename intent"));
             assert_eq!(fs::read(&path)?, conflicting);
             fs::write(&path, expected)?;
         }
-        let expected = recover(&store, &operation)?.workspace;
+        let expected = recover(&store, &operation, None)?.workspace;
         assert_eq!(expected, new);
-        assert_eq!(recover(&store, &operation)?.workspace, new);
+        assert_eq!(recover(&store, &operation, None)?.workspace, new);
         for id in [&id, &peer_id] {
             assert_eq!(
                 locate_in(&store.identities, id, Candidates::default())?.workspace,
@@ -2036,7 +2167,7 @@ mod tests {
         assert_eq!(fs::read(&last_record)?, last_before);
         let operation = operation(&store)?;
         fs::write(&last_record, "changed after intent")?;
-        let error = recover(&store, &operation).unwrap_err();
+        let error = recover(&store, &operation, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename repair preimage changed"));
         assert_eq!(fs::read_to_string(&last_record)?, "changed after intent");
         fs::write(&last_record, last_before)?;
@@ -2258,7 +2389,7 @@ mod tests {
 
         kill_at(root.path(), Checkpoint::Moved)?;
         assert_eq!(fs::read(&alternates)?, original);
-        assert_eq!(recover(&store, &operation(&store)?)?.workspace, new);
+        assert_eq!(recover(&store, &operation(&store)?, None)?.workspace, new);
         assert_eq!(
             fs::read_to_string(&alternates)?,
             format!("{}\n", new.join(".git/objects").display())
@@ -2604,8 +2735,8 @@ mod tests {
                 let error = check_pending(&store.identities, &id).unwrap_err();
                 assert!(error.to_string().contains(&operation));
             }
-            assert_eq!(recover(&store, &operation)?.workspace, new);
-            assert_eq!(recover(&store, &operation)?.workspace, new);
+            assert_eq!(recover(&store, &operation, None)?.workspace, new);
+            assert_eq!(recover(&store, &operation, None)?.workspace, new);
             assert_eq!(read_journal(&store, &operation)?.phase, Phase::Committed);
             check_pending(&store.identities, &id)?;
             let found = locate_in(&store.identities, &id, Candidates::default())?;
@@ -2643,19 +2774,26 @@ mod tests {
             let (store, id) = fixture(root.path())?;
             let old = root.path().join("old");
             let new = root.path().join("new");
-            let result = start(&store, &id, &old.join(".roomia"), "new", |checkpoint| {
-                if checkpoint == Checkpoint::Marked {
-                    if dangling {
-                        symlink("absent", &new).unwrap();
-                    } else {
-                        fs::create_dir(&new).unwrap();
+            let result = start(
+                &store,
+                &id,
+                &old.join(".roomia"),
+                "new",
+                |checkpoint| {
+                    if checkpoint == Checkpoint::Marked {
+                        if dangling {
+                            symlink("absent", &new).unwrap();
+                        } else {
+                            fs::create_dir(&new).unwrap();
+                        }
                     }
-                }
-            });
+                },
+                None,
+            );
             let error = result.unwrap_err();
             assert!(format!("{error:#}").contains("atomic workspace rename failed"));
             let operation = operation(&store)?;
-            assert!(recover(&store, &operation).is_err());
+            assert!(recover(&store, &operation, None).is_err());
             assert!(old.join("project.txt").is_file());
             if dangling {
                 assert_eq!(fs::read_link(&new)?, Path::new("absent"));
@@ -2664,7 +2802,7 @@ mod tests {
                 assert!(fs::read_dir(&new)?.next().is_none());
                 fs::remove_dir(&new)?;
             }
-            assert_eq!(recover(&store, &operation)?.workspace, new);
+            assert_eq!(recover(&store, &operation, None)?.workspace, new);
         }
         Ok(())
     }
@@ -2683,17 +2821,17 @@ mod tests {
         fs::write(&path, "{}")?;
         let error = check_pending(&store.identities, &id).unwrap_err();
         assert!(format!("{error:#}").contains("invalid rename journal"));
-        assert!(recover(&store, &operation).is_err());
+        assert!(recover(&store, &operation, None).is_err());
         fs::write(&path, bytes)?;
         let journal = read_journal(&store, &operation)?;
         let room_marker = &store.markers(&journal.before)[0];
         fs::remove_file(room_marker)?;
         assert!(check_pending(&store.identities, &id).is_err());
-        let error = recover(&store, &operation).unwrap_err();
+        let error = recover(&store, &operation, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename marker is missing"));
         fs::write(room_marker, &operation)?;
         assert_eq!(
-            recover(&store, &operation)?.workspace,
+            recover(&store, &operation, None)?.workspace,
             root.path().join("new")
         );
         Ok(())
@@ -2712,7 +2850,7 @@ mod tests {
         let original_key = registry::storage_key(store.registry(), &room)?;
         trust::set(&old, true)?;
 
-        let new = start(&store, &id, room.path(), "new", |_| {})?.workspace;
+        let new = start(&store, &id, room.path(), "new", |_| {}, None)?.workspace;
         let moved = Room::open(new.join(".roomia"))?;
         registry::register_room(moved.path(), now)?;
         assert_eq!(
@@ -2748,7 +2886,7 @@ mod tests {
         let pid = std::process::id();
         // A shared-checkout writer without a holder label: the rename names its process.
         let lease = store.workspace_lease(&binding.workspace_key)?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename lock is busy"));
         assert!(
             format!("{error:#}").contains(&format!("process PID {pid} (")),
@@ -2757,7 +2895,7 @@ mod tests {
         drop(lease);
         let guard = open_directory(&room)?;
         guard.try_lock()?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename room is busy"));
         assert!(
             format!("{error:#}").contains(&format!("PID {pid}")),
@@ -2775,7 +2913,7 @@ mod tests {
                 "jobs": {"job": {"pid": pid, "birth": jobs::process_birth(pid)}},
             }))?,
         )?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename job job is still live"));
         assert!(
             format!("{error:#}").contains(&format!("runner PID {pid}")),
@@ -2787,7 +2925,7 @@ mod tests {
         let runner_path = room.join("jobs/job.run");
         let runner = File::create(&runner_path)?;
         runner.lock()?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("is still live"));
         assert!(
             format!("{error:#}").contains(&format!("legacy runner PID {pid} (")),
@@ -2798,7 +2936,7 @@ mod tests {
 
         let handoff = room.join("jobs/handoff.json");
         fs::write(&handoff, r#"{"status":"handoff","pid":0}"#)?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename job handoff is still live"));
         fs::remove_file(handoff)?;
 
@@ -2806,7 +2944,7 @@ mod tests {
         fs::create_dir(&leaders)?;
         let leader = leaders.join(format!("{}-run.json", &binding.room_key[..32]));
         fs::write(&leader, "{}")?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(
             format!("{error:#}")
                 .contains(&format!("rename requires repair of {}", leader.display()))
@@ -2818,7 +2956,7 @@ mod tests {
             .join("worktrees")
             .join(format!("{}-job", binding.room_key));
         fs::create_dir_all(&worktree)?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(
             format!("{error:#}").contains("retained worktrees require the project's Git directory")
         );
@@ -2830,7 +2968,7 @@ mod tests {
                 serde_json::to_string(&old)?
             ),
         )?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename requires journaled config edits"));
         fs::remove_file(room.join("routing.toml"))?;
         ensure!(
@@ -2840,7 +2978,7 @@ mod tests {
         let peer = root.path().join("side-room");
         let guard = open_directory(&peer)?;
         guard.try_lock()?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(
             format!("{error:#}").contains(&format!("rename room is busy at {}", peer.display()))
         );
@@ -2849,7 +2987,7 @@ mod tests {
         let runner_path = peer.join("jobs/side-job.run");
         let runner = File::create(&runner_path)?;
         runner.lock()?;
-        let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
+        let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("side-job.run"));
         assert!(old.exists());
         assert!(operation(&store).is_err());

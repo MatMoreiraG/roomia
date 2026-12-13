@@ -159,6 +159,7 @@ struct Entry {
 
 impl Entry {
     /// The entry as `claude mcp add-json` takes it.
+    #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
     fn config(&self) -> Option<Value> {
         if let Some(command) = &self.command {
             let env: serde_json::Map<String, Value> = self
@@ -276,7 +277,17 @@ fn parse_entry(text: &str, exe: &str) -> Entry {
     };
     let local = field("Scope").is_some_and(|scope| scope.starts_with("Local"));
     let args = field("Args")
-        .map(|args| args.split_whitespace().collect::<Vec<_>>())
+        .map(|args| {
+            // Claude displays argv joined by spaces. Roomia's channel has fixed arguments,
+            // so its room path can be recovered even when it contains spaces.
+            if let Some(room) = args
+                .strip_prefix("--room ")
+                .and_then(|args| args.strip_suffix(" mcp --claude-channel"))
+            {
+                return vec!["--room", room, "mcp", FLAG];
+            }
+            args.split_whitespace().collect()
+        })
         .unwrap_or_default();
     let command = field("Command").filter(|command| !command.is_empty());
     let roomia = command.is_some_and(|command| {
@@ -321,240 +332,294 @@ fn parse_env(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// What `roomia room rename` keeps for one Claude Code account so the move can be undone: the
-/// local `roomia` entries before the move at both folders, whether ours was at the old one, and
-/// the channel plugin's settings at both folders.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ChannelAccountJournal {
-    pub account: String,
-    pub old_cwd: PathBuf,
-    pub new_cwd: PathBuf,
-    pub prior_old_mcp: Option<Value>,
-    pub prior_new_mcp: Option<Value>,
-    pub had_ours_at_old: bool,
-    pub old_plugin: channel_plugin::PluginSnapshot,
-    pub new_plugin: Option<channel_plugin::PluginSnapshot>,
-}
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod rename {
+    use std::collections::BTreeSet;
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    a == b
-        || matches!(
-            (a.canonicalize(), b.canonicalize()),
-            (Ok(a), Ok(b)) if a == b
-        )
-}
+    use anyhow::{Context, Result};
+    use roomia_core::{
+        leaders,
+        room_locator::{RenameParticipant, RoomLocation},
+    };
 
-fn current_exe_text() -> String {
-    env::current_exe()
-        .map(|exe| exe.display().to_string())
-        .unwrap_or_default()
-}
+    use super::*;
 
-/// The Claude Code leader for `account` running in `cwd`, or `None` for another program.
-fn claude_base(account: &str, cwd: &Path) -> Result<Option<Command>, String> {
-    let lead = crate::lead::resolve(account).map_err(|error| format!("{account}: {error:#}"))?;
-    Ok((lead.service == "claude").then(|| crate::lead::base_command(&lead, cwd)))
-}
+    const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 
-fn add_json(base: &Command, config: &Value) -> Result<(), String> {
-    claude_mcp(
-        base,
-        &[
-            "add-json",
-            "--scope",
-            "local",
-            "roomia",
-            &config.to_string(),
-        ],
-    )
-}
-
-fn remove_ours(base: &Command) -> Result<(), String> {
-    match entry_with(base, &current_exe_text())? {
-        Some(Entry {
-            local: true,
-            ours: true,
-            ..
-        }) => remove(base),
-        _ => Ok(()),
+    /// Only the local entry owned by this room and its plugin project state are journaled.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct ChannelAccountJournal {
+        account: String,
+        old_cwd: PathBuf,
+        new_cwd: PathBuf,
+        new_room: PathBuf,
+        old_config_dir: Option<PathBuf>,
+        new_config_dir: Option<PathBuf>,
+        new_registry: PathBuf,
+        prior_old_mcp: Option<Value>,
+        old_plugin: channel_plugin::PluginSnapshot,
     }
-}
 
-/// `config` with `--room` naming `room`, and `exe` as its command when it has none.
-fn repoint(config: &Value, room: &Path, exe: &Path) -> Value {
-    let mut config = config.clone();
-    if let Some(args) = config["args"].as_array_mut()
-        && let Some(at) = args.iter().position(|arg| arg.as_str() == Some("--room"))
-        && at + 1 < args.len()
-    {
-        args[at + 1] = json!(room.display().to_string());
-    }
-    if config.get("command").is_none() {
-        config["command"] = json!(exe.display().to_string());
-    }
-    config
-}
+    pub(crate) struct ClaudeChannelRename;
 
-/// Step 2 of a managed rename, before anything changes and while `old_cwd` exists: record, for
-/// each Claude Code account, the local `roomia` entry at `old_cwd`, whether it is ours for
-/// `old_room`, and the channel plugin's settings there. Changes nothing.
-pub(crate) fn pre_move_channel(
-    accounts: &[String],
-    old_room: &Path,
-    old_cwd: &Path,
-    _home: &Path,
-) -> Result<Vec<ChannelAccountJournal>, String> {
-    let exe = current_exe_text();
-    let mut journals = Vec::new();
-    for account in accounts {
-        let Some(base) = claude_base(account, old_cwd)? else {
-            continue;
-        };
-        let found = entry_with(&base, &exe)?.filter(|entry| entry.local);
-        let had_ours_at_old = found.as_ref().is_some_and(|entry| {
-            entry.ours
-                && entry
-                    .room_arg
-                    .as_deref()
-                    .is_some_and(|room| same_path(Path::new(room), old_room))
-        });
-        journals.push(ChannelAccountJournal {
-            account: account.clone(),
-            old_cwd: old_cwd.to_owned(),
-            new_cwd: old_cwd.to_owned(),
-            prior_old_mcp: found.as_ref().and_then(Entry::config),
-            prior_new_mcp: None,
-            had_ours_at_old,
-            old_plugin: channel_plugin::snapshot(&base)?,
-            new_plugin: None,
-        });
-    }
-    Ok(journals)
-}
-
-/// Step 3 of a managed rename, before the folders move: remove our local `roomia` entry for the
-/// old room and the plugin's enablement at `old_cwd`. Other MCP servers and settings stay.
-pub(crate) fn clear_old_channel(journals: &[ChannelAccountJournal]) -> Result<(), String> {
-    for journal in journals {
-        let Some(base) = claude_base(&journal.account, &journal.old_cwd)? else {
-            continue;
-        };
-        if journal.had_ours_at_old {
-            remove_ours(&base)?;
-        }
-        channel_plugin::clear_for_move(&base)?;
-    }
-    Ok(())
-}
-
-/// Step 5 of a managed rename, once `new_cwd` exists: record what is at `new_cwd`, register our
-/// entry there again with `--room new_room`, and enable the plugin again where it was enabled.
-pub(crate) fn post_move_channel(
-    journals: &mut [ChannelAccountJournal],
-    new_room: &Path,
-    new_cwd: &Path,
-    exe: &Path,
-    home: &Path,
-) -> Result<(), String> {
-    let exe_text = exe.display().to_string();
-    for journal in journals.iter_mut() {
-        journal.new_cwd = new_cwd.to_owned();
-        let Some(base) = claude_base(&journal.account, new_cwd)? else {
-            continue;
-        };
-        let found = entry_with(&base, &exe_text)?.filter(|entry| entry.local);
-        journal.prior_new_mcp = found.as_ref().and_then(Entry::config);
-        journal.new_plugin = Some(channel_plugin::snapshot(&base)?);
-        if journal.had_ours_at_old
-            && let Some(prior) = &journal.prior_old_mcp
-        {
-            match &found {
-                Some(entry) if !entry.ours => {
-                    return Err(format!(
-                        "{} has a local MCP server named roomia that roomia lead did not \
-                         register; it was left as it is",
-                        new_cwd.display()
-                    ));
-                }
-                Some(_) => remove(&base)?,
-                None => {}
+    impl RenameParticipant for ClaudeChannelRename {
+        fn prepare(&self, locations: &[&RoomLocation]) -> Result<Option<Value>> {
+            let dir = leaders::directory()?;
+            let mut journals = Vec::new();
+            for location in locations {
+                journals.extend(pre_move_channel(&dir, location).map_err(anyhow::Error::msg)?);
             }
-            add_json(&base, &repoint(prior, new_room, exe))?;
+            if journals.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(serde_json::to_value(journals)?))
         }
-        if journal.old_plugin.roomia_enabled {
-            channel_plugin::ensure(&base, home)?;
+
+        fn clear(&self, snapshot: &Value) -> Result<()> {
+            clear_old_channel(&serde_json::from_value::<Vec<_>>(snapshot.clone())?)
+                .map_err(anyhow::Error::msg)
+        }
+
+        fn restore(&self, snapshot: &Value) -> Result<()> {
+            rollback_channel(&serde_json::from_value::<Vec<_>>(snapshot.clone())?)
+                .map_err(anyhow::Error::msg)
+        }
+
+        fn finish(&self, snapshot: &Value) -> Result<()> {
+            post_move_channel(&serde_json::from_value::<Vec<_>>(snapshot.clone())?)
+                .map_err(anyhow::Error::msg)
         }
     }
-    Ok(())
-}
 
-/// Step 6 of a managed rename, after the folders moved back: remove what [`post_move_channel`]
-/// added at the new folder (while it still exists), put the old entries back at the old folder,
-/// and restore the plugin settings. Goes on after a failure and reports every one.
-pub(crate) fn rollback_channel(journals: &[ChannelAccountJournal]) -> Result<(), String> {
-    let mut problems = Vec::new();
-    for journal in journals.iter().rev() {
-        let lead = match crate::lead::resolve(&journal.account) {
-            Ok(lead) if lead.service == "claude" => lead,
-            Ok(_) => continue,
-            Err(error) => {
-                problems.push(format!("{}: {error:#}", journal.account));
-                continue;
-            }
-        };
-        let moved = !same_path(&journal.new_cwd, &journal.old_cwd);
-        if moved && journal.new_cwd.is_dir() {
-            let base = crate::lead::base_command(&lead, &journal.new_cwd);
-            if journal.had_ours_at_old {
-                problems.extend(remove_ours(&base).err());
-                if let Some(prior) = &journal.prior_new_mcp {
-                    problems.extend(add_json(&base, prior).err());
-                }
-            }
-            if let Some(plugin) = &journal.new_plugin {
-                problems.extend(channel_plugin::restore(plugin).err());
-            }
-        } else if moved && journal.had_ours_at_old {
-            problems.push(format!(
-                "the roomia entry registered for {} could not be removed: the folder no longer \
-                 exists",
-                journal.new_cwd.display()
+    fn same_path(a: &Path, b: &Path) -> bool {
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+
+    fn current_exe_text() -> String {
+        env::current_exe()
+            .map(|exe| exe.display().to_string())
+            .unwrap_or_default()
+    }
+
+    fn claude_base(account: &str, cwd: &Path) -> Result<Command, String> {
+        let lead =
+            crate::lead::resolve(account).map_err(|error| format!("{account}: {error:#}"))?;
+        if lead.service != "claude" {
+            return Err(format!(
+                "{account} no longer resolves to a Claude Code account"
             ));
         }
-        let base = crate::lead::base_command(&lead, &journal.old_cwd);
-        if journal.had_ours_at_old
-            && let Some(prior) = &journal.prior_old_mcp
+        Ok(crate::lead::base_command(&lead, cwd))
+    }
+
+    fn add_json(base: &Command, config: &Value) -> Result<(), String> {
+        claude_mcp(
+            base,
+            &[
+                "add-json",
+                "--scope",
+                "local",
+                "roomia",
+                &config.to_string(),
+            ],
+        )
+    }
+
+    fn local_entry(base: &Command, exe: &str) -> Result<Option<Entry>, String> {
+        Ok(entry_with(base, exe)?.filter(|entry| entry.local))
+    }
+
+    fn remove_ours(base: &Command, expected: &Value) -> Result<(), String> {
+        match local_entry(base, &current_exe_text())? {
+            Some(entry) if entry.ours && entry.config().as_ref() == Some(expected) => remove(base),
+            Some(_) => Err(conflict(base)),
+            None => Ok(()),
+        }
+    }
+
+    fn put_channel(base: &Command, config: &Value) -> Result<(), String> {
+        match local_entry(base, &current_exe_text())? {
+            Some(entry) if entry.config().as_ref() == Some(config) => Ok(()),
+            Some(_) => Err(conflict(base)),
+            None => add_json(base, config),
+        }
+    }
+
+    fn conflict(base: &Command) -> String {
+        let cwd = base.get_current_dir().expect("leader folder");
+        format!("local MCP server roomia changed at {}", cwd.display())
+    }
+
+    /// `config` with `--room` naming `room`, and `exe` as its command when it has none.
+    pub(super) fn repoint(config: &Value, room: &Path, exe: &Path) -> Value {
+        let mut config = config.clone();
+        if let Some(args) = config["args"].as_array_mut()
+            && let Some(at) = args.iter().position(|arg| arg.as_str() == Some("--room"))
+            && at + 1 < args.len()
         {
-            match entry_with(&base, &current_exe_text()) {
-                Ok(Some(entry)) if entry.local && !entry.ours => problems.push(format!(
-                    "{} has a local MCP server named roomia that roomia lead did not register; \
-                     the old entry was not put back",
-                    journal.old_cwd.display()
-                )),
-                Ok(found) => {
-                    let removed = match found {
-                        Some(entry) if entry.local => remove(&base),
-                        _ => Ok(()),
-                    };
-                    match removed.and_then(|()| add_json(&base, prior)) {
-                        Ok(()) => {}
-                        Err(reason) => problems.push(reason),
-                    }
+            args[at + 1] = json!(room);
+        }
+        if config.get("command").is_none() {
+            config["command"] = json!(exe);
+        }
+        config
+    }
+
+    fn remap(path: &Path, location: &RoomLocation) -> PathBuf {
+        match path.strip_prefix(&location.recorded_workspace) {
+            Ok(relative) if relative.as_os_str().is_empty() => location.workspace.clone(),
+            Ok(relative) => location.workspace.join(relative),
+            Err(_) => path.to_owned(),
+        }
+    }
+
+    fn exists(path: &Path) -> Result<bool, String> {
+        path.try_exists()
+            .map_err(|error| format!("checking {}: {error}", path.display()))
+    }
+
+    fn pre_move_channel(
+        leaders_dir: &Path,
+        location: &RoomLocation,
+    ) -> Result<Vec<ChannelAccountJournal>, String> {
+        let mut seen = BTreeSet::new();
+        let mut journals = Vec::new();
+        let exe = current_exe_text();
+        for saved in leaders::sessions_for(leaders_dir, &location.recorded_room) {
+            if saved.program != "claude" {
+                continue;
+            }
+            let Ok(old_cwd) = saved.workspace.canonicalize() else {
+                continue;
+            };
+            if !seen.insert((saved.account.clone(), old_cwd.clone())) {
+                continue;
+            }
+            let new_cwd = remap(&old_cwd, location);
+            if old_cwd == new_cwd && location.recorded_room == location.room {
+                continue;
+            }
+            let base = claude_base(&saved.account, &old_cwd)?;
+            let config_dir = base
+                .get_envs()
+                .find(|(key, _)| *key == CONFIG_DIR)
+                .and_then(|(_, value)| value.map(PathBuf::from));
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or("HOME is not set")?;
+            let config_dir = config_dir.map(|dir| {
+                let dir = old_cwd.join(dir);
+                dir.canonicalize().unwrap_or(dir)
+            });
+            let plugin_dir = config_dir.clone().unwrap_or_else(|| home.join(".claude"));
+            if !exists(&plugin_dir)?
+                && (config_dir.is_some() || !exists(&home.join(".claude.json"))?)
+            {
+                continue;
+            }
+            let registry = plugin_dir.join("plugins/installed_plugins.json");
+            let old_plugin = channel_plugin::snapshot(&old_cwd, &registry)?;
+            let prior_old_mcp = local_entry(&base, &exe)?
+                .filter(|entry| {
+                    entry.ours
+                        && entry.room_arg.as_deref().is_some_and(|room| {
+                            same_path(&old_cwd.join(room), &location.recorded_room)
+                        })
+                })
+                .and_then(|entry| entry.config());
+            journals.push(ChannelAccountJournal {
+                account: saved.account,
+                old_cwd,
+                new_cwd,
+                new_room: location.room.clone(),
+                new_config_dir: config_dir.as_deref().map(|dir| remap(dir, location)),
+                old_config_dir: config_dir,
+                new_registry: remap(&registry, location),
+                prior_old_mcp,
+                old_plugin,
+            });
+        }
+        Ok(journals)
+    }
+
+    impl ChannelAccountJournal {
+        fn base(&self, moved: bool) -> Result<Command, String> {
+            let (cwd, config_dir) = if moved {
+                (&self.new_cwd, &self.new_config_dir)
+            } else {
+                (&self.old_cwd, &self.old_config_dir)
+            };
+            let mut base = claude_base(&self.account, cwd)?;
+            match config_dir {
+                Some(dir) => {
+                    base.env(CONFIG_DIR, dir);
                 }
-                Err(reason) => problems.push(reason),
+                None => {
+                    base.env_remove(CONFIG_DIR);
+                }
+            }
+            Ok(base)
+        }
+    }
+
+    fn clear_old_channel(journals: &[ChannelAccountJournal]) -> Result<(), String> {
+        for journal in journals {
+            if let Some(prior) = &journal.prior_old_mcp {
+                remove_ours(&journal.base(false)?, prior)?;
+            }
+            if journal.old_cwd != journal.new_cwd {
+                channel_plugin::clear_for_move(&journal.old_plugin)?;
             }
         }
-        problems.extend(channel_plugin::restore(&journal.old_plugin).err());
-    }
-    if problems.is_empty() {
         Ok(())
-    } else {
-        Err(format!(
-            "the channel settings were only partly restored: {}",
-            problems.join("; ")
-        ))
+    }
+
+    fn post_move_channel(journals: &[ChannelAccountJournal]) -> Result<(), String> {
+        let exe = env::current_exe()
+            .context("finding roomia's executable")
+            .map_err(|error| error.to_string())?;
+        for journal in journals {
+            if let Some(prior) = &journal.prior_old_mcp {
+                put_channel(
+                    &journal.base(true)?,
+                    &repoint(prior, &journal.new_room, &exe),
+                )?;
+            }
+            if journal.old_cwd != journal.new_cwd {
+                let plugin = journal
+                    .old_plugin
+                    .at(&journal.new_cwd, journal.new_registry.clone());
+                channel_plugin::restore(&plugin)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_channel(journals: &[ChannelAccountJournal]) -> Result<(), String> {
+        let mut problems = Vec::new();
+        for journal in journals.iter().rev() {
+            if journal.old_cwd != journal.new_cwd {
+                problems.extend(channel_plugin::restore(&journal.old_plugin).err());
+            }
+            if let Some(prior) = &journal.prior_old_mcp {
+                problems.extend(
+                    journal
+                        .base(false)
+                        .and_then(|base| put_channel(&base, prior))
+                        .err(),
+                );
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
     }
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) use rename::ClaudeChannelRename;
 
 /// Runs `claude mcp ARGS` like the leader; an error names the command and its first output line.
 fn claude_mcp(base: &Command, args: &[&str]) -> Result<(), String> {
@@ -734,14 +799,17 @@ mod tests {
                 "env": {"ROOMIA_LEADER": "claude", "ROOMIA_APP_RECORD": "/a/b"},
             })
         );
-        let moved = repoint(
-            &config,
-            Path::new("/s/.roomia"),
-            Path::new("/opt/bin/roomia"),
-        );
-        assert_eq!(moved["args"], json!(["--room", "/s/.roomia", "mcp", FLAG]));
-        assert_eq!(moved["command"], "/old/roomia");
-        assert_eq!(moved["env"], config["env"]);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let moved = rename::repoint(
+                &config,
+                Path::new("/s/.roomia"),
+                Path::new("/opt/bin/roomia"),
+            );
+            assert_eq!(moved["args"], json!(["--room", "/s/.roomia", "mcp", FLAG]));
+            assert_eq!(moved["command"], "/old/roomia");
+            assert_eq!(moved["env"], config["env"]);
+        }
 
         let http = entry("roomia:\n  Scope: Local config\n  Type: http\n  URL: https://x/mcp\n");
         assert_eq!(

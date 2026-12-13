@@ -199,123 +199,232 @@ fn same_path(a: &Path, b: &Path) -> bool {
         )
 }
 
-/// The plugin's local-scope state in one folder, kept by `roomia room rename` so it can be put
-/// back: the raw bytes of the folder's `.claude/settings.local.json` (or that there was none) and
-/// whether the plugin was enabled there.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The project-local settings and install records for one Claude Code account.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PluginSnapshot {
     pub folder: PathBuf,
-    pub settings_path: PathBuf,
-    pub prior_bytes: Option<Vec<u8>>,
-    pub roomia_enabled: bool,
+    registry: PathBuf,
+    prior_bytes: Option<Vec<u8>>,
+    installs: std::collections::BTreeMap<String, Vec<Value>>,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn settings_path(folder: &Path) -> PathBuf {
-    folder.join(".claude").join("settings.local.json")
+    folder.join(".claude/settings.local.json")
 }
 
-/// The plugin's settings in `base`'s folder (`Command::current_dir`, which must be set).
-pub(crate) fn snapshot(base: &Command) -> Result<PluginSnapshot, String> {
-    let folder = base
-        .get_current_dir()
-        .map(Path::to_owned)
-        .ok_or("the leader's folder is not set")?;
-    let settings_path = settings_path(&folder);
-    let prior_bytes = match fs::read(&settings_path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(format!(
-                "could not read {}: {error}",
-                settings_path.display()
-            ));
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn snapshot(folder: &Path, registry: &Path) -> Result<PluginSnapshot, String> {
+    let prior_bytes = read_optional(&settings_path(folder))?;
+    let mut installs = std::collections::BTreeMap::new();
+    if let Some(file) = read_registry(registry)? {
+        for id in [ID, LEGACY_ID] {
+            let rows = rows_for(&file, id, folder)?;
+            if !rows.is_empty() {
+                installs.insert(id.to_owned(), rows);
+            }
         }
-    };
-    let roomia_enabled = prior_bytes
-        .as_deref()
-        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
-        .is_some_and(|settings| settings["enabledPlugins"][ID].as_bool() == Some(true));
-    Ok(PluginSnapshot {
-        folder,
-        settings_path,
-        prior_bytes,
-        roomia_enabled,
-    })
-}
-
-/// Before a room's folders move: take the plugin's enablement (either version) out of `base`'s
-/// folder settings, keeping every other key as it is. Returns the settings as they were.
-pub(crate) fn clear_for_move(base: &Command) -> Result<PluginSnapshot, String> {
-    let snapshot = snapshot(base)?;
-    let Some(bytes) = &snapshot.prior_bytes else {
-        return Ok(snapshot);
-    };
-    let unreadable = |error: serde_json::Error| {
-        format!(
-            "could not read {}: {error}",
-            snapshot.settings_path.display()
-        )
-    };
-    let mut settings: serde_json::Map<String, Value> =
-        serde_json::from_slice(bytes).map_err(unreadable)?;
-    let Some(enabled) = settings
-        .get_mut("enabledPlugins")
-        .and_then(Value::as_object_mut)
-    else {
-        return Ok(snapshot);
-    };
-    let removed = [ID, LEGACY_ID].map(|id| enabled.remove(id).is_some());
-    if !removed.contains(&true) {
-        return Ok(snapshot);
     }
-    let mut text = serde_json::to_vec_pretty(&settings).map_err(unreadable)?;
-    text.push(b'\n');
-    write_replacing(&snapshot.settings_path, &text)?;
+    let snapshot = PluginSnapshot {
+        folder: folder.to_owned(),
+        registry: registry.to_owned(),
+        prior_bytes,
+        installs,
+    };
+    snapshot.cleared_settings()?;
     Ok(snapshot)
 }
 
-/// Put a folder's settings back byte for byte (or remove the file it did not have). Refuses a
-/// folder that no longer exists rather than creating it.
-pub(crate) fn restore(snapshot: &PluginSnapshot) -> Result<(), String> {
-    if !snapshot.folder.is_dir() {
-        return Err(format!(
-            "could not restore {}: the folder no longer exists",
-            snapshot.settings_path.display()
-        ));
-    }
-    match &snapshot.prior_bytes {
-        Some(bytes) => {
-            if fs::read(&snapshot.settings_path).is_ok_and(|current| current == *bytes) {
-                return Ok(());
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+impl PluginSnapshot {
+    pub(crate) fn at(&self, folder: &Path, registry: PathBuf) -> Self {
+        let mut moved = self.clone();
+        moved.registry = registry;
+        moved.folder = folder.to_owned();
+        for rows in moved.installs.values_mut() {
+            for row in rows {
+                row["projectPath"] = serde_json::json!(folder);
             }
-            if let Some(parent) = snapshot.settings_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-            }
-            write_replacing(&snapshot.settings_path, bytes)
         }
-        None => match fs::remove_file(&snapshot.settings_path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!(
-                "could not remove {}: {error}",
-                snapshot.settings_path.display()
-            )),
-        },
+        moved
+    }
+
+    fn cleared_settings(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(bytes) = &self.prior_bytes else {
+            return Ok(None);
+        };
+        let path = settings_path(&self.folder);
+        let mut settings: serde_json::Map<String, Value> = serde_json::from_slice(bytes)
+            .map_err(|error| format!("reading {}: {error}", path.display()))?;
+        let Some(enabled) = settings
+            .get_mut("enabledPlugins")
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(Some(bytes.clone()));
+        };
+        let removed = [ID, LEGACY_ID].map(|id| enabled.remove(id).is_some());
+        if !removed.contains(&true) {
+            return Ok(Some(bytes.clone()));
+        }
+        let mut text = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;
+        text.push(b'\n');
+        Ok(Some(text))
+    }
+
+    fn change_settings(&self, restore: bool) -> Result<(), String> {
+        let cleared = self.cleared_settings()?;
+        let path = settings_path(&self.folder);
+        let current = read_optional(&path)?;
+        let desired = if restore { &self.prior_bytes } else { &cleared };
+        if &current == desired || self.prior_bytes == cleared {
+            return Ok(());
+        }
+        let expected = if restore { &cleared } else { &self.prior_bytes };
+        if &current != expected {
+            return Err(format!("plugin settings changed at {}", path.display()));
+        }
+        if let Some(bytes) = desired {
+            write_replacing(&path, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn change_installations(&self, restore: bool) -> Result<(), String> {
+        if self.installs.is_empty() {
+            return Ok(());
+        }
+        let mut file = read_registry(&self.registry)?
+            .ok_or_else(|| format!("plugin registry disappeared at {}", self.registry.display()))?;
+        let mut changed = false;
+        for (id, saved) in &self.installs {
+            let current = rows_for(&file, id, &self.folder)?;
+            if !current.is_empty() && current != *saved {
+                return Err(format!(
+                    "local plugin {id} changed at {}",
+                    self.folder.display()
+                ));
+            }
+            if restore != current.is_empty() {
+                continue;
+            }
+            let rows = file["plugins"]
+                .as_object_mut()
+                .expect("validated plugin registry")
+                .entry(id.clone())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            let rows = rows.as_array_mut().expect("validated plugin entries");
+            if restore {
+                rows.extend(saved.iter().cloned());
+            } else {
+                rows.retain(|row| !for_project(row, &self.folder));
+            }
+            changed = true;
+        }
+        if changed {
+            let bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
+            write_replacing(&self.registry, &bytes)?;
+        }
+        Ok(())
     }
 }
 
-/// Write `bytes` to a file beside `path`, then rename it over `path`.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let read = || {
+        fs::read(path)
+            .map(Some)
+            .map_err(|error| format!("reading {}: {error}", path.display()))
+    };
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => read(),
+        Ok(_) => Err(format!("expected a regular file at {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("reading {}: {error}", path.display())),
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn read_registry(path: &Path) -> Result<Option<Value>, String> {
+    let Some(bytes) = read_optional(path)? else {
+        return Ok(None);
+    };
+    let file: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("reading {}: {error}", path.display()))?;
+    if let Some(plugins) = file["plugins"].as_object() {
+        if [ID, LEGACY_ID].iter().all(|id| !plugins.contains_key(*id)) {
+            return Ok(None);
+        }
+        if file["version"].as_u64() == Some(2) {
+            return Ok(Some(file));
+        }
+    }
+    Err(format!(
+        "unsupported Claude Code plugin registry at {}",
+        path.display()
+    ))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn rows_for(file: &Value, id: &str, folder: &Path) -> Result<Vec<Value>, String> {
+    let Some(rows) = file["plugins"].get(id) else {
+        return Ok(Vec::new());
+    };
+    Ok(rows
+        .as_array()
+        .ok_or_else(|| format!("invalid Claude Code plugin registry entry for {id}"))?
+        .iter()
+        .filter(|row| for_project(row, folder))
+        .cloned()
+        .collect())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn for_project(row: &Value, folder: &Path) -> bool {
+    row["scope"].as_str() == Some("local")
+        && row["projectPath"]
+            .as_str()
+            .is_some_and(|path| same_path(Path::new(path), folder))
+}
+
+/// Clear the Roomia install and enablement before the workspace moves.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn clear_for_move(snapshot: &PluginSnapshot) -> Result<(), String> {
+    snapshot.change_installations(false)?;
+    snapshot.change_settings(false)
+}
+
+/// Restore the snapshot at its original or remapped folder.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn restore(snapshot: &PluginSnapshot) -> Result<(), String> {
+    if !snapshot.folder.is_dir() {
+        return Err(format!(
+            "plugin folder no longer exists: {}",
+            snapshot.folder.display()
+        ));
+    }
+    snapshot.change_installations(true)?;
+    snapshot.change_settings(true)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut staged = path.as_os_str().to_owned();
-    staged.push(".roomia-new");
-    let staged = PathBuf::from(staged);
-    fs::write(&staged, bytes)
-        .and_then(|()| fs::rename(&staged, path))
-        .map_err(|error| {
-            let _ = fs::remove_file(&staged);
-            format!("could not write {}: {error}", path.display())
-        })
+    use std::io::Write;
+
+    let write = || -> std::io::Result<()> {
+        let parent = path.parent().expect("Claude state file has a parent");
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        staged
+            .as_file()
+            .set_permissions(fs::metadata(path)?.permissions())?;
+        staged.write_all(bytes)?;
+        staged.as_file().sync_all()?;
+        staged.persist(path)?;
+        #[cfg(unix)]
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    };
+    write().map_err(|error| format!("writing {}: {error}", path.display()))
 }
 
 fn leader_folder(base: &Command) -> Option<PathBuf> {
@@ -419,11 +528,9 @@ mod tests {
     #[test]
     fn clearing_for_a_move_keeps_unrelated_settings_and_restore_puts_back_the_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut base = Command::new("claude");
-        base.current_dir(dir.path());
-        let empty = snapshot(&base).unwrap();
+        let registry = dir.path().join("installed_plugins.json");
+        let empty = snapshot(dir.path(), &registry).unwrap();
         assert_eq!(empty.prior_bytes, None);
-        assert!(!empty.roomia_enabled);
 
         let settings = dir.path().join(".claude/settings.local.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
@@ -431,8 +538,8 @@ mod tests {
                         \"enabledPlugins\": {\"roomia@roomia-local\": true, \"other@market\": true},\n  \
                         \"theme\": \"dark\"\n}\n";
         fs::write(&settings, original).unwrap();
-        let before = clear_for_move(&base).unwrap();
-        assert!(before.roomia_enabled);
+        let before = snapshot(dir.path(), &registry).unwrap();
+        clear_for_move(&before).unwrap();
         assert_eq!(before.prior_bytes.as_deref(), Some(original.as_bytes()));
         let cleared: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
         assert_eq!(
@@ -443,16 +550,10 @@ mod tests {
                 "theme": "dark",
             })
         );
-        assert!(!snapshot(&base).unwrap().roomia_enabled);
 
         restore(&before).unwrap();
         assert_eq!(fs::read_to_string(&settings).unwrap(), original);
-        restore(&empty).unwrap();
-        assert!(!settings.exists());
-        let gone = PluginSnapshot {
-            folder: dir.path().join("moved-away"),
-            ..before
-        };
+        let gone = before.at(&dir.path().join("moved-away"), registry);
         assert!(restore(&gone).is_err());
         assert!(!dir.path().join("moved-away").exists());
     }

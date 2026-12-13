@@ -189,11 +189,10 @@ pub fn session_args(
     }
 }
 
-/// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server. For
-/// Claude Code, `channel` is what `job_channel::prepare` set up for the channel (`false` is
-/// none). `session` comes from [`session_args`].
+/// Builds a leader command with the caller's inherited cwd for provider tests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn command(
+pub(crate) fn command(
     lead: &Lead,
     room: &Path,
     exe: &Path,
@@ -216,7 +215,8 @@ pub fn command(
     )
 }
 
-/// [`command`] running in `cwd`, the leader's verified folder ([`verified_cwd`]).
+/// The interactive CLI command for `lead` in the verified `cwd`, with `exe` as roomia's
+/// MCP server. For Claude Code, `channel` is the result of `job_channel::prepare`.
 #[allow(clippy::too_many_arguments)]
 pub fn command_in(
     lead: &Lead,

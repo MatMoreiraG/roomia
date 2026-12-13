@@ -1312,7 +1312,11 @@ fn rename_room(room: &Room, name: &str) -> Result<()> {
         Some(&location.workspace),
         Some(&target),
     )?;
-    let outcome = room_locator::rename(room, name)?;
+    let outcome = room_locator::rename_with(
+        room,
+        name,
+        Some(&providers::claude_code::job_channel::ClaudeChannelRename),
+    )?;
     println!("Renamed workspace to {}", outcome.workspace.display());
     println!(
         "Retained worktree records repaired: {}",
@@ -1532,7 +1536,10 @@ fn run(
             action: RoomsAction::RecoverRename { operation },
         } => {
             human_command()?;
-            let outcome = roomia_core::room_locator::recover_rename(&operation)?;
+            let outcome = roomia_core::room_locator::recover_rename_with(
+                &operation,
+                Some(&providers::claude_code::job_channel::ClaudeChannelRename),
+            )?;
             println!(
                 "Recovered workspace rename to {}",
                 outcome.workspace.display()
