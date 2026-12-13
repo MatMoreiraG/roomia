@@ -1190,12 +1190,20 @@ mod tests {
                 })
                 .unwrap_or_else(|| cmd.spawn())
                 .unwrap();
-            assert!(wait_started(
-                clipboard.id(),
-                birth(clipboard.id()),
-                &run,
-                Duration::from_secs(5)
-            ));
+            let mut clipboard = ChildGuard(clipboard);
+            let pid = clipboard.0.id();
+            let mut started = None;
+            assert!(
+                wait_until(Duration::from_secs(5), || {
+                    // An immediate liveness read can report Gone while the child is alive.
+                    // Keep the first observed start time and require a verified run marker.
+                    started = started.or_else(|| birth(pid));
+                    wait_started(pid, started, &run, Duration::ZERO)
+                }),
+                "wl-copy {selection:?} startup: {:?}, status: {:?}",
+                process::liveness(pid, started, &run),
+                clipboard.0.try_wait()
+            );
             clipboard
         });
         let mut leader = sleeper_with_default_hup(&run, "exec sleep 30");
@@ -1206,9 +1214,9 @@ mod tests {
         }
         leader.wait().unwrap();
         for clipboard in &mut clipboards {
-            let running = clipboard.try_wait().unwrap().is_none();
-            drop(clipboard.stdin.take());
-            clipboard.wait().unwrap();
+            let running = clipboard.0.try_wait().unwrap().is_none();
+            drop(clipboard.0.stdin.take());
+            clipboard.0.wait().unwrap();
             assert!(running);
         }
         assert_eq!(
