@@ -8,6 +8,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
+    sync::{LazyLock, Mutex, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -139,6 +140,25 @@ pub enum Dismissal {
     Result,
     /// Only the chair tile: the chair shows free and the result stays unread.
     Chair,
+}
+
+/// The job records [`Jobs::snapshot`] last parsed, by jobs folder and id, so a long-lived reader
+/// of a large room parses only the records whose files changed.
+static PARSED: LazyLock<Mutex<HashMap<PathBuf, HashMap<String, (FileStamp, Job)>>>> =
+    LazyLock::new(Mutex::default);
+
+/// Modification time, size and inode. Records are replaced by rename, which changes the inode.
+type FileStamp = (SystemTime, u64, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file())?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((meta.modified().ok()?, meta.len(), inode))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1613,6 +1633,32 @@ impl Jobs {
     fn records(&self) -> Result<Vec<Job>> {
         self.ids()
             .map(|ids| ids.iter().filter_map(|id| self.scanned(id)).collect())
+    }
+
+    /// [`Jobs::records`], reusing the parsed record of every file that did not change.
+    fn records_cached(&self) -> Result<Vec<Job>> {
+        let ids = self.ids()?;
+        let mut parsed = PARSED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut before = parsed.remove(&self.0).unwrap_or_default();
+        let mut kept = HashMap::with_capacity(ids.len());
+        let mut jobs = Vec::with_capacity(ids.len());
+        for id in ids {
+            // Taken before the read, so a later write is read next time.
+            let stamp = file_stamp(&self.0.join(format!("{id}.json")));
+            let job = match before.remove(&id) {
+                Some((seen, job)) if Some(seen) == stamp => job,
+                _ => match self.scanned(&id) {
+                    Some(job) => job,
+                    None => continue,
+                },
+            };
+            if let Some(stamp) = stamp {
+                kept.insert(id, (stamp, job.clone()));
+            }
+            jobs.push(job);
+        }
+        parsed.insert(self.0.clone(), kept);
+        Ok(jobs)
     }
 
     /// Reads job records without taking the jobs lock, since a vault save may already hold it.
@@ -3565,7 +3611,7 @@ impl Jobs {
 
     /// Read jobs and parked merges without taking the jobs lock or saving.
     pub(crate) fn snapshot(&self, now: DateTime<Utc>) -> Result<JobSnapshot> {
-        let mut jobs = self.records()?;
+        let mut jobs = self.records_cached()?;
         for job in &mut jobs {
             project(job, &self.0, now);
         }
@@ -5629,6 +5675,40 @@ fn interrupt(_job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_reads_again_only_what_changed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs::at(temp.path().to_owned());
+        let write = |id: &str, task: &str| {
+            let record = json!({
+                "id": id, "agent": "codex", "status": "done", "task": task,
+                "started": "2026-12-01T10:00:00Z", "finished": "2026-12-01T10:05:00Z", "pid": 0,
+            });
+            atomic_write(
+                &temp.path().join(format!("{id}.json")),
+                record.to_string().as_bytes(),
+            )
+        };
+        let tasks = || -> Result<Vec<String>> {
+            let mut tasks: Vec<_> = jobs
+                .records_cached()?
+                .into_iter()
+                .map(|job| job.task)
+                .collect();
+            tasks.sort();
+            Ok(tasks)
+        };
+        write("j1", "one")?;
+        write("j2", "two")?;
+        assert_eq!(tasks()?, ["one", "two"]);
+        // Same size, so only the time and inode tell the records apart.
+        write("j1", "ten")?;
+        assert_eq!(tasks()?, ["ten", "two"]);
+        fs::remove_file(temp.path().join("j2.json"))?;
+        assert_eq!(tasks()?, ["ten"]);
+        Ok(())
+    }
 
     #[test]
     fn a_merge_retry_keeps_the_first_attempt_in_the_session_note() -> Result<()> {
