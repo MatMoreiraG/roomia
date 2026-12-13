@@ -54,6 +54,9 @@ pub enum CheckRun {
     },
     /// The check did not run; the reason says why. The merge queue still tests the job.
     Skipped(String),
+    /// A command was killed by a signal on its rerun too: not a code failure, so the agent is
+    /// not resumed. The text is the reason the gate blocks with.
+    Killed(String),
 }
 
 /// Runs the room's check for `changed` in `checkout`. `retry_failed` is always on: only a
@@ -119,6 +122,7 @@ pub(crate) fn run_outcome_with_progress(
     let opts = RunOpts {
         timeout: policy.merge.test_timeout,
         retry_failed: true,
+        kill_pause: test_runner::KILL_PAUSE,
         env: policy.tests.env.clone(),
         tail_lines: PARSE_LINES,
     };
@@ -175,6 +179,12 @@ pub fn from_outcome(outcome: &TestOutcome, error_lines: usize) -> CheckRun {
                 .reason
                 .clone()
                 .unwrap_or_else(|| "the check did not run".into()),
+        ),
+        TestState::Failed if outcome.killed() => CheckRun::Killed(
+            "the gate was killed by a signal (SIGKILL) on two runs in a row; most likely memory \
+             pressure, not a code failure, so the agent was not asked to fix anything. Run the \
+             check again once memory is free"
+                .into(),
         ),
         TestState::Failed | TestState::TimedOut => CheckRun::Failed {
             digest: digest(outcome, error_lines),
@@ -1012,6 +1022,11 @@ pub fn gate(
                 };
                 return Ok(outcome);
             }
+            CheckRun::Killed(reason) => {
+                outcome.state = GateState::Blocked;
+                outcome.reason = reason;
+                return Ok(outcome);
+            }
             CheckRun::Failed { digest } => digest,
         };
         let (resumes, spent) = (outcome.resumes, outcome.fix_tokens);
@@ -1144,6 +1159,7 @@ mod tests {
             &RunOpts {
                 timeout: Duration::from_secs(5),
                 retry_failed: true,
+                kill_pause: Duration::ZERO,
                 env: Default::default(),
                 tail_lines: PARSE_LINES,
             },
@@ -1161,6 +1177,47 @@ mod tests {
         assert!(outcome.passed_on_retry);
         assert_eq!((outcome.runs, outcome.resumes), (1, 0));
         assert!(prompts.is_empty());
+        Ok(())
+    }
+
+    /// A gate killed by a signal twice blocks the job without a fix round or fix tokens.
+    #[test]
+    fn a_gate_killed_by_a_signal_blocks_without_resuming_the_agent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let run = test_runner::run(
+            dir.path(),
+            &[TestCmd {
+                folder: PathBuf::new(),
+                command: "kill -9 $$".into(),
+            }],
+            &RunOpts {
+                timeout: Duration::from_secs(5),
+                retry_failed: true,
+                kill_pause: Duration::ZERO,
+                env: Default::default(),
+                tail_lines: PARSE_LINES,
+            },
+        );
+        let check = from_outcome(&run, 3);
+        assert!(matches!(check, CheckRun::Killed(_)), "{check:?}");
+        let (outcome, prompts) = play(&limits(2), None, vec![check, passed()]);
+        assert_eq!(outcome.state, GateState::Blocked);
+        assert_eq!(
+            (outcome.runs, outcome.resumes, outcome.fix_tokens),
+            (1, 0, 0)
+        );
+        assert!(prompts.is_empty());
+        assert!(outcome.digest.is_none());
+        assert!(
+            outcome.reason.contains("killed by a signal"),
+            "{}",
+            outcome.reason
+        );
+        assert!(outcome.reason.contains("memory"), "{}", outcome.reason);
+        assert_eq!(
+            crate::estimates::dirty_done(&outcome.blocked_text(), ""),
+            Some("blocked: gate SIGKILLed")
+        );
         Ok(())
     }
 

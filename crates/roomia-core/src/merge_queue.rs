@@ -942,6 +942,7 @@ impl Step<'_> {
         let opts = RunOpts {
             timeout: policy.merge.test_timeout,
             retry_failed: policy.merge.retry_failed_test,
+            kill_pause: test_runner::KILL_PAUSE,
             env: policy.tests.env.clone(),
             tail_lines: LOG_TAIL_LINES,
         };

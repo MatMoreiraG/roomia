@@ -29,12 +29,18 @@ pub struct TestCmd {
     pub command: String,
 }
 
+/// How long a gate command killed by a signal waits before its one rerun, so the other gates
+/// that were filling the memory can finish.
+pub const KILL_PAUSE: Duration = Duration::from_secs(5);
+
 /// Per-command execution settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOpts {
     pub timeout: Duration,
     /// Retry a command once after a nonzero exit. Timeouts are never retried.
     pub retry_failed: bool,
+    /// Pause before a command killed by a signal runs once more (see [`KILL_PAUSE`]).
+    pub kill_pause: Duration,
     pub env: BTreeMap<String, String>,
     /// Keep at most this many trailing output lines.
     pub tail_lines: usize,
@@ -45,6 +51,7 @@ impl Default for RunOpts {
         Self {
             timeout: Duration::from_secs(600),
             retry_failed: true,
+            kill_pause: KILL_PAUSE,
             env: BTreeMap::new(),
             tail_lines: 40,
         }
@@ -686,8 +693,19 @@ fn run_one(
     let cargo = is_cargo_test(&cmd.command);
 
     let mut execution = execute(&folder, &cmd.command, opts, sandbox, cancelled);
+    // A command the kernel killed did not fail a test: run it once more after a pause, without
+    // marking it as a retry. A second kill leaves `killed` set for the caller to block on.
+    if execution.killed && !execution.timed_out && !cancelled() {
+        std::thread::sleep(opts.kill_pause);
+        execution = execute(&folder, &cmd.command, opts, sandbox, cancelled);
+    }
     let mut retried = false;
-    if !execution.success && !execution.timed_out && opts.retry_failed && !cancelled() {
+    if !execution.success
+        && !execution.timed_out
+        && !execution.killed
+        && opts.retry_failed
+        && !cancelled()
+    {
         retried = true;
         execution = execute(&folder, &cmd.command, opts, sandbox, cancelled);
     }
@@ -780,7 +798,9 @@ fn execute(
     let mut killed = false;
     let (success, status, timed_out, mut tail) = match result {
         Ok(output) => {
-            killed = roomia_platform::process::exit_signal(&output.status) == Some(9);
+            killed = !output.status.success()
+                && (roomia_platform::process::exit_signal(&output.status).is_some()
+                    || output.status.code() == Some(137));
             // The launcher can write to stderr before the shell merges the two streams.
             for line in String::from_utf8_lossy(&output.stderr).split_inclusive('\n') {
                 if limit == 0 {
@@ -810,6 +830,11 @@ fn execute(
             (false, None, timed_out, tail)
         }
     };
+    // A child killed under the shell (cargo's `signal: 9`, git's `died of signal 9`) leaves the
+    // shell alive, so the kill shows only in the output.
+    if !success && !timed_out && (tail.contains("signal: 9") || tail.contains("died of signal 9")) {
+        killed = true;
+    }
     if timed_out && tail.trim().is_empty() {
         tail = format!("timed out after {:.3} s\n", opts.timeout.as_secs_f64());
     }
@@ -818,7 +843,7 @@ fn execute(
             tail.push('\n');
         }
         tail.push_str(
-            "killed by SIGKILL: most likely the machine ran out of memory, not a failing test\n",
+            "killed by a signal (SIGKILL): most likely the machine ran out of memory, not a failing test\n",
         );
     }
 
@@ -878,6 +903,7 @@ mod tests {
         RunOpts {
             timeout,
             retry_failed,
+            kill_pause: Duration::ZERO,
             env: BTreeMap::new(),
             tail_lines,
         }
@@ -1275,6 +1301,74 @@ mod tests {
         Ok(())
     }
 
+    /// A gate command killed once by a signal runs again without counting as a retry.
+    #[test]
+    fn a_command_killed_once_passes_on_the_rerun_without_a_retry() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = "if [ -f marker ]; then echo ok; else touch marker; kill -9 $$; fi";
+        let outcome = run(
+            dir.path(),
+            &[cmd("", script)],
+            &opts(Duration::from_secs(5), true, 40),
+        );
+        assert_eq!(outcome.state, TestState::Passed);
+        assert!(!outcome.commands[0].retried);
+        assert!(!outcome.killed());
+        Ok(())
+    }
+
+    /// A child killed under the shell shows only as `signal: 9` in the output.
+    #[test]
+    fn a_child_killed_by_signal_9_is_told_from_a_failing_test() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script =
+            "echo 'error: process exited unexpectedly (signal: 9, SIGKILL: kill)'; exit 101";
+        let outcome = run(
+            dir.path(),
+            &[cmd("", script)],
+            &opts(Duration::from_secs(5), true, 40),
+        );
+        assert_eq!(outcome.state, TestState::Failed);
+        assert!(outcome.commands[0].killed && !outcome.commands[0].retried);
+        assert!(outcome.killed());
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_killed_every_time_stays_killed() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd("", "echo run >> runs; kill -9 $$")],
+            &opts(Duration::from_secs(5), true, 40),
+        );
+        assert!(outcome.killed());
+        assert!(!outcome.commands[0].retried);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("runs"))?.lines().count(),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_normal_failure_is_retried_and_not_killed() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd("", "echo run >> runs; exit 1")],
+            &opts(Duration::from_secs(5), true, 40),
+        );
+        assert_eq!(outcome.state, TestState::Failed);
+        assert!(outcome.commands[0].retried && !outcome.commands[0].killed);
+        assert!(!outcome.killed());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("runs"))?.lines().count(),
+            2
+        );
+        Ok(())
+    }
+
     #[test]
     fn fail_twice_is_failed() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1350,6 +1444,7 @@ mod tests {
         let options = RunOpts {
             timeout: Duration::from_secs(5),
             retry_failed: false,
+            kill_pause: Duration::ZERO,
             env,
             tail_lines: 40,
         };
@@ -1391,6 +1486,7 @@ mod tests {
         let options = RunOpts {
             timeout: Duration::from_secs(5),
             retry_failed: false,
+            kill_pause: Duration::ZERO,
             env,
             tail_lines: 40,
         };
