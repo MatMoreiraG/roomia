@@ -1374,6 +1374,75 @@ impl Worktree {
         Ok(nul_paths(&output.stdout))
     }
 
+    /// Before [`Worktree::cleanup`] deletes them, copies into the room's `deliverables/` the
+    /// untracked files, ignored ones included, under the checkout's `deliverables/` or named
+    /// by the call's `paths`. A file the room already holds with the same content is left
+    /// out, and a different one is never overwritten. Returns each copied file, relative to
+    /// the checkout, with its copy.
+    pub(crate) fn keep_deliverables(
+        &self,
+        room: &Room,
+        paths: &[String],
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let named: Vec<PathBuf> = declared_areas(&self.project, paths)
+            .iter()
+            .map(|area| area.parts().iter().collect())
+            .filter(|path: &PathBuf| self.path.join(path).is_file())
+            .collect();
+        let mut args: Vec<&OsStr> = ["--literal-pathspecs", "ls-files", "--others", "-z", "--"]
+            .iter()
+            .map(OsStr::new)
+            .collect();
+        args.push(OsStr::new("deliverables"));
+        args.extend(named.iter().map(|path| path.as_os_str()));
+        let mut kept = Vec::new();
+        for file in nul_paths(&worktree_git(&self.path, args)?.stdout) {
+            let source = self.path.join(&file);
+            // A link, also in a parent folder, could point anywhere outside the checkout.
+            if !fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file())
+                || source.canonicalize()? != source
+            {
+                continue;
+            }
+            let content = fs::read(&source)?;
+            let same = |path: &Path| fs::read(path).is_ok_and(|other| other == content);
+            if same(&self.project.join(&file)) {
+                continue;
+            }
+            let name = file.strip_prefix("deliverables").unwrap_or(&file);
+            let wanted = room.deliverables().join(name);
+            let mut copy = wanted.clone();
+            let mut attempt = 1;
+            while fs::symlink_metadata(&copy).is_ok() && !same(&copy) {
+                let mut other = wanted.file_stem().unwrap_or_default().to_owned();
+                other.push(format!("-{}", self.id));
+                if attempt > 1 {
+                    other.push(format!("-{attempt}"));
+                }
+                if let Some(extension) = wanted.extension() {
+                    other.push(".");
+                    other.push(extension);
+                }
+                copy = wanted.with_file_name(other);
+                attempt += 1;
+            }
+            if fs::symlink_metadata(&copy).is_ok() {
+                continue;
+            }
+            fs::create_dir_all(copy.parent().context("deliverable has no parent folder")?)?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&copy)
+                .and_then(|mut target| target.write_all(&content))
+                .with_context(|| {
+                    format!("could not keep {} as {}", file.display(), copy.display())
+                })?;
+            kept.push((file, copy));
+        }
+        Ok(kept)
+    }
+
     /// Puts a sealed checkout back to its head after the check ran in it: tracked edits are
     /// reverted and new untracked files removed, except the leftovers [`Worktree::seal`]
     /// kept for review and ignored ones (build output). Returns whether anything had to be
