@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -232,9 +233,9 @@ impl Protection {
     }
 }
 
-fn git_output<'a>(
+fn git_output(
     workspace: &Path,
-    args: impl IntoIterator<Item = &'a str>,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<Option<String>> {
     #[cfg(test)]
     let mut command = crate::test_git(workspace);
@@ -274,42 +275,35 @@ impl Audit {
         // checkout: its room is the real one, outside the checkout, and roomia appends to it while
         // the job runs.
         let room_writes = (role.capabilities.scope() != EditScope::Workspace
-            && !role.capabilities.room_writes
-            && protection
-                .room
-                .file_name()
-                .is_some_and(|name| name == ".roomia"))
-        .then(|| -> Result<_> {
-            let paths = writes::FILES
-                .iter()
-                .map(|name| format!(".roomia/{name}"))
-                .collect::<Vec<_>>();
-            // The index only says something about a room inside the workspace.
-            let index = if protection.room == protection.workspace.join(".roomia") {
-                git_output(
-                    &protection.workspace,
-                    ["ls-files", "--stage", "-z", "--"]
-                        .into_iter()
-                        .chain(paths.iter().map(String::as_str)),
-                )?
-            } else {
-                None
-            };
-            if let Some(index) = index {
-                for entry in index.split('\0') {
-                    if let Some((stage, path)) = entry.split_once("\t")
-                        && let Some(name) = path.strip_prefix(".roomia/")
-                    {
-                        room_index
-                            .entry(name.into())
-                            .or_default()
-                            .push(stage.into());
+            && !role.capabilities.room_writes)
+            .then(|| -> Result<_> {
+                // The index only says something about a room inside the workspace.
+                if let Ok(relative) = protection.room.strip_prefix(&protection.workspace) {
+                    let paths = writes::files(&protection.room).map(|name| relative.join(name));
+                    let index = git_output(
+                        &protection.workspace,
+                        ["--literal-pathspecs", "ls-files", "--stage", "-z", "--"]
+                            .into_iter()
+                            .map(Into::into)
+                            .chain(paths.map(PathBuf::into_os_string)),
+                    )?
+                    .unwrap_or_default();
+                    let relative = relative.to_string_lossy();
+                    for entry in index.split('\0') {
+                        if let Some((stage, path)) = entry.split_once("\t")
+                            && let Ok(name) = Path::new(path).strip_prefix(relative.as_ref())
+                            && let Some(name) = name.to_str()
+                        {
+                            room_index
+                                .entry(name.into())
+                                .or_default()
+                                .push(stage.into());
+                        }
                     }
                 }
-            }
-            writes::Snapshot::capture(&protection.room, &protection.workspace)
-        })
-        .transpose()?;
+                writes::Snapshot::capture(&protection.room, &protection.workspace)
+            })
+            .transpose()?;
         Ok(Self {
             files: protection.hashes()?,
             room_writes,
@@ -320,7 +314,7 @@ impl Audit {
     fn room_change(&self, after: &Self, room: &Path, path: &Path) -> Option<(bool, bool)> {
         let (before, after_writes) = self.room_writes.as_ref().zip(after.room_writes.as_ref())?;
         let name = path.strip_prefix(room).ok()?.to_str()?;
-        writes::FILES.contains(&name).then(|| {
+        writes::files(room).any(|file| file == name).then(|| {
             let index_changed = self.room_index.get(name) != after.room_index.get(name);
             let changed = before.changed(after_writes, name);
             (
@@ -449,7 +443,7 @@ impl Audit {
                 )
                 .collect::<BTreeSet<_>>();
             if self.room_writes.is_some() && !report.overlapped {
-                paths.extend(writes::FILES.iter().filter_map(|name| {
+                paths.extend(writes::files(&role.protection.room).filter_map(|name| {
                     let path = role.protection.room.join(name);
                     let relative = path.strip_prefix(&role.protection.workspace).ok()?;
                     let (changed, explained) = room_file(&path)?;
@@ -912,6 +906,46 @@ mod tests {
         assert!(blamed.contains("protected path changed"), "{blamed}");
         Ok(())
     }
+
+    #[test]
+    fn a_read_only_call_in_a_named_room_ignores_only_verified_appends() -> Result<()> {
+        let (dir, _) = repository()?;
+        let room = Room::init_with_workspace(dir.path().join("room"), Some(dir.path()))?;
+        let mut viewer = role(&room, 0)?;
+        viewer.capabilities.restrict_to_read_only();
+        let mut report = crate::workspace::Report::read_only();
+        report.overlapped = false;
+        report.blame = Some(Default::default());
+
+        let before = Audit::capture(&viewer)?;
+        room.append_minutes("leader", "written during the call")?;
+        let after = Audit::capture(&viewer)?;
+        let blamed = before.violation(&after, &viewer, &report);
+        assert!(blamed.is_none(), "{}", blamed.unwrap());
+
+        let config = room.path().join("room.toml");
+        fs::write(&config, "")?;
+        let after = Audit::capture(&viewer)?;
+        let blamed = before
+            .violation(&after, &viewer, &report)
+            .context("expected the room config edit to be reported")?;
+        assert!(
+            blamed.contains(&format!("protected path changed: {}", config.display())),
+            "{blamed}"
+        );
+        assert!(!blamed.contains("minutes.md"), "{blamed}");
+
+        let before = after;
+        room.append_minutes("leader", "written during the next call")?;
+        git(dir.path(), &["add", "--", "room/minutes.md"])?;
+        let after = Audit::capture(&viewer)?;
+        let blamed = before
+            .violation(&after, &viewer, &report)
+            .context("expected the index edit to be reported")?;
+        assert!(blamed.contains("minutes.md"), "{blamed}");
+        Ok(())
+    }
+
     #[test]
     fn a_job_that_writes_alone_is_still_blamed() -> Result<()> {
         let (dir, room) = repository()?;
