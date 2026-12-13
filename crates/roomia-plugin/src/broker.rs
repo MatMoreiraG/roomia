@@ -19,13 +19,13 @@ use crate::{
     grants::{self, Grants},
     install::{self, Paths},
     manifest::{self, Manifest},
-    room_status, secrets,
+    net, room_status, secrets,
     settings::{self, Settings},
     storage::{self, Storage},
 };
 use frames::{
-    Activity, Call, Capability, Event, HostError, Import, ImportValue, Limits, Load, Request,
-    Response, Value, read_frame, write_frame,
+    Activity, Call, Capability, Event, HostError, Import, ImportValue, Limits, Load,
+    MAX_NET_REQUEST_BODY_BYTES, NetRequest, Request, Response, Value, read_frame, write_frame,
 };
 use roomia_core::room::Room;
 
@@ -145,7 +145,10 @@ impl CommonCall {
             Import::Room => Self::Room,
             Import::Jobs(limit) => Self::Jobs(limit),
             Import::Quotas => Self::Quotas,
-            Import::TimerSetInterval | Import::TimerClear | Import::NetFetch => return None,
+            Import::TimerSetInterval
+            | Import::TimerClear
+            | Import::NetFetch(_)
+            | Import::NetFetchOversized { .. } => return None,
         })
     }
 
@@ -321,6 +324,7 @@ struct Broker {
     common: CommonCapabilities,
     settings_error: Option<String>,
     log: Writer,
+    net: net::Client,
 }
 
 impl Broker {
@@ -336,7 +340,12 @@ impl Broker {
         let capability = call.capability();
         let name = call.name();
         let grants = self.common.grants.refresh();
-        let result = if grants.is_err() || !self.common.has_grant(capability.permission()) {
+        let granted = grants.is_ok() && self.common.has_grant(capability.permission());
+        if capability == Capability::Net {
+            self.net_import(call, granted, output)?;
+            return grants;
+        }
+        let result = if !granted {
             Err(HostError::Denied(capability))
         } else {
             match CommonCall::from_import(call) {
@@ -358,6 +367,52 @@ impl Broker {
         }
         write_frame(output, &Request::ImportResult(result))?;
         grants
+    }
+
+    fn net_import(&mut self, call: Import, granted: bool, output: &mut impl Write) -> Result<()> {
+        let (mut audit, request) = match call {
+            Import::NetFetch(request) => (
+                net::Audit::new(&request.method, &request.url, request.body.len() as u64),
+                Ok(request),
+            ),
+            Import::NetFetchOversized {
+                method,
+                url,
+                body_bytes,
+            } => (
+                net::Audit::new(&method, &url, body_bytes),
+                Err(HostError::CapabilityLimit(
+                    if body_bytes > MAX_NET_REQUEST_BODY_BYTES as u64 {
+                        "request body exceeds 1 MiB".into()
+                    } else {
+                        "request metadata exceeds 64 KiB".into()
+                    },
+                )),
+            ),
+            _ => unreachable!("only net.fetch frames use the network broker"),
+        };
+        let result = if !granted {
+            Err(HostError::Denied(Capability::Net))
+        } else {
+            request.and_then(|request: NetRequest| {
+                let manifest = &self.common.manifest;
+                let scope = manifest
+                    .permissions
+                    .net
+                    .as_ref()
+                    .ok_or(HostError::Unavailable(Capability::Net))?;
+                let config = self.common.grants.path.parent().unwrap_or(Path::new("."));
+                self.net
+                    .fetch(scope, &manifest.id, config, request, &mut audit)
+            })
+        };
+        self.log.append(audit.entry(&result))?;
+        self.log.flush()?;
+        write_frame(
+            output,
+            &Request::ImportResult(result.map(ImportValue::NetResponse)),
+        )?;
+        Ok(())
     }
 
     fn refresh_settings(&mut self) -> bool {
@@ -564,6 +619,7 @@ fn run_session(host: &Path, dir: &Path, common: CommonCapabilities, log_dir: &Pa
         common,
         settings_error: None,
         log,
+        net: net::Client::default(),
     };
     broker.refresh_settings();
     let child = Command::new(host)
@@ -639,6 +695,7 @@ mod tests {
             },
             settings_error: None,
             log,
+            net: net::Client::default(),
         }
     }
 
@@ -694,9 +751,33 @@ mod tests {
             call(&mut broker, Import::SettingsGet("name".into())),
             Request::ImportResult(Err(HostError::Denied(Capability::Settings)))
         );
+        assert!(matches!(
+            call(
+                &mut broker,
+                Import::NetFetch(NetRequest {
+                    method: "GET".into(),
+                    url: "https://off-list.example/do-not-log".into(),
+                    headers: vec![("Authorization".into(), "sensitive-header".into())],
+                    body: b"sensitive-body".to_vec(),
+                })
+            ),
+            Request::ImportResult(Err(HostError::DeniedWithReason(_)))
+        ));
+        Grants::update(&path, |grants| {
+            assert_eq!(grants.revoke("hello", Some("net")), 1);
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(
-            call(&mut broker, Import::NetFetch),
-            Request::ImportResult(Err(HostError::Unavailable(Capability::Net)))
+            call(
+                &mut broker,
+                Import::NetFetchOversized {
+                    method: "POST".into(),
+                    url: "https://off-list.example/do-not-log".into(),
+                    body_bytes: MAX_NET_REQUEST_BODY_BYTES as u64 + 1,
+                }
+            ),
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
         );
         let records = show(dir.path(), "hello", &Filter::default())
             .unwrap()
@@ -709,10 +790,15 @@ mod tests {
             [
                 (Kind::Refuse, "timer.clear", Some(Decision::Denied)),
                 (Kind::Refuse, "settings.get", Some(Decision::Denied)),
-                (Kind::Refuse, "net.fetch", Some(Decision::Unavailable)),
+                (Kind::Refuse, "net.fetch", Some(Decision::Denied)),
+                (Kind::Refuse, "net.fetch", Some(Decision::Denied)),
             ]
         );
-        assert!(records.iter().all(|record| record.args.is_empty()));
+        assert!(records[..2].iter().all(|record| record.args.is_empty()));
+        assert_eq!(records[2].args, "method=GET host=off-list.example");
+        assert_eq!(records[2].bytes_in, 14);
+        assert_eq!(records[2].bytes_out, 0);
+        assert_eq!(records[3].args, "method=POST host=off-list.example");
         broker.log.close().unwrap();
     }
 
@@ -826,7 +912,7 @@ mod tests {
         let error = broker
             .exchange(&mut input, &mut Vec::new(), Request::Call(Call::Init))
             .unwrap_err();
-        assert_eq!(error.to_string(), "frame exceeds 4 MiB");
+        assert_eq!(error.to_string(), "frame exceeds 9 MiB");
         assert_eq!(input.position(), 4);
         broker.log.close().unwrap();
     }

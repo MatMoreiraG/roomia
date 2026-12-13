@@ -4,6 +4,7 @@ pub mod export;
 pub mod grants;
 pub mod install;
 pub mod manifest;
+mod net;
 pub mod room_status;
 pub mod secrets;
 pub mod settings;

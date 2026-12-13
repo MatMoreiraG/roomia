@@ -12,13 +12,16 @@ chrono.workspace = true
 clap.workspace = true
 dirs = "6"
 flate2 = "1"
+httparse = "1"
 roomia-core = { path = "../roomia-core" }
 roomia-plugin-host = { path = "../roomia-plugin-host", default-features = false }
 roomia-plugin-log = { path = "../roomia-plugin-log" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = "1"
 tempfile.workspace = true
 toml_edit = "0.25"
 url = "2.5"
+webpki-roots = "1"
 zeroize = "1.8"
 
 [dev-dependencies]

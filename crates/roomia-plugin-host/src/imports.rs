@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bindings::roomia::plugin::{host, room_status, secrets, settings, storage, timer};
+use crate::bindings::roomia::plugin::{host, net, room_status, secrets, settings, storage, timer};
 use crate::frames::{
     API_VERSION, Activity, Capability, HostError, Import, ImportValue, Level, Limit, Load, Log,
-    Value,
+    MAX_NET_HEAD_BYTES, MAX_NET_REQUEST_BODY_BYTES, NetRequest, Value,
 };
 use crate::limits::Resources;
 use crate::{check_string, truncate_string};
@@ -61,7 +61,12 @@ impl Host {
     fn import(&mut self, call: Import) -> wasmtime::Result<Result<ImportValue, HostError>> {
         self.check_deadline()?;
         if let Some(broker) = &mut self.broker {
+            let wait_started = (call.capability() == Capability::Net).then(Instant::now);
             let result = broker(call)?;
+            if let Some(started) = wait_started {
+                // The broker applies the network deadline while guest execution is paused.
+                self.deadline += started.elapsed();
+            }
             self.check_deadline()?;
             return Ok(result);
         }
@@ -203,6 +208,42 @@ impl secrets::Host for Host {
     }
 }
 
+impl net::Host for Host {
+    fn fetch(
+        &mut self,
+        req: net::Request,
+    ) -> wasmtime::Result<Result<net::Response, timer::Error>> {
+        let mut request = NetRequest {
+            method: req.method,
+            url: req.url,
+            headers: req.headers,
+            body: req.body,
+        };
+        let call =
+            if request.body.len() > MAX_NET_REQUEST_BODY_BYTES || request.has_oversized_head() {
+                // Report the attempted call for broker auditing without sending oversized data.
+                truncate_string(&mut request.method, MAX_NET_HEAD_BYTES);
+                truncate_string(&mut request.url, MAX_NET_HEAD_BYTES);
+                Import::NetFetchOversized {
+                    method: request.method,
+                    url: request.url,
+                    body_bytes: request.body.len() as u64,
+                }
+            } else {
+                Import::NetFetch(request)
+            };
+        match self.import(call)? {
+            Ok(ImportValue::NetResponse(response)) => Ok(Ok(net::Response {
+                status: response.status,
+                headers: response.headers,
+                body: response.body,
+            })),
+            Err(error) => Ok(Err(capability_error(error)?)),
+            Ok(_) => Err(unexpected_reply()),
+        }
+    }
+}
+
 impl room_status::Host for Host {
     fn room(&mut self) -> wasmtime::Result<room_status::RoomInfo> {
         match self.import(Import::Room)?? {
@@ -263,6 +304,7 @@ fn unit_result(
 fn capability_error(error: HostError) -> wasmtime::Result<timer::Error> {
     Ok(match error {
         HostError::Denied(_) => timer::Error::Denied(error.to_string()),
+        HostError::DeniedWithReason(message) => timer::Error::Denied(message),
         HostError::Unavailable(_) => timer::Error::Unavailable(error.to_string()),
         HostError::Invalid(message) => timer::Error::Invalid(message),
         HostError::CapabilityLimit(message) => timer::Error::Limit(message),

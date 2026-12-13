@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 9 * 1024 * 1024;
+pub const MAX_NET_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+pub const MAX_NET_HEAD_BYTES: usize = 64 * 1024;
 pub const API_VERSION: &str = "0.1.0";
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -70,7 +72,7 @@ pub enum Import {
     SettingsKeys,
     TimerSetInterval,
     TimerClear,
-    NetFetch,
+    NetFetch(NetRequest),
     StorageGet(String),
     StorageSet(String, Vec<u8>),
     StorageDelete(String),
@@ -79,6 +81,11 @@ pub enum Import {
     Room,
     Jobs(u16),
     Quotas,
+    NetFetchOversized {
+        method: String,
+        url: String,
+        body_bytes: u64,
+    },
 }
 
 impl Import {
@@ -86,7 +93,7 @@ impl Import {
         match self {
             Self::SettingsGet(_) | Self::SettingsKeys => Capability::Settings,
             Self::TimerSetInterval | Self::TimerClear => Capability::Timer,
-            Self::NetFetch => Capability::Net,
+            Self::NetFetch(_) | Self::NetFetchOversized { .. } => Capability::Net,
             Self::StorageGet(_)
             | Self::StorageSet(..)
             | Self::StorageDelete(_)
@@ -102,7 +109,7 @@ impl Import {
             Self::SettingsKeys => "settings.keys",
             Self::TimerSetInterval => "timer.set-interval",
             Self::TimerClear => "timer.clear",
-            Self::NetFetch => "net.fetch",
+            Self::NetFetch(_) | Self::NetFetchOversized { .. } => "net.fetch",
             Self::StorageGet(_) => "storage.get",
             Self::StorageSet(..) => "storage.set",
             Self::StorageDelete(_) => "storage.delete",
@@ -125,6 +132,35 @@ pub enum ImportValue {
     Room(RoomInfo),
     Jobs(Vec<Job>),
     Quotas(Vec<Quota>),
+    NetResponse(NetResponse),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl NetRequest {
+    pub fn has_oversized_head(&self) -> bool {
+        self.headers.iter().fold(
+            self.method.len().saturating_add(self.url.len()),
+            |size, (name, value)| {
+                size.saturating_add(name.len())
+                    .saturating_add(value.len())
+                    .saturating_add(4)
+            },
+        ) > MAX_NET_HEAD_BYTES
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -248,6 +284,7 @@ pub enum HostError {
     Unavailable(Capability),
     CapabilityLimit(String),
     Failed(String),
+    DeniedWithReason(String),
 }
 
 impl fmt::Display for HostError {
@@ -270,6 +307,7 @@ impl fmt::Display for HostError {
             ),
             Self::Limit(limit) => write!(formatter, "{limit:?} limit exceeded"),
             Self::Invalid(message)
+            | Self::DeniedWithReason(message)
             | Self::CapabilityLimit(message)
             | Self::Failed(message)
             | Self::Guest(message)
@@ -300,7 +338,7 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Opt
     }
     let len = u32::from_le_bytes(header) as usize;
     if len > MAX_FRAME_BYTES {
-        return Err(invalid_data("frame exceeds 4 MiB"));
+        return Err(invalid_data("frame exceeds 9 MiB"));
     }
 
     let mut bytes = vec![0; len];
@@ -315,7 +353,7 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Opt
 pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
     let len = postcard::experimental::serialized_size(value).map_err(invalid_data)?;
     if len > MAX_FRAME_BYTES {
-        return Err(invalid_data("frame exceeds 4 MiB"));
+        return Err(invalid_data("frame exceeds 9 MiB"));
     }
 
     let mut bytes = vec![0; len];
@@ -397,6 +435,23 @@ mod tests {
         ))));
         round_trip(Request::ImportResult(Err(HostError::Failed(
             "failed".into(),
+        ))));
+    }
+
+    #[test]
+    fn net_frames_carry_the_request_and_an_eight_mib_response() {
+        round_trip(Response::Import(Import::NetFetch(NetRequest {
+            method: "GET".into(),
+            url: "https://example.com/".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        })));
+        round_trip(Request::ImportResult(Ok(ImportValue::NetResponse(
+            NetResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/octet-stream".into())],
+                body: vec![0; 8 * 1024 * 1024],
+            },
         ))));
     }
 }
