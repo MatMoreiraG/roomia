@@ -1003,13 +1003,13 @@ impl Worktree {
     /// Seals, prepares and lands the job in one step, then removes the worktree. Returns a
     /// cleanup warning; a blocked merge is an error that ends with the recovery text.
     pub(crate) fn finish(&self, room: &Room, id: &str) -> Result<Option<String>> {
-        self.integrate(room, id).map_err(|error| {
+        let deliverables = self.integrate(room, id).map_err(|error| {
             anyhow::anyhow!("Automatic merge blocked: {error:#}\n{}", self.recovery())
         })?;
-        Ok(self.cleanup())
+        Ok(self.cleanup_with_deliverables(&deliverables))
     }
 
-    fn integrate(&self, room: &Room, id: &str) -> Result<()> {
+    fn integrate(&self, room: &Room, id: &str) -> Result<Vec<PathBuf>> {
         let paths = jobs::Jobs::new(room).declared_paths(id);
         self.seal(id, &paths)?;
         // The direct path keeps today's rule (`land_when_dirty = "never"`): any uncommitted
@@ -1023,8 +1023,14 @@ impl Worktree {
         let mut attempts = 0;
         loop {
             let current = git_text(&self.project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-            match self.land(room, &self.candidate(&current)?) {
-                Ok(_) => return Ok(()),
+            let candidate = self.candidate(&current)?;
+            match self.land(room, &candidate) {
+                Ok(landed) if landed.from == landed.to => {
+                    let deliverables = self.deliverable_paths(&paths)?;
+                    self.keep_deliverables(room, &deliverables)?;
+                    return Ok(deliverables);
+                }
+                Ok(_) => return Ok(Vec::new()),
                 Err(LandError::HeadMoved(_)) if attempts < 2 => attempts += 1,
                 Err(error) => return Err(error.into()),
             }
@@ -1034,7 +1040,12 @@ impl Worktree {
     /// Removes the worktree, its private Git directory and the starting-commit pin after the
     /// job was accepted. Returns a warning, with the manual steps, when something stays behind.
     pub(crate) fn cleanup(&self) -> Option<String> {
-        if let Err(error) = self.remove() {
+        self.cleanup_with_deliverables(&[])
+    }
+
+    /// Also removes the untracked files already preserved by [`Worktree::keep_deliverables`].
+    pub(crate) fn cleanup_with_deliverables(&self, deliverables: &[PathBuf]) -> Option<String> {
+        if let Err(error) = self.remove(deliverables) {
             return Some(format!(
                 "Merged into {}, but kept worktree {} and branch {}: {error:#}\n{}\
                  After saving remaining files, run `git -C {} worktree remove -- {}`. \
@@ -1185,11 +1196,12 @@ impl Worktree {
     /// One line naming the untracked files still in the checkout, or nothing when there are
     /// none or they cannot be listed.
     fn review_note(&self) -> String {
-        self.untracked_review_note().unwrap_or_default()
+        self.untracked_review_note(&[]).unwrap_or_default()
     }
 
-    fn untracked_review_note(&self) -> Result<String> {
-        let files = self.untracked_files()?;
+    fn untracked_review_note(&self, deliverables: &[PathBuf]) -> Result<String> {
+        let mut files = self.untracked_files()?;
+        files.retain(|path| !deliverables.contains(path));
         if files.is_empty() {
             return Ok(String::new());
         }
@@ -1209,8 +1221,8 @@ impl Worktree {
         ))
     }
 
-    pub(crate) fn ensure_no_untracked_files(&self) -> Result<()> {
-        let note = self.untracked_review_note()?;
+    pub(crate) fn ensure_no_untracked_files(&self, deliverables: &[PathBuf]) -> Result<()> {
+        let note = self.untracked_review_note(deliverables)?;
         ensure!(
             note.is_empty(),
             "Commit the remaining job files before landing. {}\nReview them in {}: commit the \
@@ -1374,42 +1386,58 @@ impl Worktree {
         Ok(nul_paths(&output.stdout))
     }
 
-    /// Before [`Worktree::cleanup`] deletes them, copies into the room's `deliverables/` the
-    /// untracked files, ignored ones included, under the checkout's `deliverables/` or named
-    /// by the call's `paths`. A file the room already holds with the same content is left
-    /// out, and a different one is never overwritten. Returns each copied file, relative to
-    /// the checkout, with its copy.
-    pub(crate) fn keep_deliverables(
-        &self,
-        room: &Room,
-        paths: &[String],
-    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+    /// Untracked regular files, including ignored ones, in `deliverables/` or the call's
+    /// declared files and directories.
+    pub(crate) fn deliverable_paths(&self, paths: &[String]) -> Result<Vec<PathBuf>> {
         let named: Vec<PathBuf> = declared_areas(&self.project, paths)
             .iter()
+            .filter(|area| !area.parts().is_empty())
             .map(|area| area.parts().iter().collect())
-            .filter(|path: &PathBuf| self.path.join(path).is_file())
             .collect();
         let mut args: Vec<&OsStr> = ["--literal-pathspecs", "ls-files", "--others", "-z", "--"]
             .iter()
             .map(OsStr::new)
             .collect();
-        args.push(OsStr::new("deliverables"));
+        args.push(OsStr::new("deliverables/"));
         args.extend(named.iter().map(|path| path.as_os_str()));
-        let mut kept = Vec::new();
+        let mut files = Vec::new();
         for file in nul_paths(&worktree_git(&self.path, args)?.stdout) {
             let source = self.path.join(&file);
             // A link, also in a parent folder, could point anywhere outside the checkout.
-            if !fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file())
-                || source.canonicalize()? != source
+            if fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file())
+                && source.canonicalize()? == source
             {
-                continue;
+                files.push(file);
             }
+        }
+        Ok(files)
+    }
+
+    /// Copies the files found by [`Worktree::deliverable_paths`] before cleanup. A file the
+    /// room already holds with the same content is left out, and a different one is never
+    /// overwritten. Returns each copied file, relative to the checkout, with its copy.
+    pub(crate) fn keep_deliverables(
+        &self,
+        room: &Room,
+        files: &[PathBuf],
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let mut kept = Vec::new();
+        for file in files {
+            let source = self.path.join(file);
+            ensure!(
+                source.canonicalize()? == source,
+                "the deliverable path was redirected"
+            );
             let content = fs::read(&source)?;
             let same = |path: &Path| fs::read(path).is_ok_and(|other| other == content);
-            if same(&self.project.join(&file)) {
+            if same(&self.project.join(file)) {
                 continue;
             }
-            let name = file.strip_prefix("deliverables").unwrap_or(&file);
+            let name = file
+                .strip_prefix("deliverables")
+                .ok()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(file);
             let wanted = room.deliverables().join(name);
             let mut copy = wanted.clone();
             let mut attempt = 1;
@@ -1438,7 +1466,7 @@ impl Worktree {
                 .with_context(|| {
                     format!("could not keep {} as {}", file.display(), copy.display())
                 })?;
-            kept.push((file, copy));
+            kept.push((file.clone(), copy));
         }
         Ok(kept)
     }
@@ -1496,6 +1524,21 @@ impl Worktree {
     /// never lands. Uncommitted edits in the room checkout block only when they touch a path
     /// the landing changes; Git keeps the others as they are.
     pub(crate) fn land(&self, room: &Room, candidate: &Candidate) -> Result<Landed, LandError> {
+        let deliverables = if *candidate == Candidate::UpToDate {
+            let paths = jobs::Jobs::new(room).declared_paths(&self.id);
+            self.deliverable_paths(&paths)?
+        } else {
+            Vec::new()
+        };
+        self.land_with_deliverables(room, candidate, &deliverables)
+    }
+
+    pub(crate) fn land_with_deliverables(
+        &self,
+        room: &Room,
+        candidate: &Candidate,
+        deliverables: &[PathBuf],
+    ) -> Result<Landed, LandError> {
         if let Candidate::Conflict(paths) = candidate {
             return Err(LandError::Conflict(paths.clone()));
         }
@@ -1508,7 +1551,12 @@ impl Worktree {
         if cancelled() {
             return Err(LandError::Cancelled);
         }
-        self.ensure_no_untracked_files()?;
+        let allowed = if *candidate == Candidate::UpToDate {
+            deliverables
+        } else {
+            &[]
+        };
+        self.ensure_no_untracked_files(allowed)?;
         let project = &self.project;
         let current = self.target_head()?;
         let unchanged = Landed {
@@ -1863,13 +1911,21 @@ impl Worktree {
         Ok(())
     }
 
-    fn remove(&self) -> Result<()> {
+    fn remove(&self, deliverables: &[PathBuf]) -> Result<()> {
         ensure!(
             self.path.canonicalize()? == self.path,
             "the job checkout path was redirected"
         );
         self.verify_admin()?;
         ensure_checkout_root(&self.path)?;
+        for file in deliverables {
+            let source = self.path.join(file);
+            ensure!(
+                source.canonicalize()? == source,
+                "the deliverable path was redirected"
+            );
+            fs::remove_file(source)?;
+        }
         self.drop_empty_outbox();
         // The second force flag allows Git to remove ignored fixtures with their own .git.
         // Keep unharvested vault notes. With -X, a negated exclude protects the path.
@@ -4347,7 +4403,7 @@ mod tests {
         assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, head);
         assert_eq!(git_text(&project, &["show", "HEAD:result"])?, "job object");
         assert_eq!(git_text(&other.path, &["rev-parse", "HEAD"])?, base);
-        other.remove()?;
+        other.remove(&[])?;
         Ok(())
     }
 
@@ -4466,7 +4522,7 @@ mod tests {
             let room = Room::init_with_workspace(path, Some(&project))?;
             let job = Worktree::create(&room, "untracked-room")?;
             assert!(job.path.join(".roomia/other").is_file());
-            job.remove()?;
+            job.remove(&[])?;
         }
         Ok(())
     }
