@@ -796,21 +796,22 @@ fn provider_status(
         .filter(|model| model_provider(model) == Some(name.as_str()))
         .cloned()
         .collect();
-    let mut models = catalog
+    let (free, other) = catalog
         .models
         .iter()
         .filter(|model| model_provider(model) == Some(name.as_str()))
-        .peekable();
-    let class = if models.peek().is_some()
-        && models.all(|model| catalog.class(overrides, model) == ProviderClass::Free)
-    {
-        ProviderClass::Free
-    } else {
-        overrides.provider(&name)
+        .fold((false, false), |(free, other), model| {
+            let is_free = catalog.class(overrides, model) == ProviderClass::Free;
+            (free || is_free, other || !is_free)
+        });
+    let catalog_class = match (free, other) {
+        (true, false) => Some(ProviderClass::Free),
+        (true, true) if !catalog.has_catalog_costs => Some(ProviderClass::FreeTier),
+        _ => None,
     };
     ProviderStatus {
         state: provider_state(&cache, now),
-        class,
+        class: overrides.provider_with_catalog(&name, catalog_class),
         tokens: 0,
         capacity: opencode::median(&samples),
         samples: samples.len().min(CAPACITY_SAMPLES),
@@ -1012,8 +1013,57 @@ mod tests {
 
     #[test]
     fn unusable_providers_are_skipped() {
-        let names = vec!["github-copilot".to_owned(), "groq".to_owned()];
-        assert_eq!(filter_usable_providers(names), ["groq"]);
+        let models = [
+            "github-copilot/gpt",
+            "cloudflare-workers-ai/@cf/meta/llama-3.1-8b-instruct",
+            "cloudflare-workers-ai/@hf/thebloke/llama-2-13b-chat-awq",
+            "groq/llama",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            filter_usable_providers(model_prefixes(&models)),
+            ["cloudflare-workers-ai", "groq"]
+        );
+    }
+
+    #[test]
+    fn plain_catalog_classifies_providers_by_their_free_models() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Config {
+            home: dir.path().to_owned(),
+            ..Config::default()
+        };
+        let mut catalog = opencode::Models::default();
+        catalog.models = [
+            "openrouter/vendor/model",
+            "openrouter/vendor/model:free",
+            "kenari/paid",
+            "kenari/free:free",
+            "tokenharbor/paid",
+            "tokenharbor/free:free",
+            "all-free/a:free",
+            "all-free/b:free",
+            "cloudflare-workers-ai/@cf/meta/llama-3.1-8b-instruct",
+            "groq/llama",
+            "paid/model",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let overrides = ProviderOverrides::default();
+        let now = at("2026-12-12T10:00:00Z");
+        for (name, class) in [
+            ("openrouter", ProviderClass::FreeTier),
+            ("kenari", ProviderClass::FreeTier),
+            ("tokenharbor", ProviderClass::FreeTier),
+            ("all-free", ProviderClass::Free),
+            ("cloudflare-workers-ai", ProviderClass::FreeTier),
+            ("groq", ProviderClass::FreeTier),
+            ("paid", ProviderClass::Paid),
+        ] {
+            let status = provider_status(&config, &catalog, &overrides, name.to_owned(), now);
+            assert_eq!(status.class, class, "{name}");
+        }
+        Ok(())
     }
 
     #[test]

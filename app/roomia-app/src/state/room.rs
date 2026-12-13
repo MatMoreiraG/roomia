@@ -8,10 +8,11 @@ use std::{
 use chrono::{DateTime, Local, TimeZone, Utc};
 use roomia_core::{
     adapter::Effort,
+    adapters::opencode::ProviderClass,
     instances::Agent,
     jobs::Status,
     leaders::LastSession,
-    quota::{FreeAllowance, Limit, Reading, Window},
+    quota::{FreeAllowance, Limit, ProviderState, Reading, Window},
     view::{AccountQuota, JobView, LeaderView, LocalView, RoomView},
 };
 
@@ -255,7 +256,7 @@ pub struct QuotaRow {
 pub enum QuotaStatus {
     Windows(Vec<QuotaWindow>),
     Error(String),
-    /// A text-only line with no bar and no percentage: OpenCode's free plan and the local agent.
+    /// A text-only line with no bar and no percentage: OpenCode and the local agent.
     Availability(Availability),
 }
 
@@ -327,7 +328,11 @@ impl QuotaRow {
     ) -> Option<Self> {
         let quota = &account.quota;
         if let Some(allowance) = &account.free_allowance {
-            return Some(Self::of(account, QuotaStatus::opencode(allowance, now)));
+            return Some(Self {
+                account: "Zen".into(),
+                program: "opencode".into(),
+                status: QuotaStatus::opencode(allowance, now),
+            });
         }
         // The local agent's row comes from the room's local readiness (`from_accounts`).
         if account.account == "local"
@@ -360,7 +365,7 @@ impl QuotaRow {
         Some(Self::of(account, status))
     }
 
-    /// One row per OpenCode provider, titled `opencode groq` so it sorts under the OpenCode row.
+    /// One availability row for each usable provider in the OpenCode catalog.
     fn providers(
         account: &AccountQuota,
         now: &DateTime<impl TimeZone<Offset: Display>>,
@@ -369,17 +374,37 @@ impl QuotaRow {
             .providers
             .iter()
             .map(|provider| {
-                let (available, text) = provider.availability(now.to_utc());
-                Self {
-                    account: format!("{} {}", account.account, provider.name),
-                    program: program_of(&account.quota.agent).to_owned(),
-                    status: QuotaStatus::Availability(Availability {
-                        available,
-                        text: format!("{text} · {}", provider.tokens_text()),
-                    }),
-                }
+                Self::provider(&provider.name, provider.class, &provider.state, provider.tokens, now)
             })
             .collect()
+    }
+
+    fn provider(
+        name: &str,
+        class: ProviderClass,
+        state: &ProviderState,
+        tokens: u64,
+        now: &DateTime<impl TimeZone<Offset: Display>>,
+    ) -> Self {
+        let class = match class {
+            ProviderClass::FreeTier => "Free tier",
+            _ => class.label(),
+        };
+        let (available, text) = match state {
+            ProviderState::Until(until) if *until > now.to_utc() => (
+                false,
+                format!("Not available until {}", short_time(*until, now)),
+            ),
+            ProviderState::Unavailable => (false, "Not available".to_owned()),
+            ProviderState::Until(_) | ProviderState::Available => {
+                (true, format!("Available · {} tokens today", short_tokens(tokens)))
+            }
+        };
+        Self {
+            account: format!("{} · {class}", capitalize(name)),
+            program: "opencode".into(),
+            status: QuotaStatus::Availability(Availability { available, text }),
+        }
     }
 
     fn of(account: &AccountQuota, status: QuotaStatus) -> Self {
@@ -389,6 +414,16 @@ impl QuotaRow {
             status,
         }
     }
+}
+
+fn short_tokens(tokens: u64) -> String {
+    for (unit, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
+        if tokens >= unit {
+            let number = format!("{:.1}", tokens as f64 / unit as f64);
+            return format!("{}{suffix}", number.trim_end_matches(".0"));
+        }
+    }
+    tokens.to_string()
 }
 
 /// Raw `tomada=off tampa=closed gpu=91°C` words that stop the local agent, as short reasons.
@@ -551,7 +586,7 @@ fn short_time(time: DateTime<Utc>, now: &DateTime<impl TimeZone<Offset: Display>
 }
 
 /// One program in the quota list. `boxed` is false when it has a single block, so the view draws
-/// that block alone and does not repeat the program name.
+/// that block alone and does not repeat the program name. OpenCode always has a program heading.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaProgram {
     pub name: String,
@@ -593,10 +628,13 @@ fn split_family(name: &str) -> (&str, Option<&str>) {
 
 /// Groups the rows by program, then by account, then by model family. Programs and accounts come
 /// out alphabetically; inside an account, windows without a family come first, then the families
-/// alphabetically. A program with more than one block is boxed.
+/// alphabetically. OpenCode puts Zen first and is always boxed.
 pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
     let mut sorted: Vec<&QuotaRow> = rows.iter().collect();
-    sorted.sort_by(|a, b| (&a.program, &a.account).cmp(&(&b.program, &b.account)));
+    sorted.sort_by(|a, b| {
+        let follows_zen = |row: &QuotaRow| row.program == "opencode" && row.account != "Zen";
+        (&a.program, follows_zen(a), &a.account).cmp(&(&b.program, follows_zen(b), &b.account))
+    });
     let mut programs: Vec<QuotaProgram> = Vec::new();
     for row in &sorted {
         let program = row.program.as_str();
@@ -615,7 +653,7 @@ pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
         }
     }
     for program in &mut programs {
-        program.boxed = program.blocks.len() > 1;
+        program.boxed = program.name == "opencode" || program.blocks.len() > 1;
     }
     programs
 }
@@ -1440,7 +1478,7 @@ mod tests {
         let now = Utc::now();
         let account = opencode_account(FreeAllowance::Open);
         let row = QuotaRow::from_account(&account, &now, 5.0).unwrap();
-        assert_eq!(row.account, "opencode");
+        assert_eq!(row.account, "Zen");
         assert_eq!(availability(&row), (true, "Available"));
     }
 
@@ -1576,7 +1614,7 @@ mod tests {
                 text: text.into(),
             })
         };
-        let mut rows: Vec<QuotaRow> = ["opencode", "local", "devin", "cursor", "copilot"]
+        let mut rows: Vec<QuotaRow> = ["local", "devin", "cursor", "copilot"]
             .into_iter()
             .map(|account| QuotaRow {
                 account: account.into(),
@@ -1585,6 +1623,8 @@ mod tests {
             })
             .collect();
         rows.extend([
+            QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &Utc::now(), 5.0)
+                .unwrap(),
             windows_row("codex", &["5 h"]),
             windows_row("claude2", &["5 h"]),
             windows_row("agy", &["5 h"]),
@@ -1599,8 +1639,61 @@ mod tests {
             ]
         );
         let last = tree.last().unwrap();
-        assert!(!last.boxed);
-        assert_eq!(capitalize(&last.blocks[0].title), "Opencode");
+        assert!(last.boxed);
+        assert_eq!(last.blocks[0].title, "Zen");
+    }
+
+    #[test]
+    fn opencode_groups_zen_first_and_providers_by_name() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 0).unwrap();
+        let rows = [
+            QuotaRow::provider(
+                "groq",
+                ProviderClass::FreeTier,
+                &ProviderState::Available,
+                4_200_000,
+                &now,
+            ),
+            QuotaRow::provider(
+                "cloudflare-workers-ai",
+                ProviderClass::FreeTier,
+                &ProviderState::Until(now + TimeDelta::hours(2)),
+                0,
+                &now,
+            ),
+            QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &now, 5.0).unwrap(),
+            QuotaRow::provider(
+                "google",
+                ProviderClass::FreeTier,
+                &ProviderState::Unavailable,
+                0,
+                &now,
+            ),
+        ];
+        let programs = group_quotas(&rows);
+        assert_eq!(programs.len(), 1);
+        let program = &programs[0];
+        assert_eq!(capitalize(&program.name), "Opencode");
+        assert!(program.boxed);
+        let blocks: Vec<_> = program
+            .blocks
+            .iter()
+            .map(|block| {
+                let QuotaStatus::Availability(status) = &block.status else {
+                    panic!("expected OpenCode availability");
+                };
+                (block.title.as_str(), status.available, status.text.as_str())
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            [
+                ("Zen", true, "Available"),
+                ("Cloudflare-workers-ai · Free tier", false, "Not available until 14:00"),
+                ("Google · Free tier", false, "Not available"),
+                ("Groq · Free tier", true, "Available · 4.2M tokens today"),
+            ]
+        );
     }
 
     #[test]

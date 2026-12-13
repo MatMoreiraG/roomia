@@ -416,13 +416,14 @@ pub(crate) struct Models {
     #[serde(default)]
     pub(crate) zero_cost: Vec<String>,
     #[serde(default)]
-    has_catalog_costs: bool,
+    pub(crate) has_catalog_costs: bool,
 }
 
 impl Models {
     pub(crate) fn class(&self, overrides: &ProviderOverrides, model: &str) -> ProviderClass {
         let model = model.split_once('#').map_or(model, |(id, _)| id);
-        overrides.model(model, self.zero_cost.iter().any(|id| id == model))
+        let zero_cost = self.has_catalog_costs && self.zero_cost.iter().any(|id| id == model);
+        overrides.model(model, zero_cost)
     }
 }
 
@@ -577,9 +578,9 @@ fn parse_catalog(text: &str) -> Models {
     for line in text.lines() {
         let id = line.trim();
         let valid = id.contains('/')
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'));
+            && id.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')
+            });
         if valid {
             add_catalog_cost(&mut catalog, model, &json);
             json.clear();
@@ -868,6 +869,33 @@ custom/unknown
         assert_eq!(
             models.class(&ProviderOverrides::default(), "custom/free-model#high"),
             ProviderClass::Free
+        );
+    }
+
+    #[test]
+    fn plain_catalog_keeps_workers_ai_ids_and_recognizes_free_suffixes() {
+        let mut models = parse_catalog(
+            "cloudflare-workers-ai/@cf/meta/llama-3.1-8b-instruct\n\
+             openrouter/vendor/model:free\nopenrouter/vendor/model\n",
+        );
+        models.has_catalog_costs = false;
+        assert_eq!(
+            models.models,
+            [
+                "cloudflare-workers-ai/@cf/meta/llama-3.1-8b-instruct",
+                "openrouter/vendor/model:free",
+                "openrouter/vendor/model",
+            ]
+        );
+        assert!(models.zero_cost.is_empty());
+        let overrides = ProviderOverrides::default();
+        assert_eq!(
+            models.class(&overrides, "openrouter/vendor/model:free#high"),
+            ProviderClass::Free
+        );
+        assert_eq!(
+            models.class(&overrides, "openrouter/vendor/model"),
+            ProviderClass::Paid
         );
     }
 

@@ -80,11 +80,24 @@ impl ProviderOverrides {
     }
 
     pub(crate) fn provider(&self, provider: &str) -> ProviderClass {
+        self.provider_with_catalog(provider, None)
+    }
+
+    pub(crate) fn provider_with_catalog(
+        &self,
+        provider: &str,
+        catalog_class: Option<ProviderClass>,
+    ) -> ProviderClass {
         match self.providers.get(provider) {
             Some(Override::Free) => ProviderClass::Free,
             Some(Override::Paid) => ProviderClass::Paid,
-            None if FREE_TIER_PROVIDERS.contains(&provider) => ProviderClass::FreeTier,
-            None => ProviderClass::Paid,
+            None => catalog_class.unwrap_or_else(|| {
+                if FREE_TIER_PROVIDERS.contains(&provider) {
+                    ProviderClass::FreeTier
+                } else {
+                    ProviderClass::Paid
+                }
+            }),
         }
     }
 
@@ -152,6 +165,8 @@ mod tests {
         assert_eq!(rules.model("groq/llama:free", false), Free);
         assert_eq!(rules.model("custom/model", false), Free);
         assert_eq!(rules.model("google/gemini", false), FreeTier);
+        assert_eq!(rules.provider_with_catalog("groq", Some(FreeTier)), Paid);
+        assert_eq!(rules.provider_with_catalog("custom", Some(FreeTier)), Free);
         for text in [
             "",
             "[providers",
