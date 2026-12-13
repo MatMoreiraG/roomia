@@ -11,7 +11,7 @@ use roomia_core::{
     instances::Agent,
     jobs::Status,
     leaders::LastSession,
-    quota::{FreeAllowance, Limit, Reading, Window},
+    quota::{FreeAllowance, Limit, ProviderState, Reading, Window},
     view::{AccountQuota, JobView, LeaderView, LocalView, RoomView},
 };
 
@@ -303,11 +303,17 @@ impl QuotaRow {
     ) -> Vec<Self> {
         let mut rows: Vec<_> = accounts
             .iter()
-            .filter_map(|account| {
+            .flat_map(|account| {
                 if account.adapter == Agent::Local {
-                    return local.map(|local| Self::of(account, QuotaStatus::local(local)));
+                    return local
+                        .map(|local| Self::of(account, QuotaStatus::local(local)))
+                        .into_iter()
+                        .collect::<Vec<_>>();
                 }
                 Self::from_account(account, now, near_cap)
+                    .into_iter()
+                    .chain(Self::providers(account, now))
+                    .collect()
             })
             .collect();
         rows.sort_by_key(|row| !row.status.has_reading());
@@ -352,6 +358,37 @@ impl QuotaRow {
             )
         };
         Some(Self::of(account, status))
+    }
+
+    /// One row per OpenCode provider, titled `opencode groq` so it sorts under the OpenCode row.
+    fn providers(
+        account: &AccountQuota,
+        now: &DateTime<impl TimeZone<Offset: Display>>,
+    ) -> Vec<Self> {
+        account
+            .providers
+            .iter()
+            .map(|provider| {
+                let (available, text) = match provider.state {
+                    ProviderState::Until(until) if until > now.to_utc() => (
+                        false,
+                        format!("Not available until {}", short_time(until, now)),
+                    ),
+                    ProviderState::Unavailable => (false, "Not available".to_owned()),
+                    ProviderState::Until(_) | ProviderState::Available => {
+                        (true, "Available".to_owned())
+                    }
+                };
+                Self {
+                    account: format!("{} {}", account.account, provider.name),
+                    program: program_of(&account.quota.agent).to_owned(),
+                    status: QuotaStatus::Availability(Availability {
+                        available,
+                        text: format!("{text} · {}", provider.tokens_text()),
+                    }),
+                }
+            })
+            .collect()
     }
 
     fn of(account: &AccountQuota, status: QuotaStatus) -> Self {
@@ -1304,6 +1341,7 @@ mod tests {
                 },
                 agents: vec!["copilot".into()],
                 free_allowance: None,
+                providers: Vec::new(),
             },
             &names,
         )
@@ -1339,6 +1377,7 @@ mod tests {
                 },
                 agents: vec![account.into()],
                 free_allowance: None,
+                providers: Vec::new(),
             },
             &Names::from_pairs([]),
         )

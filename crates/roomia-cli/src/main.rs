@@ -2463,6 +2463,7 @@ fn run(
                 .as_ref()
                 .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
             instances::refresh_quotas(path, &workspace, &settings, &selected)?;
+            core_instances::learn_opencode_providers(&selected);
             if refresh {
                 for line in instances::refresh_accounts(
                     path,
@@ -2479,7 +2480,13 @@ fn run(
             let now = Utc::now();
             println!("{:<16} Quota", "Account");
             let names = roomia_core::names::Names::load();
-            for core_instances::AccountQuota { quota, agents, .. } in quotas {
+            for core_instances::AccountQuota {
+                quota,
+                agents,
+                providers,
+                ..
+            } in quotas
+            {
                 let aliases = agents
                     .iter()
                     .filter(|name| **name != quota.agent)
@@ -2517,6 +2524,9 @@ fn run(
                     details.push(error.clone());
                 }
                 println!("{name:<16} {}", details.join(" · "));
+                for provider in &providers {
+                    println!("  {:<14} {}", provider.name, provider_line(provider, now));
+                }
             }
         }
         Action::Briefing { leader } => {
@@ -2671,6 +2681,18 @@ fn interactive_instance(agent: &str, room: &Room) -> Result<(core_instances::Ins
     };
     instance.configure(&mut config);
     Ok((instance, config))
+}
+
+/// One OpenCode provider under the OpenCode row: `Available · 1200 tokens today`.
+fn provider_line(
+    provider: &roomia_core::quota::ProviderStatus,
+    now: chrono::DateTime<Utc>,
+) -> String {
+    format!(
+        "{} · {}",
+        provider.availability(now).1,
+        provider.tokens_text()
+    )
 }
 
 fn interactive_command(

@@ -140,6 +140,7 @@ mod tests {
                 },
                 agents: vec![account.to_owned()],
                 free_allowance: None,
+                providers: Vec::new(),
             },
             &roomia_core::names::Names::from_pairs([]),
         )
