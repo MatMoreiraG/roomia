@@ -1446,7 +1446,7 @@ effort = "max"
         assert_eq!(settings.effort("claude"), None);
         for (line, reason) in [
             ("args = [false]", "array of strings"),
-            ("effort = 'ultra'", "unsupported effort"),
+            ("effort = 'extreme'", "unsupported effort"),
         ] {
             fs::write(&path, format!("[codex]\n{line}"))?;
             let error = format!("{:#}", Settings::load(dir.path()).err().unwrap());

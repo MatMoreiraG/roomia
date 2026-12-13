@@ -1173,7 +1173,7 @@ impl SettingsWindow {
                     } else {
                         &row.value
                     };
-                    let choices = menu.choices().into_iter();
+                    let choices = menu.choices();
                     self.choice_control(&target, shown, &row.value, choices, cx)
                 }
                 // A plan that lists models: a dropdown. No list: the text field, as before.

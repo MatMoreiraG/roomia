@@ -61,7 +61,7 @@ pub fn estimate_call_cost(
     let thinking_tokens = match thinking {
         Thinking::Low => 10_000,
         Thinking::Medium => 40_000,
-        Thinking::High | Thinking::Xhigh | Thinking::Max => 80_000,
+        Thinking::High | Thinking::Xhigh | Thinking::Max | Thinking::Ultra => 80_000,
     };
     let low = points(1, input_tokens, expected_output_tokens);
     let high = low + output_points(thinking_tokens);

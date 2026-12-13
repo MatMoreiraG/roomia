@@ -249,6 +249,7 @@ pub enum Effort {
     High,
     Xhigh,
     Max,
+    Ultra,
 }
 
 impl Effort {
@@ -261,7 +262,16 @@ impl Effort {
             Self::High => "high",
             Self::Xhigh => "xhigh",
             Self::Max => "max",
+            Self::Ultra => "ultra",
         }
+    }
+
+    /// Codex can run its catalog's ultra level when the role allows maximum effort.
+    pub fn allowed_by(self, adapter: &str, ceiling: Self) -> bool {
+        if self == Self::Ultra {
+            return adapter == "codex" && ceiling >= Self::Max;
+        }
+        self <= ceiling
     }
 }
 
@@ -271,9 +281,12 @@ impl FromStr for Effort {
     fn from_str(value: &str) -> Result<Self> {
         Self::ALL
             .into_iter()
+            .chain([Self::Ultra])
             .find(|level| level.name() == value)
             .with_context(|| {
-                format!("unsupported effort {value:?}; expected low, medium, high, xhigh, or max")
+                format!(
+                    "unsupported effort {value:?}; expected low, medium, high, xhigh, max, or ultra"
+                )
             })
     }
 }
@@ -461,7 +474,7 @@ impl Config {
     ) -> Result<()> {
         anyhow::ensure!(
             self.effort
-                .is_none_or(|effort| effort <= capabilities.max_effort),
+                .is_none_or(|effort| effort.allowed_by(adapter, capabilities.max_effort)),
             "{role} role caps effort at {}",
             capabilities.max_effort.name()
         );
@@ -487,6 +500,7 @@ impl Config {
             spent: Duration::ZERO,
             cli: false,
             log: true,
+            output_limit: None,
             result_grace: RESULT_EXIT_GRACE,
         }
     }
@@ -2171,6 +2185,7 @@ pub(crate) struct ProcessLimits {
     spent: Duration,
     cli: bool,
     log: bool,
+    output_limit: Option<usize>,
     /// Time allowed to exit after the final event; only `spawn_until_final` reads it.
     result_grace: Duration,
 }
@@ -2183,6 +2198,7 @@ impl From<Duration> for ProcessLimits {
             spent: Duration::ZERO,
             cli: false,
             log: true,
+            output_limit: None,
             result_grace: RESULT_EXIT_GRACE,
         }
     }
@@ -2243,6 +2259,19 @@ pub fn capture(cmd: Command, timeout: Duration) -> Result<Output> {
         cmd,
         ProcessLimits {
             log: false,
+            ..timeout.into()
+        },
+        |_| Ok(()),
+    )
+}
+
+/// Capture a catalog without logging, with a bound on stdout and stderr together.
+pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<Output> {
+    spawn(
+        cmd,
+        ProcessLimits {
+            log: false,
+            output_limit: Some(16 << 20),
             ..timeout.into()
         },
         |_| Ok(()),
@@ -2520,6 +2549,12 @@ fn spawn_watched(
                 .min(Duration::from_millis(20));
             match recv.recv_timeout(wait) {
                 Ok(Message::Stdout(bytes)) => {
+                    anyhow::ensure!(
+                        limits
+                            .output_limit
+                            .is_none_or(|max| stdout.len() + stderr.len() + bytes.len() <= max),
+                        "CLI output exceeded its limit"
+                    );
                     last_output = Instant::now();
                     let offset = stdout.len();
                     stdout.extend(&bytes);
@@ -2540,6 +2575,12 @@ fn spawn_watched(
                     stdout_done = true;
                 }
                 Ok(Message::Stderr(bytes)) => {
+                    anyhow::ensure!(
+                        limits
+                            .output_limit
+                            .is_none_or(|max| stdout.len() + stderr.len() + bytes.len() <= max),
+                        "CLI output exceeded its limit"
+                    );
                     last_output = Instant::now();
                     if log_output {
                         jobs::output(&bytes);
