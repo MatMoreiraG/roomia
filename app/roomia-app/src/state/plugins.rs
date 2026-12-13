@@ -1,15 +1,25 @@
 //! Plugin import, installed rows and permission changes.
 
-use std::{ffi::OsStr, fs, io, sync::Arc};
+use std::{
+    env,
+    ffi::OsStr,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
+use roomia_core::room::Room;
+use roomia_platform::fs as platform_fs;
 use roomia_plugin::{
     broker,
     grants::{self, By, Grants},
     install::{self, Package, Paths},
     manifest::Manifest,
 };
+
+use super::plugin_approval::{AppApprover, ApprovalSender};
 
 pub struct PluginRow {
     pub manifest: Arc<Manifest>,
@@ -126,6 +136,54 @@ pub fn require_person() -> Result<()> {
         "Changing plugin grants requires a person outside a Roomia call"
     );
     Ok(())
+}
+
+pub fn run_installed(
+    id: &str,
+    room: Option<&Path>,
+    roomia: Option<&Path>,
+    requests: ApprovalSender,
+) -> Result<()> {
+    require_person()?;
+    let paths = Paths::user()?;
+    let (dir, manifest) = broker::installed(&paths.plugins, id)?;
+    let host = plugin_host(roomia)?;
+    let log_dir = broker::default_log_dir().context("Could not locate the plugin activity log")?;
+    let room = room
+        .filter(|_| grants::declared(&manifest, "room-status"))
+        .and_then(|path| Room::open(path).ok());
+    let approver = AppApprover::new(requests, manifest.id.clone(), manifest.name.clone());
+    broker::run_in_room_with_approver(
+        &host,
+        &dir,
+        manifest,
+        &paths,
+        &log_dir,
+        room,
+        Some(Arc::new(approver)),
+    )
+}
+
+fn plugin_host(roomia: Option<&Path>) -> Result<PathBuf> {
+    let name = platform_fs::executable_name("roomia-plugin-host");
+    let app = env::current_exe().ok();
+    let path = env::var_os("PATH");
+    app.as_deref()
+        .into_iter()
+        .chain(roomia)
+        .map(|exe| exe.with_file_name(name.as_ref()))
+        .chain(
+            path.iter()
+                .flat_map(env::split_paths)
+                .map(|dir| dir.join(name.as_ref())),
+        )
+        .find(|file| {
+            file.metadata()
+                .is_ok_and(|meta| platform_fs::is_executable(file, &meta))
+        })
+        .context("Could not find roomia-plugin-host")?
+        .canonicalize()
+        .context("Resolving roomia-plugin-host")
 }
 
 pub fn read_rows(paths: &Paths, now: DateTime<Utc>) -> Result<Vec<PluginRow>> {

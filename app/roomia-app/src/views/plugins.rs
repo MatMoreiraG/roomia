@@ -1,7 +1,10 @@
 //! The Plugins window, custom imports and installed permission switches.
 
 use std::{
-    sync::Arc,
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, mpsc::Receiver},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -9,19 +12,23 @@ use anyhow::{Context as _, Result};
 use chrono::Utc;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, Entity, FocusHandle,
-    FontWeight, KeyDownEvent, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, ease_in_out, prelude::*, px, size,
+    FontWeight, KeyDownEvent, SharedString, TitlebarOptions, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
+    ease_in_out, prelude::*, px, size,
 };
 use roomia_plugin::{install::Paths, manifest::Manifest};
 
 use super::{
-    RoomiaApp, plugin_install,
+    RoomiaApp,
+    plugin_approval::ApprovalDialog,
+    plugin_install,
     plugin_log::ActivityPanel,
     widgets::{Fonts, Icon, button, hsla, icon, note, tip, toggle},
 };
 use crate::{
     state::{
         line_input::{self, LineInput, Outcome},
+        plugin_approval::{self, Answer, ApprovalSender, Request},
         plugins::{self, InstallReview, PermissionRow, PluginRow},
     },
     theme::Theme,
@@ -72,6 +79,7 @@ impl RoomiaApp {
         }
         let theme = self.theme.clone();
         let fonts = self.fonts.clone();
+        let main = cx.entity().downgrade();
         let s = &theme.sizes;
         let bounds = Bounds::centered(
             None,
@@ -93,7 +101,15 @@ impl RoomiaApp {
                 app_id: Some("roomia-plugins".into()),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| PluginsWindow::new(theme, fonts, cx)),
+            move |window, cx| {
+                let plugins = cx.new(|cx| PluginsWindow::new(main, theme, fonts, cx));
+                let weak = plugins.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    let _ = weak.update(cx, |plugins, cx| plugins.close_approval(cx));
+                    true
+                });
+                plugins
+            },
         );
         self.plugins_window = match opened {
             Ok(handle) => Some(handle),
@@ -107,6 +123,7 @@ impl RoomiaApp {
 }
 
 pub(super) struct PluginsWindow {
+    main: WeakEntity<RoomiaApp>,
     theme: Arc<Theme>,
     fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
@@ -123,11 +140,22 @@ pub(super) struct PluginsWindow {
     url: LineInput,
     url_focus: FocusHandle,
     install_focus: FocusHandle,
+    running: BTreeMap<String, JoinHandle<Result<()>>>,
+    approval_sender: ApprovalSender,
+    approval_requests: Receiver<Request>,
+    approval_dialog: Option<WindowHandle<ApprovalDialog>>,
 }
 
 impl PluginsWindow {
-    fn new(theme: Arc<Theme>, fonts: Fonts, cx: &mut Context<Self>) -> Self {
+    fn new(
+        main: WeakEntity<RoomiaApp>,
+        theme: Arc<Theme>,
+        fonts: Fonts,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (approval_sender, approval_requests) = plugin_approval::channel();
         Self {
+            main,
             theme,
             fonts,
             applied_appearance: None,
@@ -144,6 +172,102 @@ impl PluginsWindow {
             url: LineInput::default(),
             url_focus: cx.focus_handle(),
             install_focus: cx.focus_handle(),
+            running: BTreeMap::new(),
+            approval_sender,
+            approval_requests,
+            approval_dialog: None,
+        }
+    }
+
+    fn run_plugin(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) {
+        if self.running.contains_key(id) {
+            return;
+        }
+        let Ok((room, roomia)) = self.main.read_with(cx, |app, _| {
+            (
+                app.shell.selected().map(Path::to_owned),
+                app.roomia.as_ref().ok().cloned(),
+            )
+        }) else {
+            return;
+        };
+        let requests = self.approval_sender.clone();
+        let plugin = id.to_owned();
+        let run = thread::Builder::new()
+            .name("roomia-app-plugin".into())
+            .spawn(move || {
+                plugins::run_installed(&plugin, room.as_deref(), roomia.as_deref(), requests)
+            });
+        self.error = None;
+        match run {
+            Ok(worker) => {
+                let start_watcher = self.running.is_empty() && self.approval_dialog.is_none();
+                self.running.insert(id.to_owned(), worker);
+                if start_watcher {
+                    self.watch_runs(window, cx);
+                }
+            }
+            Err(error) => self.error = Some(format!("Could not start {id}: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn watch_runs(&self, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let Ok(true) = this.update_in(cx, |plugins, _, cx| {
+                    plugins.show_next_approval(cx);
+                    let finished: Vec<_> = plugins
+                        .running
+                        .iter()
+                        .filter(|(_, worker)| worker.is_finished())
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in finished {
+                        if let Some(worker) = plugins.running.remove(&id) {
+                            let result = worker.join().unwrap_or_else(|_| {
+                                Err(anyhow::anyhow!("Plugin worker stopped unexpectedly"))
+                            });
+                            if let Err(error) = result {
+                                plugins.error = Some(format!("{id}: {error:#}"));
+                            }
+                            cx.notify();
+                        }
+                    }
+                    !plugins.running.is_empty() || plugins.approval_dialog.is_some()
+                }) else {
+                    break;
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn show_next_approval(&mut self, cx: &mut Context<Self>) {
+        if self
+            .approval_dialog
+            .is_some_and(|dialog| dialog.read(cx).is_ok())
+        {
+            return;
+        }
+        self.approval_dialog = None;
+        while let Ok(request) = self.approval_requests.try_recv() {
+            if !request.remaining().is_zero()
+                && let Ok(dialog) =
+                    ApprovalDialog::open(request, self.theme.clone(), self.fonts.clone(), cx)
+            {
+                self.approval_dialog = Some(dialog);
+                break;
+            }
+        }
+    }
+
+    fn close_approval(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.approval_dialog.take() {
+            let _ = dialog.update(cx, |dialog, window, _| dialog.dismiss(Answer::Deny, window));
         }
     }
 
@@ -409,7 +533,10 @@ impl PluginsWindow {
                         self.fonts.ui.clone(),
                     ))
                     .child(icon(Icon::Close, s.icon, c.faint))
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_approval(cx);
+                        window.remove_window();
+                    })),
             )
     }
 
@@ -597,6 +724,8 @@ impl PluginsWindow {
                     .children(self.rows.iter().map(|row| {
                         let manifest = &row.manifest;
                         let plugin = manifest.clone();
+                        let run_id = manifest.id.clone();
+                        let running = self.running.contains_key(&run_id);
                         div()
                             .id(SharedString::from(manifest.id.clone()))
                             .flex()
@@ -620,14 +749,42 @@ impl PluginsWindow {
                                             .child(manifest.name.clone()),
                                     )
                                     .child(
-                                        button(theme, "plugin-activity", "Activity", false)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let theme = this.theme.clone();
-                                                this.activity = Some(cx.new(|cx| {
-                                                    ActivityPanel::new(&plugin, theme, cx)
-                                                }));
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .flex()
+                                            .gap(px(s.small))
+                                            .child(
+                                                button(
+                                                    theme,
+                                                    "run-plugin",
+                                                    if running { "Running…" } else { "Run" },
+                                                    false,
+                                                )
+                                                .when(running, |el| {
+                                                    el.cursor_default()
+                                                        .opacity(theme.opacity.stopped)
+                                                })
+                                                .when(!running, |el| {
+                                                    el.on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.run_plugin(&run_id, window, cx);
+                                                        },
+                                                    ))
+                                                }),
+                                            )
+                                            .child(
+                                                button(theme, "plugin-activity", "Activity", false)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            let theme = this.theme.clone();
+                                                            this.activity = Some(cx.new(|cx| {
+                                                                ActivityPanel::new(
+                                                                    &plugin, theme, cx,
+                                                                )
+                                                            }));
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             )
                             .child(

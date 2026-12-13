@@ -48,6 +48,7 @@ pub mod note_tree;
 pub mod open_external;
 pub mod panes;
 pub mod plan_label;
+pub mod plugin_approval;
 pub mod plugin_log;
 pub mod plugins;
 pub mod project;
