@@ -292,6 +292,29 @@ pub mod process {
         imp::on_shutdown(handler)
     }
 
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn store_stop() {
+        STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make a stop request (SIGINT or SIGTERM on Unix) set the flag read by
+    /// [`stop_requested`]. Fails where [`on_shutdown`] is unsupported.
+    pub fn install_stop_flag() -> io::Result<()> {
+        on_shutdown(store_stop)
+    }
+
+    /// Whether this process was asked to stop since [`install_stop_flag`]. It stays false
+    /// where no stop signal can be installed.
+    pub fn stop_requested() -> bool {
+        STOP.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set or clear the flag as if a stop signal had arrived.
+    pub fn set_stop_requested(stop: bool) {
+        STOP.store(stop, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Install the handlers that forward SIGHUP and SIGTERM to the child set by
     /// [`forward_stop_to`] and ignore SIGINT and SIGQUIT, so a CLI run in the foreground
     /// gets them from its own terminal. Call it before spawning the child.
