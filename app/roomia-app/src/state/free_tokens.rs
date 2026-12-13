@@ -1,12 +1,14 @@
 //! Tokens spent in a room by free agents, for the right corner of the tab bar. The plan is the
 //! same label the screen shows next to an account name (`plan_label`, with the `plan_labels`
 //! override from `settings.json`), falling back to the quota reading (`Quota::plan`).
-//! OpenCode jobs use their model's provider class. Tokens come from the same cost history
+//! OpenCode jobs use their model's classification when recorded and count as free when the
+//! model is missing because the default model is free. Tokens come from the same cost history
 //! `roomia cost` reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use roomia_core::{
+    adapters::opencode::ProviderClass,
     instances::Agent,
     plans,
     room::CostEntry,
@@ -82,8 +84,18 @@ fn free_names_with(
 /// its account when it has one, else to its agent. An entry whose model is known to be paid
 /// (`model_is_free` is `Some(false)`) is left out even on a free account.
 pub fn by_agent(costs: &[CostEntry], free: &FreeAccounts) -> Vec<(String, u64)> {
-    let mut totals = BTreeMap::<String, u64>::new();
     let mut classes = None;
+    by_agent_with(costs, free, |id| {
+        classes.get_or_insert_with(ModelClasses::load).classify(id)
+    })
+}
+
+fn by_agent_with(
+    costs: &[CostEntry],
+    free: &FreeAccounts,
+    mut classify: impl FnMut(&str) -> ProviderClass,
+) -> Vec<(String, u64)> {
+    let mut totals = BTreeMap::<String, u64>::new();
     for entry in costs.iter().filter(|entry| entry.job.is_some()) {
         let name = entry.account.as_ref().unwrap_or(&entry.agent);
         let catalog = free
@@ -91,13 +103,11 @@ pub fn by_agent(costs: &[CostEntry], free: &FreeAccounts) -> Vec<(String, u64)> 
             .get(name)
             .or_else(|| free.opencode.get(&entry.agent));
         let counts = if entry.agent == "opencode" || catalog.is_some() {
-            entry.model.as_deref().is_some_and(|model| {
+            entry.model.as_deref().is_none_or(|model| {
                 let id = model.split_once('#').map_or(model, |(id, _)| id);
                 catalog.is_some_and(|models| models.contains(id))
-                    || classes
-                        .get_or_insert_with(ModelClasses::load)
-                        .classify(id)
-                        .counts_as_free()
+                    || id.ends_with(":free")
+                    || classify(id) == ProviderClass::Free
             })
         } else {
             (free.plans.contains(name) || free.plans.contains(&entry.agent))
@@ -259,7 +269,43 @@ mod tests {
             model_entry("work", Some("custom/zero#high")),
             model_entry("work", None),
         ];
-        assert_eq!(by_agent(&costs, &free), vec![("work".to_owned(), 110)]);
+        // Jobs without a recorded model also count because the default is free.
+        assert_eq!(by_agent(&costs, &free), vec![("work".to_owned(), 220)]);
+    }
+
+    #[test]
+    fn opencode_counts_jobs_without_a_recorded_model() {
+        let costs = [model_entry("opencode", None)];
+        assert_eq!(
+            by_agent(&costs, &FreeAccounts::default()),
+            vec![("opencode".to_owned(), 110)]
+        );
+    }
+
+    #[test]
+    fn opencode_counts_only_free_models() {
+        let free = FreeAccounts {
+            opencode: BTreeMap::from([(
+                "opencode".to_owned(),
+                BTreeSet::from(["mixed/zero".to_owned()]),
+            )]),
+            ..FreeAccounts::default()
+        };
+        for (model, class, expected) in [
+            ("mixed/priced", ProviderClass::FreeTier, false),
+            ("mixed/zero", ProviderClass::FreeTier, true),
+            ("mixed/model:free#high", ProviderClass::FreeTier, true),
+            ("free/model", ProviderClass::Free, true),
+            ("paid/model", ProviderClass::Paid, false),
+        ] {
+            let costs = [model_entry("opencode", Some(model))];
+            let totals = by_agent_with(&costs, &free, |_| class);
+            assert_eq!(
+                totals.first().map(|(_, tokens)| *tokens),
+                expected.then_some(110),
+                "{model}"
+            );
+        }
     }
 
     #[test]
