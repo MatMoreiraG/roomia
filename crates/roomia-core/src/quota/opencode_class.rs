@@ -4,13 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const FREE_TIER_PROVIDERS: &[&str] = &[
-    "groq",
-    "cloudflare-workers-ai",
-    "google",
-    "nvidia",
-    "sambanova",
-];
+const FREE_TIER_PROVIDERS: &[&str] = &["groq", "cloudflare-workers-ai", "google", "nvidia"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderClass {
