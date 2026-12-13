@@ -21,7 +21,7 @@ const MARKER: &str = "room-id";
 const VERSION: u32 = 1;
 
 /// The UUID carried by an enrolled room directory.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct RoomId(String);
 
@@ -77,7 +77,7 @@ impl RoomId {
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DirectoryId {
     device: u64,
     inode: u64,
@@ -95,9 +95,9 @@ impl DirectoryId {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Binding {
-    version: u32,
+    pub(crate) version: u32,
     pub(crate) id: RoomId,
     pub(crate) room: PathBuf,
     pub(crate) workspace: PathBuf,
@@ -240,7 +240,8 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
 
     let configured = Room::open(&room)?;
     let room_key = state::path_digest(&room);
-    let reserved = existing_reservation(dir, &room_key)?;
+    let registry = dir.parent().context("identity store has no registry")?;
+    let reserved = existing_reservation(dir, &room_key, &room)?;
     if let Some(binding) = &reserved {
         binding.verify_owner(&room, &directory)?;
         if let Some(id) = &marker
@@ -268,12 +269,31 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
             },
         };
         let workspace = configured.workspace().canonicalize()?;
+        let workspace_directory = DirectoryId::of(&fs::metadata(&workspace)?)?;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let workspace_key = crate::room_locator::workspace_key(
+            dir.parent()
+                .and_then(Path::parent)
+                .context("identity store has no state directory")?,
+            &workspace,
+            &workspace_directory,
+        )?;
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let workspace_key = state::path_digest(&workspace);
+        let room_key = if crate::registry::key_owner(registry, &room_key)?
+            .is_some_and(|owner| owner != id.to_string())
+        {
+            let replacement = crate::registry::unbound_room_key(&room_key, &directory)?;
+            crate::registry::binding_key(registry, &replacement, &id)?
+        } else {
+            room_key
+        };
         let binding = Binding {
             version: VERSION,
             id: id.clone(),
             room: room.clone(),
-            workspace_directory: DirectoryId::of(&fs::metadata(&workspace)?)?,
-            workspace_key: state::path_digest(&workspace),
+            workspace_directory,
+            workspace_key,
             workspace,
             room_directory: DirectoryId::of(&room_lock.0.metadata()?)?,
             room_key,
@@ -295,7 +315,7 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
     Ok(id)
 }
 
-fn existing_reservation(dir: &Path, key: &str) -> Result<Option<Binding>> {
+fn existing_reservation(dir: &Path, key: &str, room: &Path) -> Result<Option<Binding>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -307,7 +327,13 @@ fn existing_reservation(dir: &Path, key: &str) -> Result<Option<Binding>> {
             continue;
         };
         if let Some(binding) = Binding::read(dir, &id)?
-            && binding.room_key == key
+            && (binding.room == room
+                || (binding.room_key == key
+                    && crate::registry::key_owner(
+                        dir.parent().context("identity store has no registry")?,
+                        key,
+                    )?
+                    .is_none()))
         {
             return Ok(Some(binding));
         }

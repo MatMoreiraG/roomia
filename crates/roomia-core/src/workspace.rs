@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    jobs,
+    jobs, registry,
     room::{Room, atomic_write, warn_corrupt},
     state::{self, UnlockOnDrop},
     trust::shell_quote,
@@ -2959,20 +2959,35 @@ struct Holder {
 }
 
 impl Holder {
-    fn active_in(directory: &Path) -> Result<String> {
+    fn active_in(directory: &Path, reap: bool) -> Result<String> {
         let mut labels = BTreeSet::new();
-        for entry in fs::read_dir(directory)? {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !reap => {
+                return Ok("the workspace lock".into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let path = entry?.path();
-            let file = File::open(&path)?;
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound && !reap => continue,
+                Err(error) => return Err(error.into()),
+            };
             match file.try_lock_shared() {
-                Ok(()) => {
+                Ok(()) if reap => {
                     file.unlock()?;
                     fs::remove_file(&path)?;
                 }
-                Err(TryLockError::WouldBlock) => {
-                    let label = fs::read_to_string(&path)?;
-                    labels.insert(label);
-                }
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => match fs::read_to_string(&path) {
+                    Ok(label) => {
+                        labels.insert(label);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound && !reap => {}
+                    Err(error) => return Err(error.into()),
+                },
                 Err(error) => return Err(error.into()),
             }
         }
@@ -2982,6 +2997,11 @@ impl Holder {
             labels.into_iter().collect::<Vec<_>>().join(", ")
         })
     }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn describe_workspace_holders(directory: &Path) -> Result<String> {
+    Holder::active_in(directory, false)
 }
 
 struct WorkspaceLock {
@@ -3024,23 +3044,22 @@ impl Workspace {
     }
 
     fn lock_with(room: &Room, access: Access, job: Option<(&jobs::Jobs, &str)>) -> Result<Self> {
-        let root = room
-            .workspace()
-            .canonicalize()
-            .context("could not resolve workspace")?;
-        let state = workspace_state(room, &root)?;
-        let file = open_lock(&state.with_extension("lock"))?;
+        let location = WorkspaceState::resolve(room)?;
+        let file = open_lock(&location.path.with_extension("lock"))?;
+        let verify = || location.verify_room(room);
         let lock = if let Some((jobs, id)) = job {
-            Self::acquire_for_job(file, &state, room, access, jobs, id)?
+            Self::acquire_for_job(file, &location.path, room, access, jobs, id, verify)?
         } else {
             acquire(&file, access)?;
+            let lock = UnlockOnDrop(file);
+            verify()?;
             WorkspaceLock {
-                lock: Some(UnlockOnDrop(file)),
+                lock: Some(lock),
                 holder: None,
             }
         };
         state::edit_json(
-            &state.with_extension("writer-generation"),
+            &location.path.with_extension("writer-generation"),
             |generation: &mut u64| {
                 *generation = generation
                     .checked_add(1)
@@ -3049,8 +3068,8 @@ impl Workspace {
             },
         )?;
         Ok(Self {
-            root,
-            state,
+            root: location.root,
+            state: location.path,
             access,
             _lock: lock,
         })
@@ -3063,13 +3082,13 @@ impl Workspace {
         access: Access,
         jobs: &jobs::Jobs,
         id: &str,
+        verify: impl Fn() -> Result<()>,
     ) -> Result<WorkspaceLock> {
         let label = jobs
             .workspace_label(id, room)
             .context("workspace job has no chair")?;
         let directory = state.with_extension("holders");
         fs::create_dir_all(&directory)?;
-        let path = directory.join(format!("{}-{id}", state::path_digest(room.path())));
         let mut previous = None;
         loop {
             if jobs::cancellable() {
@@ -3081,7 +3100,10 @@ impl Workspace {
             match try_acquire(&file, access) {
                 Ok(()) => {
                     let lock = UnlockOnDrop(file);
-                    Holder::active_in(&directory)?;
+                    verify()?;
+                    let key = registry::storage_key(&registry::directory()?, room)?;
+                    let path = directory.join(format!("{key}-{id}"));
+                    Holder::active_in(&directory, true)?;
                     let lease = open_lock(&path)?;
                     lease.lock()?;
                     let mut lease = UnlockOnDrop(lease);
@@ -3104,7 +3126,8 @@ impl Workspace {
                     });
                 }
                 Err(TryLockError::WouldBlock) => {
-                    let holder = Holder::active_in(&directory)?;
+                    verify()?;
+                    let holder = Holder::active_in(&directory, true)?;
                     if previous.as_ref() != Some(&holder) {
                         jobs.wait_for_workspace(id, &holder)?;
                         previous = Some(holder);
@@ -3119,6 +3142,7 @@ impl Workspace {
 
     pub(crate) fn start(&self, room: &Room, id: &str) -> Result<Call<'_>> {
         let (key, before) = if self.access == Access::Shared {
+            let room_key = registry::storage_key(&registry::directory()?, room)?;
             self.update(true, |ledger, snapshot| {
                 let snapshot =
                     snapshot.context("could not capture workspace before shared call")?;
@@ -3127,7 +3151,7 @@ impl Workspace {
                 ledger.next = serial
                     .checked_add(1)
                     .context("workspace call counter overflow")?;
-                let key = format!("{}:{id}:{serial}", state::path_digest(room.path()));
+                let key = format!("{room_key}:{id}:{serial}");
                 if let Some(label) = jobs::Jobs::new(room).workspace_label(id, room) {
                     ledger.labels.insert(key.clone(), label);
                 }
@@ -3196,30 +3220,87 @@ impl Workspace {
     }
 }
 
-fn workspace_state(room: &Room, root: &Path) -> Result<PathBuf> {
-    let directory = state::directory("workspaces")?;
-    anyhow::ensure!(
-        !directory.starts_with(room.path()),
-        "workspace locks must be outside the room"
-    );
-    Ok(directory.join(state::path_digest(root)))
+struct WorkspaceState {
+    root: PathBuf,
+    path: PathBuf,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    directory_id: crate::room_identity::DirectoryId,
+}
+
+impl WorkspaceState {
+    fn resolve(room: &Room) -> Result<Self> {
+        let root = room
+            .workspace()
+            .canonicalize()
+            .context("could not resolve workspace")?;
+        let directory = state::directory("workspaces")?;
+        ensure!(
+            !directory.starts_with(room.path()),
+            "workspace locks must be outside the room"
+        );
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            room.verify_directory()?;
+            let directory_id = room.verify_workspace(&root)?;
+            let key =
+                crate::room_locator::workspace_key(&state::base_path()?, &root, &directory_id)?;
+            Ok(Self {
+                root,
+                path: directory.join(key),
+                directory_id,
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        Ok(Self {
+            path: directory.join(state::path_digest(&root)),
+            root,
+        })
+    }
+
+    fn verify_room(&self, _room: &Room) -> Result<()> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            _room.verify_directory()?;
+            ensure!(
+                self.is_current()?,
+                "workspace changed at {}",
+                self.root.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn is_current(&self) -> Result<bool> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let Some((root, id)) = crate::room_locator::directory_at(&self.root, false)? else {
+                return Ok(false);
+            };
+            if id != self.directory_id {
+                return Ok(false);
+            }
+            let key = crate::room_locator::workspace_key(&state::base_path()?, &root, &id)?;
+            return Ok(self
+                .path
+                .file_name()
+                .is_some_and(|name| name == key.as_str()));
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        Ok(true)
+    }
 }
 
 /// Viewers can run alongside a writer. Take snapshots only when no writer holds the lock
 /// and compare them only if no writer acquired the lock between the two.
 pub(crate) struct ReadOnlyCall {
-    root: PathBuf,
-    state: PathBuf,
+    location: WorkspaceState,
     before: Option<(u64, WorkspaceDiff)>,
 }
 
 impl ReadOnlyCall {
     pub(crate) fn start(room: &Room) -> Result<Self> {
-        let root = room.workspace().canonicalize()?;
-        let state = workspace_state(room, &root)?;
         let mut call = Self {
-            root,
-            state,
+            location: WorkspaceState::resolve(room)?,
             before: None,
         };
         call.before = call.capture()?;
@@ -3227,17 +3308,25 @@ impl ReadOnlyCall {
     }
 
     fn capture(&self) -> Result<Option<(u64, WorkspaceDiff)>> {
-        let file = open_lock(&self.state.with_extension("lock"))?;
+        let file = open_lock(&self.location.path.with_extension("lock"))?;
         match try_acquire(&file, Access::Exclusive) {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(error) => return Err(error.into()),
         }
         let _lock = UnlockOnDrop(file);
-        let generation = state::read_json(&self.state.with_extension("writer-generation"))?;
-        let directory = self.state.parent().expect("workspace state directory");
+        if !self.location.is_current()? {
+            return Ok(None);
+        }
+        let generation = state::read_json(&self.location.path.with_extension("writer-generation"))?;
+        let directory = self
+            .location
+            .path
+            .parent()
+            .expect("workspace state directory");
+        let root = &self.location.root;
         Ok(
-            WorkspaceDiff::capture(&self.root, directory.strip_prefix(&self.root).ok())
+            WorkspaceDiff::capture(root, directory.strip_prefix(root).ok())
                 .ok()
                 .map(|snapshot| (generation, snapshot)),
         )
@@ -3248,7 +3337,10 @@ impl ReadOnlyCall {
             && let Some((after_generation, after)) = self.capture()?
             && *generation == after_generation
         {
-            return Ok(Report::exclusive(before.changes(&after, &self.root), false));
+            return Ok(Report::exclusive(
+                before.changes(&after, &self.location.root),
+                false,
+            ));
         }
         Ok(Report::read_only())
     }

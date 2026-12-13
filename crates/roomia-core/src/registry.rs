@@ -198,7 +198,7 @@ pub(crate) fn key_owner_path(dir: &Path, key: &str) -> PathBuf {
     dir.join("key-owners").join(key)
 }
 
-fn key_owner(dir: &Path, key: &str) -> Result<Option<String>> {
+pub(crate) fn key_owner(dir: &Path, key: &str) -> Result<Option<String>> {
     let path = key_owner_path(dir, key);
     match fs::read_to_string(&path) {
         Ok(id) => Ok(Some(id)),
@@ -225,6 +225,14 @@ pub(crate) fn binding_key(dir: &Path, key: &str, id: &RoomId) -> Result<String> 
     Ok(separate)
 }
 
+pub(crate) fn unbound_room_key(legacy: &str, directory: &DirectoryId) -> Result<String> {
+    Ok(state::digest(&serde_json::to_vec(&(
+        "unbound room",
+        legacy,
+        directory,
+    ))?))
+}
+
 fn key_for_path(dir: &Path, room: &Path) -> Result<String> {
     if dir.join("key-owners").try_exists()? {
         return storage_key(dir, &Room::open(room)?);
@@ -242,11 +250,7 @@ pub(crate) fn storage_key(dir: &Path, room: &Room) -> Result<String> {
             // Legacy enrollment looks up the key this spelling used before the rename.
             // An unbound replacement uses its own directory identity for these stores.
             let directory = DirectoryId::of(&fs::metadata(room.path())?)?;
-            return Ok(state::digest(&serde_json::to_vec(&(
-                "unbound room",
-                legacy,
-                directory,
-            ))?));
+            return unbound_room_key(&legacy, &directory);
         }
         return Ok(legacy);
     };
@@ -257,7 +261,7 @@ pub(crate) fn storage_key(dir: &Path, room: &Room) -> Result<String> {
         "room binding path changed"
     );
     let key = binding_key(dir, &binding.room_key, &id)?;
-    if key != binding.room_key || key_owner(dir, &key)?.is_some() {
+    if key != legacy || key_owner(dir, &key)?.is_some() {
         return Ok(key);
     }
     Ok(legacy)

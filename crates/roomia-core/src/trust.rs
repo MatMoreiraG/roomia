@@ -20,6 +20,7 @@ fn path_in(base: &Path) -> PathBuf {
     base.join("trusted.json")
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn entries_in(base: &Path) -> Result<BTreeSet<PathBuf>> {
     state::read_json(&path_in(base))
 }
@@ -30,17 +31,55 @@ pub(crate) fn rename_marker(base: &Path, workspace: &Path) -> PathBuf {
         .join(state::path_digest(workspace))
 }
 
-pub(crate) fn lock_updates(base: &Path) -> Result<File> {
-    let lock = OpenOptions::new()
+fn lock_updates(base: &Path) -> Result<state::UnlockOnDrop> {
+    let lock = open_update_lock(base)?;
+    lock.lock()?;
+    Ok(state::UnlockOnDrop(lock))
+}
+
+fn open_update_lock(base: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(base.join(".trust-update.lock"))?;
-    lock.lock()?;
-    Ok(lock)
+        .open(base.join(".trust-update.lock"))
 }
 
-pub(crate) fn update_locked(base: &Path, path: &Path, trusted: bool) -> Result<()> {
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn try_lock_updates(base: &Path) -> Result<state::UnlockOnDrop> {
+    use anyhow::Context;
+
+    let lock = open_update_lock(base)?;
+    lock.try_lock()
+        .context("workspace trust updates are busy")?;
+    Ok(state::UnlockOnDrop(lock))
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn repair_rename(
+    base: &Path,
+    source: &Path,
+    target: &Path,
+    transfer: bool,
+    before_move: bool,
+) -> Result<()> {
+    let entries = entries_in(base)?;
+    let old = entries.contains(source);
+    let new = entries.contains(target);
+    ensure!(
+        (!old || (before_move && transfer)) && (!new || (!before_move && transfer)),
+        "workspace trust changed after rename intent"
+    );
+    if old {
+        update_locked(base, source, false)?;
+    } else if !before_move && transfer && !new {
+        update_locked(base, target, true)?;
+    }
+    File::open(base)?.sync_all()?;
+    Ok(())
+}
+
+fn update_locked(base: &Path, path: &Path, trusted: bool) -> Result<()> {
     state::edit_json(&path_in(base), |paths: &mut BTreeSet<PathBuf>| {
         if trusted {
             paths.insert(path.to_owned());
@@ -54,6 +93,8 @@ pub(crate) fn update_locked(base: &Path, path: &Path, trusted: bool) -> Result<(
 }
 
 pub fn is_trusted(room: &Room) -> Result<bool> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    room.verify_directory()?;
     let base = match state::base_path()?.canonicalize() {
         Ok(base) => base,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -63,7 +104,18 @@ pub fn is_trusted(room: &Room) -> Result<bool> {
     if base.starts_with(&workspace) || base.starts_with(room.path()) {
         return Ok(false);
     }
-    Ok(entries()?.contains(&workspace))
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        room.verify_workspace(&workspace)?;
+        check_rename(&base, &workspace)?;
+    }
+    let trusted = entries()?.contains(&workspace);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        check_rename(&base, &workspace)?;
+        room.verify_workspace(&workspace)?;
+    }
+    Ok(trusted)
 }
 
 pub fn set(path: &Path, trusted: bool) -> Result<PathBuf> {
@@ -72,17 +124,22 @@ pub fn set(path: &Path, trusted: bool) -> Result<PathBuf> {
     let path = path.canonicalize()?;
     ensure!(path.is_dir(), "trust path must be a directory");
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    match std::fs::read_to_string(rename_marker(&base, &path)) {
-        Ok(operation) => anyhow::bail!("workspace trust is fenced by rename {operation}"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    check_rename(&base, &path)?;
     ensure!(
         !base.starts_with(&path),
         "roomia trust state must be outside the workspace"
     );
     update_locked(&base, &path, trusted)?;
     Ok(path)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn check_rename(base: &Path, workspace: &Path) -> Result<()> {
+    match std::fs::read_to_string(rename_marker(base, workspace)) {
+        Ok(operation) => anyhow::bail!("workspace trust is fenced by rename {operation}"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub fn question(path: &Path) -> String {
