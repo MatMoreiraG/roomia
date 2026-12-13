@@ -145,7 +145,9 @@ pub(super) struct Scene {
 }
 
 /// Coastline alpha when calm and when hovered, plus the faint hover tint.
-const LAND_COAST_ALPHA: f32 = 0.46;
+const LAND_COAST_ALPHA: f32 = 0.85;
+/// The other lands' coastline alpha while one is hovered, kept readable.
+const LAND_DIM_COAST_ALPHA: f32 = 0.5;
 const LAND_HOVER_COAST_ALPHA: f32 = 0.95;
 const LAND_HOVER_TINT: f32 = 0.10;
 /// The land fill at rest, barely there.
@@ -153,7 +155,7 @@ const LAND_TINT: f32 = 0.045;
 /// The other lands' coast and dot alpha while one is hovered.
 const LAND_DIM: f32 = 0.4;
 /// The continent coastline width, pixels.
-const LAND_STROKE: f32 = 4.0;
+const LAND_STROKE: f32 = 5.6;
 /// Region name size per pixel of the square root of its area on screen, and its limits as
 /// multiples of the small text size.
 const REGION_LABEL_SCALE: f32 = 0.075;
@@ -968,7 +970,7 @@ pub(super) fn build_map_scene(
         let stroke = Some(if hovered {
             color.alpha(LAND_HOVER_COAST_ALPHA)
         } else if hover.is_some() {
-            color.alpha(LAND_COAST_ALPHA * LAND_DIM)
+            color.alpha(LAND_DIM_COAST_ALPHA)
         } else {
             color.alpha(LAND_COAST_ALPHA)
         });
