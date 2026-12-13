@@ -5,7 +5,7 @@
 use std::{
     fs::File,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -18,7 +18,13 @@ use roomia_core::{
     view::{self, Mode, Options, RoomEntry, RoomView, RoomsIndex},
 };
 
-use super::{existing, leader, leader_status::LeaderStatus, room::RoomDetails, settings::RoomRead};
+use super::{
+    existing, leader,
+    leader_status::LeaderStatus,
+    reload::{LastRead, Signals},
+    room::RoomDetails,
+    settings::RoomRead,
+};
 
 /// Read the rooms index and measure how long it took.
 pub fn rooms(include_temporary: bool) -> (Result<Vec<RoomEntry>, String>, Duration) {
@@ -89,6 +95,38 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
     Ok(details)
 }
 
+/// [`room`], or `None` when `last` shows that nothing it reads has changed. With the details comes
+/// what the next call takes as `last`.
+pub fn room_if_changed(
+    path: &Path,
+    own: &[u32],
+    settings: RoomRead,
+    last: Option<&LastRead>,
+    now: Instant,
+) -> Option<(Result<RoomDetails, String>, Option<LastRead>)> {
+    if last.is_some_and(|last| last.still_holds(own, settings, now)) {
+        return None;
+    }
+    let signals = watched(path).map(|paths| Signals::take(paths, own, settings));
+    let details = room(path, own, settings);
+    let last = match (&details, signals) {
+        (Ok(details), Some(signals)) => LastRead::new(signals, details, now),
+        _ => None,
+    };
+    Some((details, last))
+}
+
+/// The files and folders [`room`] takes its state from.
+fn watched(path: &Path) -> Option<Vec<PathBuf>> {
+    let room = open_room(path, &RoomPaths::read()).ok()?;
+    let set = view::watch_paths(&room);
+    let mut paths = [set.dirs, set.files, set.poll].concat();
+    // Appended in place, which leaves the room folder's time as it was.
+    paths.extend(["events.jsonl", "costs.log"].map(|name| room.path().join(name)));
+    paths.extend(leaders::directory().ok());
+    Some(paths)
+}
+
 /// Open a current selection, or follow its saved path if the directory moved between reads.
 pub fn open_room(path: &Path, paths: &RoomPaths) -> Result<Room, String> {
     open_room_with_location(path, paths).map(|(room, _)| room)
@@ -129,7 +167,7 @@ pub fn leader_status(path: &Path, started: SystemTime) -> Option<LeaderStatus> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, fs, path::PathBuf};
+    use std::{collections::BTreeMap, fs};
 
     use super::*;
 
@@ -510,6 +548,26 @@ mod tests {
             Ok(details) => details,
             Err(error) => panic!("{error}"),
         }
+    }
+
+    #[test]
+    fn an_untouched_room_is_not_read_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        if isolated(
+            "state::read::tests::an_untouched_room_is_not_read_twice",
+            dir.path(),
+        ) {
+            return;
+        }
+        let room = Room::init(dir.path().join("project/.roomia")).unwrap();
+        let (now, settings) = (Instant::now(), RoomRead::default());
+        let read = |last: Option<&LastRead>| room_if_changed(room.path(), &[], settings, last, now);
+        let (details, last) = read(None).unwrap();
+        details.unwrap();
+        let last = last.unwrap();
+        assert!(read(Some(&last)).is_none());
+        fs::write(room.path().join("board.md"), "a new board line\n").unwrap();
+        assert!(read(Some(&last)).is_some());
     }
 
     #[test]

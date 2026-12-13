@@ -58,6 +58,7 @@ use crate::{
         merge::MergeDiffs,
         quota_refresh::Refresh,
         read,
+        reload::LastRead,
         settings::{self as app_settings, RoomRead, SettingsSource},
         sysload::{self, PlatformSampler, SysSampler},
     },
@@ -278,6 +279,8 @@ pub struct RoomiaApp {
     list_scroll: UniformListScrollHandle,
     room_read: Option<Task<()>>,
     room_read_revision: u64,
+    /// The last full read behind the details shown, by room and whether it was the selected one.
+    reloads: HashMap<(PathBuf, bool), LastRead>,
     /// The Jobs tab: history rows, the open panel and loaded details.
     jobs: JobsTab,
     /// The chair tile asking "Cancel this job?" after its X was pressed.
@@ -490,6 +493,7 @@ impl RoomiaApp {
             list_scroll: UniformListScrollHandle::new(),
             room_read: None,
             room_read_revision: 0,
+            reloads: HashMap::new(),
             jobs: JobsTab::default(),
             chair_prompt: ChairPrompt::default(),
             jobs_scroll: UniformListScrollHandle::new(),
@@ -695,11 +699,22 @@ impl RoomiaApp {
 
     async fn read_room(this: gpui::WeakEntity<Self>, path: PathBuf, cx: &mut gpui::AsyncApp) {
         let read_path = path.clone();
-        let Ok((own, revision, record, settings)) = this.read_with(cx, |app, _| {
-            if app.shell.selected() == Some(path.as_path()) {
+        let Ok((own, revision, record, settings, last)) = this.read_with(cx, |app, _| {
+            let selected = app.shell.selected() == Some(path.as_path());
+            if selected {
                 crate::crash::set_room(&path);
-                crate::crash::event("room reload");
             }
+            // Only a place that shows read details may keep them.
+            let shown = if selected {
+                matches!(app.shell.details(), Some(Details::Ready(_)))
+            } else {
+                app.center.has_details(&path)
+            };
+            let last = app
+                .reloads
+                .get(&(path.clone(), selected))
+                .filter(|_| shown)
+                .cloned();
             let record = app
                 .leaders
                 .get(&path)
@@ -710,19 +725,21 @@ impl RoomiaApp {
                 app.room_read_revision,
                 record,
                 RoomRead::of(&app.settings),
+                last,
             )
         }) else {
             return;
         };
-        let (details, leader_status) = cx
+        let (read, leader_status) = cx
             .background_executor()
             .spawn(async move {
-                let details = read::room(&read_path, &own, settings);
+                let now = Instant::now();
+                let read = read::room_if_changed(&read_path, &own, settings, last.as_ref(), now);
                 let status = record.map(|(path, started)| {
                     let status = read::leader_status(&path, started);
                     (path, started, status)
                 });
-                (details, status)
+                (read, status)
             })
             .await;
         let _ = this.update(cx, |app, cx| {
@@ -730,11 +747,19 @@ impl RoomiaApp {
                 return;
             }
             let selected = app.shell.selected() == Some(path.as_path());
-            let mut changed = if selected {
-                app.shell.set_details(&path, details)
-            } else {
-                app.center.set_details(&path, details)
-            };
+            let mut changed = false;
+            if let Some((details, last)) = read {
+                match last {
+                    Some(last) => app.reloads.insert((path.clone(), selected), last),
+                    None => app.reloads.remove(&(path.clone(), selected)),
+                };
+                changed = if selected {
+                    crate::crash::event("room reload");
+                    app.shell.set_details(&path, details)
+                } else {
+                    app.center.set_details(&path, details)
+                };
+            }
             // A read started before exit or restart belongs to the previous pane.
             if let Some((record_path, started, status)) = leader_status
                 && let Some(pane) = app.leaders.get_mut(&path)
@@ -1394,6 +1419,7 @@ impl RoomiaApp {
         };
         // An older periodic read may still be running when a selection or refresh asks for a read.
         self.room_read_revision += 1;
+        self.reloads.remove(&(path.clone(), true));
         self.room_read =
             Some(cx.spawn(async move |this, cx| Self::read_room(this, path, cx).await));
     }

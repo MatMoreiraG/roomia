@@ -56,6 +56,7 @@ pub mod project_file;
 pub mod project_tree;
 pub mod quota_refresh;
 pub mod read;
+pub mod reload;
 pub mod room;
 pub mod room_actions;
 pub mod room_usage;

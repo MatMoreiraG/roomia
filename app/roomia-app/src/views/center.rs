@@ -170,6 +170,11 @@ impl Center {
             .detach();
     }
 
+    /// Whether the pane shows read details, which an unchanged room may keep.
+    pub(super) fn has_details(&self, room: &Path) -> bool {
+        matches!(self.details.get(room), Some(Details::Ready(_)))
+    }
+
     pub(super) fn set_details(
         &mut self,
         room: &Path,
