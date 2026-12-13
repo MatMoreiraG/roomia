@@ -39,7 +39,8 @@ use crate::{
 
 const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
-const QUEUE_INTERVAL: Duration = Duration::from_millis(50);
+const QUEUE_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_QUEUE_INTERVAL: Duration = Duration::from_secs(2);
 const OWED_IDS: usize = 3;
 const CANCELLED_ERROR: &str = "cancelled";
 /// How long a Gemini handoff waits for its result file before it counts as failed.
@@ -1169,6 +1170,20 @@ pub struct Inbox {
     pub already_delivered: Vec<String>,
 }
 
+/// The last successful channel poll and the jobs that can change without a record write.
+#[derive(Default)]
+pub struct InboxPoll {
+    stamp: Option<InboxStamp>,
+    watched: Vec<Job>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InboxStamp {
+    jobs_modified: Option<SystemTime>,
+    log_len: Option<u64>,
+    cursor_modified: Option<SystemTime>,
+}
+
 impl Inbox {
     /// One footer line for every tool reply while events are unread: how many, the first few,
     /// the oldest age and the last `seq`.
@@ -1262,24 +1277,30 @@ impl Jobs {
     /// dead runners that only reconciling persists. With `wait` false it gives up at once when
     /// another process holds the jobs lock; the next call catches up.
     pub fn sync_events(&self, wait: bool) -> Result<()> {
+        self.sync_event_jobs(wait).map(|_| ())
+    }
+
+    // None means the jobs lock was busy and reconciliation should be retried.
+    fn sync_event_jobs(&self, wait: bool) -> Result<Option<Vec<Job>>> {
         let Some(room) = self.0.parent() else {
-            return Ok(());
+            return Ok(Some(Vec::new()));
         };
         if !self.0.is_dir() {
-            return Ok(());
+            return Ok(Some(Vec::new()));
         }
         let lock = File::open(&self.0)?;
         if wait {
             lock.lock()?;
         } else if lock.try_lock().is_err() {
-            return Ok(());
+            return Ok(None);
         }
         let _lock = UnlockOnDrop(lock);
-        let mut found: Vec<_> = self.refreshed()?.iter().filter_map(Job::event).collect();
+        let jobs = self.refreshed()?;
+        let mut found: Vec<_> = jobs.iter().filter_map(Job::event).collect();
         // Older finishes first, so `seq` follows finish order.
         found.sort_by(|a, b| a.finished.cmp(&b.finished).then_with(|| a.job.cmp(&b.job)));
         events::append(room, found)?;
-        Ok(())
+        Ok(Some(jobs))
     }
 
     /// The leader's inbox: the logged events after its cursor, split into those it still needs
@@ -1287,6 +1308,48 @@ impl Jobs {
     /// own cancel). The unread rule is the one of the unread list.
     pub fn inbox(&self, wait: bool) -> Result<Inbox> {
         self.sync_events(wait)?;
+        self.read_inbox()
+    }
+
+    /// Refresh an inbox for the channel when records, the log or the leader cursor change.
+    pub fn poll_inbox(&self, poll: &mut InboxPoll) -> Result<Option<Inbox>> {
+        let room = self.0.parent().context("missing room")?;
+        let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        let stamp = InboxStamp {
+            jobs_modified: modified(&self.0),
+            log_len: fs::metadata(events::log_path(room))
+                .ok()
+                .map(|meta| meta.len()),
+            cursor_modified: modified(&events::cursor_path(room)),
+        };
+        let now = Utc::now();
+        if poll.stamp == Some(stamp)
+            && !poll
+                .watched
+                .iter_mut()
+                .any(|job| project(job, &self.0, now))
+        {
+            return Ok(None);
+        }
+        // Sample before reading so a concurrent write is picked up on the next poll.
+        poll.stamp = None;
+        let Some(jobs) = self.sync_event_jobs(false)? else {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        };
+        let inbox = self.read_inbox()?;
+        poll.watched = jobs
+            .into_iter()
+            .filter(|job| {
+                job.status.pending()
+                    || job.stopping
+                    || (job.status == Status::Blocked && job.merge.is_some() && !job.merge_landed())
+            })
+            .collect();
+        poll.stamp = Some(stamp);
+        Ok(Some(inbox))
+    }
+
+    fn read_inbox(&self) -> Result<Inbox> {
         let room = self.0.parent().context("missing room")?;
         let jobs = statusline_jobs(room);
         let unread: HashMap<&str, Option<DateTime<Utc>>> = jobs
@@ -2361,6 +2424,11 @@ impl Jobs {
     }
 
     fn await_chair(&self, id: &str) -> Result<()> {
+        self.await_chair_with(id, thread::sleep)
+    }
+
+    fn await_chair_with(&self, id: &str, mut sleep: impl FnMut(Duration)) -> Result<()> {
+        let mut interval = QUEUE_INTERVAL;
         loop {
             check_cancelled()?;
             {
@@ -2377,7 +2445,8 @@ impl Jobs {
                     _ => bail!("queued job cancelled"),
                 }
             }
-            thread::sleep(QUEUE_INTERVAL);
+            sleep(interval);
+            interval = (interval * 2).min(MAX_QUEUE_INTERVAL);
         }
     }
 
@@ -6625,6 +6694,32 @@ mod tests {
 
     fn queue(jobs: &Jobs, id: &str, agent: &str, config: &Config) -> Result<()> {
         jobs.save(&Job::queued(id.into(), agent, config, "", process::id()))
+    }
+
+    #[test]
+    fn queued_job_sleeps_with_backoff_before_taking_a_chair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let mut config = Config::default();
+        config.sessions.continuation = Continue::Latest(true);
+        let running = File::create(room.path().join(".codex.lock"))?;
+        running.lock_shared()?;
+        {
+            let _lock = jobs.lock()?;
+            queue(&jobs, "waiting", "codex", &config)?;
+        }
+        let mut delays = [200, 400, 800, 1600, 2000, 2000].into_iter();
+        jobs.await_chair_with("waiting", |delay| {
+            assert_eq!(delay, Duration::from_millis(delays.next().unwrap()));
+            jobs.open_directory().unwrap().try_lock().unwrap();
+            if delays.len() == 0 {
+                running.unlock().unwrap();
+            }
+        })?;
+        assert_eq!(delays.len(), 0);
+        assert_eq!(jobs.read("waiting")?.status, Status::Running);
+        Ok(())
     }
 
     #[test]

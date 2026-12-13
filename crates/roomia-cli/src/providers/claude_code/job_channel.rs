@@ -20,7 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use roomia_core::{adapter::capture, jobs::Jobs, leader_switch, room::Room};
+use roomia_core::{
+    adapter::capture,
+    jobs::{InboxPoll, Jobs},
+    leader_switch,
+    room::Room,
+};
 use serde_json::{Value, json};
 
 use super::channel_plugin;
@@ -690,6 +695,8 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
         .map(PathBuf::from)
         .and_then(|path| leader_switch::hold_channel(&path).ok());
     let jobs = Jobs::new(room);
+    let mut poll = InboxPoll::default();
+    let mut unread = Vec::new();
     let mut sent = 0;
     let mut notified_switches = HashSet::new();
     let mut deadline = None;
@@ -704,10 +711,12 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
                 "params": {"content": content},
             })));
         }
-        if let Ok(inbox) = jobs.inbox(false) {
-            let ready = inbox
-                .unread
-                .into_iter()
+        if let Ok(inbox) = jobs.poll_inbox(&mut poll) {
+            if let Some(inbox) = inbox {
+                unread = inbox.unread;
+            }
+            let ready = unread
+                .iter()
                 .filter(|event| {
                     event.seq > sent
                         && event
@@ -746,6 +755,32 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_refreshes_the_inbox_only_when_the_signal_changes() -> anyhow::Result<()> {
+        use std::{fs, time::SystemTime};
+
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let directory = room.path().join("jobs");
+        fs::create_dir_all(&directory)?;
+        let jobs = Jobs::new(&room);
+        let mut poll = InboxPoll::default();
+        assert!(jobs.poll_inbox(&mut poll)?.is_some());
+        assert!(jobs.poll_inbox(&mut poll)?.is_none());
+
+        fs::File::open(directory)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        assert!(jobs.poll_inbox(&mut poll)?.is_some());
+        assert!(jobs.poll_inbox(&mut poll)?.is_none());
+
+        let log = roomia_core::events::log_path(room.path());
+        fs::write(&log, b"\n")?;
+        assert!(jobs.poll_inbox(&mut poll)?.is_some());
+        fs::write(log, b"\n\n")?;
+        assert!(jobs.poll_inbox(&mut poll)?.is_some());
+        assert!(jobs.poll_inbox(&mut poll)?.is_none());
+        Ok(())
+    }
 
     fn entry(text: &str) -> Entry {
         parse_entry(text, "/opt/bin/roomia")
