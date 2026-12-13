@@ -42,6 +42,8 @@ const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
 const QUEUE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_QUEUE_INTERVAL: Duration = Duration::from_secs(2);
+/// A chair wait that never expires, as every caller had before the limit existed.
+const NO_QUEUE_LIMIT: Duration = Duration::MAX;
 const OWED_IDS: usize = 3;
 const CANCELLED_ERROR: &str = "cancelled";
 /// How long a Gemini handoff waits for its result file before it counts as failed.
@@ -2494,19 +2496,33 @@ impl Jobs {
         Ok(())
     }
 
+    /// Waits for a chair with no limit: the callers have none of their own.
     fn await_chair(&self, id: &str) -> Result<()> {
-        self.await_chair_with(id, thread::sleep)
+        self.await_chair_with(id, NO_QUEUE_LIMIT, Instant::now, thread::sleep)
     }
 
-    fn await_chair_with(&self, id: &str, mut sleep: impl FnMut(Duration)) -> Result<()> {
+    /// Waits until the job holds a chair. Stops with an error when the job was cancelled, the
+    /// room closed or `limit` elapsed on `now`; `NO_QUEUE_LIMIT` never expires.
+    fn await_chair_with(
+        &self,
+        id: &str,
+        limit: Duration,
+        mut now: impl FnMut() -> Instant,
+        mut sleep: impl FnMut(Duration),
+    ) -> Result<()> {
+        let deadline = now().checked_add(limit);
         let mut interval = QUEUE_INTERVAL;
         loop {
             check_cancelled()?;
             {
+                let room = self.0.parent().context("missing room")?;
+                ensure!(
+                    room.try_exists()? && self.0.try_exists()?,
+                    "room closed while job {id} waited for a chair"
+                );
                 let _lock = self.lock()?;
                 let mut status = self.read(id)?.status;
                 if status == Status::Queued {
-                    let room = self.0.parent().context("missing room")?;
                     self.schedule(RoomPolicy::load(room)?.chairs, &Settings::load(room)?)?;
                     status = self.read(id)?.status;
                 }
@@ -2516,7 +2532,16 @@ impl Jobs {
                     _ => bail!("queued job cancelled"),
                 }
             }
-            sleep(interval);
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(now());
+                ensure!(
+                    !left.is_zero(),
+                    "job {id} waited more than {limit:?} for a chair"
+                );
+                sleep(interval.min(left));
+            } else {
+                sleep(interval);
+            }
             interval = (interval * 2).min(MAX_QUEUE_INTERVAL);
         }
     }
@@ -5409,11 +5434,7 @@ pub(crate) fn output(bytes: &[u8]) {
 }
 
 pub fn check_cancelled() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    ensure!(
-        !crate::platform::linux::worker_stop_requested(),
-        "job cancelled"
-    );
+    ensure!(!roomia_platform::process::stop_requested(), "job cancelled");
     Ok(())
 }
 
@@ -6828,7 +6849,7 @@ mod tests {
             queue(&jobs, "waiting", "codex", &config)?;
         }
         let mut delays = [200, 400, 800, 1600, 2000, 2000].into_iter();
-        jobs.await_chair_with("waiting", |delay| {
+        jobs.await_chair_with("waiting", NO_QUEUE_LIMIT, Instant::now, |delay| {
             assert_eq!(delay, Duration::from_millis(delays.next().unwrap()));
             jobs.open_directory().unwrap().try_lock().unwrap();
             if delays.len() == 0 {
@@ -6837,6 +6858,67 @@ mod tests {
         })?;
         assert_eq!(delays.len(), 0);
         assert_eq!(jobs.read("waiting")?.status, Status::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_job_stops_waiting_when_the_limit_expires() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let mut config = Config::default();
+        config.sessions.continuation = Continue::Latest(true);
+        let running = File::create(room.path().join(".codex.lock"))?;
+        running.lock_shared()?;
+        {
+            let _lock = jobs.lock()?;
+            queue(&jobs, "waiting", "codex", &config)?;
+        }
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let mut slept = Vec::new();
+        let error = jobs
+            .await_chair_with(
+                "waiting",
+                Duration::from_millis(1000),
+                || clock.get(),
+                |delay| {
+                    slept.push(delay);
+                    clock.set(clock.get() + delay);
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("waited more than"), "{error}");
+        // The last sleep is cut to what is left of the limit.
+        let millis: Vec<u128> = slept.iter().map(Duration::as_millis).collect();
+        assert_eq!(millis, [200, 400, 400]);
+        assert_eq!(jobs.read("waiting")?.status, Status::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_job_stops_waiting_when_cancelled_during_the_wait() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let mut config = Config::default();
+        config.sessions.continuation = Continue::Latest(true);
+        let running = File::create(room.path().join(".codex.lock"))?;
+        running.lock_shared()?;
+        {
+            let _lock = jobs.lock()?;
+            queue(&jobs, "waiting", "codex", &config)?;
+        }
+        let mut sleeps = 0;
+        let error = jobs
+            .await_chair_with("waiting", NO_QUEUE_LIMIT, Instant::now, |_| {
+                sleeps += 1;
+                roomia_platform::process::set_stop_requested(true);
+            })
+            .unwrap_err();
+        roomia_platform::process::set_stop_requested(false);
+        assert_eq!(error.to_string(), "job cancelled");
+        assert_eq!(sleeps, 1);
         Ok(())
     }
 
