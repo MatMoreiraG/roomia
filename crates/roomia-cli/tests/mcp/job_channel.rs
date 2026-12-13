@@ -234,9 +234,7 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     // Finishes from before the connection are not acknowledged yet, so they come first.
     let notice = client.receive()?;
     assert_eq!(
-        notice["params"]["content"]
-            .as_str()
-            .unwrap()
+        without_mail(notice["params"]["content"].as_str().unwrap())
             .lines()
             .collect::<Vec<_>>(),
         [
@@ -292,7 +290,7 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     assert!(notice.get("id").is_none());
     let content = notice["params"]["content"].as_str().unwrap();
     assert_eq!(
-        content.lines().collect::<Vec<_>>(),
+        without_mail(content).lines().collect::<Vec<_>>(),
         [
             "Background jobs finished:",
             &line("ready-done", "done"),
@@ -315,6 +313,7 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     next.initialized()?;
     let notice = next.receive()?;
     let content = notice["params"]["content"].as_str().unwrap();
+    let content = without_mail(content);
     let ids: Vec<_> = content
         .lines()
         .skip(1)
@@ -323,6 +322,21 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     assert_eq!(ids, ["old", "before-init", "ready-done", "ready-failed"]);
     next.expect_quiet();
     next.close()
+}
+
+/// A channel notice without its last line `mail N`, which names the unread mailbox message that
+/// carries the events (left out when the leader already read it).
+fn without_mail(content: &str) -> String {
+    match content.rsplit_once('\n') {
+        Some((text, mail))
+            if mail
+                .strip_prefix("mail ")
+                .is_some_and(|number| number.parse::<u64>().is_ok()) =>
+        {
+            text.to_owned()
+        }
+        _ => content.to_owned(),
+    }
 }
 
 /// The channel line of a test job: its event line.
@@ -355,7 +369,7 @@ fn a_reconnected_channel_sends_a_missed_finish_once() -> Result<()> {
     let notice = second.receive()?;
     assert_eq!(notice["method"], "notifications/claude/channel");
     assert_eq!(
-        notice["params"]["content"],
+        without_mail(notice["params"]["content"].as_str().unwrap()),
         format!("Background jobs finished:\n{}", line("missed", "done"))
     );
     second.expect_quiet(); // Once, not on every poll.
@@ -416,7 +430,7 @@ fn channel_notice_for_stopped_job() -> Result<()> {
     client.initialized()?;
     let notice = client.receive()?;
     assert_eq!(
-        notice["params"]["content"],
+        without_mail(notice["params"]["content"].as_str().unwrap()),
         "Background jobs finished:\nstop1: stopped at limit (saved: roomia/job/stop1)"
     );
     let unread =

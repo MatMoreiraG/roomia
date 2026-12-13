@@ -328,6 +328,11 @@ enum Action {
         #[command(subcommand)]
         command: LocalAction,
     },
+    /// The leader's mailbox: job and spend notices roomia delivers to it.
+    Mail {
+        #[command(subcommand)]
+        command: MailAction,
+    },
     /// List occupied chairs, finished markers, and queued jobs.
     Jobs {
         /// Print the jobs as JSON.
@@ -1002,6 +1007,15 @@ enum LocalAction {
     /// Exit 0 and say why when the local server is in use (a slot is processing or a roomia
     /// local job holds a chair); exit 1 when it is idle.
     Busy,
+}
+
+#[derive(Subcommand)]
+enum MailAction {
+    /// For a background shell: print `mail N` and exit 0 as soon as unread mail is pending
+    /// (at once if it already is). Exit 2 when another `mail await` is already running.
+    Await,
+    /// Print the unread mail and mark it read, or `no mail`.
+    Read,
 }
 
 #[derive(Subcommand)]
@@ -2609,6 +2623,29 @@ fn run(
             } else {
                 println!("idle: {busy}");
                 std::process::exit(1);
+            }
+        }
+        Action::Mail { command } => {
+            let room = Room::open(room_path)?;
+            match command {
+                MailAction::Await => {
+                    match roomia_core::leader_mail::listen(
+                        room.path(),
+                        roomia_core::leader_mail::POLL,
+                    )? {
+                        roomia_core::leader_mail::Listen::Mail(number) => {
+                            println!("mail {number}");
+                        }
+                        roomia_core::leader_mail::Listen::Busy => {
+                            eprintln!("another roomia mail await is already listening");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                MailAction::Read => {
+                    human_command()?;
+                    println!("{}", roomia_core::leader_mail::read_text(room.path())?);
+                }
             }
         }
         Action::Backlog {
