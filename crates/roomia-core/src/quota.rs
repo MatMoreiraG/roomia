@@ -294,6 +294,19 @@ impl Quota {
         self.window_headroom(self.five_hour()?, now)
     }
 
+    /// Returns the weekly window, preferring the tightest (lowest remaining) among family windows.
+    pub(crate) fn weekly(&self) -> Option<&Window> {
+        self.windows
+            .iter()
+            .filter(|window| window.is_weekly())
+            .max_by(|a, b| compare_tightest(a, b))
+    }
+
+    /// Headroom for the weekly window, in points.
+    pub(crate) fn weekly_headroom(&self, now: DateTime<Utc>) -> Option<(f64, bool)> {
+        self.window_headroom(self.weekly()?, now)
+    }
+
     pub(crate) fn window_headroom(
         &self,
         window: &Window,
@@ -320,6 +333,28 @@ impl Quota {
         let budget = if capped { "cap" } else { "window" };
         Some(format!(
             "{}: recent jobs cost {} points of the 5 h window (median to p90). {:.1} points left under the {budget}.",
+            self.agent,
+            prediction.range(),
+            left
+        ))
+    }
+
+    /// Warn when a predicted call would exceed the weekly allowance left.
+    pub fn weekly_call_warning(
+        &self,
+        prediction: Option<crate::action_cost::Prediction>,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let Some(prediction) = prediction else {
+            return None;
+        };
+        let (left, capped) = self.weekly_headroom(now)?;
+        if prediction.high <= left {
+            return None;
+        }
+        let budget = if capped { "cap" } else { "window" };
+        Some(format!(
+            "{}: recent jobs cost {} points of the weekly window (median to p90). {:.1} points left under the {budget}.",
             self.agent,
             prediction.range(),
             left
@@ -963,6 +998,54 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("4.0–16.0 points"));
         assert!(warnings[0].contains("6.0 points left under the cap"));
+    }
+
+    #[test]
+    fn weekly_call_warning_at_95_percent_used_with_prediction() {
+        use crate::action_cost::Prediction;
+        let now = time("2026-12-02T12:00:00Z");
+        // Create a quota with a weekly window at 95% used, cap at 100
+        let prediction = Some(Prediction { low: 5.0, high: 10.0 });
+        let mut quota = quota(
+            "test-agent",
+            vec![Window {
+                name: "Weekly".into(),
+                used: Reading::Exact(95.0),
+                resets_at: Some(now + chrono::TimeDelta::days(7)),
+                read_at: Some(now - chrono::TimeDelta::minutes(5)),
+                credits: None,
+            }],
+            None,
+            None,
+        );
+        // Add a weekly limit with cap 100
+        quota.limits.windows = vec![(
+            limits::Period::Weekly,
+            Limit::routing(Path::new("/r"), "test-agent", limits::Period::Weekly, 100),
+        )];
+        let warning = quota.weekly_call_warning(prediction, now);
+        assert!(warning.is_some(), "Expected warning at 95% used with 10 point prediction");
+        let msg = warning.unwrap();
+        assert!(msg.contains("weekly"), "Message should mention weekly: {msg}");
+        assert!(msg.contains("points left"), "Message should show points left: {msg}");
+        // At 95% used with cap 100, left = 5 points. Prediction high = 10 > 5, so warning.
+        assert!(msg.contains("5.0 points left"), "Should show 5.0 points left: {msg}");
+
+        // At 10% used, no warning
+        let mut quota_low = quota.clone();
+        quota_low.windows[0].used = Reading::Exact(10.0);
+        let warning_low = quota_low.weekly_call_warning(prediction, now);
+        assert!(warning_low.is_none(), "Expected no warning at 10% used, got: {warning_low:?}");
+
+        // No prediction -> no warning
+        let warning_none = quota.weekly_call_warning(None, now);
+        assert!(warning_none.is_none(), "Expected no warning without prediction");
+
+        // No weekly window -> no warning
+        let mut quota_no_weekly = quota.clone();
+        quota_no_weekly.windows[0].name = "5 h".into();
+        let warning_no_weekly = quota_no_weekly.weekly_call_warning(prediction, now);
+        assert!(warning_no_weekly.is_none(), "Expected no warning without weekly window");
     }
 
     /// A 5 h window with ask 70 and cap 85, read a minute before `now`.
