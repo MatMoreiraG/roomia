@@ -374,7 +374,13 @@ impl QuotaRow {
             .providers
             .iter()
             .map(|provider| {
-                Self::provider(&provider.name, provider.class, &provider.state, provider.tokens, now)
+                Self::provider(
+                    &provider.name,
+                    provider.class,
+                    &provider.state,
+                    provider.tokens,
+                    now,
+                )
             })
             .collect()
     }
@@ -396,9 +402,10 @@ impl QuotaRow {
                 format!("Not available until {}", short_time(*until, now)),
             ),
             ProviderState::Unavailable => (false, "Not available".to_owned()),
-            ProviderState::Until(_) | ProviderState::Available => {
-                (true, format!("Available · {} tokens today", short_tokens(tokens)))
-            }
+            ProviderState::Until(_) | ProviderState::Available => (
+                true,
+                format!("Available · {} tokens today", short_tokens(tokens)),
+            ),
         };
         Self {
             account: format!("{} · {class}", capitalize(name)),
@@ -1689,7 +1696,11 @@ mod tests {
             blocks,
             [
                 ("Zen", true, "Available"),
-                ("Cloudflare-workers-ai · Free tier", false, "Not available until 14:00"),
+                (
+                    "Cloudflare-workers-ai · Free tier",
+                    false,
+                    "Not available until 14:00"
+                ),
                 ("Google · Free tier", false, "Not available"),
                 ("Groq · Free tier", true, "Available · 4.2M tokens today"),
             ]
