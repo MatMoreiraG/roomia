@@ -45,6 +45,14 @@ pub(crate) fn kill_group(_pid: u32, _stop: Stop) -> io::Result<()> {
     unsupported("stopping a process group")
 }
 
+pub(crate) fn stop_process(_pid: u32, _stop: Stop) -> bool {
+    false
+}
+
+pub(crate) fn pid_is_running(_pid: u32) -> bool {
+    false
+}
+
 pub(crate) fn prepare_group(_cmd: &mut Command) {}
 
 pub(crate) fn detach(_cmd: &mut Command) {}

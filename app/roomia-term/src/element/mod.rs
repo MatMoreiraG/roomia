@@ -427,6 +427,7 @@ impl TerminalView {
         }
         match event.button {
             MouseButton::Left => self.focus.focus(window, cx),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             MouseButton::Middle => {
                 self.focus.focus(window, cx);
                 let text = cx.read_from_primary().and_then(|item| item.text());
@@ -537,6 +538,7 @@ impl TerminalView {
             term.selection_to_string()
         };
         if let Some(text) = text {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             cx.write_to_primary(ClipboardItem::new_string(text.clone()));
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }

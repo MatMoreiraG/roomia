@@ -258,6 +258,17 @@ pub mod process {
         imp::kill_group(id.pid, stop)
     }
 
+    /// Send a stop signal to a single process on Unix. Returns false on Windows.
+    pub fn stop_process(pid: u32, stop: Stop) -> bool {
+        imp::stop_process(pid, stop)
+    }
+
+    /// Probe a PID on Unix, excluding exited children while preserving their exit status.
+    /// Returns false on Windows.
+    pub fn pid_is_running(pid: u32) -> bool {
+        imp::pid_is_running(pid)
+    }
+
     /// Start `cmd` detached from this session (a new session on Unix).
     pub fn detach(cmd: &mut Command) {
         imp::detach(cmd);
