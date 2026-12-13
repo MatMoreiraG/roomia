@@ -101,7 +101,11 @@ pub fn members(all: &[Process], leaders: &[u32]) -> BTreeSet<u32> {
 /// Whether a `/proc/PID/cmdline` (NUL separated) is a Roomia background job runner, which is
 /// started in a session of its own so a job survives its leader.
 pub fn is_job_runner(cmdline: &[u8]) -> bool {
-    let mut args = cmdline.split(|b| *b == 0).filter(|arg| !arg.is_empty());
+    is_job_runner_args(cmdline.split(|b| *b == 0))
+}
+
+fn is_job_runner_args<'a>(args: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut args = args.filter(|arg| !arg.is_empty());
     let program = args.next().unwrap_or_default();
     program.rsplit(|b| *b == b'/').next() == Some(b"roomia") && args.any(|arg| arg == b"job-run")
 }
@@ -118,7 +122,9 @@ fn without_job_runners(
         .copied()
         .filter(|pid| !leaders.contains(pid))
         .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| is_job_runner(&line))
+            process::command_line(*pid).is_some_and(|args| {
+                is_job_runner_args(args.iter().map(|arg| arg.as_encoded_bytes()))
+            })
         })
         .collect();
     let mut kept: BTreeSet<u32> = runners.iter().copied().collect();
