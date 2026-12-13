@@ -1012,7 +1012,7 @@ mod tests {
 
     #[test]
     fn unusable_providers_are_skipped() {
-        let names = ["github-copilot", "groq"].map(str::to_owned);
+        let names = vec!["github-copilot".to_owned(), "groq".to_owned()];
         assert_eq!(filter_usable_providers(names), ["groq"]);
     }
 
