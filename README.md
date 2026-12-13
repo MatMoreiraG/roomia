@@ -350,11 +350,9 @@ What enforces this, and how strongly:
 
 ## Your logins
 
-roomia never reads or copies the login of your agents. It drives each tool through its official CLI, signed in with your own account, and does not call model APIs.
+roomia never reads or copies the logins your agents' CLIs manage. Your logins stay wherever each CLI keeps them. To use a saved CLI login, roomia only stores the path to the account's folder.
 
-Each CLI keeps its own token where it always did, in your home folder. That is the CLI's choice and roomia cannot change it. What roomia stores is only the path of each account's config folder (`config_dir` in `routing.toml`), so it can start the right CLI on the right account. It passes that folder to the child process and never opens the credential files inside.
-
-For the agents roomia calls, `[sandbox] home` in `room.toml` is `hide-secrets` by default: SSH, GPG, cloud and CLI credential folders are hidden from the job. See "Safety" for what the sandbox does and does not protect against.
+By default, `[sandbox] home` in `room.toml` is `hide-secrets`. It hides common secret paths and configured account folders, and makes the selected CLI's folder available to the job. See "Safety" for the sandbox settings.
 
 ## More than one account
 
