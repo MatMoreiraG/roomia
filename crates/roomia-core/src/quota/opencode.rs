@@ -13,6 +13,8 @@ use serde_json::Value;
 use super::{Quota, Reading, Window, cache_dir, quota};
 use crate::{
     adapter::{Config, capture},
+    adapters::opencode::{self, CAPACITY_SAMPLES, ProviderClass, ProviderOverrides},
+    room::CostEntry,
     state::{edit_json, read_json},
 };
 
@@ -324,7 +326,6 @@ fn stats_tokens(data: &Value) -> Option<u64> {
 const PROVIDER_PREFIX: &str = "opencode-provider-";
 /// How long a provider stays unavailable when its limit error names no return time.
 const PROVIDER_DEFAULT_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(60);
-const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether an OpenCode provider (the model name part before the first `/`) can be called.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,23 +338,33 @@ pub enum ProviderState {
     Unavailable,
 }
 
-/// One OpenCode provider's state and the tokens roomia spent on it since its last reset.
+/// One OpenCode provider's state, class and observed daily capacity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderStatus {
     pub name: String,
     pub state: ProviderState,
-    /// From the room's cost log: what roomia itself spent, not a balance.
+    pub class: ProviderClass,
     pub tokens: u64,
+    pub capacity: Option<u64>,
+    pub samples: usize,
+    pub zero_cost_models: Vec<String>,
+    handled: Option<Handled>,
 }
 
 impl ProviderStatus {
-    /// `N tokens today`, the line's usage part.
+    /// Class and room usage for quota displays.
     pub fn tokens_text(&self) -> String {
-        format!("{} tokens today", self.tokens)
+        format!("{} · {} tokens today", self.class.label(), self.tokens)
     }
 
-    /// Whether the provider can be called now, and the wording the quota displays use:
-    /// `Available`, `Not available until 14:30` (`Sun 14:30` on another day) or `Not available`.
+    pub fn capacity_text(&self) -> String {
+        self.capacity.map_or_else(
+            || "unknown".to_owned(),
+            |tokens| format!("~{tokens} tokens/day, {} samples", self.samples),
+        )
+    }
+
+    /// Whether the provider can be called now, with its capacity and any active cooldown.
     pub fn availability(&self, now: DateTime<Utc>) -> (bool, String) {
         match self.state {
             ProviderState::Until(until) if until > now => {
@@ -365,11 +376,17 @@ impl ProviderStatus {
                 };
                 (
                     false,
-                    format!("Not available until {}", local.format(format)),
+                    format!(
+                        "Not available until {} · {}",
+                        local.format(format),
+                        self.capacity_text()
+                    ),
                 )
             }
-            ProviderState::Unavailable => (false, "Not available".to_owned()),
-            ProviderState::Until(_) | ProviderState::Available => (true, "Available".to_owned()),
+            ProviderState::Unavailable => {
+                (false, format!("Not available · {}", self.capacity_text()))
+            }
+            ProviderState::Until(_) | ProviderState::Available => (true, self.capacity_text()),
         }
     }
 }
@@ -381,6 +398,20 @@ struct ProviderCache {
     until: Option<DateTime<Utc>>,
     /// When a successful call last cleared a limit.
     cleared_at: Option<DateTime<Utc>>,
+    samples: Vec<CapacitySample>,
+    handled: Option<Handled>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct CapacitySample {
+    at: DateTime<Utc>,
+    tokens: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct Handled {
+    model: String,
+    tokens: u64,
 }
 
 /// The provider of an OpenCode model id, or `None` for Zen (`opencode/...` or no prefix) and for
@@ -415,18 +446,62 @@ fn read_provider(path: &Path) -> ProviderCache {
         .unwrap_or_default()
 }
 
-fn write_provider(path: &Path, cache: &ProviderCache) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::room::atomic_write(path, &serde_json::to_vec_pretty(cache)?)
-}
-
 fn provider_state(cache: &ProviderCache, now: DateTime<Utc>) -> ProviderState {
     match (cache.limited_at, cache.until) {
         (Some(_), Some(until)) if until > now => ProviderState::Until(until),
         (Some(_), None) => ProviderState::Unavailable,
         _ => ProviderState::Available,
+    }
+}
+
+impl ProviderStatus {
+    pub(crate) fn limit_error(text: &str) -> bool {
+        limit_like(text)
+    }
+
+    pub(crate) fn limit_return_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        return_time(text, now.with_timezone(&Local))
+    }
+
+    pub(crate) fn for_model(
+        config: &Config,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ProviderState> {
+        let provider = model_provider(model)?;
+        let cache = read_provider(&provider_path(&cache_folder(config), provider));
+        Some(provider_state(&cache, now))
+    }
+
+    pub(crate) fn quota_for_model(
+        config: &Config,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<Quota> {
+        let state = Self::for_model(config, model, now)?;
+        let class =
+            opencode::cached_catalog(config).class(&ProviderOverrides::load(&config.home), model);
+        let resets_at = match state {
+            ProviderState::Until(until) => Some(until),
+            _ => None,
+        };
+        let used = if state == ProviderState::Available {
+            Reading::Unknown
+        } else {
+            Reading::Limited
+        };
+        Some(quota(
+            "opencode",
+            vec![Window {
+                name: class.label().into(),
+                used,
+                resets_at,
+                read_at: None,
+                credits: None,
+            }],
+            class.counts_as_free().then(|| "free".into()),
+            None,
+        ))
     }
 }
 
@@ -444,6 +519,7 @@ pub(crate) fn limit_like(text: &str) -> bool {
             "rate limit",
             "rate-limit",
             "ratelimit",
+            "usage limit",
             "quota",
             "too many requests",
             "try again in",
@@ -459,41 +535,83 @@ pub(crate) fn limit_like(text: &str) -> bool {
 /// and other failures change nothing.
 pub(crate) fn record_provider_outcome(
     config: &Config,
+    room: &Path,
+    agent: &str,
     model: Option<&str>,
-    error: Option<&str>,
+    limit: Option<Option<DateTime<Utc>>>,
+    handled: Option<u64>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    record_outcome_in(&cache_folder(config), model, error, now)
-}
-
-fn record_outcome_in(
-    folder: &Path,
-    model: Option<&str>,
-    error: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    let Some(provider) = model.and_then(model_provider) else {
+    let Some(model) = model else {
         return Ok(());
     };
-    let path = provider_path(folder, provider);
-    let exists = path.is_file();
-    let mut cache = read_provider(&path);
-    match error {
-        Some(text) if limit_like(text) => {
-            cache.limited_at = Some(now);
-            cache.until = Some(return_time(text, now).unwrap_or(now + PROVIDER_DEFAULT_WAIT));
+    let Some(provider) = model_provider(model) else {
+        return Ok(());
+    };
+    let folder = cache_folder(config);
+    let path = provider_path(&folder, provider);
+    std::fs::create_dir_all(&folder)?;
+    if let Some(until) = limit {
+        let costs = read_costs(room);
+        let tokens = daily_tokens(&costs, config, agent, provider, now, |_| true);
+        record_limit_sample(&path, now, until, tokens)?;
+        update_provider_note(config, room, provider)?;
+    } else if let Some(tokens) = handled {
+        let sampled = record_provider_success(&path, now, model, tokens)?;
+        if sampled {
+            update_provider_note(config, room, provider)?;
         }
-        Some(_) if exists => return Ok(()),
-        Some(_) => {}
-        None if cache.limited_at.is_some() => {
+    }
+    Ok(())
+}
+
+fn record_limit_sample(
+    path: &Path,
+    now: DateTime<Utc>,
+    until: Option<DateTime<Utc>>,
+    tokens: u64,
+) -> Result<()> {
+    edit_json(path, |cache: &mut ProviderCache| {
+        if cache.cleared_at.is_none_or(|at| at <= now)
+            && cache.limited_at.is_none_or(|at| at <= now)
+        {
+            cache.limited_at = Some(now);
+            cache.until = Some(until.unwrap_or(now + PROVIDER_DEFAULT_WAIT));
+        }
+        cache.samples.push(CapacitySample { at: now, tokens });
+        cache.samples.sort_by_key(|sample| sample.at);
+        let excess = cache.samples.len().saturating_sub(CAPACITY_SAMPLES);
+        cache.samples.drain(..excess);
+        Ok(())
+    })
+}
+
+fn record_provider_success(
+    path: &Path,
+    now: DateTime<Utc>,
+    model: &str,
+    tokens: u64,
+) -> Result<bool> {
+    edit_json(path, |cache: &mut ProviderCache| {
+        if cache.cleared_at.is_none_or(|at| at <= now)
+            && cache.limited_at.is_none_or(|at| at <= now)
+        {
             cache.limited_at = None;
             cache.until = None;
             cache.cleared_at = Some(now);
         }
-        None if exists => return Ok(()),
-        None => {}
-    }
-    write_provider(&path, &cache)
+        if cache
+            .handled
+            .as_ref()
+            .is_none_or(|handled| handled.tokens < tokens)
+        {
+            cache.handled = Some(Handled {
+                model: model.to_owned(),
+                tokens,
+            });
+        }
+        Ok(!cache.samples.is_empty())
+    })
 }
 
 /// When a limit error says the provider comes back: `try again in 2m30s`, `in 45 seconds`,
@@ -628,179 +746,182 @@ fn model_prefixes(models: &[String]) -> Vec<String> {
     prefixes
 }
 
-fn alphanumeric(word: &str) -> String {
-    word.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect::<String>()
-        .to_lowercase()
-}
-
-/// Provider names in `opencode auth list` text, kept only when a word equals a known provider id.
-/// Nothing else of the text is kept.
-fn auth_providers(text: &str, prefixes: &[String]) -> Vec<String> {
-    let plain = strip_ansi(text);
-    let mut found: Vec<String> = Vec::new();
-    for word in plain.split_whitespace() {
-        let word = alphanumeric(word);
-        if word.is_empty() {
-            continue;
-        }
-        if let Some(provider) = prefixes.iter().find(|id| alphanumeric(id) == word)
-            && !found.contains(provider)
-        {
-            found.push(provider.clone());
-        }
-    }
-    found
-}
-
-fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek() {
-            Some('[') => {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
-                        break;
-                    }
-                }
-            }
-            _ => {
-                chars.next();
-            }
-        }
-        out.push(' ');
-    }
-    out
-}
-
-/// Learns which providers OpenCode is logged in to: runs `opencode auth list` (5 s) and keeps
-/// only the words that equal a provider id from `opencode models`, then makes an empty state file
-/// for each new one so later read-only views list it. The command's output is dropped at once.
+/// Refreshes the cached OpenCode model catalog, which supplies the provider prefixes.
 pub fn learn_opencode_providers(config: &Config) {
-    let Some(models) = crate::adapters::opencode::models(&config.home) else {
-        return;
-    };
-    let prefixes = model_prefixes(&models);
-    if prefixes.is_empty() {
-        return;
-    }
-    let names = {
-        let cwd = env::temp_dir();
-        let mut cmd = Command::new("opencode");
-        cmd.current_dir(&cwd)
-            .env("PWD", &cwd)
-            .env("NO_COLOR", "1")
-            .args(["auth", "list"]);
-        config.env_args(&mut cmd, "opencode");
-        match capture(cmd, AUTH_TIMEOUT) {
-            Ok(output) if output.status.success() => {
-                auth_providers(&String::from_utf8_lossy(&output.stdout), &prefixes)
-            }
-            _ => Vec::new(),
-        }
-    };
-    let folder = cache_folder(config);
-    for name in names {
-        let path = provider_path(&folder, &name);
-        if !path.is_file() {
-            let _ = write_provider(&path, &ProviderCache::default());
-        }
-    }
+    let _ = opencode::refresh_catalog(config);
 }
 
-/// Every provider roomia knows for this OpenCode account (a state file, or a call in the room's
-/// cost log), with its state and the tokens roomia spent on it since its last reset. Runs no
-/// command.
+/// Lists provider prefixes from the cached catalog and reads their state and room usage.
 pub fn opencode_providers(config: &Config, room: &Path, now: DateTime<Utc>) -> Vec<ProviderStatus> {
-    providers_in(&cache_folder(config), room, now)
-}
-
-fn providers_in(folder: &Path, room: &Path, now: DateTime<Utc>) -> Vec<ProviderStatus> {
-    let mut names: Vec<String> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let provider = name.strip_prefix(PROVIDER_PREFIX)?.strip_suffix(".json")?;
-            model_provider(&format!("{provider}/x")).map(str::to_owned)
-        })
-        .collect();
-    let costs = provider_costs(&room.join("costs.log"));
-    for (provider, _, _) in &costs {
-        if !names.contains(provider) {
-            names.push(provider.clone());
-        }
-    }
-    names.sort();
+    let agent = config.instance.as_deref().unwrap_or("opencode");
+    let catalog = opencode::cached_catalog(config);
+    let overrides = ProviderOverrides::load(&config.home);
+    let mut names = model_prefixes(&catalog.models);
+    names.sort_unstable();
+    let costs = read_costs(room);
     names
         .into_iter()
         .map(|name| {
-            let cache = read_provider(&provider_path(folder, &name));
-            let since = provider_reset(&cache, now);
-            let tokens = costs
-                .iter()
-                .filter(|(provider, time, _)| *provider == name && *time >= since)
-                .map(|(_, _, tokens)| tokens)
-                .sum();
-            ProviderStatus {
-                state: provider_state(&cache, now),
-                name,
-                tokens,
-            }
+            let mut status = provider_status(config, &catalog, &overrides, name, now);
+            status.tokens = daily_tokens(&costs, config, agent, &status.name, now, |model| {
+                catalog.class(&overrides, model).counts_as_free() == status.class.counts_as_free()
+            });
+            status
         })
         .collect()
 }
 
-/// The start of the provider's current period: today's local midnight, or a later clear or past
-/// return time.
-fn provider_reset(cache: &ProviderCache, now: DateTime<Utc>) -> DateTime<Utc> {
-    let midnight = day(now)
-        .and_hms_opt(0, 0, 0)
-        .and_then(|time| time.and_local_timezone(Local).earliest())
-        .map_or(now, |time| time.to_utc());
-    [
-        Some(midnight),
-        cache.cleared_at.filter(|at| *at <= now),
-        cache.until.filter(|until| *until <= now),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(midnight)
+fn provider_status(
+    config: &Config,
+    catalog: &opencode::Models,
+    overrides: &ProviderOverrides,
+    name: String,
+    now: DateTime<Utc>,
+) -> ProviderStatus {
+    let cache = read_provider(&provider_path(&cache_folder(config), &name));
+    let samples: Vec<_> = cache.samples.iter().map(|sample| sample.tokens).collect();
+    let zero_cost_models: Vec<_> = catalog
+        .zero_cost
+        .iter()
+        .filter(|model| model_provider(model) == Some(name.as_str()))
+        .cloned()
+        .collect();
+    let mut models = catalog
+        .models
+        .iter()
+        .filter(|model| model_provider(model) == Some(name.as_str()))
+        .peekable();
+    let class = if models.peek().is_some()
+        && models.all(|model| catalog.class(overrides, model) == ProviderClass::Free)
+    {
+        ProviderClass::Free
+    } else {
+        overrides.provider(&name)
+    };
+    ProviderStatus {
+        state: provider_state(&cache, now),
+        class,
+        tokens: 0,
+        capacity: opencode::median(&samples),
+        samples: samples.len().min(CAPACITY_SAMPLES),
+        zero_cost_models,
+        handled: cache.handled,
+        name,
+    }
 }
 
-/// `(provider, time, tokens)` for each OpenCode call on a provider model in a cost log.
-fn provider_costs(path: &Path) -> Vec<(String, DateTime<Utc>, u64)> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+fn read_costs(room: &Path) -> Vec<CostEntry> {
+    let Ok(text) = std::fs::read_to_string(room.join("costs.log")) else {
         return Vec::new();
     };
     text.lines()
-        .filter_map(|line| serde_json::from_str::<crate::room::CostEntry>(line).ok())
-        .filter_map(|entry| {
-            let provider = model_provider(entry.model.as_deref()?)?.to_owned();
-            Some((
-                provider,
-                entry.time,
-                entry.input_tokens.saturating_add(entry.output_tokens),
-            ))
-        })
+        .filter_map(|line| serde_json::from_str::<CostEntry>(line).ok())
+        .filter(|entry| entry.job.is_some())
         .collect()
+}
+
+fn daily_tokens(
+    costs: &[CostEntry],
+    config: &Config,
+    agent: &str,
+    provider: &str,
+    now: DateTime<Utc>,
+    include: impl Fn(&str) -> bool,
+) -> u64 {
+    let today = day(now);
+    costs
+        .iter()
+        .filter(|entry| {
+            entry.time <= now
+                && day(entry.time) == today
+                && entry
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| model_provider(model) == Some(provider) && include(model))
+                && match (&entry.account, &config.account) {
+                    (Some(recorded), Some(account)) => recorded == account,
+                    (None, _) => entry.agent == agent,
+                    (Some(recorded), None) => recorded == agent && entry.agent == agent,
+                }
+        })
+        .fold(0u64, |sum, entry| {
+            sum.saturating_add(entry.input_tokens)
+                .saturating_add(entry.output_tokens)
+        })
+}
+
+impl ProviderStatus {
+    /// Refreshes the managed bullets in the same room notes the OpenCode manual card reads.
+    pub(crate) fn update_notes(room: &Path, providers: &[Self]) -> Result<()> {
+        const PREFIX: &str = "- OpenCode provider `";
+        let sampled: Vec<_> = providers
+            .iter()
+            .filter(|provider| provider.samples != 0)
+            .collect();
+        if sampled.is_empty() {
+            return Ok(());
+        }
+        let directory = room.join("agents");
+        std::fs::create_dir_all(&directory)?;
+        let lock = std::fs::File::open(&directory)?;
+        lock.lock()?;
+        let path = directory.join("opencode.md");
+        let old = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let updates: Vec<_> = sampled
+            .into_iter()
+            .map(|provider| {
+                let key = format!("{PREFIX}{}`", provider.name);
+                let handled = provider.handled.as_ref().map_or_else(
+                    || "no successful calls observed".to_owned(),
+                    |handled| {
+                        format!(
+                            "handled `{}` with {} tokens in one call",
+                            handled.model, handled.tokens
+                        )
+                    },
+                );
+                let line = format!(
+                    "{key} · {} · {} · {handled}\n",
+                    provider.class.label(),
+                    provider.capacity_text()
+                );
+                (key, line)
+            })
+            .collect();
+        let mut next = String::new();
+        for line in old.split_inclusive('\n') {
+            if !updates.iter().any(|(key, _)| line.starts_with(key)) {
+                next.push_str(line);
+            }
+        }
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        for (_, line) in updates {
+            next.push_str(&line);
+        }
+        if old != next {
+            crate::room::atomic_write(&path, next.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn update_provider_note(config: &Config, room: &Path, provider: &str) -> Result<()> {
+    let overrides = ProviderOverrides::load(&config.home);
+    let catalog = opencode::cached_catalog(config);
+    let status = provider_status(
+        config,
+        &catalog,
+        &overrides,
+        provider.to_owned(),
+        Utc::now(),
+    );
+    ProviderStatus::update_notes(room, &[status])
 }
 
 #[cfg(test)]
@@ -867,54 +988,52 @@ mod tests {
     }
 
     #[test]
-    fn auth_list_keeps_only_known_provider_words() {
-        let prefixes = vec![
-            "groq".to_owned(),
-            "fakeprov".to_owned(),
-            "open-router".to_owned(),
-        ];
-        let text =
-            "\u{1b}[1m● Groq\u{1b}[0m api\n  FakeProv oauth\n  Open-Router: api\n  credentials ~/x";
-        assert_eq!(
-            auth_providers(text, &prefixes),
-            vec!["groq", "fakeprov", "open-router"]
-        );
-        assert!(auth_providers("", &prefixes).is_empty());
+    fn provider_names_come_from_model_prefixes() {
+        let models = [
+            "groq/m1",
+            "groq/m2",
+            "google/gemini",
+            "opencode/free",
+            "invalid",
+        ]
+        .map(str::to_owned);
+        assert_eq!(model_prefixes(&models), ["groq", "google"]);
     }
 
     #[test]
-    fn provider_state_follows_failures_and_successes() -> Result<()> {
+    fn provider_state_and_capacity_follow_failures_and_successes() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let folder = dir.path().join("cache");
-        let room = dir.path().join("room");
+        let path = provider_path(dir.path(), "fakeprov");
         let now = at("2026-12-12T10:00:00Z");
-        record_outcome_in(
-            &folder,
-            Some("fakeprov/m1"),
-            Some("429 try again in 5m"),
-            now,
-        )?;
-        let state = |now| {
-            providers_in(&folder, &room, now)
-                .into_iter()
-                .find(|status| status.name == "fakeprov")
-                .map(|status| status.state)
-        };
+        record_limit_sample(&path, now, Some(now + TimeDelta::minutes(5)), 20)?;
         assert_eq!(
-            state(now),
-            Some(ProviderState::Until(now + TimeDelta::minutes(5)))
+            provider_state(&read_provider(&path), now),
+            ProviderState::Until(now + TimeDelta::minutes(5))
         );
-        record_outcome_in(&folder, Some("fakeprov/m1"), Some("quota exceeded"), now)?;
+        record_limit_sample(&path, now + TimeDelta::seconds(1), None, 100)?;
         assert_eq!(
-            state(now),
-            Some(ProviderState::Until(now + PROVIDER_DEFAULT_WAIT))
+            provider_state(&read_provider(&path), now),
+            ProviderState::Until(now + TimeDelta::seconds(1) + PROVIDER_DEFAULT_WAIT)
         );
-        record_outcome_in(&folder, Some("fakeprov/m1"), None, now)?;
-        assert_eq!(state(now), Some(ProviderState::Available));
-        std::fs::write(provider_path(&folder, "fakeprov"), "not json")?;
-        assert_eq!(state(now), Some(ProviderState::Available));
-        record_outcome_in(&folder, Some("opencode/free"), Some("429"), now)?;
-        assert!(!provider_path(&folder, "opencode").exists());
+        record_provider_success(&path, now + TimeDelta::seconds(2), "fakeprov/m1", 30)?;
+        let cache = read_provider(&path);
+        assert_eq!(provider_state(&cache, now), ProviderState::Available);
+        assert_eq!(
+            opencode::median(
+                &cache
+                    .samples
+                    .iter()
+                    .map(|sample| sample.tokens)
+                    .collect::<Vec<_>>()
+            ),
+            Some(60)
+        );
+        assert_eq!(cache.handled.unwrap().tokens, 30);
+        std::fs::write(&path, "not json")?;
+        assert_eq!(
+            provider_state(&read_provider(&path), now),
+            ProviderState::Available
+        );
         Ok(())
     }
 

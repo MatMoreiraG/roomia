@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     accounts::{self, Account},
     adapter::{Adapter, Config, login_check_command, quiet_exit_code},
-    adapters::{Agy, Claude, Codex, Copilot, Cursor, Devin, Local, OpenCode, cursor, devin},
+    adapters::{
+        Agy, Claude, Codex, Copilot, Cursor, Devin, Local, OpenCode, cursor, devin, opencode,
+    },
     names::Names,
     quota::{self, Budgets, Quota},
     room::Room,
@@ -30,7 +32,7 @@ pub enum Agent {
     Codex,
     Claude,
     Agy,
-    /// Free models through OpenCode (configure the model in OpenCode or pass --model).
+    /// Models through OpenCode (configure the default model or pass --model).
     Opencode,
     /// GitHub Copilot CLI.
     Copilot,
@@ -533,10 +535,12 @@ impl Instance {
             Agent::Cursor => quota::read_cursor(&config.home, now),
             Agent::Devin => quota::read_devin(&config.home, now),
             Agent::Local => crate::adapters::local::quota(),
-            Agent::Opencode => match mode {
-                Mode::ReadOnly => quota::read_opencode_cached(&config, now),
-                Mode::Refresh => quota::read_opencode(&config, now),
-            },
+            Agent::Opencode => opencode::account_default_model(&config, self.name())
+                .and_then(|model| quota::ProviderStatus::quota_for_model(&config, &model, now))
+                .unwrap_or_else(|| match mode {
+                    Mode::ReadOnly => quota::read_opencode_cached(&config, now),
+                    Mode::Refresh => quota::read_opencode(&config, now),
+                }),
         };
         quota.agent = self.account_name().to_owned();
         quota.with_limits(settings.account_limits(
@@ -814,7 +818,7 @@ pub struct AccountQuota {
     pub agents: Vec<String>,
     /// OpenCode only: what the free plan allows now. Filled by the room view; `None` elsewhere.
     pub free_allowance: Option<quota::FreeAllowance>,
-    /// OpenCode only: one state per provider (the model prefix before `/`), Zen left out.
+    /// OpenCode only: class, cooldown and learned capacity per provider.
     pub providers: Vec<quota::ProviderStatus>,
 }
 
@@ -858,16 +862,16 @@ pub fn quotas(
     settings: &Settings,
     instances: &[Instance],
 ) -> Result<Vec<AccountQuota>> {
+    learn_opencode_providers(instances);
     let budgets = Budgets::load(Some(path));
     let mut groups = group_quotas(instances, |instance| {
         instance.quota(path, settings, &budgets)
     });
-    fill_providers(&mut groups, instances, path, Utc::now());
+    fill_providers(&mut groups, instances, path, Utc::now(), Mode::Refresh);
     Ok(groups)
 }
 
-/// Learns which OpenCode providers each selected OpenCode account is logged in to (runs
-/// `opencode auth list` and keeps only provider names).
+/// Refreshes the OpenCode catalog for each selected account.
 pub fn learn_opencode_providers(instances: &[Instance]) {
     let mut seen = Vec::new();
     for instance in instances {
@@ -886,7 +890,9 @@ fn fill_providers(
     instances: &[Instance],
     path: &Path,
     now: DateTime<Utc>,
+    mode: Mode,
 ) {
+    let mut noted = Vec::new();
     for group in groups {
         if group.adapter == Agent::Opencode
             && let Some(instance) = instances
@@ -896,7 +902,21 @@ fn fill_providers(
             let mut config = Config::default();
             instance.configure(&mut config);
             group.providers = quota::opencode_providers(&config, path, now);
+            if mode == Mode::Refresh {
+                noted.extend(
+                    group
+                        .providers
+                        .iter()
+                        .filter(|provider| provider.samples != 0)
+                        .cloned(),
+                );
+            }
         }
+    }
+    if mode == Mode::Refresh {
+        noted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| b.samples.cmp(&a.samples)));
+        noted.dedup_by(|a, b| a.name == b.name);
+        let _ = quota::ProviderStatus::update_notes(path, &noted);
     }
 }
 
@@ -920,7 +940,7 @@ pub(crate) fn quotas_at(
             group.free_allowance = Some(instance.free_allowance(now));
         }
     }
-    fill_providers(&mut groups, instances, path, now);
+    fill_providers(&mut groups, instances, path, now, mode);
     groups
 }
 

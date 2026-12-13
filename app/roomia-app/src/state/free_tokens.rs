@@ -1,12 +1,17 @@
 //! Tokens spent in a room by free agents, for the right corner of the tab bar. The plan is the
 //! same label the screen shows next to an account name (`plan_label`, with the `plan_labels`
-//! override from `settings.json`), falling back to the quota reading (`Quota::plan`); the tokens
-//! come from core's cost history, the same one `roomia cost` reads. Computed in `read::room` on a
-//! background thread.
+//! override from `settings.json`), falling back to the quota reading (`Quota::plan`).
+//! OpenCode jobs use their model's provider class. Tokens come from the same cost history
+//! `roomia cost` reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use roomia_core::{plans, room::CostEntry, view::AccountQuota};
+use roomia_core::{
+    instances::Agent,
+    plans,
+    room::CostEntry,
+    view::{AccountQuota, ModelClasses},
+};
 
 use super::plan_label;
 
@@ -18,9 +23,14 @@ pub fn is_free_plan(plan: Option<&str>) -> bool {
     })
 }
 
-/// Every name (shown, agent ids, quota id) of the accounts on a free plan, by the label the
-/// screen shows.
-pub fn free_names(quotas: &[AccountQuota]) -> BTreeSet<String> {
+#[derive(Default)]
+pub struct FreeAccounts {
+    plans: BTreeSet<String>,
+    opencode: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Names of free-plan accounts and the OpenCode accounts classified per model.
+pub fn free_names(quotas: &[AccountQuota]) -> FreeAccounts {
     free_names_with(quotas, plan_label::plan_label)
 }
 
@@ -28,9 +38,10 @@ pub fn free_names(quotas: &[AccountQuota]) -> BTreeSet<String> {
 fn free_names_with(
     quotas: &[AccountQuota],
     label: impl Fn(&str, Option<&str>) -> Option<String>,
-) -> BTreeSet<String> {
-    quotas
+) -> FreeAccounts {
+    let plans = quotas
         .iter()
+        .filter(|account| account.adapter != Agent::Opencode)
         .filter(|account| {
             let program = Some(account.quota.agent.as_str());
             let shown = label(&account.account, program).or_else(|| {
@@ -46,21 +57,56 @@ fn free_names_with(
                 .into_iter()
                 .chain(account.agents.iter().cloned())
         })
-        .collect()
+        .collect();
+    let mut opencode = BTreeMap::new();
+    for account in quotas
+        .iter()
+        .filter(|account| account.adapter == Agent::Opencode)
+    {
+        let models: BTreeSet<_> = account
+            .providers
+            .iter()
+            .flat_map(|provider| provider.zero_cost_models.iter().cloned())
+            .collect();
+        for name in [&account.account, &account.quota.agent]
+            .into_iter()
+            .chain(&account.agents)
+        {
+            opencode.insert(name.clone(), models.clone());
+        }
+    }
+    FreeAccounts { plans, opencode }
 }
 
 /// `input + output` tokens of job entries per free agent, largest first. An entry belongs to
 /// its account when it has one, else to its agent. An entry whose model is known to be paid
 /// (`model_is_free` is `Some(false)`) is left out even on a free account.
-pub fn by_agent(costs: &[CostEntry], free: &BTreeSet<String>) -> Vec<(String, u64)> {
+pub fn by_agent(costs: &[CostEntry], free: &FreeAccounts) -> Vec<(String, u64)> {
     let mut totals = BTreeMap::<String, u64>::new();
+    let mut classes = None;
     for entry in costs.iter().filter(|entry| entry.job.is_some()) {
         let name = entry.account.as_ref().unwrap_or(&entry.agent);
-        let paid_model = entry
-            .model
-            .as_deref()
-            .is_some_and(|model| plans::model_is_free(&entry.agent, model) == Some(false));
-        if !paid_model && (free.contains(name) || free.contains(&entry.agent)) {
+        let catalog = free
+            .opencode
+            .get(name)
+            .or_else(|| free.opencode.get(&entry.agent));
+        let counts = if entry.agent == "opencode" || catalog.is_some() {
+            entry.model.as_deref().is_some_and(|model| {
+                let id = model.split_once('#').map_or(model, |(id, _)| id);
+                catalog.is_some_and(|models| models.contains(id))
+                    || classes
+                        .get_or_insert_with(ModelClasses::load)
+                        .classify(id)
+                        .counts_as_free()
+            })
+        } else {
+            (free.plans.contains(name) || free.plans.contains(&entry.agent))
+                && !entry
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| plans::model_is_free(&entry.agent, model) == Some(false))
+        };
+        if counts {
             let sum = entry.input_tokens.saturating_add(entry.output_tokens);
             let total = totals.entry(name.clone()).or_default();
             *total = total.saturating_add(sum);
@@ -153,7 +199,7 @@ mod tests {
     #[test]
     fn devin_is_free_by_label_with_empty_quota_plan() {
         let names = free_names_with(&[quota("devin", "devin", None)], table);
-        assert!(names.contains("devin"));
+        assert!(names.plans.contains("devin"));
     }
 
     #[test]
@@ -162,7 +208,7 @@ mod tests {
             quota("claude", "claude", None),
             quota("codex", "codex", None),
         ];
-        assert!(free_names_with(&quotas, table).is_empty());
+        assert!(free_names_with(&quotas, table).plans.is_empty());
     }
 
     #[test]
@@ -175,18 +221,21 @@ mod tests {
             }
         };
         let names = free_names_with(&[quota("claude", "claude", Some("Pro"))], over);
-        assert!(names.contains("claude"));
+        assert!(names.plans.contains("claude"));
     }
 
     #[test]
     fn quota_plan_is_the_fallback() {
         let names = free_names_with(&[quota("mystery", "mystery", Some("free"))], table);
-        assert!(names.contains("mystery"));
+        assert!(names.plans.contains("mystery"));
     }
 
     #[test]
     fn paid_model_of_a_free_account_is_not_counted() {
-        let free = BTreeSet::from(["devin".to_owned()]);
+        let free = FreeAccounts {
+            plans: BTreeSet::from(["devin".to_owned()]),
+            ..FreeAccounts::default()
+        };
         let costs = [
             model_entry("devin", Some("swe-2-flash-high")),
             model_entry("devin", Some("swe-2-flash")),
@@ -195,6 +244,22 @@ mod tests {
         assert_eq!(by_agent(&costs, &free), vec![("devin".to_owned(), 220)]);
         let only_paid = [model_entry("devin", Some("swe-2-flash-high"))];
         assert!(by_agent(&only_paid, &free).is_empty());
+    }
+
+    #[test]
+    fn opencode_alias_counts_catalog_free_models() {
+        let free = FreeAccounts {
+            opencode: BTreeMap::from([(
+                "work".to_owned(),
+                BTreeSet::from(["custom/zero".to_owned()]),
+            )]),
+            ..FreeAccounts::default()
+        };
+        let costs = [
+            model_entry("work", Some("custom/zero#high")),
+            model_entry("work", None),
+        ];
+        assert_eq!(by_agent(&costs, &free), vec![("work".to_owned(), 110)]);
     }
 
     #[test]
@@ -216,16 +281,19 @@ mod tests {
 
     #[test]
     fn sums_only_free_agents() {
-        let free = BTreeSet::from(["opencode".to_owned()]);
+        let free = FreeAccounts {
+            plans: BTreeSet::from(["devin".to_owned()]),
+            ..FreeAccounts::default()
+        };
         let costs = [
-            entry("opencode", Some("a"), 1_000, 200),
-            entry("opencode", Some("b"), 10, 5),
+            entry("devin", Some("a"), 1_000, 200),
+            entry("devin", Some("b"), 10, 5),
             entry("claude", Some("c"), 9_000, 9_000),
-            entry("opencode", None, 777, 777),
+            entry("devin", None, 777, 777),
         ];
         let totals = by_agent(&costs, &free);
-        assert_eq!(totals, vec![("opencode".to_owned(), 1_215)]);
+        assert_eq!(totals, vec![("devin".to_owned(), 1_215)]);
         assert_eq!(label(&totals).as_deref(), Some("free 1.2k tokens"));
-        assert_eq!(label(&by_agent(&costs, &BTreeSet::new())), None);
+        assert_eq!(label(&by_agent(&costs, &FreeAccounts::default())), None);
     }
 }

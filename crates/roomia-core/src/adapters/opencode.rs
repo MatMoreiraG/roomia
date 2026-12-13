@@ -19,11 +19,16 @@ use crate::{
         json_lines, spawn_checked, tokens, turn,
     },
     quota::{
-        Quota, cache_dir, opencode_limited, read_opencode, record_opencode_limit,
-        record_provider_outcome,
+        ProviderState, ProviderStatus, Quota, cache_dir, opencode_limited, read_opencode,
+        record_opencode_limit, record_provider_outcome,
     },
     room::Room,
 };
+
+#[path = "../quota/opencode_class.rs"]
+mod opencode_class;
+pub use opencode_class::ProviderClass;
+pub(crate) use opencode_class::{CAPACITY_SAMPLES, ProviderOverrides, median};
 
 const ERROR_PREFIX: &str = "OpenCode reported an error";
 pub const DEFAULT_FREE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
@@ -49,7 +54,11 @@ impl Adapter for OpenCode {
     }
 
     fn quota(&self, _room: &Room) -> Quota {
-        read_opencode(&self.0, Utc::now())
+        let now = Utc::now();
+        self.0
+            .effective_model("opencode")
+            .and_then(|model| ProviderStatus::quota_for_model(&self.0, &model, now))
+            .unwrap_or_else(|| read_opencode(&self.0, now))
     }
 }
 
@@ -61,21 +70,40 @@ pub(super) fn call(
     prepare: impl Fn(ProcessLimits) -> Result<()>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<Turn> {
+    let mut provider_model = None;
+    let mut provider_limit = None;
+    let mut handled = None;
     let result = adapter::call(
         agent,
         room,
         config,
         prompt,
         |room, config, role, session, prompt| {
-            if agent == "opencode"
-                && let Some(until) = opencode_limited(config, Utc::now())?
-            {
-                return Err(FreeLimit {
-                    until: Some(until),
-                    notes: Vec::new(),
-                    before_work: true,
+            let mut provider = None;
+            if agent == "opencode" {
+                let now = Utc::now();
+                let model = config.effective_model(agent);
+                let limited = model
+                    .as_deref()
+                    .and_then(|model| ProviderStatus::for_model(config, model, now));
+                let blocked = match limited {
+                    Some(state) => {
+                        provider_model = model;
+                        provider = provider_model
+                            .as_deref()
+                            .and_then(|model| model.split_once('/'))
+                            .map(|(name, _)| name.to_owned());
+                        match state {
+                            ProviderState::Available => None,
+                            ProviderState::Until(until) => Some(Some(until)),
+                            ProviderState::Unavailable => Some(None),
+                        }
+                    }
+                    None => opencode_limited(config, now)?.map(Some),
+                };
+                if let Some(until) = blocked {
+                    return Err(FreeLimit::new(provider, until, true).into());
                 }
-                .into());
             }
             let began = Instant::now();
             let limits = config.process_limits();
@@ -104,6 +132,7 @@ pub(super) fn call(
                 |line| {
                     if let Ok(event) = serde_json::from_slice(line) {
                         if agent == "opencode"
+                            && provider.is_none()
                             && let Some(delay) = free_limit(&event)
                         {
                             limit.get_or_insert_with(|| {
@@ -114,6 +143,18 @@ pub(super) fn call(
                                 (until, sample)
                             });
                             return Ok(());
+                        }
+                        if provider.is_some() && event["type"] == "error" {
+                            let error = event["error"].to_string();
+                            if free_limit(&event).is_some() || ProviderStatus::limit_error(&error) {
+                                provider_limit.get_or_insert_with(|| {
+                                    let now = Utc::now();
+                                    free_limit(&event)
+                                        .flatten()
+                                        .and_then(|delay| now.checked_add_signed(delay))
+                                        .or_else(|| ProviderStatus::limit_return_time(&error, now))
+                                });
+                            }
                         }
                         session.observe(&event, "sessionID");
                         tool_used |= event["type"] == "tool_use";
@@ -131,16 +172,15 @@ pub(super) fn call(
                     totals: None,
                 });
             }
+            let before_work = !tool_used && steps.metrics.steps.is_none();
             if let Some((until, sample)) = limit {
                 if let Some(sample) = sample {
                     let _ = sample.collect(config);
                 }
-                return Err(FreeLimit {
-                    until,
-                    notes: Vec::new(),
-                    before_work: !tool_used && steps.metrics.steps.is_none(),
-                }
-                .into());
+                return Err(FreeLimit::new(None, until, before_work).into());
+            }
+            if let Some(until) = provider_limit {
+                return Err(FreeLimit::new(provider, until, before_work).into());
             }
             let output = output?;
             let parsed = parse(&output.stdout);
@@ -148,27 +188,38 @@ pub(super) fn call(
             if let Err(error) = &parsed
                 && !error.to_string().starts_with(ERROR_PREFIX)
             {
-                output.ensure_success("opencode")?;
+                if let Err(error) = output.ensure_success("opencode") {
+                    let text = format!("{error:#}");
+                    if provider.is_some() && ProviderStatus::limit_error(&text) {
+                        let until = ProviderStatus::limit_return_time(&text, Utc::now());
+                        provider_limit = Some(until);
+                        return Err(FreeLimit::new(provider, until, before_work).into());
+                    }
+                    return Err(error.into());
+                }
+            }
+            if parsed.is_ok() && provider.is_some() {
+                handled = Some(
+                    steps
+                        .usage
+                        .input_tokens
+                        .saturating_add(steps.usage.output_tokens),
+                );
             }
             parsed
         },
     );
-    // A provider model (`groq/...`) keeps its own availability: a limit-like failure marks the
-    // provider, a success clears it. Roomia's own refusals never reached the provider.
-    if agent == "opencode" {
-        let error = match &result {
-            Ok(_) => None,
-            Err(error) if error.is::<FreeLimit>() || error.is::<crate::quota::LimitReached>() => {
-                Some(String::new())
-            }
-            Err(error) => Some(format!("{error:#}")),
-        };
+    if provider_limit.is_some() || handled.is_some() {
         let _ = record_provider_outcome(
             config,
-            config.model.as_deref(),
-            error.as_deref(),
+            room.path(),
+            config.instance.as_deref().unwrap_or(agent),
+            provider_model.as_deref(),
+            provider_limit,
+            handled,
             Utc::now(),
         );
+        let _ = refresh_catalog(config);
     }
     result.map_err(limit_first)
 }
@@ -359,10 +410,50 @@ pub fn quota() -> Quota {
 }
 
 #[derive(Default, Deserialize, Serialize)]
-struct Models {
+pub(crate) struct Models {
     read_at: Option<DateTime<Utc>>,
     #[serde(default)]
-    models: Vec<String>,
+    pub(crate) models: Vec<String>,
+    #[serde(default)]
+    pub(crate) zero_cost: Vec<String>,
+    #[serde(default)]
+    has_catalog_costs: bool,
+}
+
+impl Models {
+    pub(crate) fn class(&self, overrides: &ProviderOverrides, model: &str) -> ProviderClass {
+        let model = model.split_once('#').map_or(model, |(id, _)| id);
+        overrides.model(model, self.zero_cost.iter().any(|id| id == model))
+    }
+}
+
+/// Reads classification data from disk for the app's room refresh.
+pub struct ModelClasses {
+    models: Models,
+    overrides: ProviderOverrides,
+}
+
+impl ModelClasses {
+    pub fn load() -> Self {
+        let config = Config::default();
+        Self {
+            models: cached_catalog(&config),
+            overrides: ProviderOverrides::load(&config.home),
+        }
+    }
+
+    pub fn classify(&self, model: &str) -> ProviderClass {
+        self.models.class(&self.overrides, model)
+    }
+}
+
+pub(crate) fn account_default_model(config: &Config, name: &str) -> Option<String> {
+    let settings = fs::read(opencode_class::config_dir(&config.home).join("settings.json")).ok()?;
+    let settings: Value = serde_json::from_slice(&settings).ok()?;
+    let defaults = settings.get("call_defaults")?;
+    [config.account.as_deref().unwrap_or(name), name]
+        .into_iter()
+        .find_map(|id| defaults.get(id)?.get("model")?.as_str().map(str::to_owned))
 }
 
 /// The `provider/model` ids `opencode models` prints (it reads its own catalog and makes no model
@@ -391,68 +482,137 @@ fn local_ttl(models: &[String]) -> TimeDelta {
 }
 
 fn read_models(home: &Path, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Vec<String>> {
-    models_with(&cache_dir(home).join(MODELS_FILE), Utc::now(), ttl, || {
+    let config = Config {
+        home: home.to_owned(),
+        ..Config::default()
+    };
+    read_catalog(&config, ttl).map(|catalog| catalog.models)
+}
+
+fn catalog_path(config: &Config) -> PathBuf {
+    let cache = cache_dir(&config.home);
+    match &config.config_dir {
+        Some(dir) => cache.join("accounts").join(crate::state::path_digest(dir)),
+        None => cache,
+    }
+    .join(MODELS_FILE)
+}
+
+pub(crate) fn cached_catalog(config: &Config) -> Models {
+    read_catalog_file(&catalog_path(config))
+}
+
+pub(crate) fn refresh_catalog(config: &Config) -> Option<Models> {
+    read_catalog(config, |_| MODELS_TTL)
+}
+
+fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Models> {
+    catalog_with(&catalog_path(config), Utc::now(), ttl, || {
         let mut cmd = Command::new("opencode");
-        cmd.arg("models").env("NO_COLOR", "1");
+        cmd.env("NO_COLOR", "1").args(["models", "--verbose"]);
+        config.env_args(&mut cmd, "opencode");
         let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
         output
             .status
             .success()
-            .then(|| parse_models(&String::from_utf8_lossy(&output.stdout)))
-            .filter(|models| !models.is_empty())
+            .then(|| parse_catalog(&String::from_utf8_lossy(&output.stdout)))
+            .filter(|catalog| !catalog.models.is_empty())
     })
 }
 
-/// The cached list while `ttl` of it says it is fresh, else what `fetch` gives (and cache it).
-fn models_with(
+fn read_catalog_file(path: &Path) -> Models {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn catalog_with(
     path: &Path,
     now: DateTime<Utc>,
     ttl: impl Fn(&[String]) -> TimeDelta,
-    fetch: impl FnOnce() -> Option<Vec<String>>,
-) -> Option<Vec<String>> {
-    let cached: Models = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    fetch: impl FnOnce() -> Option<Models>,
+) -> Option<Models> {
+    let cached = read_catalog_file(path);
     let fresh = cached
         .read_at
         .is_some_and(|at| at <= now && now - at < ttl(&cached.models));
-    if fresh && !cached.models.is_empty() {
-        return Some(cached.models);
+    if fresh && cached.has_catalog_costs && !cached.models.is_empty() {
+        return Some(cached);
     }
     match fetch() {
-        Some(models) => {
-            let entry = Models {
-                read_at: Some(now),
-                models,
-            };
+        Some(mut entry) => {
+            entry.read_at = Some(now);
             if let Some(parent) = path.parent()
                 && fs::create_dir_all(parent).is_ok()
                 && let Ok(text) = serde_json::to_vec(&entry)
             {
-                let _ = fs::write(path, text);
+                let _ = crate::room::atomic_write(path, &text);
             }
-            Some(entry.models)
+            Some(entry)
         }
         // A stale list beats none.
-        None => (!cached.models.is_empty()).then_some(cached.models),
+        None => (!cached.models.is_empty()).then_some(cached),
     }
 }
 
-/// One `provider/model` per line; blank lines, log lines and anything with a space are skipped.
-fn parse_models(text: &str) -> Vec<String> {
-    let mut models: Vec<String> = Vec::new();
+/// Verbose output prints each model id followed by its catalog entry.
+fn parse_catalog(text: &str) -> Models {
+    let mut catalog = Models {
+        has_catalog_costs: true,
+        ..Models::default()
+    };
+    let mut json = String::new();
+    let mut model = None;
     for line in text.lines() {
         let id = line.trim();
         let valid = id.contains('/')
             && id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'));
-        if valid && !models.iter().any(|known| known == id) {
-            models.push(id.to_owned());
+        if valid {
+            add_catalog_cost(&mut catalog, model, &json);
+            json.clear();
+            model = Some(id);
+            if !catalog.models.iter().any(|known| known == id) {
+                catalog.models.push(id.to_owned());
+            }
+        } else if id.starts_with('{') || !json.is_empty() {
+            json.push_str(line);
+            json.push('\n');
         }
     }
-    models
+    add_catalog_cost(&mut catalog, model, &json);
+    catalog
+}
+
+fn add_catalog_cost(catalog: &mut Models, model: Option<&str>, json: &str) {
+    if let Some(model) = model
+        && let Some(Ok(entry)) = serde_json::Deserializer::from_str(json)
+            .into_iter::<Value>()
+            .next()
+        && entry["cost"]["input"].as_f64() == Some(0.0)
+        && entry["cost"]["output"].as_f64() == Some(0.0)
+    {
+        catalog.zero_cost.push(model.to_owned());
+    }
+}
+
+#[cfg(test)]
+fn models_with(
+    path: &Path,
+    now: DateTime<Utc>,
+    ttl: impl Fn(&[String]) -> TimeDelta,
+    fetch: impl FnOnce() -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    catalog_with(path, now, ttl, || {
+        fetch().map(|models| Models {
+            models,
+            has_catalog_costs: true,
+            ..Models::default()
+        })
+    })
+    .map(|catalog| catalog.models)
 }
 
 /// Session support of `roomia lead opencode` (`leaders::support`). Checked against OpenCode
@@ -490,10 +650,22 @@ pub(crate) fn fresh_quota() -> Quota {
 
 #[derive(Debug)]
 pub struct FreeLimit {
+    provider: Option<String>,
     until: Option<DateTime<Utc>>,
     /// Warnings and notes the call added around the limit; shown after it, never before.
     notes: Vec<String>,
     pub(crate) before_work: bool,
+}
+
+impl FreeLimit {
+    fn new(provider: Option<String>, until: Option<DateTime<Utc>>, before_work: bool) -> Self {
+        Self {
+            provider,
+            until,
+            notes: Vec::new(),
+            before_work,
+        }
+    }
 }
 
 /// Messages added around a limit error (a token warning, a workspace note) would print before
@@ -507,6 +679,7 @@ pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
         let mut notes = wrapped();
         notes.extend(limit.notes.iter().cloned());
         return FreeLimit {
+            provider: limit.provider.clone(),
             until: limit.until,
             notes,
             before_work: limit.before_work,
@@ -521,7 +694,11 @@ pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
 
 impl std::fmt::Display for FreeLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OpenCode free usage limit reached")?;
+        if let Some(provider) = &self.provider {
+            write!(f, "OpenCode provider {provider} usage limit reached")?;
+        } else {
+            f.write_str("OpenCode free usage limit reached")?;
+        }
         if let Some(until) = self.until {
             write!(
                 f,
@@ -620,7 +797,7 @@ mod tests {
     #[test]
     fn model_list_is_parsed_and_cached_for_a_day() -> Result<()> {
         let text = "opencode/big-pickle\nINFO starting\n\nopencode/deepseek-v4.1-flash-free\nopencode/big-pickle\n";
-        let ids = parse_models(text);
+        let ids = parse_catalog(text).models;
         assert_eq!(
             ids,
             ["opencode/big-pickle", "opencode/deepseek-v4.1-flash-free"]
@@ -661,6 +838,27 @@ mod tests {
             Some(with_local)
         );
         Ok(())
+    }
+
+    #[test]
+    fn verbose_catalog_requires_both_prices_to_be_zero() {
+        let models = parse_catalog(
+            r#"custom/free-model
+{
+  "cost": {"input": 0, "output": 0}
+}
+custom/partial
+{"cost": {"input": 0, "output": 1}}
+custom/unknown
+{"cost": {"input": 0}}
+"#,
+        );
+        assert_eq!(models.models.len(), 3);
+        assert_eq!(models.zero_cost, ["custom/free-model"]);
+        assert_eq!(
+            models.class(&ProviderOverrides::default(), "custom/free-model#high"),
+            ProviderClass::Free
+        );
     }
 
     #[test]
@@ -855,13 +1053,9 @@ mod tests {
     #[test]
     fn limit_error_states_the_limit_before_warnings() {
         let until = Utc::now() + chrono::Duration::hours(2);
-        let error = anyhow::Error::from(FreeLimit {
-            until: Some(until),
-            notes: Vec::new(),
-            before_work: false,
-        })
-        .context("contributor role token warning threshold exceeded: 511534 > 300000")
-        .context("opencode: no model list available");
+        let error = anyhow::Error::from(FreeLimit::new(None, Some(until), false))
+            .context("contributor role token warning threshold exceeded: 511534 > 300000")
+            .context("opencode: no model list available");
         let error = limit_first(error);
         assert!(error.is::<FreeLimit>());
         let text = format!("{error:#}");
