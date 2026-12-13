@@ -638,7 +638,7 @@ mod tests {
         let room = Room::init(fixture.path().join("project"))?;
         let workspace = room.workspace().canonicalize()?;
         let routing = room.path().join("routing.toml");
-        let role = role(&room, "claude", Some("operator"))?;
+        let role = role(&room, "claude", Some("senior"))?;
         let mounts = |dirs: &[PathBuf]| {
             crate::platform::linux::sandbox_command(
                 room.path(),
@@ -688,11 +688,11 @@ mod tests {
         Ok(())
     }
 
-    /// A claude role as a call gets it, with the operator role switched on whatever the
+    /// A claude role as a call gets it, with the senior role switched on whatever the
     /// platform's default.
     fn role(room: &Room, agent: &str, name: Option<&str>) -> Result<crate::roles::Resolved> {
         let mut policy = Policy::load(room)?;
-        policy.operator = true;
+        policy.senior = true;
         policy.resolve(room, agent, "claude", &Assignment::default(), name, false)
     }
 
@@ -700,7 +700,7 @@ mod tests {
     fn roles_without_a_shell_do_not_expose_bash() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        for name in ["viewer", "contributor"] {
+        for name in ["intern", "junior"] {
             let role = role(&room, "claude", Some(name))?;
             let cmd = Claude::default().headless_cmd(
                 &room,
@@ -720,11 +720,11 @@ mod tests {
     }
 
     #[test]
-    fn workspace_operators_get_only_the_cargo_verification_allowlist() -> Result<()> {
+    fn workspace_seniors_get_only_the_cargo_verification_allowlist() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         for agent in ["claude", "claude2"] {
-            let role = role(&room, agent, Some("operator"))?;
+            let role = role(&room, agent, Some("senior"))?;
             let cmd = Claude::default().headless_cmd(
                 &room,
                 &SessionRun::default(),
@@ -764,7 +764,7 @@ mod tests {
     fn cargo_allowlist_includes_only_supported_environment_prefixes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let role = role(&room, "claude", Some("operator"))?;
+        let role = role(&room, "claude", Some("senior"))?;
         let cmd =
             Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
@@ -794,11 +794,11 @@ mod tests {
     }
 
     #[test]
-    fn read_only_operator_denies_edit_tools_and_keeps_bash() -> Result<()> {
+    fn read_only_senior_denies_edit_tools_and_keeps_bash() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let mut role = role(&room, "claude", None)?;
-        assert_eq!(role.name, "operator");
+        assert_eq!(role.name, "senior");
         role.capabilities.restrict_to_read_only();
         let cmd =
             Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
@@ -824,9 +824,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         for (name, read_only, shell_disabled) in [
-            ("contributor", false, true),
-            ("viewer", false, true),
-            ("operator", true, false),
+            ("junior", false, true),
+            ("intern", false, true),
+            ("senior", true, false),
         ] {
             let mut role = role(&room, "claude", Some(name))?;
             if read_only {

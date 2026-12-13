@@ -788,7 +788,7 @@ fn record_facts(room: &Path, id: &str, path: &Path) -> Option<JobFacts> {
         account: record.account,
         model: record.model,
         effort: record.effort,
-        role: record.role,
+        role: record.role.map(crate::roles::canonical_owned),
         task: record.task.as_deref().and_then(first_line),
         status: record.status,
         started: record.started,
@@ -845,7 +845,7 @@ fn note_facts(room: &Path, id: &str) -> Option<JobFacts> {
         account: field("account"),
         model: field("model"),
         effort: field("effort"),
-        role: field("role"),
+        role: field("role").map(crate::roles::canonical_owned),
         task: note
             .summary()
             .and_then(|summary| summary.strip_prefix("Asked: "))
@@ -1209,7 +1209,7 @@ mod tests {
                 "account": "claude3",
                 "model": "opus",
                 "effort": "high",
-                "role": "operator",
+                "role": "senior",
                 "task": "Fix the parser.\nThen /home/someone/path details.",
                 "status": "done",
                 "started": "2026-12-10T01:00:00Z",
@@ -1243,7 +1243,7 @@ mod tests {
             "ab12c",
             "2026-12-07",
             "summary: \"Asked: Fix the parser.\"\nagent: claude2\naccount: claude2\nmodel: opus\n\
-             effort: high\nrole: operator\noutcome: merged\n\
+             effort: high\nrole: senior\noutcome: merged\n\
              merge_commit: 0123456789abcdef0123456789abcdef01234567\n",
         )?;
         // Another job's note with a similar name is not read.

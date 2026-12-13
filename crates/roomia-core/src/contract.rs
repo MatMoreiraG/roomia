@@ -10,7 +10,7 @@ use crate::{
     roles::{Capabilities, Role, default_role},
 };
 
-/// How a read-only call (viewer, or `read_only`) is enforced for this CLI.
+/// How a read-only call (intern, or `read_only`) is enforced for this CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadOnly {
@@ -195,8 +195,8 @@ impl Contract {
         if !self.shell_off && !role.unrestricted_shell() {
             refusals.push(format!(
                 "{}: the {role_name} role has no shell, and the {} CLI cannot turn its shell off \
-                 in a headless call; only the operator role can run it. For review work, call it \
-                 as operator with read_only: true",
+                 in a headless call; only the senior role can run it. For review work, call it \
+                 as senior with read_only: true",
                 self.adapter, self.adapter
             ));
         }
@@ -222,7 +222,7 @@ mod tests {
     use crate::roles::Policy;
 
     fn policy() -> anyhow::Result<Policy> {
-        Policy::from_table(toml::from_str("[roles]\noperator = true\n")?, true)
+        Policy::from_table(toml::from_str("[roles]\nsenior = true\n")?, true)
     }
 
     /// The table of cases per adapter (comms C12): every built-in adapter against every role,
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn every_adapter_and_role_gets_the_expected_preflight_answer() -> anyhow::Result<()> {
         let policy = policy()?;
-        // (adapter, viewer, contributor, operator): whether a short prompt may start.
+        // (adapter, intern, junior, senior): whether a short prompt may start.
         let cases = [
             (Agent::Codex, true, true, true),
             (Agent::Claude, true, true, true),
@@ -242,9 +242,9 @@ mod tests {
             (Agent::Local, true, true, true),
         ];
         assert_eq!(cases.len(), Agent::ALL.len(), "a new adapter needs a row");
-        for (agent, viewer, contributor, operator) in cases {
+        for (agent, intern, junior, senior) in cases {
             let contract = of(agent);
-            for (role, expected) in Role::ALL.into_iter().zip([viewer, contributor, operator]) {
+            for (role, expected) in Role::ALL.into_iter().zip([intern, junior, senior]) {
                 let caps = policy.capabilities(role.name())?;
                 let refusals = contract.refusals(role.name(), caps, "Fix the parser");
                 assert_eq!(
@@ -282,25 +282,21 @@ mod tests {
     }
 
     #[test]
-    fn a_viewer_prompt_that_would_reach_the_token_cap_with_agy_overhead_is_refused()
+    fn a_intern_prompt_that_would_reach_the_token_cap_with_agy_overhead_is_refused()
     -> anyhow::Result<()> {
         let policy = policy()?;
-        let viewer = policy.capabilities("viewer")?;
-        let cap = viewer.hard_max_tokens.unwrap_or(viewer.max_tokens);
+        let intern = policy.capabilities("intern")?;
+        let cap = intern.hard_max_tokens.unwrap_or(intern.max_tokens);
         let long = "x".repeat(((cap - 11_000) * 4) as usize);
-        let refusals = of(Agent::Agy).refusals("viewer", viewer, &long);
+        let refusals = of(Agent::Agy).refusals("intern", intern, &long);
         assert_eq!(refusals.len(), 1, "{refusals:?}");
         assert!(refusals[0].contains("11000 fixed per call"));
-        // The same prompt fits an operator's cap, and an adapter with no measured overhead.
-        let operator = policy.capabilities("operator")?;
-        assert!(
-            of(Agent::Agy)
-                .refusals("operator", operator, &long)
-                .is_empty()
-        );
+        // The same prompt fits a senior's cap, and an adapter with no measured overhead.
+        let senior = policy.capabilities("senior")?;
+        assert!(of(Agent::Agy).refusals("senior", senior, &long).is_empty());
         assert!(
             of(Agent::Codex)
-                .refusals("viewer", viewer, &long)
+                .refusals("intern", intern, &long)
                 .is_empty()
         );
         Ok(())

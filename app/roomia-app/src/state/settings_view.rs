@@ -1206,8 +1206,13 @@ fn read_routing_with(
 
     let (seen, table, routing_settings, markers, mut accounts) = if let Some(room) = room {
         let seen = Seen::read(room)?;
+        let mut document: toml_edit::DocumentMut = seen
+            .routing_text()
+            .parse()
+            .context("reading routing.toml")?;
+        roomia_core::roles::canonicalize_routing(document.as_table_mut());
         let table: toml::Table =
-            toml::from_str(seen.routing_text()).context("reading routing.toml")?;
+            toml::from_str(&document.to_string()).context("reading routing.toml")?;
         let routing_settings = route::Settings::parse_at(seen.routing_text(), room)?;
         let profile = profile::room_profile(seen.room_text())?
             .map(|name| Profile::load(&name))

@@ -183,8 +183,9 @@ fn workspace_key() -> Vec<String> {
 /// Every profile setting a room.toml and routing.toml hold, by path.
 fn settings(room: &str, routing: &str) -> Result<BTreeMap<Vec<String>, toml::Value>> {
     let mut out = BTreeMap::new();
+    let room = RoomFile::Room.document(room).context("reading room.toml")?;
     flatten(
-        &toml::from_str(room).context("reading room.toml")?,
+        &toml::from_str(&room.to_string()).context("reading room.toml")?,
         &mut Vec::new(),
         &mut out,
     );
@@ -192,18 +193,26 @@ fn settings(room: &str, routing: &str) -> Result<BTreeMap<Vec<String>, toml::Val
     if let Some(legacy) = out.remove(&vec!["workspace".to_owned()]) {
         out.entry(workspace_key()).or_insert(legacy);
     }
-    // The operator switch defaults by platform, so a value equal to the default counts as unset:
+    // The senior switch defaults by platform, so a value equal to the default counts as unset:
     // only a value that differs from it makes the room custom, and a reset removes the key
     // instead of writing this machine's default into room.toml.
-    let operator: Vec<String> = super::fields::OPERATOR
+    let senior: Vec<String> = crate::roles::SENIOR_SWITCH
         .split('.')
         .map(str::to_owned)
         .collect();
-    if out.get(&operator) == Some(&toml::Value::Boolean(crate::roles::OPERATOR_DEFAULT)) {
-        out.remove(&operator);
+    let mut nested = senior.clone();
+    nested.push("enabled".into());
+    if let Some(switch) = out.remove(&nested) {
+        out.insert(senior.clone(), switch);
     }
+    if out.get(&senior) == Some(&toml::Value::Boolean(crate::roles::SENIOR_DEFAULT)) {
+        out.remove(&senior);
+    }
+    let routing = RoomFile::Routing
+        .document(routing)
+        .context("reading routing.toml")?;
     flatten(
-        &toml::from_str(routing).context("reading routing.toml")?,
+        &toml::from_str(&routing.to_string()).context("reading routing.toml")?,
         &mut vec!["routing".to_owned()],
         &mut out,
     );
@@ -312,7 +321,7 @@ fn write_profile_values(room: &Path, restored: &[Setting]) -> Result<()> {
     let mut files = Vec::new();
     for file in [RoomFile::Room, RoomFile::Routing] {
         let text = read_file(room, file)?;
-        let mut document: toml_edit::DocumentMut = text.parse()?;
+        let mut document = file.document(&text)?;
         for setting in restored {
             let routing = setting.path.first().is_some_and(|key| key == "routing");
             let keys = match (file, routing) {
@@ -468,13 +477,14 @@ fn edit_one(
     seen: &Seen,
     by: &str,
 ) -> Result<Change> {
-    let (file, keys) = target(setting)?;
+    let setting = crate::roles::current_setting(setting);
+    let (file, keys) = target(&setting)?;
     let mut log = lock_log(room)?;
     seen.check(room)?;
     let text = read_file(room, file)?;
-    let current: toml::Table = toml::from_str(&text)
+    let mut document = file.document(&text)?;
+    let current: toml::Table = toml::from_str(&document.to_string())
         .with_context(|| format!("reading {}", room.join(file.name()).display()))?;
-    let mut document: toml_edit::DocumentMut = text.parse()?;
     let legacy = match file {
         RoomFile::Room => drop_legacy_workspace(&mut document, &keys),
         RoomFile::Routing => None,
@@ -485,17 +495,19 @@ fn edit_one(
     } else {
         remove_item(&mut document, &keys);
     }
+    file.canonicalize(&mut document);
     let updated = document.to_string();
     check_file(file, &updated, room)?;
     if updated != text {
         atomic_write(&room.join(file.name()), updated.as_bytes())?;
     }
+    let updated_table: toml::Table = toml::from_str(&updated)?;
     let change = Change {
         at: Utc::now(),
         profile: room_profile(&seen.room)?.unwrap_or_default(),
-        setting: setting.to_owned(),
+        setting: setting.into_owned(),
         from: json(from.as_ref()),
-        to: json(value.as_ref()),
+        to: json(lookup(&updated_table, &keys)),
         reason: "set in Settings".into(),
         by: by.to_owned(),
     };
@@ -513,7 +525,8 @@ pub fn reset_one(
     seen: &Seen,
     by: &str,
 ) -> Result<Option<Setting>> {
-    target(setting)?;
+    let setting = crate::roles::current_setting(setting);
+    target(&setting)?;
     let mut log = lock_log(room)?;
     seen.check(room)?;
     let difference = compare(room, profile, account)?;
@@ -539,7 +552,7 @@ pub fn link(room: &Path, profile: &Profile, seen: &Seen, by: &str) -> Result<Cha
     seen.check(room)?;
     let text = read_file(room, RoomFile::Room)?;
     let from = room_profile(&text)?;
-    let mut document: toml_edit::DocumentMut = text.parse()?;
+    let mut document = RoomFile::Room.document(&text)?;
     if document
         .get("profile")
         .is_some_and(|item| !item.is_table_like())
@@ -582,32 +595,6 @@ pub fn apply(
     reset(room, profile, account, by)
 }
 
-fn insert_value(mut table: &mut toml::Table, keys: &[String], value: toml::Value) -> Result<()> {
-    let (last, parents) = keys.split_last().context("empty setting")?;
-    for key in parents {
-        table = table
-            .entry(key.clone())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .with_context(|| format!("{key} must be a table"))?;
-    }
-    table.insert(last.clone(), value);
-    Ok(())
-}
-
-fn remove_value(mut table: &mut toml::Table, keys: &[String]) {
-    let Some((last, parents)) = keys.split_last() else {
-        return;
-    };
-    for key in parents {
-        match table.get_mut(key).and_then(toml::Value::as_table_mut) {
-            Some(inner) => table = inner,
-            None => return,
-        }
-    }
-    table.remove(last);
-}
-
 /// The room's settings as a profile: `base` (the room's profile) with every difference the room
 /// has from it. An account's directory and legacy routing limits are left out, as a profile
 /// refuses them; a mark of a setting the room dropped goes with it. The text is checked as a
@@ -619,8 +606,8 @@ pub fn profile_text(
     description: Option<&str>,
 ) -> Result<String> {
     let difference = compare(room, base, account)?;
-    let mut tables = base.room_table().clone();
-    let mut routing = base.routing_table().clone();
+    let mut tables = toml::to_string(base.room_table())?.parse()?;
+    let mut routing = toml::to_string(base.routing_table())?.parse()?;
     for setting in difference.custom.iter().chain(&difference.leader) {
         let (table, keys) = match setting.path.split_first() {
             Some((first, rest)) if first == "routing" => {
@@ -632,10 +619,12 @@ pub fn profile_text(
             _ => (&mut tables, &setting.path[..]),
         };
         match &setting.room {
-            Some(value) => insert_value(table, keys, value.clone())?,
-            None => remove_value(table, keys),
+            Some(value) => set_item(table, keys, edit_item(value)?)?,
+            None => remove_item(table, keys),
         }
     }
+    let tables: toml::Table = toml::from_str(&tables.to_string())?;
+    let routing: toml::Table = toml::from_str(&routing.to_string())?;
     let marks: Vec<toml::Value> = base
         .leader_may_change
         .iter()

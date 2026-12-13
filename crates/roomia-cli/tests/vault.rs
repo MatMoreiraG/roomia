@@ -388,7 +388,7 @@ fn the_session_note_and_the_day_page_record_the_landed_job() -> Result<()> {
     assert_eq!(entry.field("job"), Some(id));
     assert_eq!(entry.field("agent"), Some("vault-chair"));
     assert_eq!(entry.field("model"), Some("fixture-model"));
-    assert_eq!(entry.field("role"), Some("contributor"));
+    assert_eq!(entry.field("role"), Some("junior"));
     assert_eq!(entry.field("effort"), Some("high"));
     assert_eq!(entry.field("outcome"), Some("merged"));
     assert!(
@@ -800,7 +800,7 @@ fn vault_garden_dispatches_in_background_and_waits_by_id() -> Result<()> {
     )?;
     fs::write(
         room.join("routing.toml"),
-        "[gardener]\nadapter = 'codex'\nconfig_dir = '~/gardener'\nrole = 'viewer'\n\
+        "[gardener]\nadapter = 'codex'\nconfig_dir = '~/gardener'\nrole = 'intern'\n\
          routes = ['vault']\n",
     )?;
     let home = project.dir.path().join("home");

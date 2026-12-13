@@ -1316,7 +1316,7 @@ fn run_call(
     };
     if let Some(report) = &mut report {
         if !writes_workspace {
-            // Viewers use the comparison for the audit. Their results and retries
+            // Interns use the comparison for the audit. Their results and retries
             // have always excluded workspace changes observed during the call.
             *report = workspace::Report::read_only();
         }
@@ -2627,7 +2627,7 @@ fn terminate(child: &mut Child) -> bool {
 mod tests {
     use super::*;
 
-    fn viewer_effort(
+    fn intern_effort(
         adapter: &str,
         model: Option<&str>,
         effort: Option<Effort>,
@@ -2637,23 +2637,23 @@ mod tests {
             effort,
             ..Config::default()
         };
-        config.apply_role(adapter, "viewer", &roles::Role::Viewer.capabilities())?;
+        config.apply_role(adapter, "intern", &roles::Role::Viewer.capabilities())?;
         Ok(config.effort)
     }
 
     #[test]
-    fn an_opencode_viewer_call_without_effort_carries_none() -> Result<()> {
-        assert_eq!(viewer_effort("opencode", None, None)?, None);
+    fn an_opencode_intern_call_without_effort_carries_none() -> Result<()> {
+        assert_eq!(intern_effort("opencode", None, None)?, None);
         let default = crate::adapters::opencode::DEFAULT_FREE_MODEL;
-        assert_eq!(viewer_effort("opencode", Some(default), None)?, None);
+        assert_eq!(intern_effort("opencode", Some(default), None)?, None);
         Ok(())
     }
 
     #[test]
-    fn claude_and_codex_viewer_calls_still_get_the_role_cap_effort() -> Result<()> {
+    fn claude_and_codex_intern_calls_still_get_the_role_cap_effort() -> Result<()> {
         for adapter in ["claude", "codex"] {
             assert_eq!(
-                viewer_effort(adapter, None, None)?,
+                intern_effort(adapter, None, None)?,
                 Some(Effort::Medium),
                 "{adapter}"
             );
@@ -2662,30 +2662,30 @@ mod tests {
     }
 
     #[test]
-    fn agents_that_take_no_effort_get_none_from_the_viewer_cap() -> Result<()> {
+    fn agents_that_take_no_effort_get_none_from_the_intern_cap() -> Result<()> {
         for adapter in ["devin", "cursor", "local", "copilot"] {
-            assert_eq!(viewer_effort(adapter, None, None)?, None, "{adapter}");
+            assert_eq!(intern_effort(adapter, None, None)?, None, "{adapter}");
         }
-        assert_eq!(viewer_effort("copilot", Some("auto"), None)?, None);
+        assert_eq!(intern_effort("copilot", Some("auto"), None)?, None);
         assert_eq!(
-            viewer_effort("agy", Some("gemini-4-hydrogen-high"), None)?,
+            intern_effort("agy", Some("gemini-4-hydrogen-high"), None)?,
             None
         );
-        assert_eq!(viewer_effort("agy", None, None)?, Some(Effort::Medium));
+        assert_eq!(intern_effort("agy", None, None)?, Some(Effort::Medium));
         Ok(())
     }
 
     #[test]
     fn an_explicit_effort_on_opencode_keeps_its_behaviour() -> Result<()> {
         assert_eq!(
-            viewer_effort("opencode", Some("example/model"), Some(Effort::Low))?,
+            intern_effort("opencode", Some("example/model"), Some(Effort::Low))?,
             Some(Effort::Low)
         );
         assert_eq!(
-            viewer_effort("opencode", Some("example/model"), None)?,
+            intern_effort("opencode", Some("example/model"), None)?,
             None
         );
-        let error = viewer_effort("opencode", Some("example/model"), Some(Effort::High));
+        let error = intern_effort("opencode", Some("example/model"), Some(Effort::High));
         assert!(
             error
                 .unwrap_err()
@@ -3491,11 +3491,11 @@ mod tests {
     }
 
     #[test]
-    fn hard_cap_error_names_the_viewers_kept_deliverable() -> Result<()> {
+    fn hard_cap_error_names_the_interns_kept_deliverable() -> Result<()> {
         let (temp, _, project) = git_room()?;
         let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
         let config = Config {
-            role: Some("viewer".into()),
+            role: Some("intern".into()),
             ..checkout_config(&temp)
         };
         let report = room.deliverables().join("report.md");
@@ -3519,7 +3519,7 @@ mod tests {
             },
         )
         .err()
-        .context("the viewer passed its hard cap")?;
+        .context("the intern passed its hard cap")?;
 
         assert!(error.is::<roles::HardCapReached>(), "{error:#}");
         let job = only_job(&room)?;
@@ -3528,7 +3528,7 @@ mod tests {
         assert_eq!(job["partial_work"], true, "{job:#}");
         assert_eq!(
             job["error"],
-            "Job stopped at the hard token cap with deliverables kept on disk (.roomia/deliverables/report.md): viewer role hard token cap exceeded: 360001 > 360000"
+            "Job stopped at the hard token cap with deliverables kept on disk (.roomia/deliverables/report.md): intern role hard token cap exceeded: 360001 > 360000"
         );
         let result = Jobs::new(&room).result(job["id"].as_str().context("id")?);
         let message = result.unwrap_err().to_string();
@@ -3750,12 +3750,12 @@ mod tests {
     }
 
     #[test]
-    fn roomia_bookkeeping_during_a_viewer_job_keeps_it_done() -> Result<()> {
+    fn roomia_bookkeeping_during_a_intern_job_keeps_it_done() -> Result<()> {
         for read_only in [false, true] {
             let (temp, _, project) = git_room()?;
             let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
             let config = Config {
-                role: Some("viewer".into()),
+                role: Some("intern".into()),
                 read_only,
                 ..checkout_config(&temp)
             };
@@ -3784,7 +3784,7 @@ mod tests {
                         true,
                     )?;
                     crate::room::atomic_write(&room.path().join("vault-index.json"), b"{}\n")?;
-                    turn(Some("sess-viewer"), Some("done"), Usage::default())
+                    turn(Some("sess-intern"), Some("done"), Usage::default())
                 },
             )?;
             assert!(room.recent_minutes(1)?.contains("A different job finished"));
@@ -3797,11 +3797,11 @@ mod tests {
     }
 
     #[test]
-    fn a_viewer_edit_to_minutes_still_fails_after_a_roomia_append() -> Result<()> {
+    fn a_intern_edit_to_minutes_still_fails_after_a_roomia_append() -> Result<()> {
         let (temp, _, project) = git_room()?;
         let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
         let config = Config {
-            role: Some("viewer".into()),
+            role: Some("intern".into()),
             read_only: true,
             ..checkout_config(&temp)
         };
@@ -3813,7 +3813,7 @@ mod tests {
             |room, _, _, _, _| {
                 fs::write(room.path().join("minutes.md"), "unauthorized edit")?;
                 room.append_minutes("roomia", "A different job finished")?;
-                turn(Some("sess-viewer"), Some("done"), Usage::default())
+                turn(Some("sess-intern"), Some("done"), Usage::default())
             },
         );
         assert!(result.is_err());
@@ -3832,7 +3832,7 @@ mod tests {
     fn scope_violation_still_fails() -> Result<()> {
         let (temp, room, project) = git_room()?;
         let config = Config {
-            role: Some("viewer".into()),
+            role: Some("intern".into()),
             ..checkout_config(&temp)
         };
         let error = call(
@@ -3841,10 +3841,10 @@ mod tests {
             &config,
             "Do the task",
             |run_room, _, _, _, _| {
-                // A viewer writes an ordinary source file.
+                // A intern writes an ordinary source file.
                 fs::write(run_room.workspace().join("outside.rs"), "edit\n")?;
                 turn(
-                    Some("sess-viewer"),
+                    Some("sess-intern"),
                     Some("done"),
                     Usage {
                         input_tokens: 900_000_000,

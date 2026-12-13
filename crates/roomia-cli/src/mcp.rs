@@ -706,7 +706,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     names.insert(0, "auto".into());
     let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
     let tier = json!({"type": "string", "enum": Tier::ALL.map(Tier::as_str)});
-    let role = json!({"type": "string", "enum": ["viewer", "contributor", "operator"], "description": "viewer reads and writes its own report; contributor also edits its own copy, without a shell; operator also builds and tests. Omit it for the agent's default. Above the agent's highest role (room_status max_role) the call waits up to 60 s for the user's approval in the Roomia app; a denial or no answer refuses it, so do not repeat it. A disabled role is refused outright."});
+    let role = json!({"type": "string", "enum": roles::Role::ALL.map(roles::Role::name), "description": "An intern reads the workspace and writes its own report. A junior can also edit its own copy and has no shell. A senior can also build and test. Omit the role for the agent's default. Above the agent's highest role (room_status max_role) the call waits up to 60 s for the user's approval in the Roomia app. A denial or no answer refuses it, so do not repeat it. A disabled role is refused outright."});
     let string = json!({"type": "string"});
     let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});

@@ -1,8 +1,8 @@
-summary: Devin CLI (`devin`) for junior coding calls; headless only; quota read from its `/usage` screen.
+summary: Devin CLI (`devin`) for senior coding calls. Headless only. Quota comes from its `/usage` screen.
 # devin
 - Fit: well-scoped edits and reviews when the other agents are busy or spent. Routing weight 1; with no quota reading it ranks last on a tie.
 - Runs headless in the call's workdir (the job's checkout for a writing job), with the agent loop inside roomia's sandbox. Read-only calls reject writes; writing roles auto-approve edits and safe commands.
-- Roles without shell access (viewer, contributor) are refused. For review work, call it as operator with `read_only: true`.
+- Roles without shell access (intern, junior) are refused. For review work, call it as senior with `read_only: true`.
 - Models: `--model ID` with a family slug, alias or UID from `devin models` (cached a day, for example adaptive, swe-2, swe-2-flash-high). Order: explicit model, `call_defaults` in `settings.json`, CLI default. No effort setting.
 - Usage: session id and token totals come from the CLI's export file and go to the cost log. The reply is stdout's plain text.
 - Quota: `/usage` exists only in the interactive screen, so roomia opens one on a pseudo-terminal, reads the Daily and Weekly lines and closes it. That takes seconds: roomia reads it at most every 5 minutes; `--refresh --force` always. If the screen is not recognised the quota stays unknown. A "quota exhausted" or "usage limit" failure counts as a quota refusal, so auto routing skips the agent.

@@ -4,7 +4,7 @@
 //! --process-model in-process --export FILE` in the call's workdir and reads the reply from
 //! stdout. A read-only call uses `normal`, which auto-approves only read-only tools (a write is
 //! rejected in print mode); a writing call uses `smart`, which also auto-approves the edits and
-//! safe commands an operator needs. `--process-model in-process` keeps the agent loop
+//! safe commands a senior needs. `--process-model in-process` keeps the agent loop
 //! inside roomia's role sandbox instead of the shared background daemon. The reply's session id
 //! and token totals come from the `--export` file the CLI writes next to its own state. Devin
 //! quota comes from `quota::read_devin` (its `/usage` screen, read on a pseudo-terminal); a
@@ -127,8 +127,8 @@ fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
         "devin: the {} role has no shell, and the Devin CLI cannot turn its shell off in a \
-         headless call; only the operator role can run it. For review \
-         work, call it as operator with read_only: true",
+         headless call; only the senior role can run it. For review \
+         work, call it as senior with read_only: true",
         role.name
     );
     Ok(())
@@ -423,11 +423,11 @@ mod tests {
     use super::*;
     use crate::roles::{Assignment, Policy};
 
-    /// A devin role as a call gets it, with the operator role switched on whatever the
+    /// A devin role as a call gets it, with the senior role switched on whatever the
     /// platform's default.
     fn role(room: &Room, name: Option<&str>) -> Result<Resolved> {
         let mut policy = Policy::load(room)?;
-        policy.operator = true;
+        policy.senior = true;
         policy.resolve(room, "devin", "devin", &Assignment::default(), name, false)
     }
 
@@ -447,7 +447,7 @@ mod tests {
             args: vec!["--fixture".into()],
             ..Config::default()
         };
-        let mut role = role(&room, Some("operator"))?;
+        let mut role = role(&room, Some("senior"))?;
         let export = export_path(&home);
         let cmd = headless_cmd(&config, &room, Some("chat-1"), "prompt", &role, &export);
         assert_eq!(
@@ -499,9 +499,9 @@ mod tests {
     fn roles_without_a_free_shell_are_refused() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        assert!(ensure_role(&role(&room, Some("operator"))?).is_ok());
-        assert_eq!(role(&room, None)?.name, "operator");
-        for name in ["viewer", "contributor"] {
+        assert!(ensure_role(&role(&room, Some("senior"))?).is_ok());
+        assert_eq!(role(&room, None)?.name, "senior");
+        for name in ["intern", "junior"] {
             let error = ensure_role(&role(&room, Some(name))?)
                 .unwrap_err()
                 .to_string();
@@ -514,19 +514,19 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_role_points_at_a_read_only_operator_call_that_runs() -> Result<()> {
+    fn a_refused_role_points_at_a_read_only_senior_call_that_runs() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let error = ensure_role(&role(&room, Some("viewer"))?)
+        let error = ensure_role(&role(&room, Some("intern"))?)
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("call it as operator with read_only: true"),
+            error.contains("call it as senior with read_only: true"),
             "{error}"
         );
-        let mut operator = role(&room, Some("operator"))?;
-        operator.capabilities.restrict_to_read_only();
-        assert!(ensure_role(&operator).is_ok());
+        let mut senior = role(&room, Some("senior"))?;
+        senior.capabilities.restrict_to_read_only();
+        assert!(ensure_role(&senior).is_ok());
         Ok(())
     }
 

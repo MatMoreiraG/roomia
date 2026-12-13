@@ -18,7 +18,7 @@ This card gives the standing rules for leading a room.
 - Check quota just before the call. A 5 h reading older than the last window reset makes call_agent refuse ("cannot verify cap"): run `quota` with `refresh: true`, then call again.
 - Pick the agent by free quota, reset time and fit, not by habit. Give a risky or high-stakes item the strongest model at high effort.
 - An account may have a default model and effort. A call that differs is refused unless it carries a one-line `reason`.
-- Roles: viewer has no shell, effort up to medium, a hard stop near 360k weighted tokens and 15 min; use it for short reads. contributor edits its own copy, has no shell and larger caps; use it for a heavy read or a design write-up. operator also builds and tests. A call above the agent's highest role waits 60 s for approval in the app and is refused if nobody answers.
+- Roles: intern has no shell, effort up to medium, a hard stop near 360k weighted tokens and 15 min; use it for short reads. junior edits its own copy, has no shell and larger caps; use it for a heavy read or a design write-up. senior also builds and tests. A call above the agent's highest role waits 60 s for approval in the app and is refused if nobody answers.
 - `kind: review` forces read-only and blocks writing a report into the room. Do not pass `kind` on a review that writes a report.
 - The agent has no GitHub login and cannot read issues or the board. Put every decision and fact it needs in the prompt.
 - An agent writes its deliverable under `deliverables/` in its own checkout. Copy it to `.roomia/deliverables/` yourself after the job lands, or from the retained worktree.

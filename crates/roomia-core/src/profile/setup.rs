@@ -214,6 +214,7 @@ pub fn save(name: &str, text: &str) -> Result<PathBuf> {
 pub(crate) fn save_in(profiles: &Path, name: &str, text: &str) -> Result<PathBuf> {
     let path = check_new_name_in(profiles, name)?;
     Profile::parse(name, Source::File(path.clone()), text)?;
+    let text = super::canonical_text(text)?;
     fs::create_dir_all(path.parent().context("profile path has no folder")?)?;
     let mut file = match fs::OpenOptions::new()
         .write(true)

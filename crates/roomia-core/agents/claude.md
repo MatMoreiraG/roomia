@@ -7,4 +7,4 @@ summary: Strongest for ambiguous, architectural or review-heavy work; heavier fi
 - Speed: the fastest paid agent on small tasks (21-49 s).
 - Use `kind` on `call_agent` and `route` to pick agents that list that kind in `routes = [...]` in routing.toml.
 - The quota is usually the leader's own, so every call competes with the leader's turns. Check `quota` before heavy use.
-- The viewer role caps effort at medium and turns Bash off.
+- The intern role caps effort at medium and turns Bash off.

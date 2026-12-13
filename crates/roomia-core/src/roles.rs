@@ -1,10 +1,10 @@
 //! Called-agent roles (#98). Three roles, fixed in code, lowest first:
 //!
-//! - `viewer` reads the workspace and writes its own report under `deliverables/`; no edits
+//! - `intern` reads the workspace and writes its own report under `deliverables/`; no edits
 //!   elsewhere, no shell.
-//! - `contributor` is a viewer that also edits files in its own disposable copy; no shell, so it
+//! - `junior` also edits files in its own disposable copy; no shell, so it
 //!   runs no tests (the check gate and the merge queue do).
-//! - `operator` is a contributor with a shell: it builds and tests inside its copy.
+//! - `senior` is a junior with a shell: it builds and tests inside its copy.
 //!
 //! No called role commits, pushes or lands: roomia commits the job's diff, the merge queue tests
 //! and lands it, and the leader reviews. The leader is not one of these roles and keeps the
@@ -17,21 +17,19 @@
 //! routing.toml cannot raise an agent's ceiling above its built-in one, but the user can still
 //! approve one call above it.
 //!
-//! `[roles] operator` in room.toml switches the operator role on or off for every agent. It is on
+//! `[roles] senior` in room.toml switches the senior role on or off for every agent. It is on
 //! by default where roomia has a real sandbox (Linux) and off elsewhere. Only the user changes
-//! it (the leader never can, see `profile::leader`). Off, a call that asks for operator is refused
+//! it (the leader never can, see `profile::leader`). Off, a call that asks for senior is refused
 //! outright, with no approval asked.
 //!
-//! Files from before #98 still load: `intern`, `junior` and `senior` read as viewer, contributor
-//! and operator, the old `default_role`, `max_role` and `roles` keys give the ceiling, and old
-//! `[roles.NAME]` tables are ignored. The names map by what each role was trusted with, never
-//! upward: an intern only wrote reports (viewer), a junior edited the workspace (contributor; it
-//! also had a shell, which contributors no longer get because the check gate runs the tests), and
-//! a senior also committed (operator, without the commit: roomia commits the job's diff now).
+//! Issue #98 called the roles `viewer`, `contributor` and `operator`. Those spellings still
+//! read as `intern`, `junior` and `senior`, including in setting keys. The old `default_role`,
+//! `max_role` and `roles` routing keys still give the ceiling. Old `[roles.NAME]` budgets and
+//! permissions remain obsolete. Before #98, juniors had a shell and seniors could commit.
 
-use std::{collections::BTreeSet, fmt, fs, io, str::FromStr, time::Duration};
+use std::{borrow::Cow, collections::BTreeSet, fmt, fs, io, str::FromStr, time::Duration};
 
-use anyhow::{Context, Error, Result, bail, ensure};
+use anyhow::{Context, Error, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{adapter::Effort, call_policy::field, room::Room, trust};
@@ -45,8 +43,8 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # chairs = 4
 # [workspace]
 # path = "."  # relative to the folder holding .roomia, or an absolute path
-# default_junior = "exclusive"  # lock for viewer and contributor jobs when worktrees are off
-# default_senior = "shared"  # lock for operator jobs when worktrees are off
+# default_junior = "exclusive"  # lock for intern and junior jobs when worktrees are off
+# default_senior = "shared"  # lock for senior jobs when worktrees are off
 # worktrees = true  # each writing job gets its own Git checkout; false shares this one under locks
 # [merge]
 # on_conflict = "ask_leader"  # ask_leader | same_agent | resolver
@@ -104,16 +102,17 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # [protect]
 # paths = [".env*", "**/.env*"]
 # [roles]
-# operator = true  # on by default on Linux, where a real sandbox exists; off elsewhere
+# senior = true  # on by default on Linux, where a real sandbox exists; off elsewhere
 #
-# Called roles are fixed in code: viewer reads and writes its own report, contributor also edits
-# its own copy of the workspace, operator also gets a shell to build and test. No called role
+# Called roles are fixed in code: intern reads and writes its own report, junior also edits
+# its own copy of the workspace, senior also gets a shell to build and test. No called role
 # commits, pushes or lands. Set each agent's highest role with role in routing.toml.
 "#;
 
-/// Whether called agents may get the operator role when room.toml does not say (#98): on where
+/// Whether called agents may get the senior role when room.toml does not say (#98): on where
 /// roomia has a real sandbox (bubblewrap on Linux), off elsewhere.
-pub const OPERATOR_DEFAULT: bool = cfg!(target_os = "linux");
+pub const SENIOR_DEFAULT: bool = cfg!(target_os = "linux");
+pub const SENIOR_SWITCH: &str = "roles.senior";
 
 pub(crate) const CARGO_VERIFICATION_COMMANDS: [&str; 4] =
     ["cargo test", "cargo build", "cargo clippy", "cargo fmt"];
@@ -135,8 +134,7 @@ pub enum EditScope {
 }
 
 /// A called agent's role, lowest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Viewer,
     Contributor,
@@ -148,6 +146,14 @@ impl Role {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Viewer => "intern",
+            Self::Contributor => "junior",
+            Self::Operator => "senior",
+        }
+    }
+
+    fn alias(self) -> &'static str {
+        match self {
             Self::Viewer => "viewer",
             Self::Contributor => "contributor",
             Self::Operator => "operator",
@@ -156,11 +162,11 @@ impl Role {
 
     /// What the role may do. The same for every room and agent.
     pub(crate) fn capabilities(self) -> Capabilities {
-        let viewer = self == Self::Viewer;
+        let intern = self == Self::Viewer;
         Capabilities {
             rank: self as u32,
             can: [Action::Edit].into(),
-            edit_scope: if viewer {
+            edit_scope: if intern {
                 EditScope::Deliverables
             } else {
                 EditScope::Workspace
@@ -170,17 +176,17 @@ impl Role {
             } else {
                 Vec::new()
             },
-            dependencies: !viewer,
+            dependencies: !intern,
             protected_paths: Vec::new(),
             network: true,
             delegate: false,
-            room_writes: !viewer,
-            session_continue: !viewer,
+            room_writes: !intern,
+            session_continue: !intern,
             chairs: false,
-            max_time: Duration::from_secs(if viewer { 900 } else { 3600 }),
-            max_effort: if viewer { Effort::Medium } else { Effort::Max },
-            max_tokens: if viewer { 120_000 } else { 300_000 },
-            hard_max_tokens: Some(if viewer { 360_000 } else { 3_000_000 }),
+            max_time: Duration::from_secs(if intern { 900 } else { 3600 }),
+            max_effort: if intern { Effort::Medium } else { Effort::Max },
+            max_tokens: if intern { 120_000 } else { 300_000 },
+            hard_max_tokens: Some(if intern { 360_000 } else { 3_000_000 }),
         }
     }
 }
@@ -191,19 +197,110 @@ impl fmt::Display for Role {
     }
 }
 
+impl Serialize for Role {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
 impl FromStr for Role {
     type Err = Error;
 
-    /// A role by name. The names before #98 still read: an intern is a viewer, a junior a
-    /// contributor and a senior an operator.
     fn from_str(name: &str) -> Result<Self> {
-        match name {
-            "viewer" | "intern" => Ok(Self::Viewer),
-            "contributor" | "junior" => Ok(Self::Contributor),
-            "operator" | "senior" => Ok(Self::Operator),
-            _ => bail!(
-                "unknown called role {name:?}; the roles are viewer, contributor and operator"
-            ),
+        Self::ALL
+            .into_iter()
+            .find(|role| role.name() == name || role.alias() == name)
+            .with_context(|| {
+                format!("unknown called role {name:?}; the roles are intern, junior and senior")
+            })
+    }
+}
+
+/// The current dotted name of a room setting, including keys in obsolete role tables.
+pub(crate) fn current_setting(setting: &str) -> Cow<'_, str> {
+    if let Some(path) = setting.strip_prefix("roles.") {
+        let (name, suffix) = path.split_at(path.find('.').unwrap_or(path.len()));
+        let canonical = current_name(name);
+        if canonical != name {
+            return Cow::Owned(format!("roles.{canonical}{suffix}"));
+        }
+    }
+    Cow::Borrowed(setting)
+}
+
+pub(crate) fn replace_toml_name(value: &mut toml_edit::Value, name: &str) {
+    if value.as_str() != Some(name) {
+        let mut canonical = toml_edit::Value::from(name);
+        *canonical.decor_mut() = value.decor().clone();
+        *value = canonical;
+    }
+}
+
+/// Normalize role values in a routing document before displaying or saving it.
+pub fn canonicalize_routing(routing: &mut dyn toml_edit::TableLike) {
+    fn rename(value: &mut toml_edit::Value) {
+        if let Some(role) = value.as_str().and_then(|name| name.parse::<Role>().ok()) {
+            replace_toml_name(value, role.name());
+        }
+    }
+    for (_, item) in routing.iter_mut() {
+        let Some(agent) = item.as_table_like_mut() else {
+            continue;
+        };
+        for key in ["role", "default_role", "max_role"] {
+            if let Some(value) = agent.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+                rename(value);
+            }
+        }
+        if let Some(roles) = agent
+            .get_mut("roles")
+            .and_then(toml_edit::Item::as_array_mut)
+        {
+            for role in roles.iter_mut() {
+                rename(role);
+            }
+        }
+    }
+}
+
+/// The boolean switch can share a table with obsolete senior settings when both were present.
+pub(crate) fn canonicalize_room(document: &mut toml_edit::DocumentMut) {
+    let Some(roles) = document
+        .get_mut("roles")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return;
+    };
+    for role in Role::ALL {
+        let Some(old_key) = roles.key(role.alias()) else {
+            continue;
+        };
+        let mut new_key = toml_edit::Key::new(role.name());
+        *new_key.leaf_decor_mut() = old_key.leaf_decor().clone();
+        *new_key.dotted_decor_mut() = old_key.dotted_decor().clone();
+        let Some(mut old) = roles.remove(role.alias()) else {
+            continue;
+        };
+        let Some(current) = roles.get_mut(role.name()) else {
+            roles.entry_format(&new_key).or_insert(old);
+            continue;
+        };
+        match (current.as_table_like_mut(), old.as_table_like_mut()) {
+            (Some(table), Some(old)) => {
+                for (key, value) in old.iter() {
+                    if !table.contains_key(key) {
+                        table.insert(key, value.clone());
+                    }
+                }
+            }
+            (Some(table), None) if role == Role::Operator => {
+                table.insert("enabled", old);
+            }
+            (None, Some(table)) if role == Role::Operator => {
+                table.insert("enabled", current.clone());
+                *current = old;
+            }
+            _ => {}
         }
     }
 }
@@ -261,6 +358,10 @@ pub(crate) struct Assignment {
 }
 
 impl Assignment {
+    pub(crate) fn ceiling(&self, adapter: &str) -> Role {
+        self.ceiling.unwrap_or_else(|| default_role(adapter))
+    }
+
     /// Reads `role`, and the keys older files used instead. Before #98 `roles` locked an agent to
     /// a list, and `role = "auto"` let a call pick up to `max_role` (else `default_role`). The
     /// highest role each of those allowed without asking is the ceiling now. `lock_role` is read
@@ -316,7 +417,7 @@ impl Assignment {
 }
 
 /// The highest role an agent gets without asking when routing.toml does not set one. Cursor and
-/// Devin cannot turn their shell off in a headless call, so they need operator to run at all.
+/// Devin cannot turn their shell off in a headless call, so they need senior to run at all.
 pub(crate) fn default_role(adapter: &str) -> Role {
     match adapter {
         "codex" | "claude" | "agy" | "cursor" | "devin" => Role::Operator,
@@ -327,8 +428,8 @@ pub(crate) fn default_role(adapter: &str) -> Role {
 
 pub struct Policy {
     pub trusted: bool,
-    /// Whether called agents may get the operator role at all (`[roles] operator`).
-    pub operator: bool,
+    /// Whether called agents may get the senior role at all (`[roles] senior`).
+    pub senior: bool,
     capabilities: [Capabilities; 3],
     protected: Vec<String>,
     pub ignored: Vec<String>,
@@ -388,7 +489,7 @@ impl fmt::Display for HardCapReached {
 impl std::error::Error for HardCapReached {}
 
 impl Resolved {
-    /// Claude asks before running cargo even with an open shell; an operator that edits the
+    /// Claude asks before running cargo even with an open shell; a senior that edits the
     /// workspace builds and tests without asking.
     pub(crate) fn preapproves_cargo(&self) -> bool {
         self.role == Role::Operator
@@ -439,7 +540,7 @@ impl Resolved {
 pub struct AgentRoles {
     /// The highest role a call gets without asking.
     pub max_role: String,
-    /// The role of a call that names none: the highest role, or contributor while operator is
+    /// The role of a call that names none: the highest role, or junior while senior is
     /// turned off.
     pub default_role: String,
     /// Roles a call gets without asking, lowest first.
@@ -465,24 +566,42 @@ impl Policy {
     /// The role policy of a parsed room.toml (or a profile's room settings).
     pub(crate) fn from_table(mut root: toml::Table, trusted: bool) -> Result<Self> {
         let mut ignored = Vec::new();
-        let mut obsolete = Vec::new();
-        let mut operator = OPERATOR_DEFAULT;
+        let mut senior = SENIOR_DEFAULT;
         let roles: toml::Table = field(&mut root, "roles")?.unwrap_or_default();
-        for (key, value) in roles {
-            if key != "operator" {
-                obsolete.push(format!("roles.{key}"));
-                continue;
-            }
+        let canonical = roles.get(Role::Operator.name());
+        let alias = roles.get(Role::Operator.alias());
+        let switch = canonical
+            .filter(|value| !value.is_table())
+            .or_else(|| alias.filter(|value| !value.is_table()))
+            .or_else(|| canonical.and_then(|value| value.get("enabled")))
+            .or_else(|| alias.and_then(|value| value.get("enabled")));
+        if let Some(value) = switch {
             let on = value
                 .as_bool()
-                .context("roles.operator must be true or false")?;
-            // A folder that is not trusted may turn operator off, never on.
+                .context("roles.senior must be true or false")?;
+            // A folder that is not trusted may turn senior off, never on.
             if trusted || !on {
-                operator = on;
-            } else if !operator {
-                ignored.push("roles.operator".into());
+                senior = on;
+            } else if !senior {
+                ignored.push(SENIOR_SWITCH.into());
             }
         }
+        let obsolete = roles
+            .iter()
+            .filter_map(|(key, value)| {
+                let name = current_name(key);
+                if name == Role::Operator.name()
+                    && value
+                        .as_table()
+                        .is_none_or(|table| table.len() == 1 && table.contains_key("enabled"))
+                {
+                    return None;
+                }
+                Some(format!("roles.{name}"))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let mut protect = field(&mut root, "protect")?.unwrap_or_default();
         let mut protected = vec![".env*".into(), "**/.env*".into()];
         if let Some(paths) = field::<Vec<String>>(&mut protect, "paths")? {
@@ -507,7 +626,7 @@ impl Policy {
         }
         Ok(Self {
             trusted,
-            operator,
+            senior,
             capabilities: Role::ALL.map(Role::capabilities),
             protected,
             ignored,
@@ -525,7 +644,7 @@ impl Policy {
     }
 
     pub fn enabled(&self, role: Role) -> bool {
-        role != Role::Operator || self.operator
+        role != Role::Operator || self.senior
     }
 
     fn ceiling(&self, adapter: &str, assignment: &Assignment) -> Role {
@@ -574,7 +693,7 @@ impl Policy {
             self.enabled(role),
             "Call to {agent} refused and not started: this role is disabled. Role {role} is \
              switched off for every called agent in this room, and only the user can switch it \
-             on (Operator role, on the Room tab of the Roomia app's Settings). No approval was \
+             on (Senior role, on the Room tab of the Roomia app's Settings). No approval was \
              asked. Do not repeat the call with role {role}."
         );
         Ok(role)
@@ -636,13 +755,23 @@ impl Policy {
     }
 }
 
-/// The name a role has now. Job records keep the name a job ran with, so history read back (the
-/// status line, duration estimates, cost totals) counts an old `senior` job as `operator`. Other
-/// names stay.
+/// The current name of a role in history and settings. Custom names are preserved.
 pub fn current_name(name: &str) -> &str {
     name.parse::<Role>().map_or(name, |role| role.name())
 }
 
+pub(crate) fn deserialize_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.map(canonical_owned))
+}
+
+pub(crate) fn canonical_owned(name: String) -> String {
+    match name.parse::<Role>() {
+        Ok(role) if role.name() != name => role.name().into(),
+        _ => name,
+    }
+}
 /// Names a role may have in a job record: the three roles, and older or custom names from before
 /// #98.
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -669,51 +798,51 @@ mod weighted_tests {
         assert_eq!(weighted_tokens(usage), 40_000 + 96_000 + 4_000);
     }
 
-    fn viewer_cap() -> u64 {
+    fn intern_cap() -> u64 {
         let policy = super::Policy::from_table(toml::Table::new(), true).unwrap();
-        let viewer = policy.of(super::Role::Viewer);
-        viewer.hard_max_tokens.unwrap_or(viewer.max_tokens)
+        let intern = policy.of(super::Role::Viewer);
+        intern.hard_max_tokens.unwrap_or(intern.max_tokens)
     }
 
-    fn viewer_with_120k_cap(room: &Room) -> Result<Resolved> {
+    fn intern_with_120k_cap(room: &Room) -> Result<Resolved> {
         let policy = Policy::from_table(toml::Table::new(), true)?;
-        let mut viewer = policy.resolve(
+        let mut intern = policy.resolve(
             room,
             "local",
             "local",
             &Assignment::default(),
-            Some("viewer"),
+            Some("intern"),
             false,
         )?;
-        viewer.capabilities.hard_max_tokens = Some(120_000);
-        Ok(viewer)
+        intern.capabilities.hard_max_tokens = Some(120_000);
+        Ok(intern)
     }
 
     #[test]
-    fn a_long_cached_read_stays_under_the_viewer_cap() -> Result<()> {
+    fn a_long_cached_read_stays_under_the_intern_cap() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let viewer = viewer_with_120k_cap(&room)?;
+        let intern = intern_with_120k_cap(&room)?;
         let usage = Usage {
             input_tokens: 405_000,
             cached_tokens: 400_000,
             output_tokens: 3_000,
         };
         assert_eq!(weighted_tokens(usage), 48_000);
-        viewer.check_usage(usage)?;
+        intern.check_usage(usage)?;
         Ok(())
     }
 
     #[test]
-    fn fresh_input_alone_trips_the_viewer_cap() -> Result<()> {
+    fn fresh_input_alone_trips_the_intern_cap() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let viewer = viewer_with_120k_cap(&room)?;
+        let intern = intern_with_120k_cap(&room)?;
         let usage = Usage {
             input_tokens: 130_000,
             ..Usage::default()
         };
-        let error = viewer.check_usage(usage).unwrap_err();
+        let error = intern.check_usage(usage).unwrap_err();
         assert_eq!(error.tokens, 130_000);
         assert_eq!(error.cap, 120_000);
         Ok(())
@@ -737,7 +866,7 @@ mod weighted_tests {
             output_tokens: 400_000,
         };
         assert_eq!(weighted_tokens(usage), 20_000 + 38_000 + 400_000);
-        assert!(weighted_tokens(usage) > viewer_cap());
+        assert!(weighted_tokens(usage) > intern_cap());
     }
 
     #[test]
@@ -755,9 +884,9 @@ mod weighted_tests {
 mod tests {
     use super::*;
 
-    fn policy(trusted: bool, operator: bool) -> Policy {
+    fn policy(trusted: bool, senior: bool) -> Policy {
         let mut policy = Policy::from_table(toml::Table::new(), trusted).unwrap();
-        policy.operator = operator;
+        policy.senior = senior;
         policy
     }
 
@@ -768,15 +897,15 @@ mod tests {
     #[test]
     fn roles_are_fixed_and_no_role_commits_or_pushes() {
         let policy = policy(true, true);
-        let viewer = policy.of(Role::Viewer);
-        assert_eq!(viewer.scope(), EditScope::Deliverables);
-        assert!(viewer.shell.is_empty() && !viewer.room_writes && !viewer.session_continue);
-        let contributor = policy.of(Role::Contributor);
-        assert_eq!(contributor.scope(), EditScope::Workspace);
-        assert!(contributor.shell.is_empty() && !contributor.unrestricted_shell());
-        let operator = policy.of(Role::Operator);
-        assert_eq!(operator.scope(), EditScope::Workspace);
-        assert!(operator.unrestricted_shell());
+        let intern = policy.of(Role::Viewer);
+        assert_eq!(intern.scope(), EditScope::Deliverables);
+        assert!(intern.shell.is_empty() && !intern.room_writes && !intern.session_continue);
+        let junior = policy.of(Role::Contributor);
+        assert_eq!(junior.scope(), EditScope::Workspace);
+        assert!(junior.shell.is_empty() && !junior.unrestricted_shell());
+        let senior = policy.of(Role::Operator);
+        assert_eq!(senior.scope(), EditScope::Workspace);
+        assert!(senior.unrestricted_shell());
         for role in Role::ALL {
             let can = &policy.of(role).can;
             assert!(!can.contains(&Action::Commit) && !can.contains(&Action::Push));
@@ -785,9 +914,17 @@ mod tests {
 
     #[test]
     fn old_role_names_and_keys_still_load() -> Result<()> {
-        assert_eq!("intern".parse::<Role>()?, Role::Viewer);
-        assert_eq!("junior".parse::<Role>()?, Role::Contributor);
-        assert_eq!("senior".parse::<Role>()?, Role::Operator);
+        for (alias, name, expected) in [
+            ("viewer", "intern", Role::Viewer),
+            ("contributor", "junior", Role::Contributor),
+            ("operator", "senior", Role::Operator),
+        ] {
+            let role: Role = alias.parse()?;
+            assert_eq!(role, expected);
+            assert_eq!(name.parse::<Role>()?, role);
+            assert_eq!(role.to_string(), name);
+            assert_eq!(serde_json::to_value(role)?, name);
+        }
         assert!("reader".parse::<Role>().is_err());
         assert_eq!(
             assignment("role = 'junior'")?.ceiling,
@@ -822,46 +959,36 @@ mod tests {
     }
 
     #[test]
-    fn the_operator_switch_defaults_by_platform_and_an_untrusted_folder_only_turns_it_off()
+    fn the_senior_switch_defaults_by_platform_and_an_untrusted_folder_only_turns_it_off()
     -> Result<()> {
         let table = |text: &str| toml::from_str::<toml::Table>(text);
+        assert_eq!(Policy::from_table(table("")?, true)?.senior, SENIOR_DEFAULT);
+        assert!(!Policy::from_table(table("[roles]\nsenior = false")?, false)?.senior);
+        assert!(Policy::from_table(table("[roles]\nsenior = true")?, true)?.senior);
+        let untrusted = Policy::from_table(table("[roles]\nsenior = true")?, false)?;
+        assert_eq!(untrusted.senior, SENIOR_DEFAULT);
         assert_eq!(
-            Policy::from_table(table("")?, true)?.operator,
-            OPERATOR_DEFAULT
+            untrusted.ignored.contains(&"roles.senior".to_owned()),
+            !SENIOR_DEFAULT
         );
-        assert!(!Policy::from_table(table("[roles]\noperator = false")?, false)?.operator);
-        assert!(Policy::from_table(table("[roles]\noperator = true")?, true)?.operator);
-        let untrusted = Policy::from_table(table("[roles]\noperator = true")?, false)?;
-        assert_eq!(untrusted.operator, OPERATOR_DEFAULT);
-        assert_eq!(
-            untrusted.ignored.contains(&"roles.operator".to_owned()),
-            !OPERATOR_DEFAULT
-        );
-        assert!(Policy::from_table(table("[roles]\noperator = 'yes'")?, true).is_err());
+        assert!(Policy::from_table(table("[roles]\nsenior = 'yes'")?, true).is_err());
         Ok(())
     }
 
     #[test]
-    fn a_disabled_operator_is_refused_outright_and_calls_without_a_role_get_contributor()
-    -> Result<()> {
+    fn a_disabled_senior_is_refused_outright_and_calls_without_a_role_get_junior() -> Result<()> {
         let policy = policy(true, false);
         let none = Assignment::default();
         let error = policy
-            .grant("codex", "codex", &none, Some("operator"))
+            .grant("codex", "codex", &none, Some("senior"))
             .unwrap_err()
             .to_string();
         assert!(error.contains("this role is disabled"), "{error}");
         assert!(error.contains("No approval was asked"), "{error}");
-        // The old name of the same role is refused the same way, and so is an agent whose
-        // ceiling is below operator: nothing is filed for the app.
+        // An agent whose ceiling is below senior also gets no approval request.
         assert!(
             policy
-                .grant("codex", "codex", &none, Some("senior"))
-                .is_err()
-        );
-        assert!(
-            policy
-                .grant("opencode", "opencode", &none, Some("operator"))
+                .grant("opencode", "opencode", &none, Some("senior"))
                 .is_err()
         );
         assert_eq!(
@@ -872,11 +999,11 @@ mod tests {
             }
         );
         let rules = policy.agent("codex", &none)?;
-        assert_eq!(rules.max_role, "operator");
-        assert_eq!(rules.default_role, "contributor");
-        assert_eq!(rules.allowed_roles, ["viewer", "contributor"]);
+        assert_eq!(rules.max_role, "senior");
+        assert_eq!(rules.default_role, "junior");
+        assert_eq!(rules.allowed_roles, ["intern", "junior"]);
         assert!(rules.approval_roles.is_empty());
-        assert_eq!(rules.disabled_roles, ["operator"]);
+        assert_eq!(rules.disabled_roles, ["senior"]);
         Ok(())
     }
 
@@ -887,60 +1014,50 @@ mod tests {
         let policy = policy(true, true);
         let none = Assignment::default();
         assert_eq!(
-            policy.grant("opencode", "opencode", &none, Some("operator"))?,
+            policy.grant("opencode", "opencode", &none, Some("senior"))?,
             Grant {
                 role: Role::Operator,
                 above: Some(Role::Contributor)
             }
         );
-        // An agent whose ceiling is operator gets it without asking.
+        // An agent whose ceiling is senior gets it without asking.
         assert_eq!(
-            policy.grant("codex", "codex", &none, Some("operator"))?,
+            policy.grant("codex", "codex", &none, Some("senior"))?,
             Grant {
                 role: Role::Operator,
                 above: None
             }
         );
         let error = policy
-            .resolve(
-                &room,
-                "opencode",
-                "opencode",
-                &none,
-                Some("operator"),
-                false,
-            )
+            .resolve(&room, "opencode", "opencode", &none, Some("senior"), false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("did not approve"), "{error}");
         let resolved =
-            policy.resolve(&room, "opencode", "opencode", &none, Some("operator"), true)?;
+            policy.resolve(&room, "opencode", "opencode", &none, Some("senior"), true)?;
         assert_eq!(resolved.role, Role::Operator);
-        assert_eq!(resolved.name, "operator");
+        assert_eq!(resolved.name, "senior");
         // Within the ceiling nothing is asked.
-        let within = policy.resolve(&room, "opencode", "opencode", &none, Some("viewer"), false)?;
+        let within = policy.resolve(&room, "opencode", "opencode", &none, Some("intern"), false)?;
         assert_eq!(within.role, Role::Viewer);
-        assert_eq!(
-            policy.agent("opencode", &none)?.approval_roles,
-            ["operator"]
-        );
+        assert_eq!(policy.agent("opencode", &none)?.approval_roles, ["senior"]);
         Ok(())
     }
 
     #[test]
     fn an_untrusted_folder_keeps_built_in_ceilings_but_the_user_may_still_approve() -> Result<()> {
         let policy = policy(false, true);
-        let raised = assignment("role = 'operator'")?;
-        assert_eq!(policy.agent("opencode", &raised)?.max_role, "contributor");
+        let raised = assignment("role = 'senior'")?;
+        assert_eq!(policy.agent("opencode", &raised)?.max_role, "junior");
         let mut ignored = Vec::new();
         raised.ignored("opencode", "opencode", &mut ignored);
         assert_eq!(ignored, ["opencode.role"]);
-        let lowered = assignment("role = 'viewer'")?;
-        assert_eq!(policy.agent("codex", &lowered)?.max_role, "viewer");
+        let lowered = assignment("role = 'intern'")?;
+        assert_eq!(policy.agent("codex", &lowered)?.max_role, "intern");
         // routing.toml cannot raise the ceiling here, so the call goes to the app like any other
         // call above it.
         assert_eq!(
-            policy.grant("opencode", "opencode", &raised, Some("operator"))?,
+            policy.grant("opencode", "opencode", &raised, Some("senior"))?,
             Grant {
                 role: Role::Operator,
                 above: Some(Role::Contributor)
@@ -948,31 +1065,31 @@ mod tests {
         );
         assert_eq!(
             policy.agent("opencode", &raised)?.approval_roles,
-            ["operator"]
+            ["senior"]
         );
         Ok(())
     }
 
     #[test]
-    fn the_viewer_warns_past_120k_and_stops_only_at_360k() -> Result<()> {
+    fn the_intern_warns_past_120k_and_stops_only_at_360k() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let policy = policy(true, true);
         let none = Assignment::default();
-        let viewer = policy.resolve(&room, "local", "local", &none, Some("viewer"), false)?;
+        let intern = policy.resolve(&room, "local", "local", &none, Some("intern"), false)?;
         let usage = |tokens: u64| crate::adapter::Usage {
             input_tokens: tokens,
             cached_tokens: 0,
             output_tokens: 0,
         };
         let warned = usage(120_001);
-        assert!(viewer.check_usage(warned).is_ok());
-        let warning = viewer.usage_warning(warned).unwrap();
+        assert!(intern.check_usage(warned).is_ok());
+        let warning = intern.usage_warning(warned).unwrap();
         assert!(
             warning.contains("120001") && warning.contains("120000"),
             "{warning}"
         );
-        let error = viewer.check_usage(usage(360_001)).unwrap_err().to_string();
+        let error = intern.check_usage(usage(360_001)).unwrap_err().to_string();
         assert!(
             error.contains("360001") && error.contains("360000"),
             "{error}"
@@ -982,7 +1099,7 @@ mod tests {
 
     #[test]
     fn built_in_ceilings_follow_what_each_cli_can_enforce() {
-        // Cursor and Devin cannot run without a shell, so their built-in ceiling is operator.
+        // Cursor and Devin cannot run without a shell, so their built-in ceiling is senior.
         for (adapter, ceiling) in [
             ("codex", Role::Operator),
             ("claude", Role::Operator),

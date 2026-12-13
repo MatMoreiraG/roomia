@@ -2662,7 +2662,7 @@ pub struct ReviewAgent {
     /// The account's default model (`call_defaults`), when set.
     pub model: Option<String>,
     /// Lists the `heavy` tier.
-    pub senior: bool,
+    pub heavy: bool,
     /// `weight` in routing.toml.
     pub weight: i64,
     /// Routing would call it now (quota not spent, caps not reached).
@@ -2672,7 +2672,7 @@ pub struct ReviewAgent {
 /// Sorts `agents` by heavy-tier eligibility and then by weight, both descending. Tied agents keep
 /// their order.
 pub fn rank_reviewers(agents: &mut [ReviewAgent]) {
-    agents.sort_by(|a, b| b.senior.cmp(&a.senior).then(b.weight.cmp(&a.weight)));
+    agents.sort_by(|a, b| b.heavy.cmp(&a.heavy).then(b.weight.cmp(&a.weight)));
 }
 
 /// The default reviewer of `agents` (ranked by [`rank_reviewers`]): the strongest with quota
@@ -2734,7 +2734,7 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
                 model: settings
                     .default_model(name, &call_defaults)
                     .map(str::to_owned),
-                senior: tiers.contains(&route::Tier::Heavy),
+                heavy: tiers.contains(&route::Tier::Heavy),
                 weight,
                 quota_left: left.contains(name),
             })

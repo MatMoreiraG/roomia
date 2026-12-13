@@ -752,15 +752,15 @@ mod tests {
     #[test]
     fn medians_are_kept_apart_per_role() {
         let mut history = Vec::new();
-        for (role, seconds) in [("viewer", 10), ("operator", 100), ("viewer", 20)] {
+        for (role, seconds) in [("intern", 10), ("senior", 100), ("intern", 20)] {
             let mut done = job(Status::Done, seconds + 5, Some(5));
             done.role = Some(role.into());
             history.push(done);
         }
         let medians = medians(&history, at(0));
-        assert_eq!(medians[&("codex".to_string(), Some("viewer".into()))], 15.0);
+        assert_eq!(medians[&("codex".to_string(), Some("intern".into()))], 15.0);
         assert_eq!(
-            medians[&("codex".to_string(), Some("operator".into()))],
+            medians[&("codex".to_string(), Some("senior".into()))],
             100.0
         );
         assert!(!medians.contains_key(&("codex".to_string(), None)));
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn a_learned_factor_raises_the_margin_for_that_agent_and_role_only() {
         let mut history = Vec::new();
-        for role in ["viewer", "operator"] {
+        for role in ["intern", "senior"] {
             let mut done = job(Status::Done, 40, Some(0));
             done.role = Some(role.into());
             history.push(done);
@@ -777,11 +777,10 @@ mod tests {
         let medians = medians(&history, at(0));
         let mut table = Estimates::default();
         for _ in 0..5 {
-            // Recorded under the old name of the role: it still counts for operator.
             table.record("codex", Some("senior"), false, 2.0);
         }
         let mut running = job(Status::Running, 60, None);
-        running.role = Some("operator".into());
+        running.role = Some("senior".into());
         assert_eq!(
             limit_for(&running, &medians, &table).unwrap().margin_s,
             80.0
@@ -791,7 +790,7 @@ mod tests {
             limit_for(&running, &medians, &table),
             at(0)
         ));
-        running.role = Some("viewer".into());
+        running.role = Some("intern".into());
         assert!(overdue(
             &running,
             limit_for(&running, &medians, &table),

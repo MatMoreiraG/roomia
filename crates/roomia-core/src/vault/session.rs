@@ -1406,7 +1406,7 @@ mod tests {
             account: "claude2",
             model: Some("opus"),
             effort: Some("high"),
-            role: Some("contributor"),
+            role: Some("junior"),
             status,
             seconds: 42,
             plan: None,

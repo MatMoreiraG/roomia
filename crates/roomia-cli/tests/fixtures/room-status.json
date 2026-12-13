@@ -4,7 +4,7 @@
     "ignored_settings": ["backlog.verify"],
     "local": null,
     "obsolete_settings": [],
-    "operator_enabled": true,
+    "senior_enabled": true,
     "trusted": false,
     "worker": {
       "queued": 0,
@@ -17,82 +17,82 @@
         {
           "adapter": "codex",
           "agent": "codex",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "claude",
           "agent": "claude",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "agy",
           "agent": "agy",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "opencode",
           "agent": "opencode",
-          "allowed_roles": ["viewer", "contributor"],
-          "approval_roles": ["operator"],
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "contributor",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "contributor"
+          "max_role": "junior"
         },
         {
           "adapter": "copilot",
           "agent": "copilot",
-          "allowed_roles": ["viewer", "contributor"],
-          "approval_roles": ["operator"],
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "contributor",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "contributor"
+          "max_role": "junior"
         },
         {
           "adapter": "cursor",
           "agent": "cursor",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "devin",
           "agent": "devin",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "local",
           "agent": "local",
-          "allowed_roles": ["viewer"],
-          "approval_roles": ["contributor", "operator"],
+          "allowed_roles": ["intern"],
+          "approval_roles": ["junior", "senior"],
           "can": ["edit"],
-          "default_role": "viewer",
+          "default_role": "intern",
           "disabled_roles": [],
-          "max_role": "viewer"
+          "max_role": "intern"
         }
       ],
       "installed_agents": ["codex"],
@@ -264,92 +264,92 @@
         {
           "adapter": "codex",
           "agent": "codex",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "claude",
           "agent": "claude",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "agy",
           "agent": "agy",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "opencode",
           "agent": "opencode",
-          "allowed_roles": ["viewer", "contributor"],
-          "approval_roles": ["operator"],
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "contributor",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "contributor"
+          "max_role": "junior"
         },
         {
           "adapter": "copilot",
           "agent": "copilot",
-          "allowed_roles": ["viewer", "contributor"],
-          "approval_roles": ["operator"],
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "contributor",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "contributor"
+          "max_role": "junior"
         },
         {
           "adapter": "cursor",
           "agent": "cursor",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "devin",
           "agent": "devin",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         },
         {
           "adapter": "local",
           "agent": "local",
-          "allowed_roles": ["viewer"],
-          "approval_roles": ["contributor", "operator"],
+          "allowed_roles": ["intern"],
+          "approval_roles": ["junior", "senior"],
           "can": ["edit"],
-          "default_role": "viewer",
+          "default_role": "intern",
           "disabled_roles": [],
-          "max_role": "viewer"
+          "max_role": "intern"
         },
         {
           "adapter": "codex",
           "agent": "review",
-          "allowed_roles": ["viewer", "contributor", "operator"],
+          "allowed_roles": ["intern", "junior", "senior"],
           "approval_roles": [],
           "can": ["edit"],
-          "default_role": "operator",
+          "default_role": "senior",
           "disabled_roles": [],
-          "max_role": "operator"
+          "max_role": "senior"
         }
       ],
       "installed_agents": ["codex", "review"],

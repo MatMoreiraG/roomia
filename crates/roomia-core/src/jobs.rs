@@ -178,7 +178,11 @@ pub(crate) struct Job {
     account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config_dir: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::roles::deserialize_name"
+    )]
     role: Option<String>,
     model: Option<String>,
     effort: Option<Effort>,
@@ -244,10 +248,18 @@ pub(crate) struct Job {
     paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault: Option<JobVault>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_role_payload"
+    )]
     result: Option<Value>,
     /// Set when the job ran past its limit: see `Jobs::note_overrun`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_role_payload"
+    )]
     overrun: Option<Value>,
     /// The leader's delegate-or-do note: its one-line reason and session-length guess, with
     /// its own windows at that moment, to compare later with what happened.
@@ -557,6 +569,20 @@ struct JobVault {
     landed: bool,
 }
 
+fn deserialize_role_payload<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    let mut payload = Option::<Value>::deserialize(deserializer)?;
+    if let Some(role) = payload.as_mut().and_then(|value| value.get_mut("role"))
+        && let Some(name) = role.as_str()
+        && let Ok(canonical) = name.parse::<crate::roles::Role>()
+        && canonical.name() != name
+    {
+        *role = canonical.name().into();
+    }
+    Ok(payload)
+}
+
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
@@ -609,7 +635,7 @@ impl Job {
             agent: config.agent(agent).into(),
             account: Some(config.account_name(agent).to_owned()),
             config_dir: config.account_dir(agent),
-            role: config.role.clone(),
+            role: config.role.clone().map(crate::roles::canonical_owned),
             model: config.effective_model(agent),
             effort: config.effort,
             estimate: config.estimate,
@@ -867,6 +893,7 @@ pub struct JobSummary {
     #[serde(default)]
     pub(crate) vacated_chairs: BTreeMap<usize, DateTime<Utc>>,
     pub agent: String,
+    #[serde(default, deserialize_with = "crate::roles::deserialize_name")]
     pub role: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -1089,10 +1116,7 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
             }
         })
         .filter_map(|mut job: JobSummary| {
-            job.role = job
-                .role
-                .filter(|role| crate::roles::valid_name(role))
-                .map(|role| crate::roles::current_name(&role).to_owned());
+            job.role = job.role.filter(|role| crate::roles::valid_name(role));
             let valid = !job.id.is_empty()
                 && job
                     .id
@@ -3404,7 +3428,7 @@ impl Jobs {
         job.phase = None;
         job.account = Some(account.to_owned());
         job.config_dir = config_dir;
-        job.role.clone_from(&config.role);
+        job.role = config.role.clone().map(crate::roles::canonical_owned);
         job.model = model;
         job.effort = config.effort;
         job.estimate = config.estimate;
@@ -6368,22 +6392,22 @@ mod tests {
             [crate::estimates::MAX_FACTOR]
         );
         for n in 0..3 {
-            finished_job(&jobs, &format!("fast{n}"), Some("viewer"), None, 10, true)?;
+            finished_job(&jobs, &format!("fast{n}"), Some("intern"), None, 10, true)?;
         }
-        let late = finished_job(&jobs, "late1", Some("viewer"), None, 30, true)?;
+        let late = finished_job(&jobs, "late1", Some("intern"), None, 30, true)?;
         assert_eq!(late.overrun.context("overrun")?["kind"], "estimate");
         // Without an estimate the base is the agent+model+effort blend, whatever the role: the
-        // viewer jobs set the operator's limit too, but its overruns stay in its own series.
-        let operator = finished_job(&jobs, "operator1", Some("operator"), None, 30, true)?;
-        assert_eq!(operator.overrun.context("overrun")?["kind"], "estimate");
+        // intern jobs set the senior's limit too, but its overruns stay in its own series.
+        let senior = finished_job(&jobs, "operator1", Some("senior"), None, 30, true)?;
+        assert_eq!(senior.overrun.context("overrun")?["kind"], "estimate");
         let table = Estimates::load(room.path());
         // fast0 had no history; fast1 (role median) and fast2 (blend) are ordinary finishes
         // (ratio 1) and the late one is ~3.
-        let ratios = &table.series("codex", Some("viewer")).unwrap().median;
+        let ratios = &table.series("codex", Some("intern")).unwrap().median;
         assert_eq!(ratios.len(), 3);
         assert!((ratios[2] - 3.0).abs() < 0.2);
-        let operator = &table.series("codex", Some("operator")).unwrap().median;
-        assert_eq!(operator.len(), 1);
+        let senior = &table.series("codex", Some("senior")).unwrap().median;
+        assert_eq!(senior.len(), 1);
         Ok(())
     }
 

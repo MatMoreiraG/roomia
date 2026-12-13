@@ -9,7 +9,7 @@
 //! the reason ('room.chairs is fixed by profile X').
 //!
 //! Only reversible settings are offered ([`never_offered`]): quota, folder trust, the sandbox and
-//! the operator switch (`roles.operator`), commit or push permission (an agent's role, its CLI
+//! the senior switch (`roles.senior`), commit or push permission (an agent's role, its CLI
 //! arguments and the merge rules that land commits), `[tests]`, the workspace path and the leader
 //! itself never are, and a profile that marks one is refused.
 
@@ -24,7 +24,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{Profile, ROOM_TABLES, check_room_settings, edit_item, room_profile};
-use crate::{room::atomic_write, route::Settings};
+use crate::{roles, room::atomic_write, route::Settings};
 
 /// The room's log of leader changes and resets, one JSON object per line.
 pub const LOG: &str = "profile-changes.jsonl";
@@ -32,7 +32,7 @@ pub const LOG: &str = "profile-changes.jsonl";
 pub const MAX_REASON: usize = 300;
 
 const QUOTA: &str = "quota is never offered: spending an account window cannot be undone";
-const TRUST: &str = "folder trust, the sandbox and the operator role are never offered: they are \
+const TRUST: &str = "folder trust, the sandbox and the senior role are never offered: they are \
                      the user's trust choices";
 const PERMISSION: &str = "commit or push permission is never offered: what a role or an agent \
                           may do stays fixed by the profile";
@@ -53,6 +53,7 @@ const MERGE_TESTS: [&str; 4] = [
 
 /// Why `setting` can never be marked 'leader may change', or `None` when it can be.
 pub fn never_offered(setting: &str) -> Option<&'static str> {
+    let setting = roles::current_setting(setting);
     let parts: Vec<&str> = setting.split('.').collect();
     match parts.as_slice() {
         ["agents" | "description"] => Some(MEMBERS),
@@ -68,7 +69,9 @@ pub fn never_offered(setting: &str) -> Option<&'static str> {
         }
         ["routing", _, "config_dir" | "adapter"] => Some(ROOM_OWNED),
         ["sandbox", ..] | ["protect", ..] | ["merge", "sandbox_tests"] => Some(TRUST),
-        ["routing", _, "sandbox"] | ["roles", "operator"] => Some(TRUST),
+        ["routing", _, "sandbox"] | ["roles", "senior"] | ["roles", "senior", "enabled"] => {
+            Some(TRUST)
+        }
         // Role tables from before #98 load but do nothing; their budgets stay markable so old
         // profiles still load.
         ["roles", _, key] if !ROLE_BUDGETS.contains(key) => Some(PERMISSION),
@@ -97,10 +100,24 @@ impl RoomFile {
             Self::Routing => "routing.toml",
         }
     }
+
+    pub(crate) fn canonicalize(self, document: &mut toml_edit::DocumentMut) {
+        match self {
+            Self::Room => roles::canonicalize_room(document),
+            Self::Routing => roles::canonicalize_routing(document.as_table_mut()),
+        }
+    }
+
+    pub(crate) fn document(self, text: &str) -> Result<toml_edit::DocumentMut> {
+        let mut document = text.parse()?;
+        self.canonicalize(&mut document);
+        Ok(document)
+    }
 }
 
 /// Where `setting` lives: room.toml for the room tables, routing.toml for `routing.AGENT.KEY`.
 pub(crate) fn target(setting: &str) -> Result<(RoomFile, Vec<String>)> {
+    let setting = roles::current_setting(setting);
     let parts: Vec<String> = setting.split('.').map(str::to_owned).collect();
     ensure!(
         parts.iter().all(|part| !part.is_empty()) && parts.len() >= 2,
@@ -138,7 +155,15 @@ pub(crate) fn lookup<'a, S: AsRef<str>>(
     for key in parents {
         table = table.get(key.as_ref())?.as_table()?;
     }
-    table.get(last.as_ref())
+    let value = table.get(last.as_ref())?;
+    if last.as_ref() == "senior"
+        && parents.len() == 1
+        && parents[0].as_ref() == "roles"
+        && let Some(table) = value.as_table()
+    {
+        return table.get("enabled");
+    }
+    Some(value)
 }
 
 /// Checks a profile's marks: each names one offered setting the profile gives a value.
@@ -236,8 +261,42 @@ pub fn history(room: &Path) -> Result<Vec<Change>> {
     };
     Ok(text
         .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter_map(|line| serde_json::from_str::<Change>(line).ok())
+        .map(|mut change| {
+            change.setting = roles::current_setting(&change.setting).into_owned();
+            let mut path = change.setting.split('.');
+            if path.next() == Some("routing") && path.next().is_some() {
+                let key = path.next();
+                for value in [&mut change.from, &mut change.to].into_iter().flatten() {
+                    match (key, value) {
+                        (
+                            Some("role" | "default_role" | "max_role"),
+                            serde_json::Value::String(name),
+                        ) => {
+                            normalize_role_name(name);
+                        }
+                        (Some("roles"), serde_json::Value::Array(names)) => {
+                            for name in names {
+                                if let serde_json::Value::String(name) = name {
+                                    normalize_role_name(name);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            change
+        })
         .collect())
+}
+
+fn normalize_role_name(name: &mut String) {
+    if let Ok(role) = name.parse::<roles::Role>()
+        && role.name() != name
+    {
+        *name = role.name().into();
+    }
 }
 
 /// Sets `keys` in a TOML document, adding the tables on the way.
@@ -246,6 +305,31 @@ pub(crate) fn set_item(
     keys: &[String],
     item: toml_edit::Item,
 ) -> Result<()> {
+    if let [roles, senior, ..] = keys
+        && roles == "roles"
+        && senior == "senior"
+        && let Some(roles) = document
+            .get_mut(roles)
+            .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        if keys.len() == 2
+            && roles
+                .get(senior)
+                .is_some_and(toml_edit::Item::is_table_like)
+        {
+            return set_item(
+                document,
+                &["roles".into(), "senior".into(), "enabled".into()],
+                item,
+            );
+        }
+        if keys.len() > 2 && roles.get(senior).is_some_and(|item| !item.is_table_like()) {
+            let switch = roles.remove(senior).expect("senior switch exists");
+            let mut table = toml_edit::Table::new();
+            table.insert("enabled", switch);
+            roles.insert(senior, toml_edit::Item::Table(table));
+        }
+    }
     let (last, parents) = keys.split_last().context("empty setting")?;
     let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
     for key in parents {
@@ -265,6 +349,16 @@ pub(crate) fn set_item(
 
 /// Removes `keys` from a TOML document, when present.
 pub(crate) fn remove_item(document: &mut toml_edit::DocumentMut, keys: &[String]) {
+    if keys == ["roles", "senior"]
+        && let Some(table) = document
+            .get_mut("roles")
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .and_then(|roles| roles.get_mut("senior"))
+            .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        table.remove("enabled");
+        return;
+    }
     let Some((last, parents)) = keys.split_last() else {
         return;
     };
@@ -328,6 +422,8 @@ pub fn change(
     reason: &str,
     by: &str,
 ) -> Result<Change> {
+    let setting = roles::current_setting(setting);
+    let setting = setting.as_ref();
     let profile = room_profile_of(room)?.context(
         "this room has no profile, so no setting is marked 'leader may change'; the user edits \
          room.toml",
@@ -357,11 +453,12 @@ pub fn change(
     let (file, keys) = target(setting)?;
     let mut log = lock_log(room)?;
     let text = read_file(room, file)?;
-    let current: toml::Table = toml::from_str(&text)
+    let mut document = file.document(&text)?;
+    let current: toml::Table = toml::from_str(&document.to_string())
         .with_context(|| format!("reading {}", room.join(file.name()).display()))?;
     let from = lookup(&current, &keys).cloned();
-    let mut document: toml_edit::DocumentMut = text.parse()?;
     set_item(&mut document, &keys, edit_item(&value)?)?;
+    file.canonicalize(&mut document);
     let updated = document.to_string();
     check_file(file, &updated, room)?;
     atomic_write(&room.join(file.name()), updated.as_bytes())?;
@@ -406,7 +503,7 @@ mod tests {
             ("protect.paths", "trust"),
             ("merge.sandbox_tests", "trust"),
             ("routing.codex.sandbox", "trust"),
-            ("roles.operator", "trust"),
+            ("roles.senior", "trust"),
             ("routing.codex.role", "commit or push"),
             ("roles.senior.can", "commit or push"),
             ("roles.junior.shell", "commit or push"),

@@ -1013,7 +1013,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
-        ["codex", "(operator)", "28", "6", "16", "-", "-"]
+        ["codex", "(senior)", "28", "6", "16", "-", "-"]
     );
     assert_eq!(room.session("codex").as_deref(), Some("test-thread"));
     let invocation = room.path().join("invocation");
@@ -1095,7 +1095,7 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
     assert_eq!(ok["refusals"], json!([]));
     assert_eq!(ok["agent"], "codex");
     assert_eq!(ok["contract"]["agent"], "codex");
-    assert_eq!(ok["contract"]["role"], "operator");
+    assert_eq!(ok["contract"]["role"], "senior");
     assert_eq!(ok["contract"]["shell"], true);
     let installed = ok["preflight"]
         .as_array()
@@ -1113,7 +1113,7 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
         sessions.join("rollout-fixture.jsonl"),
         json!({"timestamp": now, "rate_limits": {"primary": {"used_percent": 100, "resets_at": now + Duration::hours(3)}}}).to_string(),
     )?;
-    let refused = data(&dry(json!({"role":"viewer","effort":"max"}))?);
+    let refused = data(&dry(json!({"role":"intern","effort":"max"}))?);
     assert_eq!(refused["would_start"], false);
     let refusals = refused["refusals"].as_array().unwrap();
     assert!(refusals.len() >= 2, "{refused}");
@@ -1165,7 +1165,7 @@ fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role(
                    in job_result.\nThe offending line is \"Run `cargo test --workspace`.\"";
 
     fs::write(&config, "[check]\nenabled = true\n")?;
-    for role in [None, Some("operator"), Some("contributor")] {
+    for role in [None, Some("senior"), Some("junior")] {
         let preview = data(&call(role, true)?);
         assert_eq!(preview["would_start"], false, "{preview}");
         assert_eq!(preview["refusals"], json!([refusal]));
@@ -1173,8 +1173,8 @@ fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role(
     let refused = call(None, false)?;
     assert_eq!(refused["result"]["isError"], true);
     assert_eq!(content(&refused), refusal);
-    let viewer = data(&call(Some("viewer"), true)?);
-    assert_eq!(viewer["would_start"], true, "{viewer}");
+    let intern = data(&call(Some("intern"), true)?);
+    assert_eq!(intern["would_start"], true, "{intern}");
 
     fs::write(config, "[check]\nenabled = false\n")?;
     let allowed = data(&call(None, true)?);
@@ -1450,7 +1450,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     assert_eq!(rows.len(), 3);
     assert_eq!(
         rows[1].split_whitespace().collect::<Vec<_>>(),
-        ["codex", "(operator)", "1000", "120", "28", "100->150", "8"]
+        ["codex", "(senior)", "1000", "120", "28", "100->150", "8"]
     );
     assert_eq!(
         rows[2].split_whitespace().collect::<Vec<_>>(),
@@ -1536,7 +1536,7 @@ fn route_and_call_agent_accept_a_kind_listed_in_routes() -> Result<()> {
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
-        "[opencode]\nsandbox = 'off'\nweight = 9\n[codex]\nroutes = ['review']\nrole = 'operator'\n",
+        "[opencode]\nsandbox = 'off'\nweight = 9\n[codex]\nroutes = ['review']\nrole = 'senior'\n",
     )?;
     for (name, script) in [
         ("opencode", "#!/bin/sh\nexit 1\n"),
@@ -1567,7 +1567,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
             tool(
                 4,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","kind":"review","task":"Format files","role":"contributor"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","kind":"review","task":"Format files","role":"junior"}),
             ),
         ],
         false,
@@ -1932,14 +1932,14 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
 }
 
 #[test]
-fn call_agent_reply_warns_for_viewer_cap_but_not_operator() -> Result<()> {
+fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 1\n")?;
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex-viewer]\nadapter = 'codex'\nrole = 'viewer'\n[codex-operator]\nadapter = 'codex'\nrole = 'operator'\n",
+        "[codex-intern]\nadapter = 'codex'\nrole = 'intern'\n[codex-senior]\nadapter = 'codex'\nrole = 'senior'\n",
     )?;
     let codex = dir.path().join("codex");
     fs::write(
@@ -1956,20 +1956,20 @@ fn call_agent_reply_warns_for_viewer_cap_but_not_operator() -> Result<()> {
             tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-viewer","task":long_task,"background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-intern","task":long_task,"background":true}),
             ),
             tool(
                 2,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-operator","task":"summarize source files","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-senior","task":"summarize source files","background":true}),
             ),
         ],
         false,
     )?;
-    let viewer = data(&replies[0]);
-    let warning = viewer["warning"]
+    let intern = data(&replies[0]);
+    let warning = intern["warning"]
         .as_str()
-        .context("missing viewer cap warning")?;
+        .context("missing intern cap warning")?;
     assert!(warning.contains("120000"), "{warning}");
     assert!(warning.contains(">1500 characters"), "{warning}");
     assert!(
@@ -3483,7 +3483,7 @@ impl WorktreeFixture {
         let mut routing = String::new();
         for agent in ["chair-a", "chair-b", "chair-reader"] {
             fs::create_dir(fixture.root.path().join(agent))?;
-            routing.push_str(&format!("[{agent}]\nadapter = 'codex'\nconfig_dir = '~/{agent}'\nrole = 'operator'\nworkspace = 'exclusive'\nsandbox = '{sandbox}'\n"));
+            routing.push_str(&format!("[{agent}]\nadapter = 'codex'\nconfig_dir = '~/{agent}'\nrole = 'senior'\nworkspace = 'exclusive'\nsandbox = '{sandbox}'\n"));
         }
         fs::write(fixture.room.path().join("routing.toml"), routing)?;
         trust_fixture(&fixture.room, fixture.root.path())?;
@@ -3516,7 +3516,7 @@ case "$*" in
     *gate-fixable*) printf 'broken\n' > fixable ;;
     *gate-stuck*) printf 'stuck\n' > stuck ;;
     *parallel*)
-        test "$ROOMIA_ROLE" = contributor
+        test "$ROOMIA_ROLE" = junior
         if (printf 'escaped\n' > "$HOME/chair project/leader") 2>/dev/null; then exit 7; fi
         printf '%s\n' "$name" > "$name"
         hold ;;
@@ -3539,7 +3539,7 @@ case "$*" in
         /bin/mkdir -p ignored
         printf 'job copy\n' > ignored/data ;;
     *verify-read-only*)
-        test "$ROOMIA_ROLE" = operator
+        test "$ROOMIA_ROLE" = senior
         test "$ROOMIA_CAN" = ''
         test "$ROOMIA_DELEGATE" = 0
         test "$ROOMIA_ROOM_WRITES" = 0
@@ -3703,20 +3703,8 @@ fn isolated_chairs_run_together_and_merge_distinct_files() -> Result<()> {
     let project = fixture.room.workspace();
     let test_runs = fixture.root.path().join("test-runs");
     fixture.set_tests(&format!("echo tested >> '{}'", test_runs.display()))?;
-    let a = fixture.call(&[
-        "chair-a",
-        "parallel",
-        "--role",
-        "contributor",
-        "--background",
-    ])?;
-    let b = fixture.call(&[
-        "chair-b",
-        "parallel",
-        "--role",
-        "contributor",
-        "--background",
-    ])?;
+    let a = fixture.call(&["chair-a", "parallel", "--role", "junior", "--background"])?;
+    let b = fixture.call(&["chair-b", "parallel", "--role", "junior", "--background"])?;
     let a_path = fixture.cwd("chair-a")?;
     let b_path = fixture.cwd("chair-b")?;
     assert_ne!(a_path, b_path);
@@ -3792,7 +3780,7 @@ fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_r
         "chair-a",
         "gate-fixable",
         "--role",
-        "contributor",
+        "junior",
         "--background",
     ])?;
     let result = fixture.wait(&job)?;
@@ -4168,13 +4156,7 @@ fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_th
     writeln!(config, "[check]\nenabled = true")?;
     drop(config);
 
-    let job = fixture.call(&[
-        "chair-a",
-        "gate-stuck",
-        "--role",
-        "contributor",
-        "--background",
-    ])?;
+    let job = fixture.call(&["chair-a", "gate-stuck", "--role", "junior", "--background"])?;
     let result = fixture.wait(&job)?;
     assert_eq!(result["status"], "blocked", "{result}");
     assert_eq!(result["check"]["state"], "blocked", "{result}");
@@ -4557,7 +4539,7 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
             "chair-reader",
             "read-only",
             "--role",
-            "contributor",
+            "junior",
             "--read-only",
             "--worktree",
         ])?;
@@ -4574,14 +4556,14 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
 }
 
 #[test]
-fn explicit_read_only_operator_calls_keep_shell_access_and_block_writes() -> Result<()> {
+fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let project = fixture.room.workspace();
     let sync = fixture.call(&[
         "chair-a",
         "verify-read-only in CLI",
         "--role",
-        "operator",
+        "senior",
         "--read-only",
         "--worktree",
     ])?;
@@ -4598,7 +4580,7 @@ fn explicit_read_only_operator_calls_keep_shell_access_and_block_writes() -> Res
                 "plan":"none","reason":OUTSIDE_REASON,
                 "agent": "chair-b",
                 "task": "verify-read-only in MCP",
-                "role": "operator",
+                "role": "senior",
                 "read_only": true,
                 "worktree": true,
                 "background": true
@@ -4624,7 +4606,7 @@ fn explicit_read_only_operator_calls_keep_shell_access_and_block_writes() -> Res
         "chair-a",
         "ordinary",
         "--role",
-        "operator",
+        "senior",
         "--worktree=false",
     ])?;
     assert_eq!(ordinary["text"], "done");
@@ -4651,7 +4633,7 @@ fn a_non_git_writer_waits_for_the_shared_checkout_while_a_reader_runs() -> Resul
         "chair-reader",
         "read-only",
         "--role",
-        "contributor",
+        "junior",
         "--read-only",
         "--background",
     ])?;
@@ -4745,7 +4727,7 @@ fn unsupported_git_checkouts_fall_back_to_the_workspace_lock() -> Result<()> {
 #[test]
 fn a_deliverables_only_role_keeps_the_shared_checkout_path() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
-    let result = fixture.call(&["chair-a", "deliverable", "--role", "viewer"])?;
+    let result = fixture.call(&["chair-a", "deliverable", "--role", "intern"])?;
     assert_eq!(result["text"], "done");
     assert!(
         result["merge"].is_null() && result["warning"].is_null(),
@@ -4763,7 +4745,7 @@ fn a_deliverables_only_role_keeps_the_shared_checkout_path() -> Result<()> {
 fn an_agent_or_seal_failure_keeps_the_worktree_and_skips_the_queue() -> Result<()> {
     for task in ["fail-agent", "seal-error write to requested.md"] {
         let fixture = WorktreeFixture::new(true, "off")?;
-        let job = fixture.call(&["chair-a", task, "--role", "operator", "--background"])?;
+        let job = fixture.call(&["chair-a", task, "--role", "senior", "--background"])?;
         let path = fixture.cwd("chair-a")?;
         let seal_error = task.starts_with("seal-error");
         if seal_error {
@@ -4800,13 +4782,7 @@ fn an_agent_or_seal_failure_keeps_the_worktree_and_skips_the_queue() -> Result<(
 #[test]
 fn a_failed_job_offers_salvage_and_salvage_lands_its_kept_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
-    let job = fixture.call(&[
-        "chair-a",
-        "fail-agent",
-        "--role",
-        "operator",
-        "--background",
-    ])?;
+    let job = fixture.call(&["chair-a", "fail-agent", "--role", "senior", "--background"])?;
     assert!(fixture.wait(&job).is_err());
     let id = job["id"].as_str().unwrap();
     let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
@@ -4852,7 +4828,7 @@ fn a_failed_job_offers_salvage_and_salvage_lands_its_kept_checkout() -> Result<(
 #[test]
 fn job_continue_resumes_a_failed_jobs_session_with_a_cut_off_note() -> Result<()> {
     let fixture = WorktreeFixture::new(false, "off")?;
-    let job = fixture.call(&["chair-a", "fail-late", "--role", "operator", "--background"])?;
+    let job = fixture.call(&["chair-a", "fail-late", "--role", "senior", "--background"])?;
     assert!(fixture.wait(&job).is_err());
     let id = job["id"].as_str().unwrap();
     let continued = |id: &str| {
@@ -4876,13 +4852,7 @@ fn job_continue_resumes_a_failed_jobs_session_with_a_cut_off_note() -> Result<()
     assert!(prompt.contains("Then write the summary."), "{prompt}");
 
     // A job that died before its CLI started a session has nothing to resume.
-    let early = fixture.call(&[
-        "chair-b",
-        "fail-agent",
-        "--role",
-        "operator",
-        "--background",
-    ])?;
+    let early = fixture.call(&["chair-b", "fail-agent", "--role", "senior", "--background"])?;
     assert!(fixture.wait(&early).is_err());
     let refused = continued(early["id"].as_str().unwrap())?;
     assert_eq!(refused["result"]["isError"], true);
@@ -4952,7 +4922,7 @@ fn stopped_record(fixture: &WorktreeFixture, id: &str, work: Value) -> Result<()
     job["error"] = "stopped at the hard token cap".into();
     job["stop"] = json!({
         "kind": "hard_token_cap", "account": "chair-a",
-        "limit": "3.0M hard token cap (operator role)", "reading": "used 3.1M tokens",
+        "limit": "3.0M hard token cap (senior role)", "reading": "used 3.1M tokens",
         "at": now, "before_or_after": "after",
     });
     if !work.is_null() {
@@ -4986,7 +4956,7 @@ fn from_saved_starts_at_saved_commit_and_records_the_chain() -> Result<()> {
         "chair-b",
         "see-saved",
         "--role",
-        "operator",
+        "senior",
         "--from-saved",
         "parent1",
         "--background",
@@ -5028,7 +4998,7 @@ fn from_saved_without_work_refuses() -> Result<()> {
         let output = fixture
             .command()
             .args(OUTSIDE_CALL)
-            .args(["chair-b", "see-saved", "--role", "operator"])
+            .args(["chair-b", "see-saved", "--role", "senior"])
             .args(["--from-saved", selector])
             .output()?;
         assert!(!output.status.success());
@@ -5044,7 +5014,7 @@ fn from_saved_without_work_refuses() -> Result<()> {
         &[tool(
             1,
             "call_agent",
-            json!({"agent": "chair-b", "task": "see-saved", "role": "operator",
+            json!({"agent": "chair-b", "task": "see-saved", "role": "senior",
                    "plan": "none", "reason": "follow-up: nowork",
                    "from_saved": "nowork"}),
         )],
@@ -5061,7 +5031,7 @@ fn from_saved_without_work_refuses() -> Result<()> {
     let output = fixture
         .command()
         .args(OUTSIDE_CALL)
-        .args(["chair-b", "see-saved", "--role", "operator"])
+        .args(["chair-b", "see-saved", "--role", "senior"])
         .args(["--from-saved", "nowork", "--dry-run"])
         .output()?;
     assert!(output.status.success());
@@ -5080,7 +5050,7 @@ fn from_saved_without_work_refuses() -> Result<()> {
     let output = fixture
         .command()
         .args(OUTSIDE_CALL)
-        .args(["chair-b", "see-saved", "--role", "operator"])
+        .args(["chair-b", "see-saved", "--role", "senior"])
         .args(["--from-saved", "kept", "--worktree=false"])
         .output()?;
     assert!(!output.status.success());
@@ -5099,7 +5069,7 @@ fn from_saved_without_work_refuses() -> Result<()> {
 #[test]
 fn job_continue_with_from_saved_resumes_the_session_on_the_saved_work() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
-    let job = fixture.call(&["chair-a", "fail-late", "--role", "operator", "--background"])?;
+    let job = fixture.call(&["chair-a", "fail-late", "--role", "senior", "--background"])?;
     assert!(fixture.wait(&job).is_err());
     let id = job["id"].as_str().unwrap();
     save_stopped_job(&fixture, id)?;
@@ -5136,13 +5106,7 @@ fn job_continue_with_from_saved_resumes_the_session_on_the_saved_work() -> Resul
 #[test]
 fn job_recover_prints_the_git_steps_for_a_kept_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
-    let job = fixture.call(&[
-        "chair-a",
-        "fail-agent",
-        "--role",
-        "operator",
-        "--background",
-    ])?;
+    let job = fixture.call(&["chair-a", "fail-agent", "--role", "senior", "--background"])?;
     assert!(fixture.wait(&job).is_err());
     let path = fixture.cwd("chair-a")?;
     let id = job["id"].as_str().unwrap();
@@ -5192,7 +5156,7 @@ fn the_adapter_contract_refuses_a_shell_less_role_for_cursor_before_a_job() -> R
             &[tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"cursor","role":"viewer","task":"Review the parser","dry_run":dry_run}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"cursor","role":"intern","task":"Review the parser","dry_run":dry_run}),
             )],
             false,
         )?
@@ -5384,7 +5348,7 @@ fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()>
     let output = fixture
         .command()
         .args(OUTSIDE_CALL)
-        .args(["chair-a", "protected", "--role", "contributor"])
+        .args(["chair-a", "protected", "--role", "junior"])
         .output()?;
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr)?;
@@ -5412,7 +5376,7 @@ fn isolated_merge_cleans_job_files_and_preserves_main_ignored_files() -> Result<
     fs::create_dir(project.join("ignored"))?;
     fs::write(&main_ignored, "main copy\n")?;
 
-    let result = fixture.call(&["chair-a", "ignored", "--role", "operator"])?;
+    let result = fixture.call(&["chair-a", "ignored", "--role", "senior"])?;
     assert_eq!(result["text"], "done");
     assert_eq!(result["merge"]["state"], "accepted_unverified", "{result}");
     assert!(result["warning"].is_null(), "{result}");
@@ -5428,30 +5392,30 @@ fn workspace_lock_fixture(root: &Path) -> Result<Room> {
     fs::write(
         room.path().join("routing.toml"),
         r#"[codex]
-role = "contributor"
+role = "junior"
 workspace = "exclusive"
 
-[codex-viewer]
+[codex-intern]
 adapter = "codex"
-role = "viewer"
+role = "intern"
 
 [codex-shared-a]
 adapter = "codex"
-role = "contributor"
+role = "junior"
 workspace = "shared"
 
 [codex-shared-b]
 adapter = "codex"
-role = "contributor"
+role = "junior"
 workspace = "shared"
 
 [codex-reader]
 adapter = "codex"
-role = "contributor"
+role = "junior"
 
 [codex-waiter]
 adapter = "codex"
-role = "contributor"
+role = "junior"
 hard_timeout = "2s"
 "#,
     )?;
@@ -5517,7 +5481,7 @@ fn read_only_jobs_run_while_a_writer_holds_the_workspace() -> Result<()> {
             tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-viewer","task":"read","read_only":true,"background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-intern","task":"read","read_only":true,"background":true}),
             ),
             tool(
                 2,
@@ -5696,7 +5660,7 @@ fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> R
 }
 
 #[test]
-fn local_viewer_waits_for_the_lock_and_reports_its_deliverable() -> Result<()> {
+fn local_intern_waits_for_the_lock_and_reports_its_deliverable() -> Result<()> {
     let dir = fixture_dir()?;
     let root = dir.path();
     let room = workspace_lock_fixture(root)?;
@@ -5705,9 +5669,9 @@ fn local_viewer_waits_for_the_lock_and_reports_its_deliverable() -> Result<()> {
     fs::write(
         &opencode,
         r#"#!/bin/sh
-test "$ROOMIA_ROLE" = viewer || exit 2
+test "$ROOMIA_ROLE" = intern || exit 2
 printf 'local result\n' > deliverables/local.md || exit 3
-printf '%s\n' '{"type":"text","sessionID":"local-viewer","part":{"text":"done"}}'
+printf '%s\n' '{"type":"text","sessionID":"local-intern","part":{"text":"done"}}'
 "#,
     )?;
     fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
@@ -5757,7 +5721,7 @@ esac
     assert!(root.join("local-started").is_file());
     assert_eq!(fs::read_to_string(deliverable)?, "local result\n");
     let status = jobs.status(Some(local))?;
-    assert_eq!(status["role"], "viewer");
+    assert_eq!(status["role"], "intern");
     assert_eq!(status["changes"], "deliverables/local.md");
     assert!(status["violation"].is_null());
     Ok(())
@@ -5779,7 +5743,7 @@ fn a_second_workspace_writer_waits_and_is_audited() -> Result<()> {
     // Without a sandbox the write goes through, so the audit is what catches it.
     writeln!(
         routing,
-        "\n[codex-unsandboxed]\nadapter = \"codex\"\nrole = \"contributor\"\nsandbox = \"off\""
+        "\n[codex-unsandboxed]\nadapter = \"codex\"\nrole = \"junior\"\nsandbox = \"off\""
     )?;
     fs::write(room.path().join("protected.txt"), "before\n")?;
     let writer = start_workspace_job(&room, root, "codex", "hold-workspace")?;
@@ -6538,7 +6502,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             tool(
                 3,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","role":"operator","task":"review"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","role":"senior","task":"review"}),
             ),
         ],
         false,
@@ -6573,10 +6537,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     // one call above it.
     assert_eq!(
         status["agents"][3]["allowed_roles"],
-        json!(["viewer", "contributor"])
+        json!(["intern", "junior"])
     );
-    assert_eq!(status["agents"][3]["approval_roles"], json!(["operator"]));
-    assert_eq!(data(&replies[1])["role"], "operator");
+    assert_eq!(status["agents"][3]["approval_roles"], json!(["senior"]));
+    assert_eq!(data(&replies[1])["role"], "senior");
     assert!(
         data(&replies[1])["trust_notice"]
             .as_str()
@@ -6586,7 +6550,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     assert!(!fs::read_to_string(room.path().join("actual-args"))?.contains("--fixture-arg"));
     let asked = user.join().unwrap()?;
     assert_eq!(asked.agent, "opencode");
-    assert_eq!(asked.role.as_deref(), Some("operator"));
+    assert_eq!(asked.role.as_deref(), Some("senior"));
     let refused = content(&replies[2]);
     assert!(refused.contains("DENIED"), "{refused}");
     assert!(refused.contains("Do not repeat"), "{refused}");
@@ -6607,14 +6571,14 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     );
     let call = cli(&room, dir.path())
         .args(OUTSIDE_CALL)
-        .args(["codex", "review", "--role", "contributor"])
+        .args(["codex", "review", "--role", "junior"])
         .output()?;
     assert!(
         call.status.success(),
         "{}",
         String::from_utf8_lossy(&call.stderr)
     );
-    assert!(String::from_utf8(call.stderr)?.contains("Role: contributor"));
+    assert!(String::from_utf8(call.stderr)?.contains("Role: junior"));
     assert!(fs::read_to_string(room.path().join("actual-args"))?.contains("--fixture-arg"));
     assert!(
         cli(&room, dir.path())
@@ -6643,7 +6607,7 @@ fn elicitation_handles_trust_promotion_and_exact_backlog_approval() -> Result<()
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nrole = 'contributor'\n",
+        "[codex]\nrole = 'junior'\n",
     )?;
     let fake = dir.path().join("codex");
     fs::write(
@@ -6697,7 +6661,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     send(&accept(&response(&mut output)?, "Trust ")?)?;
     let status = data(&response(&mut output)?);
     assert_eq!(status["trusted"], true);
-    assert_eq!(status["agents"][0]["default_role"], "contributor");
+    assert_eq!(status["agents"][0]["default_role"], "junior");
 
     send(&tool(7, "backlog_approve", json!({"file":"task.md"})))?;
     let decision = accept(&response(&mut output)?, "echo before")?;
@@ -6716,11 +6680,11 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 }
 
 #[test]
-fn a_disabled_operator_role_is_refused_without_asking() -> Result<()> {
+fn a_disabled_senior_role_is_refused_without_asking() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     // Even an untrusted folder may turn the role off.
-    fs::write(room.path().join("room.toml"), "[roles]\noperator = false\n")?;
+    fs::write(room.path().join("room.toml"), "[roles]\nsenior = false\n")?;
     let replies = transcript(
         &room,
         dir.path(),
@@ -6729,16 +6693,16 @@ fn a_disabled_operator_role_is_refused_without_asking() -> Result<()> {
             tool(
                 2,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":"operator","task":"build"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":"senior","task":"build"}),
             ),
         ],
         false,
     )?;
     let status = data(&replies[0]);
-    assert_eq!(status["operator_enabled"], false);
-    assert_eq!(status["agents"][0]["max_role"], "operator");
-    assert_eq!(status["agents"][0]["default_role"], "contributor");
-    assert_eq!(status["agents"][0]["disabled_roles"], json!(["operator"]));
+    assert_eq!(status["senior_enabled"], false);
+    assert_eq!(status["agents"][0]["max_role"], "senior");
+    assert_eq!(status["agents"][0]["default_role"], "junior");
+    assert_eq!(status["agents"][0]["disabled_roles"], json!(["senior"]));
     assert_eq!(replies[1]["result"]["isError"], true);
     let refused = content(&replies[1]);
     assert!(refused.contains("this role is disabled"), "{refused}");
@@ -6747,11 +6711,11 @@ fn a_disabled_operator_role_is_refused_without_asking() -> Result<()> {
     Ok(())
 }
 
-/// Comms C12: the role hook guards only the job's own repository. An operator job's test that
+/// Comms C12: the role hook guards only the job's own repository. An senior job's test that
 /// runs `git init && git commit` in a temporary folder passes; a commit in the room's
 /// repository is still refused.
 #[test]
-fn an_operator_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<()> {
+fn an_senior_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<()> {
     use std::os::unix::fs::symlink;
 
     let dir = fixture_dir()?;
@@ -6759,7 +6723,7 @@ fn an_operator_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Resul
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nrole = 'operator'\nsandbox = 'off'\n",
+        "[codex]\nrole = 'senior'\nsandbox = 'off'\n",
     )?;
     fs::write(
         room.path().join("room.toml"),
@@ -6807,7 +6771,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"output_tok
         &[tool(
             1,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":"operator","task":"fixture"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":"senior","task":"fixture"}),
         )],
         false,
     )?;
@@ -6824,7 +6788,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"output_tok
     assert_eq!(String::from_utf8(scratch_head.stdout)?.trim(), "scratch");
     assert!(
         fs::read_to_string(room.path().join("hook-output"))?
-            .contains("role operator does not allow git commit")
+            .contains("role senior does not allow git commit")
     );
     assert_eq!(git(&["rev-parse", "HEAD"])?, before);
     Ok(())
@@ -6839,7 +6803,7 @@ fn app_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nrole = 'contributor'\nsandbox = 'off'\n",
+        "[codex]\nrole = 'junior'\nsandbox = 'off'\n",
     )?;
     fs::write(
         room.path().join("room.toml"),
@@ -6868,7 +6832,7 @@ fn app_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
     fs::write(
         &fake,
         r#"#!/bin/sh
-if [ "$ROOMIA_ROLE" = contributor ]; then
+if [ "$ROOMIA_ROLE" = junior ]; then
     git commit --allow-empty -qm should-be-denied > hook-output 2>&1 && exit 2
     git commit --allow-empty --no-verify -qm audited || exit 3
     git branch moved || exit 4
@@ -6889,11 +6853,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
     };
     // Above codex's highest role: the call waits for the user's answer in the app.
     let user = answer_role_request(room.path(), call_approval::Answer::Deny);
-    let denied = transcript(&room, dir.path(), &[request("operator")], false)?;
+    let denied = transcript(&room, dir.path(), &[request("senior")], false)?;
     let asked = user.join().unwrap()?;
     assert_eq!(asked.agent, "codex");
-    assert_eq!(asked.role.as_deref(), Some("operator"));
-    assert!(asked.detail.contains("contributor"), "{}", asked.detail);
+    assert_eq!(asked.role.as_deref(), Some("senior"));
+    assert!(asked.detail.contains("junior"), "{}", asked.detail);
     assert_eq!(denied[0]["result"]["isError"], true);
     let refused = content(&denied[0]);
     assert!(
@@ -6902,21 +6866,21 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
     );
     assert!(!room.path().join("hook-output").exists());
     let user = answer_role_request(room.path(), call_approval::Answer::Approve);
-    let approved = transcript(&room, dir.path(), &[request("operator")], false)?;
+    let approved = transcript(&room, dir.path(), &[request("senior")], false)?;
     user.join().unwrap()?;
-    assert_eq!(data(&approved[0])["role"], "operator");
+    assert_eq!(data(&approved[0])["role"], "senior");
     assert!(!room.path().join("hook-output").exists());
-    // Approval is per call: the next one at operator asks again.
+    // Approval is per call: the next one at senior asks again.
     let user = answer_role_request(room.path(), call_approval::Answer::Deny);
-    transcript(&room, dir.path(), &[request("operator")], false)?;
+    transcript(&room, dir.path(), &[request("senior")], false)?;
     user.join().unwrap()?;
 
-    let refused = transcript(&room, dir.path(), &[request("contributor")], false)?;
+    let refused = transcript(&room, dir.path(), &[request("junior")], false)?;
     assert_eq!(refused[0]["result"]["isError"], true);
-    assert!(content(&refused[0]).contains("contributor role violation"));
+    assert!(content(&refused[0]).contains("junior role violation"));
     assert!(
         fs::read_to_string(room.path().join("hook-output"))?
-            .contains("role contributor does not allow git commit")
+            .contains("role junior does not allow git commit")
     );
     let jobs = data(
         &transcript(
@@ -6940,7 +6904,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
             false,
         )?[0],
     );
-    assert_eq!(detail["role"], "contributor");
+    assert_eq!(detail["role"], "junior");
     let violation = detail["violation"].as_str().unwrap();
     // A ref move cannot be told from the leader's own commit, so it is never blamed.
     assert!(!violation.contains("HEAD moved") && !violation.contains("update-ref"));
@@ -7542,7 +7506,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
             tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-review","task":"review this","role":"operator","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-review","task":"review this","role":"senior","background":true}),
             ),
             tool(
                 2,
@@ -7570,7 +7534,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
 }
 
 #[test]
-fn operator_token_warning_shows_only_on_failure_and_old_role_tables_are_ignored() -> Result<()> {
+fn senior_token_warning_shows_only_on_failure_and_old_role_tables_are_ignored() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -7711,7 +7675,7 @@ fn job_dismiss_rejects_a_non_leader_even_with_delegation() -> Result<()> {
     fs::write(&record, &finished)?;
     let mut child = cli(&room, dir.path())
         .arg("mcp")
-        .env("ROOMIA_ROLE", "contributor")
+        .env("ROOMIA_ROLE", "junior")
         .env("ROOMIA_DELEGATE", "1")
         .env("ROOMIA_ROOM_WRITES", "1")
         .stdin(Stdio::piped())
@@ -7979,7 +7943,7 @@ fn open_rejects_agent_terminals() -> Result<()> {
     write_quota_fixture(&room, home, 50)?;
     room.set_session("codex", "fixture")?;
     for (marker, value) in [
-        ("ROOMIA_ROLE", "operator"),
+        ("ROOMIA_ROLE", "senior"),
         ("ROOMIA_LEADER", "claude"),
         ("CLAUDECODE", "1"),
         ("CODEX_THREAD_ID", "fixture-thread"),
@@ -8122,7 +8086,7 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
         &until,
     ];
     let denied = cli(&room, home)
-        .env("ROOMIA_ROLE", "operator")
+        .env("ROOMIA_ROLE", "senior")
         .args(args)
         .output()?;
     assert!(!denied.status.success());
@@ -8421,7 +8385,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"c
     let output = cli(&room, home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(OUTSIDE_CALL)
-        .args(["codex", "verify config protection", "--role", "operator"])
+        .args(["codex", "verify config protection", "--role", "senior"])
         .output()?;
     assert!(
         output.status.success(),
@@ -8688,7 +8652,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     assert_eq!(added["entry"]["job"], job);
     assert_eq!(added["entry"]["model"], "fixture");
     assert_eq!(added["entry"]["effort"], "high");
-    assert_eq!(added["entry"]["role"], "operator");
+    assert_eq!(added["entry"]["role"], "senior");
     assert!(added["entry"]["seconds"].is_number());
     assert_eq!(added["entry"]["input_tokens"], 300_000);
     assert_eq!(added["entry"]["cached_tokens"], 75_000);
@@ -8725,7 +8689,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
 
     // A called agent cannot write lessons.
     let output = cli(&room, home)
-        .env("ROOMIA_ROLE", "operator")
+        .env("ROOMIA_ROLE", "senior")
         .args(["lessons", "add", "codex", "self praise"])
         .output()?;
     assert!(!output.status.success());
@@ -8869,7 +8833,7 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
     let room = Room::init(home.join("room"))?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nrole = 'contributor'\nlock_role = true\n[claude]\nmodels = ['sonnet', 'haiku']\n",
+        "[codex]\nrole = 'junior'\nlock_role = true\n[claude]\nmodels = ['sonnet', 'haiku']\n",
     )?;
     let config = home.join(".codex");
     fs::create_dir(&config)?;
@@ -8911,9 +8875,9 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
     let replies = transcript(&room, home, &requests, false)?;
     for (reply, expected) in replies.iter().zip([
         "unsupported model \"typo\" (allowed: fixture-a, fixture-b)",
-        "unsupported effort \"low\" for fixture-a with role contributor (allowed: medium, high)",
-        "unsupported effort \"not-a-level\" for fixture-b with role contributor (allowed: low)",
-        "unknown called role \"admin\"; the roles are viewer, contributor and operator",
+        "unsupported effort \"low\" for fixture-a with role junior (allowed: medium, high)",
+        "unsupported effort \"not-a-level\" for fixture-b with role junior (allowed: low)",
+        "unknown called role \"admin\"; the roles are intern, junior and senior",
         "unsupported model \"typo\" (allowed: haiku, sonnet)",
     ]) {
         assert_eq!(reply["result"]["isError"], true, "{reply}");
@@ -8940,7 +8904,7 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
     let stderr = String::from_utf8(output.stderr)?;
     assert!(
         stderr.contains(
-            "codex: unsupported effort \"nonsense\" for fixture-b with role contributor (allowed: low)"
+            "codex: unsupported effort \"nonsense\" for fixture-b with role junior (allowed: low)"
         ),
         "{stderr}"
     );
@@ -9032,7 +8996,7 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
         job["handoff"] = false.into();
         job["started"] = json!(finished - Duration::seconds(70));
         job["finished"] = json!(finished);
-        job["role"] = "contributor".into();
+        job["role"] = "junior".into();
         job["effort"] = "low".into();
         job["model"] = "fixture".into();
         job["estimate"] = 1.0.into();
@@ -9062,7 +9026,7 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
     };
     assert!(bar()?.contains("3 unread"));
     let called_agent = cli(&room, home)
-        .env("ROOMIA_ROLE", "contributor")
+        .env("ROOMIA_ROLE", "junior")
         .args(["job", &old])
         .output()?;
     assert!(called_agent.status.success());
@@ -9516,7 +9480,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         cli(&room, root.path())
             .args(OUTSIDE_CALL)
             .args(args)
-            .args(["--role", "operator"])
+            .args(["--role", "senior"])
             .output()
     };
     let stderr =
@@ -9617,11 +9581,11 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     let before = cursor_calls(root.path())?.len();
     let intern = cli(&room, root.path())
         .args(OUTSIDE_CALL)
-        .args(["cursor", "Look", "--role", "viewer"])
+        .args(["cursor", "Look", "--role", "intern"])
         .output()?;
     assert!(!intern.status.success());
     assert!(
-        stderr(&intern).contains("viewer role has no shell"),
+        stderr(&intern).contains("intern role has no shell"),
         "{}",
         stderr(&intern)
     );
@@ -9759,7 +9723,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         cli(&room, root.path())
             .args(OUTSIDE_CALL)
             .args(args)
-            .args(["--role", "operator"])
+            .args(["--role", "senior"])
             .output()
     };
     let stderr =
@@ -9864,11 +9828,11 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     let before = devin_calls(root.path())?.len();
     let intern = cli(&room, root.path())
         .args(OUTSIDE_CALL)
-        .args(["devin", "Look", "--role", "viewer"])
+        .args(["devin", "Look", "--role", "intern"])
         .output()?;
     assert!(!intern.status.success());
     assert!(
-        stderr(&intern).contains("viewer role has no shell"),
+        stderr(&intern).contains("intern role has no shell"),
         "{}",
         stderr(&intern)
     );

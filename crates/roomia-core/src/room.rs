@@ -311,6 +311,7 @@ impl Room {
                     .context("[workspace] must be a table")?;
                 table.insert("path", toml_edit::value(setting));
             }
+            crate::roles::canonicalize_room(&mut document);
             atomic_write(&config, document.to_string().as_bytes())?;
         }
         let room = Self::open(path)?;
@@ -843,6 +844,7 @@ pub(crate) fn rebase_workspace_config(
         item
     };
     replace_path_setting(item, &setting)?;
+    crate::roles::canonicalize_room(&mut document);
     Ok(Some(document.to_string()))
 }
 

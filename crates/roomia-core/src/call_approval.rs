@@ -96,7 +96,11 @@ pub struct Request {
     pub detail: String,
     #[serde(default)]
     pub percent: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::roles::deserialize_name"
+    )]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -120,9 +124,13 @@ impl Request {
             kind: new.kind,
             agent: new.agent.to_owned(),
             account: new.account.to_owned(),
-            detail: new.detail,
+            detail: if new.kind == Kind::Role {
+                role_detail(&new.detail).into_owned()
+            } else {
+                new.detail
+            },
             percent: new.percent,
-            role: new.role.map(str::to_owned),
+            role: new.role.map(crate::roles::current_name).map(str::to_owned),
             reason: new.reason.map(str::to_owned),
             task: first_line(new.task),
             created: now,
@@ -131,6 +139,16 @@ impl Request {
             answered_by: None,
             answered_at: None,
         }
+    }
+
+    fn from_bytes(data: &[u8]) -> serde_json::Result<Self> {
+        let mut request: Self = serde_json::from_slice(data)?;
+        if request.kind == Kind::Role
+            && let std::borrow::Cow::Owned(detail) = role_detail(&request.detail)
+        {
+            request.detail = detail;
+        }
+        Ok(request)
     }
 
     /// The state as of `now`: a pending request past its deadline is expired.
@@ -216,7 +234,7 @@ pub fn refusal(request: &Request, state: State) -> Option<Refused> {
             format!(
                 "it asked for role {} ({})",
                 request.role.as_deref().unwrap_or("unknown"),
-                request.detail
+                role_detail(&request.detail)
             ),
             "Choose a role within the agent's highest role, or another agent.",
         ),
@@ -234,6 +252,17 @@ pub fn refusal(request: &Request, state: State) -> Option<Refused> {
          {instead}",
         request.agent
     )))
+}
+
+fn role_detail(detail: &str) -> std::borrow::Cow<'_, str> {
+    // The highest role in an existing request is the final word of this generated message.
+    if let Some((prefix, name)) = detail.rsplit_once("highest role, ") {
+        let canonical = crate::roles::current_name(name);
+        if canonical != name {
+            return format!("{prefix}highest role, {canonical}").into();
+        }
+    }
+    detail.into()
 }
 
 /// The refusal for a job at the quota ask level that no one waits on (backlog, scheduled or
@@ -293,7 +322,7 @@ pub fn file_with_wait(room: &Path, new: New, wait: TimeDelta) -> Result<Request>
 pub fn read(room: &Path, id: &str) -> Result<Option<Request>> {
     let path = path(room, id)?;
     match fs::read(&path) {
-        Ok(data) => serde_json::from_slice(&data)
+        Ok(data) => Request::from_bytes(&data)
             .map(Some)
             .with_context(|| format!("reading {}", path.display())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -308,7 +337,7 @@ fn all(room: &Path) -> Vec<Request> {
     entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
+        .filter_map(|path| Request::from_bytes(&fs::read(path).ok()?).ok())
         .collect()
 }
 
@@ -411,9 +440,9 @@ mod tests {
             kind: Kind::Role,
             agent: "opencode",
             account: "opencode",
-            detail: "above opencode's highest role, contributor".into(),
+            detail: "above opencode's highest role, junior".into(),
             percent: None,
-            role: Some("operator"),
+            role: Some("senior"),
             reason: None,
             task: "Run the tests",
         }
@@ -456,12 +485,12 @@ mod tests {
         let request = Request::new(role_request(), Utc::now(), WAIT);
         let value = serde_json::to_value(&request)?;
         assert_eq!(value["kind"], "role");
-        assert_eq!(value["role"], "operator");
+        assert_eq!(value["role"], "senior");
         let read: Request = serde_json::from_value(value)?;
         assert_eq!(read.kind, Kind::Role);
         let denied = refusal(&request, State::Denied).unwrap().to_string();
         assert!(denied.contains("DENIED"), "{denied}");
-        assert!(denied.contains("role operator"), "{denied}");
+        assert!(denied.contains("role senior"), "{denied}");
         assert!(denied.contains("Do not repeat the same call"), "{denied}");
         let silent = refusal(&request, State::Expired).unwrap().to_string();
         assert!(silent.contains("NOBODY ANSWERED"), "{silent}");

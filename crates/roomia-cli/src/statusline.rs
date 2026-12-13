@@ -530,7 +530,7 @@ mod tests {
         fs::write(
             jobs.join("job1.json"),
             serde_json::to_vec(&json!({
-                "id": "job1", "chair": 3, "agent": "claude3", "role": "viewer",
+                "id": "job1", "chair": 3, "agent": "claude3", "role": "intern",
                 "status": "running", "model": "opencode/deepseek-v4.1-flash-free",
                 "started": now - TimeDelta::seconds(10),
             }))?,
@@ -552,7 +552,7 @@ mod tests {
         };
         assert_eq!(
             line(default.clone()),
-            "cl3 #3 10s DeepSeek v4.1 Flash (viewer)"
+            "cl3 #3 10s DeepSeek v4.1 Flash (intern)"
         );
         assert_eq!(
             line(Config {
@@ -566,34 +566,34 @@ mod tests {
                 show_chair: false,
                 ..default.clone()
             }),
-            "cl3 10s DeepSeek v4.1 Flash (viewer)"
+            "cl3 10s DeepSeek v4.1 Flash (intern)"
         );
         assert_eq!(
             line(Config {
                 show_time: false,
                 ..default.clone()
             }),
-            "cl3 #3 DeepSeek v4.1 Flash (viewer)"
+            "cl3 #3 DeepSeek v4.1 Flash (intern)"
         );
         assert_eq!(
             line(Config {
                 show_account: false,
                 ..default.clone()
             }),
-            "cl #3 10s DeepSeek v4.1 Flash (viewer)"
+            "cl #3 10s DeepSeek v4.1 Flash (intern)"
         );
         // Auto hides a model equal to the agent's default, and always shows any present model.
         let mut matched = default.clone();
         matched
             .default_models
             .insert("claude3".into(), "deepseek-v4.1-flash-free".into());
-        assert_eq!(line(matched), "cl3 #3 10s (viewer)");
+        assert_eq!(line(matched), "cl3 #3 10s (intern)");
         let mut always = default.clone();
         always.model_mode = roomia_core::statusline::ModelMode::Always;
         always
             .default_models
             .insert("claude3".into(), "deepseek-v4.1-flash-free".into());
-        assert_eq!(line(always), "cl3 #3 10s DeepSeek v4.1 Flash (viewer)");
+        assert_eq!(line(always), "cl3 #3 10s DeepSeek v4.1 Flash (intern)");
         Ok(())
     }
 

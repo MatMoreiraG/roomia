@@ -50,9 +50,9 @@ Each role also has a token budget per call. Tokens are counted as new input plus
 
 | Role | Warning at | Hard stop at | Time limit | Highest effort |
 | --- | --- | --- | --- | --- |
-| `viewer` | 120,000 | 360,000 | 15 min | medium |
-| `contributor` | 300,000 | 3,000,000 | 60 min | max |
-| `operator` | 300,000 | 3,000,000 | 60 min | max |
+| `intern` | 120,000 | 360,000 | 15 min | medium |
+| `junior` | 300,000 | 3,000,000 | 60 min | max |
+| `senior` | 300,000 | 3,000,000 | 60 min | max |
 
 A job that hits the hard stop is stopped and its work is saved, and the leader decides whether to continue it, hand it to another agent or leave it partial.
 The hard stop is enforced while a job runs only for agents whose CLIs report tokens live: Claude, Codex and OpenCode. For agy, Copilot, Cursor and Devin, the role's time limit is what bounds a job.
@@ -61,9 +61,9 @@ The hard stop is enforced while a job runs only for agents whose CLIs report tok
 
 The second question is whether a cheap model gets to run commands on your machine. Every agent roomia calls gets one of three roles, lowest first:
 
-- `viewer` reads the workspace and writes its own report under `deliverables/`. It edits nothing else and has no shell.
-- `contributor` can also edit files in its own disposable copy of the repository. It has no shell, so it runs no tests. The check gate and the merge queue run them.
-- `operator` is a contributor with a shell. It builds and tests inside its copy.
+- `intern` reads the workspace and writes its own report under `deliverables/`. It edits nothing else and has no shell.
+- `junior` can also edit files in its own disposable copy of the repository. It has no shell, so it runs no tests. The check gate and the merge queue run them.
+- `senior` is a junior with a shell. It builds and tests inside its copy.
 
 No called role commits, pushes or lands anything. roomia commits the job's diff, the merge queue tests it and lands it, and the leader reviews it.
 
@@ -71,14 +71,14 @@ Each agent has one setting, its highest role (`role` in `routing.toml`). The def
 
 | Agent | Highest role by default |
 | --- | --- |
-| Claude Code, Codex, agy | `operator` |
-| Cursor, Devin | `operator`, because their CLIs cannot turn the shell off in a headless call |
-| OpenCode, Copilot | `contributor` |
-| Local model | `viewer` |
+| Claude Code, Codex, agy | `senior` |
+| Cursor, Devin | `senior`, because their CLIs cannot turn the shell off in a headless call |
+| OpenCode, Copilot | `junior` |
+| Local model | `intern` |
 
 A call can ask for a role above the agent's highest one. That call waits for your approval in the app, the same dialog and the same 60 seconds as the quota ask level. roomia never quietly picks a lower role or another agent instead.
 
-`[roles] operator = false` in `room.toml` turns the operator role off for every agent in the room. It is on by default on Linux, where roomia has a real sandbox, and off elsewhere. Only you change it. The leader can't.
+`[roles] senior = false` in `room.toml` turns the senior role off for every agent in the room. It is on by default on Linux, where roomia has a real sandbox, and off elsewhere. Only you change it. The leader can't.
 
 The leader itself is not one of these roles. It keeps the permissions of the CLI you run it in, because you watch it live.
 
@@ -217,7 +217,7 @@ Limits are respected, not dodged. roomia drives the official CLIs with your own 
 
 You tell the leader: "the parser tests are flaky and the docs are out of date, fix both."
 
-The leader splits it. Codex takes the tests as an `operator`, because it has to run them. A free OpenCode model takes the docs as a `contributor`. Each one gets its own Git worktree, so they cannot step on each other. They work at the same time, and you can keep talking to the leader or check `roomia jobs`.
+The leader splits it. Codex takes the tests as a `senior`, because it has to run them. A free OpenCode model takes the docs as a `junior`. Each one gets its own Git worktree, so they cannot step on each other. They work at the same time, and you can keep talking to the leader or check `roomia jobs`.
 
 When a job ends, roomia commits its changes and queues the merge. The queue runs the project's tests and fast-forwards your branch only if they pass. The leader reads each result and tells you what happened, including what it did not trust.
 
@@ -243,7 +243,7 @@ For standalone work, use `--plan none --reason "standalone: investigate a separa
 ## What else it does
 
 - One leader, over MCP. `roomia mcp` serves tools with concurrent calls, so status and quota answer while a delegation runs. `roomia statusline` shows running jobs in Claude Code's status line.
-- Roles for called agents (`viewer`, `contributor`, `operator`), a folder trust prompt, protected paths and a bubblewrap sandbox. See "Safety" below.
+- Roles for called agents (`intern`, `junior`, `senior`), a folder trust prompt, protected paths and a bubblewrap sandbox. See "Safety" below.
 - Profiles. A profile is one file with every room setting except quota. `roomia init NAME` builds a room from it, and the room checks the profile before it starts. A profile can mark settings the leader may change, and each change is logged.
 - A background worker that feeds approved backlog tasks to the local model while your control command allows it.
 
@@ -326,23 +326,23 @@ Settings shows a small set of rows by default. To see every Settings key with it
 
 The leader and the user are not restricted. Everything below applies to agents roomia calls.
 
-Folder trust. `roomia init` asks whether to trust the workspace. Existing rooms start untrusted. Use `roomia trust PATH`, `roomia untrust PATH` or `roomia trust --list`. An untrusted folder gets safe defaults, and roomia ignores extra CLI args, a `role` in `routing.toml` above the agent's built-in one, wider sandbox settings and removed protections. It may turn `[roles] operator` off, never on. You can still approve a single call above an agent's role in the app. `roomia agents` and MCP `room_status` list what was ignored.
+Folder trust. `roomia init` asks whether to trust the workspace. Existing rooms start untrusted. Use `roomia trust PATH`, `roomia untrust PATH` or `roomia trust --list`. An untrusted folder gets safe defaults, and roomia ignores extra CLI args, a `role` in `routing.toml` above the agent's built-in one, wider sandbox settings and removed protections. It may turn `[roles] senior` off, never on. You can still approve a single call above an agent's role in the app. `roomia agents` and MCP `room_status` list what was ignored.
 
 Roles are separate from routing tiers:
 
 | Role | What it can do | Highest role by default for |
 | --- | --- | --- |
-| `operator` | Edit its own copy of the workspace and run a shell to build and test | Claude, Codex, agy, Cursor, Devin |
-| `contributor` | Edit its own copy of the workspace, including dependency files; no shell | OpenCode, Copilot |
-| `viewer` | Read the workspace and write its report under `deliverables/`; no shell, no room writes, no session continuation | local |
+| `senior` | Edit its own copy of the workspace and run a shell to build and test | Claude, Codex, agy, Cursor, Devin |
+| `junior` | Edit its own copy of the workspace, including dependency files; no shell | OpenCode, Copilot |
+| `intern` | Read the workspace and write its report under `deliverables/`; no shell, no room writes, no session continuation | local |
 
 No role commits, pushes or lands. Set an agent's highest role with `role` in `routing.toml`. A call above it needs your approval in the app. `[protect].paths` in `room.toml` lists globs no called agent may change; `.env*` is protected by default.
 
-Room files from before the rename still load. `intern`, `junior` and `senior` read as `viewer`, `contributor` and `operator`. The old `default_role`, `max_role` and `roles` keys give the highest role, and old `[roles.NAME]` tables are ignored and reported as obsolete. A junior used to have a shell. A contributor doesn't, since the check gate runs the tests now.
+Previous role spellings still load. The old `default_role`, `max_role` and `roles` keys give the highest role. Roomia reports the budgets and permissions in old `[roles.NAME]` tables as obsolete. If an old `[roles.senior]` table is present, the senior switch can be written as `enabled = false` within that table.
 
 What enforces this, and how strongly:
 
-- Prevention with bubblewrap. Headless calls need it by default. It mounts protected paths, the room and routing configs and the approvals state read-only. Git metadata is read-only for every called agent, since no role commits. A viewer gets a read-only workspace with a writable `deliverables/`. Paid CLIs keep their own permission system on top. Network stays on, because the models are remote.
+- Prevention with bubblewrap. Headless calls need it by default. It mounts protected paths, the room and routing configs and the approvals state read-only. Git metadata is read-only for every called agent, since no role commits. An intern gets a read-only workspace with a writable `deliverables/`. Paid CLIs keep their own permission system on top. Network stays on, because the models are remote.
 - Prevention with Git hooks. Calls set `core.hooksPath` so `pre-commit`, `pre-rebase` and `pre-push` check the role. `--no-verify` bypasses hooks, and these replace project hooks for the call.
 - Detection. roomia compares HEAD, refs and protected file hashes before and after each call. A violation fails the job and shows the Git commands to review before undoing. Nothing is reverted for you.
 

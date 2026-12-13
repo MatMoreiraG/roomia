@@ -1224,9 +1224,9 @@ fn review_summary_counts_one_call_per_note_and_the_budget() {
 
 #[test]
 fn the_default_reviewer_is_the_strongest_with_quota_left() {
-    let agent = |name: &str, senior: bool, weight: i64, quota_left: bool| ReviewAgent {
+    let agent = |name: &str, heavy: bool, weight: i64, quota_left: bool| ReviewAgent {
         agent: name.into(),
-        senior,
+        heavy,
         weight,
         quota_left,
         ..ReviewAgent::default()

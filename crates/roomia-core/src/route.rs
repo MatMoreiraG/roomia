@@ -27,7 +27,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # Routing tiers describe task difficulty: "light", "medium", and "heavy".
 # An agent table without tiers accepts all three.
 # Omitted settings use defaults.
-# role is the highest role a call gets without asking: viewer, contributor or operator.
+# role is the highest role a call gets without asking: intern, junior or senior.
 # A call that asks for more waits for the user's approval in the Roomia app.
 # Agents inherit calls settings from room.toml unless overridden here.
 # An omitted model or effort uses the account's call_defaults in settings.json, else the provider default.
@@ -39,7 +39,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # limits caps account usage at the start of a call. Omitted windows have no cap.
 
 [opencode]
-# role = "contributor"  # highest role a call gets without asking
+# role = "junior"  # highest role a call gets without asking
 # args = []
 # workspace = "exclusive"
 tiers = ["light"]
@@ -49,7 +49,7 @@ tiers = ["light"]
 # sandbox = "required"
 
 [copilot]
-# role = "contributor"  # highest role a call gets without asking
+# role = "junior"  # highest role a call gets without asking
 # args = []
 # workspace = "exclusive"
 tiers = ["light"]
@@ -65,7 +65,7 @@ tiers = ["light"]
 [cursor]
 # Cursor CLI (`agent`). Routing uses it only while `agent status` says it is logged in.
 # Quota comes from `agent usage` (read by `roomia quota`); until it is read, it is unknown.
-# role = "operator"  # needs operator: the CLI cannot turn its shell off
+# role = "senior"  # needs senior: the CLI cannot turn its shell off
 # args = []
 # workspace = "exclusive"
 tiers = ["light"]
@@ -76,7 +76,7 @@ tiers = ["light"]
 [devin]
 # Devin CLI (`devin`), headless calls only. Routing uses it only while `devin auth status` says it is logged in.
 # Quota comes from devin's `/usage` screen (read by `roomia quota`); until it is read, it is unknown.
-# role = "operator"  # needs operator: the CLI cannot turn its shell off
+# role = "senior"  # needs senior: the CLI cannot turn its shell off
 # args = []
 # workspace = "exclusive"
 tiers = ["light"]
@@ -86,7 +86,7 @@ tiers = ["light"]
 
 [local]
 # chairs = 1
-# role = "viewer"  # highest role a call gets without asking
+# role = "intern"  # highest role a call gets without asking
 # args = []
 # workspace = "exclusive"
 # backend = "llamacpp"
@@ -98,7 +98,7 @@ tiers = ["light"]
 
 [codex]
 # limits = { five_hour = 100, weekly = 100 }
-# role = "operator"  # highest role a call gets without asking
+# role = "senior"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -108,7 +108,7 @@ tiers = ["light", "medium", "heavy"]
 
 [agy]
 # limits = { weekly = 100 }
-# role = "operator"  # highest role a call gets without asking
+# role = "senior"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -118,7 +118,7 @@ tiers = ["light", "medium", "heavy"]
 
 [claude]
 # limits = { five_hour = 100, weekly = 100 }
-# role = "operator"  # highest role a call gets without asking
+# role = "senior"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -225,7 +225,6 @@ struct Strength {
     limits: BTreeMap<String, u8>,
     label: Option<String>,
     tiers: Vec<Tier>,
-    senior_workspace_default: bool,
     routes: Vec<String>,
     enabled: bool,
     weight: i64,
@@ -269,7 +268,6 @@ impl Default for Settings {
                         config_dir: None,
                         limits: BTreeMap::new(),
                         label: None,
-                        senior_workspace_default: tiers.contains(&Heavy),
                         tiers,
                         routes: Vec::new(),
                         enabled: true,
@@ -574,30 +572,26 @@ impl Settings {
         policy: &roles::Policy,
         role: &roles::Resolved,
     ) -> Access {
-        let operator = role.role == roles::Role::Operator;
-        let access = self
-            .0
-            .get(agent)
-            .and_then(|entry| entry.workspace)
-            .unwrap_or(if operator {
-                room.default_senior
-            } else {
-                room.default_junior
-            });
-        if !policy.trusted && !operator {
+        if !policy.trusted && role.role != roles::Role::Operator {
             Access::Exclusive
         } else {
-            access
+            self.workspace_access_for(agent, room, role.role)
         }
     }
 
+    /// The lock for an agent's configured role, before room trust and per-call approval.
     pub fn workspace_access(&self, agent: &str, room: &RoomPolicy) -> Access {
         let Some(strength) = self.0.get(agent) else {
             return room.default_junior;
         };
-        strength
-            .workspace
-            .unwrap_or(if strength.senior_workspace_default {
+        self.workspace_access_for(agent, room, strength.role.ceiling(&strength.adapter))
+    }
+
+    fn workspace_access_for(&self, agent: &str, room: &RoomPolicy, role: roles::Role) -> Access {
+        self.0
+            .get(agent)
+            .and_then(|entry| entry.workspace)
+            .unwrap_or(if role == roles::Role::Operator {
                 room.default_senior
             } else {
                 room.default_junior
@@ -724,10 +718,8 @@ impl Settings {
                 strength.enabled = field(&mut table, "enabled")?.unwrap_or(strength.enabled);
                 strength.weight = field(&mut table, "weight")?.unwrap_or(strength.weight);
                 if let Some(tiers) = field::<Vec<Tier>>(&mut table, "tiers")? {
-                    strength.senior_workspace_default = tiers.contains(&Tier::Heavy);
                     strength.tiers = tiers;
                 } else {
-                    // Keep the adapter's existing workspace default when the tier list is omitted.
                     strength.tiers = Tier::ALL.to_vec();
                 }
                 if let Some(routes) = field::<Vec<String>>(&mut table, "routes")
@@ -878,7 +870,10 @@ pub(crate) fn rebase_config_dirs(
         crate::room::replace_path_setting(item, &rebased)?;
         changed = true;
     }
-    let desired = changed.then(|| document.to_string());
+    let desired = changed.then(|| {
+        roles::canonicalize_routing(document.as_table_mut());
+        document.to_string()
+    });
     if before_move {
         Settings::parse_at(text, &location.recorded_room)?;
     } else {
@@ -949,6 +944,7 @@ fn edit_routing(
     let mut document = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
     let changed = edit(&mut document)?;
     if changed {
+        roles::canonicalize_routing(document.as_table_mut());
         let text = document.to_string();
         Settings::parse_at(&text, room.path())?;
         crate::room::atomic_write(&path, text.as_bytes())?;
@@ -1305,6 +1301,80 @@ mod tests {
     }
 
     #[test]
+    fn legacy_role_names_in_settings_load_as_canonical_roles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        fs::write(
+            room.path().join("routing.toml"),
+            "[intern-call]\nadapter = 'codex'\nrole = 'viewer'\n[junior-call]\nadapter = 'codex'\nrole = 'auto'\nmax_role = 'contributor'\n[senior-call]\nadapter = 'codex'\nroles = ['viewer', 'operator']\n",
+        )?;
+        fs::write(
+            room.path().join("room.toml"),
+            "[roles]\noperator = false\n[roles.senior]\nmax_time = '30m'\n[roles.contributor]\nmax_time = '20m'\n",
+        )?;
+
+        let policy = roles::Policy::load(&room)?;
+        let settings = Settings::load(room.path())?;
+        for (agent, name) in [
+            ("intern-call", "intern"),
+            ("junior-call", "junior"),
+            ("senior-call", "senior"),
+        ] {
+            assert_eq!(settings.agent_roles(agent, &policy)?.max_role, name);
+        }
+        assert!(!policy.senior);
+        assert_eq!(policy.obsolete, ["roles.junior", "roles.senior"]);
+
+        let seen = crate::profile::custom::Seen::read(room.path())?;
+        let change = crate::profile::custom::set_one(
+            room.path(),
+            "roles.operator",
+            toml::Value::Boolean(false),
+            &seen,
+            crate::profile::custom::BY_APP,
+        )?;
+        assert_eq!(change.setting, "roles.senior");
+        let rewritten = fs::read_to_string(room.path().join("room.toml"))?;
+        let rewritten: toml::Table = toml::from_str(&rewritten)?;
+        assert_eq!(
+            rewritten["roles"]["senior"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            rewritten["roles"]["senior"]["max_time"].as_str(),
+            Some("30m")
+        );
+        assert_eq!(
+            rewritten["roles"]["junior"]["max_time"].as_str(),
+            Some("20m")
+        );
+        assert!(rewritten["roles"].get("operator").is_none());
+        assert!(rewritten["roles"].get("contributor").is_none());
+        assert!(!roles::Policy::load(&room)?.senior);
+
+        let seen = crate::profile::custom::Seen::read(room.path())?;
+        crate::profile::custom::set_one(
+            room.path(),
+            "routing.intern-call.role",
+            toml::Value::String("viewer".into()),
+            &seen,
+            crate::profile::custom::BY_APP,
+        )?;
+        let rewritten = fs::read_to_string(room.path().join("routing.toml"))?;
+        let rewritten: toml::Table = toml::from_str(&rewritten)?;
+        assert_eq!(rewritten["intern-call"]["role"].as_str(), Some("intern"));
+        assert_eq!(
+            rewritten["junior-call"]["max_role"].as_str(),
+            Some("junior")
+        );
+        assert_eq!(
+            rewritten["senior-call"]["roles"],
+            toml::Value::Array(vec!["intern".into(), "senior".into()])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn workspace_role_defaults_and_agent_overrides() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("room.toml");
@@ -1316,8 +1386,14 @@ mod tests {
         let settings = Settings::parse(
             "[opencode]\nworkspace = 'exclusive'\n[codex]\ntiers = ['light']\n[cursor]",
         )?;
-        assert_eq!(settings.workspace_access("codex", &policy), Access::Shared);
-        assert_eq!(settings.workspace_access("cursor", &policy), Access::Shared);
+        assert_eq!(
+            settings.workspace_access("codex", &policy),
+            Access::Exclusive
+        );
+        assert_eq!(
+            settings.workspace_access("cursor", &policy),
+            Access::Exclusive
+        );
         assert_eq!(
             settings.workspace_access("claude", &policy),
             Access::Exclusive
@@ -1854,7 +1930,7 @@ effort = "max"
         let room = Room::init(dir.path())?;
         let policy = roles::Policy::load(&room)?;
         // The old locked list still loads: its highest role is the ceiling.
-        assert_eq!(settings.agent_roles("codex", &policy)?.max_role, "operator");
+        assert_eq!(settings.agent_roles("codex", &policy)?.max_role, "senior");
         Ok(())
     }
 

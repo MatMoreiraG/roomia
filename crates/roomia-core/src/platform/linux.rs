@@ -917,7 +917,7 @@ mod tests {
             &policy,
             "codex",
             "codex",
-            Some("operator"),
+            Some("senior"),
             false,
         )?;
         role.protection.use_worktree(&worktree);
@@ -1081,7 +1081,7 @@ mod tests {
             &policy,
             "codex",
             "codex",
-            Some("operator"),
+            Some("senior"),
             false,
         )?;
         let codex = Codex(Config::default());
@@ -1187,7 +1187,7 @@ mod tests {
             &policy,
             "codex",
             "codex",
-            Some("operator"),
+            Some("senior"),
             false,
         )?;
         role.protection.use_worktree(&worktree);
@@ -1210,14 +1210,14 @@ mod tests {
             )
         };
         let mounts = worktree.mounts();
-        // No called role commits since #98: an operator sees the checkout's Git data read-only,
+        // No called role commits since #98: a senior sees the checkout's Git data read-only,
         // and roomia commits the job's diff itself.
         assert!(!role.capabilities.can.contains(&Action::Commit));
-        let operator = sandboxed(&role)?;
-        let operator: Vec<_> = operator.get_args().collect();
+        let senior = sandboxed(&role)?;
+        let senior: Vec<_> = senior.get_args().collect();
         for dir in &mounts.writable_git {
             assert!(
-                !operator
+                !senior
                     .windows(3)
                     .any(|entry| entry[0] == "--bind" && entry[1] == dir.as_os_str()),
                 "{} is writable",
@@ -1625,7 +1625,7 @@ mod tests {
             &policy,
             "opencode",
             "opencode",
-            Some("viewer"),
+            Some("intern"),
             false,
         )?;
         let config = Config {
@@ -1649,7 +1649,7 @@ mod tests {
         ]);
         let cmd =
             crate::adapter::role_command(cmd, "opencode", &config, &room, &role, || Ok(vec![]))?;
-        spawn(cmd, Duration::from_secs(5), |_| Ok(()))?.ensure_success("viewer role mounts")?;
+        spawn(cmd, Duration::from_secs(5), |_| Ok(()))?.ensure_success("intern role mounts")?;
         assert_eq!(
             fs::read_to_string(root.join("deliverables/result"))?,
             "allowed"

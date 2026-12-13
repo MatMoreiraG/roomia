@@ -204,7 +204,7 @@ enum Action {
         /// Use a model missing from the provider cache. Room-configured model lists still apply.
         #[arg(long)]
         allow_unknown_model: bool,
-        /// Role for the call, within the agent's allowed roles.
+        /// Role for the call: intern, junior or senior.
         #[arg(long)]
         role: Option<String>,
         /// Effort level for the call (low, medium, high, xhigh or max).
@@ -1430,7 +1430,7 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
         "trusted": roles.trusted,
         "trust_notice": (!roles.trusted).then(|| trust::notice(room)),
         "ignored_settings": settings.ignored_settings(&policy, &roles),
-        "operator_enabled": roles.operator,
+        "senior_enabled": roles.senior,
         // [roles.NAME] tables from before #98: roles are fixed in code now.
         "obsolete_settings": roles.obsolete,
     }))

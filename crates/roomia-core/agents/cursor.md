@@ -1,4 +1,4 @@
-summary: Cursor CLI (`agent`) for junior coding calls; headless only; quota read from `agent usage`.
+summary: Cursor CLI (`agent`) for senior coding calls. Headless only. Quota comes from `agent usage`.
 # cursor
 - Fit: well-scoped edits and reviews when the other agents are busy or spent. Routing weight 1; with no quota reading it ranks last on a tie.
 - Runs headless in the call's workdir (the job's checkout for a writing job). Read-only calls run in roomia's sandbox with the workspace read-only.

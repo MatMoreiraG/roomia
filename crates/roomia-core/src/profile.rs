@@ -370,7 +370,7 @@ impl Profile {
     }
 
     fn parse_text(name: &str, source: Source, text: &str) -> Result<Self> {
-        let mut root: toml::Table = toml::from_str(text)?;
+        let mut root: toml::Table = toml::from_str(&canonical_text(text)?)?;
         let description = field::<String>(&mut root, "description")?;
         let agents = field::<Vec<String>>(&mut root, "agents")
             .context("agents must be an array of agent names")?;
@@ -461,13 +461,15 @@ impl Profile {
 
     /// Whether the profile marks `setting` as one the leader may change.
     pub fn leader_may_change(&self, setting: &str) -> bool {
+        let setting = roles::current_setting(setting);
         self.leader_may_change
             .iter()
-            .any(|marked| marked == setting)
+            .any(|marked| marked == setting.as_ref())
     }
 
     /// The value this profile sets for a dotted room setting (e.g. `"room.chairs"`), if set.
     pub fn room_value(&self, setting: &str) -> Option<&toml::Value> {
+        let setting = roles::current_setting(setting);
         let keys: Vec<&str> = setting.split('.').collect();
         leader::lookup(&self.room, &keys)
     }
@@ -609,6 +611,29 @@ impl Profile {
             routing,
         })
     }
+}
+
+fn canonical_text(text: &str) -> Result<String> {
+    let mut document = leader::RoomFile::Room.document(text)?;
+    if let Some(routing) = document
+        .get_mut("routing")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        roles::canonicalize_routing(routing);
+    }
+    if let Some(marks) = document
+        .get_mut(LEADER_MAY_CHANGE)
+        .and_then(toml_edit::Item::as_array_mut)
+    {
+        for mark in marks.iter_mut() {
+            if let Some(name) = mark.as_str()
+                && let std::borrow::Cow::Owned(name) = roles::current_setting(name)
+            {
+                roles::replace_toml_name(mark, &name);
+            }
+        }
+    }
+    Ok(document.to_string())
 }
 
 /// "Save as profile": writes the room's settings ([`custom::profile_text`]: `base`, the room's
@@ -885,7 +910,7 @@ chairs = 2
 [workspace]
 worktrees = false
 [roles]
-operator = false
+senior = false
 [routing.claude]
 weight = 5
 tiers = ["light", "medium", "heavy"]
@@ -903,7 +928,7 @@ weight = 3
         let policy = RoomPolicy::parse(&rendered.room)?;
         assert_eq!(policy.chairs, 2);
         assert_eq!(policy.worktrees, Some(false));
-        assert!(!roles::Policy::from_table(toml::from_str(&rendered.room)?, true)?.operator);
+        assert!(!roles::Policy::from_table(toml::from_str(&rendered.room)?, true)?.senior);
         assert_eq!(room_profile(&rendered.room)?.as_deref(), Some("test"));
         let settings = Settings::parse_at(&rendered.routing, dir.path())?;
         assert_eq!(settings.ranking("claude").map(|(_, _, w)| w), Some(5));
@@ -924,6 +949,29 @@ weight = 3
         assert!(routing["claude"].get("enabled").is_none());
         // The commented defaults stay in routing.toml for reference.
         assert!(rendered.routing.contains("# weight = 3"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_role_settings_in_profiles_render_with_current_names() -> Result<()> {
+        let profile = parse(concat!(
+            "leader_may_change = ['roles.operator.max_time']\n",
+            "[roles]\noperator = false\n",
+            "[roles.senior]\nmax_time = '30m'\n",
+            "[routing.codex]\nrole = 'operator'\n",
+        ))?;
+        assert!(profile.leader_may_change("roles.senior.max_time"));
+        assert_eq!(
+            profile
+                .room_value("roles.operator")
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        let rendered = profile.render(Path::new("/"), no_accounts)?;
+        assert!(!rendered.room.contains("operator"));
+        assert!(!rendered.routing.contains("operator"));
+        assert!(rendered.routing.contains("role = \"senior\""));
+        assert!(!roles::Policy::from_table(toml::from_str(&rendered.room)?, true)?.senior);
         Ok(())
     }
 
@@ -1019,7 +1067,7 @@ weekly_cap = 80
             ("[routing.nope]\nadapter = \"nope\"\n", "unknown adapter"),
             ("[sandbox]\nhome = \"open\"\n", "home"),
             ("[lessons]\nmax_lines = 0\n", "max_lines"),
-            ("[roles]\noperator = \"yes\"\n", "roles.operator"),
+            ("[roles]\nsenior = \"yes\"\n", "roles.senior"),
             ("agents = []\n", "at least one"),
             ("agents = [\"codex\", \"codex\"]\n", "twice"),
             (
@@ -1040,7 +1088,7 @@ weekly_cap = 80
                 "never offered",
             ),
             (
-                "leader_may_change = [\"roles.operator\"]\n[roles]\noperator = true\n",
+                "leader_may_change = [\"roles.senior\"]\n[roles]\nsenior = true\n",
                 "user's trust choices",
             ),
             (

@@ -109,18 +109,18 @@ fn small_cap_note(role: &str, cap: u64, long_task: bool) -> Option<String> {
     (cap <= SMALL_ROLE_TOKEN_CAP).then(|| {
         if long_task {
             format!(
-                "Long task (>1500 characters): role {role} passes its {cap} weighted-token warning threshold; a large review may not fit, use contributor or operator, or split it."
+                "Long task (>1500 characters): role {role} passes its {cap} weighted-token warning threshold; a large review may not fit, use junior or senior, or split it."
             )
         } else {
             format!(
-                "Role {role} passes its {cap} weighted-token warning threshold; a large review may not fit, use contributor or operator, or split it."
+                "Role {role} passes its {cap} weighted-token warning threshold; a large review may not fit, use junior or senior, or split it."
             )
         }
     })
 }
 
-/// A review only reads code and writes a report. A leader once sent one as senior (now
-/// operator), hit the approval gate, and relaunched it as intern (now viewer); point at the
+/// A review only reads code and writes a report. A leader once sent one as senior,
+/// hit the approval gate, and relaunched it as intern; point at the
 /// lighter role before that happens.
 fn review_role_note(
     settings: &Settings,
@@ -147,7 +147,7 @@ fn review_role_note(
 }
 
 /// Whether the adapter's CLI can run as `role`. Devin and Cursor cannot turn their shell off,
-/// so their contract refuses every role below operator; review work must not be pointed at a
+/// so their contract refuses every role below senior; review work must not be pointed at a
 /// lighter role the preflight would refuse.
 fn role_fits_contract(adapter: &str, role: &str) -> bool {
     let (Ok(agent), Ok(role)) = (
@@ -400,7 +400,10 @@ impl Attempt {
                     value["account"].as_str().map(str::to_owned)
                 },
                 config_dir: serde_json::from_value(value["config_dir"].clone())?,
-                role: value["role"].as_str().map(str::to_owned),
+                role: value["role"]
+                    .as_str()
+                    .map(roles::current_name)
+                    .map(str::to_owned),
                 model: value["model"].as_str().map(str::to_owned),
                 args: value
                     .get("args")
@@ -465,8 +468,8 @@ fn estimate_message(
     if minutes * 60.0 <= limit.as_secs_f64() {
         return None;
     }
-    // Operator and contributor use the standard hour, which is the hard timeout itself; only a
-    // role with a shorter wall time (viewer) clamps the call below it.
+    // Senior and junior use the standard hour, which is the hard timeout itself; only a
+    // role with a shorter wall time (intern) clamps the call below it.
     let standard = Duration::from_secs(3600);
     Some(
         match role.filter(|(_, wall)| limit >= *wall && *wall < standard) {
@@ -738,16 +741,20 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         let (model_warning, grant) = match prepare() {
             Ok((model_warning, grant)) => (model_warning, Some(grant)),
             Err(error) if index == 0 => {
-                let note = options.role.as_deref().and_then(|role| {
-                    review_role_note(
-                        &settings,
-                        &roles,
-                        instance.name(),
-                        role,
-                        task,
-                        options.kind.as_deref(),
-                    )
-                });
+                let note = options
+                    .role
+                    .as_deref()
+                    .map(roles::current_name)
+                    .and_then(|role| {
+                        review_role_note(
+                            &settings,
+                            &roles,
+                            instance.name(),
+                            role,
+                            task,
+                            options.kind.as_deref(),
+                        )
+                    });
                 let error = match note {
                     Some(note) => error.context(note),
                     None => error,
@@ -1722,44 +1729,40 @@ mod tests {
         assert!(is_review_work("Look over the diff", Some("review")));
         assert!(!is_review_work("Review the bug and fix it", None));
         assert!(!is_review_work("Add a flag to the CLI", None));
-        let allowed = || [("viewer", Deliverables), ("contributor", Workspace)].into_iter();
-        let note = lighter_role_note("operator", Workspace, allowed()).unwrap();
-        assert!(note.contains("role operator can edit"));
-        assert!(note.contains("call it as viewer"));
-        assert_eq!(lighter_role_note("viewer", Deliverables, allowed()), None);
+        let allowed = || [("intern", Deliverables), ("junior", Workspace)].into_iter();
+        let note = lighter_role_note("senior", Workspace, allowed()).unwrap();
+        assert!(note.contains("role senior can edit"));
+        assert!(note.contains("call it as intern"));
+        assert_eq!(lighter_role_note("intern", Deliverables, allowed()), None);
         assert_eq!(
-            lighter_role_note(
-                "operator",
-                Workspace,
-                [("contributor", Workspace)].into_iter()
-            ),
+            lighter_role_note("senior", Workspace, [("junior", Workspace)].into_iter()),
             None
         );
     }
 
     #[test]
     fn review_work_is_not_pointed_at_a_role_the_adapter_contract_refuses() {
-        // Devin cannot turn its shell off, so viewer and contributor are refused before a job.
-        assert!(!role_fits_contract("devin", "viewer"));
-        assert!(!role_fits_contract("devin", "contributor"));
-        assert!(role_fits_contract("devin", "operator"));
-        assert!(role_fits_contract("claude", "viewer"));
-        assert!(role_fits_contract("opencode", "viewer"));
+        // Devin cannot turn its shell off, so intern and junior are refused before a job.
+        assert!(!role_fits_contract("devin", "intern"));
+        assert!(!role_fits_contract("devin", "junior"));
+        assert!(role_fits_contract("devin", "senior"));
+        assert!(role_fits_contract("claude", "intern"));
+        assert!(role_fits_contract("opencode", "intern"));
     }
 
     #[test]
     fn an_estimate_past_the_role_wall_time_says_so() {
         let wall = Duration::from_secs(900);
-        let note = estimate_message(20.0, "opencode", wall, Some(("viewer", wall))).unwrap();
-        assert!(note.contains("viewer role's wall time of 15m"), "{note}");
+        let note = estimate_message(20.0, "opencode", wall, Some(("intern", wall))).unwrap();
+        assert!(note.contains("intern role's wall time of 15m"), "{note}");
         assert!(note.contains("20m"), "{note}");
         assert_eq!(
-            estimate_message(10.0, "opencode", wall, Some(("viewer", wall))),
+            estimate_message(10.0, "opencode", wall, Some(("intern", wall))),
             None
         );
         // A timeout the user set lower than the role's wall time keeps the plain wording.
         let low = Duration::from_secs(300);
-        let note = estimate_message(20.0, "claude", low, Some(("viewer", wall))).unwrap();
+        let note = estimate_message(20.0, "claude", low, Some(("intern", wall))).unwrap();
         assert!(note.contains("hard timeout of 300s"), "{note}");
     }
 
@@ -1863,54 +1866,47 @@ mod tests {
         use roomia_core::roles::EditScope::{Deliverables, ReadOnly, Workspace};
         let outside = "Review it and write to docs/review.md when done.";
         assert!(
-            outside_deliverables("viewer", Deliverables, outside)
+            outside_deliverables("intern", Deliverables, outside)
                 .unwrap()
                 .contains("docs/review.md")
         );
         assert!(
-            outside_deliverables("viewer", ReadOnly, outside)
+            outside_deliverables("intern", ReadOnly, outside)
                 .unwrap()
                 .contains("read-only")
         );
         assert!(
-            outside_deliverables(
-                "operator",
-                ReadOnly,
-                "Write to `.roomia/deliverables/a.md`."
-            )
-            .unwrap()
-            .contains("read-only")
+            outside_deliverables("senior", ReadOnly, "Write to `.roomia/deliverables/a.md`.")
+                .unwrap()
+                .contains("read-only")
         );
-        assert_eq!(
-            outside_deliverables("contributor", Workspace, outside),
-            None
-        );
+        assert_eq!(outside_deliverables("junior", Workspace, outside), None);
         assert_eq!(
             outside_deliverables(
-                "viewer",
+                "intern",
                 Deliverables,
                 "Write to `.roomia/deliverables/a.md`."
             ),
             None
         );
         assert_eq!(
-            outside_deliverables("viewer", Deliverables, "Read crates/a.rs."),
+            outside_deliverables("intern", Deliverables, "Read crates/a.rs."),
             None
         );
     }
 
     #[test]
     fn only_small_role_caps_are_announced_before_the_call() {
-        let note = small_cap_note("viewer", 120_000, false).unwrap();
-        assert!(note.contains("viewer") && note.contains("120000"));
+        let note = small_cap_note("intern", 120_000, false).unwrap();
+        assert!(note.contains("intern") && note.contains("120000"));
         assert_eq!(
-            small_cap_note("viewer", 120_000, true)
+            small_cap_note("intern", 120_000, true)
                 .unwrap()
                 .lines()
                 .count(),
             1
         );
-        assert_eq!(small_cap_note("operator", 3_000_000, false), None);
+        assert_eq!(small_cap_note("senior", 3_000_000, false), None);
     }
 
     #[test]
@@ -1938,7 +1934,7 @@ mod tests {
         assert_eq!(agent.effort, Some(Effort::Medium));
         let choices = Choices::load(&Instance::resolve(&room, &settings, "codex")?, &settings);
         let mut config = agent;
-        config.effort = Some(choices.effort("codex", None, "operator", Effort::Max, "max")?);
+        config.effort = Some(choices.effort("codex", None, "senior", Effort::Max, "max")?);
         let attempt = Attempt {
             account_dir: None,
             agent: Agent::Codex,

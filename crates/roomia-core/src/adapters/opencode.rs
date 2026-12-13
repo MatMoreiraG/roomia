@@ -904,7 +904,7 @@ custom/unknown
         use crate::roles::{Assignment, Policy};
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        for name in ["viewer", "contributor"] {
+        for name in ["intern", "junior"] {
             let role = Policy::load(&room)?.resolve(
                 &room,
                 "opencode",
@@ -942,15 +942,15 @@ custom/unknown
 
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        // Operator is above opencode's highest role: the user approved it for this call.
+        // Senior is above opencode's highest role: the user approved it for this call.
         let mut policy = Policy::load(&room)?;
-        policy.operator = true;
+        policy.senior = true;
         let mut role = policy.resolve(
             &room,
             "opencode",
             "opencode",
             &Assignment::default(),
-            Some("operator"),
+            Some("senior"),
             true,
         )?;
         role.capabilities.restrict_to_read_only();
@@ -973,7 +973,7 @@ custom/unknown
             "opencode",
             "opencode",
             &Assignment::default(),
-            Some("viewer"),
+            Some("intern"),
             false,
         )?;
         for permission in [
@@ -1092,16 +1092,14 @@ custom/unknown
     fn limit_error_states_the_limit_before_warnings() {
         let until = Utc::now() + chrono::Duration::hours(2);
         let error = anyhow::Error::from(FreeLimit::new(None, Some(until), false))
-            .context("contributor role token warning threshold exceeded: 511534 > 300000")
+            .context("junior role token warning threshold exceeded: 511534 > 300000")
             .context("opencode: no model list available");
         let error = limit_first(error);
         assert!(error.is::<FreeLimit>());
         let text = format!("{error:#}");
         let first = text.lines().next().unwrap();
         assert!(first.starts_with("OpenCode free usage limit reached (limited until "));
-        assert!(
-            text.contains("\nopencode: no model list available\ncontributor role token warning")
-        );
+        assert!(text.contains("\nopencode: no model list available\njunior role token warning"));
         let plain = anyhow::Error::msg("other failure").context("note");
         assert_eq!(format!("{:#}", limit_first(plain)), "note: other failure");
     }

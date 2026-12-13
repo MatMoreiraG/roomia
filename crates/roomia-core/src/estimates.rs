@@ -74,8 +74,7 @@ pub struct Limit {
     pub scale: Option<f64>,
 }
 
-/// One series per agent and role. A role recorded under its name from before #98 (`senior`)
-/// counts as the role it became (`operator`).
+/// One series per agent and role, regardless of the spelling in older records.
 pub fn key(agent: &str, role: Option<&str>) -> String {
     format!("{agent}/{}", role.map_or("-", crate::roles::current_name))
 }
@@ -137,10 +136,34 @@ impl Series {
 impl Estimates {
     /// A missing or corrupt file is ignored.
     pub fn load(room: &Path) -> Self {
-        fs::read(room.join(FILE))
+        let mut estimates: Self = fs::read(room.join(FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let aliases: Vec<_> = estimates
+            .0
+            .keys()
+            .filter_map(|entry| {
+                let (agent, role) = entry.rsplit_once('/')?;
+                let canonical = key(agent, Some(role));
+                (canonical != *entry).then(|| (entry.clone(), canonical))
+            })
+            .collect();
+        for (alias, canonical) in aliases {
+            let mut older = estimates.0.remove(&alias).expect("alias exists");
+            if let Some(newer) = estimates.0.remove(&canonical) {
+                for (old, new) in [
+                    (&mut older.median, newer.median),
+                    (&mut older.explicit, newer.explicit),
+                    (&mut older.scaled, newer.scaled),
+                ] {
+                    old.extend(new);
+                    old.drain(..old.len().saturating_sub(WINDOW));
+                }
+            }
+            estimates.0.insert(canonical, older);
+        }
+        estimates
     }
 
     /// Writes the series to estimates.json in the room, replacing any earlier file.
@@ -525,7 +548,7 @@ mod tests {
         ago: i64,
     ) -> serde_json::Value {
         serde_json::json!({
-            "id": id, "agent": agent, "role": "operator", "model": "m", "effort": effort,
+            "id": id, "agent": agent, "role": "senior", "model": "m", "effort": effort,
             "status": "done", "estimate": estimate, "timeout_seconds": 3600.0,
             "started": at(ago + seconds), "finished": at(ago), "error": null,
         })
@@ -560,7 +583,7 @@ mod tests {
         let found = history
             .limit(
                 "codex",
-                Some("operator"),
+                Some("senior"),
                 Some("m"),
                 Some("high"),
                 Some(10.0),
@@ -575,14 +598,14 @@ mod tests {
         // The overrun factor of a scaled limit comes from its own series only.
         let mut table = Estimates::default();
         for _ in 0..5 {
-            table.record_for("codex", Some("operator"), &found, 2.0);
+            table.record_for("codex", Some("senior"), &found, 2.0);
         }
-        table.record("codex", Some("operator"), true, 3.0);
-        let series = table.series("codex", Some("operator"));
+        table.record("codex", Some("senior"), true, 3.0);
+        let series = table.series("codex", Some("senior"));
         let again = history
             .limit(
                 "codex",
-                Some("operator"),
+                Some("senior"),
                 Some("m"),
                 Some("high"),
                 Some(10.0),
@@ -611,14 +634,7 @@ mod tests {
         let agent = (0.5 * 200f64.ln() + 0.5 * 400f64.ln()).exp();
         let expected = (0.4 * 150f64.ln() + 0.6 * agent.ln()).exp();
         let found = history
-            .limit(
-                "codex",
-                Some("operator"),
-                Some("m"),
-                Some("high"),
-                None,
-                None,
-            )
+            .limit("codex", Some("senior"), Some("m"), Some("high"), None, None)
             .unwrap();
         assert!(!found.explicit && found.scale.is_none());
         assert!((found.base_s - expected).abs() < 1e-6, "{}", found.base_s);
@@ -643,7 +659,7 @@ mod tests {
         let explicit = history
             .limit(
                 "codex",
-                Some("operator"),
+                Some("senior"),
                 Some("m"),
                 Some("high"),
                 Some(10.0),
@@ -653,19 +669,12 @@ mod tests {
         assert_eq!((explicit.base_s, explicit.scale), (600.0, None));
         // The agent's median in the role, else nothing (80% of the timeout downstream).
         let median = history
-            .limit(
-                "codex",
-                Some("operator"),
-                Some("m"),
-                Some("high"),
-                None,
-                None,
-            )
+            .limit("codex", Some("senior"), Some("m"), Some("high"), None, None)
             .unwrap();
         assert_eq!(median.base_s, 200.0);
         assert!(
             history
-                .limit("codex", Some("viewer"), None, None, None, None)
+                .limit("codex", Some("intern"), None, None, None, None)
                 .is_none()
         );
     }
@@ -716,16 +725,18 @@ mod tests {
         let room = tempfile::tempdir().unwrap();
         fs::write(
             room.path().join(FILE),
-            r#"{"codex/operator": {"median": [1.5], "explicit": [2.0]}, "claude/-": {}}"#,
+            r#"{"codex/operator": {"median": [1.5], "explicit": [2.0]}, "codex/senior": {"median": [1.8]}, "claude/-": {}}"#,
         )
         .unwrap();
         let table = Estimates::load(room.path());
-        let series = table.series("codex", Some("operator")).unwrap();
-        assert_eq!((series.median.len(), series.explicit.len()), (1, 1));
+        let series = table.series("codex", Some("senior")).unwrap();
+        assert_eq!(series.median, [1.5, 1.8]);
+        assert_eq!(series.explicit, [2.0]);
         assert!(series.scaled.is_empty());
         assert!(table.series("claude", None).is_some());
         table.save(room.path()).unwrap();
         let saved = fs::read_to_string(room.path().join(FILE)).unwrap();
         assert!(!saved.contains("scaled"), "{saved}");
+        assert!(!saved.contains("codex/operator"), "{saved}");
     }
 }

@@ -1412,7 +1412,7 @@ pub const ROUTING_FIELDS: &[Row] = &[
         "role",
         "Role",
         RowKind::Text,
-        "Set the agent’s highest role.",
+        "Set the agent’s highest role to intern, junior or senior.",
         "the adapter’s value",
     ),
     row(

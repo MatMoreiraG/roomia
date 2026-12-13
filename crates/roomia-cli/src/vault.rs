@@ -175,7 +175,7 @@ pub fn new_note(
         )
     };
     with_actor(room, |actor| {
-        // Direct filing has always treated the room operator as the leader.
+        // Direct filing has always treated the room owner as the leader.
         let actor = match actor {
             NoteActor::User => NoteActor::Leader("leader"),
             actor => actor,

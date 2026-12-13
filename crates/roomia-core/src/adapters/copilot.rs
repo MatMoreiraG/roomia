@@ -410,9 +410,9 @@ mod tests {
             ..Config::default()
         };
         let mut policy = crate::roles::Policy::load(&room)?;
-        policy.operator = true;
-        // Copilot's highest role is contributor, which has no shell.
-        let contributor = policy.resolve(
+        policy.senior = true;
+        // Copilot's highest role is junior, which has no shell.
+        let junior = policy.resolve(
             &room,
             "copilot",
             "copilot",
@@ -420,17 +420,17 @@ mod tests {
             None,
             false,
         )?;
-        assert_eq!(contributor.name, "contributor");
-        let cmd = headless_cmd(&config, &room, None, "prompt", &contributor);
+        assert_eq!(junior.name, "junior");
+        let cmd = headless_cmd(&config, &room, None, "prompt", &junior);
         let args: Vec<_> = cmd.get_args().collect();
         assert!(args.windows(2).any(|pair| pair == ["--deny-tool", "shell"]));
-        // Operator, approved by the user for this call, keeps it.
+        // Senior, approved by the user for this call, keeps it.
         let mut role = policy.resolve(
             &room,
             "copilot",
             "copilot",
             &Default::default(),
-            Some("operator"),
+            Some("senior"),
             true,
         )?;
         let cmd = headless_cmd(&config, &room, Some("session-1"), "prompt", &role);

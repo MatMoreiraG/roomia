@@ -3472,7 +3472,7 @@ impl WorkspaceState {
     }
 }
 
-/// Viewers can run alongside a writer. Take snapshots only when no writer holds the lock
+/// Interns can run alongside a writer. Take snapshots only when no writer holds the lock
 /// and compare them only if no writer acquired the lock between the two.
 pub(crate) struct ReadOnlyCall {
     location: WorkspaceState,

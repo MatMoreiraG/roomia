@@ -113,20 +113,20 @@ pub const ROOM_FIELDS: &[RoomField] = &[
     RoomField {
         key: "workspace.default_junior",
         section: "workspace",
-        label: "Viewer and contributor workspace lock",
+        label: "Intern and junior workspace lock",
         kind: FieldKind::Choice(&["exclusive", "shared"]),
         applies: Applies::Live,
         default: DefaultValue::Text("exclusive"),
-        help: "Workspace lock when worktrees are off, for viewer and contributor jobs.",
+        help: "Workspace lock when worktrees are off, for intern and junior jobs.",
     },
     RoomField {
         key: "workspace.default_senior",
         section: "workspace",
-        label: "Operator workspace lock",
+        label: "Senior workspace lock",
         kind: FieldKind::Choice(&["exclusive", "shared"]),
         applies: Applies::Live,
         default: DefaultValue::Text("shared"),
-        help: "Workspace lock when worktrees are off, for operator jobs.",
+        help: "Workspace lock when worktrees are off, for senior jobs.",
     },
     RoomField {
         key: "calls.mode",
@@ -525,24 +525,21 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Globs audited against edits by called agents.",
     },
     RoomField {
-        key: OPERATOR,
+        key: crate::roles::SENIOR_SWITCH,
         section: "roles",
-        label: "Operator role",
+        label: "Senior role",
         kind: FieldKind::Bool,
         applies: Applies::Live,
-        default: DefaultValue::Bool(crate::roles::OPERATOR_DEFAULT),
+        default: DefaultValue::Bool(crate::roles::SENIOR_DEFAULT),
         help: "Let called agents build and test with a shell. Off: a call that asks for it is \
                refused. On by default only on Linux, where the sandbox is real. Only you can \
                change it; the leader never can.",
     },
 ];
 
-/// The operator switch (#98). Its default depends on the platform, so a room that does not set
-/// it reads as the default, and only a value that differs from it is custom.
-pub const OPERATOR: &str = "roles.operator";
-
 /// Looks up one fixed room field by its dotted key.
 pub fn room_field(key: &str) -> Option<&'static RoomField> {
+    let key = crate::roles::current_setting(key);
     ROOM_FIELDS.iter().find(|field| field.key == key)
 }
 
@@ -592,6 +589,9 @@ fn flatten_room_table(table: &toml::Table) -> BTreeMap<String, toml::Value> {
     if let Some(legacy) = out.remove("workspace") {
         out.entry("workspace.path".to_owned()).or_insert(legacy);
     }
+    if let Some(switch) = out.remove("roles.senior.enabled") {
+        out.insert(crate::roles::SENIOR_SWITCH.into(), switch);
+    }
     out.retain(|key, _| key != "profile" && !key.starts_with("profile."));
     out
 }
@@ -637,7 +637,11 @@ pub fn for_room(
     account: impl Fn(&str) -> Result<Option<AccountDir>>,
 ) -> Result<Vec<RoomFieldValue>> {
     let text = read_file(room, RoomFile::Room)?;
-    let room_table: toml::Table = toml::from_str(&text).context("reading room.toml")?;
+    let document = RoomFile::Room
+        .document(&text)
+        .context("reading room.toml")?;
+    let room_table: toml::Table =
+        toml::from_str(&document.to_string()).context("reading room.toml")?;
     let mut actual = flatten_room_table(&room_table);
     let mut profile_values = profile
         .map(|profile| flatten_room_table(profile.room_table()))

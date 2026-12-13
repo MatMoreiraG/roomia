@@ -137,13 +137,13 @@ impl std::fmt::Display for QuotaRefused {
 
 impl std::error::Error for QuotaRefused {}
 
-/// The CLI has no headless switch to turn its shell tool off, so a role without a shell (viewer,
-/// contributor) is refused instead of being run with a shell it does not allow.
+/// The CLI has no headless switch to turn its shell tool off, so a role without a shell (intern,
+/// junior) is refused instead of being run with a shell it does not allow.
 fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
         "cursor: the {} role has no shell, and the Cursor CLI cannot turn its shell off in a \
-         headless call; only the operator role can run it",
+         headless call; only the senior role can run it",
         role.name
     );
     Ok(())
@@ -371,11 +371,11 @@ mod tests {
     use super::*;
     use crate::roles::{Assignment, Policy};
 
-    /// A cursor role as a call gets it, with the operator role switched on whatever the
+    /// A cursor role as a call gets it, with the senior role switched on whatever the
     /// platform's default.
     fn role(room: &Room, name: Option<&str>) -> Result<Resolved> {
         let mut policy = Policy::load(room)?;
-        policy.operator = true;
+        policy.senior = true;
         policy.resolve(
             room,
             "cursor",
@@ -402,7 +402,7 @@ mod tests {
             args: vec!["--fixture".into()],
             ..Config::default()
         };
-        let mut role = role(&room, Some("operator"))?;
+        let mut role = role(&room, Some("senior"))?;
         let cmd = headless_cmd(&config, &room, Some("chat-1"), "prompt", &role);
         let writing = args(&cmd);
         assert_eq!(
@@ -455,9 +455,9 @@ mod tests {
     fn roles_without_a_free_shell_are_refused() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        assert!(ensure_role(&role(&room, Some("operator"))?).is_ok());
-        assert_eq!(role(&room, None)?.name, "operator");
-        for name in ["viewer", "contributor"] {
+        assert!(ensure_role(&role(&room, Some("senior"))?).is_ok());
+        assert_eq!(role(&room, None)?.name, "senior");
+        for name in ["intern", "junior"] {
             let error = ensure_role(&role(&room, Some(name))?)
                 .unwrap_err()
                 .to_string();

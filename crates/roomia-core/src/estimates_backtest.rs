@@ -648,7 +648,7 @@ mod tests {
                 .to_rfc3339()
         };
         json!({
-            "id": id, "agent": agent, "role": "contributor", "model": "m", "effort": "medium",
+            "id": id, "agent": agent, "role": "junior", "model": "m", "effort": "medium",
             "task": "x".repeat(100), "estimate": 2.0, "status": status,
             "started": at(start), "finished": at(start + seconds), "error": null,
         })
