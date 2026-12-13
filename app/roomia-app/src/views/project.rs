@@ -17,7 +17,7 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, FocusHandle, Font, HighlightStyle, Hsla,
     IntoElement, ListHorizontalSizingBehavior, ObjectFit, ParentElement, Render, ScrollStrategy,
     SharedString, Styled, StyledImage, StyledText, Task, UniformListScrollHandle, Window, canvas,
-    div, img, point, prelude::*, px, uniform_list,
+    div, img, point, prelude::*, px, relative, uniform_list,
 };
 use roomia_core::{
     attribution::{Attributor, JobFactsCache, Origin},
@@ -28,7 +28,10 @@ use roomia_core::{
 };
 use roomia_term::element::{CellMetrics, terminal_font};
 
-use super::widgets::{Icon, button, hsla, icon};
+use super::{
+    project_preview::ProjectPreview,
+    widgets::{Icon, button, hsla, icon},
+};
 use crate::{
     state::{
         editor,
@@ -304,6 +307,7 @@ pub(super) struct ProjectView {
     project_editor: String,
     limits: Limits,
     code: Code,
+    pub(super) preview: ProjectPreview,
     /// The open text file's lines; `None` for the listing and for files without text.
     data: Option<FileData>,
     /// The real path of the open image.
@@ -337,6 +341,7 @@ impl ProjectView {
             project_editor: String::new(),
             limits: Limits::from_knobs(2, 20_000),
             code: Code::new(&theme, cx),
+            preview: ProjectPreview::default(),
             theme,
             data: None,
             image: None,
@@ -386,6 +391,7 @@ impl ProjectView {
             self.scroll = UniformListScrollHandle::new();
             self.watch = None;
             self.drop_file();
+            self.preview = ProjectPreview::default();
             self.loading = None;
             self.notice = None;
         }
@@ -474,6 +480,7 @@ impl ProjectView {
                             }
                         }
                         view.read = Some(read);
+                        view.select_preview(cx);
                         cx.notify();
                     }
                     view.every
@@ -485,14 +492,8 @@ impl ProjectView {
         })
     }
 
-    /// Height of a listing row: a step above the theme's row.
     fn list_row_height(&self) -> f32 {
-        self.theme.sizes.row_height + self.theme.sizes.small
-    }
-
-    /// Fixed width of the listing beside an open file; it does not grow with the window.
-    fn list_width(&self) -> f32 {
-        self.theme.sizes.sidebar_width + 3. * self.theme.sizes.gap
+        self.theme.sizes.project_row_height
     }
 
     fn remember_scroll(&mut self) {
@@ -533,8 +534,23 @@ impl ProjectView {
             self.listing.open_dir(dir, &read.index);
             self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
             self.drop_file();
+            self.select_preview(cx);
             cx.notify();
         }
+    }
+
+    fn select_preview(&mut self, cx: &mut Context<Self>) {
+        let ProjectSource::Workspace(root) = &self.source else {
+            return;
+        };
+        let path = self
+            .listing
+            .selected_child()
+            .filter(|child| {
+                !child.is_dir && self.listing.file().is_none() && matches!(self.read, Some(Ok(_)))
+            })
+            .map(|child| child.path.as_str());
+        self.preview.select(root, path, cx);
     }
 
     /// Frees what the open file held once the state no longer has it open.
@@ -580,6 +596,7 @@ impl ProjectView {
         self.remember_scroll();
         self.drop_file();
         self.listing.show_file(loaded.open);
+        self.preview = ProjectPreview::default();
         self.data = loaded.data;
         self.image = loaded.image;
         self.image_size = loaded.image_size;
@@ -774,7 +791,9 @@ impl ProjectView {
                         .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
                 }
                 if self.listing.file().is_none() {
+                    self.loading = None;
                     self.drop_file();
+                    self.select_preview(cx);
                 }
             }
             Action::LoadFile(path) => self.open_file(path, cx),
@@ -933,7 +952,7 @@ impl ProjectView {
                     .px(px(s.pad_small))
                     .gap(px(s.icon_gap))
                     .rounded(px(theme.radii.row))
-                    .text_size(px(s.text_label))
+                    .text_size(px(s.project_list_text))
                     .when(highlighted, |el| el.bg(hsla(c.raised)))
                     .child(icon(
                         glyph,
@@ -955,12 +974,25 @@ impl ProjectView {
                     .on_click({
                         let path = child.path.clone();
                         let is_dir = child.is_dir;
-                        cx.listener(move |view, _, window, cx| {
+                        cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
                             if is_dir {
                                 view.browse_dir(&path, window, cx);
                             } else {
                                 view.focus(window, cx);
-                                view.open_file(path.clone(), cx);
+                                if event.click_count() >= 2 {
+                                    view.open_file(path.clone(), cx);
+                                } else {
+                                    view.loading = None;
+                                    view.notice = None;
+                                    view.preview = ProjectPreview::default();
+                                    if view.listing.file().is_some() {
+                                        view.listing.close_file();
+                                        view.drop_file();
+                                    }
+                                    view.listing.select(ix);
+                                    view.select_preview(cx);
+                                    cx.notify();
+                                }
                             }
                         })
                     })
@@ -975,6 +1007,37 @@ impl ProjectView {
             .py(px(self.theme.sizes.pad_small))
             .text_color(hsla(self.theme.colors.faint))
             .child(text.into())
+    }
+
+    fn preview_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let path = self
+            .listing
+            .selected_child()
+            .filter(|child| !child.is_dir)?
+            .path
+            .clone();
+        let editor_path = path.clone();
+        let theme = &self.theme;
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(theme.sizes.pad_small))
+                .child(
+                    button(theme, "project-preview-open", "Open file", false).on_click(
+                        cx.listener(move |view, _, _, cx| view.open_file(path.clone(), cx)),
+                    ),
+                )
+                .child(
+                    button(theme, "project-preview-editor", "Open in editor", false).on_click(
+                        cx.listener(move |view, _, _, cx| {
+                            view.open_in_editor(&editor_path, 1, cx);
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
     }
 
     // ---- the file view ----
@@ -1565,14 +1628,21 @@ impl Render for ProjectView {
             .then(|| self.notice.clone())
             .flatten()
             .map(|notice| self.message(notice).text_color(hsla(c.warn)));
+        let preview_pane = (file_view.is_none() && index.is_some()).then(|| {
+            let actions = self.preview_actions(cx);
+            self.preview
+                .render(&theme, &self.code.font, self.code.cell, actions, cx)
+        });
         let list_pane = div()
             .min_h_0()
             .flex()
             .flex_col()
             .overflow_hidden()
             .map(|el| {
-                if file_view.is_some() {
-                    el.flex_none().w(px(self.list_width()))
+                if file_view.is_some() || preview_pane.is_some() {
+                    el.flex_none()
+                        .w(px(s.project_list_width))
+                        .max_w(relative(0.65))
                 } else {
                     el.flex_1().min_w_0()
                 }
@@ -1627,7 +1697,7 @@ impl Render for ProjectView {
                     .min_h_0()
                     .flex()
                     .child(list_pane)
-                    .children(file_pane),
+                    .children(file_pane.or(preview_pane)),
             )
             .children(frame)
     }

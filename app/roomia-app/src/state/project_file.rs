@@ -294,6 +294,63 @@ pub fn row_spans(line: &str, tokens: &[Token]) -> Row {
     Row { text, spans }
 }
 
+const PREVIEW_BYTES: usize = 200 * 1024;
+
+#[derive(Debug)]
+pub enum Preview {
+    Binary,
+    Text {
+        rows: Vec<String>,
+        max_cols: usize,
+        truncated: bool,
+    },
+}
+
+/// Reads at most the preview limit plus one byte, so an exact fit needs no warning.
+pub fn load_preview(root: &Path, relative: &str) -> Result<Preview, String> {
+    let path = open_external::resolve_in(root, relative)?;
+    let read_error = |error: std::io::Error| format!("Could not read {relative}: {error}");
+    let mut raw = Vec::new();
+    File::open(path)
+        .map_err(read_error)?
+        .take((PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(read_error)?;
+    let truncated = raw.len() > PREVIEW_BYTES;
+    raw.truncate(PREVIEW_BYTES);
+    let source = match std::str::from_utf8(&raw) {
+        Ok(source) => source,
+        // A multibyte character can straddle the byte limit.
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&raw[..error.valid_up_to()]).expect("validated UTF-8 prefix")
+        }
+        Err(_) => return Ok(Preview::Binary),
+    };
+    if source
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r' | '\u{c}'))
+    {
+        return Ok(Preview::Binary);
+    }
+
+    let mut rows = Vec::new();
+    for mut line in source.lines() {
+        // Keep very long lines cheap to shape while showing all bytes within the limit.
+        while let Some((at, _)) = line.char_indices().nth(MAX_LINE_CHARS) {
+            let (head, tail) = line.split_at(at);
+            rows.push(head.to_owned());
+            line = tail;
+        }
+        rows.push(line.to_owned());
+    }
+    let max_cols = rows.iter().map(|row| display_cols(row)).max().unwrap_or(0);
+    Ok(Preview::Text {
+        rows,
+        max_cols,
+        truncated,
+    })
+}
+
 /// Reads and classifies `relative` under `root`. `Err` is a sentence for the UI.
 pub fn load(root: &Path, relative: &str, limits: Limits) -> Result<Loaded, String> {
     let real = open_external::resolve_in(root, relative)?;
@@ -685,6 +742,56 @@ mod tests {
 
     fn limits() -> Limits {
         Limits::from_knobs(1, 1000)
+    }
+
+    #[test]
+    fn preview_shows_at_most_the_first_200_kb() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.txt");
+        let limit = 200 * 1024;
+        for extra in ["", "ignored"] {
+            let prefix = "a".repeat(limit);
+            fs::write(&path, format!("{prefix}{extra}")).unwrap();
+            let Preview::Text {
+                rows, truncated, ..
+            } = load_preview(dir.path(), "long.txt").unwrap()
+            else {
+                panic!("expected text");
+            };
+            assert_eq!(truncated, !extra.is_empty());
+            assert_eq!(rows.concat(), prefix);
+        }
+
+        let prefix = "a".repeat(limit - 1);
+        fs::write(&path, format!("{prefix}é")).unwrap();
+        let Preview::Text {
+            rows, truncated, ..
+        } = load_preview(dir.path(), "long.txt").unwrap()
+        else {
+            panic!("expected text at a split UTF-8 character");
+        };
+        assert!(truncated);
+        assert_eq!(rows.concat(), prefix);
+    }
+
+    #[test]
+    fn preview_uses_content_to_detect_binary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        for raw in [b"text\0\n".as_slice(), b"text\xff", b"text\x01"] {
+            fs::write(&path, raw).unwrap();
+            assert!(matches!(
+                load_preview(dir.path(), "file.txt"),
+                Ok(Preview::Binary)
+            ));
+        }
+
+        fs::write(&path, "plain text\r\n\twith cafés\n").unwrap();
+        assert!(matches!(
+            load_preview(dir.path(), "file.txt"),
+            Ok(Preview::Text { rows, truncated: false, .. })
+                if rows == ["plain text", "\twith cafés"]
+        ));
     }
 
     #[test]
