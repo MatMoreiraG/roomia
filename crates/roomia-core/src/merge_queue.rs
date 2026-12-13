@@ -1051,12 +1051,13 @@ fn previous_outcome(jobs: &Jobs, id: &str, state: &str) -> Value {
 fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
     step.phase("merging");
     let worktree = &step.pending.worktree;
-    worktree.ensure_no_untracked_files()?;
     let jobs = Jobs::new(step.room);
     let previous = previous_outcome(&jobs, &step.entry.id, step.entry.state.as_str());
     if let Some(landing) = step.outside(&previous) {
+        worktree.ensure_no_untracked_files(&[])?;
         return Ok(landing.outcome(&step.pending.head));
     }
+    let paths = jobs.declared_paths(&step.entry.id);
     let policy = RoomPolicy::load(step.room.path())?;
     if let Some(paths) = worktree.fixture_only_change()? {
         // A job that changed no source but left test fixtures behind would land them as its
@@ -1093,6 +1094,12 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         }
         let parent = project_head(step.room)?;
         let candidate = worktree.candidate(&parent)?;
+        let mut deliverables = if candidate == Candidate::UpToDate {
+            worktree.deliverable_paths(&paths)?
+        } else {
+            Vec::new()
+        };
+        worktree.ensure_no_untracked_files(&deliverables)?;
         if candidate == Candidate::UpToDate
             && let Some(landing) = step.outside(&previous)
         {
@@ -1146,19 +1153,16 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             }
             _ => match candidate.commit() {
                 None => {
-                    // Candidate::UpToDate: the room branch already holds the job's work.
-                    // Check if the agent actually did any work (non-empty reply or file changes).
+                    // A report can be the entire result of an up-to-date job.
                     let reply = jobs
                         .path(&step.entry.id, "md")
                         .ok()
                         .and_then(|p| fs::read_to_string(p).ok())
                         .unwrap_or_default();
-                    let reply_empty = reply.trim().is_empty();
-                    let no_changes = worktree
-                        .changed_paths(&step.pending.head)
-                        .unwrap_or_default()
-                        .is_empty();
-                    if reply_empty && no_changes {
+                    if reply.trim().is_empty()
+                        && deliverables.is_empty()
+                        && worktree.sealed_paths(&step.pending.head)?.is_empty()
+                    {
                         return Ok(MergeOutcome::new(
                             MergeState::Blocked,
                             "the agent returned an empty reply and changed nothing".to_owned(),
@@ -1248,7 +1252,7 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             outcome.retests = retests;
             outcome
         };
-        match worktree.land(step.room, &candidate) {
+        match worktree.land_with_deliverables(step.room, &candidate, &deliverables) {
             Ok(landed) => {
                 let (state, reason) = match &tested {
                     Tested::Nothing => (
@@ -1273,26 +1277,18 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                 };
                 step.log
                     .line(format!("landed {} -> {}", landed.from, landed.to));
-                if landed.from == landed.to {
-                    let mut passed = step.tested(state, reason.clone(), &tested, &policy);
-                    passed.tested = commit.clone();
-                    if let Some(landing) = step.outside(&passed.to_value()) {
-                        let mut outcome = landing.outcome(&step.pending.head);
-                        outcome.from = Some(landed.from);
-                        outcome.retests = retests;
-                        return Ok(outcome);
-                    }
-                }
                 let mut outcome = step.tested(state, reason, &tested, &policy);
                 outcome.tested = commit;
-                outcome.retests = retests;
-                outcome.from = Some(landed.from);
-                outcome.to = Some(landed.to);
-                // With no commit to land, the cleanup would delete the only copy of an ignored
-                // report. An error here blocks the job and keeps the checkout.
-                if matches!(tested, Tested::Nothing) {
-                    let paths = jobs.declared_paths(&step.entry.id);
-                    let kept = worktree.keep_deliverables(step.room, &paths)?;
+                if landed.from == landed.to {
+                    if let Some(landing) = step.outside(&outcome.to_value()) {
+                        outcome = landing.outcome(&step.pending.head);
+                    }
+                    if candidate.commit().is_some() {
+                        deliverables = worktree.deliverable_paths(&paths)?;
+                    }
+                    // Cleanup can delete the only copy of a report. Keep the checkout if
+                    // preservation fails.
+                    let kept = worktree.keep_deliverables(step.room, &deliverables)?;
                     if !kept.is_empty() {
                         let files: Vec<String> = kept
                             .iter()
@@ -1309,7 +1305,12 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         outcome.reason = outcome.reason.map(|reason| format!("{reason}; {note}"));
                     }
                 }
-                outcome.warning = worktree.cleanup();
+                outcome.retests = retests;
+                outcome.from = Some(landed.from);
+                if outcome.outside.is_none() {
+                    outcome.to = Some(landed.to);
+                    outcome.warning = worktree.cleanup_with_deliverables(&deliverables);
+                }
                 return Ok(outcome);
             }
             Err(LandError::HeadMoved(now)) if retests < policy.merge.max_retests => {
@@ -3395,6 +3396,40 @@ echo built > build-output
         let note = format!("deliverables/audit.md as {}", copy.display());
         assert!(outcome.reason.unwrap().contains(&note));
         assert!(job["changes"].as_str().unwrap().contains(&note), "{job}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_untracked_deliverable_without_a_reply_is_kept_when_up_to_date() -> Result<()> {
+        let mut fx = Fixture::new()?;
+        fx.room = Room::init_with_workspace(fx.project.join(".roomia"), Some(&fx.project))?;
+        let worktree = Worktree::create(&fx.room, "report")?;
+        let checkout = worktree.path.clone();
+        let file = "deliverables/review.md";
+        fs::create_dir(checkout.join("deliverables"))?;
+        fs::write(checkout.join(file), "review\n")?;
+        assert_eq!(
+            git(&checkout, &["ls-files", "--others", "--exclude-standard"])?,
+            file
+        );
+        let head = worktree.seal("report", &[])?;
+        assert_eq!(head, fx.base);
+
+        let outcome = fx.process("report", PendingMerge::new(worktree, head));
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(outcome.from, outcome.to);
+        assert_eq!(fx.head()?, fx.base);
+        assert!(outcome.tests.is_empty());
+        let copy = fx.room.path().join(file);
+        assert_eq!(fs::read_to_string(&copy)?, "review\n");
+        assert_eq!(
+            outcome.reason,
+            Some(format!(
+                "the room branch already holds the job's work; kept files the room branch does not hold: {file} as {}",
+                copy.display()
+            ))
+        );
+        assert!(!checkout.exists(), "{outcome:?}");
         Ok(())
     }
 
