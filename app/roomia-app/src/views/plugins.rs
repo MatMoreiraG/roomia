@@ -8,14 +8,15 @@ use std::{
 use anyhow::{Context as _, Result};
 use chrono::Utc;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, FocusHandle, FontWeight,
-    KeyDownEvent, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div, ease_in_out, prelude::*, px, size,
+    Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, Entity, FocusHandle,
+    FontWeight, KeyDownEvent, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div, ease_in_out, prelude::*, px, size,
 };
 use roomia_plugin::{install::Paths, manifest::Manifest};
 
 use super::{
     RoomiaApp, plugin_install,
+    plugin_log::ActivityPanel,
     widgets::{Fonts, Icon, button, hsla, icon, note, tip, toggle},
 };
 use crate::{
@@ -110,6 +111,7 @@ pub(super) struct PluginsWindow {
     fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     tab: Tab,
+    activity: Option<Entity<ActivityPanel>>,
     rows: Vec<PluginRow>,
     busy: bool,
     error: Option<String>,
@@ -130,6 +132,7 @@ impl PluginsWindow {
             fonts,
             applied_appearance: None,
             tab: Tab::Marketplace,
+            activity: None,
             rows: Vec::new(),
             busy: false,
             error: None,
@@ -145,6 +148,9 @@ impl PluginsWindow {
     }
 
     pub(super) fn sync_theme(&mut self, theme: Arc<Theme>, fonts: Fonts, cx: &mut Context<Self>) {
+        if let Some(activity) = &self.activity {
+            activity.update(cx, |activity, cx| activity.sync_theme(theme.clone(), cx));
+        }
         self.theme = theme;
         self.fonts = fonts;
         cx.notify();
@@ -368,7 +374,9 @@ impl PluginsWindow {
                     .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.tab == tab || matches!(this.import, Import::Installing) {
+                        if (this.tab == tab && this.activity.is_none())
+                            || matches!(this.import, Import::Installing)
+                        {
                             return;
                         }
                         if this.url_focus.is_focused(window) {
@@ -376,6 +384,7 @@ impl PluginsWindow {
                         }
                         this.import_moved_at = None;
                         this.tab = tab;
+                        this.activity = None;
                         if tab == Tab::Mine {
                             this.refresh(cx);
                         }
@@ -587,6 +596,7 @@ impl PluginsWindow {
                     })
                     .children(self.rows.iter().map(|row| {
                         let manifest = &row.manifest;
+                        let plugin = manifest.clone();
                         div()
                             .id(SharedString::from(manifest.id.clone()))
                             .flex()
@@ -599,9 +609,26 @@ impl PluginsWindow {
                             .bg(hsla(c.card_base))
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(s.text_title))
-                                    .child(manifest.name.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(s.pad_small))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(s.text_title))
+                                            .child(manifest.name.clone()),
+                                    )
+                                    .child(
+                                        button(theme, "plugin-activity", "Activity", false)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let theme = this.theme.clone();
+                                                this.activity = Some(cx.new(|cx| {
+                                                    ActivityPanel::new(&plugin, theme, cx)
+                                                }));
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                             .child(
                                 div()
@@ -728,7 +755,10 @@ impl Render for PluginsWindow {
                 .child(note(theme, "No verified index yet"))
                 .into_any_element(),
             Tab::Community => self.community(window, cx).into_any_element(),
-            Tab::Mine => self.my_plugins(cx).into_any_element(),
+            Tab::Mine => match &self.activity {
+                Some(activity) => activity.clone().into_any_element(),
+                None => self.my_plugins(cx).into_any_element(),
+            },
         };
         div()
             .relative()

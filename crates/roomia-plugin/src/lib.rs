@@ -1,3 +1,5 @@
+pub use roomia_plugin_log as activity_log;
+
 pub mod broker;
 pub mod cli;
 pub mod export;
