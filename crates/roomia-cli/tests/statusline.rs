@@ -147,6 +147,7 @@ fn app_statusline_still_updates_the_leaders_session() -> Result<()> {
             started: Utc::now(),
             resumed: None,
             fork: false,
+            room_id: None,
         },
     )?;
     let payload = serde_json::to_vec(&json!({

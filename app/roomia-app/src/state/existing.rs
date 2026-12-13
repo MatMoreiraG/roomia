@@ -231,6 +231,7 @@ mod tests {
             started: Utc::now(),
             resumed: None,
             fork: false,
+            room_id: None,
         }
     }
 

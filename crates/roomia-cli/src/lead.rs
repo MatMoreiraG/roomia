@@ -22,6 +22,7 @@ use anyhow::{Context, Result, bail, ensure};
 use roomia_core::{
     instances::LEADER_VAR,
     leaders, quota,
+    registry::RoomPaths,
     room::Room,
     statusline,
     vault::{LeaderNote, LeaderSections, Vault},
@@ -100,8 +101,16 @@ pub(crate) struct McpServer {
     pub env: Value,
 }
 
-/// The CLI for `lead` with its config directory and environment, before any arguments.
-fn base_command(lead: &Lead) -> Command {
+/// The CLI for `lead` with its config directory and environment, running in `cwd` (a folder
+/// from [`verified_cwd`]), before any arguments.
+pub(crate) fn base_command(lead: &Lead, cwd: &Path) -> Command {
+    let mut cmd = base(lead);
+    cmd.current_dir(cwd);
+    cmd
+}
+
+/// [`base_command`] without a folder: the CLI runs where roomia runs.
+fn base(lead: &Lead) -> Command {
     let service = lead.service.as_str();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
         .unwrap_or_else(|_| service.to_owned());
@@ -194,8 +203,58 @@ pub fn command(
     session: &SessionArgs,
     run: &str,
 ) -> Result<Command> {
+    configure(
+        base(lead),
+        lead,
+        room,
+        exe,
+        home,
+        extra,
+        channel.into(),
+        session,
+        run,
+    )
+}
+
+/// [`command`] running in `cwd`, the leader's verified folder ([`verified_cwd`]).
+#[allow(clippy::too_many_arguments)]
+pub fn command_in(
+    lead: &Lead,
+    room: &Path,
+    cwd: &Path,
+    exe: &Path,
+    home: &Path,
+    extra: &[String],
+    channel: impl Into<Channel>,
+    session: &SessionArgs,
+    run: &str,
+) -> Result<Command> {
+    configure(
+        base_command(lead, cwd),
+        lead,
+        room,
+        exe,
+        home,
+        extra,
+        channel.into(),
+        session,
+        run,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn configure(
+    mut cmd: Command,
+    lead: &Lead,
+    room: &Path,
+    exe: &Path,
+    home: &Path,
+    extra: &[String],
+    channel: Channel,
+    session: &SessionArgs,
+    run: &str,
+) -> Result<Command> {
     let service = lead.service.as_str();
-    let mut cmd = base_command(lead);
     cmd.args(&session.subcommand);
     let with_session: Vec<String> = session.args.iter().chain(extra).cloned().collect();
     let extra = with_session.as_slice();
@@ -208,7 +267,7 @@ pub fn command(
                 lead,
                 home,
                 extra,
-                channel.into(),
+                channel,
             );
             return Ok(cmd);
         }
@@ -240,6 +299,9 @@ pub fn run(
         eprintln!("{note}");
     }
     let exe = env::current_exe()?;
+    let ambient = env::current_dir().ok();
+    let cwd = verified_cwd(room, resume, ambient.as_deref())?;
+    let room_id = room.id().ok().flatten().map(|id| id.to_string());
     let wanted = !no_job_notifications
         && statusline::Config::load(Some(&home), room.path()).on_finish_channel;
     // Claude Code finds a channel only in a plugin or its own MCP config, so the plugin or the
@@ -247,7 +309,7 @@ pub fn run(
     // without notices.
     let channel = if lead.service == "claude" {
         providers::claude_code::job_channel::prepare(
-            &base_command(&lead),
+            &base_command(&lead, &cwd),
             &mcp_server(&lead, room.path(), &exe, None),
             wanted,
             &home,
@@ -270,9 +332,10 @@ pub fn run(
     } else {
         extra
     };
-    let mut cmd = command(
+    let mut cmd = command_in(
         &lead,
         room.path(),
+        &cwd,
         &exe,
         &home,
         extra,
@@ -294,27 +357,69 @@ pub fn run(
         "agy" => Some(providers::agy::lead::session_store(&home)),
         _ => None,
     };
-    let code = run_recorded(cmd, &lead, room.path(), &session, resume, store, &run)?;
+    let code = run_recorded(
+        cmd,
+        &lead,
+        room.path(),
+        room_id.as_deref(),
+        &cwd,
+        &session,
+        resume,
+        store,
+        &run,
+    )?;
     drop(context);
     std::process::exit(code)
+}
+
+/// The folder a leader of `room` starts in (`leaders::resolve_leader_cwd`): a resumed session's
+/// saved folder, moved with the room's verified workspace; else `ambient` (the shell's folder)
+/// when it exists; else the verified workspace root. A room whose configured workspace is not
+/// its verified binding is refused.
+pub fn verified_cwd(
+    room: &Room,
+    resume: Option<&Resume>,
+    ambient: Option<&Path>,
+) -> Result<PathBuf> {
+    let paths = RoomPaths::read();
+    let root = leaders::resolve_leader_cwd(room, None, Some(&paths))?;
+    let room_id = room.id().ok().flatten().map(|id| id.to_string());
+    if let Some(id) = resume.and_then(|resume| resume.session.as_deref())
+        && let Ok(dir) = leaders::directory()
+        && let Some(saved) =
+            leaders::sessions_for_located(&dir, room.path(), room_id.as_deref(), &paths)
+                .into_iter()
+                .find(|saved| saved.session.as_deref() == Some(id))
+    {
+        return leaders::resolve_leader_cwd(room, Some(&saved.workspace), Some(&paths))
+            .with_context(|| format!("cannot resume session {id} in its starting folder"));
+    }
+    Ok(ambient
+        .and_then(|ambient| leaders::resolve_leader_cwd(room, Some(ambient), Some(&paths)).ok())
+        .unwrap_or(root))
 }
 
 /// Start the leader's CLI as a child, record it for the room (`roomia_core::leaders`) while it
 /// runs, and remove the record when it exits. The CLI gets the terminal as before: it is in this
 /// process's group, so the terminal's Ctrl+C and Ctrl+\ reach it directly (this process ignores
 /// them), and a hangup or `SIGTERM` sent to this process is passed on to it. Returns the exit code
-/// to leave with.
+/// to leave with. `cwd` is the folder `cmd` runs in ([`verified_cwd`]); `room_id` is the room's
+/// identity, kept in the record so it still names the room after a move.
+#[allow(clippy::too_many_arguments)]
 fn run_recorded(
     mut cmd: Command,
     lead: &Lead,
     room: &Path,
+    room_id: Option<&str>,
+    cwd: &Path,
     session: &SessionArgs,
     resume: Option<&Resume>,
     session_store: Option<PathBuf>,
     run: &str,
 ) -> Result<i32> {
     let run = run.to_owned();
-    let workspace = env::current_dir().context("could not find the leader's starting folder")?;
+    let workspace = cwd.to_owned();
+    cmd.current_dir(&workspace);
     let dir = leaders::directory();
     if let Ok(dir) = &dir {
         leaders::sweep(dir);
@@ -348,6 +453,7 @@ fn run_recorded(
         started: chrono::Utc::now(),
         resumed: resume.and_then(|resume| resume.session.clone()),
         fork: resume.is_some_and(|resume| resume.fork),
+        room_id: room_id.map(str::to_owned),
     };
     // Written once the CLI shows the run id, so a reader can check it at once.
     leaders::wait_started(pid, birth, &run, Duration::from_secs(2));
@@ -383,7 +489,7 @@ fn run_recorded(
     if let Some(path) = path {
         let _ = fs::remove_file(path);
     }
-    write_skeleton(room, lead, &run, record.started);
+    write_skeleton(room, room_id, lead, &run, record.started);
     let status = status.with_context(|| format!("waiting for {}", lead.service))?;
     Ok(signals::exit_code(status))
 }
@@ -409,11 +515,16 @@ pub fn session_note(room: &Room, sections: LeaderSections) -> Result<String> {
     let run = env::var(leaders::RUN_VAR)
         .ok()
         .filter(|run| !run.trim().is_empty());
+    let room_id = room.id().ok().flatten().map(|id| id.to_string());
     let record = run.as_deref().and_then(|run| {
-        leaders::all_in(&leaders::directory().ok()?)
-            .into_iter()
-            .find(|found| found.record.room == room.path() && found.record.run == run)
-            .map(|found| found.record)
+        leaders::find_run_located(
+            &leaders::directory().ok()?,
+            room.path(),
+            room_id.as_deref(),
+            run,
+            &RoomPaths::read(),
+        )
+        .map(|found| found.record)
     });
     let leader = record
         .as_ref()
@@ -434,9 +545,20 @@ pub fn session_note(room: &Room, sections: LeaderSections) -> Result<String> {
 }
 
 /// On exit: a skeleton session note when the run left none (`Vault::leader_exit`). Only warns on
-/// failure, since the leader's CLI has already finished.
-fn write_skeleton(room: &Path, lead: &Lead, run: &str, started: chrono::DateTime<chrono::Utc>) {
-    let Ok(room) = Room::open(room) else {
+/// failure, since the leader's CLI has already finished. A room that moved while the leader ran is
+/// found by its id or its old path in the room registry.
+fn write_skeleton(
+    room: &Path,
+    room_id: Option<&str>,
+    lead: &Lead,
+    run: &str,
+    started: chrono::DateTime<chrono::Utc>,
+) {
+    let opened = Room::open(room).ok().or_else(|| {
+        let location = leaders::locate_room(room, room_id, &RoomPaths::read())?;
+        Room::open_located(&location).ok()
+    });
+    let Some(room) = opened else {
         return;
     };
     let vault = Vault::at(room.path(), &room.workspace());
@@ -573,6 +695,62 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn room_only_move_and_unverified_workspace_enforce_verified_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Room::init(dir.path().join("room")).unwrap();
+        let root = room.path().canonicalize().unwrap();
+        let inside = root.join("sub");
+        fs::create_dir(&inside).unwrap();
+        let outside = dir.path().join("elsewhere");
+        fs::create_dir(&outside).unwrap();
+
+        // The shell's folder when it exists, inside the workspace or not; else the room.
+        assert_eq!(verified_cwd(&room, None, Some(&inside)).unwrap(), inside);
+        let outside = outside.canonicalize().unwrap();
+        assert_eq!(verified_cwd(&room, None, Some(&outside)).unwrap(), outside);
+        let missing = dir.path().join("missing");
+        assert_eq!(verified_cwd(&room, None, Some(&missing)).unwrap(), root);
+        assert_eq!(verified_cwd(&room, None, None).unwrap(), root);
+
+        let lead = Lead {
+            name: "claude".into(),
+            service: "claude".into(),
+            dir: None,
+            env: Vec::new(),
+        };
+        assert_eq!(
+            base_command(&lead, &root).get_current_dir(),
+            Some(root.as_path())
+        );
+        let session = session_args("claude", None, &[]).unwrap();
+        let cmd = command_in(
+            &lead,
+            room.path(),
+            &inside,
+            Path::new("/opt/bin/roomia"),
+            dir.path(),
+            &[],
+            false,
+            &session,
+            "run",
+        )
+        .unwrap();
+        assert_eq!(cmd.get_current_dir(), Some(inside.as_path()));
+        let plain = command(
+            &lead,
+            room.path(),
+            Path::new("/opt/bin/roomia"),
+            dir.path(),
+            &[],
+            false,
+            &session,
+            "run",
+        )
+        .unwrap();
+        assert_eq!(plain.get_current_dir(), None);
     }
 
     #[test]
