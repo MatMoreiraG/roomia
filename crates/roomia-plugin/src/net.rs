@@ -67,7 +67,18 @@ impl Audit {
         }
     }
 
-    pub(crate) fn entry(&self, result: &Result<NetResponse>) -> Entry {
+    pub(crate) fn approval_summary(&self) -> String {
+        format!(
+            "method={} host={} request_bytes={}",
+            self.method, self.host, self.request_bytes
+        )
+    }
+
+    pub(crate) fn entry(
+        &self,
+        result: &Result<NetResponse>,
+        approval: Option<(Decision, String)>,
+    ) -> Entry {
         let (kind, decision, result) = match result {
             Ok(response) => (Kind::Call, Decision::Allowed, response.status.to_string()),
             Err(HostError::CapabilityLimit(reason)) => {
@@ -78,7 +89,12 @@ impl Audit {
             }
             Err(error) => (Kind::Refuse, Decision::Denied, error.to_string()),
         };
-        let mut summary = format!("method={} host={}", self.method, self.host);
+        let (decision, mut summary) = approval.unwrap_or_else(|| {
+            (
+                decision,
+                format!("method={} host={}", self.method, self.host),
+            )
+        });
         if let Some(host) = &self.redirect_host {
             summary.push_str(" redirect_host=");
             summary.push_str(host);

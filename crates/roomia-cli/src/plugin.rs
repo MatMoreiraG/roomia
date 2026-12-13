@@ -4,6 +4,7 @@ use std::{
     env,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,6 +12,7 @@ use chrono::Utc;
 use clap::Subcommand;
 use roomia_core::room::Room;
 use roomia_plugin::{
+    approval::Approver,
     broker, cli,
     grants::{self, By, Grants},
     install::Paths,
@@ -106,7 +108,8 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             let host = host_binary()?;
             let log_dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;
-            if env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {
+            let interactive = env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal();
+            if interactive {
                 broker::verified_component(&dir, &manifest)?;
                 run_consent(&manifest, &paths.grants())?;
             }
@@ -115,7 +118,11 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             } else {
                 None
             };
-            broker::run_in_room(&host, &dir, manifest, &paths, &log_dir, room)?;
+            let approver =
+                interactive.then(|| Arc::new(cli::TerminalApprover) as Arc<dyn Approver>);
+            broker::run_in_room_with_approver(
+                &host, &dir, manifest, &paths, &log_dir, room, approver,
+            )?;
         }
     }
     Ok(())

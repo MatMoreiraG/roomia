@@ -27,6 +27,7 @@ pub enum Decision {
     Denied,
     AskedYes,
     AskedNo,
+    AskedSession,
     Unavailable,
 }
 

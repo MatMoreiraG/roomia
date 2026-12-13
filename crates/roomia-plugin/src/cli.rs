@@ -11,6 +11,7 @@ use anyhow::{Result, ensure};
 use clap::Subcommand;
 
 use crate::{
+    approval::{Approver, Decision},
     broker, export,
     grants::{self, By},
     install::{self, Package, Paths},
@@ -109,6 +110,45 @@ fn require_person(role_set: bool, terminal: bool) -> Result<()> {
     Ok(())
 }
 
+/// Terminal prompts run under the broker's approval deadline.
+#[derive(Default)]
+pub struct TerminalApprover;
+
+impl Approver for TerminalApprover {
+    fn approve(&self, plugin_id: &str, permission: &str, summary: &str) -> Result<Decision> {
+        if env::var_os("ROOMIA_ROLE").is_some() || !io::stdin().is_terminal() {
+            return Ok(Decision::Deny);
+        }
+        terminal_approval(
+            &mut io::stdin().lock(),
+            &mut io::stdout(),
+            plugin_id,
+            permission,
+            summary,
+        )
+    }
+}
+
+fn terminal_approval(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    plugin_id: &str,
+    permission: &str,
+    summary: &str,
+) -> Result<Decision> {
+    let answer = ask_answer(
+        input,
+        output,
+        &format!("{plugin_id} requests {permission} ({summary})."),
+        "[1 Allow once / 2 Deny / 3 Allow for this session]",
+    )?;
+    Ok(match answer.as_str() {
+        "1" | "allow once" => Decision::AllowOnce,
+        "3" | "allow for this session" => Decision::AllowForSession,
+        _ => Decision::Deny,
+    })
+}
+
 fn consent(
     package: &Package,
     input: &mut impl BufRead,
@@ -162,6 +202,10 @@ fn consent(
             output,
             "Dangerous permissions (off by default, at your own risk)"
         )?;
+        writeln!(
+            output,
+            "Each dangerous call also needs approval at runtime."
+        )?;
         for permission in &manifest.permissions.dangerous {
             writeln!(
                 output,
@@ -201,14 +245,23 @@ fn scope_suffix(scope: &toml_edit::InlineTable) -> String {
 }
 
 fn ask(input: &mut impl BufRead, output: &mut impl Write, question: &str) -> Result<bool> {
-    write!(output, "{question} [y/N] ")?;
+    Ok(matches!(
+        ask_answer(input, output, question, "[y/N]")?.as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn ask_answer(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    question: &str,
+    choices: &str,
+) -> Result<String> {
+    write!(output, "{question} {choices} ")?;
     output.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    Ok(answer.trim().to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -238,6 +291,29 @@ mod tests {
         assert!(require_person(true, true).is_err());
         assert!(require_person(true, false).is_err());
         assert!(require_person(false, false).is_err());
+    }
+
+    #[test]
+    fn terminal_approval_requires_an_explicit_known_allow() -> Result<()> {
+        for (input, expected) in [
+            ("1\n", Decision::AllowOnce),
+            ("Allow once\n", Decision::AllowOnce),
+            ("3\n", Decision::AllowForSession),
+            ("2\n", Decision::Deny),
+            ("\n", Decision::Deny),
+            ("", Decision::Deny),
+            ("yes\n", Decision::Deny),
+        ] {
+            let mut output = Vec::new();
+            let summary = "method=POST host=example.test request_bytes=2048";
+            let decision =
+                terminal_approval(&mut input.as_bytes(), &mut output, "hello", "net", summary)?;
+            assert_eq!(decision, expected);
+            let shown = String::from_utf8(output)?;
+            assert!(shown.contains(&format!("hello requests net ({summary})")));
+            assert!(shown.contains("Allow once / 2 Deny / 3 Allow for this session"));
+        }
+        Ok(())
     }
 
     #[test]

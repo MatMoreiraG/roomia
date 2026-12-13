@@ -116,7 +116,7 @@ impl Package {
         let revision = manifest.build.as_ref().map(|build| build.rev.as_str());
         let commit = revision
             .map(str::to_ascii_lowercase)
-            .or(pin)
+            .or_else(|| pin.map(|pin| pin.commit))
             .or(local_commit)
             .context("no commit to pin; declare build.rev or install from a Git working tree")?;
         write_pin(stage.path(), &manifest, &commit)?;
@@ -325,7 +325,12 @@ fn valid_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub(crate) fn read_pin(dir: &Path, manifest: &Manifest) -> Result<Option<String>> {
+pub(crate) struct Pin {
+    commit: String,
+    pub(crate) verified: bool,
+}
+
+pub(crate) fn read_pin(dir: &Path, manifest: &Manifest) -> Result<Option<Pin>> {
     let path = dir.join(PIN);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -359,7 +364,10 @@ pub(crate) fn read_pin(dir: &Path, manifest: &Manifest) -> Result<Option<String>
                 .map(str::to_ascii_lowercase),
         "module SHA-256 does not match its pin"
     );
-    Ok(Some(commit.to_ascii_lowercase()))
+    Ok(Some(Pin {
+        commit: commit.to_ascii_lowercase(),
+        verified: pin.get("verified").and_then(|item| item.as_bool()) == Some(true),
+    }))
 }
 
 fn write_pin(dir: &Path, manifest: &Manifest, commit: &str) -> Result<()> {
@@ -368,6 +376,8 @@ fn write_pin(dir: &Path, manifest: &Manifest, commit: &str) -> Result<()> {
     if let Some(hash) = &manifest.module_sha256 {
         pin["module_sha256"] = toml_edit::value(hash.to_ascii_lowercase());
     }
+    // Every currently supported install source is unverified. Discard any package-supplied claim.
+    pin["verified"] = toml_edit::value(false);
     fs::write(dir.join(PIN), pin.to_string())?;
     Ok(())
 }
@@ -826,6 +836,14 @@ pub(crate) mod tests {
     #[test]
     fn folder_install_pins_grants_and_removal_keeps_user_data() -> Result<()> {
         let source = folder()?;
+        // Only Roomia's installed record can confer verification.
+        fs::write(
+            source.path().join(PIN),
+            format!(
+                "commit = \"{COMMIT}\"\nmodule_sha256 = \"{}\"\nverified = true\n",
+                sha256_hex(MODULE)
+            ),
+        )?;
         let temp = tempfile::tempdir()?;
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
         let package = Package::open(source.path().as_os_str())?;
@@ -839,7 +857,9 @@ pub(crate) mod tests {
         );
         assert!(!destination.join("developer-notes.txt").exists());
         let (_, manifest) = broker::installed(&paths.plugins, "hello")?;
-        assert_eq!(read_pin(&destination, &manifest)?.as_deref(), Some(COMMIT));
+        let pin = read_pin(&destination, &manifest)?.unwrap();
+        assert_eq!(pin.commit, COMMIT);
+        assert!(!pin.verified);
         let grants = Grants::read(&paths.grants())?;
         assert!(grants.is_granted(&manifest, "settings", Utc::now()));
         assert!(!grants.is_granted(&manifest, "net", Utc::now()));
@@ -849,6 +869,26 @@ pub(crate) mod tests {
         assert!(list(&paths)?.is_empty());
         assert!(settings.is_file());
         assert!(!Grants::read(&paths.grants())?.is_granted(&manifest, "settings", Utc::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_explicit_verified_pin_is_trusted() -> Result<()> {
+        let dir = folder()?;
+        let manifest = read_manifest(dir.path())?;
+        assert!(read_pin(dir.path(), &manifest)?.is_none());
+        let pin = format!(
+            "commit = \"{COMMIT}\"\nmodule_sha256 = \"{}\"\n",
+            sha256_hex(MODULE)
+        );
+        for (status, verified) in [
+            ("", false),
+            ("verified = 'true'\n", false),
+            ("verified = true\n", true),
+        ] {
+            fs::write(dir.path().join(PIN), format!("{pin}{status}"))?;
+            assert_eq!(read_pin(dir.path(), &manifest)?.unwrap().verified, verified);
+        }
         Ok(())
     }
 

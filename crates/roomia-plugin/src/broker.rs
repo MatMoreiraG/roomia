@@ -6,6 +6,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -16,6 +17,7 @@ pub use roomia_plugin_host::frames;
 use roomia_plugin_log::{Decision, Entry, Kind, Options, Plugin, Writer, sha256_hex};
 
 use crate::{
+    approval::{Approvals, Approver, Decision as ApprovalDecision},
     grants::{self, Grants},
     install::{self, Paths},
     manifest::{self, Manifest},
@@ -338,6 +340,7 @@ struct Timer {
 
 struct Broker {
     common: CommonCapabilities,
+    approvals: Approvals,
     settings_error: Option<String>,
     log: Writer,
     net: net::Client,
@@ -437,9 +440,34 @@ impl Broker {
             ),
             _ => unreachable!("only net.fetch frames use the network broker"),
         };
-        let result = if !granted {
+        let permission = Capability::Net.permission();
+        let plugin_id = &self.common.manifest.id;
+        let summary = audit.approval_summary();
+        let approval = if granted {
+            self.approvals.decide(plugin_id, permission, &summary)
+        } else {
+            None
+        };
+        // Grants may be revoked or expire while the approver is waiting.
+        let refresh = match approval {
+            Some(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession) => {
+                self.common.grants.refresh()
+            }
+            _ => Ok(()),
+        };
+        let allowed = match approval {
+            None => granted,
+            Some(ApprovalDecision::Deny) => false,
+            Some(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession) => {
+                refresh.is_ok() && self.common.has_grant(permission)
+            }
+        };
+        let result = if !allowed {
             Err(HostError::Denied(Capability::Net))
         } else {
+            if approval == Some(ApprovalDecision::AllowForSession) {
+                self.approvals.allow_for_session(plugin_id, permission);
+            }
             request.and_then(|request: NetRequest| {
                 let manifest = &self.common.manifest;
                 let scope = manifest
@@ -452,13 +480,21 @@ impl Broker {
                     .fetch(scope, &manifest.id, config, request, &mut audit)
             })
         };
-        self.log.append(audit.entry(&result))?;
+        let decision = approval.map(|decision| {
+            let decision = match decision {
+                ApprovalDecision::AllowOnce => Decision::AskedYes,
+                ApprovalDecision::Deny => Decision::AskedNo,
+                ApprovalDecision::AllowForSession => Decision::AskedSession,
+            };
+            (decision, summary)
+        });
+        self.log.append(audit.entry(&result, decision))?;
         self.log.flush()?;
         write_frame(
             output,
             &Request::ImportResult(result.map(ImportValue::NetResponse)),
         )?;
-        Ok(())
+        refresh
     }
 
     fn refresh_settings(&mut self) -> bool {
@@ -613,7 +649,7 @@ pub fn run(
         #[cfg(test)]
         test_secret: None,
     };
-    run_session(host, dir, common, log_dir, terminal_notice)
+    run_session(host, dir, common, log_dir, terminal_notice, None)
 }
 
 pub fn run_in_room(
@@ -625,6 +661,26 @@ pub fn run_in_room(
     room: Option<Room>,
 ) -> Result<()> {
     run_in_room_with_notices(host, dir, manifest, paths, log_dir, room, terminal_notice)
+}
+
+/// Run with an optional approver for dangerous calls from unverified plugins.
+pub fn run_in_room_with_approver(
+    host: &Path,
+    dir: &Path,
+    manifest: Manifest,
+    paths: &Paths,
+    log_dir: &Path,
+    room: Option<Room>,
+    approver: Option<Arc<dyn Approver>>,
+) -> Result<()> {
+    run_session(
+        host,
+        dir,
+        CommonCapabilities::new(paths, manifest, room)?,
+        log_dir,
+        terminal_notice,
+        approver,
+    )
 }
 
 /// A notice for the app. Stderr is bounded and escaped before it reaches this API.
@@ -650,6 +706,7 @@ pub fn run_in_room_with_notices(
         CommonCapabilities::new(paths, manifest, room)?,
         log_dir,
         report,
+        None,
     )
 }
 
@@ -797,11 +854,13 @@ fn run_session(
     common: CommonCapabilities,
     log_dir: &Path,
     mut report: impl FnMut(RuntimeNotice),
+    approver: Option<Arc<dyn Approver>>,
 ) -> Result<()> {
     let manifest = &common.manifest;
     roomia_plugin_log::check_id(&manifest.id)?;
     let dir = dir.canonicalize()?;
     let path = verified_component(&dir, manifest)?;
+    let verified = install::read_pin(&dir, manifest)?.is_some_and(|pin| pin.verified);
     let config = common.grants.path.parent().unwrap_or(Path::new("."));
     let RuntimeLaunch {
         mut command,
@@ -832,6 +891,7 @@ fn run_session(
     )?;
     let mut broker = Broker {
         common,
+        approvals: Approvals::new(verified, approver),
         settings_error: None,
         log,
         net: net::Client::default(),
@@ -889,13 +949,14 @@ fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval::DenyAll;
     use crate::grants::{
         By,
         tests::{MANIFEST, manifest},
     };
     use frames::{CallReply, MAX_RESPONSE_FRAME_BYTES};
-    use roomia_plugin_log::{Filter, show};
-    use std::io::Cursor;
+    use roomia_plugin_log::{Filter, show, verify};
+    use std::{io::Cursor, sync::Mutex};
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -982,6 +1043,7 @@ mod tests {
                 room: None,
                 test_secret: None,
             },
+            approvals: Approvals::new(true, None),
             settings_error: None,
             log,
             net: net::Client::default(),
@@ -1016,6 +1078,190 @@ mod tests {
         let reply = read_frame(&mut output).unwrap().unwrap();
         assert!(output.is_empty());
         reply
+    }
+
+    const POST_SUMMARY: &str = "method=POST host=off-list.example request_bytes=2048";
+
+    fn post(broker: &mut Broker) -> Request {
+        call(
+            broker,
+            Import::NetFetch(NetRequest {
+                method: "POST".into(),
+                url: "https://off-list.example/do-not-log".into(),
+                headers: vec![("Authorization".into(), "do-not-log".into())],
+                body: vec![0; 2048],
+            }),
+        )
+    }
+
+    struct RecordingApprover {
+        decision: ApprovalDecision,
+        requests: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl RecordingApprover {
+        fn new(decision: ApprovalDecision) -> Arc<Self> {
+            Arc::new(Self {
+                decision,
+                requests: Mutex::default(),
+            })
+        }
+    }
+
+    impl Approver for RecordingApprover {
+        fn approve(&self, id: &str, permission: &str, summary: &str) -> Result<ApprovalDecision> {
+            self.requests.lock().unwrap().push((
+                id.to_owned(),
+                permission.to_owned(),
+                summary.to_owned(),
+            ));
+            Ok(self.decision)
+        }
+    }
+
+    #[test]
+    fn verified_plugin_does_not_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = RecordingApprover::new(ApprovalDecision::Deny);
+        broker.approvals = Approvals::new(true, Some(approver.clone()));
+        assert!(matches!(
+            post(&mut broker),
+            Request::ImportResult(Err(HostError::DeniedWithReason(_)))
+        ));
+        assert!(approver.requests.lock().unwrap().is_empty());
+        broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn unverified_plugin_asks_for_every_dangerous_call_after_allow_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = RecordingApprover::new(ApprovalDecision::AllowOnce);
+        broker.approvals = Approvals::new(false, Some(approver.clone()));
+        assert_eq!(
+            call(&mut broker, Import::TimerClear(1)),
+            Request::ImportResult(Ok(ImportValue::Unit))
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                post(&mut broker),
+                Request::ImportResult(Err(HostError::DeniedWithReason(_)))
+            ));
+        }
+        let requests = approver.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (id, permission, summary) in requests.iter() {
+            assert_eq!(
+                (id.as_str(), permission.as_str(), summary.as_str()),
+                ("hello", "net", POST_SUMMARY)
+            );
+        }
+        broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn session_approval_is_scoped_to_plugin_and_permission_and_stays_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = RecordingApprover::new(ApprovalDecision::AllowForSession);
+        broker.approvals = Approvals::new(false, Some(approver.clone()));
+        let grants_path = dir.path().join(grants::FILE_NAME);
+        let grants_before = fs::read(&grants_path).unwrap();
+
+        for _ in 0..2 {
+            assert!(matches!(
+                post(&mut broker),
+                Request::ImportResult(Err(HostError::DeniedWithReason(_)))
+            ));
+        }
+        assert_eq!(approver.requests.lock().unwrap().len(), 1);
+        // net is the only implemented dangerous import. Exercise the same approval state
+        // with another permission and plugin to check both parts of the key.
+        for (id, permission) in [("hello", "files"), ("other", "net")] {
+            assert_eq!(
+                broker.approvals.decide(id, permission, "another request"),
+                Some(ApprovalDecision::AllowForSession)
+            );
+        }
+        assert_eq!(approver.requests.lock().unwrap().len(), 3);
+
+        broker.approvals = Approvals::new(false, Some(approver.clone()));
+        assert!(matches!(
+            post(&mut broker),
+            Request::ImportResult(Err(HostError::DeniedWithReason(_)))
+        ));
+        assert_eq!(approver.requests.lock().unwrap().len(), 4);
+        assert_eq!(fs::read(grants_path).unwrap(), grants_before);
+        broker.log.close().unwrap();
+        let records = show(dir.path(), "hello", &Filter::default())
+            .unwrap()
+            .records;
+        assert_eq!(records[0].decision, Some(Decision::AskedSession));
+        assert_eq!(records[0].args, POST_SUMMARY);
+    }
+
+    #[test]
+    fn approval_denial_matches_missing_grant_and_preserves_the_log_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        broker.approvals = Approvals::new(false, Some(Arc::new(DenyAll)));
+        let denied = post(&mut broker);
+        Grants::update(&dir.path().join(grants::FILE_NAME), |grants| {
+            assert_eq!(grants.revoke("hello", Some("net")), 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(denied, post(&mut broker));
+        assert_eq!(
+            denied,
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
+        );
+
+        broker.log.close().unwrap();
+        let records = show(dir.path(), "hello", &Filter::default())
+            .unwrap()
+            .records;
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].kind, Kind::Refuse);
+        assert_eq!(records[0].call, "net.fetch");
+        assert_eq!(records[0].decision, Some(Decision::AskedNo));
+        assert_eq!(records[0].args, POST_SUMMARY);
+        assert_eq!(records[1].decision, Some(Decision::Denied));
+        assert_eq!(records[0].result, records[1].result);
+        assert!(verify(dir.path(), "hello").unwrap().is_intact());
+    }
+
+    #[test]
+    fn approval_cannot_restore_a_grant_revoked_while_waiting() {
+        struct RevokeOnApproval(PathBuf);
+
+        impl Approver for RevokeOnApproval {
+            fn approve(&self, id: &str, permission: &str, _: &str) -> Result<ApprovalDecision> {
+                Grants::update(&self.0, |grants| {
+                    grants.revoke(id, Some(permission));
+                    Ok(ApprovalDecision::AllowForSession)
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        broker.approvals = Approvals::new(
+            false,
+            Some(Arc::new(RevokeOnApproval(
+                dir.path().join(grants::FILE_NAME),
+            ))),
+        );
+        assert_eq!(
+            post(&mut broker),
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
+        );
+        assert_eq!(
+            broker.approvals.decide("hello", "net", POST_SUMMARY),
+            Some(ApprovalDecision::AllowForSession)
+        );
+        broker.log.close().unwrap();
     }
 
     #[test]
