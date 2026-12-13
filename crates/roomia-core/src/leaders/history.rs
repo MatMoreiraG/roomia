@@ -661,6 +661,65 @@ pub fn repair_history_located(
     Ok(moved)
 }
 
+/// Delete the room's saved leader sessions: every session under its current, original and
+/// recorded keys that belongs to it. Refused while a leader of the room runs. Returns how many
+/// were removed; another room's session under a shared key is kept.
+pub fn forget_history_located(
+    dir: &Path,
+    room: &crate::room::Room,
+    paths: &RoomPaths,
+) -> Result<usize> {
+    let path = room.path();
+    let room_id = room.id()?.map(|id| id.to_string());
+    let room_id = room_id.as_deref();
+    let blocking = super::blocking_for(dir, path, room_id, paths);
+    ensure!(
+        blocking.is_empty(),
+        "a leader of this room still runs (PID {})",
+        blocking
+            .iter()
+            .map(|leader| leader.pid.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut removed = 0;
+    for key in located_keys(path, room_id, paths) {
+        let history = history_at(dir, &key);
+        let history = match history.canonicalize() {
+            Ok(history) => history,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        crate::state::external(&history, room)?;
+        ensure!(
+            history == history_at(&dir.canonicalize()?, &key),
+            "leader history directory crosses a symbolic link"
+        );
+        for entry in fs::read_dir(&history)? {
+            let file = entry?.path();
+            let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if !file.extension().is_some_and(|ext| ext == "json") {
+                continue;
+            }
+            let _lock = lock_in(&history, stem)?;
+            let ours = read_json::<LastSession>(&file).is_some_and(|saved| {
+                saved.room == path
+                    || (room_id.is_some() && saved.room_id.as_deref() == room_id)
+                    || located(saved, paths).is_some_and(|saved| saved.room == path)
+            });
+            if !ours {
+                continue;
+            }
+            fs::remove_file(&file)
+                .with_context(|| format!("could not remove {}", file.display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

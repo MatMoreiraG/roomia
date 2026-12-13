@@ -46,6 +46,7 @@ use crate::{theme::Theme, watch::FileWatch};
 pub enum Page {
     General,
     Room,
+    Rooms,
     Appearance,
     Performance,
     Misc,
@@ -54,9 +55,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 7] = [
         Page::General,
         Page::Room,
+        Page::Rooms,
         Page::Appearance,
         Page::Performance,
         Page::Misc,
@@ -67,6 +69,7 @@ impl Page {
         match self {
             Page::General => "General",
             Page::Room => "Room",
+            Page::Rooms => "Rooms",
             Page::Appearance => "Appearance",
             Page::Performance => "Performance",
             Page::Misc => "Misc",
@@ -501,7 +504,7 @@ pub fn find_row(page: Page, key: &str) -> Option<Row> {
         Page::Appearance => APPEARANCE.iter().copied().find(|row| row.key == key),
         Page::Performance => PERFORMANCE.iter().copied().find(|row| row.key == key),
         Page::Room => fields::room_field(key).map(room_row),
-        Page::Misc | Page::About => None,
+        Page::Rooms | Page::Misc | Page::About => None,
     }
 }
 

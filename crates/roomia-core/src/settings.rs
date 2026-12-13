@@ -126,6 +126,22 @@ pub struct Startup {
 pub struct Sidebar {
     pub show_temporary: bool,
     pub show_missing: bool,
+    /// Rooms the app leaves out of its sidebar list, by room id (the room folder's path for a
+    /// room without one). The rooms themselves are not touched. See [`HIDDEN_ROOMS_KEY`].
+    pub hidden_rooms: Vec<String>,
+}
+
+/// The dotted key of [`Sidebar::hidden_rooms`]: a list of text, edited by the app's Hide and
+/// Show or by hand.
+pub const HIDDEN_ROOMS_KEY: &str = "sidebar.hidden_rooms";
+
+fn check_hidden_rooms(value: &Value) -> Result<(), String> {
+    match value.as_array() {
+        Some(ids) if ids.iter().all(Value::is_string) => Ok(()),
+        _ => Err(format!(
+            "{HIDDEN_ROOMS_KEY} must be a list of room ids ([\"...\"])"
+        )),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,7 +911,10 @@ fn valid_call_default(field: &str, value: &Value) -> bool {
 }
 
 fn is_known_key(key: &str) -> bool {
-    field(key).is_some() || float_field(key).is_some() || key == "statusline.default_models"
+    field(key).is_some()
+        || float_field(key).is_some()
+        || key == "statusline.default_models"
+        || key == HIDDEN_ROOMS_KEY
 }
 
 fn is_known_section(section: &str) -> bool {
@@ -1816,6 +1835,8 @@ impl SettingsFile {
             if !valid_call_default(field, &value) {
                 return Err(SaveError::Invalid(format!("{key} must be text")));
             }
+        } else if key == HIDDEN_ROOMS_KEY {
+            check_hidden_rooms(&value).map_err(SaveError::Invalid)?;
         } else {
             return Err(SaveError::Invalid(format!("no setting {key}")));
         }
@@ -1829,6 +1850,7 @@ impl SettingsFile {
         if field(key).is_none()
             && float_field(key).is_none()
             && parse_call_default_key(key).is_none()
+            && key != HIDDEN_ROOMS_KEY
         {
             return Err(SaveError::Invalid(format!("no setting {key}")));
         }
@@ -2029,6 +2051,9 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
                 return Err(format!("statusline.default_models.{agent} must be text"));
             }
         }
+    }
+    if let Some(hidden) = get(root, HIDDEN_ROOMS_KEY) {
+        check_hidden_rooms(hidden)?;
     }
     let settings: Settings =
         serde_json::from_value(Value::Object(root.clone())).map_err(|error| error.to_string())?;
@@ -2648,6 +2673,29 @@ report = false
         assert_eq!(file.settings().poll.room_ms, 1000);
         let back: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back, json!({"roomia_binary": "/x"}));
+    }
+
+    #[test]
+    fn hidden_rooms_are_a_list_of_ids_kept_beside_the_other_sidebar_keys() {
+        let (_dir, path) = file(r#"{"sidebar": {"show_missing": true}}"#);
+        let mut settings = SettingsFile::load(&path).unwrap();
+        assert!(settings.settings().sidebar.hidden_rooms.is_empty());
+        settings
+            .set(HIDDEN_ROOMS_KEY, json!(["id-a", "/w/b/.roomia"]))
+            .unwrap();
+        let again = SettingsFile::load(&path).unwrap();
+        assert_eq!(
+            again.settings().sidebar.hidden_rooms,
+            ["id-a", "/w/b/.roomia"]
+        );
+        assert!(again.settings().sidebar.show_missing);
+        assert!(again.unknown().is_empty());
+        assert!(settings.set(HIDDEN_ROOMS_KEY, json!("id-a")).is_err());
+        assert!(settings.set(HIDDEN_ROOMS_KEY, json!([1])).is_err());
+        settings.unset(HIDDEN_ROOMS_KEY).unwrap();
+        assert!(settings.settings().sidebar.hidden_rooms.is_empty());
+        let (_other, bad) = file(r#"{"sidebar": {"hidden_rooms": {"a": 1}}}"#);
+        assert!(SettingsFile::load(&bad).is_err());
     }
 
     #[test]
