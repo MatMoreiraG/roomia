@@ -22,6 +22,7 @@ pub mod languages;
 pub mod leader_switch;
 pub mod leaders;
 pub mod lessons;
+pub mod mailbox;
 pub mod merge_queue;
 pub mod models;
 pub mod names;
