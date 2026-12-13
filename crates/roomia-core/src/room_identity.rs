@@ -97,7 +97,7 @@ impl DirectoryId {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Binding {
-    version: u32,
+    pub(crate) version: u32,
     pub(crate) id: RoomId,
     pub(crate) room: PathBuf,
     pub(crate) workspace: PathBuf,
