@@ -594,13 +594,32 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   `[vault] garden_daily_tokens` (default 300,000; 0 turns gardening off). Left open: calls run
   one at a time, not in parallel up to the free chairs; nothing starts a batch by itself when 8
   notes of one folder are queued; refreshes send `git diff checked..HEAD` only when ≤300 lines.
-  `--count N` keeps the first N notes in plan order (`garden::take_notes`: whole batches, then
-  `Batch::only` of the next one under its own id). The app's Memory tab button "Refresh notes with
-  AI" (`NoteRefresh` in `state/memory.rs`) computes `GardenPlan` off the UI thread
-  (`Vault::garden_costs` measures each note's packet once, so `garden_summary(plan, N)` prices any
-  count without files), starts at `GardenPlan::fitting_count`, and Run spawns `roomia vault garden
-  --apply --count N`, reading `vault-garden.jsonl` each second for progress. Estimates leave out
-  retries and reviews.
+  `--count N` keeps the first N notes in `garden::order_notes` order (`garden::take_notes`; each
+  batch keeps its id, `Batch::only` when partly taken). The order, shared with reviews: group 1
+  (anchored source committed after the note's last write or review, or under `[vault]
+  critical_paths` by vault path or source folder) before group 2, oldest first inside a group
+  (later of the note's last vault commit and last review in `vault-reviews.jsonl`), ties stable
+  (`Vault::note_ages`: one `git log --name-only` in the vault and one in the project). The app's
+  Memory tab button "Refresh notes with AI" (`NoteRefresh` in `state/memory.rs`) computes
+  `GardenPlan` off the UI thread (`Vault::garden_costs` measures each note's packet once and
+  `GardenPlan::order` holds the order, so `garden_summary(plan, N)` prices any count without
+  files), starts at `GardenPlan::fitting_count`, and Run spawns `roomia vault garden --apply
+  --count N`, reading `vault-garden.jsonl` each second for progress. Estimates leave out retries
+  and reviews.
+- **Review of pending notes** (`roomia vault review [--apply] [--count N] [--agent A] [--model
+  M]`, `Vault::review_plan`). A gardened `written` note is pending when never reviewed or when
+  the note (vault commit) or its source changed after its last review (`garden::review_state`);
+  pending notes come in the same order. One read-only job per note on A (`auto` routes `kind =
+  "review"`; a model goes with a `model_reason`), filed by `Vault::garden_review` as before
+  (`verified_by` at 7+, requeued under 5), now with `tokens` on the `ReviewRecord`; the record is
+  written after the `verified_by` commit so a fresh review is not "changed". Review tokens of the
+  day count with the garden's against `garden_daily_tokens` for this command only (the garden's
+  own budget still reads `vault-garden.jsonl` alone). The Memory tab's "Review pending notes"
+  (`NoteReview`) shows the counts, the count stepper, a reviewer pick (`garden::review_agents`:
+  installed enabled agents, senior then weight, quota from disk only; the default is the first
+  with quota left), and a live estimate (packet chars / 4 + `REVIEW_OUTPUT_TOKENS` per note);
+  Run reads `vault-reviews.jsonl` each second. The sample review after a garden batch is
+  unchanged.
 - **Outbox** (`vault/outbox.rs`, T29). `Worktree::create` makes `<checkout>/.roomia-outbox/` and
   adds `/.roomia-outbox/` to the file `git rev-parse --git-path info/exclude` names (a worktree's
   `.git` is a file; the line lands in the job's private common Git dir). Right before both

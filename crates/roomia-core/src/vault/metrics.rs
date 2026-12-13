@@ -56,6 +56,22 @@ pub struct ReviewRecord {
     pub sentence: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<DateTime<FixedOffset>>,
+    /// Tokens the review call reported (or its estimate); 0 when not recorded.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tokens: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Every review in `<room>/vault-reviews.jsonl`, in file order; unreadable lines are skipped.
+pub fn reviews(room: &Path) -> Vec<ReviewRecord> {
+    fs::read_to_string(room.join(REVIEWS_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line.trim()).ok())
+        .collect()
 }
 
 /// Appends one review to `<room>/vault-reviews.jsonl`.

@@ -13,8 +13,9 @@ use roomia_core::{
     room::Room,
     vault::{
         NoteActor, RebuildReport, Vault,
-        garden::{self, GardenPlan, GardenRun},
+        garden::{self, GardenPlan, GardenRun, ReviewPlan},
         inventory,
+        metrics::{self, ReviewRecord},
         note::Note,
         stale::Staleness,
     },
@@ -530,6 +531,7 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
     )?;
     let batches = vault.garden_plan(&found, None).map_err(error)?;
     let costs = vault.garden_costs(&batches, &found).map_err(error)?;
+    let ages = vault.plan_ages(&batches);
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let settings = roomia_core::route::Settings::load(room.path()).map_err(error)?;
     Ok(GardenPlan {
@@ -537,7 +539,107 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
         spent: garden::spent_on(room.path(), &date),
         limit: vault.garden_daily_tokens(),
         agents: garden::gardeners(&settings),
+        order: garden::plan_order(&batches, &ages),
     })
+}
+
+/// The plan for the Memory tab's "Review pending notes" card: the notes never reviewed or
+/// changed since their last review, in the garden's order, each packet measured, today's
+/// spending and limit, and the agents the room can call (quotas read from disk). Calls no
+/// agent. Blocking: call it off the UI thread.
+pub fn review_plan(room_path: &Path) -> Result<ReviewPlan, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Err("No vault yet: run `roomia vault init`.".to_owned());
+    }
+    let error = |error: anyhow::Error| format!("{error:#}");
+    let mut plan = vault.review_plan().map_err(error)?;
+    plan.agents = garden::review_agents(&room).map_err(error)?;
+    Ok(plan)
+}
+
+/// Lines in the room's `vault-reviews.jsonl` now, so a review run reads only what it appends.
+pub fn review_log_len(room_path: &Path) -> usize {
+    metrics::reviews(room_path).len()
+}
+
+/// The reviews appended after the first `start`.
+pub fn reviews_since(room_path: &Path, start: usize) -> Vec<ReviewRecord> {
+    metrics::reviews(room_path)
+        .into_iter()
+        .skip(start)
+        .collect()
+}
+
+fn review_command(
+    binary: &Path,
+    room: &Path,
+    run: &super::memory::ReviewRun,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["vault", "review", "--apply", "--count"])
+        .arg(run.count.to_string())
+        .args(["--agent", &run.agent]);
+    if let Some(model) = &run.model {
+        command.args(["--model", model]);
+    }
+    command.stdin(std::process::Stdio::null());
+    command
+}
+
+/// The counts on `Review done: X reviewed, Y failed, ...`, the last line of `roomia vault
+/// review --apply`.
+fn review_done(stdout: &str) -> Option<(usize, usize)> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("Review done: "))?;
+    let (reviewed, rest) = line.split_once(" reviewed, ")?;
+    let failed = rest.split_whitespace().next()?;
+    Some((reviewed.parse().ok()?, failed.parse().ok()?))
+}
+
+/// `roomia vault review --apply --count N --agent A [--model M]` for the review card's Run.
+/// Returns the notes reviewed and failed. Blocking for the whole run: call it off the UI thread.
+pub fn run_review(
+    binary: Result<PathBuf, String>,
+    room_path: &Path,
+    run: &super::memory::ReviewRun,
+    log_start: usize,
+) -> Result<(usize, usize), String> {
+    let binary = binary.map_err(|error| format!("No roomia binary: {error}"))?;
+    let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+    let stdout = run_cli(
+        review_command(&binary, room_path, run),
+        "roomia vault review",
+    )?;
+    Ok(review_done(&stdout).unwrap_or_else(|| {
+        let done = reviews_since(room_path, log_start).len();
+        (done, run.count.saturating_sub(done))
+    }))
+}
+
+/// Runs a roomia command to its end: its standard output, or the last error line.
+fn run_cli(mut command: std::process::Command, what: &str) -> Result<String, String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("could not run roomia: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let error = stderr
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("Error"))
+            .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
+            .map(|line| line.trim_start_matches("Error: ").to_owned())
+            .unwrap_or_else(|| format!("{what} failed"));
+        return Err(error);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Lines in the room's garden log now, so a refresh reads only the runs it appends.
@@ -584,21 +686,10 @@ pub fn run_garden(
 ) -> Result<(usize, usize), String> {
     let binary = binary.map_err(|error| format!("No roomia binary: {error}"))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
-    let output = garden_command(&binary, room_path, count)
-        .output()
-        .map_err(|error| format!("could not run roomia: {error}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let error = stderr
-            .lines()
-            .rev()
-            .find(|line| line.starts_with("Error"))
-            .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
-            .unwrap_or("roomia vault garden failed")
-            .trim_start_matches("Error: ");
-        return Err(error.to_owned());
-    }
+    let stdout = run_cli(
+        garden_command(&binary, room_path, count),
+        "roomia vault garden",
+    )?;
     Ok(garden_done(&stdout).unwrap_or_else(|| {
         super::memory::refresh_outcome(&garden_runs_since(room_path, log_start))
     }))
@@ -726,6 +817,52 @@ mod tests {
                 "1000"
             ]
         );
+    }
+
+    #[test]
+    fn review_command_runs_the_cli_review_for_count_agent_and_model() {
+        let run = crate::state::memory::ReviewRun {
+            count: 25,
+            agent: "claude2".into(),
+            model: Some("opus".into()),
+        };
+        let command = super::review_command(
+            std::path::Path::new("/opt/roomia"),
+            std::path::Path::new("/work/room"),
+            &run,
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--room",
+                "/work/room",
+                "vault",
+                "review",
+                "--apply",
+                "--count",
+                "25",
+                "--agent",
+                "claude2",
+                "--model",
+                "opus"
+            ]
+        );
+        let no_model = crate::state::memory::ReviewRun { model: None, ..run };
+        let command = super::review_command(
+            std::path::Path::new("/opt/roomia"),
+            std::path::Path::new("/work/room"),
+            &no_model,
+        );
+        assert!(!command.get_args().any(|arg| arg == "--model"));
+    }
+
+    #[test]
+    fn review_done_reads_the_last_line() {
+        let out = "Review: 9 pending (5 never reviewed, 4 changed since), 1 current; today 0 of 300000 tokens spent.\n\
+                   Review done: 7 reviewed, 2 failed, 5 verified, 1 queued again; today 9000 of 300000 tokens spent.\n";
+        assert_eq!(super::review_done(out), Some((7, 2)));
+        assert_eq!(super::review_done("nothing"), None);
     }
 
     #[test]

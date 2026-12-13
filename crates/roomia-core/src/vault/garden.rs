@@ -1229,6 +1229,213 @@ impl BatchCost {
         let len = self.head + notes_line(notes).len() + self.items[..notes].iter().sum::<usize>();
         estimate_from_len(len, notes)
     }
+
+    /// [`Self::estimate`] for the batch's notes at `picked` (indexes into `items`), the packet
+    /// [`Batch::only`] of those notes builds. 0 for none.
+    pub fn estimate_of(&self, picked: &[usize]) -> u64 {
+        let picked: Vec<usize> = picked
+            .iter()
+            .copied()
+            .filter(|&index| index < self.items.len())
+            .collect();
+        if picked.is_empty() {
+            return 0;
+        }
+        let len = self.head
+            + notes_line(picked.len()).len()
+            + picked.iter().map(|&index| self.items[index]).sum::<usize>();
+        estimate_from_len(len, picked.len())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Order (refresh and review take notes in it)
+// ---------------------------------------------------------------------------------------------
+
+/// Where a note stands in the order refresh ([`take_notes`]) and review
+/// ([`Vault::review_plan`]) take notes in; see [`order_notes`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoteAge {
+    /// The note's path inside the vault.
+    pub note: String,
+    /// Group 1: its anchored source changed after the note was last written or reviewed, or
+    /// the note is under `[vault] critical_paths`.
+    pub first: bool,
+    /// Unix seconds of the last write or the last review, whichever is later; 0 when neither
+    /// is known (the oldest).
+    pub touched: i64,
+}
+
+/// The age of `note`: `written` is the last commit of the note in the vault, `reviewed` its
+/// last review, `changed` the last commit of its `source` in the project (all Unix seconds).
+/// `critical` are `[vault] critical_paths`: a vault path prefix, or a folder of the source.
+pub fn note_age(
+    note: &str,
+    source: Option<&str>,
+    written: Option<i64>,
+    reviewed: Option<i64>,
+    changed: Option<i64>,
+    critical: &[String],
+) -> NoteAge {
+    let touched = written.max(reviewed).unwrap_or(0);
+    let critical = critical.iter().any(|path| {
+        let path = path.trim_end_matches('/');
+        !path.is_empty() && (under(note, path) || source.is_some_and(|source| under(source, path)))
+    });
+    NoteAge {
+        note: note.to_owned(),
+        first: critical || changed.is_some_and(|changed| changed > touched),
+        touched,
+    }
+}
+
+/// The order both refresh and review take notes in, as indexes into `ages`: group 1 (source
+/// changed since the last write or review, or critical) before group 2 (all others), the oldest
+/// first inside each group; notes of the same group and age keep their order in `ages`. A count
+/// N takes the first N of this list.
+pub fn order_notes(ages: &[NoteAge]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..ages.len()).collect();
+    // `sort_by_key` is stable: ties keep their order.
+    order.sort_by_key(|&index| (!ages[index].first, ages[index].touched));
+    order
+}
+
+/// The notes of `batches` in [`order_notes`] order as `(batch, item)` indexes. A note `ages`
+/// does not name counts as group 2, newest, so it comes last in plan order.
+pub fn plan_order(batches: &[Batch], ages: &[NoteAge]) -> Vec<(usize, usize)> {
+    let known: BTreeMap<&str, &NoteAge> = ages.iter().map(|age| (age.note.as_str(), age)).collect();
+    let mut places = Vec::new();
+    let mut aligned = Vec::new();
+    for (batch_index, batch) in batches.iter().enumerate() {
+        for (item_index, item) in batch.items.iter().enumerate() {
+            places.push((batch_index, item_index));
+            aligned.push(known.get(item.note.as_str()).map_or_else(
+                || NoteAge {
+                    note: item.note.clone(),
+                    first: false,
+                    touched: i64::MAX,
+                },
+                |age| (*age).clone(),
+            ));
+        }
+    }
+    order_notes(&aligned)
+        .into_iter()
+        .map(|index| places[index])
+        .collect()
+}
+
+/// The last commit time of each path in a `git log --format=%x01%ct --name-only` output (newest
+/// commit first, so a path's first sighting is its last change).
+fn parse_last_commits(log: &str) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    let mut at = None;
+    for line in log.lines() {
+        if let Some(time) = line.strip_prefix('\u{1}') {
+            at = time.trim().parse::<i64>().ok();
+        } else if let Some(at) = at
+            && !line.trim().is_empty()
+        {
+            out.entry(line.to_owned()).or_insert(at);
+        }
+    }
+    out
+}
+
+/// Source paths passed to `git log` as pathspecs; more and the whole history is read.
+const LOG_PATHSPECS: usize = 500;
+
+impl Vault {
+    /// The [`NoteAge`] of each `(vault path, source)` in `notes`, in the same order: one `git
+    /// log` in the vault, one in the project and `vault-reviews.jsonl`. Calls no agent.
+    pub fn note_ages(&self, notes: &[(String, Option<String>)]) -> Vec<NoteAge> {
+        let times = self.note_times(notes);
+        notes
+            .iter()
+            .map(|(note, source)| times.age(note, source.as_deref()))
+            .collect()
+    }
+
+    /// The commit and review times [`Vault::note_ages`] reads.
+    fn note_times(&self, notes: &[(String, Option<String>)]) -> NoteTimes {
+        let written =
+            output(
+                self.vault_git()
+                    .args(["log", "--relative", "--format=%x01%ct", "--name-only"]),
+            )
+            .map(|out| parse_last_commits(&String::from_utf8_lossy(&out)))
+            .unwrap_or_default();
+        let sources: BTreeSet<&str> = notes
+            .iter()
+            .filter_map(|(_, source)| source.as_deref())
+            .collect();
+        let mut project = project_git(&self.workspace);
+        project.args(["log", "--relative", "--format=%x01%ct", "--name-only"]);
+        if sources.len() <= LOG_PATHSPECS {
+            project.arg("--").args(&sources);
+        }
+        let changed = if sources.is_empty() {
+            BTreeMap::new()
+        } else {
+            output(&mut project)
+                .map(|out| parse_last_commits(&String::from_utf8_lossy(&out)))
+                .unwrap_or_default()
+        };
+        NoteTimes {
+            written,
+            changed,
+            reviewed: last_reviews(self.room_dir()),
+            critical: self.critical_paths(),
+        }
+    }
+
+    /// The ages of every note of `batches`, for [`take_notes`] and [`GardenPlan::order`].
+    pub fn plan_ages(&self, batches: &[Batch]) -> Vec<NoteAge> {
+        let notes: Vec<(String, Option<String>)> = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .map(|item| (item.note.clone(), item.source.clone()))
+            .collect();
+        self.note_ages(&notes)
+    }
+}
+
+/// Last commit of each vault note and project file, last review of each note, and `[vault]
+/// critical_paths`.
+struct NoteTimes {
+    written: BTreeMap<String, i64>,
+    changed: BTreeMap<String, i64>,
+    reviewed: BTreeMap<String, i64>,
+    critical: Vec<String>,
+}
+
+impl NoteTimes {
+    fn changed(&self, source: Option<&str>) -> Option<i64> {
+        self.changed.get(source?).copied()
+    }
+
+    fn age(&self, note: &str, source: Option<&str>) -> NoteAge {
+        note_age(
+            note,
+            source,
+            self.written.get(note).copied(),
+            self.reviewed.get(note).copied(),
+            self.changed(source),
+            &self.critical,
+        )
+    }
+}
+
+/// The time of each reviewed note's last review in `room` (Unix seconds; 0 for a line without
+/// time).
+fn last_reviews(room: &Path) -> BTreeMap<String, i64> {
+    let mut out: BTreeMap<String, i64> = BTreeMap::new();
+    for review in super::metrics::reviews(room) {
+        let at = review.at.map_or(0, |at| at.timestamp());
+        let slot = out.entry(review.note).or_insert(at);
+        *slot = (*slot).max(at);
+    }
+    out
 }
 
 /// Everything the refresh card needs, computed once off the UI thread; [`garden_summary`] then
@@ -1243,6 +1450,9 @@ pub struct GardenPlan {
     pub limit: u64,
     /// Enabled agents listing `routes = ["vault"]`.
     pub agents: Vec<String>,
+    /// The notes as `(batch, item)` in the order a count takes them ([`plan_order`]); empty is
+    /// plan order.
+    pub order: Vec<(usize, usize)>,
 }
 
 /// The plan for the first `count` notes, as [`garden_summary`] reports it.
@@ -1272,53 +1482,72 @@ impl GardenPlan {
         self.limit.saturating_sub(self.spent)
     }
 
+    /// The notes as `(batch, item)` in the order a count takes them: [`Self::order`] when it
+    /// names every note, plan order otherwise.
+    pub fn ordered(&self) -> Vec<(usize, usize)> {
+        if self.order.len() == self.notes() {
+            return self.order.clone();
+        }
+        self.costs
+            .iter()
+            .enumerate()
+            .flat_map(|(batch, cost)| (0..cost.items.len()).map(move |item| (batch, item)))
+            .collect()
+    }
+
     /// The largest count whose estimate fits today's budget left, never above [`Self::notes`].
     pub fn fitting_count(&self) -> usize {
         let left = self.left_today();
-        let mut count = 0;
-        let mut used = 0u64;
-        for cost in &self.costs {
-            let whole = cost.estimate(cost.items.len());
-            if used + whole <= left {
-                used += whole;
-                count += cost.items.len();
-                continue;
+        let order = self.ordered();
+        // Each note adds to the estimate, so the counts that fit are a prefix: search it.
+        let (mut low, mut high) = (0, order.len());
+        while low < high {
+            let middle = (low + high).div_ceil(2);
+            if order_tokens(&self.costs, &order[..middle]) <= left {
+                low = middle;
+            } else {
+                high = middle - 1;
             }
-            // The estimate grows with each note, so the first that does not fit ends it.
-            count += (1..cost.items.len())
-                .take_while(|&notes| used + cost.estimate(notes) <= left)
-                .count();
-            break;
         }
-        count
+        low
     }
 }
 
-/// The summary of refreshing the first `count` notes of `plan` in plan order: whole batches
-/// while they fit, then the first notes of the next one. Pure: reads and prints nothing.
-pub fn garden_summary(plan: &GardenPlan, count: usize) -> GardenSummary {
-    let mut summary = GardenSummary {
-        agents: plan.agents.clone(),
-        ..GardenSummary::default()
-    };
-    let mut wanted = count;
-    for cost in &plan.costs {
-        if wanted == 0 {
-            break;
-        }
-        let take = wanted.min(cost.items.len());
-        if take == 0 {
-            continue;
-        }
-        summary.notes += take;
-        summary.batches += 1;
-        summary.tokens += cost.estimate(take);
-        wanted -= take;
+/// Tokens of the calls the notes at `picked` make: one call per batch they fall in.
+fn order_tokens(costs: &[BatchCost], picked: &[(usize, usize)]) -> u64 {
+    picked_by_batch(picked)
+        .iter()
+        .filter_map(|(batch, items)| Some(costs.get(*batch)?.estimate_of(items)))
+        .sum()
+}
+
+/// `picked` grouped by batch, item indexes ascending.
+fn picked_by_batch(picked: &[(usize, usize)]) -> BTreeMap<usize, Vec<usize>> {
+    let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &(batch, item) in picked {
+        out.entry(batch).or_default().push(item);
     }
+    for items in out.values_mut() {
+        items.sort_unstable();
+    }
+    out
+}
+
+/// The summary of refreshing the first `count` notes of `plan` in [`GardenPlan::ordered`]
+/// order, one call per batch they fall in. Pure: reads and prints nothing.
+pub fn garden_summary(plan: &GardenPlan, count: usize) -> GardenSummary {
+    let order = plan.ordered();
+    let picked = &order[..count.min(order.len())];
+    let tokens = order_tokens(&plan.costs, picked);
     let left = plan.left_today();
-    summary.over_budget = summary.tokens > left;
-    summary.budget_left = left.saturating_sub(summary.tokens);
-    summary
+    GardenSummary {
+        notes: picked.len(),
+        batches: picked_by_batch(picked).len(),
+        tokens,
+        budget_left: left.saturating_sub(tokens),
+        over_budget: tokens > left,
+        agents: plan.agents.clone(),
+    }
 }
 
 /// The enabled agents listing `routes = ["vault"]` in the room's routing.toml, the ones a
@@ -1336,31 +1565,37 @@ pub fn gardeners(settings: &crate::route::Settings) -> Vec<String> {
         .collect()
 }
 
-/// The first `count` notes of `batches` in plan order: whole batches while they fit, then
-/// [`Batch::only`] of the next batch's first notes (keeping that batch's id), so exactly
-/// `count` notes are sent (fewer when the plan holds fewer).
-pub fn take_notes(batches: &[Batch], count: usize) -> Vec<Batch> {
-    let mut out = Vec::new();
-    let mut wanted = count;
-    for batch in batches {
-        if wanted == 0 {
-            break;
+/// The first `count` notes of `batches` in [`order_notes`] order (by `ages`; with no ages, plan
+/// order), so exactly `count` notes are sent (fewer when the plan holds fewer). Each batch keeps
+/// the taken notes in its own order and its id ([`Batch::only`] when part of it is taken); the
+/// batches come in the order of their first taken note.
+pub fn take_notes(batches: &[Batch], ages: &[NoteAge], count: usize) -> Vec<Batch> {
+    let order = plan_order(batches, ages);
+    let picked = &order[..count.min(order.len())];
+    let mut firsts: Vec<usize> = Vec::new();
+    for &(batch, _) in picked {
+        if !firsts.contains(&batch) {
+            firsts.push(batch);
         }
-        if batch.items.len() <= wanted {
-            wanted -= batch.items.len();
-            out.push(batch.clone());
-            continue;
-        }
-        let notes: Vec<String> = batch.items[..wanted]
-            .iter()
-            .map(|item| item.note.clone())
-            .collect();
-        let mut part = batch.only(&notes);
-        part.id = batch.id.clone();
-        out.push(part);
-        wanted = 0;
     }
-    out
+    let by_batch = picked_by_batch(picked);
+    firsts
+        .into_iter()
+        .map(|index| {
+            let batch = &batches[index];
+            let items = &by_batch[&index];
+            if items.len() == batch.items.len() {
+                return batch.clone();
+            }
+            let notes: Vec<String> = items
+                .iter()
+                .map(|&item| batch.items[item].note.clone())
+                .collect();
+            let mut part = batch.only(&notes);
+            part.id = batch.id.clone();
+            part
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2200,8 +2435,12 @@ impl Vault {
     pub fn review_packet(&self, note: &str) -> Result<String> {
         let text = fs::read_to_string(self.root.join(note))
             .with_context(|| format!("could not read {note}"))?;
-        Ok(format!("{REVIEW_RULES}\n\n=== {note} ===\n{text}\n"))
+        Ok(review_packet_text(note, &text))
     }
+}
+
+fn review_packet_text(note: &str, text: &str) -> String {
+    format!("{REVIEW_RULES}\n\n=== {note} ===\n{text}\n")
 }
 
 /// A parsed review reply.
@@ -2279,6 +2518,8 @@ pub struct ReviewAuthor<'a> {
     pub author: &'a str,
     pub model: &'a str,
     pub job: Option<&'a str>,
+    /// Tokens the review call spent, logged with the score; 0 when unknown.
+    pub tokens: u64,
 }
 
 /// What [`Vault::garden_review`] did.
@@ -2308,17 +2549,6 @@ impl Vault {
         let _lock = self.lock()?;
         let file = self.root.join(note);
         let old = fs::read_to_string(&file).with_context(|| format!("could not read {note}"))?;
-        super::metrics::record_review(
-            self.room_dir(),
-            &super::metrics::ReviewRecord {
-                note: note.to_owned(),
-                author: by.author.to_owned(),
-                model: by.model.to_owned(),
-                score: review.score,
-                sentence: review.sentence.clone(),
-                at: Some(Local::now().fixed_offset()),
-            },
-        )?;
         let verified = review.score >= REVIEW_VERIFIED;
         if verified {
             let text = verified_text(&old, by.reviewer);
@@ -2331,6 +2561,19 @@ impl Vault {
                 self.commit_paths_kind(by.reviewer, &message, &[note], Some("garden"))?;
             }
         }
+        // Logged after the `verified_by` commit, so the review is not older than the note.
+        super::metrics::record_review(
+            self.room_dir(),
+            &super::metrics::ReviewRecord {
+                note: note.to_owned(),
+                author: by.author.to_owned(),
+                model: by.model.to_owned(),
+                score: review.score,
+                sentence: review.sentence.clone(),
+                at: Some(Local::now().fixed_offset()),
+                tokens: by.tokens,
+            },
+        )?;
         let requeued = review.score < REVIEW_REQUEUE;
         if requeued {
             let at = Local::now().to_rfc3339();
@@ -2346,6 +2589,347 @@ impl Vault {
             verified,
             requeued,
         }))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of pending notes (the Memory tab's "Review pending notes" card, `roomia vault review`)
+// ---------------------------------------------------------------------------------------------
+
+/// What a reviewer writes per note (four score lines), for the estimate before a call.
+pub const REVIEW_OUTPUT_TOKENS: u64 = 150;
+/// The standalone reason of a pending-note review job.
+pub const PENDING_REVIEW_REASON_PREFIX: &str = "standalone: vault review of ";
+
+/// Tokens one review call is expected to cost: [`Vault::review_packet`] at about four
+/// characters per token, plus [`REVIEW_OUTPUT_TOKENS`].
+pub fn review_estimate(packet_len: usize) -> u64 {
+    (packet_len as u64).div_ceil(4) + REVIEW_OUTPUT_TOKENS
+}
+
+/// Where a written note stands with the reviewers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewState {
+    /// Reviewed, and neither the note nor its source changed since.
+    Current,
+    /// No review in `vault-reviews.jsonl`.
+    #[default]
+    Never,
+    /// The note or its anchored source changed after the last review.
+    Changed,
+}
+
+impl ReviewState {
+    /// Pending: never reviewed or changed since the last review.
+    pub fn pending(self) -> bool {
+        self != Self::Current
+    }
+}
+
+/// The state of a note last committed at `written`, last reviewed at `reviewed` (`None`: never),
+/// whose source last changed at `changed` (Unix seconds).
+pub fn review_state(
+    written: Option<i64>,
+    reviewed: Option<i64>,
+    changed: Option<i64>,
+) -> ReviewState {
+    match reviewed {
+        None => ReviewState::Never,
+        Some(at) if written.is_some_and(|written| written > at) => ReviewState::Changed,
+        Some(at) if changed.is_some_and(|changed| changed > at) => ReviewState::Changed,
+        Some(_) => ReviewState::Current,
+    }
+}
+
+/// One note waiting for a review.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingReview {
+    /// The note's path inside the vault.
+    pub note: String,
+    pub state: ReviewState,
+    /// The account that last wrote it (`authors`, else `writer`), for `vault-reviews.jsonl`.
+    pub author: String,
+    /// [`review_estimate`] of its packet.
+    pub tokens: u64,
+}
+
+/// An agent the room can call to review, for the card's reviewer pick.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewAgent {
+    pub agent: String,
+    /// `models` in routing.toml; empty when not listed.
+    pub models: Vec<String>,
+    /// The account's default model (`call_defaults`), when set.
+    pub model: Option<String>,
+    /// Lists the `senior` tier.
+    pub senior: bool,
+    /// `weight` in routing.toml.
+    pub weight: i64,
+    /// Routing would call it now (quota not spent, caps not reached).
+    pub quota_left: bool,
+}
+
+/// Sorts `agents` strongest first: senior before junior, then higher weight; equal agents keep
+/// their order.
+pub fn rank_reviewers(agents: &mut [ReviewAgent]) {
+    agents.sort_by(|a, b| b.senior.cmp(&a.senior).then(b.weight.cmp(&a.weight)));
+}
+
+/// The default reviewer of `agents` (ranked by [`rank_reviewers`]): the strongest with quota
+/// left.
+pub fn default_reviewer(agents: &[ReviewAgent]) -> Option<usize> {
+    agents.iter().position(|agent| agent.quota_left)
+}
+
+/// The enabled, installed agents of `room` as [`ReviewAgent`]s, strongest first. Quotas are
+/// read from disk only (no probe, no agent call); the local model is never counted as having
+/// quota left, since checking it starts its helper.
+pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
+    use crate::{instances, route, view::Mode};
+    let settings = route::Settings::load(room.path())?;
+    let workspace = room.workspace();
+    let mut installed: Vec<_> = instances::all(room, &settings)?
+        .into_iter()
+        .filter(|instance| instance.installed_in_mode(&workspace, Mode::ReadOnly))
+        .collect();
+    installed.sort_by_cached_key(instances::preference_rank);
+    let budgets = crate::quota::Budgets::load(Some(room.path()));
+    let quotas: Vec<crate::quota::Quota> = installed
+        .iter()
+        .map(|instance| {
+            let mut quota = instance.quota_in(room.path(), &settings, &budgets, Mode::ReadOnly);
+            quota.agent = instance.name().to_owned();
+            quota
+        })
+        .collect();
+    let call_defaults = crate::settings::SettingsFile::load_default()
+        .map(|file| file.settings().call_defaults.clone())
+        .unwrap_or_default();
+    let mut left: BTreeSet<String> = BTreeSet::new();
+    for tier in [route::Tier::Senior, route::Tier::Junior] {
+        if let Ok(decision) = route::route_with_defaults(
+            "review one vault note",
+            Some(tier),
+            None,
+            &quotas,
+            &settings,
+            &call_defaults,
+            chrono::Utc::now(),
+            || false,
+        ) {
+            left.extend(decision.ranked.into_iter().map(|candidate| candidate.agent));
+        }
+    }
+    let mut agents: Vec<ReviewAgent> = installed
+        .iter()
+        .filter_map(|instance| {
+            let name = instance.name();
+            let (tiers, enabled, weight) = settings.ranking(name)?;
+            enabled.then(|| ReviewAgent {
+                agent: name.to_owned(),
+                models: settings
+                    .models(name)
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default(),
+                model: settings
+                    .default_model(name, &call_defaults)
+                    .map(str::to_owned),
+                senior: tiers.contains(&route::Tier::Senior),
+                weight,
+                quota_left: left.contains(name),
+            })
+        })
+        .collect();
+    rank_reviewers(&mut agents);
+    Ok(agents)
+}
+
+/// Everything the review card needs, computed once off the UI thread; [`review_summary`] then
+/// answers for any count without reading a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewPlan {
+    /// Notes never reviewed or changed since their last review, in [`order_notes`] order.
+    pub pending: Vec<PendingReview>,
+    /// Written notes reviewed and unchanged since.
+    pub current: usize,
+    pub never: usize,
+    pub changed: usize,
+    /// Tokens the garden and the reviews spent today.
+    pub spent: u64,
+    /// `[vault] garden_daily_tokens`.
+    pub limit: u64,
+    /// Agents the room can call, strongest first ([`review_agents`]); the caller fills it.
+    pub agents: Vec<ReviewAgent>,
+}
+
+/// The review of the first `count` pending notes, as [`review_summary`] reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewSummary {
+    /// Notes that would be reviewed: `count`, capped at the pending notes.
+    pub notes: usize,
+    /// Calls: one per note.
+    pub batches: usize,
+    pub tokens: u64,
+    /// Today's budget left after these tokens; 0 when over.
+    pub budget_left: u64,
+    pub over_budget: bool,
+}
+
+impl ReviewPlan {
+    pub fn notes(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn left_today(&self) -> u64 {
+        self.limit.saturating_sub(self.spent)
+    }
+
+    /// The largest count whose estimate fits today's budget left.
+    pub fn fitting_count(&self) -> usize {
+        let left = self.left_today();
+        let mut used = 0u64;
+        self.pending
+            .iter()
+            .take_while(|note| {
+                used = used.saturating_add(note.tokens);
+                used <= left
+            })
+            .count()
+    }
+
+    /// The first `count` pending notes, in order.
+    pub fn take(&self, count: usize) -> &[PendingReview] {
+        &self.pending[..count.min(self.pending.len())]
+    }
+}
+
+/// The summary of reviewing the first `count` pending notes of `plan`. Pure.
+pub fn review_summary(plan: &ReviewPlan, count: usize) -> ReviewSummary {
+    let taken = plan.take(count);
+    let tokens = taken.iter().map(|note| note.tokens).sum();
+    let left = plan.left_today();
+    ReviewSummary {
+        notes: taken.len(),
+        batches: taken.len(),
+        tokens,
+        budget_left: left.saturating_sub(tokens),
+        over_budget: tokens > left,
+    }
+}
+
+/// Tokens the reviews logged on `date` (`YYYY-MM-DD`, local).
+pub fn review_spent_on(room: &Path, date: &str) -> u64 {
+    super::metrics::reviews(room)
+        .iter()
+        .filter(|review| {
+            review
+                .at
+                .is_some_and(|at| at.with_timezone(&Local).format("%Y-%m-%d").to_string() == date)
+        })
+        .map(|review| review.tokens)
+        .sum()
+}
+
+/// The workspace file a written note is anchored to, as [`plan_batches`] finds it.
+fn review_source(kind: Kind, note: &Note) -> Option<String> {
+    let first_path = || {
+        note.paths()
+            .first()
+            .map(|anchor| anchor_path(anchor).to_owned())
+    };
+    match kind {
+        Kind::File | Kind::Module => note
+            .field("path")
+            .map(|path| path.trim_end_matches('/').to_owned())
+            .or_else(first_path),
+        Kind::Command | Kind::Screen => note.field("source").map(|s| anchor_path(s).to_owned()),
+        Kind::Concept => note
+            .list("sources")
+            .first()
+            .map(|anchor| anchor_path(anchor).to_owned())
+            .or_else(first_path),
+        _ => first_path(),
+    }
+}
+
+impl Vault {
+    /// The review plan: every gardened, `written` note outside `user/` with its
+    /// [`ReviewState`], the pending ones in [`order_notes`] order with their estimate, and
+    /// today's spending (garden and reviews) and limit. `agents` is left empty. Calls no agent.
+    pub fn review_plan(&self) -> Result<ReviewPlan> {
+        struct Written {
+            note: String,
+            source: Option<String>,
+            author: String,
+            packet: usize,
+        }
+        let mut written = Vec::new();
+        for (rel, text) in self.note_texts() {
+            let note = Note::parse(&text);
+            let Some(kind) = note.kind() else {
+                continue;
+            };
+            if !gardened(kind)
+                || note.belongs_to_user()
+                || rel.starts_with(&format!("{USER_FOLDER}/"))
+                || !rel.starts_with(&format!("{}/", kind.folder()))
+                || note.status() != Some("written")
+            {
+                continue;
+            }
+            let author = note
+                .list("authors")
+                .last()
+                .copied()
+                .or_else(|| note.writer())
+                .unwrap_or_default()
+                .to_owned();
+            written.push(Written {
+                packet: review_packet_text(&rel, &text).len(),
+                source: review_source(kind, &note),
+                note: rel,
+                author,
+            });
+        }
+        let pairs: Vec<(String, Option<String>)> = written
+            .iter()
+            .map(|note| (note.note.clone(), note.source.clone()))
+            .collect();
+        let times = self.note_times(&pairs);
+        let mut plan = ReviewPlan::default();
+        let mut pending = Vec::new();
+        let mut ages = Vec::new();
+        for note in written {
+            let state = review_state(
+                times.written.get(&note.note).copied(),
+                times.reviewed.get(&note.note).copied(),
+                times.changed(note.source.as_deref()),
+            );
+            match state {
+                ReviewState::Current => plan.current += 1,
+                ReviewState::Never => plan.never += 1,
+                ReviewState::Changed => plan.changed += 1,
+            }
+            if !state.pending() {
+                continue;
+            }
+            ages.push(times.age(&note.note, note.source.as_deref()));
+            pending.push(PendingReview {
+                note: note.note,
+                state,
+                author: note.author,
+                tokens: review_estimate(note.packet),
+            });
+        }
+        plan.pending = order_notes(&ages)
+            .into_iter()
+            .map(|index| pending[index].clone())
+            .collect();
+        let date = Local::now().format("%Y-%m-%d").to_string();
+        let room = self.room_dir();
+        plan.spent = spent_on(room, &date).saturating_add(review_spent_on(room, &date));
+        plan.limit = self.garden_daily_tokens();
+        Ok(plan)
     }
 }
 
