@@ -14,6 +14,7 @@ mod memory;
 mod memory_graph;
 mod motion;
 mod new_room_dialog;
+mod plugin_install;
 mod plugins;
 mod project;
 mod quota;
