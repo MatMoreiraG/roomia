@@ -56,6 +56,20 @@ pub fn available_memory() -> Option<u64> {
     }
 }
 
+/// Resident memory in MB of process `pid` and its descendants, or `None` where roomia cannot
+/// read it or the process is gone. Used to learn what a gate command costs (`admission_costs`).
+pub fn process_tree_rss_mb(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::process_tree_rss_mb(pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn mem_available(meminfo: &str) -> Option<u64> {
     let line = meminfo

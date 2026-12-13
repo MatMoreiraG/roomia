@@ -16,8 +16,8 @@ use anyhow::{Context, Result, ensure};
 use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
 use crate::{
-    adapter::{CallTimeout, spawn_checked},
-    admission,
+    adapter::{CallTimeout, spawn_checked_observed},
+    admission, admission_costs,
     call_policy::TestPolicy,
     languages::{self, CommandTrust, LanguageSet},
     room::{Room, atomic_write},
@@ -835,7 +835,7 @@ pub(crate) fn run_with_progress(
             let _reservation = match &opts.admission {
                 Some(gate) => match admission::acquire(
                     gate,
-                    &cmd.command,
+                    &command_cost(checkout, cmd, opts, gate),
                     admission::Snapshot::read,
                     &waiting,
                     &cancelled,
@@ -902,6 +902,34 @@ pub(crate) fn run_with_progress(
     }
 }
 
+fn command_folder(checkout: &Path, cmd: &TestCmd) -> PathBuf {
+    if cmd.folder.is_absolute() {
+        cmd.folder.clone()
+    } else {
+        checkout.join(&cmd.folder)
+    }
+}
+
+/// What the gate reserves for `cmd`: what the room learned about it (cold or warm, by whether
+/// its build folder exists now), else the language default.
+fn command_cost(
+    checkout: &Path,
+    cmd: &TestCmd,
+    opts: &RunOpts,
+    gate: &admission::Gate,
+) -> admission::Cost {
+    match gate.room_state() {
+        Some(room_state) => admission_costs::learned_cost(
+            room_state,
+            &cmd.folder,
+            &command_folder(checkout, cmd),
+            &cmd.command,
+            &opts.env,
+        ),
+        None => admission::default_cost(admission::command_language(&cmd.command)),
+    }
+}
+
 fn run_one(
     checkout: &Path,
     cmd: &TestCmd,
@@ -909,19 +937,24 @@ fn run_one(
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: &impl Fn() -> bool,
 ) -> TestCommandOutcome {
-    let folder = if cmd.folder.is_absolute() {
-        cmd.folder.clone()
-    } else {
-        checkout.join(&cmd.folder)
-    };
+    let folder = command_folder(checkout, cmd);
     let cargo = is_cargo_test(&cmd.command);
+    // Only a gate with a room state folder learns what its commands cost.
+    let learn = opts
+        .admission
+        .as_ref()
+        .and_then(admission::Gate::room_state)
+        .map(|room_state| admission_costs::Learn {
+            room_state,
+            folder: &cmd.folder,
+        });
 
-    let mut execution = execute(&folder, &cmd.command, opts, sandbox, cancelled);
+    let mut execution = execute(&folder, &cmd.command, opts, sandbox, cancelled, learn);
     // A command the kernel killed did not fail a test: run it once more after a pause, without
     // marking it as a retry. A second kill leaves `killed` set for the caller to block on.
     if execution.killed && !execution.timed_out && !cancelled() {
         std::thread::sleep(opts.kill_pause);
-        execution = execute(&folder, &cmd.command, opts, sandbox, cancelled);
+        execution = execute(&folder, &cmd.command, opts, sandbox, cancelled, learn);
     }
     let mut retried = false;
     if !execution.success
@@ -931,7 +964,7 @@ fn run_one(
         && !cancelled()
     {
         retried = true;
-        execution = execute(&folder, &cmd.command, opts, sandbox, cancelled);
+        execution = execute(&folder, &cmd.command, opts, sandbox, cancelled, learn);
     }
 
     let state = if execution.timed_out {
@@ -984,6 +1017,7 @@ fn execute(
     opts: &RunOpts,
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: &impl Fn() -> bool,
+    learn: Option<admission_costs::Learn<'_>>,
 ) -> Execution {
     let mut command = Command::new("/bin/sh");
     // Merge streams before executing so the output tail keeps its original order.
@@ -996,12 +1030,26 @@ fn execute(
         command = sandbox(command);
     }
 
+    // Cold or warm is decided as the command starts: a rerun finds the build folder the first
+    // run made and is warm.
+    let learn = learn.map(|learn| {
+        (
+            learn.room_state,
+            admission_costs::key_for(learn.folder, dir, script, &opts.env),
+        )
+    });
+    let mut sampler = None;
     let limit = opts.tail_lines;
     let mut lines: VecDeque<String> = VecDeque::new();
     let mut failures: Option<String> = None;
-    let result = spawn_checked(
+    let result = spawn_checked_observed(
         command,
         opts.timeout,
+        |pid| {
+            if learn.is_some() {
+                sampler = Some(admission_costs::Sampler::start(pid));
+            }
+        },
         |line| {
             let text = String::from_utf8_lossy(line).into_owned();
             if limit > 0 {
@@ -1018,6 +1066,7 @@ fn execute(
             Ok(())
         },
     );
+    let peak_mb = sampler.and_then(admission_costs::Sampler::finish);
 
     let mut killed = false;
     let (success, status, timed_out, mut tail) = match result {
@@ -1069,6 +1118,16 @@ fn execute(
         tail.push_str(
             "killed by a signal (SIGKILL): most likely the machine ran out of memory, not a failing test\n",
         );
+    }
+
+    // A run that was cut short (out of memory, timeout, cancel) did not reach its real peak, so
+    // it teaches nothing. Learning is best effort: a failed write does not fail the test run.
+    if let (Some((room_state, key)), Some(peak_mb)) = (&learn, peak_mb)
+        && !killed
+        && !timed_out
+        && !cancelled()
+    {
+        let _ = admission_costs::record(room_state, key, peak_mb);
     }
 
     Execution {
@@ -1723,6 +1782,74 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("runs"))?.lines().count(),
             2
+        );
+        Ok(())
+    }
+
+    fn gate_in(room: &Path) -> RunOpts {
+        RunOpts {
+            admission: Some(admission::Gate {
+                dir: room.join("admission"),
+                policy: admission::Policy::default(),
+            }),
+            ..opts(Duration::from_secs(10), false, 40)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gate_command_records_its_peak_memory() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = tempfile::tempdir()?;
+        let outcome = run(dir.path(), &[cmd(".", "sleep 1")], &gate_in(room.path()));
+        assert_eq!(outcome.state, TestState::Passed);
+        let costs = admission_costs::load(room.path());
+        let entry = costs.get(".|sleep 1|warm").expect("a recorded peak");
+        assert_eq!(entry.samples, 1);
+        assert!(entry.peaks[0] > 0, "{entry:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_cut_short_by_a_signal_records_nothing() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd(".", "sleep 1; kill -9 $$")],
+            &gate_in(room.path()),
+        );
+        assert!(outcome.killed());
+        assert_eq!(admission_costs::load(room.path()), Default::default());
+        Ok(())
+    }
+
+    #[test]
+    fn the_gate_reserves_what_the_room_learned() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = tempfile::tempdir()?;
+        let mut opts = gate_in(room.path());
+        // An empty value ignores a CARGO_TARGET_DIR of the machine running the test.
+        opts.env
+            .insert("CARGO_TARGET_DIR".to_owned(), String::new());
+        let gate = opts.admission.as_ref().unwrap();
+        let command = cmd(".", "cargo test");
+        assert_eq!(
+            command_cost(dir.path(), &command, &opts, gate),
+            admission::default_cost("rust")
+        );
+        // No target folder yet: cold.
+        let key = admission_costs::key(Path::new("."), "cargo test", true);
+        for _ in 0..3 {
+            admission_costs::record(room.path(), &key, 2000).unwrap();
+        }
+        let cost = command_cost(dir.path(), &command, &opts, gate);
+        assert_eq!((cost.peak_mb, cost.learned_runs), (2200, 3));
+        // With a target folder the same command is warm, with no history of its own.
+        fs::create_dir(dir.path().join("target"))?;
+        assert_eq!(
+            command_cost(dir.path(), &command, &opts, gate),
+            admission::default_cost("rust")
         );
         Ok(())
     }
