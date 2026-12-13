@@ -11,14 +11,9 @@
 //! In the listing Esc does nothing.
 #![allow(dead_code)]
 
-use std::path::Path;
-
 use roomia_core::blame::{BlameEvent, BlameMap};
 
-use super::{
-    open_external::{self, Launch},
-    project_tree::{Child, PathIndex},
-};
+use super::project_tree::{Child, PathIndex};
 
 /// What the file view shows. Binary, image and too-large files have no line cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +121,7 @@ pub enum Action {
     LoadFile(String),
     /// The blame toggle flipped: save `layout.project_blame`, then start or cancel blame.
     SetBlame(bool),
-    /// Open in the external editor (`open_external`), at `line` (1 for a listing).
+    /// Open in the external editor (`editor`), at `line` (1 for a listing).
     OpenInEditor {
         path: String,
         line: u32,
@@ -644,12 +639,6 @@ impl ProjectTab {
 
 fn parent(dir: &str) -> &str {
     dir.rsplit_once('/').map_or("", |(parent, _)| parent)
-}
-
-/// What to start for [`Action::OpenInEditor`], through the merged `open_external`: the one place
-/// here that looks at the disk (it resolves the path inside `base`).
-pub fn editor_launch(template: &str, base: &Path, path: &str, line: u32) -> Result<Launch, String> {
-    open_external::plan(template, base, path, line, 1)
 }
 
 #[cfg(test)]

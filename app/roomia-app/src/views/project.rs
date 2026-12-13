@@ -31,9 +31,10 @@ use roomia_term::element::{CellMetrics, terminal_font};
 use super::widgets::{Icon, button, hsla, icon};
 use crate::{
     state::{
+        editor,
         highlight::{Token, TokenClass, class_color},
-        open_external::{Launch, ProcessSpawner, Spawner},
-        project::{Action, BlameState, Key, OpenFile, ProjectTab, editor_launch},
+        open_external::{self, ProcessSpawner, Spawner},
+        project::{Action, BlameState, Key, OpenFile, ProjectTab},
         project_file::{self, FileData, GoTo, GoToKey, Limits, Loaded},
         project_tree::{self, Change, PathIndex},
     },
@@ -44,8 +45,10 @@ use crate::{
 pub(super) struct ProjectConfig {
     pub every: Duration,
     pub file_cap: usize,
-    /// `editor.command`; empty means the system's default app.
+    /// `editor.command`, used when `project_editor` is empty.
     pub editor: String,
+    /// `project_editor`; empty: `editor.command`, then [`editor::default_editor`].
+    pub project_editor: String,
     pub limits: Limits,
 }
 
@@ -298,6 +301,7 @@ pub(super) struct ProjectView {
     watch: Option<Task<()>>,
 
     editor: String,
+    project_editor: String,
     limits: Limits,
     code: Code,
     /// The open text file's lines; `None` for the listing and for files without text.
@@ -330,6 +334,7 @@ impl ProjectView {
             file_cap: 0,
             watch: None,
             editor: String::new(),
+            project_editor: String::new(),
             limits: Limits::from_knobs(2, 20_000),
             code: Code::new(&theme, cx),
             theme,
@@ -362,12 +367,14 @@ impl ProjectView {
             every,
             file_cap,
             editor,
+            project_editor,
             limits,
         } = config;
         let layout_changed = theme.layout.project_blame != self.theme.layout.project_blame;
         self.theme = theme.clone();
         self.every = every;
         self.editor = editor;
+        self.project_editor = project_editor;
         self.limits = limits;
         if self.code.key != Code::key(theme) {
             self.code = Code::new(theme, cx);
@@ -795,23 +802,29 @@ impl ProjectView {
         cx.stop_propagation();
     }
 
-    /// `editor.command` (the system's default app when it is empty) at `line`. A failure shows in
-    /// the file bar.
+    /// `project_editor`, else `editor.command`, else a found GUI editor, at `line`. Started without
+    /// a shell and not waited on. No editor, or a failure, shows one line in the file bar.
     fn open_in_editor(&mut self, path: &str, line: u32, cx: &mut Context<Self>) {
         let ProjectSource::Workspace(base) = &self.source else {
             return;
         };
-        let result = editor_launch(&self.editor, base, path, line).and_then(|launch| {
-            let mut spawner = ProcessSpawner {
-                system: |path: &Path| cx.open_with_system(path),
+        let Some(template) = editor::chosen(&self.project_editor, &self.editor, || {
+            editor::default_editor()
+        }) else {
+            self.notice = Some(editor::HINT.to_owned());
+            return;
+        };
+        let result = open_external::resolve_in(base, path).and_then(|file| {
+            let argv = editor::command(&template, &file, line as usize);
+            let Some((program, args)) = argv.split_first() else {
+                return Err(open_external::Template::parse(&template)
+                    .err()
+                    .unwrap_or_else(|| editor::HINT.to_owned()));
             };
-            match launch {
-                Launch::System(path) => {
-                    spawner.system(&path);
-                    Ok(())
-                }
-                Launch::Program { program, args } => spawner.spawn(&program, &args),
+            ProcessSpawner {
+                system: |path: &Path| cx.open_with_system(path),
             }
+            .spawn(program, args)
         });
         self.notice = result.err();
     }
