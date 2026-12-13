@@ -58,7 +58,7 @@ Limits change, so check the provider page before relying on a number.
 - Source: https://cheapllm.shop/docs
 
 ### meganova
-- Only `meganova/mistralai/Mistral-Small-3.2-24B-Instruct-2506` is free on Tier 1 (50 requests a day). Other free models include Manta Mini, Manta Flash, and several community models with Tier 1 quotas of 50 to 500 requests a day. Total free quota per day on Tier 1 is 550 across all free models.
+- Only `meganova/mistralai/Mistral-Small-3.2-24B-Instruct-2506` worked without credit in our tests (50 requests a day on Tier 1). The docs list other free models with quotas of 50 to 500 requests a day, but calls to them failed with insufficient credits.
 - Training not stated on the tiers or free model quota pages.
 - Source: https://docs.meganova.ai/tiers.md
 - Source: https://docs.meganova.ai/free-model-quota.md
