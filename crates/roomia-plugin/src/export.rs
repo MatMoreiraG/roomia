@@ -1,4 +1,4 @@
-//! Export an installed plugin package as a USTAR archive.
+//! Export an installed plugin package as a gzip-compressed USTAR archive.
 
 use std::{
     fs::{self, File},
@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use flate2::{Compression, write::GzEncoder};
 use tempfile::NamedTempFile;
 
 use crate::{
@@ -27,9 +28,10 @@ pub fn export(paths: &Paths, id: &str, output: &Path) -> Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut archive = NamedTempFile::new_in(parent)?;
-    append_tree(&mut archive, &dir, "", &mut Budget::default())?;
-    archive.write_all(&[0; 2 * BLOCK])?;
+    let mut encoder = GzEncoder::new(NamedTempFile::new_in(parent)?, Compression::default());
+    append_tree(&mut encoder, &dir, "", &mut Budget::default())?;
+    encoder.write_all(&[0; 2 * BLOCK])?;
+    let archive = encoder.finish()?;
     archive.as_file().sync_all()?;
     archive
         .persist_noclobber(output)
