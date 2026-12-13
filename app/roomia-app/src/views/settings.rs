@@ -208,6 +208,8 @@ pub struct SettingsWindow {
     misc_read: Option<Arc<MiscRead>>,
     misc_read_id: u64,
     misc_error: Option<(String, String)>,
+    /// The effort row's key and what to say after a model change reset its effort.
+    effort_note: Option<(String, String)>,
     /// The About page's last update check; `None` before the first one.
     update_check: Option<UpdateOutcome>,
     /// An update check is running.
@@ -277,6 +279,7 @@ impl SettingsWindow {
             misc_read: None,
             misc_read_id: 0,
             misc_error: None,
+            effort_note: None,
             update_check: None,
             checking_updates: false,
             fonts: start.fonts,
@@ -453,6 +456,7 @@ impl SettingsWindow {
         self.misc_read_id += 1;
         self.misc_read = None;
         self.misc_error = None;
+        self.effort_note = None;
         self.view.editing = None;
         self.view.status = None;
         self.dropdown.close();
@@ -1140,6 +1144,16 @@ impl SettingsWindow {
                     .child(note.clone()),
             );
         }
+        if let Some((key, note)) = &self.effort_note
+            && key == &row.key
+        {
+            text = text.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.warn))
+                    .child(note.clone()),
+            );
+        }
         if let Some((key, error)) = &self.misc_error
             && key == &row.key
         {
@@ -1152,9 +1166,18 @@ impl SettingsWindow {
         }
         let control = if row.editable {
             let target = ControlKey::Misc(row.key.clone(), index);
-            match ModelMenu::new(&row.models, &row.value) {
+            match (&row.effort, ModelMenu::new(&row.models, &row.value)) {
+                (Some(menu), _) => {
+                    let shown = if row.value.is_empty() {
+                        "no default"
+                    } else {
+                        &row.value
+                    };
+                    let choices = menu.choices().into_iter();
+                    self.choice_control(&target, shown, &row.value, choices, cx)
+                }
                 // A plan that lists models: a dropdown. No list: the text field, as before.
-                Some(menu) if row.field.key == "call_defaults.model" => {
+                (None, Some(menu)) if row.field.key == "call_defaults.model" => {
                     self.model_control(target, row, menu, cx)
                 }
                 _ => self.control(target, row.field, &row.value, cx),
@@ -1191,11 +1214,16 @@ impl SettingsWindow {
         if !matches!(&current.data, Ok(MiscData::Editable(_))) {
             return;
         }
+        let reset = match &current.data {
+            Ok(MiscData::Editable(page)) => action.effort_reset(page),
+            _ => None,
+        };
         let source = self.misc_source();
         let read_id = self.misc_read_id;
         self.view.busy = true;
         self.view.editing = None;
         self.misc_error = None;
+        self.effort_note = None;
         self.view.status = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1218,6 +1246,10 @@ impl SettingsWindow {
                     match result {
                         Ok(()) => {
                             app.misc_read = read;
+                            app.effort_note = reset.map(|reset| {
+                                let note = reset.note();
+                                (reset.key, note)
+                            });
                             if app.file_problem(Page::Misc).is_none() {
                                 app.view.status = Some(Status::Done(action.key));
                             }
@@ -2471,7 +2503,7 @@ impl SettingsWindow {
             .menu_trigger(
                 id,
                 shown.to_owned().into(),
-                shown == "default" && current.is_empty(),
+                matches!(shown, "default" | "no default") && current.is_empty(),
                 open,
             )
             .on_click(

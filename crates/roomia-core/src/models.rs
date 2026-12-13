@@ -12,7 +12,10 @@
 //! [`models_for`] is pure. An unknown agent gives an empty list, and the app then shows the
 //! free-text field it had before. An unknown plan keeps every model, all unconfirmed.
 
-use crate::plans::{self, CODEX_INCLUDED, OPENCODE_FREE};
+use crate::{
+    adapter::{Config, Effort},
+    plans::{self, CODEX_INCLUDED, OPENCODE_FREE},
+};
 
 /// What is known about the account's access to a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +62,9 @@ pub struct ModelChoice {
     pub state: ModelState,
     /// Why a locked model cannot be picked, short enough for its row.
     pub reason: Option<&'static str>,
+    /// Agy's Gemini 4 tiers: [`Self::id`] is the base model, and the id saved and called is
+    /// `<id>-<effort>` ([`compose_agy_model`]).
+    pub effort_in_id: bool,
 }
 
 /// The kind of a plan the research knows.
@@ -84,17 +90,121 @@ pub fn program_of(account: &str) -> &str {
     account.trim_end_matches(|c: char| c.is_ascii_digit())
 }
 
-/// Ids agy reported on the paid plan (`swarm models`), plus the Hydrogen model that the free plan
-/// has. The effort is part of the name. No free command lists them, so other efforts are not
-/// guessed: the dropdown's "Other..." takes them.
+/// Models agy reported on the paid plan (`swarm models`), plus the Hydrogen model that the free
+/// plan has. A Gemini 4 tier is listed by its base name and takes its effort from [`AGY_TIERS`].
+/// The Claude ids keep the one effort that was seen: others are not confirmed.
 const AGY: [&str; 6] = [
-    "gemini-4-carbon-high",
-    "gemini-4-neon-xhigh",
-    "gemini-4-hydrogen-high",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
     "claude-opus-5-5-high",
     "claude-sonnet-5-5-medium",
     "gemini-pro-orchestrator",
 ];
+
+/// Every effort roomia passes on to claude and codex.
+const ALL_EFFORTS: [&str; 5] = [
+    Effort::Low.name(),
+    Effort::Medium.name(),
+    Effort::High.name(),
+    Effort::Xhigh.name(),
+    Effort::Max.name(),
+];
+
+/// Without `max`: what copilot takes for an explicit model (it runs `max` as `xhigh`), and agy's
+/// Neon and Hydrogen.
+const UP_TO_XHIGH: [&str; 4] = [
+    Effort::Low.name(),
+    Effort::Medium.name(),
+    Effort::High.name(),
+    Effort::Xhigh.name(),
+];
+
+/// Agy's Gemini 4 tiers and the efforts each one takes. The effort is not a flag: the model agy
+/// is called with is `<base>-<effort>`.
+const AGY_TIERS: [(&str, &[&str]); 3] = [
+    (
+        "gemini-4-carbon",
+        &[
+            Effort::Low.name(),
+            Effort::Medium.name(),
+            Effort::High.name(),
+        ],
+    ),
+    ("gemini-4-neon", &UP_TO_XHIGH),
+    ("gemini-4-hydrogen", &UP_TO_XHIGH),
+];
+
+fn agy_tier(base: &str) -> Option<(&'static str, &'static [&'static str])> {
+    AGY_TIERS.into_iter().find(|(name, _)| *name == base)
+}
+
+/// `gemini-4-carbon-medium` -> (`gemini-4-carbon`, `medium`). `None` for any other id, including
+/// a tier with an effort it does not take.
+pub fn split_agy_model(id: &str) -> Option<(&'static str, &'static str)> {
+    let (base, effort) = id.trim().rsplit_once('-')?;
+    let (base, efforts) = agy_tier(base)?;
+    let effort = efforts.iter().find(|known| **known == effort)?;
+    Some((base, effort))
+}
+
+/// The inverse of [`split_agy_model`]: `None` when `base` is not a tier or does not take
+/// `effort`.
+pub fn compose_agy_model(base: &str, effort: &str) -> Option<String> {
+    let (base, efforts) = agy_tier(base)?;
+    efforts
+        .contains(&effort)
+        .then(|| format!("{base}-{effort}"))
+}
+
+/// The efforts `program` (or an account name) takes with `model`; an empty `model` is the CLI's
+/// default. Empty when there is nothing to choose from: the model takes none
+/// ([`takes_no_effort`]), or roomia does not know it, and then any text stays valid.
+pub fn efforts_for(program: &str, model: &str) -> Vec<&'static str> {
+    let model = model.trim();
+    let efforts: &[&str] = match program_of(program.trim()) {
+        "claude" => {
+            let name = model.strip_prefix("claude-").unwrap_or(model);
+            let known = ["opus", "sonnet", "haiku", "fable"]
+                .iter()
+                .any(|family| name.starts_with(family));
+            if model.is_empty() || known {
+                &ALL_EFFORTS
+            } else {
+                &[]
+            }
+        }
+        "codex" if model.is_empty() || model.starts_with("gpt-") => &ALL_EFFORTS,
+        "copilot" if !model.is_empty() && model != "auto" => &UP_TO_XHIGH,
+        "agy" => {
+            let base = split_agy_model(model).map_or(model, |(base, _)| base);
+            agy_tier(base).map_or(&[], |(_, efforts)| efforts)
+        }
+        _ => &[],
+    };
+    efforts.to_vec()
+}
+
+/// Whether `program` has no effort to set for `model`, listed or typed.
+pub fn takes_no_effort(program: &str, model: &str) -> bool {
+    let program = program_of(program.trim());
+    let model = Some(model.trim()).filter(|model| !model.is_empty());
+    // The orchestrator picks for itself. `takes_effort` covers the rest, agy's ids that carry
+    // the effort in the name included.
+    (program == "agy" && model == Some("gemini-pro-orchestrator"))
+        || !Config::takes_effort(program, model)
+}
+
+/// The effort to use with a model that takes `valid`: `current` if it is one of them, else
+/// `medium`, else the highest one below `medium`. `None` when `valid` is empty.
+pub fn fit_effort(current: Option<&str>, valid: &[&'static str]) -> Option<&'static str> {
+    let find = |wanted: &str| valid.iter().copied().find(|effort| *effort == wanted);
+    current
+        .and_then(find)
+        .or_else(|| find(Effort::Medium.name()))
+        .or_else(|| find(Effort::Low.name()))
+        .or_else(|| valid.first().copied())
+}
 
 const CLAUDE: [&str; 4] = [
     "claude-opus-5-5",
@@ -251,9 +361,19 @@ fn choice(program: &str, plan: &str, id: &str, confirmed: bool) -> ModelChoice {
     } else {
         (ModelState::Unconfirmed, None)
     };
+    // The effort has its own dropdown, so agy's labels leave it out.
+    let name = if program == "agy" {
+        ALL_EFFORTS
+            .iter()
+            .find_map(|effort| id.strip_suffix(effort)?.strip_suffix('-'))
+            .unwrap_or(id)
+    } else {
+        id
+    };
     ModelChoice {
         id: id.to_owned(),
-        label: display_name(id),
+        label: display_name(name),
+        effort_in_id: program == "agy" && agy_tier(id).is_some(),
         free: plans::model_is_free(program, id),
         tier: tier_of(id),
         state,
@@ -307,11 +427,24 @@ mod tests {
         let models = models_for("agy", "AI Pro");
         let carbon = models
             .iter()
-            .find(|model| model.id == "gemini-4-carbon-high")
+            .find(|model| model.id == "gemini-4-carbon")
             .expect("carbon is listed");
         assert_eq!(carbon.tier, Some(ModelTier::Opus));
         assert_eq!(carbon.free, Some(false));
-        assert_eq!(carbon.label, "Gemini 4 Carbon (high)");
+        assert_eq!(carbon.label, "Gemini 4 Carbon");
+        assert!(carbon.effort_in_id);
+        let labels: Vec<&str> = models.iter().map(|model| model.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Gemini 4 Carbon",
+                "Gemini 4 Neon",
+                "Gemini 4 Hydrogen",
+                "Opus 5.5",
+                "Sonnet 5.5",
+                "Gemini Pro Orchestrator"
+            ]
+        );
         let tier = |name: &str| {
             models
                 .iter()
@@ -320,7 +453,7 @@ mod tests {
         };
         assert_eq!(tier("neon"), Some(ModelTier::Sonnet));
         assert_eq!(tier("hydrogen"), Some(ModelTier::Haiku));
-        assert_eq!(models[0].id, "gemini-4-carbon-high");
+        assert_eq!(models[0].id, "gemini-4-carbon");
         assert!(ids(&models).contains(&"claude-opus-5-5-high"));
         assert_eq!(models.len(), AGY.len());
     }
@@ -350,12 +483,9 @@ mod tests {
             assert_eq!(model.state == ModelState::Locked, locked, "{}", model.id);
             assert_eq!(model.reason.is_some(), locked, "{}", model.id);
         }
+        assert_eq!(state_of(&models, "gemini-4-carbon"), ModelState::Locked);
         assert_eq!(
-            state_of(&models, "gemini-4-carbon-high"),
-            ModelState::Locked
-        );
-        assert_eq!(
-            state_of(&models, "gemini-4-hydrogen-high"),
+            state_of(&models, "gemini-4-hydrogen"),
             ModelState::Unconfirmed
         );
         // A live list does not beat the plan.
@@ -465,6 +595,98 @@ mod tests {
             models_for_listed("cursor", "Pro", &[]),
             models_for("cursor", "Pro")
         );
+    }
+
+    #[test]
+    fn efforts_follow_the_model() {
+        let low_to_high = ["low", "medium", "high"];
+        let low_to_xhigh = ["low", "medium", "high", "xhigh"];
+        assert_eq!(efforts_for("agy", "gemini-4-carbon"), low_to_high);
+        // A full id answers for its tier, and Carbon never has xhigh.
+        assert_eq!(efforts_for("agy", "gemini-4-carbon-medium"), low_to_high);
+        assert_eq!(efforts_for("agy", "gemini-4-neon"), low_to_xhigh);
+        assert_eq!(efforts_for("agy", "gemini-4-hydrogen"), low_to_xhigh);
+        for model in [
+            "",
+            "my-model",
+            "gemini-4-carbon-xhigh",
+            "claude-opus-5-5-high",
+            "gemini-pro-orchestrator",
+        ] {
+            assert!(efforts_for("agy", model).is_empty(), "{model}");
+        }
+        for model in ["", "claude-opus-5-5", "claude-fable-5-2", "sonnet"] {
+            assert_eq!(efforts_for("claude2", model), ALL_EFFORTS, "{model}");
+        }
+        assert_eq!(efforts_for("codex", "gpt-6-sol"), ALL_EFFORTS);
+        assert_eq!(efforts_for("copilot", "gpt-6-sol"), low_to_xhigh);
+        for (program, model) in [
+            ("claude", "my-model"),
+            ("codex", "my-model"),
+            ("copilot", "auto"),
+            ("opencode", "opencode/big-pickle"),
+            ("cursor", "auto"),
+            ("devin", "swe-2"),
+            ("nobody", "x"),
+        ] {
+            assert!(efforts_for(program, model).is_empty(), "{program} {model}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_model_keeps_free_text_and_some_agents_take_no_effort() {
+        for (program, model) in [
+            ("claude", "my-model"),
+            ("agy", "my-model"),
+            ("agy", ""),
+            ("nobody", "x"),
+        ] {
+            assert!(!takes_no_effort(program, model), "{program} {model}");
+        }
+        for (program, model) in [
+            ("opencode", ""),
+            ("cursor", "auto"),
+            ("devin", "swe-2"),
+            ("copilot", "auto"),
+            ("agy", "claude-opus-5-5-high"),
+            ("agy", "gemini-pro-orchestrator"),
+        ] {
+            assert!(takes_no_effort(program, model), "{program} {model}");
+        }
+    }
+
+    #[test]
+    fn an_agy_id_is_composed_and_split() {
+        for (base, efforts) in AGY_TIERS {
+            for effort in efforts {
+                let id = compose_agy_model(base, effort).expect("a valid pair");
+                assert_eq!(id, format!("{base}-{effort}"));
+                assert_eq!(split_agy_model(&id), Some((base, *effort)));
+            }
+        }
+        assert_eq!(compose_agy_model("gemini-4-carbon", "xhigh"), None);
+        assert_eq!(compose_agy_model("claude-opus-5-5", "high"), None);
+        for id in [
+            "gemini-4-carbon",
+            "gemini-4-carbon-xhigh",
+            "gemini-4-neon-max",
+            "claude-opus-5-5-high",
+            "my-model",
+            "",
+        ] {
+            assert_eq!(split_agy_model(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn an_effort_that_is_not_valid_falls_to_medium() {
+        let carbon = efforts_for("agy", "gemini-4-carbon");
+        assert_eq!(fit_effort(Some("low"), &carbon), Some("low"));
+        assert_eq!(fit_effort(Some("high"), &carbon), Some("high"));
+        assert_eq!(fit_effort(Some("xhigh"), &carbon), Some("medium"));
+        assert_eq!(fit_effort(None, &carbon), Some("medium"));
+        assert_eq!(fit_effort(Some("high"), &["low"]), Some("low"));
+        assert_eq!(fit_effort(Some("high"), &[]), None);
     }
 
     #[test]

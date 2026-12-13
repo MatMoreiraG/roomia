@@ -20,7 +20,10 @@ use roomia_core::{
     adapters::{codex, cursor, devin, opencode},
     call_policy::{OnMaxContext, RoomPolicy},
     instances,
-    models::{self, ModelChoice},
+    models::{
+        self, ModelChoice, ModelState, compose_agy_model, display_name, efforts_for, fit_effort,
+        split_agy_model,
+    },
     names::Names,
     profile::{
         self, Profile,
@@ -39,7 +42,12 @@ use roomia_core::{
     trust,
 };
 
-use super::{hardware, line_input::LineInput, plan_label};
+use super::{
+    hardware,
+    line_input::LineInput,
+    model_menu::{EffortMenu, EffortRow},
+    plan_label,
+};
 use crate::{theme::Theme, watch::FileWatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -849,6 +857,10 @@ pub struct MiscRow {
     /// The models the account's plan offers, for the Default model row: the view draws a dropdown
     /// when this is not empty and the text field when it is.
     pub models: Vec<ModelChoice>,
+    /// On the Default model row: the program behind the account and its saved default effort.
+    pub account: Option<(String, String)>,
+    /// On the Default effort row: its dropdown. `None` is the text field.
+    pub effort: Option<EffortMenu>,
     /// The value Reset writes for an editable advanced row.
     pub default: Option<toml::Value>,
 }
@@ -864,6 +876,8 @@ impl MiscRow {
             note: None,
             editable,
             models: Vec::new(),
+            account: None,
+            effort: None,
             default: None,
         }
     }
@@ -1106,6 +1120,8 @@ fn read_routing(room: Option<&Path>) -> anyhow::Result<MiscEditable> {
 
 /// The plan and models of one account, for its Default model row.
 pub struct AccountModels {
+    /// The program behind the account.
+    pub program: String,
     /// The label the screen shows next to the account name.
     pub plan: Option<String>,
     pub models: Vec<ModelChoice>,
@@ -1152,6 +1168,7 @@ fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
             &listed.unwrap_or_default(),
         ),
         plan,
+        program: program.to_owned(),
     }
 }
 
@@ -1266,6 +1283,10 @@ fn read_routing_with(
         .into_iter()
         .map(|name| {
             let entry = call_defaults.get(&name);
+            let account = models_for(&name);
+            let model = entry.and_then(|d| d.model.clone()).unwrap_or_default();
+            let saved_effort = entry.and_then(|d| d.effort.clone()).unwrap_or_default();
+            let effort_row = EffortRow::new(&account.program, &model);
             let mut rows: Vec<MiscRow> = CALL_DEFAULT_FIELDS
                 .iter()
                 .copied()
@@ -1275,23 +1296,47 @@ fn read_routing_with(
                         .strip_prefix("call_defaults.")
                         .unwrap_or(field.key);
                     let key = format!("call_defaults.{name}.{sub}");
-                    let value = match sub {
-                        "model" => entry.and_then(|d| d.model.clone()).unwrap_or_default(),
-                        "effort" => entry.and_then(|d| d.effort.clone()).unwrap_or_default(),
-                        _ => String::new(),
-                    };
                     // An advanced row is on the page once settings.json has its key.
                     let explicit = settings_file.as_ref().and_then(|file| file.explicit(&key));
-                    if !field.shown(explicit.is_some()) {
-                        return None;
+                    let writable = settings_file.is_some();
+                    if sub == "model" {
+                        return Some(MiscRow {
+                            note: account.note(),
+                            models: account.models.clone(),
+                            account: Some((account.program.clone(), saved_effort.clone())),
+                            ..MiscRow::plain(field, key, model.clone(), writable)
+                        });
                     }
-                    let account = (sub == "model").then(|| models_for(&name));
-                    Some(MiscRow {
-                        note: account.as_ref().and_then(|account| account.note()),
-                        models: account.map(|account| account.models).unwrap_or_default(),
-                        default: field.advanced.then(|| "".into()),
-                        ..MiscRow::plain(field, key, value, settings_file.is_some())
-                    })
+                    match &effort_row {
+                        EffortRow::Hidden => None,
+                        EffortRow::Text => field.shown(explicit.is_some()).then(|| MiscRow {
+                            default: field.advanced.then(|| "".into()),
+                            ..MiscRow::plain(field, key, saved_effort.clone(), writable)
+                        }),
+                        // The dropdown is on the page whether or not the key is in the file.
+                        EffortRow::Menu(menu) => {
+                            let value = menu
+                                .base
+                                .and_then(|_| split_agy_model(&model))
+                                .map_or_else(|| saved_effort.clone(), |(_, effort)| effort.into());
+                            let locked = menu.base.is_some_and(|base| {
+                                account.models.iter().any(|choice| {
+                                    choice.id == base && choice.state == ModelState::Locked
+                                })
+                            });
+                            let field = Row {
+                                advanced: false,
+                                ..field
+                            };
+                            Some(MiscRow {
+                                note: menu
+                                    .base
+                                    .map(|_| "Saved as the end of the model id.".to_owned()),
+                                effort: Some(menu.clone()),
+                                ..MiscRow::plain(field, key, value, writable && !locked)
+                            })
+                        }
+                    }
                 })
                 .collect();
 
@@ -1387,6 +1432,40 @@ fn read_routing_with(
     })
 }
 
+/// A default effort that a change of model made invalid, and the one used instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffortReset {
+    /// The effort row's key.
+    pub key: String,
+    pub from: String,
+    pub to: &'static str,
+    /// The new model's name.
+    pub model: String,
+}
+
+impl EffortReset {
+    /// What the effort row says after the change.
+    pub fn note(&self) -> String {
+        let Self {
+            from, to, model, ..
+        } = self;
+        format!("Effort reset from {from} to {to}: {model} does not take {from}.")
+    }
+}
+
+impl MiscEditable {
+    fn row(&self, key: &str) -> Option<&MiscRow> {
+        self.groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.key == key)
+    }
+}
+
+fn model_account(key: &str) -> Option<&str> {
+    key.strip_prefix("call_defaults.")?.strip_suffix(".model")
+}
+
 /// A single row edit. An empty optional value removes the override.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MiscAction {
@@ -1425,6 +1504,39 @@ impl MiscAction {
         Ok(Self {
             key: key.to_owned(),
             value,
+        })
+    }
+
+    /// Whether saving this model changes the account's effort, because the new model does not
+    /// take the current one.
+    pub fn effort_reset(&self, page: &MiscEditable) -> Option<EffortReset> {
+        let account = model_account(&self.key)?;
+        let new = self.value.as_ref()?.as_str()?.trim();
+        let row = page.row(&self.key)?;
+        let (program, saved) = row.account.as_ref()?;
+        let composed = (program == "agy").then(|| split_agy_model(new)).flatten();
+        let (from, to, model) = match composed {
+            // Both efforts are in the model ids.
+            Some((base, to)) => {
+                let (_, from) = split_agy_model(&row.value)?;
+                if efforts_for(program, base).contains(&from) {
+                    return None;
+                }
+                (from.to_owned(), to, base)
+            }
+            None => {
+                let valid = efforts_for(program, new);
+                if saved.is_empty() || valid.contains(&saved.as_str()) {
+                    return None;
+                }
+                (saved.clone(), fit_effort(Some(saved), &valid)?, new)
+            }
+        };
+        Some(EffortReset {
+            key: format!("call_defaults.{account}.effort"),
+            from,
+            to,
+            model: display_name(model),
         })
     }
 
@@ -1482,6 +1594,26 @@ impl MiscAction {
                 settings_file,
             } => {
                 if self.key.starts_with("call_defaults.") {
+                    // Agy's effort is saved as the end of the model id.
+                    let base = page
+                        .row(&self.key)
+                        .and_then(|row| row.effort.as_ref())
+                        .and_then(|menu| menu.base);
+                    if let Some(base) = base {
+                        let effort = self
+                            .value
+                            .as_ref()
+                            .and_then(toml::Value::as_str)
+                            .context("Choose an effort.")?;
+                        let id = compose_agy_model(base, effort)
+                            .with_context(|| format!("{base} does not take effort {effort}."))?;
+                        let key = self.key.strip_suffix("effort").unwrap_or_default();
+                        return Self {
+                            key: format!("{key}model"),
+                            value: Some(id.into()),
+                        }
+                        .write(page, keep_mine);
+                    }
                     let file = settings_file
                         .as_deref()
                         .context("HOME or XDG_CONFIG_HOME is required to save settings.json")?;
@@ -1497,6 +1629,31 @@ impl MiscAction {
                         file.set(&self.key, serde_json::Value::String(text.to_owned()))?;
                     } else {
                         file.unset(&self.key)?;
+                    }
+                    if let Some(account) = model_account(&self.key) {
+                        let key = format!("call_defaults.{account}.effort");
+                        let saved = file
+                            .settings()
+                            .call_defaults
+                            .get(account)
+                            .and_then(|entry| entry.effort.as_deref())
+                            .is_some_and(|effort| !effort.is_empty());
+                        // Agy's composed id carries the effort: a separate one would contradict it.
+                        let in_id = page
+                            .row(&self.key)
+                            .and_then(|row| row.account.as_ref())
+                            .is_some_and(|(program, _)| program == "agy")
+                            && self
+                                .value
+                                .as_ref()
+                                .and_then(toml::Value::as_str)
+                                .and_then(split_agy_model)
+                                .is_some();
+                        if saved && in_id {
+                            file.unset(&key)?;
+                        } else if saved && let Some(reset) = self.effort_reset(page) {
+                            file.set(&key, serde_json::Value::String(reset.to.to_owned()))?;
+                        }
                     }
                     return Ok(());
                 }
@@ -1677,8 +1834,9 @@ mod tests {
         Ok(())
     }
 
-    fn no_models(_: &str) -> AccountModels {
+    fn no_models(name: &str) -> AccountModels {
         AccountModels {
+            program: models::program_of(name).to_owned(),
             plan: None,
             models: Vec::new(),
         }
@@ -1691,7 +1849,11 @@ mod tests {
             .as_deref()
             .map(|plan| models::models_for(name, plan))
             .unwrap_or_default();
-        AccountModels { plan, models }
+        AccountModels {
+            program: models::program_of(name).to_owned(),
+            plan,
+            models,
+        }
     }
 
     fn model_row<'a>(page: &'a MiscEditable, account: &str) -> &'a MiscRow {
@@ -1722,7 +1884,7 @@ mod tests {
         let menu = ModelMenu::new(&agy.models, &agy.value).expect("a dropdown");
         assert!(menu.entries().iter().any(|entry| matches!(
             entry,
-            ModelEntry::Model(model) if model.id == "gemini-4-carbon-high"
+            ModelEntry::Model(model) if model.id == "gemini-4-carbon"
         )));
         // A free account locks nothing that is free.
         let opencode = model_row(&page, "opencode");
@@ -1764,7 +1926,9 @@ mod tests {
         let row = model_row(&page, "agy");
         let menu = ModelMenu::new(&row.models, &row.value).unwrap();
         let carbon = (0..menu.entries().len())
-            .find(|index| menu.pick(*index) == Some(ModelPick::Save("gemini-4-carbon-high".into())))
+            .find(|index| {
+                menu.pick(*index) == Some(ModelPick::Save("gemini-4-carbon-medium".into()))
+            })
             .unwrap();
         let Some(ModelPick::Save(text)) = menu.pick(carbon) else {
             panic!("a model saves its id");
@@ -1773,15 +1937,15 @@ mod tests {
         let saved = settings::SettingsFile::load(&path)?;
         assert_eq!(
             saved.settings().call_defaults["agy"].model.as_deref(),
-            Some("gemini-4-carbon-high")
+            Some("gemini-4-carbon-medium")
         );
 
         // The page reads it back as the selected entry.
         let page = read_routing_with(None, Some(&path), &[], &table_models)?;
         let row = model_row(&page, "agy");
-        assert_eq!(row.value, "gemini-4-carbon-high");
+        assert_eq!(row.value, "gemini-4-carbon-medium");
         let menu = ModelMenu::new(&row.models, &row.value).unwrap();
-        assert_eq!(menu.shown().0, "Gemini 4 Carbon (high)");
+        assert_eq!(menu.shown().0, "Gemini 4 Carbon");
 
         // Text typed under "Other..." goes through the same validation and path.
         MiscAction::from_text(MiscTab::Routing, &row.key, row.field, "  my-model  ")?
@@ -1806,6 +1970,111 @@ mod tests {
                 .get("agy")
                 .is_none_or(|entry| entry.model.is_none())
         );
+        Ok(())
+    }
+
+    fn pick(path: &Path, key: &str, text: &str) -> anyhow::Result<Option<EffortReset>> {
+        let page = read_routing_with(None, Some(path), &[], &table_models)?;
+        let row = page.row(key).unwrap();
+        let action = MiscAction::from_text(MiscTab::Routing, key, row.field, text)?;
+        let reset = action.effort_reset(&page);
+        action.run(&page, false)?;
+        Ok(reset)
+    }
+
+    fn call_default(path: &Path, account: &str) -> anyhow::Result<settings::CallDefault> {
+        let file = SettingsFile::load(path)?;
+        Ok(file.settings().call_defaults[account].clone())
+    }
+
+    #[test]
+    fn the_two_agy_dropdowns_write_one_model_id() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        // A leftover effort key would contradict the id.
+        std::fs::write(
+            &path,
+            r#"{"call_defaults": {"agy": {"model": "gemini-4-neon-xhigh", "effort": "low"}}}"#,
+        )?;
+        let page = read_routing_with(None, Some(&path), &[], &table_models)?;
+        let row = page.row("call_defaults.agy.effort").unwrap();
+        assert_eq!(row.value, "xhigh");
+        assert!(row.editable);
+
+        // Carbon has no xhigh: the menu composes medium, and the row says so.
+        let model = model_row(&page, "agy");
+        let menu = crate::state::model_menu::ModelMenu::new(&model.models, &model.value).unwrap();
+        assert_eq!(menu.shown().0, "Gemini 4 Neon");
+        let reset = pick(&path, "call_defaults.agy.model", "gemini-4-carbon-medium")?.unwrap();
+        assert_eq!(reset.key, "call_defaults.agy.effort");
+        assert_eq!(
+            reset.note(),
+            "Effort reset from xhigh to medium: Gemini 4 Carbon does not take xhigh."
+        );
+        let saved = call_default(&path, "agy")?;
+        assert_eq!(saved.model.as_deref(), Some("gemini-4-carbon-medium"));
+        assert_eq!(saved.effort, None);
+
+        // The effort dropdown writes the model key.
+        assert_eq!(pick(&path, "call_defaults.agy.effort", "high")?, None);
+        let saved = call_default(&path, "agy")?;
+        assert_eq!(saved.model.as_deref(), Some("gemini-4-carbon-high"));
+        assert_eq!(saved.effort, None);
+        assert!(pick(&path, "call_defaults.agy.effort", "xhigh").is_err());
+
+        // A model without efforts, and an id that does not split, have no dropdown.
+        for id in [
+            "claude-opus-5-5-high",
+            "gemini-pro-orchestrator",
+            "gemini-4-carbon-xhigh",
+        ] {
+            pick(&path, "call_defaults.agy.model", id)?;
+            let page = read_routing_with(None, Some(&path), &[], &table_models)?;
+            assert!(page.row("call_defaults.agy.effort").is_none(), "{id}");
+            assert_eq!(model_row(&page, "agy").value, id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_effort_the_new_model_does_not_take_is_reset() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"call_defaults": {"copilot": {"effort": "max"}}}"#,
+        )?;
+        let reset = pick(&path, "call_defaults.copilot.model", "gpt-6-sol")?.unwrap();
+        assert_eq!((reset.from.as_str(), reset.to), ("max", "medium"));
+        assert_eq!(
+            call_default(&path, "copilot")?.effort.as_deref(),
+            Some("medium")
+        );
+
+        // A model that takes the effort keeps it.
+        std::fs::write(&path, r#"{"call_defaults": {"claude": {"effort": "max"}}}"#)?;
+        assert_eq!(
+            pick(&path, "call_defaults.claude.model", "claude-opus-5-5")?,
+            None
+        );
+        assert_eq!(
+            call_default(&path, "claude")?.effort.as_deref(),
+            Some("max")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_has_no_effort_row_even_with_the_key_in_the_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"call_defaults": {"opencode": {"model": "opencode/big-pickle", "effort": "low"}}}"#,
+        )?;
+        let page = read_routing_with(None, Some(&path), &[], &table_models)?;
+        assert!(page.row("call_defaults.opencode.model").is_some());
+        assert!(page.row("call_defaults.opencode.effort").is_none());
         Ok(())
     }
 
@@ -1836,19 +2105,13 @@ mod tests {
             .iter()
             .find(|row| row.key == "call_defaults.claude2.model")
             .unwrap();
-        // The effort row is advanced: it is not on the page until settings.json has its key.
-        assert!(
-            claude2
-                .rows
-                .iter()
-                .all(|row| row.key != "call_defaults.claude2.effort")
-        );
-        let effort_row = MiscRow::plain(
-            CALL_DEFAULT_FIELDS[1],
-            "call_defaults.claude2.effort".into(),
-            String::new(),
-            true,
-        );
+        // The effort dropdown is on the page before settings.json has its key.
+        let effort_row = claude2
+            .rows
+            .iter()
+            .find(|row| row.key == "call_defaults.claude2.effort")
+            .unwrap();
+        assert!(effort_row.effort.is_some());
         assert!(model_row.editable);
         assert_eq!(model_row.value, "");
 
@@ -2078,7 +2341,9 @@ mod tests {
         }
         assert!(routing_row(&page, "routing.codex.enabled").is_some());
         assert!(routing_row(&page, "call_defaults.codex.model").is_some());
-        assert!(routing_row(&page, "call_defaults.codex.effort").is_none());
+        // Codex takes an effort: its dropdown is a default row. An agent without one has none.
+        assert!(routing_row(&page, "call_defaults.codex.effort").is_some());
+        assert!(routing_row(&page, "call_defaults.cursor.effort").is_none());
         // The Debug tab has its one switch hidden.
         let source = MiscSource {
             tab: MiscTab::Debug,
@@ -2149,13 +2414,15 @@ mod tests {
         assert_eq!(tiers.value, "heavy");
         assert_eq!(tiers.marker, Some("(custom)"));
         assert!(routing_row(&page, "routing.claude.tiers").is_none());
-        // settings.json: an effort for an account shows its effort row.
-        std::fs::write(&path, r#"{"call_defaults": {"codex": {"effort": "high"}}}"#)?;
+        // settings.json: where the effort is a text row (agy without a model), the key shows it.
+        std::fs::write(&path, r#"{"call_defaults": {"agy": {"effort": "high"}}}"#)?;
         let page = read_routing_with(Some(dir.path()), Some(&path), &[], &no_models)?;
-        let row = routing_row(&page, "call_defaults.codex.effort").unwrap();
+        let row = routing_row(&page, "call_defaults.agy.effort").unwrap();
         assert!(row.field.advanced);
         assert_eq!(row.value, "high");
-        assert!(routing_row(&page, "call_defaults.claude.effort").is_none());
+        std::fs::write(&path, "{}")?;
+        let page = read_routing_with(Some(dir.path()), Some(&path), &[], &no_models)?;
+        assert!(routing_row(&page, "call_defaults.agy.effort").is_none());
         Ok(())
     }
 
@@ -2332,20 +2599,20 @@ mod tests {
         let settings_path = dir.path().join("effort.json");
         std::fs::write(
             &settings_path,
-            r#"{"call_defaults": {"codex": {"effort": "high"}}}"#,
+            r#"{"call_defaults": {"agy": {"effort": "high"}}}"#,
         )?;
         let page = read_routing_with(Some(dir.path()), Some(&settings_path), &[], &no_models)?;
-        let row = routing_row(&page, "call_defaults.codex.effort").unwrap();
+        let row = routing_row(&page, "call_defaults.agy.effort").unwrap();
         let clear = MiscAction::from_text(MiscTab::Routing, &row.key, row.field, "")?;
         clear.run(&page, false)?;
         let saved = SettingsFile::load(&settings_path)?;
-        assert_eq!(saved.settings().call_defaults["codex"].effort, None);
+        assert_eq!(saved.settings().call_defaults["agy"].effort, None);
         assert_eq!(
             saved.explicit(&row.key).and_then(serde_json::Value::as_str),
             Some("")
         );
         let page = read_routing_with(Some(dir.path()), Some(&settings_path), &[], &no_models)?;
-        assert!(routing_row(&page, "call_defaults.codex.effort").is_some());
+        assert!(routing_row(&page, "call_defaults.agy.effort").is_some());
         Ok(())
     }
 
@@ -2436,12 +2703,13 @@ mod tests {
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
         assert_eq!(room.rows.len(), 50);
-        assert_eq!((before, after), (244, 151));
+        // 151 before the effort dropdown, which claude and codex now show without the key.
+        assert_eq!((before, after), (244, 153));
         // Claude and Codex each previously had 29 routing rows and two call-default rows.
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
             assert_eq!(2 + routing_fields(name).count(), 31);
-            assert_eq!(group.rows.len(), 18, "{name}");
+            assert_eq!(group.rows.len(), 19, "{name}");
         }
         Ok(())
     }

@@ -5,7 +5,10 @@
 //! shown but cannot be picked. When the list is empty (unknown agent) there is no menu and the row
 //! keeps its text field.
 
-use roomia_core::models::{ModelChoice, ModelState};
+use roomia_core::models::{
+    ModelChoice, ModelState, compose_agy_model, efforts_for, fit_effort, split_agy_model,
+    takes_no_effort,
+};
 
 /// One line of the menu.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,7 +61,7 @@ impl ModelMenu {
         }
         let saved = saved.trim().to_owned();
         let mut entries = vec![ModelEntry::NoDefault];
-        if !saved.is_empty() && !models.iter().any(|model| model.id == saved) {
+        if !saved.is_empty() && !models.iter().any(|model| holds(model, &saved)) {
             entries.push(ModelEntry::Custom(saved.clone()));
         }
         entries.extend(models.iter().cloned().map(ModelEntry::Model));
@@ -82,7 +85,7 @@ impl ModelMenu {
             .iter()
             .position(|entry| match entry {
                 ModelEntry::NoDefault => self.saved.is_empty(),
-                ModelEntry::Model(model) => model.id == self.saved,
+                ModelEntry::Model(model) => holds(model, &self.saved),
                 ModelEntry::Custom(id) => *id == self.saved,
                 ModelEntry::Other => false,
             })
@@ -117,10 +120,79 @@ impl ModelMenu {
     pub fn pick(&self, index: usize) -> Option<ModelPick> {
         Some(match self.entries.get(index).filter(|e| !e.locked())? {
             ModelEntry::NoDefault => ModelPick::Save(String::new()),
+            // Agy's tiers are saved with an effort: the current one if the new tier takes it.
+            ModelEntry::Model(model) if model.effort_in_id => {
+                let current = split_agy_model(&self.saved).map(|(_, effort)| effort);
+                let effort = fit_effort(current, &efforts_for("agy", &model.id))?;
+                ModelPick::Save(compose_agy_model(&model.id, effort)?)
+            }
             ModelEntry::Model(model) => ModelPick::Save(model.id.clone()),
             ModelEntry::Custom(id) => ModelPick::Save(id.clone()),
             ModelEntry::Other => ModelPick::TypeIn,
         })
+    }
+}
+
+/// Whether `saved` is this entry's model. Agy's tiers are saved with their effort at the end; an
+/// id that does not split into a tier and one of its efforts is a custom one.
+fn holds(model: &ModelChoice, saved: &str) -> bool {
+    if model.effort_in_id {
+        split_agy_model(saved).is_some_and(|(base, _)| base == model.id)
+    } else {
+        model.id == saved
+    }
+}
+
+/// The effort dropdown under the model one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffortMenu {
+    pub efforts: Vec<&'static str>,
+    /// Agy's tiers carry the effort at the end of the model id: the id without it. `None` for the
+    /// agents that save the effort under its own key.
+    pub base: Option<&'static str>,
+}
+
+impl EffortMenu {
+    /// Label and saved value of each line. Agy's tiers have no "no default": their id needs an
+    /// effort.
+    pub fn choices(&self) -> Vec<(&'static str, &'static str)> {
+        let none = self.base.is_none().then_some(("no default", ""));
+        none.into_iter()
+            .chain(self.efforts.iter().map(|&effort| (effort, effort)))
+            .collect()
+    }
+}
+
+/// What an account's effort row is for its chosen model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffortRow {
+    /// The agent has no effort setting, or the model takes none.
+    Hidden,
+    /// roomia does not know the model: the effort stays a text row.
+    Text,
+    Menu(EffortMenu),
+}
+
+impl EffortRow {
+    /// For the program behind an account and its saved model (empty: none).
+    pub fn new(program: &str, model: &str) -> Self {
+        let menu = if program == "agy" {
+            split_agy_model(model).map(|(base, _)| EffortMenu {
+                efforts: efforts_for(program, base),
+                base: Some(base),
+            })
+        } else {
+            let efforts = efforts_for(program, model);
+            (!efforts.is_empty()).then_some(EffortMenu {
+                efforts,
+                base: None,
+            })
+        };
+        match menu {
+            Some(menu) => Self::Menu(menu),
+            None if takes_no_effort(program, model) => Self::Hidden,
+            None => Self::Text,
+        }
     }
 }
 
@@ -146,7 +218,7 @@ mod tests {
         assert_eq!(entries.last(), Some(&ModelEntry::Other));
         assert!(entries.iter().any(|entry| matches!(
             entry,
-            ModelEntry::Model(model) if model.id == "gemini-4-carbon-high"
+            ModelEntry::Model(model) if model.id == "gemini-4-carbon"
         )));
         assert_eq!(menu.current(), 0);
         assert_eq!(menu.shown(), ("no default".to_owned(), true));
@@ -159,7 +231,7 @@ mod tests {
     fn a_listed_saved_model_is_selected() {
         let models = models_for("agy", "AI Pro");
         let menu = ModelMenu::new(&models, "gemini-4-carbon-high").unwrap();
-        assert_eq!(menu.shown(), ("Gemini 4 Carbon (high)".to_owned(), false));
+        assert_eq!(menu.shown(), ("Gemini 4 Carbon".to_owned(), false));
         assert_eq!(
             menu.pick(menu.current()),
             Some(ModelPick::Save("gemini-4-carbon-high".to_owned()))
@@ -204,16 +276,13 @@ mod tests {
     #[test]
     fn a_locked_row_is_listed_and_not_pickable() {
         let menu = ModelMenu::new(&models_for("agy", "Free"), "gemini-4-carbon-high").unwrap();
-        let carbon = index_of(&menu, "gemini-4-carbon-high");
+        let carbon = index_of(&menu, "gemini-4-carbon");
         assert!(menu.entries()[carbon].locked());
         assert_eq!(menu.pick(carbon), None);
         // A saved model the plan now refuses is still shown, not replaced.
         assert_eq!(menu.current(), carbon);
-        assert_eq!(
-            menu.shown(),
-            ("Gemini 4 Carbon (high) (locked)".to_owned(), false)
-        );
-        let hydrogen = index_of(&menu, "gemini-4-hydrogen-high");
+        assert_eq!(menu.shown(), ("Gemini 4 Carbon (locked)".to_owned(), false));
+        let hydrogen = index_of(&menu, "gemini-4-hydrogen");
         assert_eq!(
             menu.pick(hydrogen),
             Some(ModelPick::Save("gemini-4-hydrogen-high".to_owned()))
@@ -223,7 +292,7 @@ mod tests {
     #[test]
     fn the_keyboard_step_skips_locked_rows() {
         let menu = ModelMenu::new(&models_for("agy", "Free"), "").unwrap();
-        let hydrogen = index_of(&menu, "gemini-4-hydrogen-high");
+        let hydrogen = index_of(&menu, "gemini-4-hydrogen");
         let other = menu.entries().len() - 1;
         assert_eq!(menu.step(0, true), hydrogen);
         assert_eq!(menu.step(hydrogen, true), other);
@@ -243,6 +312,65 @@ mod tests {
             menu.pick(menu.current()),
             Some(ModelPick::Save("my-model".to_owned()))
         );
+    }
+
+    #[test]
+    fn an_agy_pick_keeps_the_effort_when_the_tier_takes_it() {
+        let models = models_for("agy", "AI Pro");
+        let pick = |saved: &str, id: &str| {
+            let menu = ModelMenu::new(&models, saved).unwrap();
+            menu.pick(index_of(&menu, id))
+        };
+        let saves = |id: &str| Some(ModelPick::Save(id.to_owned()));
+        assert_eq!(
+            pick("gemini-4-neon-low", "gemini-4-carbon"),
+            saves("gemini-4-carbon-low")
+        );
+        assert_eq!(
+            pick("gemini-4-neon-xhigh", "gemini-4-carbon"),
+            saves("gemini-4-carbon-medium")
+        );
+        assert_eq!(
+            pick("claude-opus-5-5-high", "gemini-4-neon"),
+            saves("gemini-4-neon-medium")
+        );
+        // An id that does not split cleanly stays as it is.
+        for id in ["gemini-4-carbon", "gemini-4-carbon-xhigh"] {
+            let menu = ModelMenu::new(&models, id).unwrap();
+            assert_eq!(
+                menu.entries()[menu.current()],
+                ModelEntry::Custom(id.into())
+            );
+        }
+    }
+
+    #[test]
+    fn the_effort_row_follows_the_agent_and_the_model() {
+        for model in ["", "opencode/big-pickle", "my-model"] {
+            assert_eq!(EffortRow::new("opencode", model), EffortRow::Hidden);
+        }
+        assert_eq!(EffortRow::new("claude", "my-model"), EffortRow::Text);
+        assert_eq!(
+            EffortRow::new("agy", "claude-sonnet-5-5-medium"),
+            EffortRow::Hidden
+        );
+        assert_eq!(
+            EffortRow::new("agy", "gemini-pro-orchestrator"),
+            EffortRow::Hidden
+        );
+        let EffortRow::Menu(carbon) = EffortRow::new("agy", "gemini-4-carbon-low") else {
+            panic!("carbon has efforts");
+        };
+        assert_eq!(carbon.base, Some("gemini-4-carbon"));
+        assert_eq!(
+            carbon.choices(),
+            [("low", "low"), ("medium", "medium"), ("high", "high")]
+        );
+        let EffortRow::Menu(codex) = EffortRow::new("codex", "") else {
+            panic!("codex has efforts");
+        };
+        assert_eq!(codex.base, None);
+        assert_eq!(codex.choices()[0], ("no default", ""));
     }
 
     #[test]
