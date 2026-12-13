@@ -825,6 +825,14 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                         }
                     }),
             );
+            if let Some(warning) = quota.weekly_call_warning(forecast.weekly, now) {
+                let warning = if index == 0 {
+                    warning
+                } else {
+                    format!("If used as a fallback, {warning}")
+                };
+                quota_warnings.push(warning);
+            }
         }
         // Only a dry run reaches here without a grant: the primary's role check failed.
         let Some(grant) = grant else {
