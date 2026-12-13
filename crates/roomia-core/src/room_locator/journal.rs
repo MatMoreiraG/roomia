@@ -611,12 +611,8 @@ impl Store {
 
     fn check_keys(&self, room: &str, workspace: &str, shared: bool) -> Result<()> {
         let short = &room[..32];
-        let leader = self.root.join("leaders/last").join(short);
-        ensure!(
-            !occupied(&leader)?,
-            "rename requires repair of {}",
-            leader.display()
-        );
+        // Saved leader sessions under `leaders/last` stay readable through the frozen key, and
+        // `roomia rooms rename` moves them with `leaders::commit_history_move` after the commit.
         // Old journals do not publish a stable workspace key at the destination.
         if !shared {
             for path in [

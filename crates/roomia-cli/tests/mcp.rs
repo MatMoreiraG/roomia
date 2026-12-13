@@ -3819,6 +3819,177 @@ fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_r
     Ok(())
 }
 
+/// `roomia rooms rename` on a real Git project: the blocked job's retained checkout, the merge
+/// queue that lands it, the saved leader sessions and the trust record all resolve under the
+/// new name, and `status`, `prune` and `relink` find the room there.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn rooms_rename_keeps_the_worktree_queue_leader_history_and_trust() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    let root = fixture.root.path().canonicalize()?;
+    let project = fixture.room.workspace().canonicalize()?;
+    let room = fixture.room.path().canonicalize()?;
+    let pass = root.join("tests-pass");
+    fixture.set_tests(&format!("test -e '{}'", pass.display()))?;
+    let job = fixture.call(&["chair-a", "dirty", "--background"])?;
+    let result = fixture.wait(&job)?;
+    assert_eq!(result["status"], "blocked", "{result}");
+    let id = job["id"].as_str().context("missing job id")?.to_owned();
+
+    // One leader started in the project, one in a shell folder outside it.
+    let room_id = fixture.room.enroll()?.to_string();
+    let leaders = roomia_core::leaders::directory()?;
+    for (account, folder) in [("claude", &project), ("codex", &root)] {
+        let record = roomia_core::leaders::Record {
+            room: room.clone(),
+            account: account.into(),
+            program: account.into(),
+            pid: 0,
+            birth: None,
+            wrapper: 0,
+            run: format!("{account}-run"),
+            session: Some(format!("{account}-session")),
+            transcript: None,
+            workspace: folder.clone(),
+            started: Utc::now(),
+            resumed: None,
+            fork: false,
+            room_id: Some(room_id.clone()),
+        };
+        roomia_core::leaders::remember_start(&leaders, &record, None)?;
+    }
+    assert!(roomia_core::trust::entries()?.contains(&project));
+
+    // The detached runner can still hold its locks for a moment after the job finished.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let output = loop {
+        let output = fixture
+            .command()
+            .args(["rooms", "rename", "renamed project"])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if output.status.success()
+            || !(stderr.contains("still live") || stderr.contains("busy"))
+            || std::time::Instant::now() >= deadline
+        {
+            break output;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    anyhow::ensure!(
+        output.status.success(),
+        "rooms rename: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let renamed = root.join("renamed project");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains(&format!("Renamed workspace to {}", renamed.display())),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("Retained worktree records repaired: 0"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Saved leader sessions moved: 2"),
+        "{stdout}"
+    );
+    assert!(!project.exists());
+    let moved = Room::open(renamed.join(".roomia"))?;
+    assert_eq!(moved.workspace().canonicalize()?, renamed);
+
+    // Worktree: the retained checkout is found from the new room.
+    let leftovers = roomia_core::workspace::list_leftovers(&moved)?;
+    assert!(leftovers.iter().any(|leftover| leftover.id == id));
+    // Queue: the retry lands the kept checkout through the workspace queue at the new path.
+    fs::write(&pass, "")?;
+    let output = cli(&moved, &root)
+        .args(["merge", "retry", id.as_str()])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "merge retry: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let retried: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(retried["merge"]["state"], "accepted", "{retried}");
+    assert_eq!(fs::read_to_string(renamed.join("saved"))?, "job change\n");
+
+    // Leader history: run and session ids kept; only the folder inside the project moved.
+    let mut sessions: Vec<_> = roomia_core::leaders::sessions_for(&leaders, moved.path())
+        .into_iter()
+        .map(|saved| {
+            (
+                saved.account.clone(),
+                saved.run().to_owned(),
+                saved.session.clone(),
+                saved.workspace.clone(),
+            )
+        })
+        .collect();
+    sessions.sort();
+    assert_eq!(
+        sessions,
+        [
+            (
+                "claude".to_owned(),
+                "claude-run".to_owned(),
+                Some("claude-session".to_owned()),
+                renamed.clone(),
+            ),
+            (
+                "codex".to_owned(),
+                "codex-run".to_owned(),
+                Some("codex-session".to_owned()),
+                root.clone(),
+            ),
+        ]
+    );
+    let old_sessions = roomia_core::leaders::sessions_for(&leaders, &room);
+    assert!(old_sessions.is_empty());
+
+    // Trust moved with the project; the old name keeps none.
+    let trusted = roomia_core::trust::entries()?;
+    assert!(
+        trusted.contains(&renamed) && !trusted.contains(&project),
+        "{trusted:?}"
+    );
+
+    // Status, prune and relink use the same discovery and find the room at its new folder.
+    let output = cli(&moved, &root)
+        .args(["status", "--json", "--all"])
+        .output()?;
+    anyhow::ensure!(output.status.success());
+    let status: Value = serde_json::from_slice(&output.stdout)?;
+    let rooms = status["rooms"]["rooms"]
+        .as_array()
+        .context("missing rooms")?;
+    assert!(
+        rooms
+            .iter()
+            .any(|entry| entry["room"] == json!(moved.path()) && entry["exists"] == true),
+        "{status}"
+    );
+    assert!(
+        rooms.iter().all(|entry| entry["room"] != json!(room)),
+        "{status}"
+    );
+    let output = cli(&moved, &root).args(["rooms", "prune"]).output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains("No registry entries with missing room folders"),
+        "{stdout}"
+    );
+    let output = cli(&moved, &root).args(["rooms", "relink"]).output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains(&format!("is registered at {}", moved.path().display())),
+        "{stdout}"
+    );
+    Ok(())
+}
+
 #[test]
 fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_the_digest()
 -> Result<()> {

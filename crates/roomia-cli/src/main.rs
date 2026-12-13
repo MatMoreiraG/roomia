@@ -16,6 +16,7 @@ use roomia_core::{
     jobs::{Dismissal, Jobs},
     leader_switch,
     quota::Budgets,
+    registry::RoomPaths,
     roles,
     room::Room,
     route::{Decision, Settings, Tier, register_instance, unlink_instance},
@@ -480,14 +481,24 @@ enum Action {
 
 #[derive(Subcommand)]
 enum RoomsAction {
-    /// Rename an idle workspace that needs no dependent-store repairs.
+    /// Rename this room's project folder in place. Jobs, retained checkouts, the merge queue,
+    /// trust and saved leader sessions follow it. A running leader or job defers the rename.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    #[command(hide = true)]
-    Rename { name: String },
+    Rename {
+        /// New folder name, in the same parent folder.
+        name: String,
+    },
     /// Resume an interrupted rename by its journal operation ID.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[command(hide = true)]
     RecoverRename { operation: String },
+    /// Check this room at its current folder against its registered identity and move saved
+    /// leader sessions left under an earlier name.
+    Relink {
+        /// The room's project folder, when discovery cannot find it next to the room.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Preview which registry entries have missing folders.
     Prune {
         /// Remove the matching entries from the registry.
@@ -1239,6 +1250,131 @@ fn human_command() -> Result<()> {
     Ok(())
 }
 
+/// `roomia rooms rename NAME`. The core journal moves the project folder and repairs the stores
+/// it covers; the saved leader sessions are staged before it and moved once it commits. A saved
+/// leader folder outside the project (the shell's folder) is kept as it is.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_room(room: &Room, name: &str) -> Result<()> {
+    use roomia_core::{leaders, room_locator};
+
+    let id = match room.id()? {
+        Some(id) => id,
+        None => room.enroll()?,
+    };
+    let location = room_locator::locate(
+        &id,
+        room_locator::Candidates {
+            room: Some(room.path()),
+            workspace: None,
+        },
+    )?;
+    anyhow::ensure!(
+        !location.moved(),
+        "room {id} was moved outside Roomia from {} to {}; run `roomia rooms relink` in its new folder",
+        location.recorded_room.display(),
+        location.room.display()
+    );
+    let leaders_dir = leaders::directory()?;
+    let room_id = id.to_string();
+    let blocking = leaders::blocking_for(
+        &leaders_dir,
+        room.path(),
+        Some(&room_id),
+        &RoomPaths::read(),
+    );
+    if !blocking.is_empty() {
+        let list: Vec<String> = blocking
+            .iter()
+            .map(|leader| format!("PID {} ({})", leader.pid, leader.program))
+            .collect();
+        anyhow::bail!(
+            "rename deferred while a leader of this room runs: {}; end it, then rename",
+            list.join(", ")
+        );
+    }
+    // Records of leaders that already exited would defer the move; remove them as `lead` does.
+    leaders::sweep(&leaders_dir);
+    let target = location
+        .workspace
+        .parent()
+        .context("the project folder has no parent")?
+        .join(name);
+    let new_room = match location.room.strip_prefix(&location.workspace) {
+        Ok(relative) if relative.as_os_str().is_empty() => target.clone(),
+        Ok(relative) => target.join(relative),
+        Err(_) => location.room.clone(),
+    };
+    let (history, staged) = leaders::stage_history_move(
+        &leaders_dir,
+        room.path(),
+        &new_room,
+        Some(&room_id),
+        Some(&location.workspace),
+        Some(&target),
+    )?;
+    let outcome = room_locator::rename(room, name)?;
+    println!("Renamed workspace to {}", outcome.workspace.display());
+    println!(
+        "Retained worktree records repaired: {}",
+        outcome.repaired_worktrees
+    );
+    match leaders::commit_history_move(&leaders_dir, &history, &staged) {
+        Ok(()) => println!("Saved leader sessions moved: {}", staged.len()),
+        Err(error) => eprintln!(
+            "The room was renamed, but its saved leader sessions stayed under key {}: {error:#}",
+            history.old_key
+        ),
+    }
+    Ok(())
+}
+
+/// `roomia rooms relink`: verify the room at its current folder by its marker and directory
+/// identity, then move saved leader sessions still kept under an earlier name. Core cannot yet
+/// adopt a move made outside Roomia, so a moved room is reported with the way back.
+fn relink_room(room: &Room, workspace: Option<&Path>) -> Result<()> {
+    use roomia_core::room_locator;
+
+    let id = room
+        .id()?
+        .context("this room has no identity marker, so there is nothing to relink")?;
+    let location = room_locator::locate(
+        &id,
+        room_locator::Candidates {
+            room: Some(room.path()),
+            workspace,
+        },
+    )?;
+    anyhow::ensure!(
+        !location.moved(),
+        "room {id} was moved outside Roomia: recorded at {} (project {}), found at {} (project {}). \
+         Roomia cannot adopt a move it did not make yet. Move the folders back, then use \
+         `roomia rooms rename NAME`, which renames the project inside the same parent folder",
+        location.recorded_room.display(),
+        location.recorded_workspace.display(),
+        location.room.display(),
+        location.workspace.display()
+    );
+    println!(
+        "Room {id} is registered at {} (project {})",
+        location.room.display(),
+        location.workspace.display()
+    );
+    println!(
+        "Saved leader sessions moved: {}",
+        repair_leader_history(room)?
+    );
+    Ok(())
+}
+
+/// Move the room's saved leader sessions from its original and recorded keys to its current one.
+fn repair_leader_history(room: &Room) -> Result<usize> {
+    roomia_core::leaders::repair_history_located(
+        &roomia_core::leaders::directory()?,
+        room,
+        &RoomPaths::read(),
+    )
+}
+
 fn user_terminal() -> Result<fs::File> {
     human_command()?;
     roomia_core::platform::user_terminal()
@@ -1371,7 +1507,8 @@ fn run(
                 },
             )?;
             if json {
-                let rooms = RoomsIndex::read_with_temporary(all)?;
+                // The same discovery as `rooms prune` and the app: moved rooms show where they are.
+                let rooms = RoomsIndex::read_located(all, &RoomPaths::read())?;
                 println!("{}", serde_json::json!({ "room": view, "rooms": rooms }));
             } else {
                 println!(
@@ -1388,12 +1525,7 @@ fn run(
             action: RoomsAction::Rename { name },
         } => {
             human_command()?;
-            let outcome = roomia_core::room_locator::rename(&Room::open(room_path)?, &name)?;
-            println!("Renamed workspace to {}", outcome.workspace.display());
-            println!(
-                "Retained worktree records repaired: {}",
-                outcome.repaired_worktrees
-            );
+            rename_room(&Room::open(room_path)?, &name)?;
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         Action::Rooms {
@@ -1409,6 +1541,24 @@ fn run(
                 "Retained worktree records repaired: {}",
                 outcome.repaired_worktrees
             );
+            // The interrupted process may have died before moving the saved leader sessions.
+            let room = [".roomia", "room"]
+                .into_iter()
+                .map(|name| outcome.workspace.join(name))
+                .chain([outcome.workspace.clone()])
+                .find_map(|path| Room::open(path).ok());
+            if let Some(room) = room {
+                println!(
+                    "Saved leader sessions moved: {}",
+                    repair_leader_history(&room)?
+                );
+            }
+        }
+        Action::Rooms {
+            action: RoomsAction::Relink { workspace },
+        } => {
+            human_command()?;
+            relink_room(&Room::open(room_path)?, workspace.as_deref())?;
         }
         Action::Rooms {
             action: RoomsAction::Prune { confirm },
@@ -1416,11 +1566,11 @@ fn run(
             if confirm {
                 human_command()?;
             }
-            let missing = roomia_core::registry::prune_missing(confirm)?;
-            if missing.is_empty() {
+            let pruned = roomia_core::registry::prune_missing(confirm)?;
+            if pruned.missing.is_empty() {
                 println!("No registry entries with missing room folders.");
             }
-            for room in &missing {
+            for room in &pruned.missing {
                 let action = if confirm {
                     "Removed registry entry for"
                 } else {
@@ -1428,7 +1578,20 @@ fn run(
                 };
                 println!("{action} {}", room.display());
             }
-            if !confirm && !missing.is_empty() {
+            for (recorded, current) in &pruned.moved {
+                println!(
+                    "Kept {}: the room is now at {}",
+                    recorded.display(),
+                    current.display()
+                );
+            }
+            for room in &pruned.pending {
+                println!(
+                    "Kept {}: an interrupted rename fences it; `roomia status` in the room names the operation to recover",
+                    room.display()
+                );
+            }
+            if !confirm && !pruned.missing.is_empty() {
                 println!("Run `roomia rooms prune --confirm` to remove these entries.");
             }
         }

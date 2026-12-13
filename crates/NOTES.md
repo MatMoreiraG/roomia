@@ -51,6 +51,21 @@ automatically. The rooms index and the status line's list of other rooms skip te
 default. `roomia status --json --all` includes them in the index. A temporary room can still be
 opened directly and shows its own jobs. `roomia rooms prune` previews registry entries whose room
 folders are missing. `roomia rooms prune --confirm` removes those entries from the registry only.
+Prune and `roomia status --json` first run the room locator's discovery (`RoomPaths`): an enrolled
+room found at a new folder keeps its entry and is listed there, and one fenced by an interrupted
+rename keeps its entry too.
+
+`roomia rooms rename NAME` (Linux, GNU libc) renames the room's project folder inside its parent
+through the core rename journal (`room_locator::rename`), which repairs retained checkouts, the
+merge queue, the integration checkout, the registry, the workspace binding and trust. The CLI
+refuses while a leader of the room runs (`leaders::blocking_for`), sweeps records of exited
+leaders, stages the saved leader sessions before the move (`leaders::stage_history_move`) and
+moves them after the commit (`commit_history_move`). A saved leader folder outside the project
+(the shell's folder) is kept. `roomia rooms recover-rename OPERATION` (hidden) finishes an
+interrupted rename and then moves saved sessions left under the original key.
+`roomia rooms relink [--workspace DIR]` verifies the room at its current folder by marker and
+directory identity and moves saved sessions left under an earlier key. Core cannot yet adopt a
+move made outside Roomia, so for a moved room relink only reports the recorded and found folders.
 
 Quota percentages show usage except for agy’s provider display, which shows quota remaining. Codex reads the last rate-limit record in the newest matching rollout under `CODEX_HOME` (default `~/.codex`). Expired Claude and Codex windows show zero. Account quota caches live in `$XDG_CACHE_HOME/roomia` (default `~/.cache/roomia`). Roomia also reads older room-local Claude events and agy refusals.
 
