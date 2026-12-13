@@ -913,8 +913,8 @@ impl Step<'_> {
         let checkout = workspace::integration_checkout(self.room)?;
         checkout.checkout(sha)?;
         let changed = self.pending.worktree.changed_paths(&self.pending.head)?;
-        let cmds =
-            test_runner::plan_for_checkout(self.room, &policy.tests, checkout.path(), &changed);
+        let (cmds, closure_note) =
+            test_runner::plan_with_closure(self.room, &policy.tests, checkout.path(), &changed);
         if cmds.is_empty() {
             return Ok(Tested::Unverified(
                 "no test command is configured in [tests] for the changed paths; landed without tests".into(),
@@ -933,11 +933,14 @@ impl Step<'_> {
             None
         };
         self.log.line(format!(
-            "testing {sha} in {} ({} command{}, sandbox {})",
+            "testing {sha} in {} ({} command{}, sandbox {}{})",
             checkout.path().display(),
             cmds.len(),
             if cmds.len() == 1 { "" } else { "s" },
             if sandbox.is_some() { "on" } else { "off" },
+            closure_note
+                .map(|note| format!("; {note}"))
+                .unwrap_or_default(),
         ));
         let opts = RunOpts {
             timeout: policy.merge.test_timeout,
