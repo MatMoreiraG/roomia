@@ -1271,8 +1271,8 @@ pub const ROUTING_FIELDS: &[Row] = &[
         "tiers",
         "Tiers",
         RowKind::List,
-        "Junior and senior routing tiers.",
-        "the adapter's tiers",
+        "Light, medium, and heavy routing tiers.",
+        "all tiers if omitted from an agent table",
     )
     .advanced(),
     row(

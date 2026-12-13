@@ -1772,7 +1772,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         dir.path(),
         &[
             tool(1, "route", json!({"task":"Format files"})),
-            tool(2, "route", json!({"task":"Format files","tier":"senior"})),
+            tool(2, "route", json!({"task":"Format files","tier":"heavy"})),
         ],
         false,
     )?;
@@ -1797,7 +1797,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             tool(
                 2,
                 "call_agent",
-                json!({"plan":"none","agent":"auto","tier":"junior","task":"Design a cache","model":"opencode/iceman-free",
+                json!({"plan":"none","agent":"auto","tier":"light","task":"Design a cache","model":"opencode/iceman-free",
                        "model_reason": "Exercise the same explicit model on both attempts.",
                        "reason":"standalone: Exercise the same explicit model on both attempts."}),
             ),
@@ -1842,10 +1842,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             .args(args)
             .output()
     };
-    let preview = cli(&["route", "Format files", "--tier", "senior"])?;
+    let preview = cli(&["route", "Format files", "--tier", "heavy"])?;
     assert!(preview.status.success());
     let preview = String::from_utf8(preview.stdout)?;
-    assert!(preview.starts_with("codex: senior task"));
+    assert!(preview.starts_with("codex: heavy task"));
     assert!(preview.contains("codex (model example/codex,"));
     let turn = cli(&[
         "call",
@@ -6297,7 +6297,7 @@ fn routes_instances_and_requires_opt_in_for_sibling_failover() -> Result<()> {
         "\
         [codex]\nsandbox = 'off'\n\
         [codex2]\nadapter = 'codex'\nconfig_dir = '~/second'\nlabel = 'Work'\nweight = 10\nsandbox = 'off'\n\
-        [codex-review]\nadapter = 'codex'\ntiers = ['senior']\n",
+        [codex-review]\nadapter = 'codex'\ntiers = ['heavy']\n",
     )?;
     let codex = home.join("codex");
     fs::write(
@@ -6531,7 +6531,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             tool(
                 2,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","tier":"junior","task":"read"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","tier":"light","task":"read"}),
             ),
             tool(
                 3,
@@ -6959,7 +6959,7 @@ fn opencode_free_limit_falls_back_and_learns_from_stats() -> Result<()> {
     trust_fixture(&room, home)?;
     fs::write(
         room.path().join("routing.toml"),
-        "[opencode]\nweight = 10\nsandbox = 'off'\n[codex]\nweight = 1\ntiers = ['junior', 'senior']\n",
+        "[opencode]\nweight = 10\nsandbox = 'off'\n[codex]\nweight = 1\ntiers = ['light', 'medium', 'heavy']\n",
     )?;
     let opencode = home.join("opencode");
     fs::write(
@@ -7201,7 +7201,7 @@ printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
     fs::set_permissions(agy, fs::Permissions::from_mode(0o700))?;
     let route = || {
         cli(&room, home)
-            .args(["route", "--tier", "senior", "review this"])
+            .args(["route", "--tier", "heavy", "review this"])
             .output()
     };
     assert!(route()?.status.success());
@@ -7306,7 +7306,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
     )?;
     write_call_defaults(home, json!({"agy": {"model": "gemini-4-carbon-high"}}))?;
     let output = cli(&room, home)
-        .args(["route", "--tier", "senior", "review this"])
+        .args(["route", "--tier", "heavy", "review this"])
         .output()?;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout)?;
@@ -7314,7 +7314,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 
     write_call_defaults(home, json!({"agy": {"model": "claude-opus-5-5-high"}}))?;
     let output = cli(&room, home)
-        .args(["route", "--tier", "senior", "review this"])
+        .args(["route", "--tier", "heavy", "review this"])
         .output()?;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout)?;
@@ -8598,7 +8598,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         &[tool(
             2,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","task":"Format files","tier":"junior","estimate":30,"background":false}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","task":"Format files","tier":"light","estimate":30,"background":false}),
         )],
         false,
     )?;
@@ -9677,7 +9677,7 @@ fn cursor_is_routed_only_while_logged_in() -> Result<()> {
         String::from_utf8_lossy(&picked.stderr)
     );
     let stdout = String::from_utf8(picked.stdout)?;
-    assert!(stdout.starts_with("cursor: junior task"), "{stdout}");
+    assert!(stdout.starts_with("cursor: light task"), "{stdout}");
 
     // Logged out (and the cached answer gone): not eligible.
     fs::write(root.path().join("logged-out"), "")?;
@@ -9924,7 +9924,7 @@ fn devin_is_routed_only_while_logged_in() -> Result<()> {
         String::from_utf8_lossy(&picked.stderr)
     );
     let stdout = String::from_utf8(picked.stdout)?;
-    assert!(stdout.starts_with("devin: junior task"), "{stdout}");
+    assert!(stdout.starts_with("devin: light task"), "{stdout}");
 
     // Logged out (and the cached answer gone): not eligible.
     fs::write(root.path().join("logged-out"), "")?;

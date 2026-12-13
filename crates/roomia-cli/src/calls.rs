@@ -571,7 +571,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let strict = options.mcp || detached;
     let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
     let tier = options.tier.unwrap_or_else(|| infer_tier(task));
-    let count = if options.mcp && tier == Tier::Junior {
+    let count = if options.mcp && tier == Tier::Light {
         2
     } else {
         1
