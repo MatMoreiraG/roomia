@@ -59,6 +59,7 @@ pub mod rooms;
 pub mod settings;
 pub mod settings_view;
 pub mod sysload;
+pub mod updates;
 pub mod vault_index;
 pub mod vault_index_sync;
 

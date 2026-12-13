@@ -43,6 +43,7 @@ use crate::{
             PROFILE_MENU, Page, RoomAction, RoomPage, SAVE_AS, SettingsView, Status, Value, marker,
             performance_value, room_folder, room_row, room_value,
         },
+        updates::{self, Curl, Outcome as UpdateOutcome},
     },
     theme::{self, Problem, Theme},
 };
@@ -206,6 +207,10 @@ pub struct SettingsWindow {
     misc_read: Option<Arc<MiscRead>>,
     misc_read_id: u64,
     misc_error: Option<(String, String)>,
+    /// The About page's last update check; `None` before the first one.
+    update_check: Option<UpdateOutcome>,
+    /// An update check is running.
+    checking_updates: bool,
     fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     dropdown: Dropdown,
@@ -263,6 +268,8 @@ impl SettingsWindow {
             misc_read: None,
             misc_read_id: 0,
             misc_error: None,
+            update_check: None,
+            checking_updates: false,
             fonts: start.fonts,
             applied_appearance: None,
             dropdown: Dropdown::default(),
@@ -789,6 +796,7 @@ impl SettingsWindow {
             Page::Performance => self.performance_page(cx),
             Page::Room => self.room_page_view(cx),
             Page::Misc => self.misc_page(cx),
+            Page::About => self.about_page(cx),
         };
         div()
             .flex_1()
@@ -797,6 +805,103 @@ impl SettingsWindow {
             .flex_col()
             .child(bar)
             .child(body)
+            .into_any_element()
+    }
+
+    /// Asks GitHub for the newest release on a background thread; the button stays disabled until
+    /// the answer is in.
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if self.checking_updates {
+            return;
+        }
+        self.checking_updates = true;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { updates::check(&Curl, &updates::BUILD) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.checking_updates = false;
+                app.update_check = Some(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The build line, Check for updates and a disabled Update, and the check's result line.
+    fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let checking = self.checking_updates;
+        let check = button(&theme, "check-updates", "Check for updates", false)
+            .when(checking, |el| el.opacity(0.5).cursor_default())
+            .when(!checking, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| this.check_updates(cx)))
+            });
+        let update = button(&theme, "update-app", "Update", false)
+            .opacity(0.5)
+            .cursor_default()
+            .tooltip(wrapped_tip(
+                "Coming later".into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                360.,
+            ));
+        let result = if checking {
+            Some(("Checking...".to_owned(), c.muted))
+        } else {
+            self.update_check.as_ref().map(|outcome| {
+                let color = match outcome {
+                    UpdateOutcome::UpToDate => c.good,
+                    UpdateOutcome::Newer(_) => c.accent,
+                    UpdateOutcome::NoReleases | UpdateOutcome::Failed(_) => c.muted,
+                };
+                (outcome.text(), color)
+            })
+        };
+        div()
+            .id("settings-about")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .px(px(FILE_PAGE_INSET))
+            .pt(px(s.pad_small))
+            .bg(hsla(theme.backdrop(c.base)))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .child(Page::About.label()),
+            )
+            .child(
+                div()
+                    .font(self.fonts.mono.clone())
+                    .text_color(hsla(c.text))
+                    .child(updates::BUILD.line()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(check)
+                    .child(update),
+            )
+            .when_some(result, |el, (text, color)| {
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(color))
+                        .child(text),
+                )
+            })
             .into_any_element()
     }
 
@@ -1239,6 +1344,7 @@ impl SettingsWindow {
                 _ => None,
             },
             Page::Misc => self.misc_read.as_ref()?.path.clone(),
+            Page::About => None,
         }
     }
 
@@ -1425,6 +1531,7 @@ impl SettingsWindow {
                 _ => None,
             },
             Page::Misc => self.misc_read.as_ref()?.data.as_ref().err().cloned(),
+            Page::About => None,
         }
     }
 
@@ -2573,7 +2680,7 @@ impl SettingsWindow {
                 self.run_room_action(action, keep_mine, cx);
                 return;
             }
-            Page::Misc => return,
+            Page::Misc | Page::About => return,
         };
         self.view.busy = true;
         cx.notify();
@@ -2631,6 +2738,9 @@ impl SettingsWindow {
 
     /// Reads the page's file again now, dropping a waiting change.
     fn reload_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::About {
+            return;
+        }
         if page == Page::Misc {
             if !self.view.busy {
                 self.read_misc(true, cx);
@@ -2664,7 +2774,9 @@ impl SettingsWindow {
                             TomlFile::load(&path).ok(),
                             crate::state::hardware::load(&path),
                         ),
-                        Page::Appearance | Page::Room | Page::Misc => unreachable!("handled above"),
+                        Page::Appearance | Page::Room | Page::Misc | Page::About => {
+                            unreachable!("handled above")
+                        }
                     }
                 })
                 .await;
