@@ -1286,6 +1286,27 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                 outcome.retests = retests;
                 outcome.from = Some(landed.from);
                 outcome.to = Some(landed.to);
+                // With no commit to land, the cleanup would delete the only copy of an ignored
+                // report. An error here blocks the job and keeps the checkout.
+                if matches!(tested, Tested::Nothing) {
+                    let paths = jobs.declared_paths(&step.entry.id);
+                    let kept = worktree.keep_deliverables(step.room, &paths)?;
+                    if !kept.is_empty() {
+                        let files: Vec<String> = kept
+                            .iter()
+                            .map(|(file, copy)| format!("{} as {}", file.display(), copy.display()))
+                            .collect();
+                        let note = format!(
+                            "kept files the room branch does not hold: {}",
+                            files.join(", ")
+                        );
+                        if let Err(error) = jobs.add_changes(&step.entry.id, &note) {
+                            step.log
+                                .line(format!("could not record the kept files: {error:#}"));
+                        }
+                        outcome.reason = outcome.reason.map(|reason| format!("{reason}; {note}"));
+                    }
+                }
                 outcome.warning = worktree.cleanup();
                 return Ok(outcome);
             }
@@ -3323,6 +3344,81 @@ echo built > build-output
         );
         // Room branch should not have moved (still at base).
         assert_eq!(fx.head()?, fx.base);
+        Ok(())
+    }
+
+    /// A job that commits nothing and writes `report` into the ignored `deliverables/` of its
+    /// checkout, in a room at `.roomia` that already holds `existing` under that name.
+    fn accept_report_only(existing: Option<&str>) -> Result<(Fixture, Value, MergeOutcome)> {
+        let mut fx = Fixture::new()?;
+        commit(&fx.project, ".gitignore", "/deliverables/\n")?;
+        fx.room = Room::init_with_workspace(fx.project.join(".roomia"), Some(&fx.project))?;
+        fx.config("[merge]\nsandbox_tests = false\n")?;
+        let kept = fx.room.path().join("deliverables");
+        if let Some(existing) = existing {
+            fs::create_dir_all(&kept)?;
+            fs::write(kept.join("audit.md"), existing)?;
+        }
+        let jobs = Jobs::new(&fx.room);
+        let (id, outcome) = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "audit",
+            |id| {
+                let worktree = Worktree::create(&fx.room, id)?;
+                fs::create_dir_all(worktree.path.join("deliverables"))?;
+                fs::write(worktree.path.join("deliverables/audit.md"), "report\n")?;
+                let head = worktree.seal(id, &[])?;
+                let checkout = worktree.path.clone();
+                jobs.save_reply(id, "agent reply")?;
+                jobs.enter_merge(id)?;
+                let outcome = fx.process(id, PendingMerge::new(worktree, head));
+                assert!(!checkout.exists(), "{outcome:?}");
+                jobs.finish_merge(id, outcome.state.landed(), outcome.reason.clone())?;
+                Ok((id.to_owned(), outcome))
+            },
+            |_| json!({"text": "agent reply"}),
+        )?;
+        let record = fx.room.path().join("jobs").join(format!("{id}.json"));
+        let job = serde_json::from_slice(&fs::read(record)?)?;
+        Ok((fx, job, outcome))
+    }
+
+    #[test]
+    fn a_report_only_in_the_worktree_is_kept_after_acceptance() -> Result<()> {
+        let (fx, job, outcome) = accept_report_only(None)?;
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        let copy = fx.room.path().join("deliverables/audit.md");
+        assert_eq!(fs::read_to_string(&copy)?, "report\n");
+        let note = format!("deliverables/audit.md as {}", copy.display());
+        assert!(outcome.reason.unwrap().contains(&note));
+        assert!(job["changes"].as_str().unwrap().contains(&note), "{job}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_identical_kept_report_is_not_duplicated() -> Result<()> {
+        let (fx, job, outcome) = accept_report_only(Some("report\n"))?;
+        assert_eq!(
+            outcome.reason.as_deref(),
+            Some("the room branch already holds the job's work")
+        );
+        assert_eq!(job["changes"], Value::Null);
+        assert_eq!(
+            fs::read_dir(fx.room.path().join("deliverables"))?.count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_different_report_in_the_room_is_not_overwritten() -> Result<()> {
+        let (fx, job, _) = accept_report_only(Some("older\n"))?;
+        let kept = fx.room.path().join("deliverables");
+        assert_eq!(fs::read_to_string(kept.join("audit.md"))?, "older\n");
+        let id = job["id"].as_str().unwrap();
+        let copy = kept.join(format!("audit-{id}.md"));
+        assert_eq!(fs::read_to_string(copy)?, "report\n");
         Ok(())
     }
 }

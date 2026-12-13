@@ -3238,6 +3238,19 @@ impl Jobs {
         self.read(id).map(|job| job.paths).unwrap_or_default()
     }
 
+    /// Adds a line to the job's workspace changes, so a job whose only output is a file Git
+    /// does not track still counts as having changed files.
+    pub(crate) fn add_changes(&self, id: &str, line: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        let changes = job.changes.get_or_insert_default();
+        if !changes.is_empty() {
+            changes.push('\n');
+        }
+        changes.push_str(line);
+        self.save(&job)
+    }
+
     pub(crate) fn record_workspace_warning(&self, id: &str, warning: Option<String>) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
