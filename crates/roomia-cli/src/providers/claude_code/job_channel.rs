@@ -734,7 +734,11 @@ mod tests {
                 "env": {"ROOMIA_LEADER": "claude", "ROOMIA_APP_RECORD": "/a/b"},
             })
         );
-        let moved = repoint(&config, Path::new("/s/.roomia"), Path::new("/opt/bin/roomia"));
+        let moved = repoint(
+            &config,
+            Path::new("/s/.roomia"),
+            Path::new("/opt/bin/roomia"),
+        );
         assert_eq!(moved["args"], json!(["--room", "/s/.roomia", "mcp", FLAG]));
         assert_eq!(moved["command"], "/old/roomia");
         assert_eq!(moved["env"], config["env"]);

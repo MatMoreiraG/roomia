@@ -451,7 +451,8 @@ fn snapshot_files(history: &Path) -> Result<Vec<(String, Vec<u8>)>> {
             continue;
         };
         let _lock = lock_in(history, stem)?;
-        let bytes = fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
+        let bytes =
+            fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
         files.push((name.to_owned(), bytes));
     }
     files.sort();
@@ -581,7 +582,10 @@ pub fn rollback_history_move(dir: &Path, journal: &HistoryMoveJournal) -> Result
         private_dir(&history)?;
         let keep: BTreeSet<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
         for path in session_files(&history) {
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
             if !keep.contains(name) {
                 fs::remove_file(&path)
                     .with_context(|| format!("could not remove {}", path.display()))?;
@@ -649,7 +653,8 @@ pub fn repair_history_located(
             if !newer {
                 save(&target, &saved)?;
             }
-            fs::remove_file(&path).with_context(|| format!("could not remove {}", path.display()))?;
+            fs::remove_file(&path)
+                .with_context(|| format!("could not remove {}", path.display()))?;
             moved += 1;
         }
     }
@@ -689,8 +694,9 @@ mod tests {
         fs::create_dir_all(&old_room)?;
         let old_room = old_room.canonicalize()?;
         let old_project = old_project.canonicalize()?;
-        let home_store = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/home/u".into()))
-            .join(".claude/projects/x");
+        let home_store =
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/home/u".into()))
+                .join(".claude/projects/x");
 
         let mut claude = record(&old_room, &old_project, "claude", "claude", "claude-run");
         claude.session = Some("claude-session".into());
@@ -734,7 +740,10 @@ mod tests {
             assert_eq!(saved.workspace, new_project);
             assert_eq!(saved.room_id.as_deref(), Some("room-1"));
         }
-        let claude_saved = moved.iter().find(|saved| saved.program == "claude").unwrap();
+        let claude_saved = moved
+            .iter()
+            .find(|saved| saved.program == "claude")
+            .unwrap();
         assert_eq!(claude_saved.session_store(), Some(home_store.as_path()));
         assert_eq!(
             claude_saved.transcript.as_deref(),

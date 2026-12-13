@@ -261,14 +261,7 @@ fn configure(
     let server = mcp_server(lead, room, exe, Some(run));
     match service {
         "claude" => {
-            providers::claude_code::lead::configure(
-                &mut cmd,
-                &server,
-                lead,
-                home,
-                extra,
-                channel,
-            );
+            providers::claude_code::lead::configure(&mut cmd, &server, lead, home, extra, channel);
             return Ok(cmd);
         }
         "codex" => providers::codex::lead::configure(&mut cmd, &server, lead),
