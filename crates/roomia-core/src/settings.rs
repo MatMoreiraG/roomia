@@ -14,15 +14,16 @@
 //!   file changed on disk since it was read, they refuse with [`SaveError::ChangedOnDisk`] and
 //!   write nothing; the caller reloads, then sets the key again if the user wants to keep theirs.
 //!
-//! The `config.toml` sections (`profile`, `posture`, `chairs`, `statusline`, `on_finish`) live
-//! here now. [`Settings`] types their fields, and [`SettingsFile::section_toml`] returns any
-//! section present in the file as a TOML table so callers can apply only the keys set here on top
-//! of `config.toml` as a fallback.
+//! On load, any missing `profile`, `posture`, `chairs`, `statusline` and `on_finish` tables
+//! are copied from legacy `config.toml` before it is archived as `config.toml.migrated`.
+//! Readers use the JSON settings. [`SettingsFile::section_toml`] lets readers share their
+//! field handling with room-level TOML overrides.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt, fs, io,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
 
 use anyhow::{Context, Result};
@@ -36,6 +37,8 @@ pub mod toml_file;
 pub use toml_file::TomlFile;
 
 pub const FILE_NAME: &str = "settings.json";
+const LEGACY_FILE: &str = "config.toml";
+const MIGRATED_FILE: &str = "config.toml.migrated";
 pub const THEME_FILE_KEY: &str = "theme_file";
 
 /// `settings.json` in the roomia config folder.
@@ -824,7 +827,7 @@ pub const FIELDS: &[Field] = &[
     },
 ];
 
-/// Floating-point keys from `config.toml` that live in `Settings` outside [`FIELDS`].
+/// Floating-point keys in `Settings` outside [`FIELDS`].
 struct FloatField {
     key: &'static str,
     min: f64,
@@ -1667,6 +1670,24 @@ impl SettingsFile {
     /// Reads the file at `path`. A missing file gives the defaults; a file that is not a JSON
     /// object, or a known key with a bad value, is an error naming the line or the key.
     pub fn load(path: &Path) -> Result<Self> {
+        if let Some(legacy) = legacy_path(path) {
+            match fs::symlink_metadata(&legacy) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                found => {
+                    let migration = found
+                        .context("checking for the legacy file")
+                        .and_then(|_| Self::migrate(path, &legacy));
+                    match migration {
+                        Ok(file) => return Ok(file),
+                        Err(error) => report_migration_error(&legacy, &error),
+                    }
+                }
+            }
+        }
+        Self::load_json(path)
+    }
+
+    fn load_json(path: &Path) -> Result<Self> {
         let read = match fs::read(path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -1687,6 +1708,68 @@ impl SettingsFile {
             unknown,
             read,
         })
+    }
+
+    fn migrate(path: &Path, legacy: &Path) -> Result<Self> {
+        let _lock = lock_parent(path)?;
+        let mut file = Self::load_json(path)?;
+        match fs::symlink_metadata(legacy) {
+            Ok(_) => {}
+            // Another reader completed migration before we acquired the lock.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(file),
+            Err(error) => return Err(error).context("checking the legacy file"),
+        }
+        let text = fs::read_to_string(legacy).context("reading the legacy file")?;
+        let archive = legacy.with_file_name(MIGRATED_FILE);
+        match fs::symlink_metadata(&archive) {
+            Ok(_) => anyhow::bail!("{} already exists", archive.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("checking the archive path"),
+        }
+        let mut old: toml::Table = toml::from_str(&text).context("parsing the legacy file")?;
+        let mut root = file.root.clone();
+
+        // The old status line also accepted flat keys, overridden by its table.
+        if !root.contains_key("statusline") {
+            let mut fields: toml::Table = old
+                .iter()
+                .filter(|(key, _)| is_known_key(&format!("statusline.{key}")))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            if !fields.is_empty() {
+                let table = old
+                    .entry("statusline".to_owned())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                let table = table.as_table_mut().context("statusline must be a table")?;
+                if let Some(toml::Value::Table(flat)) = fields.get_mut("default_models")
+                    && let Some(toml::Value::Table(models)) = table.get_mut("default_models")
+                {
+                    flat.extend(std::mem::take(models));
+                    *models = std::mem::take(flat);
+                }
+                fields.extend(std::mem::take(table));
+                *table = fields;
+            }
+        }
+
+        for name in ["profile", "posture", "chairs", "statusline", "on_finish"] {
+            if !root.contains_key(name)
+                && let Some(section) = old.remove(name)
+            {
+                anyhow::ensure!(section.is_table(), "{name} must be a table");
+                root.insert(
+                    name.to_owned(),
+                    from_toml(section).with_context(|| format!("converting {name} to JSON"))?,
+                );
+            }
+        }
+        if root != file.root {
+            file.save_locked(root)
+                .context("copying tables to settings.json")?;
+        }
+        fs::rename(legacy, &archive)
+            .with_context(|| format!("archiving the legacy file at {}", archive.display()))?;
+        Ok(file)
     }
 
     /// Reads `settings.json` in the roomia config folder.
@@ -1775,9 +1858,30 @@ impl SettingsFile {
     }
 
     fn save(&mut self, root: Map<String, Value>) -> Result<(), SaveError> {
-        let (settings, unknown) = check(&root).map_err(SaveError::Invalid)?;
         // Held from the check to the rename, so another writer cannot slip in between.
         let _lock = lock_parent(&self.path)?;
+        if let Some(legacy) = legacy_path(&self.path) {
+            match fs::symlink_metadata(&legacy) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(SaveError::Io(format!(
+                        "resolve the pending migration of {} before saving settings",
+                        legacy.display()
+                    )));
+                }
+                Err(error) => {
+                    return Err(SaveError::Io(format!(
+                        "checking {}: {error}",
+                        legacy.display()
+                    )));
+                }
+            }
+        }
+        self.save_locked(root)
+    }
+
+    fn save_locked(&mut self, root: Map<String, Value>) -> Result<(), SaveError> {
+        let (settings, unknown) = check(&root).map_err(SaveError::Invalid)?;
         let disk = self
             .disk()
             .map_err(|error| SaveError::Io(format!("{error:#}")))?;
@@ -1804,6 +1908,22 @@ impl SettingsFile {
         self.unknown = unknown;
         self.read = Some(text.into_bytes());
         Ok(())
+    }
+}
+
+fn legacy_path(path: &Path) -> Option<PathBuf> {
+    (path.file_name()? == FILE_NAME).then(|| path.with_file_name(LEGACY_FILE))
+}
+
+fn report_migration_error(legacy: &Path, error: &anyhow::Error) {
+    static REPORTED: LazyLock<Mutex<HashSet<PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    if REPORTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(legacy.to_owned())
+    {
+        eprintln!("roomia: could not migrate {}: {error:#}", legacy.display());
     }
 }
 
@@ -2121,6 +2241,27 @@ fn to_toml(value: &Value) -> Option<toml::Value> {
     })
 }
 
+fn from_toml(value: toml::Value) -> Result<Value> {
+    Ok(match value {
+        toml::Value::String(text) => Value::String(text),
+        toml::Value::Integer(number) => Value::from(number),
+        toml::Value::Float(number) => Value::Number(
+            serde_json::Number::from_f64(number).context("non-finite numbers have no JSON form")?,
+        ),
+        toml::Value::Boolean(flag) => Value::Bool(flag),
+        toml::Value::Datetime(date) => Value::String(date.to_string()),
+        toml::Value::Array(items) => {
+            Value::Array(items.into_iter().map(from_toml).collect::<Result<_>>()?)
+        }
+        toml::Value::Table(table) => Value::Object(
+            table
+                .into_iter()
+                .map(|(key, value)| Ok((key, from_toml(value)?)))
+                .collect::<Result<_>>()?,
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -2273,6 +2414,122 @@ mod tests {
             SettingsFile::load(&path).unwrap().settings(),
             file.settings()
         );
+    }
+
+    #[test]
+    fn migrates_all_legacy_tables_once_and_preserves_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let legacy = dir.path().join(LEGACY_FILE);
+        let archive = dir.path().join(MIGRATED_FILE);
+        let original = r#"
+keep_minutes = 8.5
+keep_prompts = 9
+default_models = { codex = "gpt", claude = "haiku" }
+
+[profile]
+default = "mine"
+future = { nested = ["kept", "also kept"] }
+[posture]
+tight_used = 70.5
+[chairs]
+codex = 2
+[statusline]
+keep_prompts = 3
+[statusline.default_models]
+claude = "sonnet"
+[on_finish]
+report = false
+"#;
+        fs::write(&legacy, original).unwrap();
+
+        let mut file = SettingsFile::load(&path).unwrap();
+        let settings = file.settings();
+        assert_eq!(settings.profile.default, "mine");
+        assert_eq!(settings.posture.tight_used, 70.5);
+        assert_eq!(settings.chairs["codex"], 2);
+        assert_eq!(settings.statusline.keep_prompts, 3);
+        assert_eq!(settings.statusline.keep_minutes, 8.5);
+        assert_eq!(settings.statusline.default_models["claude"], "sonnet");
+        assert_eq!(settings.statusline.default_models["codex"], "gpt");
+        assert!(!settings.on_finish.report);
+        assert_eq!(file.unknown(), ["profile.future"]);
+        assert_eq!(fs::read_to_string(&archive).unwrap(), original);
+        assert!(!legacy.exists());
+
+        file.unset("profile.default").unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["profile"]["future"],
+            json!({"nested": ["kept", "also kept"]})
+        );
+        assert!(
+            SettingsFile::load(&path)
+                .unwrap()
+                .explicit("profile.default")
+                .is_none()
+        );
+        assert_eq!(fs::read_to_string(archive).unwrap(), original);
+    }
+
+    #[test]
+    fn migration_keeps_an_existing_json_table_in_full() {
+        let (dir, path) = file(r#"{"chairs":{"codex":4},"profile":{},"future":{"keep":true}}"#);
+        let legacy = dir.path().join(LEGACY_FILE);
+        fs::write(
+            &legacy,
+            "[chairs]\ncodex = 2\nclaude = 3\n[profile]\ndefault = 'legacy'\n[on_finish]\nreport = false\n",
+        )
+        .unwrap();
+
+        let settings = SettingsFile::load(&path).unwrap();
+        assert_eq!(
+            settings.settings().chairs,
+            BTreeMap::from([("codex".to_owned(), 4)])
+        );
+        assert!(settings.explicit("profile.default").is_none());
+        assert!(!settings.settings().on_finish.report);
+        assert_eq!(settings.explicit("future.keep"), Some(&json!(true)));
+        assert!(!legacy.exists());
+        assert!(dir.path().join(MIGRATED_FILE).is_file());
+    }
+
+    #[test]
+    fn failed_migration_leaves_both_files_untouched() {
+        for original in ["[profile\n", "[profile]\ndefault = '../invalid'\n"] {
+            let json = r#"{"future":{"keep":true}}"#;
+            let (dir, path) = file(json);
+            let legacy = dir.path().join(LEGACY_FILE);
+            fs::write(&legacy, original).unwrap();
+
+            let mut settings = SettingsFile::load(&path).unwrap();
+            assert!(settings.explicit("profile.default").is_none());
+            assert!(settings.set("profile.default", json!("mine")).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), json);
+            assert_eq!(fs::read_to_string(&legacy).unwrap(), original);
+            assert!(!dir.path().join(MIGRATED_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn migration_preserves_an_existing_archive() {
+        let json = r#"{"future":true}"#;
+        let (dir, path) = file(json);
+        let legacy = dir.path().join(LEGACY_FILE);
+        let archive = dir.path().join(MIGRATED_FILE);
+        fs::write(&legacy, "[chairs]\ncodex = 2\n").unwrap();
+        fs::write(&archive, "# earlier archive\n").unwrap();
+
+        assert!(
+            SettingsFile::load(&path)
+                .unwrap()
+                .settings()
+                .chairs
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), json);
+        assert_eq!(fs::read_to_string(legacy).unwrap(), "[chairs]\ncodex = 2\n");
+        assert_eq!(fs::read_to_string(archive).unwrap(), "# earlier archive\n");
     }
 
     #[test]
@@ -2455,13 +2712,6 @@ mod tests {
         assert_eq!(posture["mode"].as_str(), Some("auto"));
         assert_eq!(posture["tight_used"].as_float(), Some(70.5));
         assert!(!posture.contains_key("leader"));
-        // The table reads the same way config.toml's [chairs] does today.
-        let text = toml::to_string(&toml::Table::from_iter([(
-            "chairs".to_owned(),
-            toml::Value::Table(file.section_toml("chairs").unwrap()),
-        )]))
-        .unwrap();
-        assert_eq!(crate::registry::parse_caps(&text)["claude"], 2);
         assert!(file.section_toml("statusline").is_some());
     }
 

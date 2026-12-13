@@ -30,8 +30,7 @@
 //!
 //! Part 2:
 //! - [`setup`]: the install questionnaire's files: `profiles/NAME.toml` and
-//!   `profile.default` in `settings.json`, which [`default_name`] reads (with `config.toml` as a
-//!   fallback).
+//!   `profile.default` in `settings.json`, which [`default_name`] reads.
 //! - [`leader`]: a leader change to a marked setting, written to the room file and logged (what,
 //!   when, why, by whom) in the room's `profile-changes.jsonl`; a fixed setting is refused.
 //! - [`custom`]: compares the room files with [`Profile::render`]. Differences in fixed settings
@@ -191,20 +190,12 @@ pub fn read(name: &str) -> Result<(Source, String)> {
     }
 }
 
-/// The user's default profile: `profile.default` in `settings.json`, falling back to
-/// `[profile] default` in `config.toml`, else [`STANDARD`]. The install questionnaire
-/// ([`setup`]) sets it.
+/// The user's default profile from `settings.json`, or [`STANDARD`].
 pub fn default_name() -> Result<String> {
     Ok(configured_default()?.unwrap_or_else(|| STANDARD.into()))
 }
 
-/// The user `config.toml`, kept as a fallback for `[profile] default`.
-pub fn config_file() -> Option<PathBuf> {
-    config_root().map(|root| root.join("config.toml"))
-}
-
-/// `profile.default` in `settings.json`, falling back to `[profile] default` in `config.toml`,
-/// when set.
+/// The explicit `profile.default` in `settings.json`, when set.
 pub fn configured_default() -> Result<Option<String>> {
     let Some(dir) = config_root() else {
         return Ok(None);
@@ -213,34 +204,10 @@ pub fn configured_default() -> Result<Option<String>> {
 }
 
 pub(crate) fn configured_default_in(dir: &Path) -> Result<Option<String>> {
-    let settings_path = dir.join(settings::FILE_NAME);
-    let file = SettingsFile::load(&settings_path)?;
-    if file.explicit("profile.default").is_some() {
-        return Ok(Some(file.settings().profile.default.clone()));
-    }
-    let path = dir.join("config.toml");
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    let default = (|| -> Result<Option<String>> {
-        let mut root: toml::Table = toml::from_str(&text)?;
-        let Some(mut table) = field::<toml::Table>(&mut root, "profile")? else {
-            return Ok(None);
-        };
-        let name = field::<String>(&mut table, "default")?;
-        known_fields(&table, "profile")?;
-        if let Some(name) = &name {
-            ensure!(
-                valid_name(name),
-                "invalid profile name {name:?} in profile.default"
-            );
-        }
-        Ok(name)
-    })()
-    .with_context(|| format!("reading {}", path.display()))?;
-    Ok(default)
+    let file = SettingsFile::load(&dir.join(settings::FILE_NAME))?;
+    Ok(file
+        .explicit("profile.default")
+        .map(|_| file.settings().profile.default.clone()))
 }
 
 /// One line of `roomia profile list`.
@@ -1134,52 +1101,16 @@ weekly_cap = 80
     }
 
     #[test]
-    fn configured_default_reads_settings_json_before_config_toml() -> Result<()> {
-        // Only settings.json.
-        let json_only = tempfile::tempdir()?;
+    fn configured_default_reads_settings_json() -> Result<()> {
+        let config = tempfile::tempdir()?;
+        assert_eq!(configured_default_in(config.path())?, None);
         fs::write(
-            json_only.path().join("settings.json"),
+            config.path().join("settings.json"),
             r#"{"profile": {"default": "from-json"}}"#,
         )?;
         assert_eq!(
-            configured_default_in(json_only.path())?.as_deref(),
+            configured_default_in(config.path())?.as_deref(),
             Some("from-json")
-        );
-
-        // Only config.toml.
-        let toml_only = tempfile::tempdir()?;
-        fs::write(
-            toml_only.path().join("config.toml"),
-            "[profile]\ndefault = \"from-toml\"\n",
-        )?;
-        assert_eq!(
-            configured_default_in(toml_only.path())?.as_deref(),
-            Some("from-toml")
-        );
-
-        // Both present with a conflict: settings.json wins.
-        let both = tempfile::tempdir()?;
-        fs::write(
-            both.path().join("config.toml"),
-            "[profile]\ndefault = \"from-toml\"\n",
-        )?;
-        fs::write(
-            both.path().join("settings.json"),
-            r#"{"profile": {"default": "from-json"}}"#,
-        )?;
-        assert_eq!(
-            configured_default_in(both.path())?.as_deref(),
-            Some("from-json")
-        );
-
-        // settings.json without profile.default falls back to config.toml.
-        fs::write(
-            both.path().join("settings.json"),
-            r#"{"poll": {"room_ms": 500}}"#,
-        )?;
-        assert_eq!(
-            configured_default_in(both.path())?.as_deref(),
-            Some("from-toml")
         );
         Ok(())
     }

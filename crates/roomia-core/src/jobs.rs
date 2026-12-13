@@ -778,8 +778,8 @@ impl Memory {
     }
 }
 
-/// The user-wide caps from `chairs` in the roomia config folder's `settings.json` (or
-/// `config.toml`), `$XDG_CONFIG_HOME/roomia` or `~/.config/roomia`.
+/// The user-wide caps from `chairs` in `settings.json` under `$XDG_CONFIG_HOME/roomia`
+/// or `~/.config/roomia`.
 #[cfg(not(test))]
 fn user_caps() -> BTreeMap<String, usize> {
     registry::user_caps(crate::quota::config_root().as_deref())

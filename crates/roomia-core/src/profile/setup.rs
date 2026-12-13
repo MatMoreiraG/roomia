@@ -231,8 +231,7 @@ pub(crate) fn save_in(profiles: &Path, name: &str, text: &str) -> Result<PathBuf
     Ok(path)
 }
 
-/// Sets `profile.default` in `settings.json`, keeping the rest of the file and never touching
-/// `config.toml`.
+/// Sets `profile.default` in `settings.json`, keeping the rest of the file.
 pub fn set_default(name: &str) -> Result<PathBuf> {
     Profile::load(name)?;
     let path =
@@ -379,21 +378,14 @@ mod tests {
     }
 
     #[test]
-    fn set_default_writes_settings_json_keeping_other_keys_and_leaving_config_toml_alone()
-    -> Result<()> {
+    fn set_default_writes_settings_json_keeping_other_keys() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let toml_path = dir.path().join("config.toml");
         let json_path = dir.path().join("settings.json");
-        fs::write(&toml_path, "# keep\n[profile]\ndefault = \"old\"\n")?;
         fs::write(
             &json_path,
             "{\"poll\": {\"room_ms\": 500}, \"future\": {\"a\": 1}}\n",
         )?;
         set_default_at(&json_path, "mine")?;
-        assert_eq!(
-            fs::read_to_string(&toml_path)?,
-            "# keep\n[profile]\ndefault = \"old\"\n"
-        );
         let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&json_path)?)?;
         assert_eq!(saved["profile"]["default"], "mine");
         assert_eq!(saved["poll"]["room_ms"], 500);
