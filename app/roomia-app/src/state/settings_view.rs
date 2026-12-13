@@ -2386,9 +2386,9 @@ mod tests {
     #[test]
     fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General: 45 rows before, 24 of them advanced.
-        assert_eq!(every_general_row().len(), 45);
-        assert_eq!(general_rows(None).len(), 21);
+        // General: 46 rows (45 before `project_editor`), 24 of them advanced.
+        assert_eq!(every_general_row().len(), 46);
+        assert_eq!(general_rows(None).len(), 22);
         // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
         assert_eq!(APPEARANCE.len(), 18);
         assert_eq!(appearance_rows(None).len(), 16);
