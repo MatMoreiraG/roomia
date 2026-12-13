@@ -922,9 +922,11 @@ impl ProjectView {
                             .when(second, |el| el.border_l_1().border_color(hsla(c.line)))
                             .hover(|el| el.bg(hsla(c.hover)))
                             .child(label)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.set_sub(sub, window, cx)
-                            }))
+                            .on_click(
+                                cx.listener(move |view, _, window, cx| {
+                                    view.set_sub(sub, window, cx)
+                                }),
+                            )
                     },
                 ),
             )

@@ -263,12 +263,7 @@ impl ProjectIssues {
 
     /// `root` is the room's workspace once known, `shown` whether the sub-tab is on screen.
     /// Opening it reads again when the data is old; another workspace starts over.
-    pub(super) fn sync(
-        &mut self,
-        root: Option<&Path>,
-        shown: bool,
-        cx: &mut Context<ProjectView>,
-    ) {
+    pub(super) fn sync(&mut self, root: Option<&Path>, shown: bool, cx: &mut Context<ProjectView>) {
         let other = root.is_some() && self.root.as_deref() != root;
         if other {
             *self = Self::empty(
@@ -455,9 +450,10 @@ impl ProjectIssues {
         let pane = pane
             .child(self.filter_row(theme, cx))
             .children(self.error.clone().map(warning))
-            .children(data.and_then(|data| data.git_error.as_ref()).map(|error| {
-                warning(format!("Work state unknown, git failed: {error}"))
-            }))
+            .children(
+                data.and_then(|data| data.git_error.as_ref())
+                    .map(|error| warning(format!("Work state unknown, git failed: {error}"))),
+            )
             .when(data.is_some_and(|data| data.issues.len() >= LIMIT), |el| {
                 el.child(message(
                     format!("Showing the newest {LIMIT} issues.").into(),
@@ -536,7 +532,8 @@ impl ProjectIssues {
                 if empty {
                     el.text_color(hsla(c.faint)).child("Filter by title")
                 } else {
-                    el.child(before).child(div().text_color(hsla(c.accent)).child("▏"))
+                    el.child(before)
+                        .child(div().text_color(hsla(c.accent)).child("▏"))
                         .child(after)
                 }
             })
@@ -864,7 +861,11 @@ impl ProjectIssues {
             .gap(px(s.pad_small))
             .p(px(s.pad))
             .text_color(hsla(c.text))
-            .child(block().font_weight(FontWeight::SEMIBOLD).child(issue.title.clone()))
+            .child(
+                block()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(issue.title.clone()),
+            )
             .child(small(facts.join(" · ")));
         let body = match &self.detail {
             None => body.child(small("Reading issue…".to_owned())),

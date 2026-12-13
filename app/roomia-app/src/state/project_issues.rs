@@ -279,9 +279,7 @@ impl Filters {
                         .category
                         .as_ref()
                         .is_none_or(|wanted| issue.labels.contains(wanted))
-                    && self
-                        .work
-                        .is_none_or(|work| Work::of(issue, cited) == work)
+                    && self.work.is_none_or(|work| Work::of(issue, cited) == work)
                     && (text.is_empty() || issue.title.to_lowercase().contains(&text))
             })
             .map(|(at, _)| at)
@@ -494,8 +492,14 @@ mod tests {
             remote
         );
         for (code, stderr) in [
-            (4, "To get started with GitHub CLI, please run:  gh auth login"),
-            (1, "HTTP 401: Bad credentials (https://api.github.com/graphql)"),
+            (
+                4,
+                "To get started with GitHub CLI, please run:  gh auth login",
+            ),
+            (
+                1,
+                "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+            ),
         ] {
             assert!(gh_reason(Some(code), stderr).contains("not logged in"));
         }
