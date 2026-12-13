@@ -3,7 +3,6 @@
 use std::{
     env,
     ffi::OsStr,
-    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -74,59 +73,15 @@ impl InstallReview {
     }
 
     pub fn install(self, paths: &Paths) -> Result<()> {
-        let _lock = install::install_lock(&paths.plugins)?;
-        let manifest = self.package.manifest();
-        let id_dir = paths.plugins.join(&manifest.id);
-        match fs::create_dir(&id_dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                ensure!(
-                    fs::symlink_metadata(&id_dir)?.is_dir(),
-                    "Invalid installed plugin directory"
-                );
-            }
-            Err(error) => return Err(error.into()),
-        }
-        if let Some(current) = install::installed_versions(&id_dir)?.into_iter().max() {
-            let version = manifest.version.parse()?;
-            ensure!(
-                current.cmp(&version).is_lt(),
-                "Installed version {current} is at least as new as {version}"
-            );
-        }
-        let destination = id_dir.join(&manifest.version);
-        // The shared installer grants common permissions. Keep its grants isolated
-        // while it prepares and freezes the package on the destination filesystem.
-        let stage = tempfile::tempdir_in(&paths.plugins)?;
-        let staging = Paths::from_roots(stage.path(), stage.path());
-        let id = manifest.id.clone();
-        let package = self.package.install(&staging, By::App, &[])?;
-        let mut published = false;
-        let result = broker::installed(&staging.plugins, &id).and_then(|(_, manifest)| {
-            Grants::update(&paths.grants(), |grants| {
-                let now = Utc::now();
-                grants.revoke(&id, None);
-                grants.renew(&manifest, now)?;
-                for permission in self.permissions.iter().filter(|row| row.granted) {
-                    grants.grant(&manifest, &permission.name, By::App, now)?;
-                }
-                // Moving a directory to a different parent requires write access
-                // to its root. Its contents stay read-only throughout the move.
-                install::set_readonly(&package, false).context("Preparing plugin for publish")?;
-                fs::rename(&package, &destination).context("Publishing plugin")?;
-                published = true;
-                install::set_readonly(&destination, true).context("Freezing installed plugin")?;
-                Ok(())
-            })
-        });
-        if result.is_err() {
-            if published {
-                install::set_readonly(&destination, false).context("Preparing plugin rollback")?;
-                fs::rename(&destination, &package).context("Rolling back plugin install")?;
-            }
-            install::remove(&staging, &id).context("Cleaning up plugin install")?;
-        }
-        result
+        let permissions = self
+            .permissions
+            .into_iter()
+            .filter(|row| row.granted)
+            .map(|row| row.name)
+            .collect::<Vec<_>>();
+        self.package
+            .install_with_permissions(paths, By::App, &permissions)?;
+        Ok(())
     }
 }
 
@@ -243,6 +198,7 @@ pub fn set_permission(
             broker::installed(&paths.plugins, &shown.id).context("Reading the installed plugin")?;
         ensure!(
             current.version == shown.version
+                && current.origin() == shown.origin()
                 && current.module_sha256 == shown.module_sha256
                 && grants::declared(&current, permission)
                 && grants::requested_scope(&current, permission).to_string()
@@ -268,7 +224,7 @@ fn change_permission(
     if enabled {
         grants.grant(manifest, permission, By::App, now)?;
     } else {
-        grants.revoke(&manifest.id, Some(permission));
+        grants.revoke(manifest, Some(permission));
     }
     Ok(())
 }
@@ -276,6 +232,7 @@ fn change_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const MANIFEST: &str = r#"
 schema = 1

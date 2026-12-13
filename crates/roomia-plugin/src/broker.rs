@@ -62,13 +62,7 @@ pub fn installed(plugins: &Path, id: &str) -> Result<(PathBuf, Manifest)> {
         .max()
         .with_context(|| format!("no installed version of {id}"))?;
     let dir = root.join(version.to_string());
-    let manifest = install::read_manifest(&dir)?;
-    ensure!(
-        manifest.id == id && manifest.version == version.to_string(),
-        "manifest ID/version does not match {}",
-        dir.display()
-    );
-    install::read_pin(&dir, &manifest)?;
+    let manifest = install::read_installed(&dir, id, &version)?;
     Ok((dir, manifest))
 }
 
@@ -89,7 +83,8 @@ pub fn verified_component(dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
         dir.display()
     );
     ensure!(path.is_file(), "{} is not a regular file", path.display());
-    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = roomia_plugin_host::read_component(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
     ensure!(
         sha256_hex(&bytes).eq_ignore_ascii_case(expected),
         "module SHA-256 mismatch for {}",
@@ -281,7 +276,7 @@ impl CommonCapabilities {
     }
 
     fn import_granted(&self, call: CommonCall) -> std::result::Result<CommonValue, CommonError> {
-        let store = || Storage::new(&self.storage, &self.manifest.id);
+        let store = || Storage::new(&self.storage, &self.manifest);
         let room = |limit| {
             room_status::Snapshot::read(self.room.as_ref().ok_or(CommonError::Unavailable)?, limit)
                 .map_err(|_| CommonError::Failed("could not read the room status"))
@@ -649,7 +644,7 @@ pub fn run(
         #[cfg(test)]
         test_secret: None,
     };
-    run_session(host, dir, common, log_dir, terminal_notice, None)
+    run_session(host, dir, common, log_dir, |_| {}, None)
 }
 
 pub fn run_in_room(
@@ -660,7 +655,7 @@ pub fn run_in_room(
     log_dir: &Path,
     room: Option<Room>,
 ) -> Result<()> {
-    run_in_room_with_notices(host, dir, manifest, paths, log_dir, room, terminal_notice)
+    run_in_room_with_notices(host, dir, manifest, paths, log_dir, room, |_| {})
 }
 
 /// Run with an optional approver for dangerous calls from unverified plugins.
@@ -678,7 +673,7 @@ pub fn run_in_room_with_approver(
         dir,
         CommonCapabilities::new(paths, manifest, room)?,
         log_dir,
-        terminal_notice,
+        |_| {},
         approver,
     )
 }
@@ -686,11 +681,10 @@ pub fn run_in_room_with_approver(
 /// A notice for the app. Stderr is bounded and escaped before it reaches this API.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuntimeNotice {
-    Unsandboxed(&'static str),
     Stderr(String),
 }
 
-/// Report the sandbox warning before launch and captured diagnostics when the runtime exits.
+/// Report captured diagnostics when the runtime exits.
 pub fn run_in_room_with_notices(
     host: &Path,
     dir: &Path,
@@ -710,49 +704,17 @@ pub fn run_in_room_with_notices(
     )
 }
 
-fn terminal_notice(notice: RuntimeNotice) {
-    if let RuntimeNotice::Unsandboxed(warning) = notice {
-        eprintln!("Warning: {warning}");
-    }
-}
-
 struct RuntimeLaunch {
     command: Command,
     component_path: PathBuf,
-    warning: Option<&'static str>,
-}
-
-fn unsandboxed_runtime(
-    host: &Path,
-    component_path: PathBuf,
-    warning: &'static str,
-) -> RuntimeLaunch {
-    use roomia_core::platform::os::process;
-
-    let mut command = Command::new(host);
-    command.env_clear();
-    process::detach(&mut command);
-    #[cfg(target_os = "linux")]
-    process::close_extra_fds_on_exec(&mut command);
-    RuntimeLaunch {
-        command,
-        component_path,
-        warning: Some(warning),
-    }
 }
 
 #[cfg(target_os = "linux")]
-fn runtime_launch(
-    host: &Path,
-    dir: &Path,
-    component_path: PathBuf,
-    config: &Path,
-) -> Result<RuntimeLaunch> {
+fn runtime_launch(host: &Path, dir: &Path, component_path: PathBuf) -> Result<RuntimeLaunch> {
     linux_runtime_launch(
         host,
         dir,
         component_path,
-        config,
         std::env::var_os("PATH").as_deref(),
     )
 }
@@ -762,71 +724,26 @@ fn linux_runtime_launch(
     host: &Path,
     dir: &Path,
     component_path: PathBuf,
-    config: &Path,
     search_path: Option<&std::ffi::OsStr>,
 ) -> Result<RuntimeLaunch> {
     use roomia_core::platform::linux::{PLUGIN_SANDBOX_DIR, find_bwrap, plugin_sandbox_command};
 
-    if let Some(bwrap) = search_path.and_then(find_bwrap) {
-        let relative = component_path.strip_prefix(dir)?;
-        return Ok(RuntimeLaunch {
-            command: plugin_sandbox_command(&bwrap, dir, host)?,
-            component_path: Path::new(PLUGIN_SANDBOX_DIR).join(relative),
-            warning: None,
-        });
-    }
-    let policy = config.join("host.toml");
-    ensure!(
-        allow_without_bwrap(&policy)?,
-        "plugins require bubblewrap (bwrap). Install it on PATH or explicitly set \
-         [plugins] allow_without_bwrap = true in {}",
-        policy.display()
-    );
-    Ok(unsandboxed_runtime(
-        host,
-        component_path,
-        "Bubblewrap (bwrap) is missing. The plugin is running without an OS sandbox because \
-         allow_without_bwrap is enabled in plugins/host.toml.",
-    ))
-}
-
-#[cfg(target_os = "linux")]
-fn allow_without_bwrap(path: &Path) -> Result<bool> {
-    use toml_edit::DocumentMut;
-
-    let doc = grants::read_text(path)?
-        .parse::<DocumentMut>()
-        .with_context(|| format!("parsing {}", path.display()))?;
-    let Some(plugins) = doc.get("plugins") else {
-        return Ok(false);
-    };
-    let plugins = plugins
-        .as_table_like()
-        .with_context(|| format!("{}: plugins must be a table", path.display()))?;
-    plugins
-        .get("allow_without_bwrap")
-        .map_or(Ok(false), |item| {
-            item.as_bool().with_context(|| {
-                format!(
-                    "{}: plugins.allow_without_bwrap must be a boolean",
-                    path.display()
-                )
-            })
-        })
+    let bwrap = search_path
+        .and_then(find_bwrap)
+        .context("plugins require an OS sandbox. Install bubblewrap (bwrap) on PATH")?;
+    let relative = component_path.strip_prefix(dir)?;
+    Ok(RuntimeLaunch {
+        command: plugin_sandbox_command(&bwrap, dir, host)?,
+        component_path: Path::new(PLUGIN_SANDBOX_DIR).join(relative),
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn runtime_launch(
-    host: &Path,
-    _dir: &Path,
-    component_path: PathBuf,
-    _config: &Path,
-) -> Result<RuntimeLaunch> {
-    Ok(unsandboxed_runtime(
-        host,
-        component_path,
-        "The plugin runtime does not have an OS sandbox on this platform yet.",
-    ))
+fn runtime_launch(_host: &Path, _dir: &Path, _component_path: PathBuf) -> Result<RuntimeLaunch> {
+    bail!(
+        "plugins require an OS sandbox, which is unavailable on {}",
+        std::env::consts::OS
+    )
 }
 
 fn read_runtime_stderr(mut input: impl Read) -> Option<String> {
@@ -860,13 +777,19 @@ fn run_session(
     roomia_plugin_log::check_id(&manifest.id)?;
     let dir = dir.canonicalize()?;
     let path = verified_component(&dir, manifest)?;
-    let verified = install::read_pin(&dir, manifest)?.is_some_and(|pin| pin.verified);
-    let config = common.grants.path.parent().unwrap_or(Path::new("."));
+    let pin = install::read_pin(&dir, manifest)?;
+    ensure!(
+        pin.as_ref()
+            .map_or(manifest::LEGACY_ORIGIN, |pin| pin.origin.as_str())
+            == manifest.origin(),
+        "plugin {} changed origin on disk",
+        manifest.id
+    );
+    let verified = pin.is_some_and(|pin| pin.verified);
     let RuntimeLaunch {
         mut command,
         component_path,
-        warning,
-    } = runtime_launch(host, &dir, path, config)?;
+    } = runtime_launch(host, &dir, path)?;
     fs::create_dir_all(log_dir)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -898,9 +821,6 @@ fn run_session(
         timers: BTreeMap::new(),
     };
     broker.refresh_settings();
-    if let Some(warning) = warning {
-        report(RuntimeNotice::Unsandboxed(warning));
-    }
     let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -938,7 +858,12 @@ fn run_session(
         .join()
         .map_err(|_| anyhow::anyhow!("plugin stderr reader panicked"))?;
     if let Some(stderr) = stderr {
-        report(RuntimeNotice::Stderr(stderr));
+        report(RuntimeNotice::Stderr(stderr.clone()));
+        if status.as_ref().is_ok_and(|status| !status.success()) {
+            let message = format!("plugin sandbox or host failed: {stderr}");
+            session.with_context(|| message.clone())?;
+            bail!("{message}");
+        }
     }
     session?;
     ensure!(status?.success(), "plugin host exited unsuccessfully");
@@ -960,7 +885,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn empty_path_requires_explicit_missing_bwrap_opt_in() {
+    fn missing_bwrap_refuses_runtime_even_with_old_opt_in() {
         use std::ffi::OsStr;
 
         let root = tempfile::tempdir().unwrap();
@@ -968,36 +893,34 @@ mod tests {
         let host = root.path().join("roomia-plugin-host");
         let dir = paths.plugins.join("hello");
         let component = dir.join("plugin.wasm");
-        let launch = || {
-            linux_runtime_launch(
-                &host,
-                &dir,
-                component.clone(),
-                &paths.config,
-                Some(OsStr::new("")),
-            )
-        };
-        assert!(launch().err().unwrap().to_string().contains("bwrap"));
-
-        let config = paths.config.join("host.toml");
         fs::create_dir_all(&paths.config).unwrap();
-        fs::write(&config, "[plugins]\nallow_without_bwrap = false").unwrap();
-        assert!(launch().is_err());
-
-        fs::write(&config, "[plugins]\nallow_without_bwrap = 'true'").unwrap();
+        fs::write(
+            paths.config.join("host.toml"),
+            "[plugins]\nallow_without_bwrap = true",
+        )
+        .unwrap();
+        let error = linux_runtime_launch(&host, &dir, component, Some(OsStr::new("")))
+            .err()
+            .unwrap();
         assert!(
-            launch()
-                .err()
-                .unwrap()
+            error
                 .to_string()
-                .contains("must be a boolean")
+                .contains("Install bubblewrap (bwrap) on PATH")
         );
+    }
 
-        fs::write(&config, "[plugins]\nallow_without_bwrap = true").unwrap();
-        let launch = launch().unwrap();
-        assert_eq!(launch.command.get_program(), host.as_os_str());
-        assert_eq!(launch.component_path, component);
-        assert!(launch.warning.unwrap().contains("without an OS sandbox"));
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn unavailable_platform_sandbox_refuses_runtime() {
+        let error = runtime_launch(
+            Path::new("host"),
+            Path::new("plugin"),
+            "plugin/plugin.wasm".into(),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("OS sandbox"));
+        assert!(error.to_string().contains(std::env::consts::OS));
     }
 
     #[test]
@@ -1208,7 +1131,7 @@ mod tests {
         broker.approvals = Approvals::new(false, Some(Arc::new(DenyAll)));
         let denied = post(&mut broker);
         Grants::update(&dir.path().join(grants::FILE_NAME), |grants| {
-            assert_eq!(grants.revoke("hello", Some("net")), 1);
+            assert_eq!(grants.revoke(&manifest(), Some("net")), 1);
             Ok(())
         })
         .unwrap();
@@ -1239,7 +1162,8 @@ mod tests {
         impl Approver for RevokeOnApproval {
             fn approve(&self, id: &str, permission: &str, _: &str) -> Result<ApprovalDecision> {
                 Grants::update(&self.0, |grants| {
-                    grants.revoke(id, Some(permission));
+                    assert_eq!(id, "hello");
+                    grants.revoke(&manifest(), Some(permission));
                     Ok(ApprovalDecision::AllowForSession)
                 })
             }
@@ -1274,7 +1198,7 @@ mod tests {
         );
         let path = dir.path().join(grants::FILE_NAME);
         Grants::update(&path, |grants| {
-            assert_eq!(grants.revoke("hello", Some("timer")), 1);
+            assert_eq!(grants.revoke(&manifest(), Some("timer")), 1);
             Ok(())
         })
         .unwrap();
@@ -1300,7 +1224,7 @@ mod tests {
             Request::ImportResult(Err(HostError::DeniedWithReason(_)))
         ));
         Grants::update(&path, |grants| {
-            assert_eq!(grants.revoke("hello", Some("net")), 1);
+            assert_eq!(grants.revoke(&manifest(), Some("net")), 1);
             Ok(())
         })
         .unwrap();
@@ -1580,8 +1504,8 @@ mod tests {
             Ok(CommonValue::Quotas(_))
         ));
         Grants::update(&paths.grants(), |grants| {
-            assert_eq!(grants.revoke("hello", Some("storage")), 1);
-            assert_eq!(grants.revoke("hello", Some("room-status")), 1);
+            assert_eq!(grants.revoke(&common.manifest, Some("storage")), 1);
+            assert_eq!(grants.revoke(&common.manifest, Some("room-status")), 1);
             Ok(())
         })?;
         assert!(matches!(

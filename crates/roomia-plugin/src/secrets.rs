@@ -50,7 +50,7 @@ impl<'a> Entry<'a> {
             manifest.id
         );
         Ok(Self {
-            service: format!("roomia-plugin-{}", manifest.id),
+            service: format!("roomia-plugin-{}", manifest.state_key()),
             name,
         })
     }
@@ -324,7 +324,7 @@ mod tests {
             "common = [\"settings\", \"timer\"]",
             "common = [\"settings\", \"timer\", \"secrets\"]",
         );
-        let manifest = Manifest::parse(
+        let mut manifest = Manifest::parse(
             Path::new("manifest.toml"),
             &format!("{text}\n[secrets.names]\napi_key = 'API key'\n"),
         )
@@ -333,6 +333,13 @@ mod tests {
         assert_eq!(entry.service, "roomia-plugin-hello");
         assert_eq!(entry.name, "api_key");
         assert!(Entry::new(&manifest, "other").is_err());
+        manifest.origin = format!("folder-{}", "a".repeat(64));
+        let first = Entry::new(&manifest, "api_key")?.service;
+        manifest.origin = format!("folder-{}", "b".repeat(64));
+        let second = Entry::new(&manifest, "api_key")?.service;
+        assert_ne!(first, second);
+        assert_ne!(first, entry.service);
+        assert_ne!(second, entry.service);
         Ok(())
     }
 

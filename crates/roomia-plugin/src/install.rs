@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use flate2::bufread::MultiGzDecoder;
+use roomia_plugin_log::sha256_hex;
 use tempfile::{NamedTempFile, TempDir};
 use toml_edit::DocumentMut;
 use url::Url;
@@ -95,24 +96,30 @@ impl Package {
             .filter(|text| text.contains("://"))
             .map(Url::parse)
             .transpose()?;
-        let local_commit = if let Some(url) = &url {
+        let (origin, local_commit) = if let Some(url) = &url {
             validate_url(url)?;
             extract_archive(fetch(url)?.reopen()?, &mut stage)?;
-            None
+            let mut url = url.clone();
+            url.set_fragment(None);
+            (format!("url-{}", sha256_hex(url.as_str().as_bytes())), None)
         } else if fs::symlink_metadata(path)?.is_dir() {
-            copy_folder(path, stage.path())?
+            (
+                local_origin(path, "folder")?,
+                copy_folder(path, stage.path())?,
+            )
         } else {
             ensure!(
                 fs::symlink_metadata(path)?.is_file(),
                 "expected a plugin folder or archive"
             );
             extract_archive(File::open(path)?, &mut stage)?;
-            None
+            (local_origin(path, "archive")?, None)
         };
 
-        let manifest = read_manifest(stage.path())?;
+        let mut manifest = read_manifest(stage.path())?;
         check_payload(stage.path(), &manifest)?;
-        let pin = read_pin(stage.path(), &manifest)?;
+        let pin = read_pin_inner(stage.path(), &manifest, false)?;
+        manifest.origin = origin;
         let revision = manifest.build.as_ref().map(|build| build.rev.as_str());
         let commit = revision
             .map(str::to_ascii_lowercase)
@@ -130,6 +137,31 @@ impl Package {
 
     /// Publish a checked package after the caller obtained consent. Dangerous grants are opt-in.
     pub fn install(self, paths: &Paths, by: By, dangerous: &[String]) -> Result<PathBuf> {
+        let mut permissions: Vec<_> = self
+            .manifest
+            .permissions
+            .common
+            .iter()
+            .filter(|permission| grants::declared(&self.manifest, permission))
+            .cloned()
+            .collect();
+        for permission in dangerous {
+            ensure!(
+                self.manifest.permissions.dangerous.contains(permission),
+                "permission {permission:?} was not requested"
+            );
+            permissions.push(permission.clone());
+        }
+        self.install_with_permissions(paths, by, &permissions)
+    }
+
+    /// Publish with the exact permissions selected in the app.
+    pub fn install_with_permissions(
+        self,
+        paths: &Paths,
+        by: By,
+        permissions: &[String],
+    ) -> Result<PathBuf> {
         let _lock = install_lock(&paths.plugins)?;
         let id_dir = paths.plugins.join(&self.manifest.id);
         match fs::create_dir(&id_dir) {
@@ -143,7 +175,22 @@ impl Package {
             Err(error) => return Err(error.into()),
         }
         let version: semver::Version = self.manifest.version.parse()?;
-        if let Some(current) = installed_versions(&id_dir)?.into_iter().max() {
+        let versions = installed_versions(&id_dir)?;
+        for current in &versions {
+            let installed = read_installed(
+                &id_dir.join(current.to_string()),
+                &self.manifest.id,
+                current,
+            )?;
+            ensure!(
+                installed.origin == self.manifest.origin,
+                "plugin {} is already installed from a different origin ({}); this package is from {}. Remove the installed plugin before installing from another origin",
+                installed.id,
+                installed.origin,
+                self.manifest.origin,
+            );
+        }
+        if let Some(current) = versions.into_iter().max() {
             ensure!(
                 version > current,
                 "installed version {current} is at least as new as {version}"
@@ -167,18 +214,9 @@ impl Package {
 
         let commit_grants = Grants::update(&paths.grants(), |grants| {
             let now = Utc::now();
-            grants.revoke(&self.manifest.id, None);
+            grants.revoke(&self.manifest, None);
             grants.renew(&self.manifest, now)?;
-            for permission in &self.manifest.permissions.common {
-                if grants::declared(&self.manifest, permission) {
-                    grants.grant(&self.manifest, permission, by, now)?;
-                }
-            }
-            for permission in dangerous {
-                ensure!(
-                    self.manifest.permissions.dangerous.contains(permission),
-                    "permission {permission:?} was not requested"
-                );
+            for permission in permissions {
                 grants.grant(&self.manifest, permission, by, now)?;
             }
             fs::rename(&payload, &destination)
@@ -198,6 +236,14 @@ impl Package {
         }
         Ok(destination)
     }
+}
+
+fn local_origin(path: &Path, kind: &str) -> Result<String> {
+    let path = path.canonicalize()?;
+    Ok(format!(
+        "{kind}-{}",
+        sha256_hex(path.as_os_str().as_encoded_bytes())
+    ))
 }
 
 pub fn install_lock(plugins: &Path) -> Result<File> {
@@ -268,13 +314,26 @@ pub fn remove(paths: &Paths, id: &str) -> Result<()> {
     let trash = tempfile::tempdir_in(&paths.plugins)?;
     let removed = trash.path().join("package");
     Grants::update(&paths.grants(), |grants| {
-        grants.revoke(id, None);
+        grants.revoke_id(id, None);
         Ok(())
     })?;
     fs::rename(dir, &removed)?;
     make_removable(&removed)?;
     trash.close()?;
     Ok(())
+}
+
+pub(crate) fn read_installed(dir: &Path, id: &str, version: &semver::Version) -> Result<Manifest> {
+    let mut manifest = read_manifest(dir)?;
+    ensure!(
+        manifest.id == id && manifest.version == version.to_string(),
+        "manifest ID/version does not match {}",
+        dir.display()
+    );
+    if let Some(pin) = read_pin(dir, &manifest)? {
+        manifest.origin = pin.origin;
+    }
+    Ok(manifest)
 }
 
 pub(crate) fn read_manifest(dir: &Path) -> Result<Manifest> {
@@ -328,9 +387,14 @@ fn valid_commit(commit: &str) -> bool {
 pub(crate) struct Pin {
     commit: String,
     pub(crate) verified: bool,
+    pub(crate) origin: String,
 }
 
 pub(crate) fn read_pin(dir: &Path, manifest: &Manifest) -> Result<Option<Pin>> {
+    read_pin_inner(dir, manifest, true)
+}
+
+fn read_pin_inner(dir: &Path, manifest: &Manifest, installed: bool) -> Result<Option<Pin>> {
     let path = dir.join(PIN);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -364,9 +428,17 @@ pub(crate) fn read_pin(dir: &Path, manifest: &Manifest) -> Result<Option<Pin>> {
                 .map(str::to_ascii_lowercase),
         "module SHA-256 does not match its pin"
     );
+    let origin = match pin.get("origin").filter(|_| installed) {
+        Some(item) => item
+            .as_str()
+            .filter(|origin| manifest::valid_origin(origin))
+            .context("invalid origin in installed plugin pin")?,
+        None => manifest::LEGACY_ORIGIN,
+    };
     Ok(Some(Pin {
         commit: commit.to_ascii_lowercase(),
         verified: pin.get("verified").and_then(|item| item.as_bool()) == Some(true),
+        origin: origin.to_owned(),
     }))
 }
 
@@ -378,6 +450,7 @@ fn write_pin(dir: &Path, manifest: &Manifest, commit: &str) -> Result<()> {
     }
     // Every currently supported install source is unverified. Discard any package-supplied claim.
     pin["verified"] = toml_edit::value(false);
+    pin["origin"] = toml_edit::value(manifest.origin());
     fs::write(dir.join(PIN), pin.to_string())?;
     Ok(())
 }
@@ -896,6 +969,126 @@ pub(crate) mod tests {
             fs::write(dir.path().join(PIN), format!("{pin}{status}"))?;
             assert_eq!(read_pin(dir.path(), &manifest)?.unwrap().verified, verified);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_keep_the_origin_and_other_sources_are_refused() -> Result<()> {
+        let original = folder()?;
+        let other = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        let first = Package::open(original.path().as_os_str())?;
+        let first_origin = first.manifest().origin.clone();
+        first.install(&paths, By::Terminal, &[])?;
+        let (_, installed) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(installed.origin(), first_origin);
+        let newer = fs::read_to_string(original.path().join(manifest::FILE_NAME))?
+            .replace("version = \"0.1.0\"", "version = \"0.2.0\"");
+        fs::write(other.path().join(manifest::FILE_NAME), &newer)?;
+        fs::write(
+            other.path().join(PIN),
+            format!(
+                "commit = \"{COMMIT}\"\nmodule_sha256 = \"{}\"\norigin = \"{first_origin}\"\n",
+                sha256_hex(MODULE)
+            ),
+        )?;
+        let package = Package::open(other.path().as_os_str())?;
+        let second_origin = package.manifest().origin.clone();
+        assert_ne!(second_origin, first_origin);
+        let error = package
+            .install_with_permissions(&paths, By::App, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already installed from a different origin"));
+        assert!(error.contains(&first_origin) && error.contains(&second_origin));
+        assert!(!paths.plugins.join("hello/0.2.0").exists());
+        assert!(Grants::read(&paths.grants())?.is_granted(&installed, "settings", Utc::now()));
+
+        fs::write(original.path().join(manifest::FILE_NAME), newer)?;
+        Package::open(original.path().as_os_str())?.install(&paths, By::Terminal, &[])?;
+        let (_, updated) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(updated.version, "0.2.0");
+        assert_eq!(updated.origin(), first_origin);
+        remove(&paths, "hello")?;
+        Ok(())
+    }
+
+    #[test]
+    fn url_origins_use_the_requested_address_without_its_fragment() -> Result<()> {
+        let source = folder()?;
+        let archive = archive(source.path())?;
+        let origin = |url: &str| -> Result<String> {
+            let package = Package::open_with(OsStr::new(url), |_| {
+                let mut copy = NamedTempFile::new()?;
+                io::copy(&mut File::open(archive.path())?, &mut copy)?;
+                Ok(copy)
+            })?;
+            Ok(package.manifest().origin.clone())
+        };
+        let first = origin("https://example.test/plugin.tar.gz")?;
+        assert_eq!(
+            first,
+            origin("https://EXAMPLE.test:443/plugin.tar.gz#download")?
+        );
+        assert_ne!(first, origin("https://example.test/other.tar.gz")?);
+        assert_ne!(first, origin("https://other.test/plugin.tar.gz")?);
+        Ok(())
+    }
+
+    #[test]
+    fn install_without_recorded_origin_keeps_legacy_grants_and_paths() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        let dir = paths.plugins.join("hello/0.1.0");
+        fs::create_dir_all(&dir)?;
+        let manifest = read_manifest(source.path())?;
+        fs::copy(
+            source.path().join(manifest::FILE_NAME),
+            dir.join(manifest::FILE_NAME),
+        )?;
+        fs::write(
+            dir.join(PIN),
+            format!(
+                "commit = \"{COMMIT}\"\nmodule_sha256 = \"{}\"\n",
+                sha256_hex(MODULE)
+            ),
+        )?;
+        let now = Utc::now();
+        fs::create_dir_all(&paths.config)?;
+        fs::write(
+            paths.grants(),
+            format!(
+                "[hello.settings]\nmodule_sha256 = \"{}\"\nat = \"{}\"\nby = \"terminal\"\n",
+                manifest.module_sha256.as_deref().unwrap(),
+                (now - chrono::TimeDelta::seconds(1)).to_rfc3339()
+            ),
+        )?;
+        let (_, installed) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(installed.origin(), manifest::LEGACY_ORIGIN);
+        assert!(Grants::read(&paths.grants())?.is_granted(&installed, "settings", now));
+        assert_eq!(
+            crate::settings::prepare(&paths.config, &installed)?,
+            paths.config.join("hello.toml")
+        );
+        let error = Package::open(source.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])
+            .unwrap_err();
+        assert!(error.to_string().contains("different origin (legacy)"));
+        remove(&paths, "hello")?;
+        Ok(())
+    }
+
+    #[test]
+    fn installer_rejects_a_component_over_eight_mib() -> Result<()> {
+        let source = folder()?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(source.path().join("plugin.wasm"))?
+            .set_len(8 * 1024 * 1024 + 1)?;
+        let error = Package::open(source.path().as_os_str()).err().unwrap();
+        assert!(format!("{error:#}").contains("component exceeds 8 MiB"));
         Ok(())
     }
 

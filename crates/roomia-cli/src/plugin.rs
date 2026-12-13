@@ -98,7 +98,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
                 io::stdin().is_terminal(),
             )?;
             let count = Grants::update(&Paths::user()?.grants(), |grants| {
-                Ok(grants.revoke(&id, permission.as_deref()))
+                Ok(grants.revoke_id(&id, permission.as_deref()))
             })?;
             println!("Revoked {count} grant(s) for {id}.");
         }

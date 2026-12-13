@@ -123,7 +123,7 @@ fn read(path: &Path) -> Result<String> {
 }
 
 pub fn file_path(config: &Path, manifest: &Manifest) -> PathBuf {
-    config.join(format!("{}.toml", manifest.id))
+    config.join(format!("{}.toml", manifest.state_key()))
 }
 
 /// Create the settings file on first use and validate any existing overrides.
@@ -179,6 +179,29 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::grants::tests::MANIFEST;
+
+    #[test]
+    fn settings_from_another_origin_are_never_loaded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut manifest = Manifest::parse(
+            Path::new("manifest.toml"),
+            &format!("{MANIFEST}\n[settings]\ninterval = 60\n"),
+        )
+        .unwrap();
+        let legacy = prepare(dir.path(), &manifest)?;
+        std::fs::write(&legacy, "interval = 20\n")?;
+        manifest.origin = format!("url-{}", "a".repeat(64));
+        let first = prepare(dir.path(), &manifest)?;
+        assert_ne!(first, legacy);
+        assert_eq!(std::fs::read_to_string(&first)?, print_defaults(&manifest)?);
+        std::fs::write(&first, "interval = 40\n")?;
+        manifest.origin = format!("url-{}", "b".repeat(64));
+        let second = prepare(dir.path(), &manifest)?;
+        assert_ne!(second, first);
+        assert_eq!(std::fs::read_to_string(second)?, print_defaults(&manifest)?);
+        assert_eq!(std::fs::read_to_string(legacy)?, "interval = 20\n");
+        Ok(())
+    }
 
     #[test]
     fn defaults_overrides_and_typo_preserve_last_good_values() -> Result<()> {

@@ -155,16 +155,66 @@ fn infinite_loop_runs_out_of_fuel() {
 }
 
 #[test]
-fn component_start_is_subject_to_fuel() {
-    let wat = component(
-        "",
-        "(func $start (loop $again (br $again))) (start $start)",
-        "",
+fn brokered_load_rejects_core_and_component_start_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plugin.wasm");
+    let core_start = timer_component().replace(
+        "(func (export \"shutdown\"))",
+        "(func (export \"shutdown\")) (func $start (call $timer-clear (i32.const 1) (i32.const 32))) (start $start)",
     );
-    assert_eq!(
-        init_result(&wat, |load| load.limits.fuel_per_call = 10_000),
-        Err(HostError::Limit(Limit::Fuel))
+    let component_start = component("", "", "").replacen(
+        "(instance $exports",
+        "(start $shutdown) (instance $exports",
+        1,
     );
+    for wat in [core_start, component_start] {
+        write_component(&path, &wat);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_roomia-plugin-host"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut load = load_request(path.clone());
+        load.declared.insert(Capability::Timer);
+        load.granted.insert(Capability::Timer);
+        write_frame(
+            &mut child.stdin.take().unwrap(),
+            &Request::BrokeredLoad(load),
+        )
+        .unwrap();
+        let first: Option<Response> = read_frame(&mut child.stdout.take().unwrap()).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(matches!(
+            first,
+            Some(Response::Loaded(Err(failure)))
+                if failure.error == HostError::Load("WebAssembly start sections are not allowed".into())
+        ));
+    }
+}
+
+#[test]
+fn component_file_over_eight_mib_is_rejected_before_parsing() {
+    let module = tempfile::NamedTempFile::new().unwrap();
+    module.as_file().set_len(8 * 1024 * 1024 + 1).unwrap();
+    let failure = Runtime::load(load_request(module.path().into()))
+        .err()
+        .unwrap();
+    assert!(matches!(failure.error, HostError::Load(message) if message.contains("exceeds 8 MiB")));
+}
+
+#[test]
+fn at_most_four_tables_can_be_instantiated() {
+    for count in [4, 5] {
+        let wat = component("", &"(table 0 funcref)".repeat(count), "");
+        let result = init_result(&wat, |_| {});
+        if count == 4 {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert!(
+                matches!(result, Err(HostError::Load(message)) if message.contains("table count too high"))
+            );
+        }
+    }
 }
 
 #[test]
@@ -214,7 +264,7 @@ fn recursion_hits_call_depth_limit() {
 }
 
 #[test]
-fn undeclared_and_inexact_imports_are_refused_before_start() {
+fn undeclared_and_inexact_imports_are_refused_before_compilation() {
     for name in [
         "roomia:plugin/settings@0.1.0",
         "roomia:plugin/storage@0.1.0",
@@ -225,7 +275,8 @@ fn undeclared_and_inexact_imports_are_refused_before_start() {
         "wasi:cli/environment@0.2.0",
     ] {
         let import = format!("(import \"{name}\" (instance))");
-        let wat = component(&import, "(func $start unreachable) (start $start)", "");
+        // The core function body would also fail validation if it reached compilation.
+        let wat = component(&import, "(func (i32.const 0))", "");
         assert_eq!(
             init_result(&wat, |_| {}),
             Err(HostError::UndeclaredImport(name.into()))
@@ -486,6 +537,17 @@ fn brokered_guest_calls_storage_secrets_and_room_status() {
 
 #[test]
 fn shared_types_do_not_allow_an_undeclared_timer_function() {
+    let wat = component(
+        r#"(import "roomia:plugin/types@0.1.0" (instance (export "clear" (func))))"#,
+        "",
+        "",
+    );
+    assert_eq!(
+        init_result(&wat, |_| {}),
+        Err(HostError::UndeclaredImport(
+            "roomia:plugin/types@0.1.0".into()
+        ))
+    );
     assert_eq!(
         init_result(&timer_component(), |load| {
             load.declared.insert(Capability::Storage);

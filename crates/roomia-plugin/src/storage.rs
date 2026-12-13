@@ -9,6 +9,8 @@ use std::{
 use roomia_plugin_log::sha256_hex;
 use tempfile::NamedTempFile;
 
+use crate::manifest::{Manifest, valid_id};
+
 pub const QUOTA: u64 = 10 * 1024 * 1024;
 pub const MAX_VALUE: usize = 1024 * 1024;
 pub const MAX_KEY: usize = 256;
@@ -33,9 +35,11 @@ pub struct Storage {
 }
 
 impl Storage {
-    pub fn new(root: &Path, id: &str) -> Result<Self> {
-        crate::manifest::valid_id(id).map_err(|_| Error::Invalid("invalid plugin ID"))?;
-        Ok(Self { dir: root.join(id) })
+    pub fn new(root: &Path, manifest: &Manifest) -> Result<Self> {
+        valid_id(&manifest.id).map_err(|_| Error::Invalid("invalid plugin ID"))?;
+        Ok(Self {
+            dir: root.join(manifest.state_key().as_ref()),
+        })
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -204,18 +208,27 @@ fn corrupt() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grants::tests::manifest;
 
     #[test]
     fn isolated_hashed_keys_and_atomic_replacement() {
         let temp = tempfile::tempdir().unwrap();
-        let a = Storage::new(temp.path(), "alpha").unwrap();
-        let b = Storage::new(temp.path(), "beta").unwrap();
+        let mut plugin = manifest();
+        let a = Storage::new(temp.path(), &plugin).unwrap();
+        assert_eq!(a.dir, temp.path().join("hello"));
+        plugin.origin = format!("folder-{}", "a".repeat(64));
+        let b = Storage::new(temp.path(), &plugin).unwrap();
+        plugin.origin = format!("folder-{}", "b".repeat(64));
+        let c = Storage::new(temp.path(), &plugin).unwrap();
         a.set("../user/note", b"hi").unwrap();
         a.set("other", b"one").unwrap();
         a.set("other", b"two").unwrap();
         assert_eq!(a.list("../").unwrap(), ["../user/note"]);
         assert_eq!(a.get("other").unwrap().unwrap(), b"two");
         assert_eq!(b.get("other").unwrap(), None);
+        b.set("other", b"from a different source").unwrap();
+        assert_eq!(c.get("other").unwrap(), None);
+        assert_eq!(a.get("other").unwrap().unwrap(), b"two");
         assert!(a.path("../user/note").is_file());
         a.delete("other").unwrap();
         assert_eq!(a.get("other").unwrap(), None);
@@ -224,7 +237,7 @@ mod tests {
     #[test]
     fn concurrent_writes_respect_quota_and_failed_replacement_keeps_value() {
         let temp = tempfile::tempdir().unwrap();
-        let storage = Storage::new(temp.path(), "alpha").unwrap();
+        let storage = Storage::new(temp.path(), &manifest()).unwrap();
         let data = vec![42; MAX_VALUE - 16];
         std::thread::scope(|scope| {
             let data = &data;
