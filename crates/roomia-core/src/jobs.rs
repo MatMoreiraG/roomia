@@ -144,8 +144,9 @@ pub enum Dismissal {
 
 /// The job records [`Jobs::snapshot`] last parsed, by jobs folder and id, so a long-lived reader
 /// of a large room parses only the records whose files changed.
-static PARSED: LazyLock<Mutex<HashMap<PathBuf, HashMap<String, (FileStamp, Job)>>>> =
-    LazyLock::new(Mutex::default);
+type ParsedRecords = HashMap<String, (FileStamp, Job)>;
+
+static PARSED: LazyLock<Mutex<HashMap<PathBuf, ParsedRecords>>> = LazyLock::new(Mutex::default);
 
 /// Modification time, size and inode. Records are replaced by rename, which changes the inode.
 type FileStamp = (SystemTime, u64, u64);
