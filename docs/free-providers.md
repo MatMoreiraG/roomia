@@ -8,7 +8,8 @@ Limits change, so check the provider page before relying on a number.
 
 ### openrouter
 - Models ending in `:free`, for example `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free`.
-- 50 requests a day without credit, 1000 requests a day with 10 dollars of credit.
+- 20 requests a minute. 50 requests a day with fewer than 10 credits purchased, 1000 a day after that. The tier follows the credits purchased over the life of the account, not the current balance, so spending them does not lower it. The cut is at 9 credits to absorb fees. A negative balance can return 402 even on free models. Failed attempts count toward the daily cap. `GET /api/v1/key` shows `free_model_daily_requests` with used, limit and remaining.
+- Source: https://openrouter.ai/docs/api-reference/limits
 - Training on prompts depends on the model and provider; OpenRouter routes to providers that do not log or train by default unless the model training toggle is enabled.
 - Source: https://openrouter.ai/docs/faq.md
 
