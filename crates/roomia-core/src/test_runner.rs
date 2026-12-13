@@ -153,6 +153,16 @@ pub(crate) fn plan_for_checkout(
     checkout: &Path,
     changed: &[PathBuf],
 ) -> Vec<TestCmd> {
+    plan_with_closure(room, policy, checkout, changed).0
+}
+
+/// [`plan_for_checkout`] plus a note naming the dependent crates it added, for the gate log.
+pub(crate) fn plan_with_closure(
+    room: &Room,
+    policy: &TestPolicy,
+    checkout: &Path,
+    changed: &[PathBuf],
+) -> (Vec<TestCmd>, Option<String>) {
     let steps = policy.command.split(['\n', ';', '&']);
     let root_workspace_test = steps.clone().any(|step| {
         let mut words = step.split_whitespace();
@@ -163,13 +173,14 @@ pub(crate) fn plan_for_checkout(
                 .any(|word| word == "--workspace")
     });
     if !root_workspace_test {
-        return plan(
+        let cmds = plan(
             &policy.command,
             &policy.always,
             &policy.folders,
             &[],
             changed,
         );
+        return (cmds, None);
     }
 
     let workspace = room.workspace();
@@ -205,13 +216,206 @@ pub(crate) fn plan_for_checkout(
         always.push(PathBuf::new());
         always.extend(detected.iter().map(|(folder, _)| folder.clone()));
     }
-    plan(
+    let closure = crate_closure(checkout, changed);
+    let mut changed = changed.to_vec();
+    if let Some(closure) = &closure {
+        changed = closure.apply(&mut always, &policy.folders, changed);
+    }
+    let cmds = plan(
         &policy.command,
         &always,
         &policy.folders,
         &detected,
-        changed,
-    )
+        &changed,
+    );
+    (cmds, closure.map(|closure| closure.note()))
+}
+
+/// The workspace crates a change reaches through path dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrateClosure {
+    /// Crates that contain a changed path.
+    changed: BTreeSet<PathBuf>,
+    /// Crates that depend on a changed crate, directly or through others, and are not changed.
+    dependents: BTreeSet<PathBuf>,
+    /// More than half of the workspace is reached, so the workspace-wide command covers it.
+    workspace_wide: bool,
+}
+
+impl CrateClosure {
+    /// Add the folders the gate must cover. Returns the changed paths left for [`plan`] to match.
+    fn apply(
+        &self,
+        always: &mut Vec<PathBuf>,
+        folders: &BTreeMap<PathBuf, String>,
+        changed: Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
+        if self.workspace_wide {
+            always.push(PathBuf::new());
+            // Only the workspace-wide command runs for these crates.
+            let reached = |path: &Path| {
+                let path = normalize(path);
+                self.changed
+                    .iter()
+                    .chain(&self.dependents)
+                    .any(|folder| path.starts_with(folder))
+            };
+            return changed.into_iter().filter(|path| !reached(path)).collect();
+        }
+        for folder in &self.dependents {
+            if folders.keys().any(|key| normalize(key) == *folder) {
+                always.push(folder.clone());
+            } else {
+                // No override for this crate, so only the root command can run it.
+                always.push(PathBuf::new());
+            }
+        }
+        changed
+    }
+
+    fn note(&self) -> String {
+        let list = |folders: &BTreeSet<PathBuf>| {
+            folders
+                .iter()
+                .map(|folder| folder.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let scope = if self.workspace_wide {
+            "workspace-wide command".to_owned()
+        } else {
+            list(&self.dependents)
+        };
+        format!(
+            "dependents of {} also covered: {scope}",
+            list(&self.changed)
+        )
+    }
+}
+
+/// The changed crates of the workspace at `checkout` and their dependents, read from path
+/// dependencies in the member manifests. `None` when no changed path is in a crate or nothing
+/// depends on the changed crates.
+fn crate_closure(checkout: &Path, changed: &[PathBuf]) -> Option<CrateClosure> {
+    let edges = workspace_edges(checkout)?;
+    let changed_crates: BTreeSet<_> = edges
+        .keys()
+        .filter(|krate| {
+            changed
+                .iter()
+                .any(|path| normalize(path).starts_with(krate))
+        })
+        .cloned()
+        .collect();
+    let mut reached = changed_crates.clone();
+    loop {
+        let more: Vec<_> = edges
+            .iter()
+            .filter(|(krate, deps)| {
+                !reached.contains(*krate) && deps.iter().any(|dep| reached.contains(dep))
+            })
+            .map(|(krate, _)| krate.clone())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        reached.extend(more);
+    }
+    let dependents: BTreeSet<_> = reached.difference(&changed_crates).cloned().collect();
+    if dependents.is_empty() {
+        return None;
+    }
+    Some(CrateClosure {
+        workspace_wide: reached.len() * 2 > edges.len(),
+        changed: changed_crates,
+        dependents,
+    })
+}
+
+/// Each member crate of the Cargo workspace at `root` with the member crates it depends on by
+/// path. Members are literal folders or `folder/*`; `exclude` entries are dropped.
+fn workspace_edges(root: &Path) -> Option<BTreeMap<PathBuf, BTreeSet<PathBuf>>> {
+    let manifest: toml::Value =
+        toml::from_str(&fs::read_to_string(root.join("Cargo.toml")).ok()?).ok()?;
+    let workspace = manifest.get("workspace")?;
+    let strings = |key: &str| -> Vec<PathBuf> {
+        workspace
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.as_str().map(|entry| normalize(Path::new(entry))))
+            .collect()
+    };
+    let exclude = strings("exclude");
+    let mut members = BTreeSet::new();
+    for member in strings("members") {
+        if member.file_name().is_some_and(|name| name == "*") {
+            let parent = member.parent().unwrap_or(Path::new(""));
+            let Ok(entries) = fs::read_dir(root.join(parent)) else {
+                continue;
+            };
+            members.extend(
+                entries
+                    .flatten()
+                    .map(|entry| parent.join(entry.file_name())),
+            );
+        } else {
+            members.insert(member);
+        }
+    }
+    members.retain(|member| {
+        !exclude.contains(member) && root.join(member).join("Cargo.toml").is_file()
+    });
+
+    let mut edges = BTreeMap::new();
+    for member in &members {
+        let deps = fs::read_to_string(root.join(member).join("Cargo.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+            .map(|manifest| path_dependencies(&manifest))
+            .unwrap_or_default();
+        let deps = deps
+            .into_iter()
+            .map(|dep| lexical_join(member, &dep))
+            .filter(|dep| members.contains(dep))
+            .collect();
+        edges.insert(member.clone(), deps);
+    }
+    Some(edges)
+}
+
+/// The `path` values of every dependency table in a crate manifest, target tables included.
+fn path_dependencies(manifest: &toml::Value) -> Vec<PathBuf> {
+    const TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let mut tables: Vec<&toml::Value> = TABLES.iter().filter_map(|key| manifest.get(key)).collect();
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values() {
+            tables.extend(TABLES.iter().filter_map(|key| target.get(key)));
+        }
+    }
+    tables
+        .into_iter()
+        .filter_map(toml::Value::as_table)
+        .flat_map(|table| table.values())
+        .filter_map(|dep| dep.get("path")?.as_str())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// `base.join(relative)` with `.` and `..` resolved without touching the disk.
+fn lexical_join(base: &Path, relative: &Path) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Choose the commands to run for the paths a job changed.
@@ -947,6 +1151,157 @@ mod tests {
                 cmd("", "cargo test --workspace"),
             ]
         );
+    }
+
+    /// A workspace of `crates/*` plus an excluded `app`. Each crate is `(name, path dependencies)`;
+    /// a dependency written as `dev:x` goes in `[dev-dependencies]`, `target:x` in a target table.
+    fn fake_workspace(crates: &[(&str, &[&str])]) -> Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"app\"]\n",
+        )?;
+        fs::create_dir_all(dir.path().join("app"))?;
+        fs::write(dir.path().join("app/Cargo.toml"), "[workspace]\n")?;
+        for (name, deps) in crates {
+            let mut manifest = format!("[package]\nname = \"{name}\"\n");
+            for dep in *deps {
+                let (table, dep) = match dep.split_once(':') {
+                    Some(("dev", dep)) => ("dev-dependencies", dep),
+                    Some(("target", dep)) => ("target.'cfg(unix)'.dependencies", dep),
+                    _ => ("dependencies", *dep),
+                };
+                manifest += &format!("[{table}]\n{dep} = {{ path = \"../{dep}\" }}\n");
+            }
+            let folder = dir.path().join("crates").join(name);
+            fs::create_dir_all(&folder)?;
+            fs::write(folder.join("Cargo.toml"), manifest)?;
+        }
+        Ok(dir)
+    }
+
+    fn closure_of(dir: &tempfile::TempDir, changed: &[&str]) -> Option<CrateClosure> {
+        let changed: Vec<_> = changed.iter().map(PathBuf::from).collect();
+        crate_closure(dir.path(), &changed)
+    }
+
+    fn folder_set(folders: &[&str]) -> BTreeSet<PathBuf> {
+        folders.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_change_in_a_leaf_crate_covers_only_that_crate() -> Result<()> {
+        let dir = fake_workspace(&[
+            ("base", &[]),
+            ("mid", &["base"]),
+            ("leaf", &["mid"]),
+            ("solo", &[]),
+        ])?;
+        assert_eq!(closure_of(&dir, &["crates/leaf/src/lib.rs"]), None);
+        assert_eq!(closure_of(&dir, &["crates/solo/src/lib.rs"]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_in_a_base_crate_covers_its_dependents_through_others() -> Result<()> {
+        let dir = fake_workspace(&[
+            ("base", &[]),
+            ("mid", &["dev:base"]),
+            ("leaf", &["target:mid"]),
+            ("solo", &[]),
+            ("other", &[]),
+            ("more", &[]),
+        ])?;
+        let closure = closure_of(&dir, &["crates/base/src/lib.rs", "README.md"]).unwrap();
+        assert_eq!(closure.changed, folder_set(&["crates/base"]));
+        assert_eq!(
+            closure.dependents,
+            folder_set(&["crates/leaf", "crates/mid"])
+        );
+        assert!(!closure.workspace_wide);
+
+        let folders = folders(&[("crates/base", "cargo test"), ("crates/mid", "cargo test")]);
+        let mut always = Vec::new();
+        let changed = vec![PathBuf::from("crates/base/src/lib.rs")];
+        let changed = closure.apply(&mut always, &folders, changed);
+        // `leaf` has no override, so the root command is what runs it.
+        let planned = plan("cargo test --workspace", &always, &folders, &[], &changed);
+        assert_eq!(
+            planned,
+            vec![
+                cmd("crates/base", "cargo test"),
+                cmd("", "cargo test --workspace"),
+                cmd("crates/mid", "cargo test"),
+            ]
+        );
+        assert_eq!(
+            closure.note(),
+            "dependents of crates/base also covered: crates/leaf, crates/mid"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dependents_with_an_override_do_not_add_the_root_command() -> Result<()> {
+        let dir = fake_workspace(&[
+            ("base", &[]),
+            ("mid", &["base"]),
+            ("a", &[]),
+            ("b", &[]),
+            ("c", &[]),
+        ])?;
+        let closure = closure_of(&dir, &["crates/base/src/lib.rs"]).unwrap();
+        let folders = folders(&[("crates/base", "cargo test"), ("crates/mid", "cargo test")]);
+        let mut always = Vec::new();
+        let changed = closure.apply(
+            &mut always,
+            &folders,
+            vec![PathBuf::from("crates/base/src/lib.rs")],
+        );
+        let planned = plan("cargo test --workspace", &always, &folders, &[], &changed);
+        assert_eq!(
+            planned,
+            vec![
+                cmd("crates/base", "cargo test"),
+                cmd("crates/mid", "cargo test"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn more_than_half_the_workspace_uses_the_workspace_wide_command() -> Result<()> {
+        let dir = fake_workspace(&[
+            ("base", &[]),
+            ("mid", &["base"]),
+            ("leaf", &["base"]),
+            ("solo", &[]),
+        ])?;
+        let closure = closure_of(&dir, &["crates/base/src/lib.rs"]).unwrap();
+        assert!(closure.workspace_wide);
+        let folders = folders(&[("crates/base", "cargo test"), ("crates/mid", "cargo test")]);
+        let mut always = Vec::new();
+        let changed = closure.apply(
+            &mut always,
+            &folders,
+            vec![PathBuf::from("crates/base/src/lib.rs")],
+        );
+        let planned = plan("cargo test --workspace", &always, &folders, &[], &changed);
+        assert_eq!(planned, vec![cmd("", "cargo test --workspace")]);
+        assert_eq!(
+            closure.note(),
+            "dependents of crates/base also covered: workspace-wide command"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_outside_the_crates_adds_nothing() -> Result<()> {
+        let dir = fake_workspace(&[("base", &[]), ("mid", &["base"]), ("solo", &[])])?;
+        assert_eq!(closure_of(&dir, &["README.md", "docs/a.md"]), None);
+        // The nested workspace is not a member.
+        assert_eq!(closure_of(&dir, &["app/src/main.rs"]), None);
+        Ok(())
     }
 
     #[test]
