@@ -7,8 +7,10 @@ static TEST_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)
         \bcargo\s+(?:\+\S+\s+)?(?:test|clippy)(?:[^\w-]|$)
-        | \brun\s+(?:(?:the|all|full|entire|whole|unit|integration|workspace)\s+)*(?:tests|test\s+suites?)\b
+        | \brun\s+(?:(?:the|all|full|entire|whole|unit|integration|workspace|only|your|own|crate)\s+)*(?:tests|test\s+suites?)\b
         | \brun\s+(?:the\s+)?(?:full|entire|whole)\s+test\b
+        | \b(?:never\s+end\s+your\s+turn\s+before|make\s+sure|keep\s+going\s+until)\s+
+            (?:the\s+|your\s+(?:own\s+)?)?tests\s+pass\b
         | \brun\s+clippy\b
         | \b(?:end|finish)\s+with\s+fmt\s*,\s*clippy\s*,?\s+and\s+tests?\b
         | \breport\s+(?:the\s+)?test\s+counts\b
@@ -19,7 +21,7 @@ static TEST_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
 static NEGATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:do\s+not|don['’]t|never|no\s+need|without)\b").unwrap());
 
-/// Return the first task line asking the agent to run tests or clippy or report test counts.
+/// Return the first task line asking the agent to run or pass tests, run clippy, or report test counts.
 pub fn asks_to_run_tests(task: &str) -> Option<String> {
     task.lines().map(str::trim).find_map(|line| {
         // Match through common Markdown formatting while keeping the original line for the error.
@@ -59,6 +61,32 @@ mod tests {
         ] {
             let task = format!("Update the parser.\n  {line}\nReply in English.");
             assert_eq!(asks_to_run_tests(&task).as_deref(), Some(line), "{task}");
+        }
+    }
+
+    #[test]
+    fn flags_requests_for_agent_to_verify_with_tests() {
+        for line in [
+            "Run only your own crate tests, and fix what fails before you finish.",
+            "Never end your turn before your own tests pass.",
+            "Make sure your tests pass before you report.",
+            "Run the crate tests of what you changed.",
+            "Keep going until the tests pass.",
+        ] {
+            let task = format!("Update the parser.\n  {line}\nReply in English.");
+            assert_eq!(asks_to_run_tests(&task).as_deref(), Some(line), "{task}");
+        }
+    }
+
+    #[test]
+    fn skips_test_exclusions_and_references() {
+        for task in [
+            "Do not run the tests, the merge gate does.",
+            "Read tests/mcp.rs lines 100 to 140 to see how the fixture is built.",
+            "Add a test for the empty case.",
+            "The gate runs the tests and resumes you with the failure.",
+        ] {
+            assert_eq!(asks_to_run_tests(task), None, "{task}");
         }
     }
 

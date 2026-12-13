@@ -77,15 +77,21 @@ impl Claude {
         }
         if let Some(role) = role {
             if role.preapproves_cargo() {
-                let allowed =
-                    CARGO_VERIFICATION_COMMANDS.map(|command| format!("Bash({command} *)"));
+                let allowed = ["", "CARGO_TARGET_DIR=* ", "RUSTFLAGS=* "]
+                    .into_iter()
+                    .flat_map(|prefix| {
+                        CARGO_VERIFICATION_COMMANDS
+                            .map(|command| format!("Bash({prefix}{command} *)"))
+                    })
+                    .collect::<Vec<_>>();
                 cmd.args(["--allowedTools", &allowed.join(",")]);
                 prompt.push_str(&format!(
                     "\n\nIn Claude print mode, run {} as plain Bash commands, one per tool call. \
                      The working directory is already the checkout root. Use Cargo's \
                      `--manifest-path` option for nested workspaces. \
-                     Use no `cd`, environment-variable prefix, or `&&`. To keep build output outside the \
-                     checkout, pass `--target-dir /var/tmp/<name>` to `cargo test`, `cargo build` \
+                     Use no `cd` or `&&`. If you need an environment-variable prefix, use a single \
+                     `CARGO_TARGET_DIR=value` or `RUSTFLAGS=value` assignment. To keep build output \
+                     outside the checkout, pass `--target-dir /var/tmp/<name>` to `cargo test`, `cargo build` \
                      or `cargo clippy`, for example \
                      `cargo test --workspace --target-dir /var/tmp/roomia-job-target`. \
                      `cargo fmt` takes no target dir.",
@@ -726,25 +732,64 @@ mod tests {
                 Some(&role),
             );
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
-            assert!(args.windows(2).any(|pair| {
-                pair == [
-                    "--allowedTools",
-                    "Bash(cargo test *),Bash(cargo build *),Bash(cargo clippy *),Bash(cargo fmt *)",
+            let allowed = args
+                .windows(2)
+                .find(|pair| pair[0] == "--allowedTools")
+                .unwrap()[1];
+            assert_eq!(
+                allowed.split(',').take(4).collect::<Vec<_>>(),
+                [
+                    "Bash(cargo test *)",
+                    "Bash(cargo build *)",
+                    "Bash(cargo clippy *)",
+                    "Bash(cargo fmt *)"
                 ]
-            }));
+            );
             assert!(args.windows(2).any(|pair| {
                 pair == ["--disallowedTools", "Agent,Task,mcp__roomia__call_agent"]
             }));
             let prompt = args.last().unwrap();
             assert!(prompt.contains("one per tool call"));
-            assert!(prompt.contains("Use no `cd`, environment-variable prefix, or `&&`."));
+            assert!(prompt.contains("Use no `cd` or `&&`."));
             assert!(prompt.contains("--target-dir /var/tmp/<name>"));
             assert!(
                 prompt.contains("cargo test --workspace --target-dir /var/tmp/roomia-job-target")
             );
-            assert!(!prompt.contains("CARGO_TARGET_DIR="));
             assert_eq!(cmd.get_current_dir(), Some(room.workspace().as_path()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_allowlist_includes_only_supported_environment_prefixes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let role = role(&room, "claude", Some("operator"))?;
+        let cmd =
+            Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let allowed = args
+            .windows(2)
+            .find(|pair| pair[0] == "--allowedTools")
+            .unwrap()[1];
+        assert_eq!(
+            allowed.split(',').skip(4).collect::<Vec<_>>(),
+            [
+                "Bash(CARGO_TARGET_DIR=* cargo test *)",
+                "Bash(CARGO_TARGET_DIR=* cargo build *)",
+                "Bash(CARGO_TARGET_DIR=* cargo clippy *)",
+                "Bash(CARGO_TARGET_DIR=* cargo fmt *)",
+                "Bash(RUSTFLAGS=* cargo test *)",
+                "Bash(RUSTFLAGS=* cargo build *)",
+                "Bash(RUSTFLAGS=* cargo clippy *)",
+                "Bash(RUSTFLAGS=* cargo fmt *)",
+            ]
+        );
+        assert!(
+            args.last()
+                .unwrap()
+                .contains("`CARGO_TARGET_DIR=value` or `RUSTFLAGS=value`")
+        );
         Ok(())
     }
 

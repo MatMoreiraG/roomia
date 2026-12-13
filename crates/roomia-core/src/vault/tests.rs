@@ -1116,6 +1116,33 @@ fn a_batch_accept_moves_three_proposed_decisions() -> Result<()> {
 }
 
 #[test]
+fn accepting_a_decision_changes_only_its_status_line() -> Result<()> {
+    let fixture = Fixture::git();
+    let vault = &fixture.vault;
+    let path = "decisions/use-alpha.md";
+    let body = "# Use alpha\n\nKeep the existing callers.\n\n```yaml\nstatus: proposed\n```\n";
+    let original = format!(
+        "---\ntype: decision\nsummary: Use alpha\nwriter: chair\nstatus: proposed\n---\n{body}"
+    );
+    fixture.write_note(path, &original);
+    vault.commit("chair", "File note")?;
+
+    vault.change_note(
+        NoteActor::Leader("leader"),
+        "use-alpha",
+        NoteChange::Status("accepted".into()),
+    )?;
+
+    let updated = fs::read_to_string(vault.root().join(path))?;
+    assert_eq!(Note::parse(&updated).body, body);
+    assert_eq!(
+        updated,
+        original.replacen("\nstatus: proposed\n", "\nstatus: accepted\n", 1)
+    );
+    Ok(())
+}
+
+#[test]
 fn leader_status_and_user_copy_and_delete_are_committed() -> Result<()> {
     let fixture = Fixture::git();
     let vault = &fixture.vault;
