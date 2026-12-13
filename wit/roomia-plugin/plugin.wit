@@ -1,8 +1,24 @@
 package roomia:plugin@0.1.0;
 
+// Shared types only, no functions. Every capability that returns an error
+// imports it.
 interface types {
-  use settings.{value};
-  use timer.{error};
+  variant value {
+    str(string),
+    int(s64),
+    float(f64),
+    boolean(bool),
+    %list(list<string>),
+  }
+
+  // Denied and revoked calls return `denied`; they never trap.
+  variant error {
+    denied(string),
+    limit(string),
+    invalid(string),
+    unavailable(string),
+    failed(string),
+  }
 }
 
 interface host {
@@ -29,43 +45,33 @@ interface guest {
 }
 
 interface settings {
-  // Value is owned here so a component can import settings by itself.
-  variant value {
-    str(string),
-    int(s64),
-    float(f64),
-    boolean(bool),
-    %list(list<string>),
-  }
+  use types.{value, error};
 
-  get: func(key: string) -> option<value>;
-  keys: func() -> list<string>;
+  get: func(key: string) -> result<option<value>, error>;
+  keys: func() -> result<list<string>, error>;
 }
 
+// The broker holds the timers: 1 s minimum interval, at most 8.
 interface timer {
-  // Error is owned here so a component can import timer by itself.
-  variant error {
-    denied(string),
-    limit(string),
-    invalid(string),
-    unavailable(string),
-    failed(string),
-  }
+  use types.{error};
 
   set-interval: func(ms: u32) -> result<u32, error>;
-  clear: func(id: u32);
+  clear: func(id: u32) -> result<_, error>;
 }
 
+// Key 256 B, value 1 MiB, 10 MiB per plugin.
 interface storage {
   use types.{error};
 
-  get: func(key: string) -> option<list<u8>>;
+  get: func(key: string) -> result<option<list<u8>>, error>;
   set: func(key: string, data: list<u8>) -> result<_, error>;
   delete: func(key: string) -> result<_, error>;
-  %list: func(prefix: string) -> list<string>;
+  %list: func(prefix: string) -> result<list<string>, error>;
 }
 
 interface room-status {
+  use types.{error};
+
   record job {
     id: string,
     agent: string,
@@ -86,9 +92,9 @@ interface room-status {
     chairs-total: u8,
   }
 
-  room: func() -> room-info;
-  jobs: func(limit: u16) -> list<job>;
-  quotas: func() -> list<quota>;
+  room: func() -> result<room-info, error>;
+  jobs: func(limit: u16) -> result<list<job>, error>;
+  quotas: func() -> result<list<quota>, error>;
 }
 
 interface secrets {

@@ -38,6 +38,8 @@ const CAPABILITIES: [Capability; 6] = [
     Capability::RoomStatus,
 ];
 const REVOKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MIN_TIMER_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_TIMERS: usize = 8;
 
 pub fn default_log_dir() -> Option<PathBuf> {
     roomia_plugin_log::default_dir()
@@ -145,8 +147,8 @@ impl CommonCall {
             Import::Room => Self::Room,
             Import::Jobs(limit) => Self::Jobs(limit),
             Import::Quotas => Self::Quotas,
-            Import::TimerSetInterval
-            | Import::TimerClear
+            Import::TimerSet { .. }
+            | Import::TimerClear(_)
             | Import::NetFetch(_)
             | Import::NetFetchOversized { .. } => return None,
         })
@@ -293,7 +295,14 @@ impl CommonCapabilities {
                 store()?.delete(&key)?;
                 CommonValue::Unit
             }
-            CommonCall::StorageList(prefix) => CommonValue::Keys(store()?.list(&prefix)?),
+            CommonCall::StorageList(prefix) => {
+                let keys = store()?.list(&prefix)?;
+                // The runtime refuses a longer list as a protocol fault.
+                if keys.len() > frames::MAX_KEYS {
+                    return Err(CommonError::Limit("storage.list matches over 16384 keys"));
+                }
+                CommonValue::Keys(keys)
+            }
             CommonCall::SecretGet(name) => {
                 let entry = secrets::Entry::new(&self.manifest, &name)
                     .map_err(|_| CommonError::Invalid("secret name is not declared"))?;
@@ -320,11 +329,18 @@ impl CommonCapabilities {
     }
 }
 
+/// A timer the runtime asked for. The broker sends its events.
+struct Timer {
+    interval: Duration,
+    due: Instant,
+}
+
 struct Broker {
     common: CommonCapabilities,
     settings_error: Option<String>,
     log: Writer,
     net: net::Client,
+    timers: BTreeMap<u32, Timer>,
 }
 
 impl Broker {
@@ -347,6 +363,8 @@ impl Broker {
         }
         let result = if !granted {
             Err(HostError::Denied(capability))
+        } else if capability == Capability::Timer {
+            self.timer(call)
         } else {
             match CommonCall::from_import(call) {
                 Some(call) => self
@@ -354,7 +372,6 @@ impl Broker {
                     .import_granted(call)
                     .map(ImportValue::from)
                     .map_err(|error| error.host_error(capability)),
-                None if capability == Capability::Timer => Ok(ImportValue::Unit),
                 None => Err(HostError::Unavailable(capability)),
             }
         };
@@ -367,6 +384,32 @@ impl Broker {
         }
         write_frame(output, &Request::ImportResult(result))?;
         grants
+    }
+
+    /// The broker keeps the timer table. It applies the 1 s minimum and the
+    /// limit of 8 whatever the runtime sends.
+    fn timer(&mut self, call: Import) -> std::result::Result<ImportValue, HostError> {
+        match call {
+            Import::TimerSet { id, ms } => {
+                let interval = Duration::from_millis(ms.into());
+                if interval < MIN_TIMER_INTERVAL {
+                    return Err(HostError::Invalid("minimum timer interval is 1000 ms".into()));
+                }
+                if self.timers.contains_key(&id) {
+                    return Err(HostError::Invalid(format!("timer {id} is already set")));
+                }
+                if self.timers.len() >= MAX_TIMERS {
+                    return Err(HostError::CapabilityLimit("at most 8 active timers".into()));
+                }
+                let due = Instant::now() + interval;
+                self.timers.insert(id, Timer { interval, due });
+            }
+            Import::TimerClear(id) => {
+                self.timers.remove(&id);
+            }
+            _ => return Err(HostError::Unavailable(Capability::Timer)),
+        }
+        Ok(ImportValue::Unit)
     }
 
     fn net_import(&mut self, call: Import, granted: bool, output: &mut impl Write) -> Result<()> {
@@ -492,7 +535,6 @@ impl Broker {
         };
         self.exchange(input, output, Request::BrokeredLoad(load))?;
         let mut activity = self.exchange(input, output, Request::Call(Call::Init))?;
-        let mut timers = BTreeMap::new();
         loop {
             for log in activity.logs.drain(..) {
                 eprintln!("[{}] {:?}", self.common.manifest.id, log.message);
@@ -519,17 +561,12 @@ impl Broker {
             if !effective.contains(&Capability::Timer) {
                 break;
             }
-            ensure!(
-                activity.timers.len() <= 8 && activity.timers.values().all(|&ms| ms >= 1_000),
-                "plugin host reported invalid timers"
-            );
-            timers.retain(|id, _| activity.timers.contains_key(id));
-            for (&id, &ms) in &activity.timers {
-                timers
-                    .entry(id)
-                    .or_insert_with(|| Instant::now() + Duration::from_millis(ms.into()));
-            }
-            let Some((&id, &due)) = timers.iter().min_by_key(|(_, due)| *due) else {
+            let Some((id, due)) = self
+                .timers
+                .iter()
+                .min_by_key(|(_, timer)| timer.due)
+                .map(|(&id, timer)| (id, timer.due))
+            else {
                 break;
             };
             let remaining = due.saturating_duration_since(Instant::now());
@@ -537,7 +574,10 @@ impl Broker {
                 thread::sleep(remaining.min(REVOKE_POLL_INTERVAL));
                 continue;
             }
-            timers.remove(&id);
+            // Due again one interval later, unless the plugin clears it meanwhile.
+            if let Some(timer) = self.timers.get_mut(&id) {
+                timer.due = Instant::now() + timer.interval;
+            }
             activity = self.exchange(
                 input,
                 output,
@@ -620,6 +660,7 @@ fn run_session(host: &Path, dir: &Path, common: CommonCapabilities, log_dir: &Pa
         settings_error: None,
         log,
         net: net::Client::default(),
+        timers: BTreeMap::new(),
     };
     broker.refresh_settings();
     let child = Command::new(host)
@@ -658,7 +699,7 @@ mod tests {
         By,
         tests::{MANIFEST, manifest},
     };
-    use frames::{CallReply, MAX_FRAME_BYTES};
+    use frames::{CallReply, MAX_RESPONSE_FRAME_BYTES};
     use roomia_plugin_log::{Filter, show};
     use std::io::Cursor;
 
@@ -696,6 +737,7 @@ mod tests {
             settings_error: None,
             log,
             net: net::Client::default(),
+            timers: BTreeMap::new(),
         }
     }
 
@@ -733,7 +775,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut broker = broker(dir.path());
         assert_eq!(
-            call(&mut broker, Import::TimerClear),
+            call(&mut broker, Import::TimerClear(1)),
             Request::ImportResult(Ok(ImportValue::Unit))
         );
         let path = dir.path().join(grants::FILE_NAME);
@@ -744,7 +786,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            call(&mut broker, Import::TimerClear),
+            call(&mut broker, Import::TimerClear(1)),
             Request::ImportResult(Err(HostError::Denied(Capability::Timer)))
         );
         assert_eq!(
@@ -908,12 +950,55 @@ mod tests {
     fn broker_stops_after_an_oversized_header_without_reading_the_payload() {
         let dir = tempfile::tempdir().unwrap();
         let mut broker = broker(dir.path());
-        let mut input = Cursor::new((MAX_FRAME_BYTES as u32 + 1).to_le_bytes());
+        // The runtime's frames have the smaller cap.
+        let mut input = Cursor::new((MAX_RESPONSE_FRAME_BYTES as u32 + 1).to_le_bytes());
         let error = broker
             .exchange(&mut input, &mut Vec::new(), Request::Call(Call::Init))
             .unwrap_err();
-        assert_eq!(error.to_string(), "frame exceeds 9 MiB");
+        assert_eq!(error.to_string(), "frame exceeds 2 MiB");
         assert_eq!(input.position(), 4);
+        broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn broker_keeps_the_timer_table_and_applies_its_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        assert_eq!(
+            call(&mut broker, Import::TimerSet { id: 1, ms: 999 }),
+            Request::ImportResult(Err(HostError::Invalid(
+                "minimum timer interval is 1000 ms".into()
+            )))
+        );
+        for id in 1..=8 {
+            assert_eq!(
+                call(&mut broker, Import::TimerSet { id, ms: 1_000 }),
+                Request::ImportResult(Ok(ImportValue::Unit))
+            );
+        }
+        assert_eq!(
+            call(&mut broker, Import::TimerSet { id: 8, ms: 1_000 }),
+            Request::ImportResult(Err(HostError::Invalid("timer 8 is already set".into())))
+        );
+        assert_eq!(
+            call(&mut broker, Import::TimerSet { id: 9, ms: 1_000 }),
+            Request::ImportResult(Err(HostError::CapabilityLimit(
+                "at most 8 active timers".into()
+            )))
+        );
+        assert_eq!(
+            call(&mut broker, Import::TimerClear(3)),
+            Request::ImportResult(Ok(ImportValue::Unit))
+        );
+        assert_eq!(
+            call(&mut broker, Import::TimerSet { id: 9, ms: 2_000 }),
+            Request::ImportResult(Ok(ImportValue::Unit))
+        );
+        assert_eq!(
+            broker.timers.keys().copied().collect::<Vec<_>>(),
+            [1, 2, 4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!(broker.timers[&9].interval, Duration::from_secs(2));
         broker.log.close().unwrap();
     }
 

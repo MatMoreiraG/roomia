@@ -2,20 +2,26 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bindings::roomia::plugin::{host, net, room_status, secrets, settings, storage, timer};
+use crate::bindings::roomia::plugin::{
+    host, net, room_status, secrets, settings, storage, timer, types,
+};
 use crate::frames::{
     API_VERSION, Activity, Capability, HostError, Import, ImportValue, Level, Limit, Load, Log,
-    MAX_NET_HEAD_BYTES, MAX_NET_REQUEST_BODY_BYTES, NetRequest, Value,
+    MAX_LOG_MESSAGE_BYTES, MAX_LOGS_PER_CALL, MAX_NET_HEAD_BYTES, MAX_NET_REQUEST_BODY_BYTES,
+    MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES, MAX_STRING_BYTES, NetRequest, Value,
 };
 use crate::limits::Resources;
 use crate::{check_string, truncate_string};
 
 pub(crate) type Broker = Box<dyn FnMut(Import) -> io::Result<Result<ImportValue, HostError>>>;
 
+/// A capability call's reply: a value or an error the plugin handles itself.
+/// The outer error is a trap.
+type Reply<T> = wasmtime::Result<Result<T, types::Error>>;
+
 pub(crate) struct Host {
     pub resources: Resources,
     pub deadline: Instant,
-    pub timers: BTreeMap<u32, u32>,
     plugin_id: String,
     granted: BTreeSet<Capability>,
     settings: BTreeMap<String, Value>,
@@ -31,7 +37,6 @@ impl Host {
         Self {
             resources: Resources { memory_bytes },
             deadline: Instant::now(),
-            timers: BTreeMap::new(),
             plugin_id: load.plugin_id,
             granted: load.granted,
             settings: load.settings,
@@ -54,7 +59,6 @@ impl Host {
         Activity {
             logs: std::mem::take(&mut self.logs),
             denied: std::mem::take(&mut self.denied),
-            timers: self.timers.clone(),
         }
     }
 
@@ -79,9 +83,19 @@ impl Host {
         Ok(match call {
             Import::SettingsGet(key) => Ok(ImportValue::Setting(self.settings.get(&key).cloned())),
             Import::SettingsKeys => Ok(ImportValue::Keys(self.settings.keys().cloned().collect())),
-            Import::TimerSetInterval | Import::TimerClear => Ok(ImportValue::Unit),
+            // Without a broker nothing keeps timers or sends their events.
+            Import::TimerSet { .. } | Import::TimerClear(_) => Ok(ImportValue::Unit),
             _ => Err(HostError::Unavailable(capability)),
         })
+    }
+
+    /// Denied, revoked and other capability errors go back to the plugin.
+    /// Deadline and protocol faults trap.
+    fn call<T>(&mut self, call: Import, lift: impl FnOnce(ImportValue) -> Option<T>) -> Reply<T> {
+        match self.import(call)? {
+            Ok(value) => lift(value).map(Ok).ok_or_else(unexpected_reply),
+            Err(error) => Ok(Err(capability_error(error)?)),
+        }
     }
 }
 
@@ -107,9 +121,9 @@ impl host::Host for Host {
         {
             self.log_times.pop_front();
         }
-        if self.log_times.len() < 20 {
+        if self.log_times.len() < 20 && self.logs.len() < MAX_LOGS_PER_CALL {
             self.log_times.push_back(now);
-            truncate_string(&mut message, 4 * 1024);
+            truncate_string(&mut message, MAX_LOG_MESSAGE_BYTES);
             let level = match level {
                 host::Level::Debug => Level::Debug,
                 host::Level::Info => Level::Info,
@@ -138,81 +152,75 @@ impl host::Host for Host {
     }
 }
 
-// These WIT signatures have no error variant. A typed trap reports denial to
-// the broker without disclosing whether a setting exists.
 impl settings::Host for Host {
-    fn get(&mut self, key: String) -> wasmtime::Result<Option<settings::Value>> {
-        check_string(&key)?;
-        let ImportValue::Setting(value) = self.import(Import::SettingsGet(key))?? else {
-            return Err(HostError::Invalid("expected a setting from the broker".into()).into());
-        };
-        Ok(value.map(|value| match value {
-            Value::Str(value) => settings::Value::Str(value),
-            Value::Int(value) => settings::Value::Int(value),
-            Value::Float(value) => settings::Value::Float(value),
-            Value::Boolean(value) => settings::Value::Boolean(value),
-            Value::List(value) => settings::Value::List(value),
-        }))
+    fn get(&mut self, key: String) -> Reply<Option<types::Value>> {
+        if let Some(error) = too_long(&key, MAX_STRING_BYTES, "setting key") {
+            return Ok(Err(error));
+        }
+        self.call(Import::SettingsGet(key), |value| match value {
+            ImportValue::Setting(value) => Some(value.map(wit_value)),
+            _ => None,
+        })
     }
 
-    fn keys(&mut self) -> wasmtime::Result<Vec<String>> {
-        let ImportValue::Keys(keys) = self.import(Import::SettingsKeys)?? else {
-            return Err(HostError::Invalid("expected setting keys from the broker".into()).into());
-        };
-        Ok(keys)
+    fn keys(&mut self) -> Reply<Vec<String>> {
+        self.call(Import::SettingsKeys, keys)
     }
 }
 
 impl storage::Host for Host {
-    fn get(&mut self, key: String) -> wasmtime::Result<Option<Vec<u8>>> {
-        check_string(&key)?;
-        match self.import(Import::StorageGet(key))?? {
-            ImportValue::Bytes(bytes) => Ok(bytes),
-            _ => Err(unexpected_reply()),
+    fn get(&mut self, key: String) -> Reply<Option<Vec<u8>>> {
+        if let Some(error) = too_long(&key, MAX_STORAGE_KEY_BYTES, "storage key") {
+            return Ok(Err(error));
         }
+        self.call(Import::StorageGet(key), |value| match value {
+            ImportValue::Bytes(bytes) => Some(bytes),
+            _ => None,
+        })
     }
 
-    fn set(&mut self, key: String, data: Vec<u8>) -> wasmtime::Result<Result<(), timer::Error>> {
-        check_string(&key)?;
+    fn set(&mut self, key: String, data: Vec<u8>) -> Reply<()> {
+        if let Some(error) = too_long(&key, MAX_STORAGE_KEY_BYTES, "storage key") {
+            return Ok(Err(error));
+        }
         // Keep oversized values off the broker pipe.
-        if data.len() > 1024 * 1024 {
-            return Ok(Err(timer::Error::Limit(
+        if data.len() > MAX_STORAGE_VALUE_BYTES {
+            return Ok(Err(types::Error::Limit(
                 "storage value exceeds 1 MiB".into(),
             )));
         }
-        unit_result(self.import(Import::StorageSet(key, data))?)
+        self.call(Import::StorageSet(key, data), unit)
     }
 
-    fn delete(&mut self, key: String) -> wasmtime::Result<Result<(), timer::Error>> {
-        check_string(&key)?;
-        unit_result(self.import(Import::StorageDelete(key))?)
-    }
-
-    fn list(&mut self, prefix: String) -> wasmtime::Result<Vec<String>> {
-        check_string(&prefix)?;
-        match self.import(Import::StorageList(prefix))?? {
-            ImportValue::Keys(keys) => Ok(keys),
-            _ => Err(unexpected_reply()),
+    fn delete(&mut self, key: String) -> Reply<()> {
+        if let Some(error) = too_long(&key, MAX_STORAGE_KEY_BYTES, "storage key") {
+            return Ok(Err(error));
         }
+        self.call(Import::StorageDelete(key), unit)
+    }
+
+    fn list(&mut self, prefix: String) -> Reply<Vec<String>> {
+        if let Some(error) = too_long(&prefix, MAX_STORAGE_KEY_BYTES, "storage prefix") {
+            return Ok(Err(error));
+        }
+        self.call(Import::StorageList(prefix), keys)
     }
 }
 
 impl secrets::Host for Host {
-    fn get(&mut self, name: String) -> wasmtime::Result<Result<String, timer::Error>> {
-        check_string(&name)?;
-        match self.import(Import::SecretGet(name))? {
-            Ok(ImportValue::Secret(secret)) => Ok(Ok(secret.0)),
-            Err(error) => Ok(Err(capability_error(error)?)),
-            Ok(_) => Err(unexpected_reply()),
+    fn get(&mut self, name: String) -> Reply<String> {
+        if let Some(error) = too_long(&name, MAX_STRING_BYTES, "secret name") {
+            return Ok(Err(error));
         }
+        self.call(Import::SecretGet(name), |value| match value {
+            ImportValue::Secret(secret) => Some(secret.0),
+            _ => None,
+        })
     }
 }
 
 impl net::Host for Host {
-    fn fetch(
-        &mut self,
-        req: net::Request,
-    ) -> wasmtime::Result<Result<net::Response, timer::Error>> {
+    fn fetch(&mut self, req: net::Request) -> Reply<net::Response> {
         let mut request = NetRequest {
             method: req.method,
             url: req.url,
@@ -232,125 +240,123 @@ impl net::Host for Host {
             } else {
                 Import::NetFetch(request)
             };
-        match self.import(call)? {
-            Ok(ImportValue::NetResponse(response)) => Ok(Ok(net::Response {
+        self.call(call, |value| match value {
+            ImportValue::NetResponse(response) => Some(net::Response {
                 status: response.status,
                 headers: response.headers,
                 body: response.body,
-            })),
-            Err(error) => Ok(Err(capability_error(error)?)),
-            Ok(_) => Err(unexpected_reply()),
-        }
+            }),
+            _ => None,
+        })
     }
 }
 
 impl room_status::Host for Host {
-    fn room(&mut self) -> wasmtime::Result<room_status::RoomInfo> {
-        match self.import(Import::Room)?? {
-            ImportValue::Room(room) => Ok(room_status::RoomInfo {
+    fn room(&mut self) -> Reply<room_status::RoomInfo> {
+        self.call(Import::Room, |value| match value {
+            ImportValue::Room(room) => Some(room_status::RoomInfo {
                 name: room.name,
                 chairs_busy: room.chairs_busy,
                 chairs_total: room.chairs_total,
             }),
-            _ => Err(unexpected_reply()),
-        }
+            _ => None,
+        })
     }
 
-    fn jobs(&mut self, limit: u16) -> wasmtime::Result<Vec<room_status::Job>> {
-        match self.import(Import::Jobs(limit))?? {
-            ImportValue::Jobs(jobs) => Ok(jobs
-                .into_iter()
-                .map(|job| room_status::Job {
-                    id: job.id,
-                    agent: job.agent,
-                    status: job.status,
-                    started_ms: job.started_ms,
-                    finished_ms: job.finished_ms,
-                })
-                .collect()),
-            _ => Err(unexpected_reply()),
-        }
+    fn jobs(&mut self, limit: u16) -> Reply<Vec<room_status::Job>> {
+        self.call(Import::Jobs(limit), |value| match value {
+            ImportValue::Jobs(jobs) => Some(
+                jobs.into_iter()
+                    .map(|job| room_status::Job {
+                        id: job.id,
+                        agent: job.agent,
+                        status: job.status,
+                        started_ms: job.started_ms,
+                        finished_ms: job.finished_ms,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
     }
 
-    fn quotas(&mut self) -> wasmtime::Result<Vec<room_status::Quota>> {
-        match self.import(Import::Quotas)?? {
-            ImportValue::Quotas(quotas) => Ok(quotas
-                .into_iter()
-                .map(|quota| room_status::Quota {
-                    account: quota.account,
-                    window: quota.window,
-                    used_percent: quota.used_percent,
-                })
-                .collect()),
-            _ => Err(unexpected_reply()),
-        }
+    fn quotas(&mut self) -> Reply<Vec<room_status::Quota>> {
+        self.call(Import::Quotas, |value| match value {
+            ImportValue::Quotas(quotas) => Some(
+                quotas
+                    .into_iter()
+                    .map(|quota| room_status::Quota {
+                        account: quota.account,
+                        window: quota.window,
+                        used_percent: quota.used_percent,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
     }
+}
+
+impl timer::Host for Host {
+    fn set_interval(&mut self, ms: u32) -> Reply<u32> {
+        let id = self.next_timer_id;
+        let Some(next_id) = id.checked_add(1) else {
+            return Ok(Err(types::Error::Limit("timer IDs exhausted".into())));
+        };
+        // The broker keeps the timer table, applies the 1 s minimum and the
+        // limit of 8, and sends the timer events.
+        let reply = self.call(Import::TimerSet { id, ms }, unit)?;
+        if reply.is_ok() {
+            self.next_timer_id = next_id;
+        }
+        Ok(reply.map(|()| id))
+    }
+
+    fn clear(&mut self, id: u32) -> Reply<()> {
+        self.call(Import::TimerClear(id), unit)
+    }
+}
+
+fn unit(value: ImportValue) -> Option<()> {
+    matches!(value, ImportValue::Unit).then_some(())
+}
+
+fn keys(value: ImportValue) -> Option<Vec<String>> {
+    match value {
+        ImportValue::Keys(keys) => Some(keys),
+        _ => None,
+    }
+}
+
+fn wit_value(value: Value) -> types::Value {
+    match value {
+        Value::Str(value) => types::Value::Str(value),
+        Value::Int(value) => types::Value::Int(value),
+        Value::Float(value) => types::Value::Float(value),
+        Value::Boolean(value) => types::Value::Boolean(value),
+        Value::List(value) => types::Value::List(value),
+    }
+}
+
+/// A bad argument the plugin can handle, so not a trap.
+fn too_long(value: &str, max: usize, what: &str) -> Option<types::Error> {
+    (value.len() > max).then(|| types::Error::Invalid(format!("{what} exceeds {max} bytes")))
 }
 
 fn unexpected_reply() -> wasmtime::Error {
     HostError::Invalid("unexpected reply from the broker".into()).into()
 }
 
-fn unit_result(
-    result: Result<ImportValue, HostError>,
-) -> wasmtime::Result<Result<(), timer::Error>> {
-    match result {
-        Ok(ImportValue::Unit) => Ok(Ok(())),
-        Err(error) => Ok(Err(capability_error(error)?)),
-        Ok(_) => Err(unexpected_reply()),
-    }
-}
-
-fn capability_error(error: HostError) -> wasmtime::Result<timer::Error> {
+/// Capability errors become the WIT error. Anything else (an execution
+/// limit or a protocol fault) traps.
+fn capability_error(error: HostError) -> wasmtime::Result<types::Error> {
     Ok(match error {
-        HostError::Denied(_) => timer::Error::Denied(error.to_string()),
-        HostError::DeniedWithReason(message) => timer::Error::Denied(message),
-        HostError::Unavailable(_) => timer::Error::Unavailable(error.to_string()),
-        HostError::Invalid(message) => timer::Error::Invalid(message),
-        HostError::CapabilityLimit(message) => timer::Error::Limit(message),
-        HostError::Failed(message) => timer::Error::Failed(message),
+        HostError::Denied(_) => types::Error::Denied(error.to_string()),
+        HostError::DeniedWithReason(message) => types::Error::Denied(message),
+        HostError::Unavailable(_) => types::Error::Unavailable(error.to_string()),
+        HostError::Invalid(message) => types::Error::Invalid(message),
+        HostError::CapabilityLimit(message) => types::Error::Limit(message),
+        HostError::Failed(message) => types::Error::Failed(message),
         error => return Err(error.into()),
     })
-}
-
-impl timer::Host for Host {
-    fn set_interval(&mut self, ms: u32) -> wasmtime::Result<Result<u32, timer::Error>> {
-        match self.import(Import::TimerSetInterval)? {
-            Ok(ImportValue::Unit) => {}
-            Err(HostError::Denied(Capability::Timer)) => {
-                return Ok(Err(timer::Error::Denied("timer capability denied".into())));
-            }
-            Err(error) => return Err(error.into()),
-            Ok(_) => {
-                return Err(
-                    HostError::Invalid("expected a timer permit from the broker".into()).into(),
-                );
-            }
-        }
-        if ms < 1_000 {
-            return Ok(Err(timer::Error::Invalid(
-                "minimum timer interval is 1000 ms".into(),
-            )));
-        }
-        if self.timers.len() >= 8 {
-            return Ok(Err(timer::Error::Limit("at most 8 active timers".into())));
-        }
-        let id = self.next_timer_id;
-        let Some(next_id) = id.checked_add(1) else {
-            return Ok(Err(timer::Error::Limit("timer IDs exhausted".into())));
-        };
-        self.next_timer_id = next_id;
-        self.timers.insert(id, ms);
-        Ok(Ok(id))
-    }
-
-    fn clear(&mut self, id: u32) -> wasmtime::Result<()> {
-        if self.import(Import::TimerClear)?? != ImportValue::Unit {
-            return Err(
-                HostError::Invalid("expected a timer permit from the broker".into()).into(),
-            );
-        }
-        self.timers.remove(&id);
-        Ok(())
-    }
 }

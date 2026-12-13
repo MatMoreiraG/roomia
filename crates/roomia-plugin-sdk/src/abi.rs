@@ -53,6 +53,50 @@ impl RawList<u8> {
     }
 }
 
+/// `types.error`: a one-byte case tag, then the message at offset 4.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct RawError {
+    tag: u8,
+    message: RawList<u8>,
+}
+
+impl RawError {
+    unsafe fn lift(self) -> crate::types::Error {
+        use crate::types::Error;
+
+        let message = unsafe { self.message.into_string() };
+        match self.tag {
+            0 => Error::Denied(message),
+            1 => Error::Limit(message),
+            2 => Error::Invalid(message),
+            3 => Error::Unavailable(message),
+            4 => Error::Failed(message),
+            _ => unreachable!("canonical ABI error tag"),
+        }
+    }
+}
+
+/// `result<_, error>`: the error sits at offset 4, after the tag.
+#[repr(C)]
+struct RawUnitResult {
+    tag: u8,
+    error: RawError,
+}
+
+impl RawUnitResult {
+    /// # Safety
+    /// `out` must hold a result the host wrote.
+    unsafe fn lift(out: *const Self) -> Result<(), crate::types::Error> {
+        unsafe {
+            if ptr::addr_of!((*out).tag).read() == 0 {
+                return Ok(());
+            }
+            Err(ptr::addr_of!((*out).error).read().lift())
+        }
+    }
+}
+
 pub mod host {
     use super::{MaybeUninit, RawList};
 
@@ -111,9 +155,10 @@ pub mod host {
 }
 
 pub mod settings {
-    use super::{MaybeUninit, RawList, ptr};
-    pub use crate::types::Value;
+    use super::{MaybeUninit, RawError, RawList, ptr};
+    pub use crate::types::{Error, Value};
 
+    #[derive(Clone, Copy)]
     #[repr(C)]
     union RawValuePayload {
         string: RawList<u8>,
@@ -123,52 +168,90 @@ pub mod settings {
         list: RawList<RawList<u8>>,
     }
 
+    #[derive(Clone, Copy)]
     #[repr(C)]
     struct RawValue {
         tag: u8,
         payload: RawValuePayload,
     }
 
+    #[derive(Clone, Copy)]
     #[repr(C)]
     struct RawOptionValue {
         tag: u8,
         value: RawValue,
     }
 
-    host_imports! { "roomia:plugin/settings@0.1.0";
-        #[link_name = "get"]
-        fn raw_get(key: *const u8, len: usize, out: *mut RawOptionValue);
-        #[link_name = "keys"]
-        fn raw_keys(out: *mut RawList<RawList<u8>>);
+    /// `result<option<value>, error>`: tag, then the payload at offset 8.
+    #[repr(C)]
+    union RawGetPayload {
+        value: RawOptionValue,
+        error: RawError,
     }
 
-    pub fn get(key: &str) -> Option<Value> {
+    #[repr(C)]
+    struct RawGet {
+        tag: u8,
+        payload: RawGetPayload,
+    }
+
+    /// `result<list<string>, error>`: tag, then the payload at offset 4.
+    #[repr(C)]
+    union RawKeysPayload {
+        keys: RawList<RawList<u8>>,
+        error: RawError,
+    }
+
+    #[repr(C)]
+    struct RawKeys {
+        tag: u8,
+        payload: RawKeysPayload,
+    }
+
+    host_imports! { "roomia:plugin/settings@0.1.0";
+        #[link_name = "get"]
+        fn raw_get(key: *const u8, len: usize, out: *mut RawGet);
+        #[link_name = "keys"]
+        fn raw_keys(out: *mut RawKeys);
+    }
+
+    pub fn get(key: &str) -> Result<Option<Value>, Error> {
         let mut out = MaybeUninit::uninit();
         let out = out.as_mut_ptr();
         unsafe {
             raw_get(key.as_ptr(), key.len(), out);
-            if ptr::addr_of!((*out).tag).read() == 0 {
-                return None;
+            let payload = ptr::addr_of!((*out).payload);
+            if ptr::addr_of!((*out).tag).read() != 0 {
+                return Err(ptr::addr_of!((*payload).error).read().lift());
             }
 
-            let value = ptr::addr_of!((*out).value);
+            let option = ptr::addr_of!((*payload).value);
+            if ptr::addr_of!((*option).tag).read() == 0 {
+                return Ok(None);
+            }
+            let value = ptr::addr_of!((*option).value);
             let payload = ptr::addr_of!((*value).payload);
-            Some(match ptr::addr_of!((*value).tag).read() {
+            Ok(Some(match ptr::addr_of!((*value).tag).read() {
                 0 => Value::Str(ptr::addr_of!((*payload).string).read().into_string()),
                 1 => Value::Int(ptr::addr_of!((*payload).int).read()),
                 2 => Value::Float(ptr::addr_of!((*payload).float).read()),
                 3 => Value::Boolean(ptr::addr_of!((*payload).boolean).read() != 0),
                 4 => Value::List(lift_strings(ptr::addr_of!((*payload).list).read())),
                 _ => unreachable!("canonical ABI value tag"),
-            })
+            }))
         }
     }
 
-    pub fn keys() -> Vec<String> {
+    pub fn keys() -> Result<Vec<String>, Error> {
         let mut out = MaybeUninit::uninit();
+        let out = out.as_mut_ptr();
         unsafe {
-            raw_keys(out.as_mut_ptr());
-            lift_strings(out.assume_init())
+            raw_keys(out);
+            let payload = ptr::addr_of!((*out).payload);
+            if ptr::addr_of!((*out).tag).read() != 0 {
+                return Err(ptr::addr_of!((*payload).error).read().lift());
+            }
+            Ok(lift_strings(ptr::addr_of!((*payload).keys).read()))
         }
     }
 
@@ -181,15 +264,8 @@ pub mod settings {
 }
 
 pub mod timer {
-    use super::{MaybeUninit, RawList, ptr};
+    use super::{MaybeUninit, RawError, RawUnitResult, ptr};
     pub use crate::types::Error;
-
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct RawError {
-        tag: u8,
-        message: RawList<u8>,
-    }
 
     #[repr(C)]
     union RawIntervalPayload {
@@ -207,7 +283,7 @@ pub mod timer {
         #[link_name = "set-interval"]
         fn raw_set_interval(ms: u32, out: *mut RawInterval);
         #[link_name = "clear"]
-        fn raw_clear(id: u32);
+        fn raw_clear(id: u32, out: *mut RawUnitResult);
     }
 
     pub fn set_interval(ms: u32) -> Result<u32, Error> {
@@ -219,22 +295,17 @@ pub mod timer {
             if ptr::addr_of!((*out).tag).read() == 0 {
                 return Ok(ptr::addr_of!((*payload).id).read());
             }
-
-            let error = ptr::addr_of!((*payload).error).read();
-            let message = error.message.into_string();
-            Err(match error.tag {
-                0 => Error::Denied(message),
-                1 => Error::Limit(message),
-                2 => Error::Invalid(message),
-                3 => Error::Unavailable(message),
-                4 => Error::Failed(message),
-                _ => unreachable!("canonical ABI error tag"),
-            })
+            Err(ptr::addr_of!((*payload).error).read().lift())
         }
     }
 
-    pub fn clear(id: u32) {
-        unsafe { raw_clear(id) }
+    pub fn clear(id: u32) -> Result<(), Error> {
+        let mut out = MaybeUninit::uninit();
+        let out = out.as_mut_ptr();
+        unsafe {
+            raw_clear(id, out);
+            RawUnitResult::lift(out)
+        }
     }
 }
 
