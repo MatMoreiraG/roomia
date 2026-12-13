@@ -26,7 +26,7 @@ pub enum Action {
     List,
     /// Remove the installed versions of a plugin.
     Remove { id: String },
-    /// Write ID.tar in the current directory.
+    /// Write ID.tar.gz in the current directory.
     Export { id: String },
     /// Print the settings path or the manifest defaults.
     Settings {
@@ -69,7 +69,7 @@ pub fn execute(action: Action) -> Result<()> {
             install::remove(&paths, &id)?;
         }
         Action::Export { id } => {
-            let file = format!("{id}.tar");
+            let file = format!("{id}.tar.gz");
             export::export(&paths, &id, Path::new(&file))?;
             println!("{file}");
         }

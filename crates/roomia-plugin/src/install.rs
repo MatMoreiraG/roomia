@@ -832,7 +832,7 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir()?;
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
         Package::open(source.as_os_str())?.install(&paths, By::Terminal, &[])?;
-        let path = temp.path().join("hello.tar");
+        let path = temp.path().join("hello.tar.gz");
         export::export(&paths, "hello", &path)?;
         let mut copy = NamedTempFile::new()?;
         io::copy(&mut File::open(path)?, &mut copy)?;
@@ -903,13 +903,16 @@ pub(crate) mod tests {
     fn exported_archive_reinstalls_and_tampered_module_is_refused() -> Result<()> {
         let source = folder()?;
         let original = archive(source.path())?;
+        let compressed = fs::read(original.path())?;
+        assert!(compressed.starts_with(&[0x1f, 0x8b]));
         let package = Package::open(original.path().as_os_str())?;
         assert_eq!(package.commit(), COMMIT);
         let temp = tempfile::tempdir()?;
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
         let package = package.install(&paths, By::Terminal, &[])?;
         assert_eq!(fs::read(package.join("assets/greeting.txt"))?, b"hello");
-        let mut bytes = fs::read(original.path())?;
+        let mut bytes = Vec::new();
+        MultiGzDecoder::new(compressed.as_slice()).read_to_end(&mut bytes)?;
         let offset = bytes
             .windows(MODULE.len())
             .position(|bytes| bytes == MODULE)
@@ -949,14 +952,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn gzip_archives_are_bounded_and_installable() -> Result<()> {
+    fn plain_tar_archives_are_installable() -> Result<()> {
         let source = folder()?;
         let archive = archive(source.path())?;
-        let mut encoder =
-            flate2::write::GzEncoder::new(NamedTempFile::new()?, flate2::Compression::fast());
-        io::copy(&mut File::open(archive.path())?, &mut encoder)?;
-        let archive = encoder.finish()?;
-        assert_eq!(Package::open(archive.path().as_os_str())?.commit(), COMMIT);
+        let mut decoder = MultiGzDecoder::new(BufReader::new(File::open(archive.path())?));
+        let mut tar = NamedTempFile::new()?;
+        io::copy(&mut decoder, &mut tar)?;
+        assert_eq!(Package::open(tar.path().as_os_str())?.commit(), COMMIT);
         Ok(())
     }
 }

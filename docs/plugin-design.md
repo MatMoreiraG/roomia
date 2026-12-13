@@ -708,9 +708,9 @@ implemented yet.
 Also installable: a local folder (`roomia plugin install ./dir`, symlinks and special files are
 refused) and a local archive in the same tar format.
 
-Export: `roomia plugin export ID [--out FILE]` writes `ID-VERSION.roomia-plugin`, a plain
-USTAR tar file (`crates/roomia-plugin/src/export.rs`), not compressed, entries sorted by name,
-holding the installed package tree. Gzip is only accepted on install, not written by export.
+`roomia plugin export ID` writes `ID.tar.gz` in the current directory. The gzip-compressed
+USTAR archive (`crates/roomia-plugin/src/export.rs`) holds the installed package tree, with
+entries sorted by name.
 Unpacking on install refuses absolute paths, `..`, links, device files, more than 1,024 entries
 and more than 64 MiB unpacked.
 
