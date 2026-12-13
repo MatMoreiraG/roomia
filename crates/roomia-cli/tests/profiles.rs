@@ -484,6 +484,7 @@ fn profile_list_and_show() -> Result<()> {
 fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Result<()> {
     let fixture = Fixture::new()?;
     let legacy = fixture.config().join("config.toml");
+    let archive = fixture.config().join("config.toml.migrated");
     let legacy_text = "# mine\n[posture]\nmode = \"balanced\"\n";
     fs::write(&legacy, legacy_text)?;
     let settings = fixture.config().join("settings.json");
@@ -495,10 +496,7 @@ fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Resul
     assert!(text.contains("leader_may_change = []"), "{text}");
     assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
     assert!(!legacy.exists());
-    assert_eq!(
-        fs::read_to_string(fixture.config().join("config.toml.migrated"))?,
-        legacy_text
-    );
+    assert_eq!(fs::read_to_string(&archive)?, legacy_text);
     let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
     assert_eq!(saved["profile"]["default"], "mine");
     assert_eq!(saved["future"]["keep"], true);
@@ -520,7 +518,8 @@ fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Resul
     assert!(other.status.success(), "{}", stderr(&other));
     let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
     assert_eq!(saved["profile"]["default"], "mine");
-    assert_eq!(fs::read_to_string(&legacy)?, legacy_text);
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_to_string(&archive)?, legacy_text);
 
     let init = fixture.roomia(&["init"])?;
     assert!(init.status.success(), "{}", stderr(&init));
