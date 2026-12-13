@@ -19,6 +19,13 @@ pub(crate) const DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
 pub(crate) const TOKEN_CHOICE: &str =
     "  2) Subscription token (claude setup-token, long-lived, no browser later)";
 
+/// Shown before a pasted token is stored or a token account is added.
+pub(crate) const TOKEN_NOTICE: &str = "Anthropic's Claude Code legal page says developers may not \
+collect, store or intermediate Claude.ai credentials or session tokens. This option keeps a token \
+that you paste in a private file of the account folder, on your machine only, and passes it to the \
+unmodified claude CLI at call time. It is your own token. The normal login of the claude CLI inside \
+this account's folder avoids storing anything; prefer it.";
+
 /// Permissions written into a new claude account so headless calls can edit and run dev tools without
 /// prompts. No sudo, no push, no network tools, no credential folders.
 const SETTINGS: &str = include_str!("claude-account-settings.json");
