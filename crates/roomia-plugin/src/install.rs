@@ -88,7 +88,7 @@ impl Package {
         source: &OsStr,
         fetch: impl FnOnce(&Url) -> Result<NamedTempFile>,
     ) -> Result<Self> {
-        let stage = tempfile::tempdir()?;
+        let mut stage = tempfile::tempdir()?;
         let path = Path::new(source);
         let url = source
             .to_str()
@@ -97,7 +97,7 @@ impl Package {
             .transpose()?;
         let local_commit = if let Some(url) = &url {
             validate_url(url)?;
-            extract(fetch(url)?.reopen()?, stage.path())?;
+            extract_archive(fetch(url)?.reopen()?, &mut stage)?;
             None
         } else if fs::symlink_metadata(path)?.is_dir() {
             copy_folder(path, stage.path())?
@@ -106,7 +106,7 @@ impl Package {
                 fs::symlink_metadata(path)?.is_file(),
                 "expected a plugin folder or archive"
             );
-            extract(File::open(path)?, stage.path())?;
+            extract_archive(File::open(path)?, &mut stage)?;
             None
         };
 
@@ -562,7 +562,14 @@ impl Budget {
     }
 }
 
-fn extract(file: File, stage: &Path) -> Result<()> {
+/// Extract a plain or gzip-compressed tar into an empty staging directory.
+/// On error the caller can discard the staging directory and its partial contents.
+pub fn extract_archive(file: File, stage: &mut TempDir) -> Result<()> {
+    let stage = stage.path();
+    ensure!(
+        fs::read_dir(stage)?.next().is_none(),
+        "plugin archive staging directory is not empty"
+    );
     ensure!(
         file.metadata()?.len() <= MAX_ARCHIVE,
         "plugin archive exceeds the size limit"

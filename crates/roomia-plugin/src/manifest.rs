@@ -194,10 +194,15 @@ impl Manifest {
                     "Put a readable manifest.toml in the plugin directory.",
                 )]
             })?;
+        Self::parse_bytes(path, &bytes)
+    }
+
+    /// Parse a local manifest from bytes, including its UTF-8 check.
+    pub fn parse_bytes(path: &Path, bytes: &[u8]) -> Result<Self, Vec<Problem>> {
         if bytes.len() > MAX_BYTES {
             return Err(vec![size_problem(path)]);
         }
-        let text = std::str::from_utf8(&bytes).map_err(|error| {
+        let text = std::str::from_utf8(bytes).map_err(|error| {
             let mut problem = file_problem(
                 path,
                 "the manifest is not valid UTF-8",
