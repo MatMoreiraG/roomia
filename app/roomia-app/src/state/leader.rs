@@ -9,11 +9,11 @@ use std::{
     env,
     ffi::OsString,
     fs, io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
+use roomia_platform::fs as platform_fs;
 use roomia_term::{
     Program, Session, SpawnOptions, Updates, emulator::Answers, pty::GridSize,
     settings::TermSettings,
@@ -38,15 +38,13 @@ pub struct StatusRecord {
 
 impl StatusRecord {
     fn new(leaders_dir: &Path) -> io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(leaders_dir)?;
-        let directory = tempfile::Builder::new()
-            .prefix("app-status-")
-            .rand_bytes(16)
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(leaders_dir)?;
+        platform_fs::create_private_dir(leaders_dir)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("app-status-").rand_bytes(16);
+        if let Some(permissions) = platform_fs::private_dir_permissions() {
+            builder.permissions(permissions);
+        }
+        let directory = builder.tempdir_in(leaders_dir)?;
         Ok(Self {
             path: directory.path().join("status.json"),
             started: SystemTime::now(),
@@ -233,13 +231,14 @@ pub fn find_roomia(explicit: Option<&Path>) -> Result<PathBuf, String> {
             ))
         };
     }
+    let name = platform_fs::executable_name("roomia");
     let beside = env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("roomia")));
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name.as_ref())));
     let on_path: Vec<PathBuf> = env::var_os("PATH")
         .map(|path| {
             env::split_paths(&path)
-                .map(|dir| dir.join("roomia"))
+                .map(|dir| dir.join(name.as_ref()))
                 .collect()
         })
         .unwrap_or_default();
@@ -255,7 +254,7 @@ pub fn find_roomia(explicit: Option<&Path>) -> Result<PathBuf, String> {
 
 fn is_executable(path: &Path) -> bool {
     path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .is_ok_and(|meta| platform_fs::is_executable(path, &meta))
 }
 
 /// What the app runs for a room's leader.
@@ -443,12 +442,9 @@ pub fn end_room_session(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        os::unix::fs::PermissionsExt,
-        thread,
-        time::{Duration, Instant},
-    };
+    #[cfg(target_os = "linux")]
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -565,13 +561,14 @@ mod tests {
         assert_eq!(lead_choices(&problem, &installed, &[]).len(), 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_an_explicit_roomia_or_refuses_it() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("roomia");
         fs::write(&file, "#!/bin/sh\n").unwrap();
         assert!(find_roomia(Some(&file)).is_err());
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        platform_fs::set_mode(&file, 0o755).unwrap();
         assert_eq!(find_roomia(Some(&file)), Ok(file.clone()));
         assert!(find_roomia(Some(&dir.path().join("none"))).is_err());
     }
@@ -579,6 +576,7 @@ mod tests {
     /// A stand-in for `roomia`: prints a banner with what it was given, starts a child that
     /// ignores `SIGHUP` (so ending it needs the `SIGKILL` step), and waits like a leader would.
     /// It never starts an agent.
+    #[cfg(target_os = "linux")]
     const FAKE_ROOMIA: &str = "#!/bin/sh
 echo \"fake leader: $1 $2 $3 $4 in $(pwd)\"
 echo \"ROOMIA_APP=$ROOMIA_APP\"
@@ -588,6 +586,7 @@ echo \"helper $!\"
 exec sleep 300
 ";
 
+    #[cfg(target_os = "linux")]
     fn wait_for(session: &Session, text: &str) -> String {
         let start = Instant::now();
         loop {
@@ -603,6 +602,7 @@ exec sleep 300
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn running(pid: u32) -> bool {
         fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
@@ -612,13 +612,14 @@ exec sleep 300
 
     /// Start: the fake leader's banner appears in the grid, with the room, the account and the
     /// project folder as working directory. Close: every process it started is gone.
+    #[cfg(target_os = "linux")]
     #[test]
     fn starts_a_fake_leader_and_ends_it_without_orphans() {
         let dir = tempfile::tempdir().unwrap();
         let roomia = dir.path().join("bin/roomia");
         fs::create_dir_all(roomia.parent().unwrap()).unwrap();
         fs::write(&roomia, FAKE_ROOMIA).unwrap();
-        fs::set_permissions(&roomia, fs::Permissions::from_mode(0o755)).unwrap();
+        platform_fs::set_mode(&roomia, 0o755).unwrap();
         // A space in the path checks that nothing is split or quoted wrongly.
         fs::create_dir_all(dir.path().join("my project")).unwrap();
         let workspace = dir.path().join("my project").canonicalize().unwrap();

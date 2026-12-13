@@ -6,10 +6,13 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::FromRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -302,6 +305,59 @@ pub(crate) fn open_pty(_rows: u16, _cols: u16) -> io::Result<crate::pty::Pty> {
     ))
 }
 
+// ---- crash ----
+
+pub(crate) fn page_bytes() -> io::Result<u64> {
+    // SAFETY: sysconf has no preconditions.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Ok(u64::try_from(size).ok().filter(|s| *s > 0).unwrap_or(4096))
+}
+
+pub(crate) fn register_exit(callback: extern "C" fn()) -> io::Result<()> {
+    // SAFETY: registers a plain extern "C" function with no arguments.
+    if unsafe { libc::atexit(callback) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other("could not register the exit hook"))
+    }
+}
+
+pub(crate) fn redirect_stderr(copy: impl FnOnce(File, File) + Send + 'static) -> io::Result<()> {
+    let mut fds = [0; 2];
+    // SAFETY: plain libc calls on fds we own; failure paths return before any change sticks.
+    let (read_end, saved) = unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let saved = libc::dup(2);
+        if saved < 0 || libc::dup2(fds[1], 2) < 0 {
+            let error = io::Error::last_os_error();
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            if saved >= 0 {
+                libc::close(saved);
+            }
+            return Err(error);
+        }
+        libc::close(fds[1]);
+        (fds[0], saved)
+    };
+    let spawned = std::thread::Builder::new()
+        .name("stderr-log".into())
+        .spawn(move || {
+            // SAFETY: both fds were created above and are owned only by this thread now.
+            let (input, terminal) =
+                unsafe { (File::from_raw_fd(read_end), File::from_raw_fd(saved)) };
+            copy(input, terminal);
+        });
+    if let Err(error) = spawned {
+        // SAFETY: put the original stderr back.
+        unsafe { libc::dup2(saved, 2) };
+        return Err(error);
+    }
+    Ok(())
+}
+
 // ---- fs ----
 
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -309,6 +365,10 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)
+}
+
+pub(crate) fn private_dir_permissions() -> Option<fs::Permissions> {
+    Some(fs::Permissions::from_mode(0o700))
 }
 
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {

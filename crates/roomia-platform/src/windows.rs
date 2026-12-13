@@ -98,10 +98,28 @@ pub(crate) fn open_pty(_rows: u16, _cols: u16) -> io::Result<crate::pty::Pty> {
     unsupported("a pseudo-terminal (needs ConPTY)")
 }
 
+// ---- crash ----
+
+pub(crate) fn page_bytes() -> io::Result<u64> {
+    unsupported("process page size")
+}
+
+pub(crate) fn redirect_stderr(_copy: impl FnOnce(File, File) + Send + 'static) -> io::Result<()> {
+    unsupported("stderr redirection")
+}
+
+pub(crate) fn register_exit(_callback: extern "C" fn()) -> io::Result<()> {
+    unsupported("the exit hook")
+}
+
 // ---- fs ----
 
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
+}
+
+pub(crate) fn private_dir_permissions() -> Option<fs::Permissions> {
+    None
 }
 
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {

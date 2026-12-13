@@ -5,13 +5,15 @@
 
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
+    ffi::{CString, OsString},
     fs::{self, File},
     io::{self, ErrorKind},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStringExt,
     },
+    path::Path,
+    sync::OnceLock,
 };
 
 use nix::{
@@ -386,9 +388,365 @@ pub(crate) fn lock_holders(file: &File) -> io::Result<Vec<u32>> {
     Ok(holders.into_iter().collect())
 }
 
+/// Signal-handler data, built before install.
+static SIGNAL_DATA: OnceLock<SignalData> = OnceLock::new();
+
+struct SignalData {
+    /// NUL-terminated crash file path.
+    path: CString,
+    /// NUL-terminated heartbeat file path.
+    heartbeat: CString,
+}
+
+/// Signals that mean the app is broken: report, then die the default way.
+const FATAL_SIGNALS: [libc::c_int; 5] = [
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGABRT,
+    libc::SIGILL,
+    libc::SIGFPE,
+];
+/// Signals that ask the app to stop: report, then die the default way so the exit status is
+/// what the sender expects.
+const STOP_SIGNALS: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
+
+pub(crate) fn install_signals(file: &Path, heartbeat: &Path) {
+    let (Ok(path), Ok(beat)) = (
+        CString::new(file.as_os_str().as_encoded_bytes()),
+        CString::new(heartbeat.as_os_str().as_encoded_bytes()),
+    ) else {
+        return;
+    };
+    if SIGNAL_DATA
+        .set(SignalData {
+            path,
+            heartbeat: beat,
+        })
+        .is_err()
+    {
+        return;
+    }
+    // An alternate stack lets the handler run after a stack overflow (main thread only).
+    let stack = Box::leak(vec![0u8; 64 * 1024].into_boxed_slice());
+    // SAFETY: sigaltstack and sigaction with a zeroed struct that is then filled in.
+    unsafe {
+        let ss = libc::stack_t {
+            ss_sp: stack.as_mut_ptr().cast(),
+            ss_flags: 0,
+            ss_size: stack.len(),
+        };
+        libc::sigaltstack(&ss, std::ptr::null_mut());
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_signal
+            as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)
+            as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESETHAND | libc::SA_ONSTACK;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in FATAL_SIGNALS.iter().chain(&STOP_SIGNALS) {
+            libc::sigaction(*signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// What the signal handler knows, copied out of `siginfo_t`.
+#[derive(Debug, Clone, Copy)]
+struct SignalFacts {
+    signal: libc::c_int,
+    code: libc::c_int,
+    /// Sender (pid, uid) when a process sent the signal (si_code <= 0).
+    sender: Option<(libc::pid_t, libc::uid_t)>,
+    /// Fault address for SIGSEGV, SIGBUS, SIGILL and SIGFPE raised by the CPU (si_code > 0).
+    addr: Option<usize>,
+    own_pid: libc::pid_t,
+    unix_s: i64,
+}
+
+fn signal_name(signal: libc::c_int) -> &'static [u8] {
+    match signal {
+        libc::SIGSEGV => b"SIGSEGV",
+        libc::SIGBUS => b"SIGBUS",
+        libc::SIGABRT => b"SIGABRT",
+        libc::SIGILL => b"SIGILL",
+        libc::SIGFPE => b"SIGFPE",
+        libc::SIGTERM => b"SIGTERM",
+        libc::SIGHUP => b"SIGHUP",
+        libc::SIGINT => b"SIGINT",
+        libc::SIGQUIT => b"SIGQUIT",
+        _ => b"signal",
+    }
+}
+
+fn code_name(signal: libc::c_int, code: libc::c_int) -> &'static [u8] {
+    match (signal, code) {
+        (_, libc::SI_USER) => b"SI_USER, sent with kill()",
+        (_, libc::SI_QUEUE) => b"SI_QUEUE, sent with sigqueue()",
+        (_, libc::SI_TKILL) => b"SI_TKILL, sent with tgkill() (raise or abort)",
+        (_, libc::SI_KERNEL) => b"SI_KERNEL, sent by the kernel",
+        (libc::SIGSEGV, 1) => b"SEGV_MAPERR, address not mapped",
+        (libc::SIGSEGV, 2) => b"SEGV_ACCERR, no permission for the address",
+        (libc::SIGBUS, 1) => b"BUS_ADRALN, misaligned address",
+        (libc::SIGBUS, 2) => b"BUS_ADRERR, no such physical address",
+        (libc::SIGBUS, 3) => b"BUS_OBJERR, hardware error on a mapped object",
+        (libc::SIGFPE, 1) => b"FPE_INTDIV, integer divide by zero",
+        (libc::SIGILL, 1) => b"ILL_ILLOPC, illegal opcode",
+        _ => b"",
+    }
+}
+
+/// Writes `n` in decimal into `buf` and returns the digits. No allocation.
+fn format_dec(n: i64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut i = buf.len();
+    let mut v = n.unsigned_abs();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
+/// Writes `n` as `0x…` hex into `buf` and returns it. No allocation.
+fn format_hex(n: u64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut i = buf.len();
+    let mut v = n;
+    loop {
+        i -= 1;
+        buf[i] = b"0123456789abcdef"[(v & 0xf) as usize];
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    i -= 2;
+    buf[i] = b'0';
+    buf[i + 1] = b'x';
+    &buf[i..]
+}
+
+/// The signal report's head. Async-signal-safe: no allocation, only `put` calls. `comm` is the
+/// sender's process name, empty when unknown.
+fn write_signal_report(put: &mut dyn FnMut(&[u8]), facts: &SignalFacts, comm: &[u8]) {
+    let mut buf = [0u8; 24];
+    let stop = STOP_SIGNALS.contains(&facts.signal);
+    put(if stop {
+        b"# roomia-app crash report: stopped by a signal\n\n- Signal: "
+    } else {
+        b"# roomia-app crash report: fatal signal\n\n- Signal: "
+    });
+    put(signal_name(facts.signal));
+    put(b" (");
+    put(format_dec(i64::from(facts.signal), &mut buf));
+    put(b")\n- si_code: ");
+    put(format_dec(i64::from(facts.code), &mut buf));
+    let meaning = code_name(facts.signal, facts.code);
+    if !meaning.is_empty() {
+        put(b" (");
+        put(meaning);
+        put(b")");
+    }
+    put(b"\n- Sender: ");
+    match facts.sender {
+        Some((pid, uid)) => {
+            put(b"pid ");
+            put(format_dec(i64::from(pid), &mut buf));
+            if pid == facts.own_pid {
+                put(b" (this process)");
+            } else if !comm.is_empty() {
+                put(b" (");
+                put(comm);
+                put(b")");
+            }
+            put(b", uid ");
+            put(format_dec(i64::from(uid), &mut buf));
+        }
+        None => put(b"none, raised by the kernel"),
+    }
+    if let Some(addr) = facts.addr {
+        put(b"\n- Fault address: ");
+        put(format_hex(addr as u64, &mut buf));
+    }
+    put(b"\n- Unix time: ");
+    put(format_dec(facts.unix_s, &mut buf));
+    put(b"\n");
+}
+
+/// Reads `/proc/<pid>/comm` into `out` with open and read only; returns the name without the
+/// newline, or an empty slice.
+fn read_comm(pid: libc::pid_t, out: &mut [u8; 64]) -> &[u8] {
+    let mut path = [0u8; 48];
+    let mut digits = [0u8; 24];
+    let mut len = 0;
+    for part in [
+        b"/proc/".as_slice(),
+        format_dec(i64::from(pid), &mut digits),
+        b"/comm\0",
+    ] {
+        path[len..len + part.len()].copy_from_slice(part);
+        len += part.len();
+    }
+    // SAFETY: `path` is NUL-terminated; `out` outlives the read.
+    let n = unsafe {
+        let fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY);
+        if fd < 0 {
+            return &[];
+        }
+        let n = libc::read(fd, out.as_mut_ptr().cast(), out.len());
+        libc::close(fd);
+        n
+    };
+    let n = usize::try_from(n).unwrap_or(0);
+    let end = out[..n].iter().position(|b| *b == b'\n').unwrap_or(n);
+    &out[..end]
+}
+
+/// Async-signal-safe: only open, read, write, close, clock_gettime, sigaction and raise, plus
+/// reads of data built before install.
+extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
+    if let Some(data) = SIGNAL_DATA.get() {
+        // SAFETY: the kernel passes a valid siginfo_t with SA_SIGINFO; the union field read
+        // matches si_code (a sender for codes <= 0, a fault address for CPU faults).
+        let (code, sender, addr) = unsafe {
+            if info.is_null() {
+                (0, None, None)
+            } else {
+                let code = (*info).si_code;
+                let fault = FATAL_SIGNALS.contains(&signal) && signal != libc::SIGABRT;
+                let sender = (code <= 0).then(|| ((*info).si_pid(), (*info).si_uid()));
+                let addr = (code > 0 && code != libc::SI_KERNEL && fault)
+                    .then(|| (*info).si_addr() as usize);
+                (code, sender, addr)
+            }
+        };
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: clock_gettime is async-signal-safe and writes into `now`.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
+        let facts = SignalFacts {
+            signal,
+            code,
+            sender,
+            addr,
+            // SAFETY: getpid is async-signal-safe.
+            own_pid: unsafe { libc::getpid() },
+            unix_s: now.tv_sec,
+        };
+        let mut comm_buf = [0u8; 64];
+        let comm = match sender {
+            Some((pid, _)) if pid > 0 && pid != facts.own_pid => read_comm(pid, &mut comm_buf),
+            _ => &[],
+        };
+        // SAFETY: paths are NUL-terminated; each buffer outlives its write call.
+        unsafe {
+            let fd = libc::open(
+                data.path.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o644,
+            );
+            if fd >= 0 {
+                let mut put = |bytes: &[u8]| {
+                    libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+                };
+                write_signal_report(&mut put, &facts, comm);
+                put(b"- Heartbeat file: ");
+                put(data.heartbeat.as_bytes());
+                put(b"\n\n## Last heartbeat\n\n```json\n");
+                let beat = libc::open(data.heartbeat.as_ptr(), libc::O_RDONLY);
+                if beat >= 0 {
+                    let mut chunk = [0u8; 1024];
+                    for _ in 0..32 {
+                        let n = libc::read(beat, chunk.as_mut_ptr().cast(), chunk.len());
+                        if n <= 0 {
+                            break;
+                        }
+                        put(&chunk[..n as usize]);
+                    }
+                    libc::close(beat);
+                }
+                put(b"\n```\n");
+                libc::close(fd);
+            }
+        }
+    }
+    // SAFETY: sigaction and raise are async-signal-safe. SA_RESETHAND already restored the
+    // default action; setting it again makes that explicit for the stop signals. The raise then
+    // ends the process the usual way, with the usual exit status.
+    unsafe {
+        if STOP_SIGNALS.contains(&signal) {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+        libc::raise(signal);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_format_without_allocation() {
+        let mut buf = [0u8; 24];
+        assert_eq!(format_dec(0, &mut buf), b"0");
+        assert_eq!(format_dec(-6, &mut buf), b"-6");
+        assert_eq!(format_dec(i64::MIN, &mut buf), b"-9223372036854775808");
+        assert_eq!(format_hex(0, &mut buf), b"0x0");
+        assert_eq!(format_hex(u64::MAX, &mut buf), b"0xffffffffffffffff");
+    }
+
+    #[test]
+    fn the_signal_report_names_sender_and_code() {
+        let mut out = Vec::new();
+        let facts = SignalFacts {
+            signal: libc::SIGTERM,
+            code: libc::SI_USER,
+            sender: Some((1234, 1000)),
+            addr: None,
+            own_pid: 99,
+            unix_s: 1_700_000_000,
+        };
+        write_signal_report(&mut |b| out.extend_from_slice(b), &facts, b"Hyprland");
+        let text = String::from_utf8(out).unwrap();
+        for want in [
+            "# roomia-app crash report: stopped by a signal",
+            "- Signal: SIGTERM (15)",
+            "- si_code: 0 (SI_USER, sent with kill())",
+            "- Sender: pid 1234 (Hyprland), uid 1000",
+            "- Unix time: 1700000000",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in\n{text}");
+        }
+        let mut out = Vec::new();
+        let facts = SignalFacts {
+            signal: libc::SIGSEGV,
+            code: 1,
+            sender: None,
+            addr: Some(0x10),
+            ..facts
+        };
+        write_signal_report(&mut |b| out.extend_from_slice(b), &facts, b"");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("crash report: fatal signal"));
+        assert!(text.contains("- si_code: 1 (SEGV_MAPERR, address not mapped)"));
+        assert!(text.contains("- Sender: none, raised by the kernel"));
+        assert!(text.contains("- Fault address: 0x10"));
+    }
+
+    #[test]
+    fn read_comm_reads_this_process_name() {
+        let mut buf = [0u8; 64];
+        // SAFETY: getpid has no preconditions.
+        let pid = unsafe { libc::getpid() };
+        assert!(!read_comm(pid, &mut buf).is_empty());
+        assert!(read_comm(-1, &mut buf).is_empty());
+    }
 
     #[test]
     fn names_the_process_holding_a_flock_or_an_ofd_lock() -> io::Result<()> {
