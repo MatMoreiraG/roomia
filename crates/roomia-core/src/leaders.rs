@@ -310,9 +310,9 @@ pub fn blocking_for(
 
 /// The folder a leader of `room` runs in. The root is the room's verified workspace binding
 /// (the room folder itself for a room without a workspace); a room whose configured workspace
-/// is not its verified binding is refused. `candidate` (a saved or current folder) is moved
-/// across the verified old and new workspace roots only, and must exist inside the root.
-/// Without a candidate, the root.
+/// is not its verified binding is refused. `candidate` (a saved or current folder, which may lie
+/// outside the workspace, as a leader starts wherever its shell is) is moved across the verified
+/// old and new workspace roots only, and must exist. Without a candidate, the root.
 pub fn resolve_leader_cwd(
     room: &crate::room::Room,
     candidate: Option<&Path>,
@@ -369,10 +369,9 @@ pub fn resolve_leader_cwd(
         )
     })?;
     anyhow::ensure!(
-        resolved.is_dir() && resolved.starts_with(&root),
-        "the leader's folder {} is outside the room's verified workspace {}",
-        resolved.display(),
-        root.display()
+        resolved.is_dir(),
+        "the leader's folder {} is not a folder",
+        resolved.display()
     );
     Ok(resolved)
 }

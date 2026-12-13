@@ -376,10 +376,10 @@ pub fn run(
     std::process::exit(code)
 }
 
-/// The folder a leader of `room` starts in, inside the room's verified workspace
-/// (`leaders::resolve_leader_cwd`): a resumed session's saved folder, as it is now; else
-/// `ambient` (the shell's folder) when it lies inside the workspace; else the workspace root.
-/// A room whose configured workspace is not its verified binding is refused.
+/// The folder a leader of `room` starts in (`leaders::resolve_leader_cwd`): a resumed session's
+/// saved folder, moved with the room's verified workspace; else `ambient` (the shell's folder)
+/// when it exists; else the verified workspace root. A room whose configured workspace is not
+/// its verified binding is refused.
 pub fn verified_cwd(
     room: &Room,
     resume: Option<&Resume>,
@@ -750,9 +750,12 @@ mod tests {
         let outside = dir.path().join("elsewhere");
         fs::create_dir(&outside).unwrap();
 
-        // A room without a workspace: the shell's folder when inside it, else the room.
+        // The shell's folder when it exists, inside the workspace or not; else the room.
         assert_eq!(verified_cwd(&room, None, Some(&inside)).unwrap(), inside);
-        assert_eq!(verified_cwd(&room, None, Some(&outside)).unwrap(), root);
+        let outside = outside.canonicalize().unwrap();
+        assert_eq!(verified_cwd(&room, None, Some(&outside)).unwrap(), outside);
+        let missing = dir.path().join("missing");
+        assert_eq!(verified_cwd(&room, None, Some(&missing)).unwrap(), root);
         assert_eq!(verified_cwd(&room, None, None).unwrap(), root);
 
         let lead = Lead {
