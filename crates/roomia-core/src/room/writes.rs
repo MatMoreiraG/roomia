@@ -3,7 +3,6 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
     io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -11,7 +10,14 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use roomia_platform::fs::{change_time, file_mode};
+
 use crate::state::{self, UnlockOnDrop};
+
+/// The inode (`st_ino`); 0 where the platform has none.
+fn inode(meta: &Metadata) -> u64 {
+    roomia_platform::fs::file_key(meta).map_or(0, |key| key.inode())
+}
 
 pub(crate) const FILES: &[&str] = &[
     "minutes.md",
@@ -36,9 +42,9 @@ struct Stamp {
 impl Stamp {
     fn new(meta: &Metadata, digest: String) -> Self {
         Self {
-            inode: meta.ino(),
-            mode: meta.mode(),
-            ctime: (meta.ctime(), meta.ctime_nsec()),
+            inode: inode(meta),
+            mode: file_mode(meta),
+            ctime: change_time(meta),
             digest,
         }
     }
@@ -190,8 +196,8 @@ fn record<T>(
     };
     let verified = after.as_ref().is_some_and(|after| {
         if let Some(meta) = replacement {
-            after.inode == meta.ino()
-                && after.mode == meta.mode()
+            after.inode == inode(&meta)
+                && after.mode == file_mode(&meta)
                 && after.digest == state::digest(bytes)
         } else {
             // A Roomia append adds these exact bytes to the old content, keeping the inode and mode.

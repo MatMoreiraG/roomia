@@ -1,7 +1,6 @@
 use std::{
     ffi::OsStr,
     fs, io,
-    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
 };
 
@@ -523,8 +522,14 @@ pub(crate) fn changed_paths(
         .iter()
         .map(|path| ChangedPath {
             path: String::from_utf8_lossy(path).into_owned(),
-            needle: base
-                .and_then(|base| hunk_needle(workspace, base, end, OsStr::from_bytes(path))),
+            needle: base.and_then(|base| {
+                hunk_needle(
+                    workspace,
+                    base,
+                    end,
+                    &roomia_platform::fs::os_str_from_bytes(path),
+                )
+            }),
         })
         .collect()
 }

@@ -5,7 +5,6 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -215,8 +214,7 @@ pub fn executable(room: &Path, name: &OsStr) -> bool {
 
 fn executable_path(room: &Path, name: &OsStr) -> Option<PathBuf> {
     let is_executable = |path: &Path| {
-        fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        fs::metadata(path).is_ok_and(|meta| roomia_platform::fs::is_executable(path, &meta))
     };
     if name.as_encoded_bytes().contains(&b'/') {
         let path = room.join(name);

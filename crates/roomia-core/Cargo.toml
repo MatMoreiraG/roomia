@@ -15,6 +15,7 @@ chrono.workspace = true
 gix-glob = "0.20"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 regex = "1"
+roomia-platform = { path = "../roomia-platform" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

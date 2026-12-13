@@ -121,11 +121,7 @@ pub fn write(dir: &Path, record: &Record) -> Result<PathBuf> {
 }
 
 fn private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+    roomia_platform::fs::create_private_dir(dir)
         .with_context(|| format!("could not create {}", dir.display()))
 }
 

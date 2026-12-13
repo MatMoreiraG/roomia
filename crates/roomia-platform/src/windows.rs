@@ -7,7 +7,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     io,
-    os::windows::fs::MetadataExt,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
     thread,
@@ -81,6 +81,15 @@ pub(crate) fn exit_signal(_status: &ExitStatus) -> Option<i32> {
     None
 }
 
+/// Windows has no controlling terminals or sessions; nothing to set up.
+pub(crate) fn take_terminal(_cmd: &mut Command) {}
+
+// ---- pty ----
+
+pub(crate) fn open_pty(_rows: u16, _cols: u16) -> io::Result<crate::pty::Pty> {
+    unsupported("a pseudo-terminal (needs ConPTY)")
+}
+
 // ---- fs ----
 
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -127,6 +136,86 @@ pub(crate) fn open_nofollow(path: &Path, options: &mut OpenOptions) -> io::Resul
         ));
     }
     options.open(path)
+}
+
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Opens the directory entry itself (`FILE_FLAG_OPEN_REPARSE_POINT`), so a symlink or
+/// junction is seen as one and refused rather than followed.
+pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let attributes = file.metadata()?.file_attributes();
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open a symlink or junction",
+        ));
+    }
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "not a directory",
+        ));
+    }
+    Ok(file)
+}
+
+/// The new file inherits its folder's ACL, which is private under the user's profile.
+pub(crate) fn create_private(options: &mut OpenOptions) -> &mut OpenOptions {
+    options
+}
+
+pub(crate) fn file_mode(meta: &Metadata) -> u32 {
+    let attributes = meta.file_attributes();
+    let readonly = attributes & FILE_ATTRIBUTE_READONLY != 0;
+    if meta.file_type().is_symlink() {
+        0o120_777
+    } else if meta.is_dir() {
+        0o040_000 | if readonly { 0o555 } else { 0o777 }
+    } else {
+        0o100_000 | if readonly { 0o444 } else { 0o666 }
+    }
+}
+
+/// Only the owner write bit maps to Windows: the read-only attribute.
+pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(mode & 0o200 == 0);
+    fs::set_permissions(path, permissions)
+}
+
+/// A FILETIME (100 ns since 1601) as seconds and nanoseconds since the Unix epoch.
+fn unix_time(filetime: u64) -> (i64, i64) {
+    const TICKS: i64 = 10_000_000;
+    const EPOCH_DIFFERENCE: i64 = 11_644_473_600;
+    let ticks = filetime as i64;
+    (
+        ticks.div_euclid(TICKS) - EPOCH_DIFFERENCE,
+        ticks.rem_euclid(TICKS) * 100,
+    )
+}
+
+/// `std` exposes no change time on Windows; the last write time stands in.
+pub(crate) fn change_time(meta: &Metadata) -> (i64, i64) {
+    unix_time(meta.last_write_time())
+}
+
+pub(crate) fn modified_time(meta: &Metadata) -> (i64, i64) {
+    unix_time(meta.last_write_time())
+}
+
+pub(crate) fn os_str_to_bytes(text: &OsStr) -> Cow<'_, [u8]> {
+    match text.to_string_lossy() {
+        Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+        Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+    }
 }
 
 pub(crate) fn file_key(_meta: &Metadata) -> Option<(u64, u64)> {

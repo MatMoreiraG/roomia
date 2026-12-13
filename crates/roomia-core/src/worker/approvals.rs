@@ -2,7 +2,6 @@ use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -80,11 +79,7 @@ pub(super) fn record(path: &Path, approvals: impl IntoIterator<Item = Approval>)
 }
 
 fn open(path: &Path, write: bool) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .append(write)
-        .create(write)
-        .mode(0o600)
+    roomia_platform::fs::create_private(OpenOptions::new().read(true).append(write).create(write))
         .open(path)
 }
 

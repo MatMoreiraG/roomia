@@ -1,9 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     fs::{self, File},
     io,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -214,7 +212,7 @@ impl Protection {
                 } else {
                     String::new()
                 };
-                Ok((path, (meta.permissions().mode(), content)))
+                Ok((path, (roomia_platform::fs::file_mode(&meta), content)))
             })
             .collect()
     }
@@ -343,7 +341,10 @@ impl Audit {
         {
             let count = blame.len();
             blame.retain(|bytes| {
-                let path = role.protection.workspace.join(OsStr::from_bytes(bytes));
+                let path = role
+                    .protection
+                    .workspace
+                    .join(roomia_platform::fs::path_from_bytes(bytes));
                 !self
                     .room_change(after, &role.protection.room, &path)
                     .is_some_and(|(_, explained)| explained)
@@ -369,8 +370,11 @@ impl Audit {
         let can_commit = capabilities.can.contains(&Action::Commit);
         let isolated = role.protection.isolated.is_some();
         let commits = (can_commit || isolated).then_some(&report.commit_blame);
-        let workspace_path =
-            |bytes: &[u8]| role.protection.workspace.join(OsStr::from_bytes(bytes));
+        let workspace_path = |bytes: &[u8]| {
+            role.protection
+                .workspace
+                .join(roomia_platform::fs::path_from_bytes(bytes))
+        };
         let dirty_on_committed_paths = report.blame.iter().flatten().filter(|path| {
             report.committed.contains(*path) && !roomia_write(&workspace_path(path))
         });
@@ -407,12 +411,12 @@ impl Audit {
             let blamed_write = hashes_changed
                 && !roomia_write(path)
                 && relative.map_or(!report.overlapped, |relative| {
-                    let bytes = relative.as_os_str().as_bytes();
+                    let bytes = roomia_platform::fs::os_str_to_bytes(relative.as_os_str());
                     report
                         .blame
                         .as_ref()
-                        .is_some_and(|blame| blame.contains(bytes))
-                        || (!report.overlapped && !report.committed.contains(bytes))
+                        .is_some_and(|blame| blame.contains(&*bytes))
+                        || (!report.overlapped && !report.committed.contains(&*bytes))
                 });
             if !blamed_write && !protected_git_changes.contains(path) {
                 continue;
@@ -451,7 +455,9 @@ impl Audit {
                     let (changed, explained) = room_file(&path)?;
                     (changed
                         && !explained
-                        && !report.committed.contains(relative.as_os_str().as_bytes()))
+                        && !report
+                            .committed
+                            .contains(&*roomia_platform::fs::os_str_to_bytes(relative.as_os_str())))
                     .then_some(path)
                 }));
             }
@@ -521,8 +527,8 @@ pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) 
         if !path.try_exists()? {
             atomic_write(&path, HOOK.as_bytes())?;
         }
-        if fs::metadata(&path)?.permissions().mode() & 0o111 == 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        if roomia_platform::fs::file_mode(&fs::metadata(&path)?) & 0o111 == 0 {
+            roomia_platform::fs::set_mode(&path, 0o755)?;
         }
     }
     let (hook_index, count) = if role.capabilities.unrestricted_shell() {

@@ -5,7 +5,6 @@ use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
     io::Read,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{self, Child, Command, ExitStatus, Stdio},
     str::FromStr,
@@ -715,7 +714,7 @@ fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
         let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
             continue;
         };
-        let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+        let path = roomia_platform::fs::path_from_bytes(&entry[tab + 1..]);
         if room_relative.is_some_and(|relative| path.starts_with(relative)) {
             return Ok(Some("the room directory is tracked in Git"));
         }
