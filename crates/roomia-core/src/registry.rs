@@ -337,7 +337,12 @@ pub(crate) fn prepare_rename(
     );
     if !moved {
         for (id, process) in entry.jobs {
-            ensure!(!process.alive(source, &id), "rename job {id} is still live");
+            let pid = process.pid;
+            ensure!(
+                !process.alive(source, &id),
+                "rename job {id} is still live: deferred while its runner {} works",
+                crate::jobs::process_name(pid)
+            );
         }
     }
     if entry.room == target {

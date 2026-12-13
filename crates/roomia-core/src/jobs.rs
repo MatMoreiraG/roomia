@@ -29,7 +29,7 @@ use crate::{
     names::Names,
     plan::{Plan, TaskRef},
     registry,
-    room::{Room, atomic_write, warn_corrupt},
+    room::{Room, RoomFence, atomic_write, warn_corrupt},
     route::{Settings, valid_agent_name},
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
@@ -1128,7 +1128,9 @@ pub fn brief_output_path(task: &str) -> Option<&str> {
     .find(|path| path.contains('/') || path.contains('.'))
 }
 
-pub struct Jobs(PathBuf);
+/// The `jobs` directory of one room. A handle made by [`Jobs::new`] is fenced to that room: a
+/// runner that keeps it across a move cannot write into a new room that reuses the old path.
+pub struct Jobs(PathBuf, RoomFence);
 
 /// Stable job IDs and shared locks held until the caller finishes delivering a wait.
 pub struct JobWait {
@@ -1299,7 +1301,13 @@ impl Jobs {
     }
 
     pub fn new(room: &Room) -> Self {
-        Self(room.path().join("jobs"))
+        Self(room.path().join("jobs"), room.fence())
+    }
+
+    /// An unfenced handle on a jobs directory the caller has just resolved, for short reads
+    /// that hold no path across a move, and for tests that have no room.
+    fn at(path: PathBuf) -> Self {
+        Self(path, RoomFence::default())
     }
 
     /// Resolve a wait's selectors once, before a chair can be reassigned.
@@ -1341,10 +1349,34 @@ impl Jobs {
     }
 
     fn lock(&self) -> Result<UnlockOnDrop> {
+        let lock = UnlockOnDrop(self.open_directory()?);
+        lock.0.lock()?;
+        // A managed rename needs this lock, so it waits; an external move does not. Check the
+        // path again now that the lock is held, since records are written by path.
+        self.check_fence()?;
+        Ok(lock)
+    }
+
+    /// Open (creating it if needed) the jobs directory. A fenced handle opens it relative to
+    /// the verified room directory, so the lock it takes is always the fenced room's.
+    fn open_directory(&self) -> Result<File> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let (Some(room), Some(name)) = (self.0.parent(), self.0.file_name())
+            && let Some(handle) = self.1.open(room)?
+        {
+            return crate::room::open_child_directory(&handle, name);
+        }
         fs::create_dir_all(&self.0)?;
-        let lock = File::open(&self.0)?;
-        lock.lock()?;
-        Ok(UnlockOnDrop(lock))
+        Ok(File::open(&self.0)?)
+    }
+
+    /// Refuse to write when the room path now names another directory or another room UUID
+    /// than the one this handle was made for.
+    fn check_fence(&self) -> Result<()> {
+        match self.0.parent() {
+            Some(room) => self.1.check(room),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn path(&self, id: &str, extension: &str) -> Result<PathBuf> {
@@ -1372,6 +1404,7 @@ impl Jobs {
     }
 
     fn save(&self, job: &Job) -> Result<()> {
+        self.check_fence()?;
         atomic_write(
             &self.path(&job.id, "json")?,
             &serde_json::to_vec_pretty(job)?,
@@ -1420,7 +1453,7 @@ impl Jobs {
         if pending.peek().is_none() {
             return;
         }
-        let jobs = Self(room.join("jobs"));
+        let jobs = Self::at(room.join("jobs"));
         let Ok(lock) = File::open(&jobs.0) else {
             return;
         };
@@ -1443,7 +1476,7 @@ impl Jobs {
     }
 
     pub(crate) fn owns_chair(room: &Path, id: &str, agent: &str) -> bool {
-        Self(room.join("jobs"))
+        Self::at(room.join("jobs"))
             .read(id)
             .is_ok_and(|job| job.agent == agent && job.occupies_chair())
     }
@@ -1504,7 +1537,7 @@ impl Jobs {
 
     /// Reads job records without taking the jobs lock, since a vault save may already hold it.
     pub(crate) fn vault_running(room: &Path, excluding: Option<&str>) -> Result<Vec<String>> {
-        let jobs = Self(room.join("jobs"));
+        let jobs = Self::at(room.join("jobs"));
         let mut running: Vec<_> = jobs
             .records()?
             .into_iter()
@@ -1524,7 +1557,7 @@ impl Jobs {
     /// attempts (`finish` moves `started` by the merge wait); a job with no finish ends at its
     /// hard timeout, as in `quota_history`.
     pub fn spans_at(room: &Path) -> Result<Vec<crate::spend::JobSpan>> {
-        Ok(Self(room.join("jobs"))
+        Ok(Self::at(room.join("jobs"))
             .records()?
             .into_iter()
             .map(|job| {
@@ -1574,7 +1607,7 @@ impl Jobs {
     /// Every job of the room at `room`, as a leader session note lists them (no jobs lock: the
     /// vault lock may be held).
     pub(crate) fn leader_jobs(room: &Path) -> Result<Vec<crate::vault::LeaderJob>> {
-        Ok(Self(room.join("jobs"))
+        Ok(Self::at(room.join("jobs"))
             .records()?
             .into_iter()
             .map(|job| crate::vault::LeaderJob {
@@ -5259,6 +5292,26 @@ fn runner_lock_held(file: &File) -> bool {
     false
 }
 
+/// `PID 12 (codex)`: a process named for a message that says what blocks an operation.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn process_name(pid: u32) -> String {
+    if let Some(name) = roomia_platform::process::exe_name(pid) {
+        return format!("PID {pid} ({})", name.trim());
+    }
+    format!("PID {pid}")
+}
+
+/// `PID 12 (roomia), PID 40 (git)`: the processes holding a lock on `file`, or `None` when
+/// none can be seen.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn lock_holder_names(file: &File) -> Option<String> {
+    let names: Vec<String> = roomia_platform::lock::holders(file)
+        .into_iter()
+        .map(process_name)
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn check_rename(room: &Path) -> Result<()> {
     #[derive(Deserialize)]
@@ -5279,11 +5332,21 @@ pub(crate) fn check_rename(room: &Path) -> Result<()> {
                     "invalid runner lock {}",
                     path.display()
                 );
-                ensure!(
-                    !runner_lock_held(&File::open(&path)?),
-                    "rename job {} is still live",
-                    path.display()
-                );
+                let file = File::open(&path)?;
+                if runner_lock_held(&file) {
+                    // Older runners left the file empty and held a BSD flock.
+                    let kind = if file.metadata()?.len() == 0 {
+                        "legacy runner"
+                    } else {
+                        "runner"
+                    };
+                    let holder = lock_holder_names(&file)
+                        .unwrap_or_else(|| "a process this user cannot see".into());
+                    bail!(
+                        "rename job {} is still live: deferred while {kind} {holder} holds it",
+                        path.display()
+                    );
+                }
             }
             Some("json") => {
                 use crate::room_locator::journal::FileEdit;
@@ -5294,12 +5357,20 @@ pub(crate) fn check_rename(room: &Path) -> Result<()> {
                     .and_then(OsStr::to_str)
                     .context("invalid job record name")?;
                 // A handoff's result is written by a separate app to a path in the room.
-                let live = runner.status == Status::Handoff
-                    || (runner.status.pending()
-                        && runner.pid != 0
-                        && (runner_alive(&directory, id, runner.pid, runner.birth)
-                            || (runner.birth.is_none() && same_process(runner.pid, None))));
-                ensure!(!live, "rename job {id} is still live");
+                ensure!(
+                    runner.status != Status::Handoff,
+                    "rename job {id} is still live: deferred while its handoff waits for a \
+                     result file in the room"
+                );
+                let live = runner.status.pending()
+                    && runner.pid != 0
+                    && (runner_alive(&directory, id, runner.pid, runner.birth)
+                        || (runner.birth.is_none() && same_process(runner.pid, None)));
+                ensure!(
+                    !live,
+                    "rename job {id} is still live: deferred while its runner {} works",
+                    process_name(runner.pid)
+                );
             }
             _ => {}
         }
@@ -5640,7 +5711,7 @@ mod tests {
     #[test]
     fn parent_session_is_stored_shown_and_optional_in_old_files() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let jobs = Jobs(temp.path().join("jobs"));
+        let jobs = Jobs::at(temp.path().join("jobs"));
         let config = Config::default();
         let mut job = Job::running("fixture".into(), "claude", &config, "task", u32::MAX);
         let value = serde_json::to_value(&job)?;
@@ -5680,7 +5751,7 @@ mod tests {
             (Status::Merging, false, false, Status::Blocked, true),
         ] {
             let temp = tempfile::tempdir()?;
-            let jobs = Jobs(temp.path().join("jobs"));
+            let jobs = Jobs::at(temp.path().join("jobs"));
             let JobSnapshot {
                 visible, unread, ..
             } = jobs.snapshot(now)?;
@@ -5763,7 +5834,7 @@ mod tests {
     #[test]
     fn refresh_snapshot_orders_stale_finishes_by_detection_time() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let jobs = Jobs(temp.path().join("jobs"));
+        let jobs = Jobs::at(temp.path().join("jobs"));
         let config = Config::default();
         fs::create_dir(&jobs.0)?;
         for (id, chair) in [("first", 1), ("second", 2)] {
@@ -5844,7 +5915,7 @@ mod tests {
     #[test]
     fn cancelling_a_job_confirms_itself() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let jobs = Jobs(temp.path().join("jobs"));
+        let jobs = Jobs::at(temp.path().join("jobs"));
         fs::create_dir_all(&jobs.0)?;
         let mut job = Job::running("canc1".into(), "codex", &Config::default(), "t", u32::MAX);
         job.status = Status::Queued;
@@ -5864,7 +5935,7 @@ mod tests {
     #[test]
     fn a_handoff_without_a_reply_expires_after_its_ttl() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let jobs = Jobs(temp.path().join("jobs"));
+        let jobs = Jobs::at(temp.path().join("jobs"));
         fs::create_dir_all(&jobs.0)?;
         let config = Config::default();
         for (id, age, expected) in [
@@ -7290,7 +7361,7 @@ mod tests {
     #[test]
     fn reserves_short_ids_and_resolves_only_unique_prefixes() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let jobs = Jobs(dir.path().into());
+        let jobs = Jobs::at(dir.path().into());
         fs::write(jobs.path("00000", "json")?, "")?;
         let (id, _log) = jobs.reserve_id(0)?;
         assert_eq!(id, "00001");
@@ -7372,7 +7443,7 @@ mod tests {
     #[test]
     fn poll_replies_are_per_job_and_change_with_new_output() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let jobs = Jobs(dir.path().into());
+        let jobs = Jobs::at(dir.path().into());
         let mut job = Job::running(
             "test1".into(),
             "codex",
@@ -7420,7 +7491,7 @@ mod tests {
     #[test]
     fn a_merge_whose_process_died_is_blocked_and_a_later_recovery_still_lands_it() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let jobs = Jobs(temp.path().join("jobs"));
+        let jobs = Jobs::at(temp.path().join("jobs"));
         fs::create_dir(&jobs.0)?;
         let config = Config::default();
         let now = Utc::now();
@@ -7827,6 +7898,203 @@ mod tests {
         let job = jobs.read("early")?;
         assert_eq!(job.status, Status::LimitHit);
         assert!(job.stop.is_none() && job.limit_hit);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn fence_cost(job: &str, tokens: u64) -> crate::room::CostEntry {
+        crate::room::CostEntry {
+            role: None,
+            time: Utc::now(),
+            agent: "codex".into(),
+            account: None,
+            model: None,
+            effort: None,
+            note: None,
+            input_tokens: tokens,
+            cached_tokens: tokens / 2,
+            output_tokens: tokens / 10,
+            seconds: 1.5,
+            session: format!("session-{job}"),
+            job: Some(job.into()),
+            metrics: Default::default(),
+            session_totals: None,
+        }
+    }
+
+    /// A room at `path`, enrolled so its jobs handles fence by UUID as well as by directory.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn enrolled_room(path: &Path) -> Result<(Room, crate::room::RoomId)> {
+        fs::create_dir(path)?;
+        Room::init(path)?.enroll()?;
+        fs::create_dir_all(path.join("jobs"))?;
+        let room = Room::open(path)?;
+        let id = room.id()?.context("room was not enrolled")?;
+        Ok((room, id))
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_runner_holding_the_old_path_cannot_write_into_a_room_that_reuses_it() -> Result<()> {
+        use crate::room::RoomMoved;
+
+        let temp = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(temp.path().join("state"));
+        let old = temp.path().join("old");
+        let moved = temp.path().join("moved");
+        let (runner_room, first) = enrolled_room(&old)?;
+        let runner = Jobs::new(&runner_room);
+        let mut job = Job::running("race1".into(), "codex", &Config::default(), "t", u32::MAX);
+        job.chair = Some(1);
+        runner.save(&job)?;
+        runner_room.log_cost(fence_cost("race1", 100))?;
+
+        // The race in a fixed order: the runner holds the jobs lock, the room moves away, a new
+        // room with its own UUID takes the old path, and only then does the runner write.
+        let held = runner.lock()?;
+        fs::rename(&old, &moved)?;
+        fs::create_dir(&old)?;
+        for (name, text) in [
+            ("sessions.json", "{}\n"),
+            ("minutes.md", ""),
+            ("costs.log", ""),
+            (
+                crate::room_identity::MARKER,
+                "1 123e4567-e89b-42d3-a456-426614174000\n",
+            ),
+        ] {
+            fs::write(old.join(name), text)?;
+        }
+        job.phase = Some("late write".into());
+        let error = runner.save(&job).unwrap_err();
+        assert!(error.is::<RoomMoved>(), "{error:#}");
+        drop(held);
+        let Err(error) = runner.lock() else {
+            bail!("the runner locked the jobs of a room that reuses its old path");
+        };
+        assert!(error.is::<RoomMoved>(), "{error:#}");
+        let error = runner_room.log_cost(fence_cost("race1", 7)).unwrap_err();
+        assert!(error.is::<RoomMoved>(), "{error:#}");
+        let error = runner_room.append_minutes("runner", "late").unwrap_err();
+        assert!(error.is::<RoomMoved>(), "{error:#}");
+
+        // Nothing reached the room that reused the path.
+        assert!(!old.join("jobs").exists());
+        assert_eq!(fs::read_to_string(old.join("costs.log"))?, "");
+        assert_eq!(fs::read_to_string(old.join("minutes.md"))?, "");
+
+        // The moved room keeps the record, and a handle opened there writes normally.
+        let room = Room::open(&moved)?;
+        assert_eq!(room.id()?, Some(first));
+        let jobs = Jobs::new(&room);
+        let kept = jobs.read("race1")?;
+        assert_eq!((kept.chair, kept.phase), (Some(1), None));
+        assert_eq!(room.cost_history()?.len(), 1);
+
+        // Same directory, another UUID (a directory whose inode was reused): refused as well.
+        let marker = moved.join(crate::room_identity::MARKER);
+        let saved = fs::read(&marker)?;
+        fs::write(&marker, "1 123e4567-e89b-42d3-a456-426614174000\n")?;
+        let Err(error) = jobs.lock() else {
+            bail!("a room with another UUID at the same directory was locked");
+        };
+        assert!(error.is::<RoomMoved>(), "{error:#}");
+        fs::write(&marker, saved)?;
+        jobs.save(&job)?;
+        assert_eq!(jobs.read("race1")?.phase.as_deref(), Some("late write"));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn cancel_and_retry_keep_working_after_the_room_moves() -> Result<()> {
+        use crate::room::RoomMoved;
+
+        let temp = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(temp.path().join("state"));
+        let old = temp.path().join("old");
+        let moved = temp.path().join("moved");
+        let (before_room, _) = enrolled_room(&old)?;
+        let before = Jobs::new(&before_room);
+        let mut queued = Job::running("canc2".into(), "codex", &Config::default(), "t", u32::MAX);
+        queued.status = Status::Queued;
+        queued.background = Some(true);
+        before.save(&queued)?;
+        // The runner's lock belongs to its open file description, so it moves with the room.
+        let runner = fs::File::create(before.0.join("canc2.run"))?;
+        runner.lock()?;
+        let mut failed = Job::running("retr1".into(), "codex", &Config::default(), "t", u32::MAX);
+        failed.status = Status::Failed;
+        failed.finished = Some(Utc::now());
+        failed.error = Some("timed out after 600 s".into());
+        failed.session = Some("session-retr1".into());
+        before.save(&failed)?;
+
+        fs::rename(&old, &moved)?;
+        let room = Room::open(&moved)?;
+        let jobs = Jobs::new(&room);
+        jobs.cancel_for("canc2", true)?;
+        let cancelled = jobs.read("canc2")?;
+        assert_eq!(cancelled.status, Status::Failed);
+        assert_eq!(cancelled.error.as_deref(), Some(CANCELLED_ERROR));
+        let (id, brief) = jobs.continuation("retr1")?;
+        assert_eq!(id, "retr1");
+        assert!(brief.contains("timed out after 600 s"), "{brief}");
+
+        // The runner's handle from before the move neither finishes the job at the old path
+        // nor recreates the old directory to write there.
+        let error = before.finish("canc2", Ok(json!({}))).unwrap_err();
+        assert!(error.is::<RoomMoved>(), "{error:#}");
+        assert!(!old.exists());
+        assert_eq!(jobs.read("canc2")?.error.as_deref(), Some(CANCELLED_ERROR));
+        drop(runner);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn chair_and_cost_totals_are_the_same_before_and_after_a_move() -> Result<()> {
+        type Totals = (Vec<(String, Option<usize>, Status)>, usize, u64, u64, u64);
+        fn totals(room: &Room) -> Result<Totals> {
+            let mut chairs: Vec<_> = Jobs::new(room)
+                .records()?
+                .into_iter()
+                .map(|job| (job.id, job.chair, job.status))
+                .collect();
+            chairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let costs = room.cost_history()?;
+            Ok((
+                chairs,
+                costs.len(),
+                costs.iter().map(|entry| entry.input_tokens).sum(),
+                costs.iter().map(|entry| entry.cached_tokens).sum(),
+                costs.iter().map(|entry| entry.output_tokens).sum(),
+            ))
+        }
+
+        let temp = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(temp.path().join("state"));
+        let old = temp.path().join("old");
+        let moved = temp.path().join("moved");
+        let (room, _) = enrolled_room(&old)?;
+        let jobs = Jobs::new(&room);
+        for (index, id) in ["tot1a", "tot2b", "tot3c"].into_iter().enumerate() {
+            let mut job = Job::running(id.into(), "codex", &Config::default(), "t", u32::MAX);
+            job.status = Status::Done;
+            job.chair = Some(index + 1);
+            job.finished = Some(Utc::now());
+            jobs.save(&job)?;
+            room.log_cost(fence_cost(id, 1_000 * (index as u64 + 1)))?;
+        }
+        let before = totals(&room)?;
+        assert_eq!(before.1, 3);
+
+        fs::rename(&old, &moved)?;
+        let after_room = Room::open(&moved)?;
+        assert_eq!(totals(&after_room)?, before);
+        // A late cost from the handle opened before the move is refused, not split off.
+        assert!(room.log_cost(fence_cost("tot3c", 5)).is_err());
+        assert_eq!(totals(&after_room)?, before);
         Ok(())
     }
 }

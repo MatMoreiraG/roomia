@@ -65,6 +65,152 @@ pub struct Room {
     directory: crate::room_identity::DirectoryId,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     workspace_directory: Option<crate::room_identity::DirectoryId>,
+    /// The UUID the marker held when the room was opened.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    room_id: Option<RoomId>,
+}
+
+/// The room a long-lived writer (a job runner, a leader) opened: its directory identity and
+/// UUID. Such a writer keeps the room's absolute path, so after a move a new room can reuse
+/// that path. Each write first opens the path and checks it against the fence, and a mismatch
+/// refuses the write with [`RoomMoved`] instead of writing into the other room. Writers that
+/// open files relative to the returned handle cannot be redirected after the check.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RoomFence {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    directory: Option<crate::room_identity::DirectoryId>,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    id: Option<RoomId>,
+}
+
+/// A write refused because the room path no longer names the room the writer opened.
+#[derive(Debug)]
+pub struct RoomMoved {
+    path: PathBuf,
+    reason: &'static str,
+}
+
+impl std::fmt::Display for RoomMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "room path {} {}; this process opened the room before it moved and no longer \
+             writes there",
+            self.path.display(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for RoomMoved {}
+
+impl RoomFence {
+    /// Open the room directory at `path` and check that it is still the fenced room. `None`
+    /// for an unfenced writer (no recorded identity, or a platform without one).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn open(&self, path: &Path) -> Result<Option<File>> {
+        let Some(directory) = &self.directory else {
+            return Ok(None);
+        };
+        let moved = |reason| {
+            anyhow::Error::new(RoomMoved {
+                path: path.to_owned(),
+                reason,
+            })
+        };
+        let handle = match roomia_platform::fs::open_dir_nofollow(path) {
+            Ok(handle) => handle,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(moved("is gone"));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("opening room {}", path.display()));
+            }
+        };
+        if crate::room_identity::DirectoryId::of(&handle.metadata()?)? != *directory {
+            return Err(moved("now names another directory"));
+        }
+        if let Some(id) = &self.id
+            && read_marker_at(&handle)?.as_ref() != Some(id)
+        {
+            return Err(moved("now holds another room UUID"));
+        }
+        Ok(Some(handle))
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    pub(crate) fn open(&self, _path: &Path) -> Result<Option<File>> {
+        Ok(None)
+    }
+
+    /// Check that `path` still names the fenced room.
+    pub(crate) fn check(&self, path: &Path) -> Result<()> {
+        self.open(path).map(drop)
+    }
+}
+
+/// The room UUID in the marker of the directory `room`, read relative to the handle.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn read_marker_at(room: &File) -> Result<Option<RoomId>> {
+    use nix::{
+        errno::Errno,
+        fcntl::{OFlag, openat},
+        sys::stat::Mode,
+    };
+
+    let marker = match openat(
+        room,
+        crate::room_identity::MARKER,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(error) => return Err(error).context("reading the room identity marker"),
+    };
+    let mut text = String::new();
+    marker.take(64).read_to_string(&mut text)?;
+    Ok(text.trim_end().strip_prefix("1 ").and_then(RoomId::parse))
+}
+
+/// Create (if missing) and open the directory `name` inside the verified directory `parent`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn open_child_directory(parent: &File, name: &std::ffi::OsStr) -> Result<File> {
+    use nix::{
+        errno::Errno,
+        fcntl::{OFlag, openat},
+        sys::stat::{Mode, mkdirat},
+    };
+
+    let open = || {
+        openat(
+            parent,
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+    };
+    let directory = match open() {
+        Err(Errno::ENOENT) => {
+            match mkdirat(parent, name, Mode::from_bits_truncate(0o777)) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("creating {}", Path::new(name).display()));
+                }
+            }
+            open()
+        }
+        other => other,
+    };
+    Ok(directory
+        .with_context(|| format!("opening {}", Path::new(name).display()))?
+        .into())
 }
 
 impl Room {
@@ -207,8 +353,10 @@ impl Room {
         let directory = crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&path)?)?;
         anyhow::ensure!(Self::is_initialized(&path), "room is not initialized");
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        if let Ok(Some(id)) = crate::room_identity::read_marker(&path) {
-            crate::room_locator::check_pending(&id)?;
+        let room_id = crate::room_identity::read_marker(&path).ok().flatten();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(id) = &room_id {
+            crate::room_locator::check_pending(id)?;
         }
         let workspace = match fs::read_to_string(path.join("room.toml")) {
             Ok(text) => parse_workspace(&text).context("could not parse room.toml")?,
@@ -223,6 +371,8 @@ impl Room {
             directory,
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             workspace_directory: workspace_directory(&workspace),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            room_id,
             path,
             workspace,
             isolated: false,
@@ -292,6 +442,45 @@ impl Room {
         crate::room_identity::read_marker(self.path())
     }
 
+    /// The identity a writer holding this room's path checks before each write.
+    pub(crate) fn fence(&self) -> RoomFence {
+        RoomFence {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            directory: Some(self.directory.clone()),
+            // A room enrolled after it was opened has its marker read now; the directory
+            // check still refuses a path that names another directory.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            id: self.room_id.clone().or_else(|| self.id().ok().flatten()),
+        }
+    }
+
+    /// Open the room file `name` for appending (and reading with `read`). On Linux the file is
+    /// opened relative to the room directory after checking the fence, so a process that opened
+    /// this room before a move never appends to a new room at the old path.
+    fn open_for_append(&self, name: &str, read: bool) -> Result<File> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(room) = self.fence().open(&self.path)? {
+            use nix::{
+                fcntl::{OFlag, openat},
+                sys::stat::Mode,
+            };
+
+            let access = if read { OFlag::O_RDWR } else { OFlag::O_WRONLY };
+            return Ok(openat(
+                &room,
+                name,
+                access | OFlag::O_APPEND | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .with_context(|| format!("opening {}", self.path.join(name).display()))?
+            .into());
+        }
+        Ok(OpenOptions::new()
+            .read(read)
+            .append(true)
+            .open(self.path.join(name))?)
+    }
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(crate) fn verify_directory(&self) -> Result<()> {
         anyhow::ensure!(
@@ -342,6 +531,8 @@ impl Room {
             directory: self.directory.clone(),
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             workspace_directory: workspace_directory(workspace),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            room_id: self.room_id.clone(),
         }
     }
 
@@ -407,7 +598,7 @@ impl Room {
 
         let line = serde_json::to_string(&entry)?;
         let path = self.path.join("costs.log");
-        let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
+        let mut file = self.open_for_append("costs.log", true)?;
         file.lock()?;
         let mut record = String::new();
         if file.metadata()?.len() > 0 {
@@ -491,7 +682,7 @@ impl Room {
 
     pub(crate) fn append(&self, name: &str, text: &str) -> Result<()> {
         let path = self.path.join(name);
-        let mut file = OpenOptions::new().append(true).open(&path)?;
+        let mut file = self.open_for_append(name, false)?;
         file.lock()?;
         writes::append(&path, text.as_bytes(), || {
             Ok(file.write_all(text.as_bytes())?)

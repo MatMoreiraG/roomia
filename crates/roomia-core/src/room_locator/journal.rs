@@ -479,11 +479,14 @@ impl Store {
         match file.try_lock() {
             Ok(()) => Ok(UnlockOnDrop(file)),
             Err(TryLockError::WouldBlock) => {
+                // A job writer leaves a label with its chair. A shared-checkout writer that left
+                // none (an older binary, or a command outside a job) is named by its process.
                 let holder = describe_workspace_holders(&path.with_extension("holders"))
                     .unwrap_or_else(|_| "the workspace lock".into());
                 bail!(
-                    "rename lock is busy at {} (held by {holder})",
-                    path.display()
+                    "rename lock is busy at {} (held by {holder}{})",
+                    path.display(),
+                    holder_processes(&file)
                 )
             }
             Err(error) => Err(error.into()),
@@ -1362,9 +1365,22 @@ fn guard_jobs(room: &Path) -> Result<UnlockOnDrop> {
     let path = room.join("jobs");
     create_directory(&path)?;
     let jobs = open_directory(&path)?;
-    jobs.try_lock()
-        .with_context(|| format!("rename jobs directory is busy at {}", path.display()))?;
+    jobs.try_lock().with_context(|| {
+        format!(
+            "rename jobs directory is busy at {}{}",
+            path.display(),
+            holder_processes(&jobs)
+        )
+    })?;
     Ok(UnlockOnDrop(jobs))
+}
+
+/// `; PID 12 (roomia)`: the processes holding a lock that defers the rename, so the user knows
+/// which one to wait for or stop. Empty when none can be seen.
+fn holder_processes(file: &File) -> String {
+    jobs::lock_holder_names(file)
+        .map(|names| format!("; process {names}"))
+        .unwrap_or_default()
 }
 
 fn matches_workspace(path: &Path, journal: &Journal) -> Result<bool> {
@@ -1377,8 +1393,13 @@ fn guard_room(binding: &Binding, path: &Path) -> Result<UnlockOnDrop> {
         DirectoryId::of(&room.metadata()?)? == binding.room_directory,
         "rename room identity changed"
     );
-    room.try_lock()
-        .with_context(|| format!("rename room is busy at {}", path.display()))?;
+    room.try_lock().with_context(|| {
+        format!(
+            "rename room is busy at {}{}",
+            path.display(),
+            holder_processes(&room)
+        )
+    })?;
     let room = UnlockOnDrop(room);
     verify_room(path, binding)?;
     Ok(room)
@@ -2728,20 +2749,29 @@ mod tests {
         let old = root.path().join("old");
         let room = old.join(".roomia");
         let binding = Binding::read(&store.identities, &id)?.context("missing binding")?;
+        let pid = std::process::id();
+        // A shared-checkout writer without a holder label: the rename names its process.
         let lease = store.workspace_lease(&binding.workspace_key)?;
         let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("rename lock is busy"));
+        assert!(
+            format!("{error:#}").contains(&format!("process PID {pid} (")),
+            "{error:#}"
+        );
         drop(lease);
         let guard = open_directory(&room)?;
         guard.try_lock()?;
         let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("rename room is busy"));
+        assert!(
+            format!("{error:#}").contains(&format!("PID {pid}")),
+            "{error:#}"
+        );
         drop(guard);
 
         let entry = store
             .registry()
             .join(format!("{}.json", &binding.room_key[..32]));
-        let pid = std::process::id();
         fs::write(
             &entry,
             serde_json::to_vec(&serde_json::json!({
@@ -2751,13 +2781,22 @@ mod tests {
         )?;
         let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("rename job job is still live"));
+        assert!(
+            format!("{error:#}").contains(&format!("runner PID {pid}")),
+            "{error:#}"
+        );
         fs::remove_file(entry)?;
 
+        // A legacy runner: an empty lock file under a BSD flock.
         let runner_path = room.join("jobs/job.run");
         let runner = File::create(&runner_path)?;
         runner.lock()?;
         let error = start(&store, &id, &room, "new", |_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("is still live"));
+        assert!(
+            format!("{error:#}").contains(&format!("legacy runner PID {pid} (")),
+            "{error:#}"
+        );
         drop(runner);
         fs::remove_file(runner_path)?;
 

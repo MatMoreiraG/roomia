@@ -559,6 +559,19 @@ pub mod lock {
         Ok(lock)
     }
 
+    /// The PIDs of the processes that hold any lock on `file`, so a caller that finds the lock
+    /// taken can name who holds it. Linux reads `/proc`; elsewhere the list is empty.
+    #[cfg(target_os = "linux")]
+    pub fn holders(file: &File) -> Vec<u32> {
+        crate::linux::lock_holders(file).unwrap_or_default()
+    }
+
+    /// The PIDs of the processes that hold any lock on `file`: unknown on this platform.
+    #[cfg(not(target_os = "linux"))]
+    pub fn holders(_file: &File) -> Vec<u32> {
+        Vec::new()
+    }
+
     /// Whether some other holder has the lock on `path`, without taking it. A missing or
     /// unreadable file is not held.
     pub fn is_held(path: &Path) -> bool {
