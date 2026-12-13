@@ -8,10 +8,8 @@ const FREE_TIER_PROVIDERS: &[&str] = &[
     "groq",
     "cloudflare-workers-ai",
     "google",
-    "cerebras",
     "nvidia",
-    "mistral",
-    "github-models",
+    "sambanova",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
