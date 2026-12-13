@@ -722,6 +722,9 @@ enum VaultAction {
         /// Print the prompt batch N (1 is the first listed) would send; nothing is sent.
         #[arg(long, value_name = "N", conflicts_with = "apply")]
         packet: Option<usize>,
+        /// Only the first N notes in plan order: whole batches, then part of the next one.
+        #[arg(long, value_name = "N")]
+        count: Option<usize>,
     },
     /// Look a term up in the vault: up to 5 notes with path, type, status, staleness, markers,
     /// summary and the start of their first section, at most 600 bytes. Notes the term names
@@ -2174,9 +2177,10 @@ fn run(
                     apply,
                     only,
                     packet,
+                    count,
                 } => print!(
                     "{}",
-                    vault::garden(&room, &cwd, apply, only.as_deref(), packet)?
+                    vault::garden(&room, &cwd, apply, only.as_deref(), packet, count)?
                 ),
                 VaultAction::Log {
                     agent,

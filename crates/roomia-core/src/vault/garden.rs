@@ -861,16 +861,34 @@ impl Vault {
 
     /// The prompt of one garden job (see the module docs).
     pub fn garden_packet(&self, batch: &Batch, inventory: &Inventory) -> Result<String> {
-        let mut out = format!(
-            "{RULES}\n\nHow the vault is written:\n{}\n\n{FORMAT}\n",
-            guide_excerpt()
-        );
-        let _ = writeln!(out, "\nNotes to write ({}):", batch.items.len());
+        let mut out = packet_head();
+        out.push_str(&notes_line(batch.items.len()));
         for (index, item) in batch.items.iter().enumerate() {
             out.push('\n');
             out.push_str(&self.item_packet(index + 1, item, inventory)?);
         }
         Ok(out)
+    }
+
+    /// What each batch of `batches` would cost, for [`garden_summary`]: the packet
+    /// [`Vault::garden_packet`] builds, measured once per note. Reads notes, sources and `git
+    /// log` like the packet does; calls no agent. Blocking.
+    pub fn garden_costs(&self, batches: &[Batch], inventory: &Inventory) -> Result<Vec<BatchCost>> {
+        let head = packet_head().len();
+        batches
+            .iter()
+            .map(|batch| {
+                let items = batch
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        Ok(1 + self.item_packet(index + 1, item, inventory)?.len())
+                    })
+                    .collect::<Result<Vec<usize>>>()?;
+                Ok(BatchCost { head, items })
+            })
+            .collect()
     }
 
     fn item_packet(
@@ -1166,7 +1184,183 @@ fn setting_context(title: &str, inventory: &Inventory) -> String {
 /// Tokens a packet is expected to cost: about four characters per input token, and
 /// [`OUTPUT_TOKENS_PER_NOTE`] written per note.
 pub fn estimate_tokens(packet: &str, notes: usize) -> u64 {
-    (packet.len() as u64).div_ceil(4) + OUTPUT_TOKENS_PER_NOTE * notes as u64
+    estimate_from_len(packet.len(), notes)
+}
+
+fn estimate_from_len(packet_len: usize, notes: usize) -> u64 {
+    (packet_len as u64).div_ceil(4) + OUTPUT_TOKENS_PER_NOTE * notes as u64
+}
+
+/// The packet's start, before the notes: rules, Guide excerpt and reply format.
+fn packet_head() -> String {
+    format!(
+        "{RULES}\n\nHow the vault is written:\n{}\n\n{FORMAT}\n",
+        guide_excerpt()
+    )
+}
+
+/// The line between the head and the notes of a packet of `notes` notes.
+fn notes_line(notes: usize) -> String {
+    format!("\nNotes to write ({notes}):\n")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plan summary (the Memory tab's "Refresh notes with AI" card)
+// ---------------------------------------------------------------------------------------------
+
+/// The packet size of one batch, measured by [`Vault::garden_costs`], so the estimate for the
+/// first `k` notes of it needs no new packet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchCost {
+    /// Characters of the packet's head ([`Vault::garden_packet`] before its notes line).
+    pub head: usize,
+    /// Characters each note adds, in batch order (its blank line included).
+    pub items: Vec<usize>,
+}
+
+impl BatchCost {
+    /// What [`estimate_tokens`] gives for the packet of the batch's first `notes` notes, the
+    /// packet [`Batch::only`] of those notes builds. 0 for no notes: no call is made.
+    pub fn estimate(&self, notes: usize) -> u64 {
+        let notes = notes.min(self.items.len());
+        if notes == 0 {
+            return 0;
+        }
+        let len = self.head + notes_line(notes).len() + self.items[..notes].iter().sum::<usize>();
+        estimate_from_len(len, notes)
+    }
+}
+
+/// Everything the refresh card needs, computed once off the UI thread; [`garden_summary`] then
+/// answers for any count without reading a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GardenPlan {
+    /// One per batch of [`Vault::garden_plan`], in plan order.
+    pub costs: Vec<BatchCost>,
+    /// Tokens the garden spent today (`spent_on`).
+    pub spent: u64,
+    /// `[vault] garden_daily_tokens`.
+    pub limit: u64,
+    /// Enabled agents listing `routes = ["vault"]`.
+    pub agents: Vec<String>,
+}
+
+/// The plan for the first `count` notes, as [`garden_summary`] reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GardenSummary {
+    /// Notes that would be written: `count`, capped at the plan's notes.
+    pub notes: usize,
+    /// Calls (batches, the last one perhaps partial).
+    pub batches: usize,
+    /// Estimated tokens of those calls (first attempts; retries are not counted).
+    pub tokens: u64,
+    /// Today's budget left after these tokens; 0 when over.
+    pub budget_left: u64,
+    /// The estimate is above today's budget left.
+    pub over_budget: bool,
+    pub agents: Vec<String>,
+}
+
+impl GardenPlan {
+    /// Notes the plan holds (every stub and queued note).
+    pub fn notes(&self) -> usize {
+        self.costs.iter().map(|cost| cost.items.len()).sum()
+    }
+
+    /// Today's budget not spent yet.
+    pub fn left_today(&self) -> u64 {
+        self.limit.saturating_sub(self.spent)
+    }
+
+    /// The largest count whose estimate fits today's budget left, never above [`Self::notes`].
+    pub fn fitting_count(&self) -> usize {
+        let left = self.left_today();
+        let mut count = 0;
+        let mut used = 0u64;
+        for cost in &self.costs {
+            let whole = cost.estimate(cost.items.len());
+            if used + whole <= left {
+                used += whole;
+                count += cost.items.len();
+                continue;
+            }
+            // The estimate grows with each note, so the first that does not fit ends it.
+            count += (1..cost.items.len())
+                .take_while(|&notes| used + cost.estimate(notes) <= left)
+                .count();
+            break;
+        }
+        count
+    }
+}
+
+/// The summary of refreshing the first `count` notes of `plan` in plan order: whole batches
+/// while they fit, then the first notes of the next one. Pure: reads and prints nothing.
+pub fn garden_summary(plan: &GardenPlan, count: usize) -> GardenSummary {
+    let mut summary = GardenSummary {
+        agents: plan.agents.clone(),
+        ..GardenSummary::default()
+    };
+    let mut wanted = count;
+    for cost in &plan.costs {
+        if wanted == 0 {
+            break;
+        }
+        let take = wanted.min(cost.items.len());
+        if take == 0 {
+            continue;
+        }
+        summary.notes += take;
+        summary.batches += 1;
+        summary.tokens += cost.estimate(take);
+        wanted -= take;
+    }
+    let left = plan.left_today();
+    summary.over_budget = summary.tokens > left;
+    summary.budget_left = left.saturating_sub(summary.tokens);
+    summary
+}
+
+/// The enabled agents listing `routes = ["vault"]` in the room's routing.toml, the ones a
+/// garden call may route to.
+pub fn gardeners(settings: &crate::route::Settings) -> Vec<String> {
+    settings
+        .agents()
+        .filter(|agent| {
+            settings.routes(agent).iter().any(|kind| kind == ROUTE_KIND)
+                && settings
+                    .ranking(agent)
+                    .is_some_and(|(_, enabled, _)| enabled)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The first `count` notes of `batches` in plan order: whole batches while they fit, then
+/// [`Batch::only`] of the next batch's first notes (keeping that batch's id), so exactly
+/// `count` notes are sent (fewer when the plan holds fewer).
+pub fn take_notes(batches: &[Batch], count: usize) -> Vec<Batch> {
+    let mut out = Vec::new();
+    let mut wanted = count;
+    for batch in batches {
+        if wanted == 0 {
+            break;
+        }
+        if batch.items.len() <= wanted {
+            wanted -= batch.items.len();
+            out.push(batch.clone());
+            continue;
+        }
+        let notes: Vec<String> = batch.items[..wanted]
+            .iter()
+            .map(|item| item.note.clone())
+            .collect();
+        let mut part = batch.only(&notes);
+        part.id = batch.id.clone();
+        out.push(part);
+        wanted = 0;
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------

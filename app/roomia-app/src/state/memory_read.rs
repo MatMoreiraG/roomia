@@ -11,7 +11,13 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     room::Room,
-    vault::{NoteActor, RebuildReport, Vault, note::Note, stale::Staleness},
+    vault::{
+        NoteActor, RebuildReport, Vault,
+        garden::{self, GardenPlan, GardenRun},
+        inventory,
+        note::Note,
+        stale::Staleness,
+    },
 };
 
 use super::hardware::HardwareLevel;
@@ -505,6 +511,99 @@ pub fn rebuild_pages(room_path: &Path) -> Result<RebuildReport, String> {
     vault.rebuild().map_err(|error| format!("{error:#}"))
 }
 
+/// The garden plan for the Memory tab's "Refresh notes with AI" card: the batches `roomia vault
+/// garden --plan` lists, each packet measured once, today's spending and limit, and the agents
+/// routing `vault`. Calls no agent. Blocking: call it off the UI thread.
+pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Err("No vault yet: run `roomia vault init`.".to_owned());
+    }
+    let error = |error: anyhow::Error| format!("{error:#}");
+    let found = inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE)).map_err(
+        |error| {
+            format!(
+                "{error:#}: run `roomia vault inventory` and `roomia vault scaffold --apply` first"
+            )
+        },
+    )?;
+    let batches = vault.garden_plan(&found, None).map_err(error)?;
+    let costs = vault.garden_costs(&batches, &found).map_err(error)?;
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let settings = roomia_core::route::Settings::load(room.path()).map_err(error)?;
+    Ok(GardenPlan {
+        costs,
+        spent: garden::spent_on(room.path(), &date),
+        limit: vault.garden_daily_tokens(),
+        agents: garden::gardeners(&settings),
+    })
+}
+
+/// Lines in the room's garden log now, so a refresh reads only the runs it appends.
+pub fn garden_log_len(room_path: &Path) -> usize {
+    garden::runs(room_path).len()
+}
+
+/// The garden log runs appended after the first `start`.
+pub fn garden_runs_since(room_path: &Path, start: usize) -> Vec<GardenRun> {
+    garden::runs(room_path).into_iter().skip(start).collect()
+}
+
+fn garden_command(binary: &Path, room: &Path, count: usize) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["vault", "garden", "--apply", "--count"])
+        .arg(count.to_string())
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+/// The counts on `Garden done: X filed, Y left as they were`, the last line of `roomia vault
+/// garden --apply`.
+fn garden_done(stdout: &str) -> Option<(usize, usize)> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("Garden done: "))?;
+    let (filed, rest) = line.split_once(" filed, ")?;
+    let failed = rest.split_whitespace().next()?;
+    Some((filed.parse().ok()?, failed.parse().ok()?))
+}
+
+/// `roomia vault garden --apply --count N` for the card's Run: the agents write the first
+/// `count` notes of the plan through the CLI's own apply path. Returns the notes filed and
+/// failed. Blocking for the whole run: call it off the UI thread.
+pub fn run_garden(
+    binary: Result<PathBuf, String>,
+    room_path: &Path,
+    count: usize,
+    log_start: usize,
+) -> Result<(usize, usize), String> {
+    let binary = binary.map_err(|error| format!("No roomia binary: {error}"))?;
+    let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+    let output = garden_command(&binary, room_path, count)
+        .output()
+        .map_err(|error| format!("could not run roomia: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let error = stderr
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("Error"))
+            .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
+            .unwrap_or("roomia vault garden failed")
+            .trim_start_matches("Error: ");
+        return Err(error.to_owned());
+    }
+    Ok(garden_done(&stdout).unwrap_or_else(|| {
+        super::memory::refresh_outcome(&garden_runs_since(room_path, log_start))
+    }))
+}
+
 pub fn create_user_note(room_path: &Path) -> Result<String, String> {
     let room = open_room(room_path)?;
     let workspace = room.workspace();
@@ -606,6 +705,36 @@ fn open_room(path: &Path) -> Result<Room, String> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+
+    #[test]
+    fn garden_command_runs_the_cli_apply_path_for_count_notes() {
+        let command = super::garden_command(
+            std::path::Path::new("/opt/roomia"),
+            std::path::Path::new("/work/room x"),
+            1_000,
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--room",
+                "/work/room x",
+                "vault",
+                "garden",
+                "--apply",
+                "--count",
+                "1000"
+            ]
+        );
+    }
+
+    #[test]
+    fn garden_done_reads_the_last_line() {
+        let out = "Garden: 2 batches, 9 notes; today 0 of 300000 tokens spent.\n\
+                   Garden done: 7 filed, 2 left as they were; today 9000 of 300000 tokens spent. Log: x\n";
+        assert_eq!(super::garden_done(out), Some((7, 2)));
+        assert_eq!(super::garden_done("nothing here"), None);
+    }
 
     #[test]
     fn map_seed_is_deterministic_and_sensitive() {

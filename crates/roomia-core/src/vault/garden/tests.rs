@@ -894,3 +894,136 @@ fn the_guide_and_the_rules_state_the_validator_limits() {
     }
     assert!(RULES.contains("Never copy long literals"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Plan summary
+// ---------------------------------------------------------------------------------------------
+
+/// A plan of batches of `sizes` notes, each note 400 characters and each head 4,000, with
+/// `spent` of `limit` tokens used today.
+fn plan(sizes: &[usize], spent: u64, limit: u64) -> GardenPlan {
+    GardenPlan {
+        costs: sizes
+            .iter()
+            .map(|&size| BatchCost {
+                head: 4_000,
+                items: vec![400; size],
+            })
+            .collect(),
+        spent,
+        limit,
+        agents: vec!["opencode".into()],
+    }
+}
+
+/// [`BatchCost::estimate`] by hand: `(head + notes line + 400 per note) / 4` plus 700 per note.
+fn by_hand(notes: usize) -> u64 {
+    let len = 4_000 + format!("\nNotes to write ({notes}):\n").len() + 400 * notes;
+    (len as u64).div_ceil(4) + 700 * notes as u64
+}
+
+#[test]
+fn summary_for_several_counts() {
+    let plan = plan(&[8, 8, 3], 0, 1_000_000);
+    assert_eq!(plan.notes(), 19);
+
+    let none = garden_summary(&plan, 0);
+    assert_eq!((none.notes, none.batches, none.tokens), (0, 0, 0));
+    assert_eq!(none.budget_left, 1_000_000);
+    assert!(!none.over_budget);
+    assert_eq!(none.agents, ["opencode"]);
+
+    let one = garden_summary(&plan, 1);
+    assert_eq!((one.notes, one.batches, one.tokens), (1, 1, by_hand(1)));
+
+    let whole = garden_summary(&plan, 8);
+    assert_eq!(
+        (whole.notes, whole.batches, whole.tokens),
+        (8, 1, by_hand(8))
+    );
+
+    let part = garden_summary(&plan, 11);
+    assert_eq!(
+        (part.notes, part.batches, part.tokens),
+        (11, 2, by_hand(8) + by_hand(3))
+    );
+    assert_eq!(part.budget_left, 1_000_000 - part.tokens);
+
+    let all = garden_summary(&plan, 19);
+    let expected = 2 * by_hand(8) + by_hand(3);
+    assert_eq!((all.notes, all.batches, all.tokens), (19, 3, expected));
+    assert_eq!(
+        garden_summary(&plan, 5_000),
+        all,
+        "a count above the plan is all"
+    );
+}
+
+#[test]
+fn summary_says_over_budget_and_leaves_nothing() {
+    let plan = plan(&[8], 9_000, 10_000);
+    let summary = garden_summary(&plan, 8);
+    assert!(summary.tokens > 1_000);
+    assert!(summary.over_budget);
+    assert_eq!(summary.budget_left, 0);
+}
+
+#[test]
+fn fitting_count_is_capped_by_the_budget_left_and_the_notes() {
+    // Everything fits: the count is every note.
+    assert_eq!(plan(&[8, 3], 0, 1_000_000).fitting_count(), 11);
+    // Room for the first batch and two notes of the second.
+    let left = by_hand(8) + by_hand(2) + 10;
+    let capped = plan(&[8, 8], 500, 500 + left);
+    assert_eq!(capped.fitting_count(), 10);
+    assert!(!garden_summary(&capped, 10).over_budget);
+    assert!(garden_summary(&capped, 11).over_budget);
+    // A spent day fits nothing, and so does a limit of 0.
+    assert_eq!(plan(&[8], 300_000, 300_000).fitting_count(), 0);
+    assert_eq!(plan(&[8], 0, 0).fitting_count(), 0);
+    assert_eq!(plan(&[], 0, 300_000).fitting_count(), 0);
+}
+
+#[test]
+fn take_notes_keeps_whole_batches_then_part_of_the_last() {
+    let first = Batch {
+        id: "src".into(),
+        group: "src".into(),
+        items: vec![merge_item(), concept_item("Gate")],
+    };
+    let second = Batch {
+        id: "concepts".into(),
+        group: "concepts".into(),
+        items: vec![
+            concept_item("Lane"),
+            concept_item("Seal"),
+            concept_item("Mark"),
+        ],
+    };
+    let batches = [first.clone(), second];
+    assert!(take_notes(&batches, 0).is_empty());
+    assert_eq!(take_notes(&batches, 2), [first]);
+    let three = take_notes(&batches, 3);
+    assert_eq!(three.len(), 2);
+    assert_eq!(three[1].id, "concepts", "the part keeps its batch id");
+    assert_eq!(three[1].items, [concept_item("Lane")]);
+    assert_eq!(take_notes(&batches, 9), batches);
+}
+
+#[test]
+fn costs_estimate_what_the_packet_of_the_first_notes_would() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.put("files/merge_queue.rs.md", STUB);
+    fixture.put("concepts/Gate.md", "---\ntype: concept\n---\n# Gate\n");
+    let batch = batch(vec![merge_item(), concept_item("Gate")]);
+    let costs = fixture
+        .vault
+        .garden_costs(std::slice::from_ref(&batch), &inventory())?;
+    for notes in 1..=2 {
+        let part = &take_notes(std::slice::from_ref(&batch), notes)[0];
+        let packet = fixture.vault.garden_packet(part, &inventory())?;
+        assert_eq!(costs[0].estimate(notes), estimate_tokens(&packet, notes));
+    }
+    assert_eq!(costs[0].estimate(0), 0);
+    Ok(())
+}
