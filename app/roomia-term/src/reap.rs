@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use roomia_platform::process::{self, Stop};
+
 /// How often [`end`] checks whether the processes are gone.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -149,37 +151,8 @@ fn alive_in(all: &[Process], pid: u32) -> bool {
         all.iter()
             .any(|process| process.pid == pid && !process.zombie)
     } else {
-        // `kill(pid, 0)` succeeds on a zombie too: an exited child of this app (the leader) that
-        // its `Session` has not waited for yet would read as running until the timeout.
-        signal(pid, 0) && !exited_child(pid)
+        process::pid_is_running(pid)
     }
-}
-
-/// Whether `pid` is a child of this process that has exited and waits to be reaped. Leaves it
-/// unreaped (`WNOWAIT`), so the `Session` holding it still gets its exit status.
-fn exited_child(pid: u32) -> bool {
-    let id: libc::id_t = pid;
-    // SAFETY: an all-zero `siginfo_t` is valid plain data; `waitid` only writes into it.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: `info` is a valid, writable `siginfo_t` for the whole call.
-    let result = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            id,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    // With `WNOHANG` and no exited child, the call succeeds and leaves `info` zeroed.
-    result == 0 && info.si_signo == libc::SIGCHLD
-}
-
-fn signal(pid: u32, signal: i32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // SAFETY: `kill` takes plain integers and has no memory effects.
-    unsafe { libc::kill(pid, signal) == 0 }
 }
 
 /// End the sessions led by `leaders`: `SIGHUP` to every member, up to `grace` for them to exit,
@@ -189,7 +162,7 @@ fn signal(pid: u32, signal: i32) -> bool {
 pub fn end(leaders: &[u32], grace: Duration) -> BTreeSet<u32> {
     let mut targets = tree(leaders);
     for pid in &targets {
-        signal(*pid, libc::SIGHUP);
+        process::stop_process(*pid, Stop::Hangup);
     }
     let gone = |targets: &BTreeSet<u32>, deadline: Instant| loop {
         let all = processes();
@@ -210,7 +183,7 @@ pub fn end(leaders: &[u32], grace: Duration) -> BTreeSet<u32> {
         return targets;
     }
     for pid in &targets {
-        signal(*pid, libc::SIGKILL);
+        process::stop_process(*pid, Stop::Kill);
     }
     gone(&targets, Instant::now() + Duration::from_secs(1))
 }

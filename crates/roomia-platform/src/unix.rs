@@ -105,6 +105,40 @@ pub(crate) fn kill_group(pid: u32, stop: Stop) -> io::Result<()> {
     signal_group(pid, stop.number())
 }
 
+pub(crate) fn stop_process(pid: u32, stop: Stop) -> bool {
+    signal_process(pid, stop.number())
+}
+
+pub(crate) fn pid_is_running(pid: u32) -> bool {
+    // Signal 0 also succeeds for zombies. Check our children without consuming their status.
+    signal_process(pid, 0) && !exited_child(pid)
+}
+
+fn signal_process(pid: u32, signal: i32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: kill takes plain integers. A positive PID targets a single process.
+    pid > 0 && unsafe { libc::kill(pid, signal) == 0 }
+}
+
+fn exited_child(pid: u32) -> bool {
+    let id = pid as libc::id_t;
+    // SAFETY: an all-zero siginfo_t is valid plain data. waitid only writes into it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info is a valid, writable siginfo_t for the whole call.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            id,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // With WNOHANG and no exited child, the call succeeds and leaves info zeroed.
+    result == 0 && info.si_signo == libc::SIGCHLD
+}
+
 pub(crate) fn prepare_group(cmd: &mut Command) {
     cmd.process_group(0);
 }
