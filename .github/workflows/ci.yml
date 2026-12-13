@@ -95,3 +95,13 @@ jobs:
       - run: cargo test --manifest-path app/Cargo.toml --locked
       - name: test without the GUI
         run: cargo test --manifest-path app/Cargo.toml --locked --no-default-features
+
+  # This is the first step of the Windows port and only checks compilation.
+  # Remove continue-on-error once the job passes.
+  windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --workspace --all-targets
