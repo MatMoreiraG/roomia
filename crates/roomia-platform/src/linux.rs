@@ -10,9 +10,10 @@ use std::{
     io::{self, ErrorKind},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::ffi::OsStringExt,
+        unix::{ffi::OsStringExt, process::CommandExt},
     },
     path::Path,
+    process::Command,
     sync::OnceLock,
 };
 
@@ -22,6 +23,26 @@ use nix::{
 };
 
 use crate::process::{Check, ProcInfo, Stop};
+
+pub(crate) fn close_extra_fds_on_exec(cmd: &mut Command) {
+    // SAFETY: the hook only makes a syscall on the forked child's descriptor table. CLOEXEC
+    // keeps Command's exec-error pipe usable until exec, when every extra descriptor closes.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) == 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+}
 
 /// The fields of `/proc/PID/stat` this crate uses.
 pub(crate) struct Stat {

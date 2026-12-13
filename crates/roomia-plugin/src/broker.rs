@@ -40,6 +40,7 @@ const CAPABILITIES: [Capability; 6] = [
 const REVOKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TIMERS: usize = 8;
+const MAX_RUNTIME_STDERR_BYTES: usize = 4096;
 
 pub fn default_log_dir() -> Option<PathBuf> {
     roomia_plugin_log::default_dir()
@@ -612,7 +613,7 @@ pub fn run(
         #[cfg(test)]
         test_secret: None,
     };
-    run_session(host, dir, common, log_dir)
+    run_session(host, dir, common, log_dir, terminal_notice)
 }
 
 pub fn run_in_room(
@@ -623,18 +624,190 @@ pub fn run_in_room(
     log_dir: &Path,
     room: Option<Room>,
 ) -> Result<()> {
+    run_in_room_with_notices(host, dir, manifest, paths, log_dir, room, terminal_notice)
+}
+
+/// A notice for the app. Stderr is bounded and escaped before it reaches this API.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RuntimeNotice {
+    Unsandboxed(&'static str),
+    Stderr(String),
+}
+
+/// Report the sandbox warning before launch and captured diagnostics when the runtime exits.
+pub fn run_in_room_with_notices(
+    host: &Path,
+    dir: &Path,
+    manifest: Manifest,
+    paths: &Paths,
+    log_dir: &Path,
+    room: Option<Room>,
+    report: impl FnMut(RuntimeNotice),
+) -> Result<()> {
     run_session(
         host,
         dir,
         CommonCapabilities::new(paths, manifest, room)?,
         log_dir,
+        report,
     )
 }
 
-fn run_session(host: &Path, dir: &Path, common: CommonCapabilities, log_dir: &Path) -> Result<()> {
+fn terminal_notice(notice: RuntimeNotice) {
+    if let RuntimeNotice::Unsandboxed(warning) = notice {
+        eprintln!("Warning: {warning}");
+    }
+}
+
+struct RuntimeLaunch {
+    command: Command,
+    component_path: PathBuf,
+    warning: Option<&'static str>,
+}
+
+fn unsandboxed_runtime(
+    host: &Path,
+    component_path: PathBuf,
+    warning: &'static str,
+) -> RuntimeLaunch {
+    use roomia_core::platform::os::process;
+
+    let mut command = Command::new(host);
+    command.env_clear();
+    process::detach(&mut command);
+    #[cfg(target_os = "linux")]
+    process::close_extra_fds_on_exec(&mut command);
+    RuntimeLaunch {
+        command,
+        component_path,
+        warning: Some(warning),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn runtime_launch(
+    host: &Path,
+    dir: &Path,
+    component_path: PathBuf,
+    config: &Path,
+) -> Result<RuntimeLaunch> {
+    linux_runtime_launch(
+        host,
+        dir,
+        component_path,
+        config,
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_runtime_launch(
+    host: &Path,
+    dir: &Path,
+    component_path: PathBuf,
+    config: &Path,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<RuntimeLaunch> {
+    use roomia_core::platform::linux::{PLUGIN_SANDBOX_DIR, find_bwrap, plugin_sandbox_command};
+
+    if let Some(bwrap) = search_path.and_then(find_bwrap) {
+        let relative = component_path.strip_prefix(dir)?;
+        return Ok(RuntimeLaunch {
+            command: plugin_sandbox_command(&bwrap, dir, host)?,
+            component_path: Path::new(PLUGIN_SANDBOX_DIR).join(relative),
+            warning: None,
+        });
+    }
+    let policy = config.join("host.toml");
+    ensure!(
+        allow_without_bwrap(&policy)?,
+        "plugins require bubblewrap (bwrap). Install it on PATH or explicitly set \
+         [plugins] allow_without_bwrap = true in {}",
+        policy.display()
+    );
+    Ok(unsandboxed_runtime(
+        host,
+        component_path,
+        "Bubblewrap (bwrap) is missing. The plugin is running without an OS sandbox because \
+         allow_without_bwrap is enabled in plugins/host.toml.",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn allow_without_bwrap(path: &Path) -> Result<bool> {
+    use toml_edit::DocumentMut;
+
+    let doc = grants::read_text(path)?
+        .parse::<DocumentMut>()
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let Some(plugins) = doc.get("plugins") else {
+        return Ok(false);
+    };
+    let plugins = plugins
+        .as_table_like()
+        .with_context(|| format!("{}: plugins must be a table", path.display()))?;
+    plugins
+        .get("allow_without_bwrap")
+        .map_or(Ok(false), |item| {
+            item.as_bool().with_context(|| {
+                format!(
+                    "{}: plugins.allow_without_bwrap must be a boolean",
+                    path.display()
+                )
+            })
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn runtime_launch(
+    host: &Path,
+    _dir: &Path,
+    component_path: PathBuf,
+    _config: &Path,
+) -> Result<RuntimeLaunch> {
+    Ok(unsandboxed_runtime(
+        host,
+        component_path,
+        "The plugin runtime does not have an OS sandbox on this platform yet.",
+    ))
+}
+
+fn read_runtime_stderr(mut input: impl Read) -> Option<String> {
+    let mut excerpt = Vec::new();
+    let _ = input
+        .by_ref()
+        .take(MAX_RUNTIME_STDERR_BYTES as u64 + 1)
+        .read_to_end(&mut excerpt);
+    // Keep draining after the excerpt is full so stderr cannot block the runtime.
+    let _ = std::io::copy(&mut input, &mut std::io::sink());
+    let truncated = excerpt.len() > MAX_RUNTIME_STDERR_BYTES;
+    excerpt.truncate(MAX_RUNTIME_STDERR_BYTES);
+    let mut text = String::from_utf8_lossy(excerpt.trim_ascii())
+        .escape_default()
+        .to_string();
+    if truncated {
+        text.push_str(" [truncated]");
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+fn run_session(
+    host: &Path,
+    dir: &Path,
+    common: CommonCapabilities,
+    log_dir: &Path,
+    mut report: impl FnMut(RuntimeNotice),
+) -> Result<()> {
     let manifest = &common.manifest;
     roomia_plugin_log::check_id(&manifest.id)?;
-    let path = verified_component(dir, manifest)?;
+    let dir = dir.canonicalize()?;
+    let path = verified_component(&dir, manifest)?;
+    let config = common.grants.path.parent().unwrap_or(Path::new("."));
+    let RuntimeLaunch {
+        mut command,
+        component_path,
+        warning,
+    } = runtime_launch(host, &dir, path, config)?;
     fs::create_dir_all(log_dir)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -665,12 +838,15 @@ fn run_session(host: &Path, dir: &Path, common: CommonCapabilities, log_dir: &Pa
         timers: BTreeMap::new(),
     };
     broker.refresh_settings();
-    let child = Command::new(host)
-        .env_clear()
+    if let Some(warning) = warning {
+        report(RuntimeNotice::Unsandboxed(warning));
+    }
+    let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("starting {}", host.display()));
+        .with_context(|| format!("starting {}", command.get_program().to_string_lossy()));
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {
@@ -680,7 +856,17 @@ fn run_session(host: &Path, dir: &Path, common: CommonCapabilities, log_dir: &Pa
     };
     let mut output = child.stdin.take().expect("child stdin is piped");
     let mut input = child.stdout.take().expect("child stdout is piped");
-    let session = broker.session(&mut input, &mut output, path);
+    let stderr = child.stderr.take().expect("child stderr is piped");
+    let reader = match thread::Builder::new().spawn(move || read_runtime_stderr(stderr)) {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            broker.log.close()?;
+            return Err(error).context("starting plugin stderr reader");
+        }
+    };
+    let session = broker.session(&mut input, &mut output, component_path);
     drop(output);
     drop(input);
     if session.is_err() {
@@ -688,6 +874,12 @@ fn run_session(host: &Path, dir: &Path, common: CommonCapabilities, log_dir: &Pa
     }
     let status = child.wait();
     let closed = broker.log.close();
+    let stderr = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("plugin stderr reader panicked"))?;
+    if let Some(stderr) = stderr {
+        report(RuntimeNotice::Stderr(stderr));
+    }
     session?;
     ensure!(status?.success(), "plugin host exited unsuccessfully");
     closed?;
@@ -704,6 +896,60 @@ mod tests {
     use frames::{CallReply, MAX_RESPONSE_FRAME_BYTES};
     use roomia_plugin_log::{Filter, show};
     use std::io::Cursor;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_path_requires_explicit_missing_bwrap_opt_in() {
+        use std::ffi::OsStr;
+
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::from_roots(root.path(), root.path());
+        let host = root.path().join("roomia-plugin-host");
+        let dir = paths.plugins.join("hello");
+        let component = dir.join("plugin.wasm");
+        let launch = || {
+            linux_runtime_launch(
+                &host,
+                &dir,
+                component.clone(),
+                &paths.config,
+                Some(OsStr::new("")),
+            )
+        };
+        assert!(launch().err().unwrap().to_string().contains("bwrap"));
+
+        let config = paths.config.join("host.toml");
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::write(&config, "[plugins]\nallow_without_bwrap = false").unwrap();
+        assert!(launch().is_err());
+
+        fs::write(&config, "[plugins]\nallow_without_bwrap = 'true'").unwrap();
+        assert!(
+            launch()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("must be a boolean")
+        );
+
+        fs::write(&config, "[plugins]\nallow_without_bwrap = true").unwrap();
+        let launch = launch().unwrap();
+        assert_eq!(launch.command.get_program(), host.as_os_str());
+        assert_eq!(launch.component_path, component);
+        assert!(launch.warning.unwrap().contains("without an OS sandbox"));
+    }
+
+    #[test]
+    fn runtime_stderr_is_escaped_bounded_and_drained() {
+        let mut bytes = b"start\x1b[31m\n\xff".to_vec();
+        bytes.resize(MAX_RUNTIME_STDERR_BYTES * 2, b'x');
+        let mut input = Cursor::new(bytes);
+        let stderr = read_runtime_stderr(&mut input).unwrap();
+        assert!(stderr.starts_with(r"start\u{1b}[31m\n\u{fffd}"));
+        assert!(stderr.ends_with(" [truncated]"));
+        assert_eq!(input.position(), (MAX_RUNTIME_STDERR_BYTES * 2) as u64);
+        assert_eq!(read_runtime_stderr(b"".as_slice()), None);
+    }
 
     fn broker(dir: &Path) -> Broker {
         let manifest = manifest();
