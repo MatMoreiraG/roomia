@@ -52,6 +52,7 @@ codex-out*.txt
 !/deliverables/provider-terms.md
 !/deliverables/provider-terms-openai-google-opencode.md
 !/deliverables/provider-terms-github-cursor-devin-anthropic.md
+!/deliverables/sandbox-account-folder-report.md
 
 # python caches
 __pycache__/
