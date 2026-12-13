@@ -69,7 +69,7 @@ impl Poller {
     /// `None` when no watch is set on this thread.
     pub(crate) fn start() -> Option<Self> {
         let watch = WATCH.with_borrow(Clone::clone)?;
-        let files = snapshot(&watch);
+        let files = snapshot(&watch.workspace, &watch.roots);
         let next = Instant::now() + watch.interval;
         Some(Self { watch, files, next })
     }
@@ -80,17 +80,17 @@ impl Poller {
             return false;
         }
         self.next = now + self.watch.interval;
-        let files = snapshot(&self.watch);
+        let files = snapshot(&self.watch.workspace, &self.watch.roots);
         let changed = files != self.files;
         self.files = files;
         changed
     }
 }
 
-fn snapshot(watch: &Watch) -> HashMap<PathBuf, SystemTime> {
+fn snapshot(workspace: &Path, roots: &[PathBuf]) -> HashMap<PathBuf, SystemTime> {
     let mut files = HashMap::new();
-    for root in &watch.roots {
-        workspace_diff::scan(&watch.workspace, root, |path, modified| {
+    for root in roots {
+        workspace_diff::scan(workspace, root, |path, modified| {
             files.insert(path.to_owned(), modified);
         });
     }
@@ -118,17 +118,35 @@ pub(crate) fn failure_note(
     ))
 }
 
-pub(crate) fn recent_deliverables(
-    room: &Room,
-    dirs: &[PathBuf],
-    since: SystemTime,
-) -> Option<String> {
-    let workspace = room.workspace();
-    let mut files = BTreeSet::new();
-    for dir in dirs {
-        collect_recent_files(&workspace, dir, since, &mut files);
+/// Compare file snapshots because a new file can have an mtime older than the call's start,
+/// for example when copied with its timestamp preserved.
+pub(crate) struct DeliverablesBeforeCall {
+    workspace: PathBuf,
+    dirs: Vec<PathBuf>,
+    files: HashMap<PathBuf, SystemTime>,
+}
+
+impl DeliverablesBeforeCall {
+    pub(crate) fn capture(workspace: PathBuf, dirs: Vec<PathBuf>) -> Self {
+        let files = snapshot(&workspace, &dirs);
+        Self {
+            workspace,
+            dirs,
+            files,
+        }
     }
-    file_list(&files)
+
+    pub(crate) fn kept_changes(&self) -> Option<String> {
+        let files = snapshot(&self.workspace, &self.dirs)
+            .into_iter()
+            .filter(|(path, modified)| self.files.get(path) != Some(modified))
+            .map(|(path, _)| {
+                let shown = path.strip_prefix(&self.workspace).unwrap_or(&path);
+                shown.display().to_string()
+            })
+            .collect();
+        file_list(&files)
+    }
 }
 
 fn collect_recent_files(

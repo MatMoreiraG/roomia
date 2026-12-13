@@ -1220,6 +1220,10 @@ fn run_call(
     let read_only_call = (!writes_workspace)
         .then(|| workspace::ReadOnlyCall::start(room))
         .transpose()?;
+    let deliverables_before = activity::DeliverablesBeforeCall::capture(
+        run_room.workspace(),
+        role.protection.delivery_dirs(),
+    );
     let started = Instant::now();
     let started_at = SystemTime::now();
     session.save_to = Some((Jobs::new(room), job.clone()));
@@ -1471,9 +1475,7 @@ fn run_call(
         seconds,
     };
     if let Some(cap) = hard_cap {
-        let deliverables =
-            activity::recent_deliverables(run_room, &role.protection.delivery_dirs(), started_at);
-        return Err(stopped.stop(cap.into(), did_work, deliverables));
+        return Err(stopped.stop(cap.into(), did_work, deliverables_before.kept_changes()));
     }
     let result = match result {
         Err(error) => Err(stopped.stop(error, did_work, None)),
@@ -3474,6 +3476,8 @@ mod tests {
             "Review the project and write a report",
             |_, _, _, _, _| {
                 fs::write(&report, "Study results\n")?;
+                fs::File::open(&report)?
+                    .set_modified(SystemTime::now() - Duration::from_secs(60))?;
                 turn(
                     Some("sess-cap"),
                     Some("Report written"),

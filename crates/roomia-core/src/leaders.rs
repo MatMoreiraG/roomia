@@ -399,9 +399,17 @@ pub fn birth(pid: u32) -> Option<u64> {
 /// Wait up to `limit` until a process just started with `run` in its environment shows it, so
 /// its record can be checked at once. Returns whether it does.
 pub fn wait_started(pid: u32, birth: Option<u64>, run: &str, limit: Duration) -> bool {
+    if birth.is_none() || run.is_empty() {
+        return false;
+    }
+    let mut verified = false;
     wait_until(limit, || {
-        !matches!(process::liveness(pid, birth, run), Liveness::Unverified(_))
-    }) && process::liveness(pid, birth, run) == Liveness::Running
+        // During exec, /proc can expose a nonempty environment before the new marker is visible.
+        // Keep waiting while the same process exists, and use the successful observation itself.
+        verified = process::liveness(pid, birth, run) == Liveness::Running;
+        verified || self::birth(pid) != birth
+    });
+    verified
 }
 
 /// A new random run id (32 hex digits).
