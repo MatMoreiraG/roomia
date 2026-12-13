@@ -888,7 +888,7 @@ worktrees = false
 operator = false
 [routing.claude]
 weight = 5
-tiers = ["junior", "senior"]
+tiers = ["light", "medium", "heavy"]
 [routing.claude2]
 weight = 3
 "#,

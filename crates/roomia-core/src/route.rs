@@ -156,7 +156,7 @@ impl<'de> Deserialize<'de> for Tier {
 }
 
 impl Tier {
-    const ALL: [Self; 3] = [Self::Light, Self::Medium, Self::Heavy];
+    pub const ALL: [Self; 3] = [Self::Light, Self::Medium, Self::Heavy];
 
     pub fn as_str(self) -> &'static str {
         match self {

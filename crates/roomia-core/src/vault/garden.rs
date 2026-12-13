@@ -2661,7 +2661,7 @@ pub struct ReviewAgent {
     pub models: Vec<String>,
     /// The account's default model (`call_defaults`), when set.
     pub model: Option<String>,
-    /// Lists the `senior` tier.
+    /// Lists the `heavy` tier.
     pub senior: bool,
     /// `weight` in routing.toml.
     pub weight: i64,
@@ -2669,7 +2669,7 @@ pub struct ReviewAgent {
     pub quota_left: bool,
 }
 
-/// Sorts `agents` strongest first: senior before junior, then higher weight; equal agents keep
+/// Sorts `agents` by heavy-tier eligibility and then by weight, both descending. Tied agents keep
 /// their order.
 pub fn rank_reviewers(agents: &mut [ReviewAgent]) {
     agents.sort_by(|a, b| b.senior.cmp(&a.senior).then(b.weight.cmp(&a.weight)));
@@ -2706,7 +2706,7 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
     let mut left: BTreeSet<String> = BTreeSet::new();
-    for tier in [route::Tier::Senior, route::Tier::Junior] {
+    for tier in route::Tier::ALL {
         if let Ok(decision) = route::route_with_defaults(
             "review one vault note",
             Some(tier),
@@ -2734,7 +2734,7 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
                 model: settings
                     .default_model(name, &call_defaults)
                     .map(str::to_owned),
-                senior: tiers.contains(&route::Tier::Senior),
+                senior: tiers.contains(&route::Tier::Heavy),
                 weight,
                 quota_left: left.contains(name),
             })

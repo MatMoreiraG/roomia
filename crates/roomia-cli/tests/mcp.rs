@@ -1738,13 +1738,13 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
 }
 
 #[test]
-fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
+fn routes_and_retries_light_calls_with_scripted_agents() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
-        "[opencode]\nsandbox = 'off'\n",
+        "[opencode]\nsandbox = 'off'\ntiers = ['light']\n",
     )?;
     write_call_defaults(
         dir.path(),
@@ -1773,6 +1773,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         &[
             tool(1, "route", json!({"task":"Format files"})),
             tool(2, "route", json!({"task":"Format files","tier":"heavy"})),
+            tool(3, "route", json!({"task":"Format files","tier":"medium"})),
         ],
         false,
     )?;
@@ -1783,6 +1784,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     assert_eq!(route["ranked"][1]["model"], "example/codex");
     assert_eq!(route["ranked"][1]["agent"], "codex");
     assert_eq!(data(&response[1])["agent"], "codex");
+    assert_eq!(data(&response[2])["agent"], "codex");
     assert!(room.recent_minutes(20)?.is_empty());
     let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let response = transcript(
