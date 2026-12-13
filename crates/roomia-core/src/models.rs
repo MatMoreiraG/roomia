@@ -717,6 +717,19 @@ impl<T: Default> CatalogCache<T> {
     pub fn current(&self) -> Option<&T> {
         (!self.failed).then_some(&self.models)
     }
+
+    /// A cache filled by a read made elsewhere, so its next refresh is a day away.
+    pub fn fetched(now: DateTime<Utc>, models: T) -> Self {
+        Self {
+            read_at: Some(now),
+            models,
+            failed: false,
+        }
+    }
+
+    pub fn is_unread(&self) -> bool {
+        self.read_at.is_none()
+    }
 }
 
 pub(crate) fn read_cache<T: Default + DeserializeOwned>(path: &Path) -> T {

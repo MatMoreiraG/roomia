@@ -20,8 +20,9 @@ use crate::{
 
 const CACHE: &str = "opencode-quota.json";
 const SAMPLES: usize = 5;
-/// Provider prefixes that exist in `opencode models` but whose models fail when launched.
-const UNUSABLE_PROVIDERS: &[&str] = &["github-copilot"];
+/// Provider prefixes that exist in the model list but are not an OpenCode provider with a quota:
+/// `github-copilot` models fail when launched, and `local` is the llama.cpp model on this machine.
+const UNUSABLE_PROVIDERS: &[&str] = &["github-copilot", opencode::LOCAL_PROVIDER];
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -806,7 +807,7 @@ fn provider_status(
         });
     let catalog_class = match (free, other) {
         (true, false) => Some(ProviderClass::Free),
-        (true, true) if !catalog.has_catalog_costs => Some(ProviderClass::FreeTier),
+        (true, true) => Some(ProviderClass::FreeTier),
         _ => None,
     };
     ProviderStatus {
@@ -1059,6 +1060,55 @@ mod tests {
             ("cloudflare-workers-ai", ProviderClass::FreeTier),
             ("groq", ProviderClass::FreeTier),
             ("paid", ProviderClass::Paid),
+        ] {
+            let status = provider_status(&config, &catalog, &overrides, name.to_owned(), now);
+            assert_eq!(status.class, class, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_provider_is_not_a_quota_provider() {
+        let models = ["local/local", "groq/llama", "github-copilot/gpt"].map(str::to_owned);
+        assert_eq!(filter_usable_providers(model_prefixes(&models)), ["groq"]);
+    }
+
+    #[test]
+    fn catalog_costs_classify_providers_by_their_zero_cost_models() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Config {
+            home: dir.path().to_owned(),
+            ..Config::default()
+        };
+        let mut catalog = opencode::Models::default();
+        catalog.has_catalog_costs = true;
+        catalog.models = [
+            "cheapllm/a",
+            "cheapllm/b",
+            "inferall/nvidia/nemotron",
+            "mixed/free",
+            "mixed/priced",
+            "priced/a",
+            "unpriced/a",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        catalog.zero_cost = [
+            "cheapllm/a",
+            "cheapllm/b",
+            "inferall/nvidia/nemotron",
+            "mixed/free",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let overrides = ProviderOverrides::default();
+        let now = at("2026-12-12T10:00:00Z");
+        for (name, class) in [
+            ("cheapllm", ProviderClass::Free),
+            ("inferall", ProviderClass::Free),
+            ("mixed", ProviderClass::FreeTier),
+            ("priced", ProviderClass::Paid),
+            ("unpriced", ProviderClass::Paid),
         ] {
             let status = provider_status(&config, &catalog, &overrides, name.to_owned(), now);
             assert_eq!(status.class, class, "{name}");

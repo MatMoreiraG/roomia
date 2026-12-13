@@ -422,7 +422,17 @@ pub(crate) struct Models {
     picker: CatalogCache<Catalog>,
 }
 
+/// The provider id of the local llama.cpp model. It is not an OpenCode provider with a quota.
+pub(crate) const LOCAL_PROVIDER: &str = "local";
+
 impl Models {
+    fn set_costs(&mut self, costs: Costs, now: DateTime<Utc>) {
+        self.read_at = Some(now);
+        self.models = costs.models;
+        self.zero_cost = costs.zero_cost;
+        self.has_catalog_costs = true;
+    }
+
     pub(crate) fn class(&self, overrides: &ProviderOverrides, model: &str) -> ProviderClass {
         let model = model.split_once('#').map_or(model, |(id, _)| id);
         let zero_cost = self.has_catalog_costs && self.zero_cost.iter().any(|id| id == model);
@@ -500,16 +510,100 @@ pub(crate) fn picker_catalog(config: &Config, refresh: bool) -> Option<Catalog> 
     let path = catalog_path(config);
     let cache: Models = if refresh {
         models::update_cache(&path, |cache: &mut Models| {
-            cache.picker.refresh(Utc::now(), || {
-                let mut cmd = models::catalog_command("opencode", config);
-                cmd.args(["api", "GET", "/api/model"]);
-                models::capture_catalog(cmd, parse_api_models, CATALOG_TIMEOUT)
-            })
+            let now = Utc::now();
+            let mut costs = None;
+            let mut changed = cache.picker.refresh(now, || {
+                let api = fetch_api(config)?;
+                costs = api.costs;
+                api.picker
+            });
+            // The same answer carries the prices, so the model list need not ask for them again.
+            if let Some(costs) = costs {
+                cache.set_costs(costs, now);
+                changed = true;
+            }
+            changed
         })
     } else {
         read_catalog_file(&path)
     };
     cache.picker.current().cloned()
+}
+
+/// What one `opencode api GET /api/model` answer gives: the picker's models and efforts, and the
+/// model list with its prices. A half is `None` when the answer lacks what it needs.
+struct ApiData {
+    picker: Option<Catalog>,
+    costs: Option<Costs>,
+}
+
+struct Costs {
+    models: Vec<String>,
+    zero_cost: Vec<String>,
+}
+
+fn fetch_api(config: &Config) -> Option<ApiData> {
+    let mut cmd = models::catalog_command("opencode", config);
+    cmd.args(["api", "GET", "/api/model"]);
+    models::capture_catalog(cmd, parse_api, CATALOG_TIMEOUT)
+}
+
+fn parse_api(text: &str) -> Option<ApiData> {
+    let api = ApiData {
+        picker: parse_api_models(text),
+        costs: parse_api_costs(text),
+    };
+    (api.picker.is_some() || api.costs.is_some()).then_some(api)
+}
+
+/// The `provider/model` ids of the enabled models, and those whose `cost` has an entry with
+/// input and output both 0. A model with `cost: []` has no price information: it is not free.
+/// The `local` provider (the llama.cpp model) stays in the list, which the local agent's setup
+/// check reads, but is never zero cost: it is not an OpenCode provider with a quota.
+fn parse_api_costs(text: &str) -> Option<Costs> {
+    let response: Value = serde_json::from_str(text).ok()?;
+    let mut costs = Costs {
+        models: Vec::new(),
+        zero_cost: Vec::new(),
+    };
+    for entry in response.get("data")?.as_array()? {
+        let (Some(provider), Some(model)) = (
+            entry.get("providerID").and_then(Value::as_str),
+            entry.get("modelID").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let id = format!("{provider}/{model}");
+        if provider.is_empty()
+            || provider.contains('/')
+            || !catalog_id(&id)
+            || entry.get("enabled").and_then(Value::as_bool) == Some(false)
+            || costs.models.contains(&id)
+        {
+            continue;
+        }
+        let prices = match &entry["cost"] {
+            Value::Array(prices) => prices.as_slice(),
+            price @ Value::Object(_) => std::slice::from_ref(price),
+            _ => &[],
+        };
+        if provider != LOCAL_PROVIDER
+            && prices.iter().any(|price| {
+                price["input"].as_f64() == Some(0.0) && price["output"].as_f64() == Some(0.0)
+            })
+        {
+            costs.zero_cost.push(id.clone());
+        }
+        costs.models.push(id);
+    }
+    (!costs.models.is_empty()).then_some(costs)
+}
+
+fn catalog_id(id: &str) -> bool {
+    id.contains('/')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
 }
 
 fn parse_api_models(text: &str) -> Option<Catalog> {
@@ -566,15 +660,29 @@ pub(crate) fn cached_catalog(config: &Config) -> Models {
 }
 
 pub(crate) fn refresh_catalog(config: &Config) -> Option<Models> {
+    // The model list asks `/api/model` when it is stale or lacks prices, and keeps the picker
+    // from the same answer; the picker only asks when it is stale on its own.
+    let catalog = read_catalog(config, |_| MODELS_TTL);
     let _ = picker_catalog(config, true);
-    read_catalog(config, |_| MODELS_TTL)
+    catalog
 }
 
 fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Models> {
     catalog_with(&catalog_path(config), Utc::now(), ttl, || {
-        // `--verbose` adds the cost of each model. An OpenCode without that flag exits with an
-        // error, so fall back to the plain list: the providers still show, only the costs are
-        // unknown.
+        // The running service knows every model's price. Older OpenCode versions print them with
+        // `models --verbose`, and one without that flag exits with an error, so fall back to the
+        // plain list: the providers still show, only the costs are unknown.
+        if let Some(api) = fetch_api(config)
+            && let Some(costs) = api.costs
+        {
+            let now = Utc::now();
+            let mut catalog = Models::default();
+            catalog.set_costs(costs, now);
+            if let Some(picker) = api.picker {
+                catalog.picker = CatalogCache::fetched(now, picker);
+            }
+            return Some(catalog);
+        }
         let run = |args: &[&str]| {
             let mut cmd = Command::new("opencode");
             cmd.env("NO_COLOR", "1").args(args);
@@ -615,8 +723,15 @@ fn catalog_with(
         let Some(mut entry) = fetch() else {
             return false;
         };
+        // A list without prices (the API and `--verbose` both failed) must not replace one that
+        // has them: the old prices stay until a read gives new ones.
+        if !entry.has_catalog_costs && cached.has_catalog_costs && !cached.models.is_empty() {
+            return false;
+        }
         entry.read_at = Some(now);
-        entry.picker = std::mem::take(&mut cached.picker);
+        if entry.picker.is_unread() {
+            entry.picker = std::mem::take(&mut cached.picker);
+        }
         *cached = entry;
         true
     });
@@ -633,11 +748,7 @@ fn parse_catalog(text: &str) -> Models {
     let mut model = None;
     for line in text.lines() {
         let id = line.trim();
-        let valid = id.contains('/')
-            && id.chars().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')
-            });
-        if valid {
+        if catalog_id(id) {
             add_catalog_cost(&mut catalog, model, &json);
             json.clear();
             model = Some(id);
@@ -655,6 +766,7 @@ fn parse_catalog(text: &str) -> Models {
 
 fn add_catalog_cost(catalog: &mut Models, model: Option<&str>, json: &str) {
     if let Some(model) = model
+        && !model.starts_with("local/")
         && let Some(Ok(entry)) = serde_json::Deserializer::from_str(json)
             .into_iter::<Value>()
             .next()
@@ -940,6 +1052,122 @@ mod tests {
             saved.picker.current().unwrap().choices("opencode", "Pro")[0].id,
             "opencode/reasoner"
         );
+        Ok(())
+    }
+
+    const API_SAMPLE: &str = r#"{"data": [
+      {"providerID": "cheapllm", "modelID": "deepseek-v4.1-flash-1017", "enabled": true,
+       "variants": [], "cost": [{"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}]},
+      {"providerID": "inferall", "modelID": "nvidia/nemotron-3.5-lightning-30b-a3b",
+       "enabled": true, "cost": [{"input": 0, "output": 0}]},
+      {"providerID": "paid", "modelID": "big", "enabled": true,
+       "cost": [{"input": 0.5, "output": 0}]},
+      {"providerID": "paid", "modelID": "half", "cost": [{"input": 0, "output": 2}]},
+      {"providerID": "paid", "modelID": "unpriced", "enabled": true, "cost": []},
+      {"providerID": "paid", "modelID": "off", "enabled": false,
+       "cost": [{"input": 0, "output": 0}]},
+      {"providerID": "local", "modelID": "local", "enabled": true, "cost": []},
+      {"providerID": "cheapllm", "modelID": "deepseek-v4.1-flash-1017", "cost": []}
+    ]}"#;
+
+    #[test]
+    fn api_costs_mark_models_with_a_zero_price_entry_as_free() {
+        let costs = parse_api_costs(API_SAMPLE).unwrap();
+        assert_eq!(
+            costs.models,
+            [
+                "cheapllm/deepseek-v4.1-flash-1017",
+                "inferall/nvidia/nemotron-3.5-lightning-30b-a3b",
+                "paid/big",
+                "paid/half",
+                "paid/unpriced",
+                "local/local",
+            ]
+        );
+        assert_eq!(
+            costs.zero_cost,
+            [
+                "cheapllm/deepseek-v4.1-flash-1017",
+                "inferall/nvidia/nemotron-3.5-lightning-30b-a3b",
+            ]
+        );
+        assert!(parse_api_costs(r#"{"data": []}"#).is_none());
+        assert!(parse_api_costs("not json").is_none());
+        // One answer feeds both halves.
+        let api = parse_api(API_SAMPLE).unwrap();
+        assert!(api.costs.is_some() && api.picker.is_some());
+    }
+
+    #[test]
+    fn local_model_is_listed_but_never_zero_cost() {
+        let costs = parse_api_costs(
+            r#"{"data": [{"providerID": "local", "modelID": "local",
+                "cost": [{"input": 0, "output": 0}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(costs.models, ["local/local"]);
+        assert!(costs.zero_cost.is_empty());
+        let verbose = parse_catalog("local/local\n{\"cost\": {\"input\": 0, \"output\": 0}}\n");
+        assert_eq!(verbose.models, ["local/local"]);
+        assert!(verbose.zero_cost.is_empty());
+    }
+
+    #[test]
+    fn api_costs_make_every_model_of_a_provider_free() {
+        let mut models = Models::default();
+        models.set_costs(parse_api_costs(API_SAMPLE).unwrap(), Utc::now());
+        let overrides = ProviderOverrides::default();
+        for model in [
+            "cheapllm/deepseek-v4.1-flash-1017#high",
+            "inferall/nvidia/nemotron-3.5-lightning-30b-a3b",
+        ] {
+            assert_eq!(models.class(&overrides, model), ProviderClass::Free);
+        }
+        for model in ["paid/big", "paid/half", "paid/unpriced", "local/local"] {
+            assert_eq!(models.class(&overrides, model), ProviderClass::Paid);
+        }
+    }
+
+    #[test]
+    fn cache_without_prices_is_replaced_when_the_api_answers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(MODELS_FILE);
+        let now = Utc::now();
+        let day = |_: &[String]| MODELS_TTL;
+        let plain = || {
+            Some(Models {
+                models: vec!["cheapllm/a".to_owned()],
+                has_catalog_costs: false,
+                ..Models::default()
+            })
+        };
+        let priced = || {
+            let mut models = Models::default();
+            models.set_costs(parse_api_costs(API_SAMPLE).unwrap(), Utc::now());
+            Some(models)
+        };
+        let saved = catalog_with(&path, now, day, plain).unwrap();
+        assert!(!saved.has_catalog_costs);
+        // Fresh but without prices: asked again, and the API answer replaces it. The picker
+        // already cached stays.
+        let picker = parse_api_models(API_SAMPLE).unwrap();
+        let _: Models = models::update_cache(&path, |cache: &mut Models| {
+            cache.picker.refresh(now, || Some(picker))
+        });
+        let soon = now + TimeDelta::minutes(1);
+        let saved = catalog_with(&path, soon, day, priced).unwrap();
+        assert!(saved.has_catalog_costs);
+        assert_eq!(saved.zero_cost.len(), 2);
+        assert!(read_catalog_file(&path).picker.current().is_some());
+        // Fresh with prices: not asked again.
+        assert!(catalog_with(&path, soon, day, || panic!("fetched")).is_some());
+        // Stale and the API fails: the cache with prices stays, also against a plain list.
+        let later = now + TimeDelta::hours(25);
+        for fetch in [None, plain()] {
+            let kept = catalog_with(&path, later, day, || fetch).unwrap();
+            assert!(kept.has_catalog_costs);
+            assert_eq!(kept.zero_cost.len(), 2);
+        }
         Ok(())
     }
 
