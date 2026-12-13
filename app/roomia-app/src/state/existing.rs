@@ -181,7 +181,7 @@ mod tests {
     }
 
     /// A stand-in for another leader: a process this test starts, with a run id. `script` writes
-    /// the file `READY` stands for once it is set up.
+    /// the file `READY` stands for before it execs `sleep`.
     fn other_leader(run: &str, script: &str, ready: &Path) -> std::process::Child {
         let mut child = Command::new("/bin/sh")
             .args([
@@ -201,6 +201,25 @@ mod tests {
             panic!(
                 "the stand-in leader (run {run}) did not create its READY file {} within 30 s",
                 ready.display()
+            );
+        }
+
+        // READY is written before exec. Wait for the new command line and environment to be readable.
+        let pid = child.id();
+        let cmdline = format!("/proc/{pid}/cmdline");
+        let environ = format!("/proc/{pid}/environ");
+        if !wait_until(Duration::from_secs(5), || {
+            fs::read(&cmdline).is_ok_and(|cmdline| {
+                cmdline
+                    .split(|&byte| byte == 0)
+                    .next()
+                    .is_some_and(|program| program == b"sleep" || program.ends_with(b"/sleep"))
+            }) && fs::read(&environ).is_ok_and(|environ| !environ.is_empty())
+        }) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the stand-in leader (pid {pid}, run {run}) did not have a sleep command line and a non-empty environment within 5 s after READY"
             );
         }
         child
