@@ -812,6 +812,12 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             &[],
         ),
         tool(
+            "readmail",
+            "Leader only. Read your unread mail: the job, spend and other notices roomia put in your mailbox, in order, then they count as read. Replies `no mail` when there is none. Run it when a notice says `mail N`.",
+            json!({}),
+            &[],
+        ),
+        tool(
             "job_cancel",
             "Cancel a queued or running job.",
             json!({"id": job}),
@@ -1334,6 +1340,16 @@ fn call_tool(
                 None => DEFAULT_INBOX_EVENTS,
             };
             inbox_reply(Jobs::new(room).inbox(true)?, limit as usize)
+        }
+        "readmail" => {
+            human_command()?;
+            ensure!(
+                args.as_object().is_some_and(|args| args.is_empty()),
+                "readmail takes no arguments"
+            );
+            Ok(Value::String(roomia_core::leader_mail::read_text(
+                room.path(),
+            )?))
         }
         "job_dismiss" => {
             human_command()?;

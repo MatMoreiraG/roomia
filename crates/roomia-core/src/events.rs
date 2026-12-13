@@ -7,6 +7,8 @@
 //! events for up to its three newest spend-without-job rises. An event's `key` (a job's id and finish time,
 //! or a spend rise) is never logged twice, so a retried merge that ends again adds a new event.
 //!
+//! Every append also delivers the new events into the leader's mailbox (`leader_mail`).
+//!
 //! `leader-inbox.json` keeps the last `seq` delivered to the leader. It moves only forward, and
 //! only after a reply that carried the events was written (MCP `inbox`), so a restart of the
 //! MCP server between a finish and the leader's read loses nothing.
@@ -140,10 +142,10 @@ pub fn append(room: &Path, events: impl IntoIterator<Item = Event>) -> Result<Ve
     let (mut file, _lock) = locked(room)?;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    let old = parse(&text);
-    let mut seq = old.iter().map(|event| event.seq).max().unwrap_or(0);
+    let mut log = parse(&text);
+    let mut seq = log.iter().map(|event| event.seq).max().unwrap_or(0);
     let mut keys: std::collections::HashSet<String> =
-        old.into_iter().map(|event| event.key).collect();
+        log.iter().map(|event| event.key.clone()).collect();
     let now = Utc::now();
     let mut added = Vec::new();
     for mut event in events {
@@ -171,6 +173,9 @@ pub fn append(room: &Path, events: impl IntoIterator<Item = Event>) -> Result<Ve
         file.write_all(out.as_bytes())?;
         Ok(file.sync_data()?)
     })?;
+    // Best effort: the next append delivers whatever the mailbox missed.
+    log.extend(added.iter().cloned());
+    let _ = crate::leader_mail::deliver_pending(room, &log, added[0].seq);
     Ok(added)
 }
 

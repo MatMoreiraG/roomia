@@ -23,7 +23,7 @@ use std::{
 use roomia_core::{
     adapter::capture,
     jobs::{InboxPoll, Jobs},
-    leader_switch,
+    leader_mail, leader_switch,
     room::Room,
 };
 use serde_json::{Value, json};
@@ -736,6 +736,11 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
                     for event in &ready {
                         content.push('\n');
                         content.push_str(&event.line);
+                    }
+                    // The mailbox message that carries these events: the leader runs readmail.
+                    let newest = ready.iter().map(|event| event.seq).max().unwrap_or(0);
+                    if let Some(mail) = leader_mail::mail_for(room.path(), newest) {
+                        content.push_str(&format!("\nmail {mail}"));
                     }
                     let delivered = write(Some(json!({
                         "jsonrpc": "2.0",
