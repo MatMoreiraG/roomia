@@ -1,6 +1,6 @@
 //! Host resource snapshots and admission decisions for concurrent jobs.
 
-use std::{fs, io};
+use std::io;
 
 #[derive(Debug, PartialEq)]
 pub struct Snapshot {
@@ -10,11 +10,18 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(target_os = "linux")]
     pub fn read() -> io::Result<Self> {
-        let meminfo = fs::read_to_string("/proc/meminfo")?;
-        let cpu = read_pressure("/proc/pressure/cpu")?;
-        let mem = read_pressure("/proc/pressure/memory")?;
+        let [meminfo, cpu, mem] = crate::platform::linux::read_resource_counters()?;
         Self::parse(&meminfo, &cpu, &mem)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn read() -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "resource snapshots require Linux",
+        ))
     }
 
     pub fn parse(meminfo: &str, cpu: &str, mem: &str) -> io::Result<Self> {
@@ -35,13 +42,6 @@ impl Snapshot {
             cpu_pressure_avg10: pressure_avg10(cpu),
             mem_pressure_avg10: pressure_avg10(mem),
         })
-    }
-}
-
-fn read_pressure(path: &str) -> io::Result<String> {
-    match fs::read_to_string(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        result => result,
     }
 }
 
