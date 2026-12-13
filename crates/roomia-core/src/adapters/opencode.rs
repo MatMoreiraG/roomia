@@ -187,16 +187,15 @@ pub(super) fn call(
             // An error event is the most precise message; otherwise fall back to the CLI's stderr.
             if let Err(error) = &parsed
                 && !error.to_string().starts_with(ERROR_PREFIX)
+                && let Err(error) = output.ensure_success("opencode")
             {
-                if let Err(error) = output.ensure_success("opencode") {
-                    let text = format!("{error:#}");
-                    if provider.is_some() && ProviderStatus::limit_error(&text) {
-                        let until = ProviderStatus::limit_return_time(&text, Utc::now());
-                        provider_limit = Some(until);
-                        return Err(FreeLimit::new(provider, until, before_work).into());
-                    }
-                    return Err(error.into());
+                let text = format!("{error:#}");
+                if provider.is_some() && ProviderStatus::limit_error(&text) {
+                    let until = ProviderStatus::limit_return_time(&text, Utc::now());
+                    provider_limit = Some(until);
+                    return Err(FreeLimit::new(provider, until, before_work).into());
                 }
+                return Err(error);
             }
             if parsed.is_ok() && provider.is_some() {
                 handled = Some(

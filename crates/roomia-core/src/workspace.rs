@@ -3368,10 +3368,10 @@ impl WorkspaceState {
                 return Ok(false);
             }
             let key = crate::room_locator::workspace_key(&state::base_path()?, &root, &id)?;
-            return Ok(self
+            Ok(self
                 .path
                 .file_name()
-                .is_some_and(|name| name == key.as_str()));
+                .is_some_and(|name| name == key.as_str()))
         }
         #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         Ok(true)

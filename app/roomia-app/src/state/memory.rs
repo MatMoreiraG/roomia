@@ -2970,7 +2970,7 @@ mod note_refresh_tests {
             filed: vec!["b".into()],
             ..GardenRun::default()
         };
-        assert_eq!(refresh_progress(&[first.clone()]), (3, 9_000));
+        assert_eq!(refresh_progress(std::slice::from_ref(&first)), (3, 9_000));
         assert_eq!(
             refresh_progress(&[first.clone(), retry.clone()]),
             (3, 13_000)

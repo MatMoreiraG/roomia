@@ -108,6 +108,7 @@ impl Default for Client {
 }
 
 impl Client {
+    #[allow(deprecated)] // ring is kept on purpose: no aws-lc build dependency.
     fn new(roots: RootCertStore) -> Self {
         let tls =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -860,6 +861,7 @@ mod tests {
         worker: Option<JoinHandle<()>>,
     }
 
+    #[allow(deprecated)] // ring is kept on purpose: no aws-lc build dependency.
     impl Harness {
         fn new() -> Self {
             let certificate = CertificateDer::from(STANDARD.decode(CERTIFICATE).unwrap());

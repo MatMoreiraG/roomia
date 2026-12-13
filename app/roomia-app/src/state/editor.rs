@@ -4,10 +4,7 @@
 //! is split into a program and its arguments by [`Template`], never by a shell, so the file path
 //! always reaches the program as one argument.
 
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use std::{env, path::Path};
 
 use super::open_external::Template;
 
@@ -119,7 +116,7 @@ fn on_path(name: &str) -> bool {
     env::split_paths(&path).any(|dir| is_executable(&dir.join(name)))
 }
 
-fn is_executable(path: &PathBuf) -> bool {
+fn is_executable(path: &std::path::Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
     };

@@ -2,6 +2,8 @@
 
 use std::{ops::Range, path::Path, sync::Arc};
 
+type RunOutcome = Arc<std::sync::Mutex<Option<Result<(usize, usize), String>>>>;
+
 use gpui::{
     AnyElement, Context, ElementId, Font, FontWeight, HighlightStyle, InteractiveElement,
     InteractiveText, IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString, Styled,
@@ -537,8 +539,7 @@ impl RoomiaApp {
                 .background_executor()
                 .spawn(async move { crate::state::memory_read::garden_log_len(&log_room) })
                 .await;
-            let outcome: Arc<std::sync::Mutex<Option<Result<(usize, usize), String>>>> =
-                Arc::default();
+            let outcome: RunOutcome = Arc::default();
             let run_room = room.clone();
             let run_outcome = outcome.clone();
             cx.background_executor()
@@ -941,8 +942,7 @@ impl RoomiaApp {
                 .background_executor()
                 .spawn(async move { crate::state::memory_read::review_log_len(&log_room) })
                 .await;
-            let outcome: Arc<std::sync::Mutex<Option<Result<(usize, usize), String>>>> =
-                Arc::default();
+            let outcome: RunOutcome = Arc::default();
             let run_room = room.clone();
             let run_outcome = outcome.clone();
             cx.background_executor()
