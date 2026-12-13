@@ -70,7 +70,7 @@ Non-goals:
  |  consent and ask-each-time prompts, limits, revocation      |
  +------------------------------+------------------------------+
                                 | pipes: length-prefixed postcard frames
-                                | (stdin/stdout of the child), 4 MiB max
+                                | (stdin/stdout of the child), caps below
  +------------------------------v------------------------------+
  | roomia-plugin-host (one process per running plugin)         |
  |  wasmtime Engine + Store, linker with only granted imports  |
@@ -96,6 +96,29 @@ Boundaries, from the inside out:
 Why a separate process on every OS: crash isolation, one place to apply OS limits, and the same
 broker code everywhere. On Windows and macOS the process boundary is there but has no OS sandbox
 yet (open question 4).
+
+Frames between broker and runtime:
+
+Changed 2026-12-13
+
+- Each frame is a four-byte little-endian payload length followed by one `postcard` value
+  (`crates/roomia-plugin-host/src/frames.rs`). This is the only place the frame caps are set.
+- One cap per direction, checked on the length prefix before the payload is read or allocated:
+  - Broker to runtime (`Request`): 9 MiB. The largest frame is a `net.fetch` result, a response
+    body of up to 8 MiB plus a head of up to 64 KiB (`MAX_NET_HEAD_BYTES`), with room for the
+    `Load` frame's settings.
+  - Runtime to broker (`Response`): 2 MiB. The largest frames are a `net.fetch` request (body
+    1 MiB, `MAX_NET_REQUEST_BODY_BYTES`, plus a 64 KiB head), a `storage.set` (key 256 B, value
+    1 MiB), and the logs of one call.
+  - Today `frames.rs` has a single `MAX_FRAME_BYTES` of 9 MiB for both directions; the runtime to
+    broker cap must be split out to match this.
+- Decoding bounds every list and string length inside a frame, not only the frame as a whole: a
+  length larger than its field's limit, or larger than the bytes left in the frame, is a protocol
+  fault before anything is allocated.
+- Timers live in the broker. The runtime asks the broker to set a timer (id and interval) or to
+  clear one by id, and the broker keeps the table, applies the 1 s minimum and the limit of 8, and
+  sends `timer` events. The runtime never sends a timer table. Today `Activity.timers` in
+  `frames.rs` does send one after each call; that field goes away.
 
 Who runs the broker: `roomia-app` while it is open. For tests and headless use, `roomia plugin
 run ID` runs the broker in the CLI and asks consent questions in the terminal. Plugins do not run
@@ -128,6 +151,18 @@ not checked against what roomia uses there today):
 | `$XDG_STATE_HOME/roomia/plugins/anchors.jsonl` | chain anchors for all plugins |
 | `$XDG_STATE_HOME/roomia/plugins/quarantine/ID/` | quarantined plugins |
 | `$XDG_CACHE_HOME/roomia/plugins/index/` | fetched marketplace indexes and revocation list |
+
+Plugin key: origin plus id.
+
+Changed 2026-12-13
+
+- The origin is where the install came from: the verified index, the community index, a source
+  URL, or a local folder or archive.
+- Secrets, plugin data (`plugin-data/`), settings and grants are keyed by origin plus id, not by id
+  alone. In the paths above and the keyring service name below, `ID` stands for that key. The exact
+  encoding in file names is left to milestone 6.
+- An install whose id already exists under another origin is refused, with both origins in the
+  message. The user removes the installed one first.
 
 Called agents already get the roomia config folder read-only in the Linux role sandbox
 (crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Like
@@ -167,6 +202,20 @@ variant value { str(string), int(s64), float(f64), boolean(bool), list(list<stri
 Strings crossing the boundary are capped at 64 KiB unless a function says otherwise. Every call
 returns within its time limit or gets `limit`.
 
+Denied calls and traps:
+
+Changed 2026-12-13
+
+- Every function of `settings`, `storage`, `timer` and `room-status` returns a `result` with
+  `error`, as `secrets` and `net` already do. A call that is denied, or whose grant was revoked,
+  returns `denied` and never traps; the plugin keeps running.
+- Traps stay for faults the plugin cannot handle in its own code: fuel, deadline, memory, call
+  depth, and protocol faults (a frame the broker or runtime cannot decode or does not expect).
+- The WIT below shows the result types. `wit/roomia-plugin/plugin.wit` today still has plain
+  returns for `settings.get`, `settings.keys`, `storage.get`, `storage.list`, `timer.clear` and the
+  three `room-status` functions. The WIT must change before `0.1.0` is frozen, since after that
+  the change is a major bump.
+
 ### Core, always linked, not a permission
 
 ```wit
@@ -202,34 +251,37 @@ counts as an entry in the activity log.
 
 ### Common capabilities
 
+Changed 2026-12-13 (result types on every function, see "Denied calls and traps" above)
+
 ```wit
 interface settings {   // permission: settings
   use types.{value, error};
-  get: func(key: string) -> option<value>;
-  keys: func() -> list<string>;
+  get: func(key: string) -> result<option<value>, error>;
+  keys: func() -> result<list<string>, error>;
 }
 
 interface storage {    // permission: storage. Private key-value store, 10 MiB per plugin.
   use types.{error};
-  get: func(key: string) -> option<list<u8>>;
+  get: func(key: string) -> result<option<list<u8>>, error>;
   set: func(key: string, data: list<u8>) -> result<_, error>;   // key 256 B, value 1 MiB
   delete: func(key: string) -> result<_, error>;
-  list: func(prefix: string) -> list<string>;
+  list: func(prefix: string) -> result<list<string>, error>;
 }
 
-interface timer {      // permission: timer. 1 s minimum interval, 8 timers.
+interface timer {      // permission: timer. 1 s minimum interval, 8 timers, held by the broker.
   use types.{error};
   set-interval: func(ms: u32) -> result<u32, error>;
-  clear: func(id: u32);
+  clear: func(id: u32) -> result<_, error>;
 }
 
 interface room-status {   // permission: room-status. Read only, no task text, no paths.
+  use types.{error};
   record job { id: string, agent: string, status: string, started-ms: u64, finished-ms: option<u64> }
   record quota { account: string, window: string, used-percent: u8 }
   record room { name: string, chairs-busy: u8, chairs-total: u8 }
-  room: func() -> room;
-  jobs: func(limit: u16) -> list<job>;
-  quotas: func() -> list<quota>;
+  room: func() -> result<room, error>;
+  jobs: func(limit: u16) -> result<list<job>, error>;
+  quotas: func() -> result<list<quota>, error>;
 }
 
 interface secrets {    // permission: secrets. The plugin's own secrets, declared by name.
@@ -238,8 +290,11 @@ interface secrets {    // permission: secrets. The plugin's own secrets, declare
 }
 ```
 
+Changed 2026-12-13
+
 `secrets` reads values the user typed into the app for this plugin. They live in the OS keyring
-through the `keyring` crate, service `roomia-plugin-ID`, one entry per declared name. Values are
+through the `keyring` crate, service `roomia-plugin-ID` where `ID` is the origin plus id key
+(section 3), one entry per declared name. Values are
 never written to the activity log; the record holds the name only. This is not access to agent
 logins, which have no API at all.
 
@@ -286,6 +341,20 @@ Rules the broker applies, whatever the plugin sends:
   rebinding. Redirects are followed only to listed hosts, at most 3. The broker sets
   `User-Agent: roomia-plugin/ID`. Body limits: request 1 MiB, response 8 MiB. Rate: the
   manifest's `requests_per_minute`, at most 60, and `megabytes_per_day`, at most 100.
+- `net.fetch`, further rules.
+  Changed 2026-12-13
+  - The refused address list also holds: `0.0.0.0/8`, `100.64.0.0/10` (shared address space),
+    the NAT64 prefixes `64:ff9b::/96` and `64:ff9b:1::/48`, and IPv4-mapped IPv6
+    (`::ffff:0:0/96`). For a mapped address the broker checks the inner IPv4 address against the
+    whole list, so `::ffff:127.0.0.1` is refused like `127.0.0.1`.
+  - Port 443 only. Another port is allowed only when the manifest lists that exact `host:port` in
+    `hosts`.
+  - A `Host` header from the plugin refuses the request with `invalid`. The broker sets `Host`
+    from the checked URL.
+  - On a redirect to another host, the broker strips `Authorization` and `Cookie` before following
+    it.
+  - The 8 MiB response cap applies to the body after decompression, counted while decoding, so a
+    small compressed body cannot expand past it.
 - `notes`: paths are vault-relative, no `..`, inside the manifest's `folders`. `.drafts/`,
   `.trash/` and `user/` are never readable.
 - `jobs.start`: goes through the same `calls::call` path as any call, so quota caps, ask levels,
@@ -378,8 +447,9 @@ Consent flow at install:
    plugin then gets `denied` from those calls.
 5. Unverified plugins start in ask-each-time mode (section 9). The dialog says so and offers to
    turn it off per plugin, which is itself a recorded grant.
-6. The answer goes to `grants.toml`: plugin id, permission, scope as granted, the module SHA-256
-   it was granted for, time, and who (app or terminal).
+6. The answer goes to `grants.toml`: plugin origin and id, permission, scope as granted, the
+   module SHA-256 it was granted for, time, and who (app or terminal).
+   Changed 2026-12-13
 
 Revocation: the Plugins window, My plugins, the plugin, a switch per permission; or `roomia plugin revoke ID
 PERMISSION` (`--all` for every one). The broker reads grants from memory updated on every change,
@@ -387,14 +457,21 @@ so the next call is refused. A `net.fetch` in flight is aborted. The plugin gets
 event. No restart is needed.
 
 Updates: a new version with the same permissions and scopes keeps its grants if it is verified.
-For unverified plugins any new module hash resets the dangerous grants. A new permission, or a
-wider scope (one more host, one more path), is never granted automatically; the update waits in
-the app until the user answers.
+A new permission, or a wider scope (one more host, one more path), is never granted
+automatically; the update waits in the app until the user answers.
+
+Changed 2026-12-13
+
+For an unverified plugin, a changed origin or a new module hash resets its dangerous grants and
+its access to its secrets. The stored secret values are not handed to the new module until the
+user grants `secrets` again. Grants are keyed by origin plus id (section 3), so a grant never
+carries over to the same id from another origin.
 
 `grants.toml` example:
 
 ```toml
 [solar-system.net]
+origin = "verified"    # Changed 2026-12-13: grants are keyed by origin plus id
 scope = { hosts = ["api.le-systeme-solaire.net"], requests_per_minute = 10 }
 module_sha256 = "9f2c...e1"
 at = "2026-12-12T10:04:00Z"
@@ -648,8 +725,10 @@ Engine setup (`wasmtime::Config`):
 - Component model on. Threads, shared memory and the GC proposal off.
 - `consume_fuel(true)`: each export call gets a fuel budget from `call_ms` (calibrated per
   machine at startup; the exact fuel per millisecond is not yet measured).
-- `epoch_interruption(true)`: a broker-side ticker every 1 ms; deadline is `call_ms` plus 10 ms
-  as a backstop for time spent in the host.
+- `epoch_interruption(true)`: a ticker thread in the runtime process every 1 ms; deadline is
+  `call_ms` plus 10 ms as a backstop for time spent in the host.
+  Changed 2026-12-13: the ticker is a thread in the runtime (`EpochTicker` in
+  `crates/roomia-plugin-host/src/lib.rs`), not in the broker.
 - `max_wasm_stack(512 KiB)`.
 - `StoreLimitsBuilder`: memory `memory_mib`, 1 memory, 1 instance, tables of 10,000 elements.
 - No compiled module cache in step 0: `Module::deserialize` is unsafe on untrusted bytes, and a
@@ -675,10 +754,21 @@ Process limits for `roomia-plugin-host`:
 
 - One process per running plugin. Killed and restarted at most 3 times in 10 minutes, then
   quarantined.
-- Linux: `RLIMIT_AS` at `memory_mib` plus 256 MiB for the runtime, `RLIMIT_NOFILE` 16,
-  `RLIMIT_NPROC` 1 after start.
-- Every frame the runtime sends is parsed with size caps before anything else; the broker treats
-  the runtime process as hostile.
+- Linux: `RLIMIT_AS` and `RLIMIT_NOFILE` 16.
+  Changed 2026-12-13
+  - `RLIMIT_AS` must fit the address space `wasmtime` reserves, not only `memory_mib`. The engine
+    sets the linear memory's reservation (`memory_reservation`, already set to `memory_mib` in
+    `crates/roomia-plugin-host/src/lib.rs`) and its guard size (`memory_guard_size`) explicitly,
+    so the reserved size is known. `RLIMIT_AS` is then that reservation plus the guard plus the
+    runtime's own needs (code, compiled module, stacks, the epoch ticker thread).
+  - `RLIMIT_NPROC` is not used. The epoch ticker runs on its own thread in the runtime, and
+    `RLIMIT_NPROC` counts threads for the whole user, so it would break the ticker or other
+    processes of the same user. Process creation is limited instead by the sandbox (`bwrap`
+    below) and a seccomp filter that refuses `execve`, `execveat`, `fork`, `vfork` and any
+    `clone` that does not create a thread.
+  - The exact numbers (guard size, runtime overhead, the final `RLIMIT_AS`) are to be measured.
+- Every frame the runtime sends is parsed with the caps of section 3 before anything else; the
+  broker treats the runtime process as hostile.
 
 Linux bubblewrap command, built like the role sandbox:
 
@@ -694,8 +784,10 @@ bwrap --unshare-all --die-with-parent --new-session \
 
 `--unshare-all` includes the network namespace, so the runtime has no network; `net.fetch` is done
 by the broker outside. No home folder is mounted, so no login or key file is reachable even after
-an escape from `wasmtime`. A seccomp filter passed with `--seccomp` is a later hardening; it is
-not designed here. If `bwrap` is missing, plugins do not run on Linux, unless the user sets
+an escape from `wasmtime`. The seccomp filter that limits process creation (process limits above)
+is passed with `--seccomp`; a wider syscall filter is a later hardening and is not designed here.
+Changed 2026-12-13
+If `bwrap` is missing, plugins do not run on Linux, unless the user sets
 `[plugins] allow_without_bwrap = true` in `$XDG_CONFIG_HOME/roomia/plugins/host.toml`, which the
 app shows as a warning.
 
