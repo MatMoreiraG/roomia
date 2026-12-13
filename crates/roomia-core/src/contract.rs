@@ -195,7 +195,8 @@ impl Contract {
         if !self.shell_off && !role.unrestricted_shell() {
             refusals.push(format!(
                 "{}: the {role_name} role has no shell, and the {} CLI cannot turn its shell off \
-                 in a headless call; only the operator role can run it",
+                 in a headless call; only the operator role can run it. For review work, call it \
+                 as operator with read_only: true",
                 self.adapter, self.adapter
             ));
         }

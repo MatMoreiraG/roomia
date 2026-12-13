@@ -127,7 +127,8 @@ fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
         "devin: the {} role has no shell, and the Devin CLI cannot turn its shell off in a \
-         headless call; only the operator role can run it",
+         headless call; only the operator role can run it. For review \
+         work, call it as operator with read_only: true",
         role.name
     );
     Ok(())
@@ -509,6 +510,23 @@ mod tests {
                 "{error}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_role_points_at_a_read_only_operator_call_that_runs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let error = ensure_role(&role(&room, Some("viewer"))?)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("call it as operator with read_only: true"),
+            "{error}"
+        );
+        let mut operator = role(&room, Some("operator"))?;
+        operator.capabilities.restrict_to_read_only();
+        assert!(ensure_role(&operator).is_ok());
         Ok(())
     }
 

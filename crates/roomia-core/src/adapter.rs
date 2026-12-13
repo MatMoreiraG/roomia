@@ -446,7 +446,8 @@ impl Config {
         match adapter {
             // OpenCode rejects a variant it does not have (`Variant unavailable`, see its agent
             // card), so roomia never adds one; an explicit effort is still passed through.
-            "cursor" | "devin" | "opencode" => false,
+            "cursor" | "devin" | "local" | "opencode" => false,
+            "agy" => !crate::adapters::agy::model_names_effort(base),
             "copilot" => !matches!(base, None | Some("auto")),
             _ => true,
         }
@@ -2642,6 +2643,20 @@ mod tests {
                 "{adapter}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn agents_that_take_no_effort_get_none_from_the_viewer_cap() -> Result<()> {
+        for adapter in ["devin", "cursor", "local", "copilot"] {
+            assert_eq!(viewer_effort(adapter, None, None)?, None, "{adapter}");
+        }
+        assert_eq!(viewer_effort("copilot", Some("auto"), None)?, None);
+        assert_eq!(
+            viewer_effort("agy", Some("gemini-4-hydrogen-high"), None)?,
+            None
+        );
+        assert_eq!(viewer_effort("agy", None, None)?, Some(Effort::Medium));
         Ok(())
     }
 

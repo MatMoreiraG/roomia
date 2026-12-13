@@ -27,7 +27,7 @@ pub(crate) fn leader_session_exists(store: Option<&Path>, id: &str) -> std::io::
 
 /// Agy models such as `gemini-4-hydrogen-high` carry their effort in the name; agy refuses
 /// `--effort` next to one, so the name wins and the flag is dropped.
-fn model_names_effort(model: Option<&str>) -> bool {
+pub(crate) fn model_names_effort(model: Option<&str>) -> bool {
     model.is_some_and(|model| {
         ["-low", "-medium", "-high", "-xhigh", "-max"]
             .iter()

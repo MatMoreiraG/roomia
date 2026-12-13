@@ -491,6 +491,14 @@ pub fn validate_estimate(minutes: f64) -> Result<f64> {
     Ok(minutes)
 }
 
+/// An effort from `call_defaults` or routing.toml is not sent to an agent that takes none; one the
+/// call names is kept.
+fn drop_default_effort(config: &mut Config, adapter: &str, requested: Option<&str>) {
+    if requested.is_none() && !Config::takes_effort(adapter, config.model.as_deref()) {
+        config.effort = None;
+    }
+}
+
 pub fn config(
     agent: &str,
     account: &str,
@@ -663,6 +671,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             &call_defaults,
         );
         instance.configure(&mut config);
+        drop_default_effort(
+            &mut config,
+            instance.adapter().name(),
+            options.effort.as_deref(),
+        );
         // Only `model_reason` satisfies the per-account `call_defaults` check; `reason` does not.
         let call_default_diff = match roomia_core::call_policy::check_call_default(
             instance.account_name(),
@@ -2233,5 +2246,25 @@ reply_lines = 6
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_default_effort_is_dropped_for_agents_that_take_none() {
+        let with = |adapter: &str, model: Option<&str>, requested: Option<&str>| {
+            let mut config = Config {
+                model: model.map(Into::into),
+                effort: Some(Effort::High),
+                ..Config::default()
+            };
+            drop_default_effort(&mut config, adapter, requested);
+            config.effort
+        };
+        for adapter in ["opencode", "devin", "cursor", "local", "copilot"] {
+            assert_eq!(with(adapter, None, None), None, "{adapter}");
+        }
+        assert_eq!(with("copilot", Some("auto"), None), None);
+        assert_eq!(with("copilot", Some("gpt"), None), Some(Effort::High));
+        assert_eq!(with("codex", None, None), Some(Effort::High));
+        assert_eq!(with("opencode", None, Some("high")), Some(Effort::High));
     }
 }
