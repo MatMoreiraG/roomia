@@ -13,13 +13,13 @@ use super::{
     path_config::prepare_edit, read_marker, workspace_key_unfenced, workspace_slots_path,
 };
 use crate::{
-    jobs, registry,
+    jobs, merge_queue, registry,
     room::{self, Room},
     room_identity::{Binding, DirectoryId, RoomId},
     route,
     state::{self, UnlockOnDrop},
     trust,
-    workspace::{describe_workspace_holders, git_command, rename as worktree_rename},
+    workspace::{self, describe_workspace_holders, git_command, rename as worktree_rename},
 };
 use anyhow::{Context, Result, bail, ensure};
 use nix::{
@@ -181,7 +181,7 @@ impl Member<'_> {
 }
 
 /// A rename preimage and replacement for a file written only after the workspace has moved.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Serialize)]
 pub(crate) struct FileEdit {
     path: PathBuf,
     before: String,
@@ -294,7 +294,10 @@ impl Journal {
                 && before.workspace == self.before.workspace
                 && before.workspace_directory == self.before.workspace_directory
                 && before.room.is_absolute()
-                && !before.room.components().any(|part| part == Component::ParentDir)
+                && !before
+                    .room
+                    .components()
+                    .any(|part| part == Component::ParentDir)
                 && before.room.components().collect::<PathBuf>() == before.room
                 && self.target.components().collect::<PathBuf>() == self.target
                 && self.target.parent() == Some(parent)
@@ -303,7 +306,10 @@ impl Journal {
                 && workspace_key.len() == 64
                 && workspace_key.bytes().all(|byte| byte.is_ascii_hexdigit())
                 && before.workspace_key.len() == 64
-                && before.workspace_key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && before
+                    .workspace_key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
                 && room_key.len() == 64
                 && room_key.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "invalid journal paths or storage keys"
@@ -585,8 +591,8 @@ impl Store {
         Ok(peers)
     }
 
-    fn check_scope(&self, location: &RoomLocation) -> Result<()> {
-        self.check_keys(&self.room_key(location)?, &location.workspace_key)?;
+    fn check_scope(&self, location: &RoomLocation, shared: bool) -> Result<()> {
+        self.check_keys(&self.room_key(location)?, &location.workspace_key, shared)?;
         for (room, workspace) in [
             (&location.recorded_room, &location.recorded_workspace),
             (&location.room, &location.workspace),
@@ -594,28 +600,36 @@ impl Store {
             let room = state::path_digest(room);
             let workspace = state::path_digest(workspace);
             if room != location.room_key || workspace != location.workspace_key {
-                self.check_keys(&room, &workspace)?;
+                self.check_keys(&room, &workspace, shared)?;
             }
         }
         Ok(())
     }
 
-    fn check_keys(&self, room: &str, workspace: &str) -> Result<()> {
+    fn check_keys(&self, room: &str, workspace: &str, shared: bool) -> Result<()> {
         let short = &room[..32];
-        for path in [
-            self.root.join("leaders/last").join(short),
-            self.root
-                .join("workspaces")
-                .join(format!("{workspace}.queue")),
-            self.root
-                .join("worktrees")
-                .join(format!("{workspace}.integration")),
-        ] {
-            ensure!(
-                !occupied(&path)?,
-                "rename requires repair of {}",
-                path.display()
-            );
+        let leader = self.root.join("leaders/last").join(short);
+        ensure!(
+            !occupied(&leader)?,
+            "rename requires repair of {}",
+            leader.display()
+        );
+        // Old journals do not publish a stable workspace key at the destination.
+        if !shared {
+            for path in [
+                self.root
+                    .join("workspaces")
+                    .join(format!("{workspace}.queue")),
+                self.root
+                    .join("worktrees")
+                    .join(format!("{workspace}.integration")),
+            ] {
+                ensure!(
+                    !occupied(&path)?,
+                    "rename requires repair of {}",
+                    path.display()
+                );
+            }
         }
         let prefix = format!("{short}-");
         let entries = match fs::read_dir(self.root.join("leaders")) {
@@ -761,6 +775,14 @@ fn start(
     let location = journal.location()?;
     let empty = worktree_rename::Repair::default();
     let members = journal.members(&empty)?;
+    ensure!(
+        !store
+            .root
+            .canonicalize()?
+            .starts_with(&location.recorded_workspace),
+        "workspace contains its rename state directory"
+    );
+    let _queue = merge_queue::guard_rename(&store.root, &location.workspace_key)?;
     let _leases = hold_leases(store, &journal, &location, &members, true)?;
     let _rooms = guard_members(&members, true)?;
     let _registry = store.registry_locks()?;
@@ -773,13 +795,6 @@ fn start(
         !occupied(&location.workspace)?,
         "rename target {} already exists",
         location.workspace.display()
-    );
-    ensure!(
-        !store
-            .root
-            .canonicalize()?
-            .starts_with(&location.recorded_workspace),
-        "workspace contains its rename state directory"
     );
     let _trust = trust::try_lock_updates(&store.root)?;
     let mut repairs = std::collections::BTreeMap::new();
@@ -798,6 +813,19 @@ fn start(
         }
         repairs.insert(member.before.id.clone(), repair);
     }
+    let mut merge_edits = merge_queue::prepare_rename(
+        &store.root,
+        &location.workspace_key,
+        members.iter().map(|member| &member.location),
+    )?;
+    merge_edits.extend(workspace::prepare_integration_rename(
+        &store.root,
+        &location,
+    )?);
+    repairs
+        .get_mut(&journal.before.id)
+        .expect("prepared primary room")
+        .append_files(merge_edits);
     journal.worktrees = repairs.remove(&journal.before.id);
     for peer in &mut journal.shared.as_mut().expect("shared rename").peers {
         peer.worktrees = repairs.remove(&peer.before.id).expect("prepared peer");
@@ -854,6 +882,11 @@ fn recover(store: &Store, operation: &str) -> Result<RenameOutcome> {
     let before_move = !matches_workspace(&location.workspace, &journal)?;
     let empty = worktree_rename::Repair::default();
     let members = journal.members(&empty)?;
+    let _queue = journal
+        .shared
+        .as_ref()
+        .map(|_| merge_queue::guard_rename(&store.root, &location.workspace_key))
+        .transpose()?;
     let _leases = hold_leases(store, &journal, &location, &members, before_move)?;
     let _rooms = guard_members(&members, before_move)?;
     let _registry = store.registry_locks()?;
@@ -959,6 +992,18 @@ fn replay_steps(
                 check_supported(store, &member.location, true, journal.shared.is_some())?;
                 verify_repairs(store, member, true)?;
             }
+            if journal.shared.is_some()
+                && let Some(edit) = workspace::prepare_integration_rename(&store.root, location)?
+            {
+                ensure!(
+                    journal
+                        .worktrees
+                        .iter()
+                        .flat_map(|repair| repair.edits())
+                        .any(|planned| planned == &edit),
+                    "the integration checkout changed after rename intent"
+                );
+            }
             for (index, member) in members.iter().enumerate() {
                 store.reserve_room_key(&member.location)?;
                 if member.before.id != journal.before.id {
@@ -1020,7 +1065,12 @@ fn replay_steps(
     // Check the entire batch first. Each edit can already be installed after an interruption.
     for (index, (location, edit)) in members
         .iter()
-        .flat_map(|member| member.repairs.edits().map(move |edit| (&member.location, edit)))
+        .flat_map(|member| {
+            member
+                .repairs
+                .edits()
+                .map(move |edit| (&member.location, edit))
+        })
         .enumerate()
     {
         if edit.pending(location, false)? {
@@ -1045,6 +1095,9 @@ fn replay_steps(
             &location.workspace,
         )?;
         store.reserve_room_key(&member.location)?;
+    }
+    if journal.shared.is_some() {
+        workspace::verify_integration_rename(&store.root, location)?;
     }
     checkpoint(Checkpoint::WorktreesVerified);
     if let Some(transfer) = journal.transfer_trust {
@@ -1169,7 +1222,7 @@ fn check_supported(
     before_move: bool,
     shared: bool,
 ) -> Result<()> {
-    store.check_scope(location)?;
+    store.check_scope(location, shared)?;
     let room_key = store.room_key(location)?;
     let approvals = store
         .root
@@ -1444,7 +1497,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        merge_queue::PendingMerge,
+        merge_queue::{PendingMerge, QueuedState},
         room_locator::{Candidates, locate_in},
         state::test_state::StateHome,
         worker,
@@ -1502,6 +1555,13 @@ mod tests {
             return verify_shared_replay(&root, stage.parse()?);
         }
         let room = Room::open(old.join(".roomia"))?;
+        if action == "land" {
+            let id = JOBS[0];
+            let pending = PendingMerge::load(&room, id)?;
+            let outcome = merge_queue::process(&room, &jobs::Jobs::new(&room), id, pending);
+            ensure!(outcome.state.landed(), "merge did not land: {outcome:?}");
+            return Ok(());
+        }
         let id = room.id()?.context("fixture has no ID")?;
         let store = Store::new(identities)?;
         start(&store, &id, room.path(), "new", |checkpoint| {
@@ -2028,6 +2088,244 @@ mod tests {
         assert!(find("job001").clean(&moved)?);
         PendingMerge::load(&moved, "job000")?;
         assert!(!old.exists());
+        Ok(())
+    }
+
+    fn pending_merge(room: &Room, id: &str) -> Result<PendingMerge> {
+        let worktree = Worktree::create(room, id)?;
+        let file = PathBuf::from(format!("{id}.txt"));
+        fs::write(worktree.path.join(&file), format!("{id}\n"))?;
+        let head = worktree.seal(id, &[file])?;
+        Ok(PendingMerge::new(worktree, head))
+    }
+
+    fn write_fifo_entry(
+        room: &Room,
+        seq: u64,
+        id: &str,
+        owner: serde_json::Value,
+        state: &str,
+        pending: &PendingMerge,
+    ) -> Result<(PathBuf, serde_json::Value)> {
+        let queue = merge_queue::snapshot_dir(room)?;
+        fs::create_dir_all(&queue)?;
+        fs::write(queue.join("seq"), seq.to_string())?;
+        let key = registry::storage_key(&registry::directory()?, room)?;
+        let path = queue.join(format!("{seq:020}-{key}-{id}.json"));
+        let parent = git(&room.workspace(), &["rev-parse", "HEAD"])?;
+        let record = serde_json::json!({
+            "room": owner,
+            "id": id,
+            "state": state,
+            "pid": 0,
+            "head": pending.head,
+            "source": pending.worktree.merge_source(),
+            "candidate": pending.worktree.candidate(&parent)?,
+            "tested_parent": parent,
+        });
+        fs::write(&path, serde_json::to_vec(&record)?)?;
+        Ok((path, record))
+    }
+
+    #[test]
+    fn keeps_fifo_sequence_and_candidates_across_a_managed_rename() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(child(root.path(), "init-git")?.wait()?.success());
+        let _state = StateHome::set(root.path().join("state"));
+        let room = Room::open(root.path().join("old/.roomia"))?;
+        let owner = serde_json::to_value(room.id()?.context("missing room ID")?)?;
+        let first = pending_merge(&room, JOBS[0])?;
+        let second = pending_merge(&room, JOBS[1])?;
+        let (first_path, first_record) =
+            write_fifo_entry(&room, 41, JOBS[0], owner.clone(), "testing", &first)?;
+        let (second_path, second_record) =
+            write_fifo_entry(&room, 42, JOBS[1], owner, "queued", &second)?;
+        let queue = merge_queue::snapshot_dir(&room)?;
+
+        let new = rename(&room, "new")?.workspace;
+        let moved = Room::open(new.join(".roomia"))?;
+        assert_eq!(merge_queue::snapshot_dir(&moved)?, queue);
+        assert_eq!(fs::read_to_string(queue.join("seq"))?, "42");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&first_path)?)?,
+            first_record
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&second_path)?)?,
+            second_record
+        );
+        assert_eq!(
+            merge_queue::snapshot(&moved)?
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            JOBS[..2]
+        );
+
+        let third = pending_merge(&moved, JOBS[2])?;
+        let outcome = merge_queue::process(&moved, &jobs::Jobs::new(&moved), JOBS[2], third);
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert_eq!(git(&new, &["rev-parse", "HEAD~2"])?, first.head);
+        assert_eq!(git(&new, &["rev-parse", "HEAD~1^2"])?, second.head);
+        assert_eq!(fs::read_to_string(queue.join("seq"))?, "43");
+        assert!(merge_queue::snapshot(&moved)?.entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_legacy_fifo_room_paths_by_id_after_the_old_path_is_reused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(child(root.path(), "init-git")?.wait()?.success());
+        let _state = StateHome::set(root.path().join("state"));
+        let old = root.path().join("old");
+        let room = Room::open(old.join(".roomia"))?;
+        let id = room.id()?.context("missing room ID")?;
+        let pending = pending_merge(&room, JOBS[0])?;
+        let (path, legacy) = write_fifo_entry(
+            &room,
+            7,
+            JOBS[0],
+            serde_json::to_value(room.path())?,
+            "queued",
+            &pending,
+        )?;
+
+        let new = rename(&room, "new")?.workspace;
+        let moved = Room::open(new.join(".roomia"))?;
+        let mut expected = legacy.clone();
+        expected["room"] = serde_json::to_value(&id)?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path)?)?,
+            expected
+        );
+
+        fs::create_dir(&old)?;
+        let replacement = Room::init_with_workspace(old.join(".roomia"), Some(&old))?;
+        assert_ne!(replacement.id()?.as_ref(), Some(&id));
+        // Exercise the reader with the old on-disk format as well as the journal upgrade.
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        assert!(merge_queue::snapshot(&replacement)?.entries.is_empty());
+        let view = merge_queue::snapshot(&moved)?;
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[0].room, moved.path());
+        assert_eq!(view.entries[0].head, pending.head);
+        let next = pending_merge(&moved, JOBS[1])?;
+        let outcome = merge_queue::process(&moved, &jobs::Jobs::new(&moved), JOBS[1], next);
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert_eq!(git(&new, &["rev-parse", "HEAD^1"])?, pending.head);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn repairs_integration_git_dependencies_during_rename_recovery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(child(root.path(), "init-git")?.wait()?.success());
+        let _state = StateHome::set(root.path().join("state"));
+        let store = Store::new(registry::identity_directory()?)?;
+        let old = root.path().join("old");
+        let new = root.path().join("new");
+        let room = Room::open(old.join(".roomia"))?;
+        let head = git(&old, &["rev-parse", "HEAD"])?;
+        let checkout = workspace::integration_checkout(&room)?;
+        checkout.checkout(&head)?;
+        let path = checkout.path().to_owned();
+        let git_dir = path
+            .parent()
+            .context("missing integration root")?
+            .join("git");
+        let alternates = git_dir.join("objects/info/alternates");
+        let original = fs::read(&alternates)?;
+        drop(checkout);
+
+        kill_at(root.path(), Checkpoint::Moved)?;
+        assert_eq!(fs::read(&alternates)?, original);
+        assert_eq!(recover(&store, &operation(&store)?)?.workspace, new);
+        assert_eq!(
+            fs::read_to_string(&alternates)?,
+            format!("{}\n", new.join(".git/objects").display())
+        );
+        assert_eq!(
+            git(&git_dir, &["--git-dir=.", "show", "HEAD:project.txt"])?,
+            "preserved"
+        );
+
+        let moved = Room::open(new.join(".roomia"))?;
+        let checkout = workspace::integration_checkout(&moved)?;
+        assert_eq!(checkout.path(), path);
+        checkout.checkout(&head)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_active_landing_defers_rename_and_names_the_queue_process() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(child(root.path(), "init-git")?.wait()?.success());
+        let _state = StateHome::set(root.path().join("state"));
+        let store = Store::new(registry::identity_directory()?)?;
+        let old = root.path().join("old");
+        let room = Room::open(old.join(".roomia"))?;
+        let id = room.id()?.context("missing room ID")?;
+        let key = Binding::read(&store.identities, &id)?
+            .context("missing room binding")?
+            .workspace_key;
+        let pending = pending_merge(&room, JOBS[0])?;
+        let lease = store.workspace_lease(&key)?;
+        let mut landing = child(root.path(), "land")?;
+        let pid = landing.id();
+        let result = (|| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = landing.try_wait()? {
+                    bail!("merge process exited before landing: {status}");
+                }
+                let view = merge_queue::snapshot(&room)?;
+                if view
+                    .entries
+                    .iter()
+                    .any(|entry| entry.state == QueuedState::Landing)
+                {
+                    break;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "merge process never reached landing"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            let queue = merge_queue::snapshot_dir(&room)?;
+            let room_key = registry::storage_key(store.registry(), &room)?;
+            let path = queue.join(format!("{:020}-{room_key}-{}.json", 1, JOBS[0]));
+            let entry: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            ensure!(
+                entry["room"] == serde_json::to_value(&id)?,
+                "merge entry has the wrong room UUID"
+            );
+            let error = rename(&room, "new").unwrap_err();
+            ensure!(
+                format!("{error:#}").contains(&format!("merge queue process PID {pid}")),
+                "{error:#}"
+            );
+            ensure!(
+                old.is_dir() && !root.path().join("new").exists(),
+                "rename moved the workspace"
+            );
+            ensure!(
+                operation(&store).is_err(),
+                "rename recorded an intent during the landing"
+            );
+            Ok(())
+        })();
+        drop(lease);
+        if result.is_err() {
+            let _ = landing.kill();
+        }
+        let status = landing.wait()?;
+        result?;
+        assert!(status.success());
+        assert_eq!(git(&old, &["rev-parse", "HEAD"])?, pending.head);
+        assert_eq!(rename(&room, "new")?.workspace, root.path().join("new"));
         Ok(())
     }
 

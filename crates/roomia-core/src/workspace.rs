@@ -2195,16 +2195,16 @@ pub(crate) struct IntegrationCheckout {
 }
 
 /// Opens (creating on first use) the integration checkout of the room's workspace. It
-/// lives at `<state>/worktrees/<workspace digest>.integration`; the dot keeps it apart from
+/// lives at `<state>/worktrees/<workspace key>.integration`; the dot keeps it apart from
 /// job keys, whose ids cannot contain one.
-#[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
 pub(crate) fn integration_checkout(room: &Room) -> Result<IntegrationCheckout> {
     let project = room.workspace().canonicalize()?;
+    let key = storage_key(room, &project)?;
     ensure_checkout_root(&project)?;
     let (_, shared_objects) = shared_git(&project)?;
     let directory = state::directory("worktrees")?;
     state::external(&directory, room)?;
-    let root = directory.join(format!("{}.integration", state::path_digest(&project)));
+    let root = integration_root(&directory, &key);
     fs::create_dir_all(&root)?;
     let lock = open_lock(&root.join("lock"))?;
     acquire(&lock, Access::Exclusive)?;
@@ -2234,7 +2234,7 @@ pub(crate) fn integration_checkout(room: &Room) -> Result<IntegrationCheckout> {
         worktree_git(&git_dir, ["config", "--local", "core.bare", "false"])?;
     }
     // Read every commit from the project's objects; the private repository keeps no refs.
-    let alternates = format!("{}\n", shared_objects.display()).into_bytes();
+    let alternates = integration_alternates(&shared_objects)?;
     atomic_write(&git_dir.join("objects/info/alternates"), &alternates)?;
     fs::create_dir_all(&path)?;
     Ok(IntegrationCheckout {
@@ -2245,7 +2245,74 @@ pub(crate) fn integration_checkout(room: &Room) -> Result<IntegrationCheckout> {
     })
 }
 
-#[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
+fn integration_root(directory: &Path, key: &str) -> PathBuf {
+    directory.join(format!("{key}.integration"))
+}
+
+fn integration_alternates(objects: &Path) -> Result<Vec<u8>> {
+    let text = objects.to_str().context("Git object path must be UTF-8")?;
+    ensure!(!text.contains('\n'), "Git object path contains a newline");
+    Ok(format!("{text}\n").into_bytes())
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn prepare_integration_rename(
+    base: &Path,
+    location: &crate::room_locator::RoomLocation,
+) -> Result<Option<crate::room_locator::journal::FileEdit>> {
+    use crate::room_locator::journal::FileEdit;
+
+    let Some(path) = integration_dependency(base, &location.workspace_key)? else {
+        return Ok(None);
+    };
+    let (_, objects) = shared_git(&location.recorded_workspace)?;
+    let before = FileEdit::read(&path)?;
+    ensure!(
+        before == integration_alternates(&objects)?,
+        "the integration checkout's object alternates changed at {}",
+        path.display()
+    );
+    let after = integration_alternates(&location.remap_path(&objects))?;
+    if after == before {
+        return Ok(None);
+    }
+    Ok(Some(FileEdit::new(location, &path, &before, after)?))
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn verify_integration_rename(
+    base: &Path,
+    location: &crate::room_locator::RoomLocation,
+) -> Result<()> {
+    use crate::room_locator::journal::FileEdit;
+
+    let Some(path) = integration_dependency(base, &location.workspace_key)? else {
+        return Ok(());
+    };
+    let (_, objects) = shared_git(&location.workspace)?;
+    ensure!(
+        FileEdit::read(&path)? == integration_alternates(&objects)?,
+        "the integration checkout's object alternates need repair at {}",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn integration_dependency(base: &Path, key: &str) -> Result<Option<PathBuf>> {
+    let directory = base.join("worktrees");
+    let path = integration_root(&directory, key).join("git/objects/info/alternates");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(Some(
+            directory
+                .canonicalize()?
+                .join(path.strip_prefix(&directory)?),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl IntegrationCheckout {
     pub(crate) fn path(&self) -> &Path {
         &self.path
@@ -3220,6 +3287,30 @@ impl Workspace {
     }
 }
 
+/// The workspace namespace shared by the lease, merge queue, and integration checkout.
+pub(crate) fn storage_key(room: &Room, canonical: &Path) -> Result<String> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        workspace_binding(room, canonical).map(|(key, _)| key)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = room;
+        Ok(state::path_digest(canonical))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn workspace_binding(
+    room: &Room,
+    canonical: &Path,
+) -> Result<(String, crate::room_identity::DirectoryId)> {
+    room.verify_directory()?;
+    let directory_id = room.verify_workspace(canonical)?;
+    let key = crate::room_locator::workspace_key(&state::base_path()?, canonical, &directory_id)?;
+    Ok((key, directory_id))
+}
+
 struct WorkspaceState {
     root: PathBuf,
     path: PathBuf,
@@ -3240,10 +3331,7 @@ impl WorkspaceState {
         );
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
-            room.verify_directory()?;
-            let directory_id = room.verify_workspace(&root)?;
-            let key =
-                crate::room_locator::workspace_key(&state::base_path()?, &root, &directory_id)?;
+            let (key, directory_id) = workspace_binding(room, &root)?;
             Ok(Self {
                 root,
                 path: directory.join(key),

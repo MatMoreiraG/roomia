@@ -1,7 +1,7 @@
 //! The per-workspace merge queue (issue 72, job J4).
 //!
 //! A writing job that ran in its own worktree ends with a sealed job head. [`process`] appends it
-//! to a FIFO under `$STATE/roomia/workspaces/<workspace digest>.queue/`, waits until it is the head
+//! to a FIFO under `$STATE/roomia/workspaces/<workspace key>.queue/`, waits until it is the head
 //! entry, tests the candidate merge commit in the integration checkout, and fast-forwards the room
 //! branch only when the tests passed and the branch has not moved since the candidate was built.
 //!
@@ -9,8 +9,9 @@
 //! - `seq`: the last sequence number handed out, changed only under `queue.lock`.
 //! - `queue.lock`: held briefly to append or remove an entry.
 //! - `turn.lock`: held by the one process that works on the head entry (its own, or a dead
-//!   holder's during recovery). Waiting processes poll it, so the wait can be cancelled.
-//! - `<seq>-<room digest>-<id>.json`: one [`Entry`] per job, ordered by the zero-padded sequence.
+//!   holder's during recovery). It records the turn holder's PID. Waiting processes poll it,
+//!   so the wait can be cancelled.
+//! - `<seq>-<room key>-<id>.json`: one [`Entry`] per job, ordered by the zero-padded sequence.
 //!   Its state is rewritten atomically before each step, so a later process can tell how far a
 //!   dead holder got.
 
@@ -35,8 +36,10 @@ use crate::{
     check::PassedCheck,
     jobs::{self, Jobs},
     landed_outside::{self, OutsideLanding},
-    platform,
+    platform, registry,
     room::{Room, atomic_write},
+    room_identity::RoomId,
+    room_locator,
     state::{self, UnlockOnDrop},
     test_runner::{self, RunOpts, TestCmd, TestOutcome, TestState},
     trust,
@@ -340,7 +343,6 @@ pub(crate) fn snapshot_with_records(
     let queue = Queue {
         dir: snapshot_dir(room)?,
     };
-    let canonical = room.path().canonicalize().ok();
     let mut outside = records.outside;
     let mut length = 0;
     let mut testing = None;
@@ -351,8 +353,12 @@ pub(crate) fn snapshot_with_records(
                 length += 1;
                 continue;
             }
-            let alive = holder_alive(&entry);
-            let here = entry.room == room.path() || canonical.as_deref() == Some(&entry.room);
+            let Ok(room_path) = entry.room.path(&path) else {
+                length += 1;
+                continue;
+            };
+            let alive = entry.holder_alive(&room_path);
+            let here = room_path == room.path();
             if here {
                 if outside.iter().any(|known| known.id == entry.id) {
                     continue;
@@ -379,12 +385,12 @@ pub(crate) fn snapshot_with_records(
             if entry.state == EntryState::Testing && alive {
                 testing = Some(QueueHead {
                     id: entry.id.clone(),
-                    room: entry.room.clone(),
+                    room: room_path.clone(),
                 });
             }
             entries.push(QueuedMerge {
                 id: entry.id,
-                room: entry.room,
+                room: room_path,
                 // A dead holder's entry waits for recovery by the next merge.
                 state: match entry.state {
                     EntryState::Testing if alive => QueuedState::Testing,
@@ -423,17 +429,19 @@ pub(crate) fn reconcile_dead_outside(room: &Room, pending: &[OutsideMerge]) -> R
     let Some(_turn) = queue.try_turn()? else {
         return Ok(());
     };
+    queue.verify_room(room)?;
     let jobs = Jobs::new(room);
     for path in queue.entries()? {
         let Some(entry) = read_entry(&path)? else {
             continue;
         };
-        if entry.room != room.path()
+        if !valid_id(&entry.id)
             || entry.state != EntryState::Queued
-            || holder_alive(&entry)
             || !pending
                 .iter()
                 .any(|found| !found.recorded && found.id == entry.id)
+            || entry.room.path(&path).ok().as_deref() != Some(room.path())
+            || entry.holder_alive(room.path())
         {
             continue;
         }
@@ -508,7 +516,7 @@ fn queue_and_run(
     let queue = Queue::open(room)?;
     let pid = process::id();
     let entry = Entry {
-        room: room.path().to_owned(),
+        room: EntryRoom::for_room(room)?,
         id: id.into(),
         pid,
         birth: jobs::process_birth(pid),
@@ -526,7 +534,7 @@ fn queue_and_run(
         path: path.clone(),
     };
     log.line(format!("queued as {}", file_name(&path)));
-    let Some(_turn) = wait_turn(&queue, &path, jobs, cancel)? else {
+    let Some(_turn) = wait_turn(&queue, room, &path, jobs, cancel)? else {
         let previous = previous_outcome(jobs, id, entry.state.as_str());
         let outcome = landed_outside::detect(
             room,
@@ -609,16 +617,18 @@ fn finish(
 /// holding the turn it recovers dead holders in front of it.
 fn wait_turn(
     queue: &Queue,
+    room: &Room,
     mine: &Path,
     jobs: &Jobs,
     cancel: &Cancel<'_>,
-) -> Result<Option<UnlockOnDrop>> {
+) -> Result<Option<Turn>> {
     let mut behind = None;
     loop {
         if cancel.requested() {
             return Ok(None);
         }
         if let Some(turn) = queue.try_turn()? {
+            queue.verify_room(room)?;
             loop {
                 let entries = queue.entries()?;
                 ensure!(
@@ -638,8 +648,21 @@ fn wait_turn(
                         queue.remove(head)?;
                         continue;
                     }
-                    Ok(Some(entry)) if holder_alive(&entry) => break,
-                    Ok(Some(entry)) => recover(queue, head, entry)?,
+                    Ok(Some(entry)) => {
+                        let location = match entry.room.path(head) {
+                            Ok(location) => location,
+                            Err(_) if jobs::same_process(entry.pid, entry.birth) => break,
+                            Err(_) => {
+                                // A vanished room with no live runner must not stall the FIFO.
+                                queue.remove(head)?;
+                                continue;
+                            }
+                        };
+                        if entry.holder_alive(&location) {
+                            break;
+                        }
+                        recover(queue, head, entry, &location)?;
+                    }
                 }
                 if cancel.requested() {
                     return Ok(None);
@@ -666,21 +689,18 @@ fn wait_turn(
     }
 }
 
-fn holder_alive(entry: &Entry) -> bool {
-    jobs::runner_alive(&entry.room.join("jobs"), &entry.id, entry.pid, entry.birth)
-}
-
 /// Finishes the head entry of a process that died (section (e) of the design). Called with the
 /// turn held. The entry is gone afterwards; the outcome is recorded on that job.
-fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
+fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Result<()> {
     let guard = EntryGuard {
         queue,
         path: path.to_owned(),
     };
     // Without its room there is nobody to report to.
-    let Ok(room) = Room::open(&entry.room) else {
+    let Ok(room) = Room::open(location) else {
         return Ok(());
     };
+    queue.verify_room(&room)?;
     if !valid_id(&entry.id) {
         return Ok(());
     }
@@ -795,6 +815,7 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
 
     // Run it again once, now owned by this process.
     let pid = process::id();
+    entry.room = EntryRoom::for_room(&room)?;
     entry.pid = pid;
     entry.birth = jobs::process_birth(pid);
     entry.recovered += 1;
@@ -1488,8 +1509,57 @@ impl EntryState {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum EntryRoom {
+    Id(RoomId),
+    Legacy(PathBuf),
+}
+
+impl EntryRoom {
+    fn for_room(room: &Room) -> Result<Self> {
+        let Some(id) = room.id()? else {
+            return Ok(Self::Legacy(room.path().to_owned()));
+        };
+        room_locator::locate(
+            &id,
+            room_locator::Candidates {
+                room: Some(room.path()),
+                workspace: Some(&room.workspace()),
+            },
+        )?;
+        Ok(Self::Id(id))
+    }
+
+    fn path(&self, entry: &Path) -> Result<PathBuf> {
+        let id = match self {
+            Self::Id(id) => id.clone(),
+            Self::Legacy(path) => {
+                // Older entries carry the original room digest in the filename. Prefer its
+                // reserved owner even if the path now belongs to another room.
+                let owner = entry
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.split('-').nth(1))
+                    .filter(|key| {
+                        key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .map(|key| registry::key_owner(&registry::directory()?, key))
+                    .transpose()?
+                    .flatten();
+                let Some(owner) = owner else {
+                    ensure!(path.is_absolute(), "invalid legacy merge queue room path");
+                    return Ok(path.clone());
+                };
+                RoomId::parse(&owner).context("invalid merge queue room owner")?
+            }
+        };
+        Ok(room_locator::locate(&id, room_locator::Candidates::default())?.room)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
-    room: PathBuf,
+    room: EntryRoom,
     id: String,
     pid: u32,
     birth: Option<u64>,
@@ -1511,6 +1581,12 @@ struct Entry {
     recovered: u32,
 }
 
+impl Entry {
+    fn holder_alive(&self, room: &Path) -> bool {
+        valid_id(&self.id) && jobs::runner_alive(&room.join("jobs"), &self.id, self.pid, self.birth)
+    }
+}
+
 fn read_entry(path: &Path) -> Result<Option<Entry>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
@@ -1529,9 +1605,19 @@ struct Queue {
     dir: PathBuf,
 }
 
+struct Turn {
+    lock: UnlockOnDrop,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = self.lock.0.set_len(0);
+    }
+}
+
 impl Queue {
     /// The queue of the room's workspace, next to the workspace lock (same state directory
-    /// and digest as `Workspace::lock`).
+    /// and key as `Workspace::lock`).
     fn open(room: &Room) -> Result<Self> {
         let directory = state::directory("workspaces")?;
         state::external(&directory, room)?;
@@ -1545,8 +1631,23 @@ impl Queue {
             .workspace()
             .canonicalize()
             .context("could not resolve workspace")?;
-        let dir = directory.join(format!("{}.queue", state::path_digest(&project)));
-        Ok(Self { dir })
+        let key = workspace::storage_key(room, &project)?;
+        Ok(Self::with_key(directory, &key))
+    }
+
+    fn with_key(directory: &Path, key: &str) -> Self {
+        Self {
+            dir: directory.join(format!("{key}.queue")),
+        }
+    }
+
+    fn verify_room(&self, room: &Room) -> Result<()> {
+        let directory = self.dir.parent().context("merge queue has no parent")?;
+        ensure!(
+            Self::at(room, directory)?.dir == self.dir,
+            "the workspace merge queue changed"
+        );
+        Ok(())
     }
 
     fn lock(&self) -> Result<UnlockOnDrop> {
@@ -1556,7 +1657,19 @@ impl Queue {
     }
 
     /// The turn to work on the head entry, if no other process holds it.
-    fn try_turn(&self) -> Result<Option<UnlockOnDrop>> {
+    fn try_turn(&self) -> Result<Option<Turn>> {
+        // Serialize publication with the rename probe so a busy turn identifies its owner.
+        let _lock = self.lock()?;
+        let Some(lock) = self.try_lock_turn()? else {
+            return Ok(None);
+        };
+        let turn = Turn { lock };
+        turn.lock.0.set_len(0)?;
+        write!(&turn.lock.0, "{}", process::id())?;
+        Ok(Some(turn))
+    }
+
+    fn try_lock_turn(&self) -> Result<Option<UnlockOnDrop>> {
         let file = open_lock(&self.dir.join("turn.lock"))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(UnlockOnDrop(file))),
@@ -1567,6 +1680,8 @@ impl Queue {
 
     fn append(&self, room: &Room, entry: &Entry) -> Result<PathBuf> {
         let _lock = self.lock()?;
+        self.verify_room(room)?;
+        let room_key = registry::storage_key(&registry::directory()?, room)?;
         let counter = self.dir.join("seq");
         let last: u64 = match fs::read_to_string(&counter) {
             Ok(text) => text
@@ -1580,11 +1695,9 @@ impl Queue {
             .checked_add(1)
             .context("merge queue counter overflow")?;
         atomic_write(&counter, seq.to_string().as_bytes())?;
-        let path = self.dir.join(format!(
-            "{seq:020}-{}-{}.json",
-            state::path_digest(room.path()),
-            entry.id
-        ));
+        let path = self
+            .dir
+            .join(format!("{seq:020}-{room_key}-{}.json", entry.id));
         write_entry(&path, entry)?;
         Ok(path)
     }
@@ -1619,6 +1732,79 @@ impl Queue {
     }
 }
 
+/// Fences appending and acquiring the turn for the duration of a managed move. The same
+/// directory and lock inodes will be used when the workspace is opened at its new path.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn guard_rename(base: &Path, key: &str) -> Result<(UnlockOnDrop, UnlockOnDrop)> {
+    let directory = base.join("workspaces");
+    fs::create_dir_all(&directory)?;
+    let queue = Queue::with_key(&directory.canonicalize()?, key);
+    fs::create_dir_all(&queue.dir)?;
+    ensure!(
+        queue.dir.canonicalize()? == queue.dir,
+        "invalid merge queue directory {}",
+        queue.dir.display()
+    );
+    let gate = open_lock(&queue.dir.join("queue.lock"))?;
+    gate.try_lock()
+        .context("the merge queue is updating its FIFO")?;
+    let gate = UnlockOnDrop(gate);
+    if let Some(turn) = queue.try_lock_turn()? {
+        return Ok((turn, gate));
+    }
+    let pid = fs::read_to_string(queue.dir.join("turn.lock"))?
+        .parse::<u32>()
+        .ok()
+        .or_else(|| {
+            // Older turn holders only recorded ownership on the active entry.
+            queue.entries().ok()?.iter().find_map(|path| {
+                let entry = read_entry(path).ok()??;
+                (entry.pid != 0 && entry.state != EntryState::Queued).then_some(entry.pid)
+            })
+        });
+    if let Some(pid) = pid {
+        bail!("rename deferred while merge queue process PID {pid} holds the landing turn");
+    }
+    bail!(
+        "rename deferred while the merge queue landing turn is held at {}",
+        queue.dir.display()
+    );
+}
+
+/// Upgrade path records while the FIFO is frozen, keeping their filenames and all other fields.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn prepare_rename<'a>(
+    base: &Path,
+    workspace_key: &str,
+    locations: impl Iterator<Item = &'a room_locator::RoomLocation>,
+) -> Result<Vec<room_locator::journal::FileEdit>> {
+    use room_locator::journal::FileEdit;
+
+    let locations: std::collections::BTreeMap<_, _> = locations
+        .map(|location| (location.recorded_room.as_path(), location))
+        .collect();
+    let directory = base.join("workspaces").canonicalize()?;
+    let queue = Queue::with_key(&directory, workspace_key);
+    let mut edits = Vec::new();
+    for path in queue.entries()? {
+        let before = FileEdit::read(&path)?;
+        let mut record: Value = serde_json::from_slice(&before)
+            .with_context(|| format!("reading merge queue entry {}", path.display()))?;
+        if let EntryRoom::Legacy(room) = serde_json::from_value(record["room"].clone())?
+            && let Some(location) = locations.get(room.as_path())
+        {
+            record["room"] = serde_json::to_value(&location.id)?;
+            edits.push(FileEdit::new(
+                location,
+                &path,
+                &before,
+                serde_json::to_vec_pretty(&record)?,
+            )?);
+        }
+    }
+    Ok(edits)
+}
+
 /// Removes the entry however processing ends (a crash leaves it for recovery).
 struct EntryGuard<'a> {
     queue: &'a Queue,
@@ -1632,12 +1818,14 @@ impl Drop for EntryGuard<'_> {
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    options.open(path)
 }
 
 fn project_head(room: &Room) -> Result<String> {
@@ -1799,7 +1987,7 @@ mod tests {
 
         fn dead_entry(&self, id: &str, state: EntryState, head: &str, recovered: u32) -> Entry {
             Entry {
-                room: self.room.path().to_owned(),
+                room: EntryRoom::Legacy(self.room.path().to_owned()),
                 id: id.into(),
                 // No such process: the holder is dead.
                 pid: u32::MAX - 1,
@@ -2444,7 +2632,7 @@ mod tests {
         let queue = fx.queue()?;
         let mut entry = fx.dead_entry("other", EntryState::Testing, &fx.base, 0);
         let other_room = Room::init_with_workspace(fx.dir.join("other-room"), Some(&fx.project))?;
-        entry.room = other_room.path().to_owned();
+        entry.room = EntryRoom::Legacy(other_room.path().to_owned());
         entry.pid = process::id();
         entry.birth = jobs::process_birth(entry.pid);
         let testing = queue.append(&other_room, &entry)?;
