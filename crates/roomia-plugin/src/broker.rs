@@ -393,7 +393,9 @@ impl Broker {
             Import::TimerSet { id, ms } => {
                 let interval = Duration::from_millis(ms.into());
                 if interval < MIN_TIMER_INTERVAL {
-                    return Err(HostError::Invalid("minimum timer interval is 1000 ms".into()));
+                    return Err(HostError::Invalid(
+                        "minimum timer interval is 1000 ms".into(),
+                    ));
                 }
                 if self.timers.contains_key(&id) {
                     return Err(HostError::Invalid(format!("timer {id} is already set")));

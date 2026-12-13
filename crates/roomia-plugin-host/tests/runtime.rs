@@ -98,7 +98,10 @@ fn abi_component(
     on_event: &str,
 ) -> String {
     COMPONENT
-        .replace("{imports}", &format!("{TYPES_IMPORT}{instances}{ABI_MODULE}{lowered}"))
+        .replace(
+            "{imports}",
+            &format!("{TYPES_IMPORT}{instances}{ABI_MODULE}{lowered}"),
+        )
         .replace("{core_imports}", core_imports)
         .replace("{instance_args}", r#"(with "common" (instance $imports))"#)
         .replace(
@@ -275,9 +278,8 @@ fn declared_timer_without_grant_is_linked_and_denied() {
 
 #[test]
 fn denied_storage_get_returns_the_error_and_the_plugin_keeps_running() {
-    let get = format!(
-        "(call $storage-get (i32.const 16) (i32.const 3) (i32.const 32)) {EXPECT_DENIED}"
-    );
+    let get =
+        format!("(call $storage-get (i32.const 16) (i32.const 3) (i32.const 32)) {EXPECT_DENIED}");
     let wat = abi_component(
         r#"
         (import "roomia:plugin/storage@0.1.0" (instance $storage
@@ -599,7 +601,11 @@ fn runtime_refuses_a_broker_reply_with_a_list_over_its_bound() {
     );
     // A protocol fault: the import traps instead of returning to the plugin.
     let keys = vec![String::new(); roomia_plugin_host::frames::MAX_KEYS + 1];
-    write_frame(&mut input, &Request::ImportResult(Ok(ImportValue::Keys(keys)))).unwrap();
+    write_frame(
+        &mut input,
+        &Request::ImportResult(Ok(ImportValue::Keys(keys))),
+    )
+    .unwrap();
     let Some(Response::Called(reply)) = read_frame(&mut output).unwrap() else {
         panic!("expected a call reply");
     };

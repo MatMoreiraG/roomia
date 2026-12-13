@@ -119,7 +119,10 @@ pub enum Import {
     SettingsKeys,
     /// Ask the broker to send `timer` events for this id every `ms` milliseconds.
     /// The broker keeps the timer table and applies its limits.
-    TimerSet { id: u32, ms: u32 },
+    TimerSet {
+        id: u32,
+        ms: u32,
+    },
     TimerClear(u32),
     NetFetch(NetRequest),
     StorageGet(#[serde(deserialize_with = "bounded::storage_key")] String),
@@ -548,9 +551,7 @@ mod bounded {
         strings::<D, MAX_SETTING_LIST_ITEMS>(d)
     }
 
-    fn strings<'de, D: Deserializer<'de>, const MAX: usize>(
-        d: D,
-    ) -> Result<Vec<String>, D::Error> {
+    fn strings<'de, D: Deserializer<'de>, const MAX: usize>(d: D) -> Result<Vec<String>, D::Error> {
         let list = List::<Str<MAX_STRING_BYTES>, MAX>::deserialize(d)?;
         Ok(list.0.into_iter().map(|item| item.0).collect())
     }
@@ -824,8 +825,7 @@ mod tests {
         round_trip(called(MAX_LOGS_PER_CALL));
         refused(&called(MAX_LOGS_PER_CALL + 1));
 
-        let keys =
-            |count| Request::ImportResult(Ok(ImportValue::Keys(vec![String::new(); count])));
+        let keys = |count| Request::ImportResult(Ok(ImportValue::Keys(vec![String::new(); count])));
         round_trip(keys(MAX_KEYS));
         refused(&keys(MAX_KEYS + 1));
 
