@@ -294,9 +294,9 @@ impl Grants {
             .module_sha256
             .as_deref()
             .context("plugin has no module SHA-256")?;
-        if !self.0.contains_key(&manifest.id) {
-            self.renew(manifest, at)?;
-        }
+        // An explicit grant renews the lease from `at`. Callers must reach this only from a
+        // person at a terminal or the app switch, never from a plugin call or a roomia call.
+        self.renew(manifest, at)?;
         self.0
             .get_mut(&manifest.id)
             .expect("lease exists")
@@ -653,11 +653,6 @@ megabytes_per_day = 2
         assert!(grants.is_granted(&manifest, "timer", expiry - TimeDelta::nanoseconds(1)));
         assert!(!grants.is_granted(&manifest, "timer", expiry));
         assert!(!grants.is_granted(&manifest, "net", expiry));
-        grants
-            .grant(&manifest, "net", By::Terminal, expiry)
-            .unwrap();
-        assert!(!grants.is_granted(&manifest, "net", expiry));
-
         grants.renew(&manifest, expiry).unwrap();
         let lease = grants.lease("hello").unwrap();
         assert_eq!(lease.last_check, expiry);
@@ -665,6 +660,34 @@ megabytes_per_day = 2
         assert_eq!(lease.expiry, expiry + TimeDelta::days(1));
         assert!(grants.is_granted(&manifest, "net", expiry));
         assert!(grants.is_granted(&manifest, "timer", expiry));
+    }
+
+    #[test]
+    fn explicit_grant_renews_an_expired_lease() {
+        let manifest = manifest();
+        let mut grants = Grants::default();
+        grants.grant(&manifest, "timer", By::App, time()).unwrap();
+        let late = time() + TimeDelta::days(5);
+        assert!(grants.lease_expired(&manifest, late));
+        assert!(!grants.is_granted(&manifest, "timer", late));
+        grants.grant(&manifest, "timer", By::App, late).unwrap();
+        let lease = grants.lease("hello").unwrap();
+        assert_eq!(lease.last_check, late);
+        assert_eq!(lease.expiry, late + TimeDelta::days(3));
+        assert!(grants.is_granted(&manifest, "timer", late));
+    }
+
+    #[test]
+    fn revoke_leaves_the_lease_unchanged() {
+        let manifest = manifest();
+        let mut grants = Grants::default();
+        grants.grant(&manifest, "timer", By::App, time()).unwrap();
+        let before = grants.lease("hello").cloned();
+        assert_eq!(grants.revoke("hello", Some("timer")), 1);
+        assert_eq!(grants.lease("hello").cloned(), before);
+        grants.grant(&manifest, "net", By::App, time()).unwrap();
+        assert_eq!(grants.revoke("hello", None), 1);
+        assert_eq!(grants.lease("hello").cloned(), before);
     }
 
     #[test]

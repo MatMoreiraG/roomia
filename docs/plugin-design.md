@@ -930,10 +930,11 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 8. Plugin secrets (`secrets`) are classed as common, because they are values the user typed for
    that plugin and can only leave through granted hosts. Recommended: keep them common, but show
    in the install dialog which secrets a plugin with `net` can send out.
-9. Grants carry a lease of about 3 days. Only install renews it (`install.rs` line 171), and a
-   reinstall of the same version is refused (`install.rs` lines 146 to 151). So a plugin loses its
-   grants 3 days after install and nothing can renew them. Recommended: renew the lease on an
-   explicit grant, or on a user click in the Plugins window. Never renew it silently.
+9. Resolved. Grants carry a lease of about 3 days, and a reinstall of the same version is
+   refused (`install.rs`), so install alone could not renew it. Now an explicit grant (`Grants::grant`,
+   used by `roomia plugin grant` and the app switch) renews the lease from the time of the grant, by
+   the plugin's `lease_days`. Revoke never extends it. Renewal never happens from a plugin call or
+   inside a roomia call, where changing grants is still refused.
 10. `build.target` allows `wasm32-wasip2` and section 9 lists a wildcard `wasi:*` allowlist, but the
     runtime refuses every `wasi:` import and links no `wasmtime-wasi`. Recommended: drop
     `wasm32-wasip2` and the wildcard list until WASI is implemented with explicit stubs and limits.

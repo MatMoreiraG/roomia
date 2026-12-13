@@ -95,8 +95,15 @@ pub fn execute(action: Action) -> Result<()> {
 }
 
 fn require_terminal() -> Result<()> {
+    require_person(
+        env::var_os("ROOMIA_ROLE").is_some(),
+        io::stdin().is_terminal(),
+    )
+}
+
+fn require_person(role_set: bool, terminal: bool) -> Result<()> {
     ensure!(
-        env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal(),
+        !role_set && terminal,
         "changing plugin grants needs a person at a terminal outside a Roomia call"
     );
     Ok(())
@@ -223,6 +230,14 @@ mod tests {
         },
         #[command(flatten)]
         Management(Action),
+    }
+
+    #[test]
+    fn grant_changes_are_refused_inside_a_roomia_call() {
+        assert!(require_person(false, true).is_ok());
+        assert!(require_person(true, true).is_err());
+        assert!(require_person(true, false).is_err());
+        assert!(require_person(false, false).is_err());
     }
 
     #[test]
