@@ -15,7 +15,7 @@ use roomia_core::{
 use serde_json::{Map, Value, json};
 use std::{
     env, fs,
-    io::{IsTerminal, Read, Write},
+    io::{BufRead, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -315,6 +315,32 @@ fn confirm(yes: bool) -> Result<()> {
     Ok(())
 }
 
+/// The notice before the stored-token mode is used. Only a plain yes, or `--yes`, goes on.
+fn token_notice(
+    yes: bool,
+    terminal: bool,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<()> {
+    writeln!(out, "{}", claude_code::account::TOKEN_NOTICE)?;
+    if yes {
+        return Ok(());
+    }
+    ensure!(terminal, "not a terminal: pass --yes to use a stored token");
+    write!(out, "Continue? [y/N] ")?;
+    out.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    ensure!(matches!(line.trim(), "y" | "Y" | "yes"), "cancelled");
+    Ok(())
+}
+
+fn ask_token_notice(yes: bool) -> Result<()> {
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    token_notice(yes, terminal, &mut stdin.lock(), &mut std::io::stderr())
+}
+
 fn login_command(account: &Account, dir: PathBuf) -> Command {
     let service = account.service.to_uppercase();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{service}"))
@@ -341,6 +367,14 @@ pub fn login(name: &str) -> Result<()> {
 }
 
 pub fn login_account(account: &Account) -> Result<()> {
+    if account.auth == "token" {
+        ask_token_notice(false)?;
+    }
+    sign_in(account)
+}
+
+/// [`login_account`] once the token notice, if it applies, was accepted.
+fn sign_in(account: &Account) -> Result<()> {
     let name = &account.name;
     let dir = resolve_config_dir(Path::new("."), &account.dir)?;
     if account.service != "opencode" {
@@ -383,7 +417,10 @@ pub fn login_manual(account: &Account, yes: bool) -> Result<()> {
         fs::create_dir_all(path.parent().expect("confirmation directory"))?;
         fs::write(path, identity)?;
     }
-    login_account(account)
+    if account.auth == "token" {
+        ask_token_notice(yes)?;
+    }
+    sign_in(account)
 }
 
 pub fn scope(name: &str) -> Result<()> {
@@ -438,6 +475,9 @@ pub fn add(
         auth != "token" || service == "claude",
         "subscription tokens exist only for claude; use login or key"
     );
+    if auth == "token" {
+        ask_token_notice(yes)?;
+    }
     confirm(yes)?;
     os::fs::create_private_dir(&dir)?;
     if service == "claude" {
@@ -454,7 +494,8 @@ pub fn add(
     }
     println!("created {name} ({service}) in {}", dir.display());
     if !skip_login {
-        login(&name)?;
+        let account = find(&name)?.with_context(|| format!("no account named {name}"))?;
+        sign_in(&account)?;
     }
     Ok(name)
 }
@@ -610,6 +651,21 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
                 assert_eq!(env::var_os("CLAUDE_CONFIG_DIR"), inherited);
             },
         );
+    }
+
+    #[test]
+    fn token_notice_needs_a_yes_or_the_flag() {
+        let ask = |yes, terminal, answer: &str| {
+            let mut out = Vec::new();
+            let result = token_notice(yes, terminal, &mut answer.as_bytes(), &mut out);
+            let notice = claude_code::account::TOKEN_NOTICE;
+            assert!(String::from_utf8(out).unwrap().starts_with(notice));
+            result.is_ok()
+        };
+        assert!(ask(false, true, "y\n") && ask(false, true, "yes\n"));
+        assert!(!ask(false, true, "n\n") && !ask(false, true, "\n"));
+        assert!(!ask(false, false, "y\n"));
+        assert!(ask(true, false, ""));
     }
 
     #[test]
