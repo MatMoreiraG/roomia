@@ -145,15 +145,15 @@ pub(super) struct Scene {
 }
 
 /// Coastline alpha when calm and when hovered, plus the faint hover tint.
-const LAND_COAST_ALPHA: f32 = 0.34;
-const LAND_HOVER_COAST_ALPHA: f32 = 0.9;
+const LAND_COAST_ALPHA: f32 = 0.46;
+const LAND_HOVER_COAST_ALPHA: f32 = 0.95;
 const LAND_HOVER_TINT: f32 = 0.10;
 /// The land fill at rest, barely there.
 const LAND_TINT: f32 = 0.045;
 /// The other lands' coast and dot alpha while one is hovered.
 const LAND_DIM: f32 = 0.4;
 /// The continent coastline width, pixels.
-const LAND_STROKE: f32 = 2.0;
+const LAND_STROKE: f32 = 4.0;
 /// Region name size per pixel of the square root of its area on screen, and its limits as
 /// multiples of the small text size.
 const REGION_LABEL_SCALE: f32 = 0.075;
@@ -1112,26 +1112,22 @@ pub(super) fn build_map_scene(
             continue;
         }
         let area = region.cells as f32 * (map.cell * zoom).powi(2);
-        let size = (REGION_LABEL_SCALE * area.sqrt())
-            .clamp(
-                s.text_small * REGION_LABEL_SIZES.0,
-                s.text_small * REGION_LABEL_SIZES.1,
-            )
-            .round();
-        let hovered = hover == Some(id);
+        let base_size = (REGION_LABEL_SCALE * area.sqrt()).clamp(
+            s.text_small * REGION_LABEL_SIZES.0,
+            s.text_small * REGION_LABEL_SIZES.1,
+        );
+        let size = (base_size * 1.25).round();
         let label = LabelDraw {
             text: region.name.clone().into(),
-            at: [at[0], at[1] - size * 0.65],
-            color: if hovered {
-                c.text
-            } else if hover.is_some() {
-                c.muted.fade(0.55)
+            at: [at[0], at[1] - size * LABEL_LINE_HEIGHT * 0.5],
+            color: if hover.is_some_and(|hovered| hovered != id) {
+                c.text.fade(0.75)
             } else {
-                c.text.fade(0.85)
+                c.text
             },
             size,
             bold: true,
-            backing: Some(base.alpha(0.75)),
+            backing: Some(base.alpha(0.85)),
         };
         if place_label(&mut placed, &label) {
             region_labels.push(label);
@@ -1164,7 +1160,7 @@ fn land_path(land: &LandDraw, origin: Point<Pixels>) -> Option<gpui::Path> {
     path.build().ok()
 }
 
-/// The hovered land's outline: its rings as thin straight links, one path.
+/// A land's outline as straight segments grouped into one path.
 fn land_outline(land: &LandDraw, color: Color) -> EdgeBatch {
     let mut edges = Vec::new();
     for ring in &land.contours {
