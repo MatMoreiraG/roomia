@@ -151,8 +151,9 @@ fn file_list(files: &BTreeSet<String>) -> Option<String> {
     }
     let extra = files.len().saturating_sub(NOTE_FILES);
     let mut list = files
-        .into_iter()
+        .iter()
         .take(NOTE_FILES)
+        .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ");
     if extra > 0 {
