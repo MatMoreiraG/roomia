@@ -1,17 +1,16 @@
-//! The Leader tab's dropdowns: which one is open, and the rows each one lists. At most one is
-//! open at a time.
+//! Shared dropdown state and the Leader tab's merge rows. At most one dropdown is open at a time.
 
 use super::merge::{Diff, MergeDiffs, MergeSummary, QueueState};
 use crate::theme::{Color, Theme};
 use roomia_core::models::display_name;
 
-/// A dropdown: one of the Leader tab's cards, the sidebar's Rooms menu (New room, Open room),
-/// or a setting's choices in the Settings view (by its key).
+/// A dropdown in the main window or a setting's choices (by its key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopCard {
     MergeQueue,
     SwitchLeader,
     Rooms,
+    VaultActions,
     Setting(SettingCard),
 }
 
@@ -157,6 +156,19 @@ mod tests {
         dropdown.toggle(TopCard::Rooms, true);
         assert_eq!(dropdown.open(), Some(TopCard::Rooms));
         dropdown.toggle(TopCard::Rooms, true);
+        assert_eq!(dropdown.open(), None);
+    }
+
+    #[test]
+    fn vault_actions_replaces_the_open_menu_and_can_be_dismissed() {
+        let mut dropdown = Dropdown::default();
+        dropdown.toggle(TopCard::Rooms, true);
+        dropdown.toggle(TopCard::VaultActions, true);
+        assert_eq!(dropdown.open(), Some(TopCard::VaultActions));
+        dropdown.toggle(TopCard::VaultActions, true);
+        assert_eq!(dropdown.open(), None);
+        dropdown.toggle(TopCard::VaultActions, true);
+        assert!(dropdown.close());
         assert_eq!(dropdown.open(), None);
     }
 
