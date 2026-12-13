@@ -1,0 +1,19 @@
+schema = 1
+id = "hello"
+name = "Hello"
+version = "0.1.0"
+kind = "plugin"
+description = "Greets the room."
+authors = ["Roomia contributors"]
+code_license = "GPL-3.0-only"
+api = "0.1"
+platforms = ["linux", "windows", "macos"]
+module = "hello.wasm"
+# Replace this with the built module's SHA-256 when packaging the example.
+module_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[permissions]
+common = ["settings", "timer"]
+
+[settings]
+greeting = "Hello, room!"

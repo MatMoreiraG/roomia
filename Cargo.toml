@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["spikes", "app"]
+exclude = ["spikes", "app", "fuzz"]
 resolver = "2"
 
 [workspace.package]
