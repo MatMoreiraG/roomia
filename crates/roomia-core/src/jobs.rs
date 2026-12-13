@@ -7969,7 +7969,9 @@ mod tests {
         let error = runner.save(&job).unwrap_err();
         assert!(error.is::<RoomMoved>(), "{error:#}");
         drop(held);
-        let error = runner.lock().unwrap_err();
+        let Err(error) = runner.lock() else {
+            bail!("the runner locked the jobs of a room that reuses its old path");
+        };
         assert!(error.is::<RoomMoved>(), "{error:#}");
         let error = runner_room.log_cost(fence_cost("race1", 7)).unwrap_err();
         assert!(error.is::<RoomMoved>(), "{error:#}");
@@ -7993,7 +7995,9 @@ mod tests {
         let marker = moved.join(crate::room_identity::MARKER);
         let saved = fs::read(&marker)?;
         fs::write(&marker, "1 123e4567-e89b-42d3-a456-426614174000\n")?;
-        let error = jobs.lock().unwrap_err();
+        let Err(error) = jobs.lock() else {
+            bail!("a room with another UUID at the same directory was locked");
+        };
         assert!(error.is::<RoomMoved>(), "{error:#}");
         fs::write(&marker, saved)?;
         jobs.save(&job)?;
