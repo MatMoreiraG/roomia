@@ -128,6 +128,7 @@ kind = "plugin"
 description = "Fixture for the Plugins window"
 code_license = "MIT"
 api = "0.1"
+platforms = ["linux", "windows", "macos"]
 module = "plugin.wasm"
 module_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
