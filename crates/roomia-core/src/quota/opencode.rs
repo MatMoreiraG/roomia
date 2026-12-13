@@ -20,6 +20,8 @@ use crate::{
 
 const CACHE: &str = "opencode-quota.json";
 const SAMPLES: usize = 5;
+/// Provider prefixes that exist in `opencode models` but whose models fail when launched.
+const UNUSABLE_PROVIDERS: &[&str] = &["github-copilot"];
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -761,6 +763,7 @@ pub fn opencode_providers(config: &Config, room: &Path, now: DateTime<Utc>) -> V
     let costs = read_costs(room);
     names
         .into_iter()
+        .filter(|name| !UNUSABLE_PROVIDERS.contains(&name.as_str()))
         .map(|name| {
             let mut status = provider_status(config, &catalog, &overrides, name, now);
             status.tokens = daily_tokens(&costs, config, agent, &status.name, now, |model| {
@@ -998,6 +1001,13 @@ mod tests {
         ]
         .map(str::to_owned);
         assert_eq!(model_prefixes(&models), ["groq", "google"]);
+    }
+
+    #[test]
+    fn unusable_providers_are_skipped() {
+        let models = ["github-copilot/auto", "groq/openai/gpt-oss-120b"]
+            .map(str::to_owned);
+        assert_eq!(model_prefixes(&models), ["groq"]);
     }
 
     #[test]
