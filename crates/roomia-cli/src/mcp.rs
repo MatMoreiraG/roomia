@@ -705,7 +705,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let agent = json!({"type": "string", "enum": names});
     names.insert(0, "auto".into());
     let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
-    let tier = json!({"type": "string", "enum": ["junior", "senior"]});
+    let tier = json!({"type": "string", "enum": Tier::ALL.map(Tier::as_str)});
     let role = json!({"type": "string", "enum": ["viewer", "contributor", "operator"], "description": "viewer reads and writes its own report; contributor also edits its own copy, without a shell; operator also builds and tests. Omit it for the agent's default. Above the agent's highest role (room_status max_role) the call waits up to 60 s for the user's approval in the Roomia app; a denial or no answer refuses it, so do not repeat it. A disabled role is refused outright."});
     let string = json!({"type": "string"});
     let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});

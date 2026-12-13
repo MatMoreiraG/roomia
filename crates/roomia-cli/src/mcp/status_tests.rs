@@ -71,9 +71,11 @@ fn compare_status(home: &Path) -> Result<()> {
         room.path().join("room.toml"),
         format!("workspace = {alias:?}\n[room]\nchairs = 4\n[profile]\nname = 'fixture'\n"),
     )?;
+    let routing = room.path().join("routing.toml");
+    let defaults = fs::read_to_string(&routing)?;
     fs::write(
-        room.path().join("routing.toml"),
-        "[codex]\n[review]\nadapter = 'codex'\n",
+        routing,
+        format!("{defaults}\n[review]\nadapter = 'codex'\n"),
     )?;
     fs::write(
         room.path().join("sessions.json"),

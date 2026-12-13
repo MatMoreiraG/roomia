@@ -277,7 +277,7 @@ enum Action {
         /// Task text to route.
         #[arg(allow_hyphen_values = true)]
         task: String,
-        /// Routing tier to require: junior or senior.
+        /// Require the light, medium, or heavy routing tier.
         #[arg(long)]
         tier: Option<Tier>,
         /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
@@ -629,7 +629,7 @@ enum PlanAction {
         /// Files or folders the tasks must not share.
         #[arg(required = true)]
         paths: Vec<String>,
-        /// Routing tier for the tasks: junior or senior.
+        /// Use the light, medium, or heavy routing tier for the tasks.
         #[arg(long)]
         tier: Option<Tier>,
         /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
