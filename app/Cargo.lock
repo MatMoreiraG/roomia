@@ -4217,6 +4217,7 @@ dependencies = [
  "gpui_platform",
  "libc",
  "roomia-core",
+ "roomia-platform",
  "roomia-term",
  "serde",
  "serde_json",

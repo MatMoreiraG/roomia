@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`fs`], [`lock`], [`shell`], [`pty`], [`desktop`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`pty`], [`desktop`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -329,12 +329,53 @@ pub mod process {
     }
 }
 
+/// Platform support for the app's crash reports.
+pub mod crash {
+    use std::{fs::File, io, path::Path};
+
+    use crate::imp;
+
+    /// Install the app signal handlers and an alternate stack for the calling thread.
+    /// Returns [`io::ErrorKind::Unsupported`] outside Linux.
+    pub fn install_signals(file: &Path, heartbeat: &Path) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::install_signals(file, heartbeat);
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (file, heartbeat);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "crash signal handlers are not supported on this platform",
+            ))
+        }
+    }
+
+    /// Page size for process memory accounting. Returns unsupported on Windows.
+    pub fn page_bytes() -> io::Result<u64> {
+        imp::page_bytes()
+    }
+
+    /// Run `copy` on a background thread with the stderr pipe and the original stderr.
+    /// Returns unsupported on Windows.
+    pub fn redirect_stderr(copy: impl FnOnce(File, File) + Send + 'static) -> io::Result<()> {
+        imp::redirect_stderr(copy)
+    }
+
+    /// Register a callback for process exit. Returns unsupported on Windows.
+    pub fn register_exit(callback: extern "C" fn()) -> io::Result<()> {
+        imp::register_exit(callback)
+    }
+}
+
 /// Permissions, attributes, safe opens, directory locks and atomic replace.
 pub mod fs {
     use std::{
         borrow::Cow,
         ffi::OsStr,
-        fs::{File, Metadata, OpenOptions},
+        fs::{File, Metadata, OpenOptions, Permissions},
         io,
         path::{Path, PathBuf},
     };
@@ -344,6 +385,11 @@ pub mod fs {
     /// Create `path` and its parents, private to the user (mode 0o700 on Unix).
     pub fn create_private_dir(path: &Path) -> io::Result<()> {
         imp::create_private_dir(path)
+    }
+
+    /// Permissions for a new private directory on Unix. Windows inherits the parent ACL.
+    pub fn private_dir_permissions() -> Option<Permissions> {
+        imp::private_dir_permissions()
     }
 
     /// Write `bytes` to `path`, private to the user (mode 0o600 on Unix, even over an older
