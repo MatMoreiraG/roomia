@@ -439,15 +439,28 @@ pub fn rooms_active_since(since: DateTime<Utc>) -> Vec<PathBuf> {
     rooms
 }
 
-/// List missing rooms and, when confirmed, remove only their registry entries.
-pub fn prune_missing(confirm: bool) -> Result<Vec<PathBuf>> {
+/// Registry entries whose recorded room folder is gone, sorted by recorded path.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Entries no discovery could place; removed when confirmed.
+    pub missing: Vec<PathBuf>,
+    /// Kept: the enrolled room was found at a new folder (recorded, current).
+    pub moved: Vec<(PathBuf, PathBuf)>,
+    /// Kept: a rename journal fences the room until it is recovered.
+    pub pending: Vec<PathBuf>,
+}
+
+/// List missing rooms and, when confirmed, remove only their registry entries. Each entry of an
+/// enrolled room goes through the same discovery as the rooms index first, so a moved room or
+/// one fenced by an interrupted rename keeps its entry.
+pub fn prune_missing(confirm: bool) -> Result<Pruned> {
     prune_missing_in(&directory()?, confirm)
 }
 
-fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Vec<PathBuf>> {
+fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Pruned> {
     let folder = match fs::File::open(dir) {
         Ok(folder) => folder,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Pruned::default()),
         Err(error) => return Err(error).with_context(|| format!("open {}", dir.display())),
     };
     let _guard = if confirm {
@@ -456,7 +469,8 @@ fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Vec<PathBuf>> {
     } else {
         None
     };
-    let mut missing = Vec::new();
+    let paths = RoomPaths::read_in(dir);
+    let mut pruned = Pruned::default();
     for file in fs::read_dir(dir)? {
         let file = file?;
         let path = file.path();
@@ -470,17 +484,41 @@ fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Vec<PathBuf>> {
             continue;
         }
         // Keep entries for inaccessible paths, symlinks and paths occupied by other files.
-        if fs::symlink_metadata(&entry.room)
+        if !fs::symlink_metadata(&entry.room)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
-            if confirm {
-                fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-            }
-            missing.push(entry.room);
+            continue;
         }
+        if let Some(id) = path
+            .file_stem()
+            .and_then(|key| key.to_str())
+            .and_then(|key| paths.by_entry.get(key))
+        {
+            match paths.locate(id) {
+                Ok(location) => {
+                    pruned.moved.push((entry.room, location.room));
+                    continue;
+                }
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                Err(_) if room_locator::check_pending(id).is_err() => {
+                    pruned.pending.push(entry.room);
+                    continue;
+                }
+                // Not found near its recorded folder: a deleted room, or a move to another
+                // parent that discovery cannot see. Only the activity entry goes; the identity
+                // binding stays.
+                Err(_) => {}
+            }
+        }
+        if confirm {
+            fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        }
+        pruned.missing.push(entry.room);
     }
-    missing.sort();
-    Ok(missing)
+    pruned.missing.sort();
+    pruned.moved.sort();
+    pruned.pending.sort();
+    Ok(pruned)
 }
 
 /// Adds a canonical room path to the user-wide registry, keeping an unchanged entry as-is.
@@ -1000,7 +1038,7 @@ mod tests {
     fn pruning_previews_and_removes_only_registry_entries_for_missing_paths() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = root.path().join("rooms");
-        assert!(prune_missing_in(&dir, true)?.is_empty());
+        assert_eq!(prune_missing_in(&dir, true)?, Pruned::default());
         assert!(!dir.exists());
         fs::create_dir(&dir)?;
         let present = room(root.path(), "present")?;
@@ -1019,11 +1057,11 @@ mod tests {
         let missing_entry = entry_path(&dir, &missing);
         let original = fs::read(&missing_entry)?;
         assert_eq!(
-            prune_missing_in(&dir, false)?,
+            prune_missing_in(&dir, false)?.missing,
             std::slice::from_ref(&missing)
         );
         assert_eq!(fs::read(&missing_entry)?, original);
-        assert_eq!(prune_missing_in(&dir, true)?, [missing]);
+        assert_eq!(prune_missing_in(&dir, true)?.missing, [missing]);
         assert!(!missing_entry.exists());
         assert!(entry_path(&dir, &present).is_file() && present.is_dir());
         assert!(entry_path(&dir, &link).is_file() && link.is_symlink());
