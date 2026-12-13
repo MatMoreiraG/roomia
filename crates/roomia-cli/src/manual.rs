@@ -82,8 +82,8 @@ fn agents_file(dir: &Path, file: &str) -> Option<File> {
     if !path.starts_with(&dir) {
         return None;
     }
-    let file = roomia_core::platform::os::fs::open_nofollow(&path, OpenOptions::new().read(true))
-        .ok()?;
+    let file =
+        roomia_core::platform::os::fs::open_nofollow(&path, OpenOptions::new().read(true)).ok()?;
     file.metadata().ok()?.is_file().then_some(file)
 }
 
