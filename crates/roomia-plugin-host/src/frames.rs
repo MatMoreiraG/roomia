@@ -46,6 +46,9 @@ pub enum Capability {
     Settings,
     Timer,
     Net,
+    Storage,
+    Secrets,
+    RoomStatus,
 }
 
 impl Capability {
@@ -54,6 +57,9 @@ impl Capability {
             Self::Settings => "settings",
             Self::Timer => "timer",
             Self::Net => "net",
+            Self::Storage => "storage",
+            Self::Secrets => "secrets",
+            Self::RoomStatus => "room-status",
         }
     }
 }
@@ -65,6 +71,14 @@ pub enum Import {
     TimerSetInterval,
     TimerClear,
     NetFetch,
+    StorageGet(String),
+    StorageSet(String, Vec<u8>),
+    StorageDelete(String),
+    StorageList(String),
+    SecretGet(String),
+    Room,
+    Jobs(u16),
+    Quotas,
 }
 
 impl Import {
@@ -73,6 +87,12 @@ impl Import {
             Self::SettingsGet(_) | Self::SettingsKeys => Capability::Settings,
             Self::TimerSetInterval | Self::TimerClear => Capability::Timer,
             Self::NetFetch => Capability::Net,
+            Self::StorageGet(_)
+            | Self::StorageSet(..)
+            | Self::StorageDelete(_)
+            | Self::StorageList(_) => Capability::Storage,
+            Self::SecretGet(_) => Capability::Secrets,
+            Self::Room | Self::Jobs(_) | Self::Quotas => Capability::RoomStatus,
         }
     }
 
@@ -83,6 +103,14 @@ impl Import {
             Self::TimerSetInterval => "timer.set-interval",
             Self::TimerClear => "timer.clear",
             Self::NetFetch => "net.fetch",
+            Self::StorageGet(_) => "storage.get",
+            Self::StorageSet(..) => "storage.set",
+            Self::StorageDelete(_) => "storage.delete",
+            Self::StorageList(_) => "storage.list",
+            Self::SecretGet(_) => "secrets.get",
+            Self::Room => "room-status.room",
+            Self::Jobs(_) => "room-status.jobs",
+            Self::Quotas => "room-status.quotas",
         }
     }
 }
@@ -92,6 +120,43 @@ pub enum ImportValue {
     Unit,
     Setting(Option<Value>),
     Keys(Vec<String>),
+    Bytes(Option<Vec<u8>>),
+    Secret(Secret),
+    Room(RoomInfo),
+    Jobs(Vec<Job>),
+    Quotas(Vec<Quota>),
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+pub struct Secret(pub String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Secret([redacted])")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomInfo {
+    pub name: String,
+    pub chairs_busy: u8,
+    pub chairs_total: u8,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub agent: String,
+    pub status: String,
+    pub started_ms: u64,
+    pub finished_ms: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quota {
+    pub account: String,
+    pub window: String,
+    pub used_percent: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,6 +246,8 @@ pub enum HostError {
     Trap(String),
     Load(String),
     Unavailable(Capability),
+    CapabilityLimit(String),
+    Failed(String),
 }
 
 impl fmt::Display for HostError {
@@ -203,6 +270,8 @@ impl fmt::Display for HostError {
             ),
             Self::Limit(limit) => write!(formatter, "{limit:?} limit exceeded"),
             Self::Invalid(message)
+            | Self::CapabilityLimit(message)
+            | Self::Failed(message)
             | Self::Guest(message)
             | Self::Trap(message)
             | Self::Load(message) => formatter.write_str(message),
@@ -258,4 +327,76 @@ pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Resu
 
 fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip<T: Serialize + DeserializeOwned + PartialEq + fmt::Debug>(value: T) {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &value).unwrap();
+        assert_eq!(read_frame(&mut bytes.as_slice()).unwrap(), Some(value));
+    }
+
+    #[test]
+    fn common_capability_imports_and_replies_round_trip() {
+        for (call, reply) in [
+            (
+                Import::StorageGet("data".into()),
+                ImportValue::Bytes(Some(vec![0, 255])),
+            ),
+            (
+                Import::StorageSet("data".into(), vec![0, 255]),
+                ImportValue::Unit,
+            ),
+            (Import::StorageDelete("data".into()), ImportValue::Unit),
+            (
+                Import::StorageList("prefix".into()),
+                ImportValue::Keys(vec!["prefix".into()]),
+            ),
+            (
+                Import::SecretGet("token".into()),
+                ImportValue::Secret(Secret("sample".into())),
+            ),
+            (
+                Import::Room,
+                ImportValue::Room(RoomInfo {
+                    name: "room".into(),
+                    chairs_busy: 1,
+                    chairs_total: 2,
+                }),
+            ),
+            (
+                Import::Jobs(5),
+                ImportValue::Jobs(vec![Job {
+                    id: "job".into(),
+                    agent: "agent".into(),
+                    status: "done".into(),
+                    started_ms: 2,
+                    finished_ms: Some(3),
+                }]),
+            ),
+            (
+                Import::Quotas,
+                ImportValue::Quotas(vec![Quota {
+                    account: "account".into(),
+                    window: "daily".into(),
+                    used_percent: 30,
+                }]),
+            ),
+        ] {
+            round_trip(Request::ImportResult(Err(HostError::Denied(
+                call.capability(),
+            ))));
+            round_trip(Response::Import(call));
+            round_trip(Request::ImportResult(Ok(reply)));
+        }
+        round_trip(Request::ImportResult(Err(HostError::CapabilityLimit(
+            "limit".into(),
+        ))));
+        round_trip(Request::ImportResult(Err(HostError::Failed(
+            "failed".into(),
+        ))));
+    }
 }

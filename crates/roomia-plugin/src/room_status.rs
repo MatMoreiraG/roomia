@@ -9,28 +9,7 @@ use roomia_core::{
     view::{JobView, Mode, Options, RoomView},
 };
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Room {
-    pub name: String,
-    pub chairs_busy: u8,
-    pub chairs_total: u8,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Job {
-    pub id: String,
-    pub agent: String,
-    pub status: String,
-    pub started_ms: u64,
-    pub finished_ms: Option<u64>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Quota {
-    pub account: String,
-    pub window: String,
-    pub used_percent: u8,
-}
+pub use roomia_plugin_host::frames::{Job, Quota, RoomInfo as Room};
 
 pub struct Snapshot {
     pub room: Room,

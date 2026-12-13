@@ -1,7 +1,6 @@
-//! Check, grant permissions to, and run local plugins.
+//! Manage and run Roomia plugins.
 
 use std::{
-    collections::BTreeMap,
     env,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -10,10 +9,11 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use clap::Subcommand;
-use roomia_core::quota::config_root;
+use roomia_core::room::Room;
 use roomia_plugin::{
-    broker,
+    broker, cli,
     grants::{self, By, Grants},
+    install::Paths,
     manifest::{FILE_NAME, Manifest},
 };
 
@@ -36,17 +36,20 @@ pub enum Action {
     },
     /// Run an installed plugin in roomia-plugin-host.
     Run { id: String },
+    #[command(flatten)]
+    Management(cli::Action),
 }
 
-pub fn run(action: Action) {
-    if let Err(error) = execute(action) {
+pub fn run(action: Action, room_path: &Path) {
+    if let Err(error) = execute(action, room_path) {
         eprintln!("{error:#}");
         std::process::exit(1);
     }
 }
 
-fn execute(action: Action) -> Result<()> {
+fn execute(action: Action, room_path: &Path) -> Result<()> {
     match action {
+        Action::Management(action) => cli::execute(action)?,
         Action::Check { dir } => {
             let path = dir.join(FILE_NAME);
             match Manifest::read(&path) {
@@ -64,7 +67,8 @@ fn execute(action: Action) -> Result<()> {
                 env::var_os("ROOMIA_ROLE").is_some(),
                 io::stdin().is_terminal(),
             )?;
-            let (dir, manifest) = broker::installed(&plugins_dir()?, &id)?;
+            let paths = Paths::user()?;
+            let (dir, manifest) = broker::installed(&paths.plugins, &id)?;
             ensure!(
                 grants::declared(&manifest, &permission),
                 "{id} does not declare an available {permission} permission"
@@ -72,7 +76,7 @@ fn execute(action: Action) -> Result<()> {
             broker::verified_component(&dir, &manifest)?;
             show_plugin(&manifest);
             if ask(&consent_question(&manifest, &permission))? {
-                let expired = Grants::update(&grants_path()?, |grants| {
+                let expired = Grants::update(&paths.grants(), |grants| {
                     let now = Utc::now();
                     grants.grant(&manifest, &permission, By::Terminal, now)?;
                     Ok(grants.lease_expired(&manifest, now))
@@ -91,22 +95,27 @@ fn execute(action: Action) -> Result<()> {
                 env::var_os("ROOMIA_ROLE").is_some(),
                 io::stdin().is_terminal(),
             )?;
-            let count = Grants::update(&grants_path()?, |grants| {
+            let count = Grants::update(&Paths::user()?.grants(), |grants| {
                 Ok(grants.revoke(&id, permission.as_deref()))
             })?;
             println!("Revoked {count} grant(s) for {id}.");
         }
         Action::Run { id } => {
-            let (dir, manifest) = broker::installed(&plugins_dir()?, &id)?;
+            let paths = Paths::user()?;
+            let (dir, manifest) = broker::installed(&paths.plugins, &id)?;
             let host = host_binary()?;
-            let path = grants_path()?;
             let log_dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;
             if env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {
                 broker::verified_component(&dir, &manifest)?;
-                run_consent(&manifest, &path)?;
+                run_consent(&manifest, &paths.grants())?;
             }
-            broker::run(&host, &dir, manifest, path, &log_dir, BTreeMap::new())?;
+            let room = if grants::declared(&manifest, "room-status") {
+                Room::open(room_path).ok()
+            } else {
+                None
+            };
+            broker::run_in_room(&host, &dir, manifest, &paths, &log_dir, room)?;
         }
     }
     Ok(())
@@ -118,22 +127,6 @@ fn require_terminal(role_set: bool, terminal: bool) -> Result<()> {
         "changing plugin grants needs a person at a terminal outside a Roomia call"
     );
     Ok(())
-}
-
-fn plugins_dir() -> Result<PathBuf> {
-    let data = env::var_os("XDG_DATA_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .context("could not locate the installed plugins directory")?;
-    Ok(data.join("roomia/plugins"))
-}
-
-fn grants_path() -> Result<PathBuf> {
-    Ok(config_root()
-        .context("could not locate the Roomia config directory")?
-        .join("plugins")
-        .join(grants::FILE_NAME))
 }
 
 fn host_binary() -> Result<PathBuf> {
@@ -292,5 +285,24 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["plugin", "revoke", "hello"]).is_err());
         assert!(Cli::try_parse_from(["plugin", "revoke", "hello", "timer", "--all"]).is_err());
+    }
+
+    #[test]
+    fn management_commands_parse_under_the_roomia_plugin_action() {
+        for arguments in [
+            &["install", "plugin.tar"][..],
+            &["list"],
+            &["remove", "hello"],
+            &["export", "hello"],
+            &["settings", "hello", "--print-defaults"],
+            &["secret", "set", "hello", "token"],
+        ] {
+            let cli = Cli::try_parse_from(["plugin"].into_iter().chain(arguments.iter().copied()))
+                .unwrap();
+            assert!(matches!(cli.action, Action::Management(_)));
+        }
+        assert!(
+            Cli::try_parse_from(["plugin", "secret", "set", "hello", "token", "value"]).is_err()
+        );
     }
 }

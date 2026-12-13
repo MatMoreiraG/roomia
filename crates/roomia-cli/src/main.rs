@@ -387,7 +387,7 @@ enum Action {
         #[command(subcommand)]
         action: Option<LanguagesAction>,
     },
-    /// Check a Roomia plugin.
+    /// Manage and run Roomia plugins.
     Plugin {
         #[command(subcommand)]
         action: plugin::Action,
@@ -1289,9 +1289,15 @@ fn main() -> Result<()> {
     let cli = parse_cli();
     let cwd = env::current_dir()?;
     let init = matches!(cli.command, Action::Init { .. });
-    let job_room = matches!(cli.command, Action::Note { .. })
-        .then(|| env::var_os("ROOMIA_JOB_ROOM").map(PathBuf::from))
-        .flatten();
+    let job_room = matches!(
+        cli.command,
+        Action::Note { .. }
+            | Action::Plugin {
+                action: plugin::Action::Run { .. },
+            }
+    )
+    .then(|| env::var_os("ROOMIA_JOB_ROOM").map(PathBuf::from))
+    .flatten();
     let located = if init && cli.room.is_some() {
         cli.room.clone().unwrap_or_default()
     } else if init {
@@ -2024,7 +2030,7 @@ fn run(
             };
             print!("{text}");
         }
-        Action::Plugin { action } => plugin::run(action),
+        Action::Plugin { action } => plugin::run(action, room_path),
         Action::Check { dir, base } => {
             let room = Room::open(room_path)?;
             let (text, code) = check_text(roomia_core::check::run_in(

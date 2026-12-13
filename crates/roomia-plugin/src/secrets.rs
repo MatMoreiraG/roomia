@@ -15,6 +15,11 @@ impl Secret {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(value: &str) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
 }
 
 impl std::fmt::Debug for Secret {

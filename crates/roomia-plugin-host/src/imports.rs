@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bindings::roomia::plugin::{host, settings, timer};
+use crate::bindings::roomia::plugin::{host, room_status, secrets, settings, storage, timer};
 use crate::frames::{
     API_VERSION, Activity, Capability, HostError, Import, ImportValue, Level, Limit, Load, Log,
     Value,
@@ -75,7 +75,7 @@ impl Host {
             Import::SettingsGet(key) => Ok(ImportValue::Setting(self.settings.get(&key).cloned())),
             Import::SettingsKeys => Ok(ImportValue::Keys(self.settings.keys().cloned().collect())),
             Import::TimerSetInterval | Import::TimerClear => Ok(ImportValue::Unit),
-            Import::NetFetch => Err(HostError::Unavailable(capability)),
+            _ => Err(HostError::Unavailable(capability)),
         })
     }
 }
@@ -156,6 +156,119 @@ impl settings::Host for Host {
         };
         Ok(keys)
     }
+}
+
+impl storage::Host for Host {
+    fn get(&mut self, key: String) -> wasmtime::Result<Option<Vec<u8>>> {
+        check_string(&key)?;
+        match self.import(Import::StorageGet(key))?? {
+            ImportValue::Bytes(bytes) => Ok(bytes),
+            _ => Err(unexpected_reply()),
+        }
+    }
+
+    fn set(&mut self, key: String, data: Vec<u8>) -> wasmtime::Result<Result<(), timer::Error>> {
+        check_string(&key)?;
+        // Keep oversized values off the broker pipe.
+        if data.len() > 1024 * 1024 {
+            return Ok(Err(timer::Error::Limit(
+                "storage value exceeds 1 MiB".into(),
+            )));
+        }
+        unit_result(self.import(Import::StorageSet(key, data))?)
+    }
+
+    fn delete(&mut self, key: String) -> wasmtime::Result<Result<(), timer::Error>> {
+        check_string(&key)?;
+        unit_result(self.import(Import::StorageDelete(key))?)
+    }
+
+    fn list(&mut self, prefix: String) -> wasmtime::Result<Vec<String>> {
+        check_string(&prefix)?;
+        match self.import(Import::StorageList(prefix))?? {
+            ImportValue::Keys(keys) => Ok(keys),
+            _ => Err(unexpected_reply()),
+        }
+    }
+}
+
+impl secrets::Host for Host {
+    fn get(&mut self, name: String) -> wasmtime::Result<Result<String, timer::Error>> {
+        check_string(&name)?;
+        match self.import(Import::SecretGet(name))? {
+            Ok(ImportValue::Secret(secret)) => Ok(Ok(secret.0)),
+            Err(error) => Ok(Err(capability_error(error)?)),
+            Ok(_) => Err(unexpected_reply()),
+        }
+    }
+}
+
+impl room_status::Host for Host {
+    fn room(&mut self) -> wasmtime::Result<room_status::RoomInfo> {
+        match self.import(Import::Room)?? {
+            ImportValue::Room(room) => Ok(room_status::RoomInfo {
+                name: room.name,
+                chairs_busy: room.chairs_busy,
+                chairs_total: room.chairs_total,
+            }),
+            _ => Err(unexpected_reply()),
+        }
+    }
+
+    fn jobs(&mut self, limit: u16) -> wasmtime::Result<Vec<room_status::Job>> {
+        match self.import(Import::Jobs(limit))?? {
+            ImportValue::Jobs(jobs) => Ok(jobs
+                .into_iter()
+                .map(|job| room_status::Job {
+                    id: job.id,
+                    agent: job.agent,
+                    status: job.status,
+                    started_ms: job.started_ms,
+                    finished_ms: job.finished_ms,
+                })
+                .collect()),
+            _ => Err(unexpected_reply()),
+        }
+    }
+
+    fn quotas(&mut self) -> wasmtime::Result<Vec<room_status::Quota>> {
+        match self.import(Import::Quotas)?? {
+            ImportValue::Quotas(quotas) => Ok(quotas
+                .into_iter()
+                .map(|quota| room_status::Quota {
+                    account: quota.account,
+                    window: quota.window,
+                    used_percent: quota.used_percent,
+                })
+                .collect()),
+            _ => Err(unexpected_reply()),
+        }
+    }
+}
+
+fn unexpected_reply() -> wasmtime::Error {
+    HostError::Invalid("unexpected reply from the broker".into()).into()
+}
+
+fn unit_result(
+    result: Result<ImportValue, HostError>,
+) -> wasmtime::Result<Result<(), timer::Error>> {
+    match result {
+        Ok(ImportValue::Unit) => Ok(Ok(())),
+        Err(error) => Ok(Err(capability_error(error)?)),
+        Ok(_) => Err(unexpected_reply()),
+    }
+}
+
+fn capability_error(error: HostError) -> wasmtime::Result<timer::Error> {
+    Ok(match error {
+        HostError::Denied(_) => timer::Error::Denied(error.to_string()),
+        HostError::Unavailable(_) => timer::Error::Unavailable(error.to_string()),
+        HostError::Invalid(message) => timer::Error::Invalid(message),
+        HostError::CapabilityLimit(message) => timer::Error::Limit(message),
+        HostError::Failed(message) => timer::Error::Failed(message),
+        error => return Err(error.into()),
+    })
 }
 
 impl timer::Host for Host {
