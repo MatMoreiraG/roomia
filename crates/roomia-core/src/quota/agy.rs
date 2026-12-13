@@ -865,12 +865,18 @@ fn parse_usage(bytes: &[u8]) -> Option<Vec<FamilyReading>> {
             if !(0.0..=100.0).contains(&remaining) {
                 return None;
             }
-            let resets_at = DateTime::parse_from_rfc3339(reset).ok()?.to_utc();
+            // An empty reset means the pool is unused and has no reset scheduled, like 1970.
+            let resets_at = if reset.is_empty() {
+                None
+            } else {
+                let at = DateTime::parse_from_rfc3339(reset).ok()?.to_utc();
+                (at.timestamp() > 0).then_some(at)
+            };
             Some(FamilyReading {
                 family: pool_family(pool)?,
                 kind: Some(kind),
                 remaining,
-                resets_at: (resets_at.timestamp() > 0).then_some(resets_at),
+                resets_at,
             })
         })
         .collect();
@@ -1611,6 +1617,21 @@ mod tests {
                 .filter(|reading| reading.family == "Gemini")
                 .all(|reading| reading.resets_at.is_some())
         );
+    }
+
+    #[test]
+    fn an_empty_usage_reset_keeps_the_pool_as_never_used() {
+        let text = b"Gemini Models\tWeekly Limit Remaining\t89%\t2026-12-20T03:04:08Z\n\
+Claude and GPT models\tWeekly Limit Remaining\t100%\t\n\
+Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n";
+        let readings = parse_usage(text).unwrap();
+        let claude: Vec<_> = readings
+            .iter()
+            .filter(|reading| reading.family == "Claude")
+            .collect();
+        assert_eq!(claude.len(), 2);
+        assert!(claude.iter().all(|reading| reading.resets_at.is_none()));
+        assert_eq!(readings.len(), 3);
     }
 
     #[test]
