@@ -17,7 +17,10 @@ use anyhow::{Context as _, anyhow, ensure};
 use roomia_core::{
     accounts::{self, account_dir},
     adapter::Config,
-    adapters::cursor,
+    adapters::{
+        cursor,
+        opencode::{self, ListedModel},
+    },
     call_policy::{OnMaxContext, RoomPolicy},
     instances,
     models::{self, Catalog, ModelChoice, ModelState, display_name, fit_effort},
@@ -43,6 +46,7 @@ use super::{
     hardware,
     line_input::LineInput,
     model_menu::{EffortMenu, EffortRow, selected_effort},
+    model_rows::ModelRows,
     plan_label,
 };
 use crate::{theme::Theme, watch::FileWatch};
@@ -860,7 +864,21 @@ pub struct MiscRow {
     pub effort: Option<EffortMenu>,
     /// The value Reset writes for an editable advanced row.
     pub default: Option<toml::Value>,
+    /// On OpenCode's Default models row: the rows editor, drawn in place of a control.
+    pub rows: Option<ModelRows>,
 }
+
+/// OpenCode's Default models row: the ordered list in place of the one model dropdown.
+const MODEL_ROWS: Row = Row {
+    key: "call_defaults.models",
+    label: "Default models",
+    kind: RowKind::Text,
+    restart: false,
+    help: "A call that names no model takes the first row whose provider is available. Calling another model needs model_reason and approval.",
+    advanced: false,
+    default: "unset",
+    unit: "",
+};
 
 struct ModelAccount {
     program: String,
@@ -882,6 +900,7 @@ impl MiscRow {
             account: None,
             effort: None,
             default: None,
+            rows: None,
         }
     }
 }
@@ -1129,6 +1148,8 @@ pub struct AccountModels {
     pub plan: Option<String>,
     pub models: Vec<ModelChoice>,
     catalog: Catalog,
+    /// OpenCode's enabled models, for its Default models rows.
+    listed: Vec<ListedModel>,
 }
 
 impl AccountModels {
@@ -1154,6 +1175,12 @@ fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
         config_dir: account.map(|account| account.dir.clone()),
         ..Config::default()
     };
+    // Only the `opencode` account has a model list; unit tests never run a CLI.
+    let listed = if name == "opencode" && !cfg!(test) {
+        opencode::listed_models(&config)
+    } else {
+        Vec::new()
+    };
     let catalog = if cfg!(test) {
         Catalog::default()
     } else {
@@ -1171,6 +1198,7 @@ fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
         plan,
         program: program.to_owned(),
         catalog,
+        listed,
     }
 }
 
@@ -1302,6 +1330,26 @@ fn read_routing_with(
                     // An advanced row is on the page once settings.json has its key.
                     let explicit = settings_file.as_ref().and_then(|file| file.explicit(&key));
                     let writable = settings_file.is_some();
+                    // OpenCode has one row per model, each with its own variant.
+                    if name == "opencode" {
+                        if sub != "model" {
+                            return None;
+                        }
+                        let saved = entry.map_or(&[][..], |entry| entry.rows());
+                        let editor = ModelRows::new(saved, account.listed.clone());
+                        return Some(MiscRow {
+                            note: editor.offline().then(|| {
+                                "The OpenCode catalog could not be read: the saved rows are shown as text.".to_owned()
+                            }),
+                            rows: Some(editor),
+                            ..MiscRow::plain(
+                                MODEL_ROWS,
+                                settings::OPENCODE_MODELS_KEY.to_owned(),
+                                saved.join(", "),
+                                writable,
+                            )
+                        });
+                    }
                     if sub == "model" {
                         return Some(MiscRow {
                             note: account.note(),
@@ -1483,6 +1531,18 @@ pub struct MiscAction {
 }
 
 impl MiscAction {
+    /// The save of OpenCode's Default models after a row edit.
+    pub fn rows(rows: &[String]) -> Self {
+        Self {
+            key: settings::OPENCODE_MODELS_KEY.to_owned(),
+            value: Some(toml::Value::Array(
+                rows.iter()
+                    .map(|row| toml::Value::String(row.clone()))
+                    .collect(),
+            )),
+        }
+    }
+
     pub fn from_text(tab: MiscTab, key: &str, row: Row, text: &str) -> anyhow::Result<Self> {
         let text = text.trim();
         let value = match (tab, row.key, text.is_empty()) {
@@ -1562,6 +1622,39 @@ impl MiscAction {
         })
     }
 
+    /// Saves OpenCode's rows in order as `call_defaults.opencode.models`. The old `model` and the
+    /// `effort` go: each row carries its variant, and a left `model` would come back once the
+    /// last row is removed.
+    fn save_model_rows(
+        &self,
+        file: Option<&settings::SettingsFile>,
+        keep_mine: bool,
+    ) -> anyhow::Result<()> {
+        let file = file.context("HOME or XDG_CONFIG_HOME is required to save settings.json")?;
+        let mut file = if keep_mine {
+            settings::SettingsFile::load(file.path())?
+        } else {
+            file.clone()
+        };
+        let rows: Vec<serde_json::Value> = self
+            .value
+            .as_ref()
+            .and_then(toml::Value::as_array)
+            .context("Default models must be a list.")?
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .map(|row| serde_json::Value::String(row.to_owned()))
+            .collect();
+        if rows.is_empty() {
+            file.unset(settings::OPENCODE_MODELS_KEY)?;
+        } else {
+            file.set(settings::OPENCODE_MODELS_KEY, rows.into())?;
+        }
+        file.unset("call_defaults.opencode.model")?;
+        file.unset("call_defaults.opencode.effort")?;
+        Ok(())
+    }
+
     /// Saves the edit. Clearing an advanced row writes its default and keeps the key, so the row
     /// does not disappear; where there is no default to write, clearing is refused.
     pub fn run(&self, page: &MiscEditable, keep_mine: bool) -> anyhow::Result<()> {
@@ -1615,6 +1708,9 @@ impl MiscAction {
                 room,
                 settings_file,
             } => {
+                if self.key == settings::OPENCODE_MODELS_KEY {
+                    return self.save_model_rows(settings_file.as_deref(), keep_mine);
+                }
                 if self.key.starts_with("call_defaults.") {
                     if let Some(menu) = page.row(&self.key).and_then(|row| row.effort.as_ref())
                         && menu.model.is_some()
@@ -1735,6 +1831,7 @@ mod tests {
     use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
 
     use super::*;
+    use crate::state::model_rows::RowEdit;
 
     #[test]
     fn misc_field_lists_cover_budget_windows_and_applicable_routing_options() {
@@ -1856,6 +1953,7 @@ mod tests {
 
     fn no_models(name: &str) -> AccountModels {
         AccountModels {
+            listed: Vec::new(),
             catalog: Catalog::default(),
             program: models::program_of(name).to_owned(),
             plan: None,
@@ -1871,6 +1969,7 @@ mod tests {
             .map(|plan| models::models_for(name, plan))
             .unwrap_or_default();
         AccountModels {
+            listed: Vec::new(),
             catalog: Catalog::default(),
             program: models::program_of(name).to_owned(),
             plan,
@@ -1908,10 +2007,9 @@ mod tests {
             entry,
             ModelEntry::Model(model) if model.id == "gemini-4-carbon"
         )));
-        // A free account locks nothing that is free.
-        let opencode = model_row(&page, "opencode");
-        assert!(!opencode.models.is_empty());
-        assert!(opencode.models.iter().all(|model| model.reason.is_none()));
+        // OpenCode has its rows in place of the one dropdown.
+        let opencode = page.row(settings::OPENCODE_MODELS_KEY).unwrap();
+        assert!(opencode.rows.as_ref().unwrap().rows().is_empty());
         // An account the table does not know keeps the text field.
         let mystery = model_row(&page, "mystery");
         assert!(mystery.models.is_empty());
@@ -2095,21 +2193,27 @@ mod tests {
             r#"{"call_defaults": {"opencode": {"model": "opencode/big-pickle", "effort": "low"}}}"#,
         )?;
         let page = read_routing_with(None, Some(&path), &[], &table_models)?;
-        assert!(page.row("call_defaults.opencode.model").is_some());
+        assert!(page.row("call_defaults.opencode.model").is_none());
         assert!(page.row("call_defaults.opencode.effort").is_none());
+        // The old single model is the first row of the list.
+        let rows = page.row(settings::OPENCODE_MODELS_KEY).unwrap();
+        let editor = rows.rows.as_ref().unwrap();
+        assert!(editor.offline());
+        assert_eq!(editor.rows(), ["opencode/big-pickle"]);
         Ok(())
     }
 
     #[test]
     fn opencode_variant_dropdown_saves_and_clears_the_model_suffix() -> anyhow::Result<()> {
+        // A second OpenCode account keeps the one model and its variant dropdown.
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("settings.json");
         std::fs::write(
             &path,
-            r#"{"call_defaults":{"opencode":{"model":"custom/reasoner"}}}"#,
+            r#"{"call_defaults":{"zen2":{"model":"custom/reasoner"}}}"#,
         )?;
         let read_models = |name: &str| {
-            if name != "opencode" {
+            if name != "zen2" {
                 return no_models(name);
             }
             let catalog: Catalog = serde_json::from_str(
@@ -2120,13 +2224,14 @@ mod tests {
             )
             .unwrap();
             AccountModels {
-                program: name.to_owned(),
+                listed: Vec::new(),
+                program: "opencode".to_owned(),
                 plan: None,
-                models: catalog.choices(name, ""),
+                models: catalog.choices("opencode", ""),
                 catalog,
             }
         };
-        let key = "call_defaults.opencode.effort";
+        let key = "call_defaults.zen2.effort";
         for (effort, model) in [("high", "custom/reasoner#high"), ("", "custom/reasoner")] {
             let page = read_routing_with(None, Some(&path), &[], &read_models)?;
             let row = page.row(key).expect("OpenCode effort dropdown");
@@ -2136,10 +2241,66 @@ mod tests {
                 [("no default", ""), ("low", "low"), ("high", "high")]
             );
             MiscAction::from_text(MiscTab::Routing, key, row.field, effort)?.run(&page, false)?;
-            let saved = call_default(&path, "opencode")?;
+            let saved = call_default(&path, "zen2")?;
             assert_eq!(saved.model.as_deref(), Some(model));
             assert_eq!(saved.effort, None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_rows_save_as_the_list_and_replace_the_single_model() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"call_defaults":{"opencode":{"model":"kenari/glm","effort":"low"},"codex":{"model":"gpt"}}}"#,
+        )?;
+        let read_models = |name: &str| {
+            let mut account = no_models(name);
+            if name == "opencode" {
+                account.listed = ["air", "glm"]
+                    .map(|model| ListedModel {
+                        provider: "kenari".into(),
+                        model: model.into(),
+                        variants: vec!["high".into()],
+                        free: false,
+                    })
+                    .into();
+            }
+            account
+        };
+        let key = settings::OPENCODE_MODELS_KEY;
+        let edit = |edit: RowEdit| -> anyhow::Result<settings::CallDefault> {
+            let page = read_routing_with(None, Some(&path), &[], &read_models)?;
+            let row = page.row(key).context("Default models row")?;
+            let rows = row.rows.as_ref().unwrap().apply(&edit);
+            MiscAction::rows(&rows.context("no change")?).run(&page, false)?;
+            let saved = settings::SettingsFile::load(&path)?;
+            let entry = saved.settings().call_defaults.get("opencode");
+            Ok(entry.cloned().unwrap_or_default())
+        };
+
+        let saved = edit(RowEdit::Add)?;
+        assert_eq!(saved.models, ["kenari/glm", "kenari/air"]);
+        assert_eq!((saved.model, saved.effort), (None, None));
+        let saved = edit(RowEdit::Up(1))?;
+        assert_eq!(saved.models, ["kenari/air", "kenari/glm"]);
+        let saved = edit(RowEdit::Variant(0, "high".into()))?;
+        assert_eq!(saved.models, ["kenari/air#high", "kenari/glm"]);
+
+        // Without the catalog the rows are kept as saved.
+        let offline = read_routing_with(None, Some(&path), &[], &no_models)?;
+        let row = offline.row(key).unwrap();
+        assert_eq!(row.value, "kenari/air#high, kenari/glm");
+        assert!(row.note.as_deref().unwrap().contains("could not be read"));
+
+        edit(RowEdit::Remove(0))?;
+        let saved = edit(RowEdit::Remove(0))?;
+        assert!(saved.rows().is_empty());
+        let file = settings::SettingsFile::load(&path)?;
+        let codex = &file.settings().call_defaults["codex"];
+        assert_eq!(codex.model.as_deref(), Some("gpt"));
         Ok(())
     }
 
@@ -2198,6 +2359,7 @@ mod tests {
             settings::CallDefault {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
+                models: Vec::new(),
             }
         );
 

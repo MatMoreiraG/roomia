@@ -5,7 +5,11 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     action_cost::QuotaForecast,
     adapter::{Config, Effort},
-    adapters::{cursor, devin::QuotaRefused, opencode::FreeLimit},
+    adapters::{
+        cursor,
+        devin::QuotaRefused,
+        opencode::{self, FreeLimit},
+    },
     call_approval,
     call_policy::{Continue, Mode, RoomPolicy, Runner},
     instances::{self, Instance},
@@ -376,6 +380,7 @@ impl Attempt {
             "account_dir": self.account_dir,
             "limit_only": self.limit_only,
             "model_warning": self.model_warning,
+            "model_row": self.config.model_row,
         })
     }
 
@@ -434,6 +439,7 @@ impl Attempt {
                     .transpose()?
                     .unwrap_or_default(),
                 from_saved: value["from_saved"].as_str().map(str::to_owned),
+                model_row: serde_json::from_value(value["model_row"].clone())?,
                 ..Config::default()
             },
         })
@@ -500,6 +506,52 @@ fn drop_default_effort(config: &mut Config, adapter: &str, requested: Option<&st
     if requested.is_none() && !Config::takes_effort(adapter, config.model.as_deref()) {
         config.effort = None;
     }
+}
+
+/// A call that names no model and goes to OpenCode takes the first row of the account's default
+/// models whose provider is available, and `config` records the row. Returns the default that a
+/// call naming a model is compared with: that same row. `None` for any other agent or no rows.
+pub fn choose_model_row(
+    config: &mut Config,
+    instance: &Instance,
+    requested: Option<&str>,
+    auto: bool,
+    call_defaults: &std::collections::BTreeMap<String, roomia_core::settings::CallDefault>,
+) -> Option<roomia_core::settings::CallDefault> {
+    if instance.adapter() != Agent::Opencode {
+        return None;
+    }
+    let default = [instance.account_name(), instance.name()]
+        .into_iter()
+        .filter_map(|name| call_defaults.get(name))
+        .find(|entry| !entry.rows().is_empty())?;
+    let row = opencode::preferred_row(config, default.rows(), Utc::now())?;
+    let model = default.rows()[row.row - 1].clone();
+    if requested.is_none() {
+        config.model = Some(model.clone());
+        // Auto routing has other agents to go to: it does not push a call past every row's
+        // limit, so no row is recorded as taken anyway.
+        config.model_row = (!(auto && row.all_unavailable)).then_some(row);
+    }
+    Some(roomia_core::settings::CallDefault {
+        model: Some(model),
+        effort: default.effort.clone(),
+        models: Vec::new(),
+    })
+}
+
+/// Whether the call goes ahead although its provider is limited: the preferred row, taken because
+/// no row is available.
+fn ignores_limit(config: &Config) -> bool {
+    config.model_row.is_some_and(|row| row.all_unavailable)
+}
+
+/// What the reply says about such a call.
+fn unavailable_rows_note(config: &Config) -> Option<String> {
+    let model = ignores_limit(config).then_some(config.model.as_deref()?)?;
+    Some(format!(
+        "OpenCode: no default model has an available provider; used the first one, {model}, anyway."
+    ))
 }
 
 pub fn config(
@@ -648,8 +700,16 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             (Err(error), None) => return Err(error),
         }
     }
-    let primary_quota = (checked || read_ahead(&agents[0]))
-        .then(|| agents[0].quota_in(room.path(), &settings, &budgets, quota_mode));
+    let requested_model = options.model.as_deref();
+    let primary_quota = (checked || read_ahead(&agents[0])).then(|| {
+        agents[0].quota_for_call(
+            room.path(),
+            &settings,
+            &budgets,
+            quota_mode,
+            requested_model,
+        )
+    });
     let quota_history = agents
         .iter()
         .any(measured)
@@ -674,6 +734,13 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             &call_defaults,
         );
         instance.configure(&mut config);
+        let preferred = choose_model_row(
+            &mut config,
+            instance,
+            options.model.as_deref(),
+            auto,
+            &call_defaults,
+        );
         drop_default_effort(
             &mut config,
             instance.adapter().name(),
@@ -682,7 +749,9 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         // Only `model_reason` satisfies the per-account `call_defaults` check; `reason` does not.
         let call_default_diff = match roomia_core::call_policy::check_call_default(
             instance.account_name(),
-            call_defaults.get(instance.account_name()),
+            preferred
+                .as_ref()
+                .or_else(|| call_defaults.get(instance.account_name())),
             options.model.as_deref(),
             options.effort.as_deref(),
             model_reason.as_deref(),
@@ -788,15 +857,25 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 None => return Err(error),
             }
         }
-        let fallback_quota = (index != 0 && read_ahead(instance))
-            .then(|| instance.quota_in(room.path(), &settings, &budgets, quota_mode));
+        let fallback_quota = (index != 0 && read_ahead(instance)).then(|| {
+            instance.quota_for_call(
+                room.path(),
+                &settings,
+                &budgets,
+                quota_mode,
+                requested_model,
+            )
+        });
         let quota = if index == 0 {
             primary_quota.as_ref()
         } else {
             fallback_quota.as_ref()
         };
         if let Some(quota) = quota {
-            let quota = quota.for_model(config.model.as_deref());
+            let mut quota = quota.for_model(config.model.as_deref());
+            if ignores_limit(&config) {
+                quota.lift_limit();
+            }
             let now = Utc::now();
             let forecast = quota_history
                 .as_ref()
@@ -907,11 +986,18 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         .is_some_and(|attempt| uses_worktree(&roles, &policy, &attempt.config));
     // The reading of the model the call will use, like the check above.
     let preflight_quota = primary_quota.as_ref().map(|quota| {
-        quota.for_model(
+        let mut quota = quota.for_model(
             attempts
                 .first()
                 .and_then(|attempt| attempt.config.model.as_deref()),
-        )
+        );
+        if attempts
+            .first()
+            .is_some_and(|attempt| ignores_limit(&attempt.config))
+        {
+            quota.lift_limit();
+        }
+        quota
     });
     let mut preflight = crate::preflight::checks(
         room,
@@ -996,6 +1082,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             attempts
                 .iter()
                 .filter_map(|attempt| attempt.estimate_warning(&roles)),
+        )
+        .chain(
+            attempts
+                .first()
+                .and_then(|attempt| unavailable_rows_note(&attempt.config)),
         )
         .chain(
             background
@@ -1602,9 +1693,18 @@ fn execute(
             quota.check_limits().and_then(|()| check_quota(&quota))
         } else if !auto {
             // A queued explicit job can wait while quota fills: recheck before it starts.
-            let quota = instance
-                .quota(room.path(), &settings, &Budgets::load(Some(room.path())))
+            let mut quota = instance
+                .quota_for_call(
+                    room.path(),
+                    &settings,
+                    &Budgets::load(Some(room.path())),
+                    roomia_core::view::Mode::Refresh,
+                    config.model.as_deref(),
+                )
                 .for_model(config.model.as_deref());
+            if ignores_limit(&config) {
+                quota.lift_limit();
+            }
             quota.check_limits().and_then(|()| {
                 if mcp {
                     check_quota(&quota)
@@ -2142,6 +2242,7 @@ reply_lines = 6
         let default = roomia_core::settings::CallDefault {
             model: Some("sonnet".into()),
             effort: None,
+            models: Vec::new(),
         };
         // Refusal without model_reason.
         let err = roomia_core::call_policy::check_call_default(
@@ -2220,6 +2321,7 @@ reply_lines = 6
         let only_effort = roomia_core::settings::CallDefault {
             model: None,
             effort: Some("high".into()),
+            models: Vec::new(),
         };
         assert!(
             roomia_core::call_policy::check_call_default(

@@ -507,7 +507,20 @@ impl Instance {
         budgets: &Budgets,
         mode: Mode,
     ) -> Quota {
-        self.quota_at(path, settings, budgets, mode, Utc::now())
+        self.quota_at(path, settings, budgets, mode, None, Utc::now())
+    }
+
+    /// [`Self::quota_in`] for a call on `model`. OpenCode's quota is its provider's, so a call
+    /// naming a model is not held by the default model's limit.
+    pub fn quota_for_call(
+        &self,
+        path: &Path,
+        settings: &Settings,
+        budgets: &Budgets,
+        mode: Mode,
+        model: Option<&str>,
+    ) -> Quota {
+        self.quota_at(path, settings, budgets, mode, model, Utc::now())
     }
 
     pub(crate) fn quota_at(
@@ -516,6 +529,7 @@ impl Instance {
         settings: &Settings,
         budgets: &Budgets,
         mode: Mode,
+        model: Option<&str>,
         now: DateTime<Utc>,
     ) -> Quota {
         let mut config = Config::default();
@@ -535,7 +549,9 @@ impl Instance {
             Agent::Cursor => quota::read_cursor(&config.home, now),
             Agent::Devin => quota::read_devin(&config.home, now),
             Agent::Local => crate::adapters::local::quota(),
-            Agent::Opencode => opencode::account_default_model(&config, self.name())
+            Agent::Opencode => model
+                .map(str::to_owned)
+                .or_else(|| opencode::account_default_model(&config, self.name()))
                 .and_then(|model| quota::ProviderStatus::quota_for_model(&config, &model, now))
                 .unwrap_or_else(|| match mode {
                     Mode::ReadOnly => quota::read_opencode_cached(&config, now),
@@ -929,7 +945,7 @@ pub(crate) fn quotas_at(
 ) -> Vec<AccountQuota> {
     let budgets = Budgets::load(Some(path));
     let mut groups = group_quotas(instances, |instance| {
-        instance.quota_at(path, settings, &budgets, mode, now)
+        instance.quota_at(path, settings, &budgets, mode, None, now)
     });
     for group in &mut groups {
         if group.adapter == Agent::Opencode

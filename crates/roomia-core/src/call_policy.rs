@@ -58,8 +58,7 @@ pub fn check_call_default(
         return Ok(None);
     };
     let model_diff = default
-        .model
-        .as_deref()
+        .first_model()
         .zip(model)
         .filter(|(want, got)| !want.eq_ignore_ascii_case(got));
     let effort_diff = default
@@ -885,6 +884,7 @@ mod tests {
         crate::settings::CallDefault {
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),
+            models: Vec::new(),
         }
     }
 

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    adapter::{Config, Effort, Usage},
+    adapter::{Config, Effort, ModelRow, Usage},
     adapters::{agy, claude, codex, cursor, devin, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     cost_summary::{self, Comparison},
@@ -243,6 +243,9 @@ pub(crate) struct Job {
     outside_plan_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_reason: Option<String>,
+    /// The row of the account's default model list this call took, naming no model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_row: Option<ModelRow>,
     /// The leader run (`ROOMIA_LEADER_RUN`) that started the job, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_session: Option<String>,
@@ -670,6 +673,7 @@ impl Job {
             plan_task: None,
             outside_plan_reason: None,
             model_reason: None,
+            model_row: config.model_row,
             parent_session: None,
             paths: Vec::new(),
             vault: None,
@@ -2625,6 +2629,7 @@ impl Jobs {
             plan_task: None,
             outside_plan_reason: None,
             model_reason: None,
+            model_row: None,
             parent_session: None,
             paths: Vec::new(),
             vault: None,
@@ -3456,6 +3461,7 @@ impl Jobs {
         job.role = config.role.clone().map(crate::roles::canonical_owned);
         job.model = model;
         job.effort = config.effort;
+        job.model_row = config.model_row;
         job.estimate = config.estimate;
         job.timeout_seconds = Some(config.timeout.as_secs_f64());
         job.hard_timeout_seconds = Some(config.hard_timeout.as_secs_f64());
@@ -4847,6 +4853,9 @@ impl Jobs {
         }
         if job.partial_work {
             view["partial_work"] = true.into();
+        }
+        if let Some(row) = job.model_row {
+            view["model_row"] = json!(row);
         }
         add_stop_facts(&mut view, job);
         Ok(view)

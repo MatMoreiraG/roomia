@@ -2731,9 +2731,19 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
                     .models(name)
                     .map(<[String]>::to_vec)
                     .unwrap_or_default(),
-                model: settings
-                    .default_model(name, &call_defaults)
-                    .map(str::to_owned),
+                // OpenCode's default is the first row of its list with an available provider.
+                model: (instance.adapter() == crate::instances::Agent::Opencode)
+                    .then(|| {
+                        let mut config = crate::adapter::Config::default();
+                        instance.configure(&mut config);
+                        crate::adapters::opencode::account_default_model(&config, name)
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        settings
+                            .default_model(name, &call_defaults)
+                            .map(str::to_owned)
+                    }),
                 heavy: tiers.contains(&route::Tier::Heavy),
                 weight,
                 quota_left: left.contains(name),

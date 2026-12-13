@@ -37,6 +37,7 @@ use crate::{
         hardware::{HardwareConfig, HardwareSource},
         line_input::{self, LineInput, Outcome},
         model_menu::{ModelEntry, ModelMenu, ModelPick},
+        model_rows::{ModelRows, RowEdit, parts},
         room_actions::text as room_text,
         settings::{SettingsSource, ms},
         settings_view::{
@@ -1164,6 +1165,9 @@ impl SettingsWindow {
                     .child(error.clone()),
             );
         }
+        if let Some(editor) = &row.rows {
+            return self.model_rows(index, text, editor, row.editable, cx);
+        }
         let control = if row.editable {
             let target = ControlKey::Misc(row.key.clone(), index);
             match (&row.effort, ModelMenu::new(&row.models, &row.value)) {
@@ -1202,6 +1206,237 @@ impl SettingsWindow {
                 }))
         });
         self.row_frame(index, text, reset, control)
+    }
+
+    /// OpenCode's Default models: the setting's text, one line per model, and Add row.
+    fn model_rows(
+        &self,
+        index: usize,
+        text: gpui::Div,
+        editor: &ModelRows,
+        editable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let lines: Vec<AnyElement> = (0..editor.rows().len())
+            .map(|line| self.model_line(line, editor, editable, cx))
+            .collect();
+        let add = (editable && !editor.offline()).then(|| {
+            div().flex().child(
+                button(&theme, "model-row-add", "Add row", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.edit_model_rows(RowEdit::Add, cx))),
+            )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .py(px(12.0))
+            .when(index > 0, |el| {
+                el.border_t_1().border_color(hsla(c.line_soft))
+            })
+            .child(text)
+            .when(lines.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child("no default"),
+                )
+            })
+            .children(lines)
+            .children(add)
+            .into_any_element()
+    }
+
+    /// One model: its dropdowns (plain text without a catalog), the free marker and the buttons.
+    fn model_line(
+        &self,
+        line: usize,
+        editor: &ModelRows,
+        editable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let saved = &editor.rows()[line];
+        let mut el = div().flex().items_center().gap(px(s.small)).child(
+            div()
+                .flex_none()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child(format!("{}.", line + 1)),
+        );
+        if editor.offline() || !editable {
+            el = el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font(self.fonts.mono.clone())
+                    .text_size(px(s.text_small))
+                    .child(saved.clone()),
+            );
+        } else {
+            let (provider, model, variant) = parts(saved);
+            let providers = editor
+                .providers(line)
+                .into_iter()
+                .map(|name| {
+                    let edit = RowEdit::Provider(line, name.to_owned());
+                    (name.to_owned(), edit, false)
+                })
+                .collect();
+            let models = editor
+                .models(line)
+                .into_iter()
+                .map(|(name, free)| {
+                    let edit = RowEdit::Model(line, name.to_owned());
+                    (name.to_owned(), edit, free)
+                })
+                .collect();
+            el = el
+                .child(div().flex_none().w(px(160.0)).child(self.line_menu(
+                    (line, 0),
+                    provider,
+                    providers,
+                    cx,
+                )))
+                .child(div().flex_1().min_w_0().child(self.line_menu(
+                    (line, 1),
+                    model,
+                    models,
+                    cx,
+                )));
+            let variants = editor.variants(line);
+            if !variants.is_empty() {
+                let variants = std::iter::once("")
+                    .chain(variants)
+                    .map(|name| {
+                        let label = if name.is_empty() { "default" } else { name };
+                        let edit = RowEdit::Variant(line, name.to_owned());
+                        (label.to_owned(), edit, false)
+                    })
+                    .collect();
+                let shown = if variant.is_empty() {
+                    "default"
+                } else {
+                    variant
+                };
+                el = el.child(div().flex_none().w(px(110.0)).child(self.line_menu(
+                    (line, 2),
+                    shown,
+                    variants,
+                    cx,
+                )));
+            }
+        }
+        if editor.free(line) {
+            el = el.child(
+                div()
+                    .flex_none()
+                    .px(px(s.tiny))
+                    .rounded(px(theme.radii.button))
+                    .border_1()
+                    .border_color(hsla(c.line))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child("free"),
+            );
+        }
+        if editable {
+            for (name, label, edit) in [
+                ("up", "↑", RowEdit::Up(line)),
+                ("down", "↓", RowEdit::Down(line)),
+                ("remove", "Remove", RowEdit::Remove(line)),
+            ] {
+                let id = ElementId::NamedInteger(
+                    SharedString::from(format!("model-row-{name}")),
+                    line as u64,
+                );
+                el = el.child(button(&theme, id, label, false).on_click(
+                    cx.listener(move |this, _, _, cx| this.edit_model_rows(edit.clone(), cx)),
+                ));
+            }
+        }
+        el.into_any_element()
+    }
+
+    /// One dropdown of a model line. Each option is its label, the edit it makes and whether it
+    /// is a free model.
+    fn line_menu(
+        &self,
+        (line, column): (usize, u8),
+        shown: &str,
+        options: Vec<(String, RowEdit, bool)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let card = TopCard::Setting(SettingCard::ModelRow(line, column));
+        let open = self.dropdown.open() == Some(card);
+        let id = SharedString::from(format!("model-line-{line}-{column}"));
+        let trigger =
+            self.menu_trigger(id.clone(), shown.to_owned().into(), false, open)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_dropdown(card, true, window, cx)
+                }));
+        let mut control = div().relative().child(trigger);
+        if open {
+            let menu =
+                self.menu_card(SharedString::from(format!("{id}-menu")))
+                    .children(options.into_iter().enumerate().map(
+                        |(index, (label, edit, free))| {
+                            let chosen = label == shown;
+                            div()
+                                .id(ElementId::NamedInteger(id.clone(), index as u64))
+                                .px(px(s.pad))
+                                .py(px(s.tiny))
+                                .flex()
+                                .gap(px(s.pad_small))
+                                .items_baseline()
+                                .text_size(px(s.text_label))
+                                .cursor_pointer()
+                                .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                .hover(|style| style.bg(hsla(c.hover)))
+                                .child(div().child(label))
+                                .when(free, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(s.text_small))
+                                            .text_color(hsla(c.faint))
+                                            .child("free"),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_dropdown(cx);
+                                    this.edit_model_rows(edit.clone(), cx);
+                                }))
+                        },
+                    ));
+            control = control.child(deferred(menu).with_priority(1));
+        }
+        control.into_any_element()
+    }
+
+    /// Makes one change to OpenCode's Default models and saves the list.
+    fn edit_model_rows(&mut self, edit: RowEdit, cx: &mut Context<Self>) {
+        let Some(Ok(MiscData::Editable(page))) = self.misc_read.as_ref().map(|read| &read.data)
+        else {
+            return;
+        };
+        let rows = page
+            .groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find_map(|row| row.rows.as_ref())
+            .and_then(|editor| editor.apply(&edit));
+        if let Some(rows) = rows {
+            self.run_misc_action(MiscAction::rows(&rows), false, cx);
+        }
     }
 
     fn run_misc_action(&mut self, action: MiscAction, keep_mine: bool, cx: &mut Context<Self>) {

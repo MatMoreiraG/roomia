@@ -199,6 +199,9 @@ impl Turn {
             "seconds": self.seconds,
         });
         result["account"] = config.account_name(agent).into();
+        if let Some(row) = config.model_row {
+            result["model_row"] = json!(row);
+        }
         if let (Some(result), Value::Object(metrics)) =
             (result.as_object_mut(), json!(self.metrics))
         {
@@ -337,6 +340,18 @@ pub struct Config {
     pub hidden_account_dirs: Vec<PathBuf>,
     /// The job whose saved work this call's checkout starts from (`from_saved`, C13).
     pub from_saved: Option<String>,
+    /// The row of the OpenCode model list this call took because it named no model.
+    pub model_row: Option<ModelRow>,
+}
+
+/// Which row of an account's default models a call that named no model uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelRow {
+    /// 1-based, in the order of the list.
+    pub row: usize,
+    pub rows: usize,
+    /// Every row's provider was unavailable, so the first one is called anyway.
+    pub all_unavailable: bool,
 }
 
 impl Default for Config {
@@ -367,6 +382,7 @@ impl Default for Config {
             config_dir: None,
             hidden_account_dirs: Vec::new(),
             from_saved: None,
+            model_row: None,
         }
     }
 }

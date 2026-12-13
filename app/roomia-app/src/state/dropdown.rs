@@ -19,6 +19,8 @@ pub enum TopCard {
 pub enum SettingCard {
     Fixed(&'static str),
     Row(usize),
+    /// A dropdown of one row of a model list: the row and its column.
+    ModelRow(usize, u8),
 }
 
 #[derive(Debug, Default)]

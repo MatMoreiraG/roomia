@@ -41,6 +41,7 @@ mod memory_index_tests;
 pub mod memory_read;
 pub mod merge;
 pub mod model_menu;
+pub mod model_rows;
 pub mod new_room;
 pub mod note_blocks;
 pub mod note_body;

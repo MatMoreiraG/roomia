@@ -7144,6 +7144,107 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
 }
 
 #[test]
+fn opencode_model_rows_skip_a_provider_without_balance() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
+    write_call_defaults(
+        home,
+        json!({"opencode": {"models": ["kenari/glm", "cheapllm/big#high"]}}),
+    )?;
+    let opencode = home.join("opencode");
+    fs::write(
+        &opencode,
+        r#"#!/bin/sh
+test "$1" = run || exit 1
+model=
+while test "$#" -gt 0; do
+    test "$1" = --model && model=$2
+    shift
+done
+printf '%s\n' "$model" >> "$HOME/opencode-called"
+case "$model" in
+    kenari/*) if test ! -e "$HOME/kenari-paid"; then
+        printf '%s\n' '{"type":"error","sessionID":"s","error":{"message":"insufficient balance"}}'
+        exit 1
+    fi ;;
+esac
+printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    let call = |id: u32| {
+        transcript(
+            &room,
+            home,
+            &[tool(
+                id,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files"}),
+            )],
+            false,
+        )
+    };
+
+    let failed = call(1)?;
+    assert_eq!(failed[0]["result"]["isError"], true);
+    assert!(
+        content(&failed[0]).contains("OpenCode provider kenari usage limit reached"),
+        "{}",
+        content(&failed[0])
+    );
+
+    // The provider is now unavailable: the second row is taken and recorded with the job.
+    let second = data(&call(2)?[0]);
+    let row = json!({"row": 2, "rows": 2, "all_unavailable": false});
+    assert_eq!(second["model"], "cheapllm/big#high", "{second}");
+    assert_eq!(second["model_row"], row, "{second}");
+    let status = transcript(
+        &room,
+        home,
+        &[tool(3, "job_status", json!({"id": second["id"]}))],
+        false,
+    )?;
+    assert_eq!(data(&status[0])["model_row"], row);
+
+    // Every row unavailable: the first one is called anyway and the reply says so.
+    write_call_defaults(home, json!({"opencode": {"models": ["kenari/glm"]}}))?;
+    fs::write(home.join("kenari-paid"), "")?;
+    // A model the call names wins over the list.
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
+    let output = cli(&room, home)
+        .args(OUTSIDE_CALL)
+        .args(["opencode", "Format files", "--model", "cheapllm/big"])
+        .args(["--model-reason", "Compare the two."])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    approver.join().unwrap()?;
+    let forced = data(&call(4)?[0]);
+    assert_eq!(forced["model"], "kenari/glm", "{forced}");
+    assert_eq!(forced["model_row"]["all_unavailable"], true, "{forced}");
+    assert!(
+        forced["warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("used the first one, kenari/glm, anyway")),
+        "{forced}"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("opencode-called"))?,
+        "kenari/glm\ncheapllm/big#high\ncheapllm/big\nkenari/glm\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn agy_quota_uses_supported_probe_and_routing_uses_the_cache() -> Result<()> {
     let dir = fixture_dir()?;
     let home = dir.path();

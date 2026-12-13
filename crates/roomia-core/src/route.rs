@@ -385,7 +385,7 @@ impl Settings {
     ) -> Option<&'a str> {
         call_defaults
             .get(agent)
-            .and_then(|entry| entry.model.as_deref())
+            .and_then(|entry| entry.first_model())
             .or_else(|| {
                 (self.adapter(agent) == Some("local"))
                     .then_some(crate::adapters::local::DEFAULT_MODEL)
@@ -1569,6 +1569,7 @@ effort = "max"
             crate::settings::CallDefault {
                 model: Some("opencode/deepseek-v4.1-flash-free".into()),
                 effort: None,
+                models: Vec::new(),
             },
         )]);
         let decision = route_with_defaults(
@@ -2061,6 +2062,7 @@ model = 'example/claude' # Legacy key, ignored
             crate::settings::CallDefault {
                 model: Some("gemini-4-carbon-high".into()),
                 effort: None,
+                models: Vec::new(),
             },
         )]);
         let decision = route_with_defaults(
@@ -2086,6 +2088,7 @@ model = 'example/claude' # Legacy key, ignored
             crate::settings::CallDefault {
                 model: Some("claude-opus-5-5-high".into()),
                 effort: None,
+                models: Vec::new(),
             },
         )]);
         let decision = route_with_defaults(

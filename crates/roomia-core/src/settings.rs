@@ -95,7 +95,10 @@ pub struct Settings {
 
 /// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
 /// rows.
-pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude2\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (approved automatically if unanswered, cancelled if denied); without `model_reason` it is refused. Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default.";
+pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude2\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (approved automatically if unanswered, cancelled if denied); without `model_reason` it is refused. Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"kenari/glm-5\", \"opencode/big-pickle\"]}}`: a call that names no model takes the first one whose provider is available.";
+
+/// The ordered model list of OpenCode, the only `call_defaults` value that is not text.
+pub const OPENCODE_MODELS_KEY: &str = "call_defaults.opencode.models";
 
 /// The default model and effort of one account. A field left out is not compared.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +107,37 @@ pub struct CallDefault {
     pub model: Option<String>,
     #[serde(deserialize_with = "optional_effort")]
     pub effort: Option<String>,
+    /// `call_defaults.opencode.models`: `provider/model[#variant]` rows, preferred first. Empty
+    /// for every other account.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
+impl CallDefault {
+    /// The default models, preferred first: `models`, or else `model` as a one-row list.
+    pub fn rows(&self) -> &[String] {
+        if self.models.is_empty() {
+            self.model.as_slice()
+        } else {
+            &self.models
+        }
+    }
+
+    pub fn first_model(&self) -> Option<&str> {
+        self.rows().first().map(String::as_str)
+    }
+}
+
+/// Whether `text` is a row of `call_defaults.opencode.models`: `provider/model`, where the model
+/// may hold more `/`, with an optional `#variant`.
+pub fn valid_model_row(text: &str) -> bool {
+    let (id, variant) = match text.split_once('#') {
+        Some((id, variant)) => (id, Some(variant)),
+        None => (text, None),
+    };
+    id.split_once('/').is_some_and(|(provider, model)| {
+        !provider.is_empty() && !model.is_empty() && crate::models::model_id(id)
+    }) && variant.is_none_or(crate::models::model_id)
 }
 
 fn optional_effort<'de, D: serde::Deserializer<'de>>(
@@ -900,14 +934,32 @@ fn float_field(key: &str) -> Option<&'static FloatField> {
 fn parse_call_default_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("call_defaults.")?;
     let (account, field) = rest.split_once('.')?;
-    (!account.trim().is_empty() && !account.contains('.') && matches!(field, "model" | "effort"))
+    (!account.trim().is_empty() && !account.contains('.') && is_call_default_field(account, field))
         .then_some((account, field))
 }
 
+fn is_call_default_field(account: &str, field: &str) -> bool {
+    matches!(field, "model" | "effort") || (field == "models" && account == "opencode")
+}
+
 fn valid_call_default(field: &str, value: &Value) -> bool {
+    if field == "models" {
+        return value.as_array().is_some_and(|rows| {
+            rows.iter()
+                .all(|row| row.as_str().is_some_and(valid_model_row))
+        });
+    }
     value
         .as_str()
         .is_some_and(|text| !text.trim().is_empty() || (field == "effort" && text.is_empty()))
+}
+
+fn call_default_problem(key: &str, field: &str) -> String {
+    if field == "models" {
+        format!("{key} must be a list of \"provider/model\" or \"provider/model#variant\" text")
+    } else {
+        format!("{key} must be text")
+    }
 }
 
 fn is_known_key(key: &str) -> bool {
@@ -1833,7 +1885,7 @@ impl SettingsFile {
             check_float_value(field, &value).map_err(SaveError::Invalid)?;
         } else if let Some((_, field)) = parse_call_default_key(key) {
             if !valid_call_default(field, &value) {
-                return Err(SaveError::Invalid(format!("{key} must be text")));
+                return Err(SaveError::Invalid(call_default_problem(key, field)));
             }
         } else if key == HIDDEN_ROOMS_KEY {
             check_hidden_rooms(&value).map_err(SaveError::Invalid)?;
@@ -2033,11 +2085,12 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
                 return Err(format!("call_defaults.{agent} must be an object"));
             };
             for (key, value) in entry {
-                if !matches!(key.as_str(), "model" | "effort") {
+                if !is_call_default_field(agent, key) {
                     return Err(format!("call_defaults.{agent}.{key} is not a setting"));
                 }
                 if !valid_call_default(key, value) {
-                    return Err(format!("call_defaults.{agent}.{key} must be text"));
+                    let full = format!("call_defaults.{agent}.{key}");
+                    return Err(call_default_problem(&full, key));
                 }
             }
         }
@@ -2380,6 +2433,76 @@ mod tests {
     }
 
     #[test]
+    fn opencode_takes_an_ordered_model_list_and_the_old_model_is_one_row() {
+        let (_dir, path) = file(
+            r#"{"call_defaults": {"opencode": {"models": ["kenari/glm-5", "openrouter/meta/llama:free#high"]}}}"#,
+        );
+        let mut loaded = SettingsFile::load(&path).unwrap();
+        let entry = &loaded.settings().call_defaults["opencode"];
+        assert_eq!(
+            entry.rows(),
+            ["kenari/glm-5", "openrouter/meta/llama:free#high"]
+        );
+        assert_eq!(entry.first_model(), Some("kenari/glm-5"));
+
+        loaded
+            .set(OPENCODE_MODELS_KEY, json!(["b/y", "a/x#low"]))
+            .unwrap();
+        assert_eq!(
+            loaded.settings().call_defaults["opencode"].models,
+            ["b/y", "a/x#low"]
+        );
+        for bad in [
+            json!("a/x"),
+            json!([1]),
+            json!(["no-provider"]),
+            json!(["a/"]),
+            json!(["a/x#"]),
+            json!(["a/x y"]),
+        ] {
+            assert!(
+                loaded.set(OPENCODE_MODELS_KEY, bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            loaded
+                .set("call_defaults.codex.models", json!(["a/x"]))
+                .is_err()
+        );
+        assert!(
+            loaded
+                .set("call_defaults.opencode.model", json!(["a/x"]))
+                .is_err()
+        );
+        loaded.unset(OPENCODE_MODELS_KEY).unwrap();
+        assert!(loaded.settings().call_defaults.is_empty());
+
+        let (_dir, path) = file(r#"{"call_defaults": {"opencode": {"model": "a/x"}}}"#);
+        let loaded = SettingsFile::load(&path).unwrap();
+        assert_eq!(loaded.settings().call_defaults["opencode"].rows(), ["a/x"]);
+
+        for (text, message) in [
+            (
+                r#"{"call_defaults": {"opencode": {"models": "a/x"}}}"#,
+                "call_defaults.opencode.models must be a list",
+            ),
+            (
+                r#"{"call_defaults": {"codex": {"models": ["a/x"]}}}"#,
+                "call_defaults.codex.models is not a setting",
+            ),
+            (
+                r#"{"call_defaults": {"opencode": {"model": ["a/x"]}}}"#,
+                "call_defaults.opencode.model must be text",
+            ),
+        ] {
+            let (_dir, path) = file(text);
+            let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
     fn call_defaults_load_per_account_with_one_or_both_fields() {
         let (_dir, path) = file(
             r#"{"call_defaults": {"claude2": {"model": "sonnet"}, "codex": {"model": "gpt", "effort": "high"}}}"#,
@@ -2409,6 +2532,7 @@ mod tests {
             CallDefault {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
+                models: Vec::new(),
             }
         );
         assert!(file.set("call_defaults.claude2.model", json!("")).is_err());

@@ -15,15 +15,16 @@ use serde_json::{Map, Value};
 
 use crate::{
     adapter::{
-        self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, Turn, Usage, command,
-        json_lines, spawn_checked, tokens, turn,
+        self, Adapter, CallMetrics, Config, MeasuredUsage, ModelRow, ProcessLimits, Turn, Usage,
+        command, json_lines, spawn_checked, tokens, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
     quota::{
-        ProviderState, ProviderStatus, Quota, opencode_limited, read_opencode,
+        ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
         record_opencode_limit, record_provider_outcome,
     },
     room::Room,
+    settings::CallDefault,
 };
 
 #[path = "../quota/opencode_class.rs"]
@@ -73,6 +74,7 @@ pub(super) fn call(
 ) -> Result<Turn> {
     let mut provider_model = None;
     let mut provider_limit = None;
+    let mut no_balance = false;
     let mut handled = None;
     let result = adapter::call(
         agent,
@@ -102,7 +104,10 @@ pub(super) fn call(
                     }
                     None => opencode_limited(config, now)?.map(Some),
                 };
-                if let Some(until) = blocked {
+                // The preferred row is called anyway when no row is available.
+                if let Some(until) = blocked
+                    && !config.model_row.is_some_and(|row| row.all_unavailable)
+                {
                     return Err(FreeLimit::new(provider, until, true).into());
                 }
             }
@@ -148,6 +153,7 @@ pub(super) fn call(
                         if provider.is_some() && event["type"] == "error" {
                             let error = event["error"].to_string();
                             if free_limit(&event).is_some() || ProviderStatus::limit_error(&error) {
+                                no_balance |= out_of_balance(&error);
                                 provider_limit.get_or_insert_with(|| {
                                     let now = Utc::now();
                                     free_limit(&event)
@@ -192,6 +198,7 @@ pub(super) fn call(
             {
                 let text = format!("{error:#}");
                 if provider.is_some() && ProviderStatus::limit_error(&text) {
+                    no_balance = out_of_balance(&text);
                     let until = ProviderStatus::limit_return_time(&text, Utc::now());
                     provider_limit = Some(until);
                     return Err(FreeLimit::new(provider, until, before_work).into());
@@ -216,6 +223,7 @@ pub(super) fn call(
             config.instance.as_deref().unwrap_or(agent),
             provider_model.as_deref(),
             provider_limit,
+            no_balance,
             handled,
             Utc::now(),
         );
@@ -464,9 +472,74 @@ pub(crate) fn account_default_model(config: &Config, name: &str) -> Option<Strin
     let settings = fs::read(opencode_class::config_dir(&config.home).join("settings.json")).ok()?;
     let settings: Value = serde_json::from_slice(&settings).ok()?;
     let defaults = settings.get("call_defaults")?;
-    [config.account.as_deref().unwrap_or(name), name]
+    let rows = [config.account.as_deref().unwrap_or(name), name]
         .into_iter()
-        .find_map(|id| defaults.get(id)?.get("model")?.as_str().map(str::to_owned))
+        .find_map(|id| {
+            let entry = CallDefault::deserialize(defaults.get(id)?).ok()?;
+            (!entry.rows().is_empty()).then(|| entry.rows().to_vec())
+        })?;
+    let row = preferred_row(config, &rows, Utc::now())?;
+    Some(rows[row.row - 1].clone())
+}
+
+/// The row of `models` (preferred first) a call that names no model takes: the first whose
+/// provider is available, else the first one, marked `all_unavailable`. Zen models have no
+/// provider record; they are unavailable during the free usage limit. `None` for no rows.
+pub fn preferred_row(config: &Config, models: &[String], now: DateTime<Utc>) -> Option<ModelRow> {
+    first_available(models, |model| {
+        match ProviderStatus::for_model(config, model, now) {
+            Some(state) => state == ProviderState::Available,
+            None => matches!(opencode_limited(config, now), Ok(None)),
+        }
+    })
+}
+
+fn first_available(models: &[String], available: impl Fn(&str) -> bool) -> Option<ModelRow> {
+    if models.is_empty() {
+        return None;
+    }
+    let found = models.iter().position(|model| available(model));
+    Some(ModelRow {
+        row: found.map_or(1, |index| index + 1),
+        rows: models.len(),
+        all_unavailable: found.is_none(),
+    })
+}
+
+/// One enabled model of `/api/model`, for the Settings rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedModel {
+    pub provider: String,
+    /// The model id inside its provider; it may hold `/`.
+    pub model: String,
+    pub variants: Vec<String>,
+    /// Zero input and output price.
+    pub free: bool,
+}
+
+/// The enabled models of this account with their variants and prices, from the cached catalog
+/// (refreshed when stale). Empty when it cannot be read. Runs `opencode`: not for the UI thread.
+pub fn listed_models(config: &Config) -> Vec<ListedModel> {
+    let Some(models) = refresh_catalog(config) else {
+        return Vec::new();
+    };
+    listed(&models, &picker_catalog(config, false).unwrap_or_default())
+}
+
+fn listed(models: &Models, picker: &Catalog) -> Vec<ListedModel> {
+    models
+        .models
+        .iter()
+        .filter_map(|id| {
+            let (provider, model) = id.split_once('/')?;
+            Some(ListedModel {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                variants: picker.reported_efforts(id).unwrap_or_default().to_vec(),
+                free: models.has_catalog_costs && models.zero_cost.contains(id),
+            })
+        })
+        .collect()
 }
 
 /// The `provider/model` ids `opencode models` prints (it reads its own catalog and makes no model
@@ -629,18 +702,21 @@ fn parse_api_models(text: &str) -> Option<Catalog> {
     let response: Response = serde_json::from_str(text).ok()?;
     let mut entries = Vec::new();
     for entry in response.data {
-        let variants = entry.variants.unwrap_or_default();
-        if !model_id(&entry.provider_id)
-            || !model_id(&entry.model_id)
-            || variants.iter().any(|variant| !model_id(&variant.id))
-        {
-            return None;
+        // One odd id among hundreds drops that model or variant, not the whole catalog.
+        if !model_id(&entry.provider_id) || !model_id(&entry.model_id) {
+            continue;
         }
         let id = format!("{}/{}", entry.provider_id, entry.model_id);
         if entries.iter().any(|entry: &CatalogModel| entry.id == id) {
             continue;
         }
-        let efforts: Vec<String> = variants.into_iter().map(|variant| variant.id).collect();
+        let efforts: Vec<String> = entry
+            .variants
+            .unwrap_or_default()
+            .into_iter()
+            .map(|variant| variant.id)
+            .filter(|variant| model_id(variant))
+            .collect();
         let variants = efforts
             .iter()
             .map(|effort| (effort.clone(), format!("{id}#{effort}")))
@@ -995,6 +1071,56 @@ mod tests {
         );
         assert!(choices[1].variants.is_empty());
         assert!(parse_api_models(r#"{"data": []}"#).is_none());
+    }
+
+    #[test]
+    fn the_first_row_with_an_available_provider_is_taken() {
+        let models = ["kenari/glm", "cheapllm/big#high", "opencode/big-pickle"].map(str::to_owned);
+        let pick = |down: &[&str]| {
+            first_available(&models, |model| {
+                !down.iter().any(|name| model.starts_with(name))
+            })
+            .map(|row| (row.row, row.rows, row.all_unavailable))
+        };
+        assert_eq!(pick(&[]), Some((1, 3, false)));
+        assert_eq!(pick(&["kenari"]), Some((2, 3, false)));
+        assert_eq!(pick(&["kenari", "cheapllm"]), Some((3, 3, false)));
+        assert_eq!(
+            pick(&["kenari", "cheapllm", "opencode"]),
+            Some((1, 3, true))
+        );
+        assert_eq!(first_available(&[], |_| true), None);
+    }
+
+    #[test]
+    fn listed_models_carry_variants_and_zero_cost_and_skip_odd_ids() {
+        let api = parse_api(
+            r#"{"data": [
+          {"providerID": "paid", "modelID": "vendor/big", "enabled": true,
+           "variants": [{"id": "low"}, {"id": "bad id"}], "cost": [{"input": 1, "output": 1}]},
+          {"providerID": "paid", "modelID": "odd id", "enabled": true, "cost": []},
+          {"providerID": "free", "modelID": "small", "enabled": true,
+           "cost": [{"input": 0, "output": 0}]},
+          {"providerID": "free", "modelID": "off", "enabled": false, "cost": []}
+        ]}"#,
+        )
+        .unwrap();
+        let mut models = Models::default();
+        models.set_costs(api.costs.unwrap(), Utc::now());
+        let listed = listed(&models, &api.picker.unwrap());
+        let row = |provider: &str, model: &str, variants: &[&str], free| ListedModel {
+            provider: provider.into(),
+            model: model.into(),
+            variants: variants.iter().map(|&variant| variant.into()).collect(),
+            free,
+        };
+        assert_eq!(
+            listed,
+            [
+                row("paid", "vendor/big", &["low"], false),
+                row("free", "small", &[], true),
+            ]
+        );
     }
 
     #[test]

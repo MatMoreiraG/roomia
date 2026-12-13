@@ -109,8 +109,11 @@ impl Config {
         // An account's `call_defaults.<account>.model` is its default; `[statusline.default_models]` wins.
         if let Some(call_defaults) = call_defaults {
             for (account, entry) in call_defaults {
-                if let Some(model) = entry.model {
-                    config.default_models.entry(account).or_insert(model);
+                if let Some(model) = entry.first_model() {
+                    config
+                        .default_models
+                        .entry(account)
+                        .or_insert_with(|| model.to_owned());
                 }
             }
         }

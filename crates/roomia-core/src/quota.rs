@@ -31,7 +31,9 @@ pub use opencode::{
     FreeAllowance, ProviderState, ProviderStatus, free_allowance, learn_opencode_providers,
     model_provider, opencode_providers, read_opencode, read_opencode_cached, return_time,
 };
-pub(crate) use opencode::{opencode_limited, record_opencode_limit, record_provider_outcome};
+pub(crate) use opencode::{
+    opencode_limited, out_of_balance, record_opencode_limit, record_provider_outcome,
+};
 
 pub(crate) use cursor::record_cursor_limit;
 pub use cursor::{read_cursor, refresh_cursor, refresh_cursor_forced};
@@ -166,6 +168,17 @@ impl Quota {
     /// Checks the configured caps against the readings now, without a forecast.
     pub fn check_limits(&self) -> Result<()> {
         self.check_caps(Default::default(), Utc::now())
+    }
+
+    /// Reads a limited window as unknown, for a call that goes ahead despite the limit: the
+    /// preferred OpenCode model when every row of the list is unavailable.
+    pub fn lift_limit(&mut self) {
+        for window in &mut self.windows {
+            if window.used == Reading::Limited {
+                window.used = Reading::Unknown;
+                window.resets_at = None;
+            }
+        }
     }
 
     /// Refuse before dispatch when a provider says a window is exhausted, so the work can go to

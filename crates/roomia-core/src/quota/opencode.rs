@@ -459,10 +459,13 @@ fn provider_state(cache: &ProviderCache, now: DateTime<Utc>) -> ProviderState {
 
 impl ProviderStatus {
     pub(crate) fn limit_error(text: &str) -> bool {
-        limit_like(text)
+        limit_like(text) || out_of_balance(text)
     }
 
     pub(crate) fn limit_return_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if out_of_balance(text) {
+            return next_day(now.with_timezone(&Local));
+        }
         return_time(text, now.with_timezone(&Local))
     }
 
@@ -508,6 +511,20 @@ impl ProviderStatus {
     }
 }
 
+/// A provider account with no credit left. It counts as a limit until the next day.
+pub(crate) fn out_of_balance(text: &str) -> bool {
+    text.to_lowercase().contains("insufficient balance")
+}
+
+/// The next midnight in `now`'s time zone.
+fn next_day<Tz: chrono::TimeZone>(now: DateTime<Tz>) -> Option<DateTime<Utc>> {
+    let midnight = (now.date_naive() + chrono::Days::new(1)).and_time(chrono::NaiveTime::MIN);
+    now.timezone()
+        .from_local_datetime(&midnight)
+        .earliest()
+        .map(|time| time.to_utc())
+}
+
 /// Whether an error text reads like a provider limit: HTTP 429, a rate limit, a quota, or a
 /// request to come back later.
 pub(crate) fn limit_like(text: &str) -> bool {
@@ -535,13 +552,16 @@ pub(crate) fn limit_like(text: &str) -> bool {
 
 /// Records how a call on `model` ended for its provider: a limit-like failure marks it
 /// unavailable until the time the error names (or for an hour), a success clears it. Zen models
-/// and other failures change nothing.
+/// and other failures change nothing. A limit that says nothing about the daily capacity (no
+/// balance left) takes no capacity sample.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_provider_outcome(
     config: &Config,
     room: &Path,
     agent: &str,
     model: Option<&str>,
     limit: Option<Option<DateTime<Utc>>>,
+    no_balance: bool,
     handled: Option<u64>,
     now: DateTime<Utc>,
 ) -> Result<()> {
@@ -556,7 +576,8 @@ pub(crate) fn record_provider_outcome(
     std::fs::create_dir_all(&folder)?;
     if let Some(until) = limit {
         let costs = read_costs(room);
-        let tokens = daily_tokens(&costs, config, agent, provider, now, |_| true);
+        let tokens =
+            (!no_balance).then(|| daily_tokens(&costs, config, agent, provider, now, |_| true));
         record_limit_sample(&path, now, until, tokens)?;
         update_provider_note(config, room, provider)?;
     } else if let Some(tokens) = handled {
@@ -572,7 +593,7 @@ fn record_limit_sample(
     path: &Path,
     now: DateTime<Utc>,
     until: Option<DateTime<Utc>>,
-    tokens: u64,
+    tokens: Option<u64>,
 ) -> Result<()> {
     edit_json(path, |cache: &mut ProviderCache| {
         if cache.cleared_at.is_none_or(|at| at <= now)
@@ -581,7 +602,9 @@ fn record_limit_sample(
             cache.limited_at = Some(now);
             cache.until = Some(until.unwrap_or(now + PROVIDER_DEFAULT_WAIT));
         }
-        cache.samples.push(CapacitySample { at: now, tokens });
+        cache
+            .samples
+            .extend(tokens.map(|tokens| CapacitySample { at: now, tokens }));
         cache.samples.sort_by_key(|sample| sample.at);
         let excess = cache.samples.len().saturating_sub(CAPACITY_SAMPLES);
         cache.samples.drain(..excess);
@@ -1117,16 +1140,37 @@ mod tests {
     }
 
     #[test]
+    fn a_balance_error_makes_the_provider_unavailable_until_the_next_day() -> Result<()> {
+        let now = at("2026-12-13T10:00:00Z");
+        let error = r#"{"message":"Insufficient balance"}"#;
+        assert!(ProviderStatus::limit_error(error));
+        let until = ProviderStatus::limit_return_time(error, now).unwrap();
+        let local = until.with_timezone(&Local);
+        assert_eq!(local.time(), chrono::NaiveTime::MIN);
+        assert_eq!(local.date_naive(), day(now) + chrono::Days::new(1));
+
+        let dir = tempfile::tempdir()?;
+        let path = provider_path(dir.path(), "kenari");
+        record_limit_sample(&path, now, Some(until), None)?;
+        let cache = read_provider(&path);
+        assert_eq!(provider_state(&cache, now), ProviderState::Until(until));
+        assert_eq!(provider_state(&cache, until), ProviderState::Available);
+        // No balance says nothing about the daily capacity.
+        assert!(cache.samples.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn provider_state_and_capacity_follow_failures_and_successes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = provider_path(dir.path(), "fakeprov");
         let now = at("2026-12-12T10:00:00Z");
-        record_limit_sample(&path, now, Some(now + TimeDelta::minutes(5)), 20)?;
+        record_limit_sample(&path, now, Some(now + TimeDelta::minutes(5)), Some(20))?;
         assert_eq!(
             provider_state(&read_provider(&path), now),
             ProviderState::Until(now + TimeDelta::minutes(5))
         );
-        record_limit_sample(&path, now + TimeDelta::seconds(1), None, 100)?;
+        record_limit_sample(&path, now + TimeDelta::seconds(1), None, Some(100))?;
         assert_eq!(
             provider_state(&read_provider(&path), now),
             ProviderState::Until(now + TimeDelta::seconds(1) + PROVIDER_DEFAULT_WAIT)

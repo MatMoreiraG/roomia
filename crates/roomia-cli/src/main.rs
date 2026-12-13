@@ -2554,6 +2554,13 @@ fn run(
                             &call_defaults,
                         );
                         instance.configure(&mut config);
+                        calls::choose_model_row(
+                            &mut config,
+                            &instance,
+                            None,
+                            agent == "auto",
+                            &call_defaults,
+                        );
                         instance.bind_login(&mut config)?;
                         let adapter = instance.adapter().adapter(config);
                         let result = adapter.call(&room, prompt);
