@@ -34,9 +34,13 @@ impl Approval {
 }
 
 pub(super) fn path(room: &Room) -> Result<PathBuf> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    room.verify_directory()?;
     let dir = state::directory("approved")?;
     state::external(&dir, room)?;
     let key = registry::storage_key(&registry::directory()?, room)?;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    room.verify_directory()?;
     Ok(dir.join(format!("{key}.jsonl")))
 }
 

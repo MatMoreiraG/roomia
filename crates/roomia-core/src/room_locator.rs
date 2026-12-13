@@ -22,6 +22,71 @@ use crate::{
     room_identity::{Binding, DirectoryId, RoomId, read_marker},
 };
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use crate::state;
+
+/// Resolve the lease namespace independently of the room using it. Current and legacy
+/// rooms must agree on the key, including when the original path has been reused.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn workspace_key(base: &Path, root: &Path, directory: &DirectoryId) -> Result<String> {
+    journal::check_workspace_pending(base, root)?;
+    let key = workspace_key_unfenced(base, root, directory)?;
+    journal::check_workspace_key_pending(base, &key)?;
+    journal::check_workspace_pending(base, root)?;
+    Ok(key)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn workspace_key_unfenced(base: &Path, root: &Path, directory: &DirectoryId) -> Result<String> {
+    let slots: WorkspaceSlots = state::read_json(&workspace_slots_path(base))?;
+    let legacy = state::path_digest(root);
+    let Some(slot) = slots.get(root) else {
+        return Ok(legacy);
+    };
+    if let Some(owner) = &slot.active
+        && &owner.directory == directory
+    {
+        anyhow::ensure!(
+            owner.key.len() == 64 && owner.key.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "invalid workspace storage key for {}",
+            root.display()
+        );
+        return Ok(owner.key.clone());
+    }
+    if slot.retired {
+        return Ok(state::digest(&serde_json::to_vec(&(
+            "replacement workspace",
+            legacy,
+            directory,
+        ))?));
+    }
+    Ok(legacy)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type WorkspaceSlots = std::collections::BTreeMap<PathBuf, WorkspaceSlot>;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceSlot {
+    retired: bool,
+    active: Option<WorkspaceOwner>,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceOwner {
+    directory: DirectoryId,
+    key: String,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn workspace_slots_path(base: &Path) -> PathBuf {
+    base.join("workspaces/bindings.json")
+}
+
 /// Maximum number of immediate children inspected per search parent, including non-directories.
 pub const MAX_SIBLINGS: usize = 256;
 
@@ -153,6 +218,14 @@ pub(crate) fn locate_in(
         Some(path) => path,
         None => discover_workspace(&binding, &room)?,
     };
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        journal::check_pending(dir, id)?;
+        anyhow::ensure!(
+            Binding::read(dir, id)?.as_ref() == Some(&binding),
+            "room {id} binding changed during discovery"
+        );
+    }
     Ok(RoomLocation {
         id: binding.id,
         recorded_room: binding.room,
@@ -285,7 +358,10 @@ fn workspace_at(path: &Path, binding: &Binding, follow_alias: bool) -> Result<Op
         .and_then(|(path, directory)| (directory == binding.workspace_directory).then_some(path)))
 }
 
-fn directory_at(path: &Path, follow_alias: bool) -> Result<Option<(PathBuf, DirectoryId)>> {
+pub(crate) fn directory_at(
+    path: &Path,
+    follow_alias: bool,
+) -> Result<Option<(PathBuf, DirectoryId)>> {
     let Some(canonical) = canonical_path(path)? else {
         return Ok(None);
     };

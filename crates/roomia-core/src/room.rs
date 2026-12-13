@@ -61,6 +61,10 @@ pub struct Room {
     path: PathBuf,
     workspace: PathBuf,
     isolated: bool,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    directory: crate::room_identity::DirectoryId,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    workspace_directory: Option<crate::room_identity::DirectoryId>,
 }
 
 impl Room {
@@ -199,6 +203,8 @@ impl Room {
             .canonicalize()
             .context("could not open room")?;
         anyhow::ensure!(path.is_dir(), "room path is not a directory");
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let directory = crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&path)?)?;
         anyhow::ensure!(Self::is_initialized(&path), "room is not initialized");
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if let Ok(Some(id)) = crate::room_identity::read_marker(&path) {
@@ -212,11 +218,23 @@ impl Room {
         let workspace = workspace
             .map(|ws| resolve_workspace(&path, &ws))
             .unwrap_or_else(|| path.clone());
-        Ok(Self {
+        let room = Self {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            directory,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            workspace_directory: workspace_directory(&workspace),
             path,
             workspace,
             isolated: false,
-        })
+        };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        anyhow::ensure!(
+            crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&room.path)?)?
+                == room.directory,
+            "room directory changed while opening {}",
+            room.path.display()
+        );
+        Ok(room)
     }
 
     /// Open a verified room for reading, following its workspace if the on-disk setting still
@@ -229,6 +247,10 @@ impl Room {
         );
         if room.workspace == location.recorded_workspace {
             room.workspace.clone_from(&location.workspace);
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                room.workspace_directory = workspace_directory(&room.workspace);
+            }
         }
         Ok(room)
     }
@@ -270,6 +292,36 @@ impl Room {
         crate::room_identity::read_marker(self.path())
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn verify_directory(&self) -> Result<()> {
+        anyhow::ensure!(
+            crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&self.path)?)?
+                == self.directory,
+            "room directory changed at {}",
+            self.path.display()
+        );
+        if let Some(id) = self.id()? {
+            crate::room_locator::check_pending(&id)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn verify_workspace(
+        &self,
+        canonical: &Path,
+    ) -> Result<crate::room_identity::DirectoryId> {
+        let current = crate::room_identity::DirectoryId::of(&fs::symlink_metadata(canonical)?)?;
+        anyhow::ensure!(
+            self.workspace_directory
+                .as_ref()
+                .is_none_or(|directory| directory == &current),
+            "workspace directory changed at {}",
+            canonical.display()
+        );
+        Ok(current)
+    }
+
     /// Records this room's identity and freezes its current storage keys. Verifies ownership
     /// against the registry if the marker already exists.
     pub fn enroll(&self) -> Result<RoomId> {
@@ -286,6 +338,10 @@ impl Room {
             path: self.path.clone(),
             workspace: workspace.into(),
             isolated: true,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            directory: self.directory.clone(),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            workspace_directory: workspace_directory(workspace),
         }
     }
 
@@ -457,6 +513,11 @@ pub fn workspace_base(room: &Path) -> PathBuf {
     } else {
         room.to_path_buf()
     }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn workspace_directory(path: &Path) -> Option<crate::room_identity::DirectoryId> {
+    crate::room_identity::DirectoryId::of(&fs::metadata(path).ok()?).ok()
 }
 
 /// Resolves a `workspace.path` value (relative or absolute) for `room`.

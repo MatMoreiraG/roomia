@@ -211,7 +211,11 @@ mod tests {
             assert!(!refused_on_plan("Free", "opencode", model));
         }
         assert_eq!(model_is_free("opencode", "kimi-k3.1-pro"), Some(false));
-        assert!(!refused_on_plan("Free", "opencode", "groq/qwen/qwen3.8-27b"));
+        assert!(!refused_on_plan(
+            "Free",
+            "opencode",
+            "groq/qwen/qwen3.8-27b"
+        ));
         assert_eq!(model_is_free("copilot", "auto"), Some(true));
         assert_eq!(model_is_free("copilot", "gpt-6"), Some(false));
         assert_eq!(model_is_free("cursor", "composer-2.5"), Some(true));
