@@ -3894,6 +3894,7 @@ impl MemoryTab {
                     self.epoch,
                     snapshot,
                     self.selected.clone(),
+                    self.graph_filter.clone(),
                     std::mem::take(&mut self.displaced),
                 ))
             }
@@ -3909,9 +3910,9 @@ impl MemoryTab {
         self.gate.timer_fired();
     }
 
-    /// Swaps a finished rebuild in: O(1), whatever the vault's size. Returns what was swapped
-    /// out, for the caller to free on another thread, or `None` when the build is for a room
-    /// that is no longer shown.
+    /// Swaps in a finished rebuild and its prepared visibility mask. If the filter changed
+    /// during the job, refreshes the mask against the new snapshot. Returns what was swapped
+    /// out for the caller to free on another thread, or `None` for a room no longer shown.
     pub fn apply_graph(&mut self, built: BuiltGraph) -> Option<Retired> {
         if built.epoch != self.epoch {
             return None;
@@ -3920,6 +3921,8 @@ impl MemoryTab {
         let BuiltGraph {
             snapshot,
             mut graph,
+            filter,
+            visible_mask,
             selected_at_start,
             keep_selected,
             fallback,
@@ -3936,22 +3939,24 @@ impl MemoryTab {
             if !keep_selected {
                 self.selected = fallback;
             }
-        } else if let Some(path) = &self.selected {
-            // The user picked a note while this was being built (rare): check the new notes.
-            let exists = match &*snapshot {
-                Ok(snapshot) => snapshot.notes.iter().any(|note| &note.path == path),
-                Err(_) => false,
-            };
-            if !exists {
-                self.selected = fallback;
-            }
+        } else if self
+            .selected
+            .as_ref()
+            .is_some_and(|path| !graph.by_path.contains_key(path))
+        {
+            // The user picked a note while this was being built: check the new graph's index.
+            self.selected = fallback;
         }
         self.graph_indices = std::mem::take(&mut graph.indices);
         let old_graph = self.graph.apply(graph);
         let old_snapshot = self.snapshot.replace(snapshot);
         self.generation += 1;
         self.check_bodies();
-        self.recompute_visible_mask();
+        if self.graph_filter == filter {
+            self.graph.set_visible_mask(visible_mask);
+        } else {
+            self.recompute_visible_mask();
+        }
         Some(Retired {
             _snapshot: old_snapshot,
             _graph: old_graph,
@@ -5847,6 +5852,21 @@ pub(crate) mod tests {
         assert!(tab.show_logs);
         assert_eq!(tab.graph_notes().len(), 2);
         assert_eq!(tab.bulletin_entries().len(), 1);
+    }
+
+    #[test]
+    fn applying_a_graph_respects_filter_changes_during_the_build() {
+        let mut tab = MemoryTab::default();
+        let room = Path::new("/tmp/room");
+        tab.show_room(room);
+        let notes = vec![note("sessions/job.md", "Done", "type: session")];
+        assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
+        let GraphStep::Start(job) = tab.next_graph_step(Instant::now()) else {
+            panic!("a rebuild should start");
+        };
+        tab.set_session_age(SessionAge::All);
+        assert!(tab.apply_graph(job.run()).is_some());
+        assert_eq!(tab.graph_notes()[0].path, "sessions/job.md");
     }
 
     #[test]

@@ -22,6 +22,7 @@ use std::{
 };
 
 use super::graph_entry::{entry_flags, without_entry_edges};
+use super::graph_filter::GraphFilter;
 use super::graph_importance::{Importance, ImportanceParams, WORLD_RADIUS, importance};
 use super::graph_map::{BiomeMap, MapCache};
 use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
@@ -222,6 +223,7 @@ pub struct GraphJob {
     pub(super) epoch: u64,
     snapshot: Shared,
     selected: Option<String>,
+    filter: GraphFilter,
     /// Snapshots the UI thread replaced; freeing them here keeps that work off it.
     discard: Vec<Shared>,
 }
@@ -231,6 +233,8 @@ pub struct BuiltGraph {
     pub(super) epoch: u64,
     pub(super) snapshot: Shared,
     pub(super) graph: PreparedGraph,
+    pub(super) filter: GraphFilter,
+    pub(super) visible_mask: Vec<bool>,
     pub(super) selected_at_start: Option<String>,
     /// The selection the job started with is still a note of the snapshot.
     pub(super) keep_selected: bool,
@@ -243,12 +247,14 @@ impl GraphJob {
         epoch: u64,
         snapshot: Shared,
         selected: Option<String>,
+        filter: GraphFilter,
         discard: Vec<Shared>,
     ) -> Self {
         Self {
             epoch,
             snapshot,
             selected,
+            filter,
             discard,
         }
     }
@@ -263,6 +269,7 @@ impl GraphJob {
             epoch,
             snapshot,
             selected,
+            filter,
             discard,
         } = self;
         drop(discard);
@@ -291,10 +298,13 @@ impl GraphJob {
             .as_ref()
             .is_some_and(|path| notes.iter().any(|note| &note.path == path));
         let fallback = default_selection(notes);
+        let visible_mask = filter.visible_mask(notes, chrono::Utc::now());
         BuiltGraph {
             epoch,
             snapshot,
             graph,
+            filter,
+            visible_mask,
             selected_at_start: selected,
             keep_selected,
             fallback,
