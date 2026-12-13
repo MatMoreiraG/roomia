@@ -312,6 +312,9 @@ pub struct Stop {
     pub reading: String,
     pub at: DateTime<Utc>,
     pub before_or_after: BeforeOrAfter,
+    /// A display list of deliverables left on disk when the hard token cap was reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_deliverables: Option<String>,
 }
 
 impl Stop {
@@ -378,6 +381,7 @@ impl Stop {
             reading,
             at: Utc::now(),
             before_or_after,
+            kept_deliverables: None,
         })
     }
 }
@@ -411,10 +415,15 @@ fn stopped_message(job: &Job) -> Option<String> {
         stop.account,
         stop.reading.trim(),
     );
+    if let Some(files) = &stop.kept_deliverables {
+        text.push_str(&format!("Deliverables kept on disk: {files}.\n"));
+    }
     let Some(work) = &job.work else {
-        text.push_str(
-            "Work saved: nothing; the job ran in the shared checkout, so its files stay there.\n",
-        );
+        if stop.kept_deliverables.is_none() {
+            text.push_str(
+                "Work saved: nothing; the job ran in the shared checkout, so its files stay there.\n",
+            );
+        }
         text.push_str("What should happen to the rest of this task? You decide within the limits already configured.");
         return Some(text);
     };
@@ -694,10 +703,18 @@ impl Job {
                 .work
                 .as_ref()
                 .and_then(|work| work.branch.as_deref())
-                .map_or_else(
-                    || "nothing saved".to_owned(),
-                    |branch| format!("saved: {branch}"),
-                );
+                .map(|branch| format!("saved: {branch}"))
+                .unwrap_or_else(|| {
+                    if self
+                        .stop
+                        .as_ref()
+                        .is_some_and(|stop| stop.kept_deliverables.is_some())
+                    {
+                        "deliverables kept".to_owned()
+                    } else {
+                        "nothing saved".to_owned()
+                    }
+                });
             line = format!("{}: stopped at limit ({saved})", self.id);
             text = stopped_message(self);
         } else if self.status != Status::Done
@@ -2827,7 +2844,12 @@ impl Jobs {
                 };
                 job.limit_hit |= job.status == Status::LimitHit;
                 job.partial_work = job.violation.is_none()
-                    && (job.changes.is_some() || has_retained_worktree(&job));
+                    && (job.changes.is_some()
+                        || has_retained_worktree(&job)
+                        || job
+                            .stop
+                            .as_ref()
+                            .is_some_and(|stop| stop.kept_deliverables.is_some()));
                 if job.status == Status::StoppedAtLimit {
                     // The recovery steps stay with `roomia job ID --recover`, out of job text.
                     job.workspace_warning
@@ -7640,6 +7662,7 @@ mod tests {
                 .into(),
             at,
             before_or_after: BeforeOrAfter::After,
+            kept_deliverables: None,
         }
     }
 

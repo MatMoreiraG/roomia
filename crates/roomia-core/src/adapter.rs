@@ -1402,10 +1402,6 @@ fn run_call(
     let used_tokens = measurement
         .as_ref()
         .map_or(0, |measurement| roles::weighted_tokens(measurement.usage));
-    // A turn that finished past the cap has no failure note yet: name the files it wrote too.
-    let cap_note = failure_note
-        .clone()
-        .or_else(|| hard_cap.as_ref().and_then(|_| left_behind()));
     let (unchanged, changes, warning) = match report {
         Some(report) => (report.unchanged, report.changes, report.warning),
         None => (false, None, None),
@@ -1475,15 +1471,12 @@ fn run_call(
         seconds,
     };
     if let Some(cap) = hard_cap {
-        let error = anyhow::Error::new(cap);
-        let error = match cap_note {
-            Some(note) => error.context(note),
-            None => error,
-        };
-        return Err(stopped.stop(error, did_work));
+        let deliverables =
+            activity::recent_deliverables(run_room, &role.protection.delivery_dirs(), started_at);
+        return Err(stopped.stop(cap.into(), did_work, deliverables));
     }
     let result = match result {
-        Err(error) => Err(stopped.stop(error, did_work)),
+        Err(error) => Err(stopped.stop(error, did_work, None)),
         ok => ok,
     };
     if let Some(error) = session.bookkeeping_error {
@@ -1523,7 +1516,7 @@ fn run_call(
                         tokens: used_tokens.saturating_add(round),
                         ..stopped
                     }
-                    .stop(error, true)
+                    .stop(error, true, None)
                 } else {
                     error
                 }
@@ -1587,8 +1580,13 @@ impl StoppedRun<'_> {
     /// token cap), saves the job's work in its checkout, records the `stop` and `work` records,
     /// and makes sure no other agent is tried in its place. Returns the error either way. A
     /// failed save is a warning: the checkout is kept, and the stop is still recorded.
-    fn stop(&self, error: anyhow::Error, did_work: bool) -> anyhow::Error {
-        let Some(stop) = jobs::Stop::from_error(&error, self.account, did_work) else {
+    fn stop(
+        &self,
+        error: anyhow::Error,
+        did_work: bool,
+        deliverables: Option<String>,
+    ) -> anyhow::Error {
+        let Some(mut stop) = jobs::Stop::from_error(&error, self.account, did_work) else {
             return error;
         };
         jobs::update_cli(|cli| cli.retry_safe = false);
@@ -1608,6 +1606,20 @@ impl StoppedRun<'_> {
                         None
                     }
                 });
+        let error = if let Some(files) = &deliverables {
+            error.context(format!(
+                "Job stopped at the hard token cap with deliverables kept on disk ({files})"
+            ))
+        } else if stop.kind == jobs::StopKind::HardTokenCap
+            && let Some(branch) = work.as_ref().and_then(|work| work.branch.as_deref())
+        {
+            error.context(format!(
+                "Job stopped at the hard token cap with work saved on {branch}"
+            ))
+        } else {
+            error
+        };
+        stop.kept_deliverables = deliverables;
         if let Err(record) = self.jobs.record_stop(self.job, stop, work) {
             return error.context(format!("could not record the stop: {record:#}"));
         }
@@ -3443,6 +3455,54 @@ mod tests {
         let text = event.text.context("event text")?;
         assert!(text.contains("was stopped at a limit"), "{text}");
         assert!(text.contains("Changed: 2 files, +2 -0."), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn hard_cap_error_names_the_viewers_kept_deliverable() -> Result<()> {
+        let (temp, _, project) = git_room()?;
+        let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+        let config = Config {
+            role: Some("viewer".into()),
+            ..checkout_config(&temp)
+        };
+        let report = room.deliverables().join("report.md");
+        let error = call(
+            "codex",
+            &room,
+            &config,
+            "Review the project and write a report",
+            |_, _, _, _, _| {
+                fs::write(&report, "Study results\n")?;
+                turn(
+                    Some("sess-cap"),
+                    Some("Report written"),
+                    Usage {
+                        input_tokens: 360_001,
+                        ..Usage::default()
+                    },
+                )
+            },
+        )
+        .err()
+        .context("the viewer passed its hard cap")?;
+
+        assert!(error.is::<roles::HardCapReached>(), "{error:#}");
+        let job = only_job(&room)?;
+        assert_eq!(job["status"], "stopped_at_limit", "{job:#}");
+        assert_eq!(job["stop"]["kind"], "hard_token_cap", "{job:#}");
+        assert_eq!(job["partial_work"], true, "{job:#}");
+        assert_eq!(
+            job["error"],
+            "Job stopped at the hard token cap with deliverables kept on disk (.roomia/deliverables/report.md): viewer role hard token cap exceeded: 360001 > 360000"
+        );
+        let result = Jobs::new(&room).result(job["id"].as_str().context("id")?);
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("Deliverables kept on disk: .roomia/deliverables/report.md."),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(report)?, "Study results\n");
         Ok(())
     }
 

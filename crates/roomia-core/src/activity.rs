@@ -111,13 +111,41 @@ pub(crate) fn failure_note(
         .flat_map(str::lines)
         .map(str::to_owned)
         .collect();
-    let deliverables = room.deliverables();
-    workspace_diff::scan(&workspace, &deliverables, |path, modified| {
+    collect_recent_files(&workspace, &room.deliverables(), since, &mut files);
+    let list = file_list(&files)?;
+    Some(format!(
+        "The job changed or created these files before it failed, so a usable result may exist: {list}"
+    ))
+}
+
+pub(crate) fn recent_deliverables(
+    room: &Room,
+    dirs: &[PathBuf],
+    since: SystemTime,
+) -> Option<String> {
+    let workspace = room.workspace();
+    let mut files = BTreeSet::new();
+    for dir in dirs {
+        collect_recent_files(&workspace, dir, since, &mut files);
+    }
+    file_list(&files)
+}
+
+fn collect_recent_files(
+    workspace: &Path,
+    dir: &Path,
+    since: SystemTime,
+    files: &mut BTreeSet<String>,
+) {
+    workspace_diff::scan(workspace, dir, |path, modified| {
         if modified >= since {
-            let shown = path.strip_prefix(&workspace).unwrap_or(path);
+            let shown = path.strip_prefix(workspace).unwrap_or(path);
             files.insert(shown.display().to_string());
         }
     });
+}
+
+fn file_list(files: &BTreeSet<String>) -> Option<String> {
     if files.is_empty() {
         return None;
     }
@@ -130,9 +158,7 @@ pub(crate) fn failure_note(
     if extra > 0 {
         list.push_str(&format!(" and {extra} more"));
     }
-    Some(format!(
-        "The job changed or created these files before it failed, so a usable result may exist: {list}"
-    ))
+    Some(list)
 }
 
 #[cfg(test)]

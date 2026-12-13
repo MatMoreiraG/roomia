@@ -358,12 +358,11 @@ pub struct Grant {
 pub(crate) const CACHED_TOKEN_DIVISOR: u64 = 10;
 
 /// Tokens counted against the role caps: new input plus output, with cache reads at a tenth
-/// ([`CACHED_TOKEN_DIVISOR`]). Cache reads are about 97% of what agents report and cost little,
-/// so counting them in full stopped good jobs that had done little new work.
+/// ([`CACHED_TOKEN_DIVISOR`]), rounded up.
 pub(crate) fn weighted_tokens(usage: crate::adapter::Usage) -> u64 {
     let fresh = usage.input_tokens.saturating_sub(usage.cached_tokens);
     fresh
-        .saturating_add(usage.cached_tokens / CACHED_TOKEN_DIVISOR)
+        .saturating_add(usage.cached_tokens.div_ceil(CACHED_TOKEN_DIVISOR))
         .saturating_add(usage.output_tokens)
 }
 
@@ -657,7 +656,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod weighted_tests {
-    use super::weighted_tokens;
+    use super::*;
     use crate::adapter::Usage;
 
     #[test]
@@ -676,27 +675,58 @@ mod weighted_tests {
         viewer.hard_max_tokens.unwrap_or(viewer.max_tokens)
     }
 
-    #[test]
-    fn a_long_cached_read_stays_under_the_viewer_cap() {
-        let usage = Usage {
-            input_tokens: 400_000,
-            cached_tokens: 380_000,
-            output_tokens: 5_000,
-        };
-        assert_eq!(weighted_tokens(usage), 20_000 + 38_000 + 5_000);
-        assert!(weighted_tokens(usage) < 120_000);
-        assert!(weighted_tokens(usage) <= viewer_cap());
+    fn viewer_with_120k_cap(room: &Room) -> Result<Resolved> {
+        let policy = Policy::from_table(toml::Table::new(), true)?;
+        let mut viewer = policy.resolve(
+            room,
+            "local",
+            "local",
+            &Assignment::default(),
+            Some("viewer"),
+            false,
+        )?;
+        viewer.capabilities.hard_max_tokens = Some(120_000);
+        Ok(viewer)
     }
 
     #[test]
-    fn the_same_run_without_cache_trips_the_viewer_cap() {
+    fn a_long_cached_read_stays_under_the_viewer_cap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let viewer = viewer_with_120k_cap(&room)?;
         let usage = Usage {
-            input_tokens: 400_000,
-            cached_tokens: 0,
-            output_tokens: 5_000,
+            input_tokens: 405_000,
+            cached_tokens: 400_000,
+            output_tokens: 3_000,
         };
-        assert_eq!(weighted_tokens(usage), 405_000);
-        assert!(weighted_tokens(usage) > viewer_cap());
+        assert_eq!(weighted_tokens(usage), 48_000);
+        viewer.check_usage(usage)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_input_alone_trips_the_viewer_cap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let viewer = viewer_with_120k_cap(&room)?;
+        let usage = Usage {
+            input_tokens: 130_000,
+            ..Usage::default()
+        };
+        let error = viewer.check_usage(usage).unwrap_err();
+        assert_eq!(error.tokens, 130_000);
+        assert_eq!(error.cap, 120_000);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_tenths_round_up() {
+        let usage = Usage {
+            input_tokens: 25,
+            cached_tokens: 21,
+            output_tokens: 5,
+        };
+        assert_eq!(weighted_tokens(usage), 4 + 3 + 5);
     }
 
     #[test]
