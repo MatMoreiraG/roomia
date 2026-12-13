@@ -2512,6 +2512,7 @@ mod tests {
             format!("{error:#}").contains(&format!("rename room is busy at {}", peer.display()))
         );
         drop(guard);
+        fs::create_dir_all(peer.join("jobs"))?;
         let runner_path = peer.join("jobs/side-job.run");
         let runner = File::create(&runner_path)?;
         runner.lock()?;
