@@ -19,6 +19,7 @@ mod plugin_install;
 mod plugin_log;
 mod plugins;
 mod project;
+mod project_issues;
 mod project_preview;
 mod quota;
 mod room_menu;

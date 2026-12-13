@@ -792,3 +792,34 @@ fn tooltip(
         .into()
     }
 }
+
+/// The card a dropdown's list is drawn in, under its button (the button's parent is `relative`).
+pub fn menu_card(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
+    use gpui::{InteractiveElement, StatefulInteractiveElement};
+    let s = &theme.sizes;
+    let c = &theme.colors;
+    let style = &theme.card;
+    div()
+        .id(id)
+        .absolute()
+        .top(relative(1.))
+        .left_0()
+        .right_0()
+        .mt(px(s.tiny))
+        .max_h(px(s.top_menu_max_height))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .py(px(s.tiny))
+        .rounded(px(theme.radii.card))
+        .border(px(s.card_border_width))
+        .border_color(hsla(c.line))
+        .bg(hsla(c.card_base))
+        .when(super::motion::shadow(), |el| {
+            el.shadow(vec![
+                BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
+                    .blur_radius(px(style.shadow_blur)),
+            ])
+        })
+        .occlude()
+}
