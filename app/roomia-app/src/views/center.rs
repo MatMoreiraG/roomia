@@ -2244,12 +2244,16 @@ impl RoomiaApp {
         let theme = &self.theme;
         let s = &theme.sizes;
         let details = room.and_then(|room| self.pane_details(room));
-        let (meta, body, row_height) = match details {
+        let (meta, body, body_height) = match details {
             Some(Details::Ready(details)) => {
                 let mut meta = format!(
                     "{} · {} chairs · {} working",
                     details.name, details.chairs_total, details.chairs_busy
                 );
+                let in_gate = details.gate.iter().filter(|job| !job.blocked()).count();
+                if in_gate > 0 {
+                    meta.push_str(&format!(" · {in_gate} in gate"));
+                }
                 if details.unread > 0 {
                     meta.push_str(&format!(" · {} unread", details.unread));
                 }
@@ -2263,7 +2267,10 @@ impl RoomiaApp {
                     .busy_elsewhere
                     .iter()
                     .filter(|chair| chair.room != details.room);
-                let body = if details.chairs.is_empty() && foreign.clone().next().is_none() {
+                let body = if details.chairs.is_empty()
+                    && details.gate.is_empty()
+                    && foreign.clone().next().is_none()
+                {
                     self.chairs_note("This room has no chairs configured.")
                 } else {
                     let frame_requested = Rc::new(Cell::new(false));
@@ -2299,9 +2306,21 @@ impl RoomiaApp {
                                     foreign.map(|chair| tile().child(self.foreign_chair(chair))),
                                 ),
                         )
+                        .children(details.gate.iter().map(|job| {
+                            div()
+                                .h(px(s.chair_line_height()))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(job.state.color(theme)))
+                                .child(job.line())
+                        }))
                         .into_any_element()
                 };
-                (meta, body, row_height)
+                // Room for a few gate lines; the body scrolls past that.
+                let gate_height = details.gate.len().min(3) as f32 * s.chair_line_height();
+                (meta, body, row_height + gate_height)
             }
             _ => {
                 let text = if room.is_some() {
@@ -2319,7 +2338,7 @@ impl RoomiaApp {
             body,
         )
         .flex_none()
-        .h(px(s.card_height_with_body(row_height)))
+        .h(px(s.card_height_with_body(body_height)))
     }
 
     fn foreign_chair(&self, chair: &BusyChair) -> impl IntoElement {

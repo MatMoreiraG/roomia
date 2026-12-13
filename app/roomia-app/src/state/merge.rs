@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, path::Path};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use roomia_core::{
     jobs::Status,
     room::Room,
@@ -71,6 +71,8 @@ pub struct MergeEntry {
     /// Core's phase text of a merging job (`queued behind JOBID`, `testing crates/x`, `fixing
     /// round 2 (120k tokens)`, `merging`), when it has one.
     pub phase: Option<String>,
+    /// When the job entered the merge queue, when its record says so.
+    pub since: Option<DateTime<Utc>>,
     /// The sealed job head, when known: the key of its changed files.
     pub head: Option<String>,
     /// The changed files core recorded with a landing outside the queue, so they show even
@@ -162,6 +164,7 @@ impl MergeSummary {
                     .filter(|job| job.status == Status::Merging)
                     .and_then(|job| job.phase.clone())
                     .filter(|phase| !phase.trim().is_empty()),
+                since: job.and_then(|job| job.merge_started),
                 state,
                 head,
                 diff: None,
