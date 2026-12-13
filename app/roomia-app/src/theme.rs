@@ -545,6 +545,10 @@ pub struct Sizes {
     pub dialog_width: f32,
     /// Initial height of the Delete dialog window.
     pub dialog_height: f32,
+    pub plugins_window_width: f32,
+    pub plugins_window_height: f32,
+    pub plugins_window_min_width: f32,
+    pub plugins_window_min_height: f32,
     pub quota_card_height: f32,
     pub quota_card_min_height: f32,
     /// The largest share of the sidebar the quota card can occupy.
@@ -639,6 +643,8 @@ pub struct Motion {
     pub select_ms: u64,
     /// Sidebar opening and closing.
     pub sidebar_ms: u64,
+    /// The custom plugin import form opening and closing.
+    pub plugin_import_ms: u64,
     /// Chair lines that do not fit scroll; off, they are cut with an ellipsis.
     pub chair_marquee: bool,
     pub chair_marquee_pause_ms: u64,
@@ -934,6 +940,10 @@ impl Default for Sizes {
             room_menu_width: 128.0,
             dialog_width: 460.0,
             dialog_height: 620.0,
+            plugins_window_width: 760.0,
+            plugins_window_height: 620.0,
+            plugins_window_min_width: 520.0,
+            plugins_window_min_height: 440.0,
             quota_card_height: 336.0,
             quota_card_min_height: 112.0,
             quota_max_height_fraction: 0.55,
@@ -1061,6 +1071,7 @@ impl Default for Motion {
         Self {
             select_ms: 160,
             sidebar_ms: 180,
+            plugin_import_ms: 160,
             chair_marquee: true,
             chair_marquee_pause_ms: 700,
             chair_marquee_pixels_per_sec: 38.0,

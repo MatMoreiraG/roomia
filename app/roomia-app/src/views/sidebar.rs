@@ -357,6 +357,16 @@ impl RoomiaApp {
                     )
                     .child(self.settings_button(cx))
                     .child(
+                        self.head_button(
+                            "open-plugins",
+                            Icon::Plug,
+                            "Plugins",
+                            self.plugins_window
+                                .is_some_and(|window| window.update(cx, |_, _, _| ()).is_ok()),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_plugins(cx))),
+                    )
+                    .child(
                         self.head_button("close-sidebar", Icon::Side, "Collapse sidebar", false)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                     ),

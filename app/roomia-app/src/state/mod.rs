@@ -48,6 +48,7 @@ pub mod note_tree;
 pub mod open_external;
 pub mod panes;
 pub mod plan_label;
+pub mod plugins;
 pub mod project;
 pub mod project_file;
 pub mod project_tree;
