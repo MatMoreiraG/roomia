@@ -769,7 +769,7 @@ fn make_removable(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn set_readonly(path: &Path, readonly: bool) -> io::Result<()> {
+pub fn set_readonly(path: &Path, readonly: bool) -> io::Result<()> {
     let mut permissions = fs::symlink_metadata(path)?.permissions();
     #[cfg(unix)]
     {

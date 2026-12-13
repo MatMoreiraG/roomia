@@ -100,13 +100,18 @@ impl InstallReview {
                 for permission in self.permissions.iter().filter(|row| row.granted) {
                     grants.grant(&manifest, &permission.name, By::App, now)?;
                 }
+                // Moving a directory to a different parent requires write access
+                // to its root. Its contents stay read-only throughout the move.
+                install::set_readonly(&package, false).context("Preparing plugin for publish")?;
                 fs::rename(&package, &destination).context("Publishing plugin")?;
                 published = true;
+                install::set_readonly(&destination, true).context("Freezing installed plugin")?;
                 Ok(())
             })
         });
         if result.is_err() {
             if published {
+                install::set_readonly(&destination, false).context("Preparing plugin rollback")?;
                 fs::rename(&destination, &package).context("Rolling back plugin install")?;
             }
             install::remove(&staging, &id).context("Cleaning up plugin install")?;
@@ -295,6 +300,10 @@ folders = ["docs"]
                 row.granted = enabled == Some(row.name.as_str());
             }
             review.install(&paths).unwrap();
+            let installed = paths.plugins.join("test-plugin/1.0.0");
+            for path in [installed.clone(), installed.join("plugin.wasm")] {
+                assert!(fs::metadata(path).unwrap().permissions().readonly());
+            }
             let rows = read_rows(&paths, Utc::now()).unwrap();
             assert_eq!(rows[0].manifest.id, "test-plugin");
             let granted = rows[0]
