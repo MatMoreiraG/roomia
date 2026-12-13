@@ -529,6 +529,46 @@ impl CheckPolicy {
     }
 }
 
+/// `[admission]`: the gates of a room wait for memory and CPU before a command starts
+/// (`admission::acquire`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdmissionPolicy {
+    pub enabled: bool,
+    pub policy: crate::admission::Policy,
+}
+
+impl Default for AdmissionPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            policy: Default::default(),
+        }
+    }
+}
+
+impl AdmissionPolicy {
+    fn take(table: &mut toml::Table) -> Result<Self> {
+        let mut policy = Self::default();
+        policy.enabled = field(table, "enabled")?.unwrap_or(policy.enabled);
+        let limits = &mut policy.policy;
+        limits.reserve_desktop_mb =
+            field(table, "reserve_desktop_mb")?.unwrap_or(limits.reserve_desktop_mb);
+        limits.max_cpu_pressure =
+            field(table, "max_cpu_pressure")?.unwrap_or(limits.max_cpu_pressure);
+        limits.max_mem_pressure =
+            field(table, "max_mem_pressure")?.unwrap_or(limits.max_mem_pressure);
+        Ok(policy)
+    }
+
+    /// The ledger and limits the gates of `room` share; `None` when `enabled = false`.
+    pub fn gate(&self, room: &Path) -> Option<crate::admission::Gate> {
+        self.enabled.then(|| crate::admission::Gate {
+            dir: room.join("admission"),
+            policy: self.policy.clone(),
+        })
+    }
+}
+
 fn relative_folder(value: &str, key: &str) -> Result<PathBuf> {
     let path = Path::new(value);
     ensure!(!value.trim().is_empty(), "{key} must not be empty");
@@ -607,6 +647,7 @@ pub struct RoomPolicy {
     pub merge: MergePolicy,
     pub tests: TestPolicy,
     pub check: CheckPolicy,
+    pub admission: AdmissionPolicy,
     pub leader: LeaderPolicy,
 }
 
@@ -633,6 +674,7 @@ impl Default for RoomPolicy {
             merge: MergePolicy::default(),
             tests: TestPolicy::default(),
             check: CheckPolicy::default(),
+            admission: AdmissionPolicy::default(),
             leader: LeaderPolicy::default(),
         }
     }
@@ -735,6 +777,9 @@ impl RoomPolicy {
         let mut check = field(&mut root, "check")?.unwrap_or_default();
         policy.check = CheckPolicy::take(&mut check).context("[check]")?;
         known_fields(&check, "check")?;
+        let mut admission = field(&mut root, "admission")?.unwrap_or_default();
+        policy.admission = AdmissionPolicy::take(&mut admission).context("[admission]")?;
+        known_fields(&admission, "admission")?;
         let mut leader = field(&mut root, "leader")?.unwrap_or_default();
         policy.leader.require_model_reason = field(&mut leader, "require_model_reason")
             .context("[leader]")?
@@ -1240,6 +1285,27 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
         );
         assert!(error("[check]\nunknown = 1").contains("unknown setting check.unknown"));
         assert!(error("[check]\nerror_lines = 0").contains("error_lines"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_the_admission_limits() -> Result<()> {
+        let room = Path::new("/room");
+        let policy = RoomPolicy::parse("")?;
+        assert_eq!(policy.admission, AdmissionPolicy::default());
+        let gate = policy.admission.gate(room).unwrap();
+        assert_eq!(gate.dir, Path::new("/room/admission"));
+        assert_eq!(gate.policy.reserve_desktop_mb, 3072);
+        let policy = RoomPolicy::parse(
+            "[admission]\nreserve_desktop_mb = 1000\nmax_cpu_pressure = 50.5\nmax_mem_pressure = 20\n",
+        )?;
+        let gate = policy.admission.gate(room).unwrap();
+        assert_eq!(gate.policy.reserve_desktop_mb, 1000);
+        assert_eq!(gate.policy.max_cpu_pressure, 50.5);
+        assert_eq!(gate.policy.max_mem_pressure, 20.0);
+        let policy = RoomPolicy::parse("[admission]\nenabled = false\n")?;
+        assert_eq!(policy.admission.gate(room), None);
+        assert!(error("[admission]\nunknown = 1").contains("unknown setting admission.unknown"));
         Ok(())
     }
 

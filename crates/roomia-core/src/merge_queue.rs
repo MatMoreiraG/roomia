@@ -948,6 +948,7 @@ impl Step<'_> {
             kill_pause: test_runner::KILL_PAUSE,
             env: policy.tests.env.clone(),
             tail_lines: LOG_TAIL_LINES,
+            admission: policy.admission.gate(self.room.path()),
         };
         let run = test_runner::run_with_progress(
             checkout.path(),
@@ -958,6 +959,7 @@ impl Step<'_> {
                 .map(|wrap| wrap as &dyn Fn(Command) -> Command),
             || self.cancel.requested(),
             |cmd| self.phase(&testing_phase(cmd)),
+            |reason| self.phase(reason),
         );
         self.phase("merging");
         for command in &run.commands {

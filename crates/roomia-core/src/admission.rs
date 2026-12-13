@@ -1,6 +1,12 @@
 //! Host resource snapshots and admission decisions for concurrent jobs.
 
-use std::{fs, io};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crate::state::UnlockOnDrop;
 
 #[derive(Debug, PartialEq)]
 pub struct Snapshot {
@@ -77,7 +83,7 @@ pub fn default_cost(language: &str) -> Cost {
     Cost { peak_mb }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
     pub reserve_desktop_mb: u64,
     pub max_cpu_pressure: f64,
@@ -142,6 +148,142 @@ pub fn admit(
     }
 
     Decision::Admit
+}
+
+/// The language of a gate command, for [`default_cost`]: the first word that names a tool.
+pub fn command_language(command: &str) -> &'static str {
+    command
+        .split(|c: char| c.is_whitespace() || ";&|()".contains(c))
+        .filter_map(|word| word.rsplit('/').next())
+        .find_map(|word| match word {
+            "cargo" => Some("rust"),
+            "npm" | "npx" | "pnpm" | "yarn" | "node" => Some("node"),
+            "pytest" | "python" | "python3" => Some("python"),
+            "go" => Some("go"),
+            _ => None,
+        })
+        .unwrap_or("other")
+}
+
+/// Where the gates of one room (separate processes) record what they reserved, and the limits
+/// they share.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gate {
+    pub dir: PathBuf,
+    pub policy: Policy,
+}
+
+/// The wait between two asks starts at the first and doubles up to the second.
+pub const MIN_BACKOFF: Duration = Duration::from_secs(2);
+pub const MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+/// How often a waiting gate looks for a cancel.
+const POLL: Duration = Duration::from_millis(100);
+
+/// One running gate's entry in the ledger: the file `<pid>` holds `RESERVED_MB START_UNIX_SECS`.
+/// Dropping it removes the file.
+#[derive(Debug)]
+pub struct Reservation {
+    path: PathBuf,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Debug)]
+pub enum Admission {
+    /// The command may start. Hold the reservation until it ends; there is none when the ledger
+    /// could not be used.
+    Admitted(Option<Reservation>),
+    Cancelled,
+}
+
+/// The sum of the live entries in the ledger and their count. Entries of dead pids, and files
+/// this code did not write, are deleted.
+fn live_entries(dir: &Path) -> io::Result<(u64, usize)> {
+    let (mut reserved_mb, mut running) = (0, 0);
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let pid = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<u32>().ok());
+        let mb = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.split_whitespace().next()?.parse::<u64>().ok());
+        match (pid, mb) {
+            (Some(pid), Some(mb)) if roomia_platform::process::pid_is_running(pid) => {
+                reserved_mb += mb;
+                running += 1;
+            }
+            _ => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok((reserved_mb, running))
+}
+
+/// Reads the ledger, decides and writes this process's entry while holding the ledger lock, so
+/// two gates cannot both pass the check. With no snapshot the command is admitted.
+fn try_admit(
+    dir: &Path,
+    snapshot: Option<&Snapshot>,
+    cost: &Cost,
+    policy: &Policy,
+) -> io::Result<Result<Reservation, String>> {
+    fs::create_dir_all(dir)?;
+    let lock = fs::File::open(dir)?;
+    lock.lock()?;
+    let _lock = UnlockOnDrop(lock);
+    let (reserved_mb, running) = live_entries(dir)?;
+    if let Some(snapshot) = snapshot
+        && let Decision::Wait { reason } = admit(snapshot, reserved_mb, cost, policy, running)
+    {
+        return Ok(Err(reason));
+    }
+    let path = dir.join(std::process::id().to_string());
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    fs::write(&path, format!("{} {started}\n", cost.peak_mb))?;
+    Ok(Ok(Reservation { path }))
+}
+
+/// Waits until `command` may start under the room's ledger, and reserves its memory.
+///
+/// Each refusal is passed to `waiting` (the job phase); the wait between asks doubles from
+/// `backoff.0` up to `backoff.1`. `cancelled` is checked while waiting. A host without a
+/// snapshot, or a ledger that cannot be used, admits at once.
+pub fn acquire(
+    gate: &Gate,
+    command: &str,
+    snapshot: impl Fn() -> io::Result<Snapshot>,
+    waiting: impl Fn(&str),
+    cancelled: impl Fn() -> bool,
+    backoff: (Duration, Duration),
+) -> Admission {
+    let cost = default_cost(command_language(command));
+    let mut delay = backoff.0;
+    loop {
+        if cancelled() {
+            return Admission::Cancelled;
+        }
+        let snapshot = snapshot().ok();
+        match try_admit(&gate.dir, snapshot.as_ref(), &cost, &gate.policy) {
+            Ok(Ok(reservation)) => return Admission::Admitted(Some(reservation)),
+            Ok(Err(reason)) => waiting(&reason),
+            Err(_) => return Admission::Admitted(None),
+        }
+        let until = Instant::now() + delay;
+        while !cancelled() && Instant::now() < until {
+            std::thread::sleep(until.saturating_duration_since(Instant::now()).min(POLL));
+        }
+        delay = (delay * 2).min(backoff.1);
+    }
 }
 
 #[cfg(test)]
@@ -259,5 +401,148 @@ mod tests {
                 reason: "waiting for memory, 4095 MB free, needs 4096 MB".to_owned(),
             }
         );
+    }
+
+    use std::{
+        process::{Child, Command},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    const FAST: (Duration, Duration) = (Duration::from_millis(10), Duration::from_millis(20));
+
+    fn roomy() -> io::Result<Snapshot> {
+        Ok(Snapshot {
+            mem_available_mb: 8192,
+            cpu_pressure_avg10: 0.0,
+            mem_pressure_avg10: 0.0,
+        })
+    }
+
+    fn gate(dir: &Path) -> Gate {
+        Gate {
+            dir: dir.join("admission"),
+            policy: Policy::default(),
+        }
+    }
+
+    /// A live process other than the test, to own a ledger entry.
+    fn other_gate(gate: &Gate, reserved_mb: u64) -> (Child, PathBuf) {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        fs::create_dir_all(&gate.dir).unwrap();
+        let path = gate.dir.join(child.id().to_string());
+        fs::write(&path, format!("{reserved_mb} 0\n")).unwrap();
+        (child, path)
+    }
+
+    #[test]
+    fn names_the_language_of_a_command() {
+        for (command, language) in [
+            ("cargo test --workspace", "rust"),
+            ("cd web && npm test", "node"),
+            ("FOO=1 /usr/bin/node run.js", "node"),
+            ("python3 -m pytest", "python"),
+            ("go test ./...", "go"),
+            ("make test", "other"),
+        ] {
+            assert_eq!(command_language(command), language, "{command}");
+        }
+    }
+
+    #[test]
+    fn admits_when_free_and_removes_the_entry_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = gate(dir.path());
+        let waits = Mutex::new(Vec::new());
+        let admission = acquire(
+            &gate,
+            "cargo test",
+            roomy,
+            |reason| waits.lock().unwrap().push(reason.to_owned()),
+            || false,
+            FAST,
+        );
+        let Admission::Admitted(Some(reservation)) = admission else {
+            panic!("not admitted");
+        };
+        let entry = gate.dir.join(std::process::id().to_string());
+        let text = fs::read_to_string(&entry).unwrap();
+        assert_eq!(text.split(' ').next(), Some("4096"));
+        assert!(waits.lock().unwrap().is_empty());
+        drop(reservation);
+        assert!(!entry.exists());
+    }
+
+    #[test]
+    fn waits_until_a_running_gate_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = gate(dir.path());
+        let (mut child, entry) = other_gate(&gate, 4096);
+        let waits = Mutex::new(Vec::new());
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            fs::remove_file(entry).unwrap();
+        });
+        let admission = acquire(
+            &gate,
+            "cargo test",
+            roomy,
+            |reason| waits.lock().unwrap().push(reason.to_owned()),
+            || false,
+            FAST,
+        );
+        remover.join().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(admission, Admission::Admitted(Some(_))));
+        let waits = waits.lock().unwrap();
+        assert!(!waits.is_empty());
+        assert_eq!(waits[0], "waiting for memory, 1024 MB free, needs 4096 MB");
+    }
+
+    #[test]
+    fn ignores_and_deletes_entries_of_dead_pids() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = gate(dir.path());
+        let (mut child, entry) = other_gate(&gate, 100_000);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let admission = acquire(&gate, "cargo test", roomy, |_| {}, || false, FAST);
+        assert!(matches!(admission, Admission::Admitted(Some(_))));
+        assert!(!entry.exists());
+    }
+
+    #[test]
+    fn a_cancel_ends_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = gate(dir.path());
+        let (mut child, _entry) = other_gate(&gate, 4096);
+        let asked = AtomicUsize::new(0);
+        let admission = acquire(
+            &gate,
+            "cargo test",
+            roomy,
+            |_| {},
+            || asked.fetch_add(1, Ordering::SeqCst) >= 5,
+            FAST,
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(admission, Admission::Cancelled));
+        assert!(!gate.dir.join(std::process::id().to_string()).exists());
+    }
+
+    #[test]
+    fn admits_at_once_without_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = gate(dir.path());
+        let (mut child, _entry) = other_gate(&gate, 100_000);
+        let unreadable = || Err(io::Error::from(io::ErrorKind::NotFound));
+        let admission = acquire(&gate, "cargo test", unreadable, |_| {}, || false, FAST);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(admission, Admission::Admitted(Some(_))));
     }
 }

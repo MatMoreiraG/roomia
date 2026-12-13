@@ -125,6 +125,7 @@ pub(crate) fn run_outcome_with_progress(
         kill_pause: test_runner::KILL_PAUSE,
         env: policy.tests.env.clone(),
         tail_lines: PARSE_LINES,
+        admission: None,
     };
     let mut outcome = test_runner::run_with_progress(
         checkout,
@@ -135,6 +136,7 @@ pub(crate) fn run_outcome_with_progress(
             .map(|wrap| wrap as &dyn Fn(Command) -> Command),
         &cancelled,
         starting,
+        |_| {},
     );
     if cancelled() {
         outcome.state = TestState::Unverified;
@@ -1162,6 +1164,7 @@ mod tests {
                 kill_pause: Duration::ZERO,
                 env: Default::default(),
                 tail_lines: PARSE_LINES,
+                admission: None,
             },
         );
         let check = from_outcome(&run, 3);
@@ -1196,6 +1199,7 @@ mod tests {
                 kill_pause: Duration::ZERO,
                 env: Default::default(),
                 tail_lines: PARSE_LINES,
+                admission: None,
             },
         );
         let check = from_outcome(&run, 3);
