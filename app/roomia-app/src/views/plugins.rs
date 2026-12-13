@@ -58,7 +58,7 @@ enum Import {
     #[default]
     Idle,
     Downloading,
-    Review(InstallReview),
+    Review(Box<InstallReview>),
     Installing,
 }
 
@@ -377,7 +377,7 @@ impl PluginsWindow {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(review) => {
-                        this.import = Import::Review(review);
+                        this.import = Import::Review(Box::new(review));
                         this.install_focus.focus(window, cx);
                     }
                     Err(error) => this.show_import_error(error, window, cx),
