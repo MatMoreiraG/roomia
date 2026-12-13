@@ -30,6 +30,9 @@ pub struct JobRow {
     pub started: DateTime<Utc>,
     pub finished: Option<DateTime<Utc>>,
     pub merge_started: Option<DateTime<Utc>>,
+    /// Core's phase text of a running or merging job: `queued behind JOBID`, `testing
+    /// crates/x`, `fixing round 2 (120k tokens)`, `merging`.
+    pub phase: Option<String>,
 }
 
 impl JobRow {
@@ -44,6 +47,7 @@ impl JobRow {
             started: job.started,
             finished: job.finished,
             merge_started: job.merge_started,
+            phase: job.phase.clone(),
         }
     }
 
@@ -55,6 +59,15 @@ impl JobRow {
             self.merge_started,
             now,
         )
+    }
+
+    /// What the row shows as the job's state: the phase text of a merging job, else
+    /// the status's word.
+    pub fn state_text(&self) -> &str {
+        match (&self.status, &self.phase) {
+            (Status::Merging, Some(phase)) if !phase.trim().is_empty() => phase,
+            _ => result_label(self.status),
+        }
     }
 }
 
@@ -468,6 +481,56 @@ mod tests {
         assert!(cancellable(Status::Running) && cancellable(Status::Queued));
         assert!(!cancellable(Status::Done) && !cancellable(Status::Merging));
         assert_eq!(result_label(Status::LimitHit), "limit hit");
+    }
+
+    #[test]
+    fn state_text_shows_phase_for_merging_jobs() {
+        let mut job = view("a1", Status::Merging, None);
+        job.phase = Some("testing crates/x".into());
+        let row = JobRow::from_view(&job);
+        assert_eq!(row.state_text(), "testing crates/x");
+
+        job.phase = Some("queued behind JOB123".into());
+        let row = JobRow::from_view(&job);
+        assert_eq!(row.state_text(), "queued behind JOB123");
+
+        job.phase = Some("fixing round 2 (120k tokens)".into());
+        let row = JobRow::from_view(&job);
+        assert_eq!(row.state_text(), "fixing round 2 (120k tokens)");
+
+        job.phase = Some("merging".into());
+        let row = JobRow::from_view(&job);
+        assert_eq!(row.state_text(), "merging");
+
+        // Empty phase falls back to status label
+        job.phase = Some("".into());
+        let row = JobRow::from_view(&job);
+        assert_eq!(row.state_text(), "merging");
+
+        // No phase falls back to status label
+        job.phase = None;
+        let row = JobRow::from_view(&job);
+        assert_eq!(row.state_text(), "merging");
+    }
+
+    #[test]
+    fn state_text_shows_status_label_for_non_merging_jobs() {
+        for (status, label) in [
+            (Status::Done, "done"),
+            (Status::Failed, "failed"),
+            (Status::Running, "running"),
+            (Status::Waiting, "waiting"),
+            (Status::Queued, "queued"),
+            (Status::Handoff, "handoff"),
+            (Status::LimitHit, "limit hit"),
+            (Status::StoppedAtLimit, "stopped at limit"),
+            (Status::Timeout, "timeout"),
+            (Status::Blocked, "blocked"),
+        ] {
+            let job = view("a1", status, None);
+            let row = JobRow::from_view(&job);
+            assert_eq!(row.state_text(), label, "status: {status:?}");
+        }
     }
 
     #[test]

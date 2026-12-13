@@ -128,6 +128,25 @@ impl RoomiaApp {
                         .text_color(hsla(c.faint))
                         .child(text)
                 };
+                // State text: phase for merging jobs, else status label.
+                let state_text = row.state_text().to_owned();
+                // For merging jobs, show as a pill with accent color; otherwise faint text.
+                let state_display = div()
+                    .flex_none()
+                    .w(px(s.jobs_state_width))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(s.text_small))
+                    .when(row.status == Status::Merging, |el| {
+                        el.text_color(hsla(c.accent_3))
+                            .px(px(s.tiny))
+                            .py(px(1.0))
+                            .rounded(px(theme.radii.row))
+                            .bg(hsla(c.accent.alpha(theme.opacity.pill)))
+                    })
+                    .when(row.status != Status::Merging, |el| el.text_color(hsla(c.faint)))
+                    .child(state_text);
                 div()
                     .id(ElementId::NamedInteger("job".into(), ix as u64))
                     .h(px(s.row_height))
@@ -172,6 +191,7 @@ impl RoomiaApp {
                             .flex()
                             .justify_end(),
                     )
+                    .child(state_display)
                     .child(
                         div()
                             .flex_1()
