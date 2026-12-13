@@ -326,9 +326,82 @@ pub(crate) fn flock_listed(file: &File) -> io::Result<bool> {
     }))
 }
 
+/// The processes that hold a lock (BSD `flock`, OFD or POSIX) on `file`. Each process's
+/// `/proc/PID/fdinfo` lists the locks of its open files, which names OFD holders that
+/// `/proc/locks` shows only as PID -1. When no fdinfo entry is readable, the PID column of
+/// `/proc/locks` is used. Waiters (`->`) are not holders. Processes whose `/proc` entries this
+/// user cannot read are left out.
+pub(crate) fn lock_holders(file: &File) -> io::Result<Vec<u32>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = file.metadata()?;
+    let dev = metadata.dev();
+    let key = format!("{:02x}:{:02x}:{}", major(dev), minor(dev), metadata.ino());
+    let held_on = |line: &str| {
+        let mut fields = line.split_ascii_whitespace();
+        !fields.clone().any(|field| field == "->") && fields.any(|field| field == key)
+    };
+    let mut holders = BTreeSet::new();
+    for entry in fs::read_dir("/proc")?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(descriptors) = fs::read_dir(entry.path().join("fdinfo")) else {
+            continue;
+        };
+        for descriptor in descriptors.flatten() {
+            let Ok(info) = fs::read_to_string(descriptor.path()) else {
+                continue;
+            };
+            if info
+                .lines()
+                .any(|line| line.starts_with("lock:") && held_on(line))
+            {
+                holders.insert(pid);
+                break;
+            }
+        }
+    }
+    if holders.is_empty()
+        && let Ok(locks) = fs::read_to_string("/proc/locks")
+    {
+        // `1: FLOCK  ADVISORY  WRITE 1234 08:02:5678 0 EOF`
+        holders.extend(
+            locks
+                .lines()
+                .filter(|line| held_on(line))
+                .filter_map(|line| line.split_ascii_whitespace().nth(4)?.parse::<u32>().ok()),
+        );
+    }
+    Ok(holders.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_the_process_holding_a_flock_or_an_ofd_lock() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("roomia-holders-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("held.lock");
+        let holder = File::create(&path)?;
+        let probe = File::open(&path)?;
+        assert!(lock_holders(&probe)?.is_empty());
+        holder.lock()?;
+        assert_eq!(lock_holders(&probe)?, vec![std::process::id()]);
+        holder.unlock()?;
+        let ofd = fs::OpenOptions::new().write(true).open(&path)?;
+        assert!(ofd_try_lock(&ofd)?);
+        assert_eq!(lock_holders(&probe)?, vec![std::process::id()]);
+        ofd_unlock(&ofd);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn parses_a_stat_line_with_parentheses_in_the_name() {

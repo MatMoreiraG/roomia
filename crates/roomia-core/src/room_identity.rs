@@ -17,7 +17,7 @@ use crate::{
     workspace::git_command,
 };
 
-const MARKER: &str = "room-id";
+pub(crate) const MARKER: &str = "room-id";
 const VERSION: u32 = 1;
 
 /// The UUID carried by an enrolled room directory.
