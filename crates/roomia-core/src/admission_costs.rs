@@ -118,12 +118,7 @@ pub fn is_cold(language: &str, dir: &Path, env: &BTreeMap<String, String>) -> bo
 }
 
 /// The key of `command` about to run in `dir`, which the room lists as `folder`.
-pub fn key_for(
-    folder: &Path,
-    dir: &Path,
-    command: &str,
-    env: &BTreeMap<String, String>,
-) -> String {
+pub fn key_for(folder: &Path, dir: &Path, command: &str, env: &BTreeMap<String, String>) -> String {
     key(
         folder,
         command,

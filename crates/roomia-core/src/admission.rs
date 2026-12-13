@@ -338,7 +338,14 @@ mod tests {
             ("Java", 3072),
             ("other", 1536),
         ] {
-            assert_eq!(default_cost(language), Cost { peak_mb, learned_runs: 0 }, "{language}");
+            assert_eq!(
+                default_cost(language),
+                Cost {
+                    peak_mb,
+                    learned_runs: 0
+                },
+                "{language}"
+            );
         }
     }
 
@@ -369,7 +376,16 @@ mod tests {
             mem_pressure_avg10: 0.0,
         };
         assert_eq!(
-            admit(&snapshot, 0, &Cost { peak_mb: 4500, learned_runs: 0 }, &Policy::default(), 1),
+            admit(
+                &snapshot,
+                0,
+                &Cost {
+                    peak_mb: 4500,
+                    learned_runs: 0
+                },
+                &Policy::default(),
+                1
+            ),
             Decision::Wait {
                 reason: "waiting for memory, 3100 MB free, needs 4500 MB".to_owned(),
             }
@@ -577,7 +593,14 @@ mod tests {
         let gate = gate(dir.path());
         let (mut child, _entry) = other_gate(&gate, 100_000);
         let unreadable = || Err(io::Error::from(io::ErrorKind::NotFound));
-        let admission = acquire(&gate, &default_cost("rust"), unreadable, |_| {}, || false, FAST);
+        let admission = acquire(
+            &gate,
+            &default_cost("rust"),
+            unreadable,
+            |_| {},
+            || false,
+            FAST,
+        );
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(matches!(admission, Admission::Admitted(Some(_))));

@@ -1105,7 +1105,10 @@ fn execute(
     };
     // A child killed under the shell (cargo's `signal: 9`, git's `died of signal 9`) leaves the
     // shell alive, so the kill shows only in the output.
-    if !success && !timed_out && (tail.contains("signal: 9") || tail.contains("died of signal 9")) {
+    if !success
+        && !timed_out
+        && (tail.contains("(signal: 9, SIGKILL") || tail.contains("died of signal 9"))
+    {
         killed = true;
     }
     if timed_out && tail.trim().is_empty() {

@@ -42,7 +42,11 @@ pub(crate) fn process_tree_rss_mb(root: u32) -> Option<u64> {
         .filter(|page| *page > 0)?;
     let mut procs = Vec::new();
     for entry in fs::read_dir("/proc").ok()?.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
             continue;
         };
         // A process can end between the listing and the read: skip it.
