@@ -688,10 +688,11 @@ milestone 10 before the verified index promises it.
 Install from a URL (porting a plugin from outside):
 
 ```sh
-roomia plugin install https://github.com/example/roomia-solar-system [--rev COMMIT]
+roomia plugin install https://example.com/roomia-solar-system-0.1.0.tar.gz
 ```
 
-The URL must point to an archive, not a Git repository. roomia downloads it with `curl`
+The URL must point to a `.tar.gz` archive of the package, not a Git repository. The manifest pins
+the module with `module_sha256`, checked after download. roomia downloads the archive with `curl`
 (`crates/roomia-plugin/src/install.rs`, `download`): https only, no credentials in the URL, at most
 3 redirects and only to https, 60 seconds, and a size limit. It does not run `git clone`.
 
@@ -707,10 +708,11 @@ implemented yet.
 Also installable: a local folder (`roomia plugin install ./dir`, symlinks and special files are
 refused) and a local archive in the same tar format.
 
-Export: `roomia plugin export ID [--out FILE]` writes `ID-VERSION.roomia-plugin`, a tar file
-(crate `tar`) compressed with `zstd`, entries sorted, times zeroed, holding the manifest, the
-module, the data files and `SHA256SUMS`. Unpacking refuses absolute paths, `..`, links, device
-files, more than 1,000 entries and more than 64 MiB unpacked.
+Export: `roomia plugin export ID [--out FILE]` writes `ID-VERSION.roomia-plugin`, a plain
+USTAR tar file (`crates/roomia-plugin/src/export.rs`), not compressed, entries sorted by name,
+holding the installed package tree. Gzip is only accepted on install, not written by export.
+Unpacking on install refuses absolute paths, `..`, links, device files, more than 1,024 entries
+and more than 64 MiB unpacked.
 
 Community marketplace: after step 0 ships. Entries are added by pull request to a public index
 repository. The build service runs steps 2 to 4 above; there is no human review. Community plugins

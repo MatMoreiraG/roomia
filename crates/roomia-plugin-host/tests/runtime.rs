@@ -625,7 +625,7 @@ fn hello_component() {
         .map(|path| example.join(path))
         .unwrap_or_else(|| example.join("target"));
     let path = target_dir.join("wasm32-unknown-unknown/release/plugin.wasm");
-    if !path.try_exists().unwrap() && !build_hello(&example, &path) {
+    if hello_is_stale(&path) && !build_hello(&example, &path) {
         return;
     }
 
@@ -749,4 +749,37 @@ fn build_hello(example: &Path, output: &Path) -> bool {
         output.display()
     );
     true
+}
+
+/// True when `plugin.wasm` is missing or older than any file under the WIT
+/// files, the SDK or the example plugin.
+fn hello_is_stale(output: &Path) -> bool {
+    let Some(built) = std::fs::metadata(output)
+        .ok()
+        .map(|metadata| metadata.modified().unwrap())
+    else {
+        return true;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    ["wit", "crates/roomia-plugin-sdk", "examples/plugins/hello"]
+        .iter()
+        .any(|dir| newer_than(&root.join(dir), built, target.as_deref()))
+}
+
+fn newer_than(path: &Path, built: std::time::SystemTime, skip: Option<&Path>) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if metadata.is_dir() {
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name == Some("target") || skip.is_some_and(|skip| path.ends_with(skip)) {
+            return false;
+        }
+        return std::fs::read_dir(path)
+            .unwrap()
+            .map(Result::unwrap)
+            .any(|entry| newer_than(&entry.path(), built, skip));
+    }
+    metadata.modified().unwrap() > built
 }
