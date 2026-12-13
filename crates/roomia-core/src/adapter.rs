@@ -1335,14 +1335,6 @@ fn run_call(
             })
             .flatten()
     };
-    // Any failure can leave work on disk: a timeout, a stop at the quota share, or the CLI
-    // dying on the provider's 429 halfway through.
-    let failure_note = result.is_err().then(left_behind).flatten();
-    if let Some(note) = &failure_note
-        && let Err(error) = result
-    {
-        result = Err(error.context(note.clone()));
-    }
     let cancelled = if jobs::cancellable() {
         jobs::check_cancelled()
     } else {
@@ -1403,6 +1395,10 @@ fn run_call(
                 .err()
                 .and_then(|error| error.downcast_ref::<roles::HardCapReached>().cloned())
         });
+    // A completed turn can still fail the hard cap check and leave files on disk.
+    let failure_note = (result.is_err() || hard_cap.is_some())
+        .then(left_behind)
+        .flatten();
     let used_tokens = measurement
         .as_ref()
         .map_or(0, |measurement| roles::weighted_tokens(measurement.usage));
@@ -1475,12 +1471,18 @@ fn run_call(
         seconds,
     };
     if let Some(cap) = hard_cap {
-        return Err(stopped.stop(cap.into(), did_work, deliverables_before.kept_changes()));
+        let mut error = anyhow::Error::new(cap);
+        if let Some(note) = failure_note {
+            error = error.context(note);
+        }
+        return Err(stopped.stop(error, did_work, deliverables_before.kept_changes()));
     }
-    let result = match result {
-        Err(error) => Err(stopped.stop(error, did_work, None)),
-        ok => ok,
-    };
+    let result = result.map_err(|mut error| {
+        if let Some(note) = &failure_note {
+            error = error.context(note.clone());
+        }
+        stopped.stop(error, did_work, None)
+    });
     if let Some(error) = session.bookkeeping_error {
         return Err(error);
     }

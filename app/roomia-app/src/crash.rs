@@ -588,25 +588,18 @@ pub(crate) fn cpu_pct(before: (u64, u64), after: (u64, u64)) -> Option<f64> {
 }
 
 fn loadavg() -> String {
-    fs::read_to_string("/proc/loadavg")
+    platform_crash::load_average_text()
         .map(|t| t.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|_| "unknown".to_owned())
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn rss_kib() -> Option<u64> {
-    let statm = fs::read_to_string("/proc/self/statm").ok()?;
+    let statm = platform_crash::process_memory_text()?;
     parse_statm_rss_kib(&statm, platform_crash::page_bytes().ok()?)
 }
 
 fn mem_available_kib() -> Option<u64> {
-    parse_mem_available_kib(&fs::read_to_string("/proc/meminfo").ok()?)
-}
-
-fn boot_id() -> Option<String> {
-    fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    parse_mem_available_kib(&platform_crash::system_memory_text()?)
 }
 
 fn read_trim(path: &Path) -> Option<String> {
@@ -915,9 +908,7 @@ struct Beat {
 }
 
 fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
-    let cpu = fs::read_to_string("/proc/stat")
-        .ok()
-        .and_then(|t| parse_cpu_times(&t));
+    let cpu = platform_crash::cpu_times_text().and_then(|t| parse_cpu_times(&t));
     let cpu_pct = beat.cpu.zip(cpu).and_then(|(a, b)| cpu_pct(a, b));
     beat.cpu = cpu.or(beat.cpu);
     let power = (beat.sensors.ac(), beat.sensors.nvidia_status());
@@ -983,7 +974,7 @@ pub fn init() {
     let marker = dir.join("app-run.json");
     let heartbeat = dir.join("app-heartbeat.json");
     let now = Local::now();
-    let boot = boot_id();
+    let boot = platform_crash::boot_id();
     if let Some(stale) = check_stale_marker(
         &marker,
         &heartbeat,

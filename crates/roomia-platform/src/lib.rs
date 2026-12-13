@@ -364,6 +364,43 @@ pub mod crash {
         imp::page_bytes()
     }
 
+    /// Linux load averages and scheduler counts, if available.
+    pub fn load_average_text() -> Option<String> {
+        read_proc("loadavg")
+    }
+
+    /// Linux memory accounting for the current process, in pages.
+    pub fn process_memory_text() -> Option<String> {
+        read_proc("self/statm")
+    }
+
+    /// Linux system memory counters, if available.
+    pub fn system_memory_text() -> Option<String> {
+        read_proc("meminfo")
+    }
+
+    /// The running system's boot identifier, if available.
+    pub fn boot_id() -> Option<String> {
+        read_proc("sys/kernel/random/boot_id")
+            .map(|text| text.trim().to_owned())
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Linux system CPU counters, if available.
+    pub fn cpu_times_text() -> Option<String> {
+        read_proc("stat")
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    fn read_proc(name: &str) -> Option<String> {
+        std::fs::read_to_string(Path::new("/proc").join(name)).ok()
+    }
+
+    #[cfg(not(all(unix, target_os = "linux")))]
+    fn read_proc(_name: &str) -> Option<String> {
+        None
+    }
+
     /// Run `copy` on a background thread with the stderr pipe and the original stderr.
     /// Returns unsupported on Windows.
     pub fn redirect_stderr(copy: impl FnOnce(File, File) + Send + 'static) -> io::Result<()> {
