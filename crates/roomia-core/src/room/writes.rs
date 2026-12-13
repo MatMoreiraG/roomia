@@ -19,17 +19,32 @@ fn inode(meta: &Metadata) -> u64 {
     roomia_platform::fs::file_key(meta).map_or(0, |key| key.inode())
 }
 
-pub(crate) const FILES: &[&str] = &[
+const APPEND_LOGS: &[&str] = &[
     "minutes.md",
-    "board.md",
     "costs.log",
     "events.jsonl",
-    "leader-inbox.json",
     "vault-metrics.jsonl",
+];
+const REPLACED_FILES: &[&str] = &[
+    "board.md",
+    "leader-inbox.json",
     "vault-index.json",
     "sessions.json",
     "sessions.json.bak",
 ];
+
+fn standard_room(room: &Path) -> bool {
+    room.file_name().is_some_and(|name| name == ".roomia")
+}
+
+pub(crate) fn files(room: &Path) -> impl Iterator<Item = &'static str> {
+    let replaced = if standard_room(room) {
+        REPLACED_FILES
+    } else {
+        &[]
+    };
+    APPEND_LOGS.iter().chain(replaced).copied()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
@@ -119,7 +134,7 @@ impl Snapshot {
         );
         let mut journal: Journal = state::read_json(&journal_path)?;
         let mut snapshot = BTreeMap::new();
-        for &name in FILES {
+        for name in files(room) {
             let entry = journal.entry(name.into()).or_default();
             entry.observe(Stamp::read(&room.join(name), &[])?.0)?;
             snapshot.insert(name, (entry.stamp.clone(), entry.unexplained));
@@ -141,6 +156,9 @@ impl Snapshot {
 }
 
 pub(crate) fn append<T>(path: &Path, bytes: &[u8], write: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !eligible(path) {
+        return write();
+    }
     record(path, bytes, None, write)
 }
 
@@ -150,7 +168,7 @@ pub(super) fn replace<T>(
     file: &File,
     write: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    if !eligible(path) {
+    if !path.parent().is_some_and(standard_room) || !eligible(path) {
         return write();
     }
     record(path, bytes, Some(file.metadata()?), write)
@@ -158,12 +176,8 @@ pub(super) fn replace<T>(
 
 fn eligible(path: &Path) -> bool {
     path.parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == ".roomia")
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| FILES.contains(&name))
+        .zip(path.file_name().and_then(|name| name.to_str()))
+        .is_some_and(|(room, name)| files(room).any(|file| file == name))
 }
 
 fn record<T>(
@@ -172,9 +186,6 @@ fn record<T>(
     replacement: Option<Metadata>,
     write: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    if !eligible(path) {
-        return write();
-    }
     // Room bookkeeping still works when audit state is unavailable. An audit can
     // only exempt the write if it sees a verified receipt.
     let Ok((journal_path, _lock, mut journal)) = writer_state(path) else {
