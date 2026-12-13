@@ -1,7 +1,6 @@
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -83,10 +82,7 @@ fn agents_file(dir: &Path, file: &str) -> Option<File> {
     if !path.starts_with(&dir) {
         return None;
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+    let file = roomia_core::platform::os::fs::open_nofollow(&path, OpenOptions::new().read(true))
         .ok()?;
     file.metadata().ok()?.is_file().then_some(file)
 }

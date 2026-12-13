@@ -16,10 +16,11 @@ use serde_json::{Map, Value, json};
 use std::{
     env, fs,
     io::{IsTerminal, Read, Write},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
 };
+
+use roomia_core::platform::os;
 
 use crate::providers::{claude_code, codex};
 
@@ -73,19 +74,11 @@ fn read_secret(prompt: &str) -> Result<String> {
     Ok(secret)
 }
 
-fn libc_nofollow() -> i32 {
-    libc::O_NOFOLLOW
-}
-
 fn read_saved_secret(path: &Path) -> Result<String> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc_nofollow())
-        .open(path)?;
+    let mut file = os::fs::open_nofollow(path, fs::OpenOptions::new().read(true))?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && meta.mode() & 0o077 == 0,
+        meta.is_file() && os::fs::is_private(&meta),
         "{} must be a regular file readable only by you (chmod 600)",
         path.display()
     );
@@ -95,17 +88,8 @@ fn read_saved_secret(path: &Path) -> Result<String> {
 }
 
 fn save_secret(dir: &Path, secret: &str) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc_nofollow())
-        .open(dir.join(SECRET))?;
-    // `mode` only applies on creation; an older file may have looser permissions.
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    file.write_all(secret.as_bytes())?;
+    // Mode 0o600 even over an older looser file, refusing a symlink (no mode bits on Windows).
+    os::fs::write_private(&dir.join(SECRET), secret.as_bytes())?;
     Ok(())
 }
 
@@ -145,10 +129,7 @@ fn config_root() -> Result<PathBuf> {
 fn save(map: &Map<String, Value>) -> Result<()> {
     let path = store()?;
     let parent = path.parent().context("no config directory")?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)?;
+    os::fs::create_private_dir(parent)?;
     let temp = path.with_extension("json.tmp");
     fs::write(&temp, serde_json::to_string_pretty(map)? + "\n")?;
     fs::rename(temp, path)?;
@@ -458,10 +439,7 @@ pub fn add(
         "subscription tokens exist only for claude; use login or key"
     );
     confirm(yes)?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+    os::fs::create_private_dir(&dir)?;
     if service == "claude" {
         claude_code::account::write_settings(&dir)?;
     }

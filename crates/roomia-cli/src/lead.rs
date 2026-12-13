@@ -13,7 +13,6 @@
 
 use std::{
     env, fs,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -234,10 +233,7 @@ pub fn run(
     let session = session_args(&lead.service, resume, extra)?;
     let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
     if let Some(dir) = &lead.dir {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
+        roomia_core::platform::os::fs::create_private_dir(dir)
             .with_context(|| format!("could not create {}", dir.display()))?;
     }
     if let Some(note) = providers::codex::lead::instructions_note(&lead, &home) {
@@ -454,63 +450,24 @@ fn write_skeleton(room: &Path, lead: &Lead, run: &str, started: chrono::DateTime
 
 /// The parent's signal handling while the CLI runs.
 mod signals {
-    use std::{
-        os::unix::process::ExitStatusExt,
-        process::ExitStatus,
-        sync::atomic::{AtomicI32, Ordering},
-    };
+    use std::process::ExitStatus;
 
-    static CHILD: AtomicI32 = AtomicI32::new(0);
+    use roomia_core::platform::os::process;
 
-    extern "C" fn forward(signal: libc::c_int) {
-        let pid = CHILD.load(Ordering::Relaxed);
-        if pid > 0 {
-            // SAFETY: kill is async-signal-safe.
-            unsafe {
-                libc::kill(pid, signal);
-            }
-        }
-    }
-
-    extern "C" fn ignore(_: libc::c_int) {}
-
-    /// Catch (not ignore) the signals, so the CLI starts with their default actions: caught
-    /// signals are reset by exec, ignored ones would be inherited. A signal this process
-    /// inherited as ignored stays ignored, as the CLI had it before.
+    /// Ignore SIGINT and SIGQUIT and forward SIGHUP and SIGTERM to the CLI (see
+    /// `process::install_forwarding`).
     pub(super) fn install() {
-        for (signal, handler) in [
-            (libc::SIGINT, ignore as extern "C" fn(libc::c_int)),
-            (libc::SIGQUIT, ignore),
-            (libc::SIGHUP, forward),
-            (libc::SIGTERM, forward),
-        ] {
-            // SAFETY: plain sigaction calls with zeroed, then filled, structures.
-            unsafe {
-                let mut old: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
-                    || old.sa_sigaction == libc::SIG_IGN
-                {
-                    continue;
-                }
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = handler as usize;
-                action.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut action.sa_mask);
-                libc::sigaction(signal, &action, std::ptr::null_mut());
-            }
-        }
+        // Windows has no such signals: the platform reports Unsupported and nothing is set up.
+        let _ = process::install_forwarding();
     }
 
     pub(super) fn forward_to(pid: u32) {
-        CHILD.store(i32::try_from(pid).unwrap_or(0), Ordering::Relaxed);
+        let _ = process::forward_stop_to(pid);
     }
 
     /// The CLI's exit code, or 128 + the signal that ended it.
     pub(super) fn exit_code(status: ExitStatus) -> i32 {
-        status
-            .code()
-            .or_else(|| status.signal().map(|signal| 128 + signal))
-            .unwrap_or(1)
+        process::exit_code(&status)
     }
 }
 

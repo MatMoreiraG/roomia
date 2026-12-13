@@ -238,6 +238,11 @@ pub(crate) fn open_lock_target(dir: &Path) -> io::Result<File> {
         .open(dir.join(".roomia.lock"))
 }
 
+/// `std` cannot open a directory to flush it on Windows, and NTFS commits renames itself.
+pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Rename over `dest`, retrying a few times while another process holds it open.
 pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
     let mut attempt = 0;

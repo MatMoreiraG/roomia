@@ -5,6 +5,9 @@ use std::{
 
 use anyhow::Result;
 
+/// The neutral OS layer, re-exported for crates that do not depend on it directly.
+pub use roomia_platform as os;
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 

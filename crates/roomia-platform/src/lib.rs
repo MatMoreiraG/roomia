@@ -145,7 +145,9 @@ pub mod process {
     use crate::imp;
 
     #[cfg(target_os = "linux")]
-    pub use crate::linux::{ancestors, environ_has, exe_name, exited, signal_checked, tree_cpu_ms};
+    pub use crate::linux::{
+        ancestors, environ_has, exe_name, exited, process_gone, signal_checked, tree_cpu_ms,
+    };
 
     /// A process id with its start time, so a reused pid is told apart.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,6 +465,12 @@ pub mod fs {
         let file = imp::open_lock_target(dir)?;
         file.lock()?;
         Ok(DirLock(file))
+    }
+
+    /// Flush the directory `dir` to disk, so a rename into it survives a crash. A no-op on
+    /// Windows.
+    pub fn sync_dir(dir: &Path) -> io::Result<()> {
+        imp::sync_dir(dir)
     }
 
     /// Replace `dest` with `tmp`: a rename, retried where the platform reports a sharing

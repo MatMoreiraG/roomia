@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::Path,
 };
@@ -233,8 +233,7 @@ impl Grants {
         temp.as_file().sync_all()?;
         temp.persist(path)
             .with_context(|| format!("replacing {}", path.display()))?;
-        #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
+        roomia_core::platform::os::fs::sync_dir(parent)?;
         Ok(())
     }
 

@@ -142,6 +142,12 @@ pub fn exited(pid: u32, birth: Option<u64>) -> io::Result<bool> {
     }
 }
 
+/// Whether `error`, from reading a process's `/proc` entry, means the process is gone
+/// (`NotFound` or `ESRCH`).
+pub fn process_gone(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 /// Whether `pid`'s environment holds `entry` (`NAME=value`); `None` while it is empty, as it is
 /// for a moment while a new process starts.
 pub fn environ_has(pid: u32, entry: &[u8]) -> io::Result<Option<bool>> {

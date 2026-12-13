@@ -364,6 +364,10 @@ pub(crate) fn open_lock_target(dir: &Path) -> io::Result<File> {
     File::open(dir)
 }
 
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
 pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
     fs::rename(tmp, dest)
 }

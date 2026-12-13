@@ -447,41 +447,14 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 
 #[cfg(target_os = "linux")]
 mod process {
-    use std::{
-        collections::BTreeSet,
-        fs,
-        io::{self, ErrorKind},
-        os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    };
-
     use anyhow::{Result, bail};
-    use nix::libc;
+    use roomia_platform::process::{self as os, Check, Stop};
 
     use super::{LeftoverProcess, Liveness};
 
     /// Check the process itself, even if it has since exec'd with a different environment.
     pub(super) fn exited(pid: u32, birth: Option<u64>) -> Result<bool> {
-        let line = match fs::read(format!("/proc/{pid}/stat")) {
-            Ok(line) => line,
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                return Ok(true);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let line = String::from_utf8_lossy(&line);
-        if let Some((_, fields)) = line.rsplit_once(')') {
-            let mut fields = fields.split_whitespace();
-            if matches!(fields.next(), Some("Z" | "X")) {
-                return Ok(true);
-            }
-            if let Some(current) = fields.nth(18).and_then(|field| field.parse::<u64>().ok()) {
-                return Ok(birth.is_some_and(|birth| birth != current));
-            }
-        }
-        bail!("could not check whether process {pid} exited")
+        Ok(os::exited(pid, birth)?)
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -500,11 +473,11 @@ mod process {
             }
         }
 
-        fn number(self) -> i32 {
+        fn stop(self) -> Stop {
             match self {
-                Self::Hangup => libc::SIGHUP,
-                Self::Terminate => libc::SIGTERM,
-                Self::Kill => libc::SIGKILL,
+                Self::Hangup => Stop::Hangup,
+                Self::Terminate => Stop::Terminate,
+                Self::Kill => Stop::Kill,
             }
         }
     }
@@ -512,14 +485,6 @@ mod process {
     pub(super) enum Sent {
         Sent,
         Gone,
-    }
-
-    /// Whether `pid`'s environment holds `entry`; `None` while it is empty, as it is for a
-    /// moment while a new process starts.
-    fn environ_has(pid: u32, entry: &[u8]) -> io::Result<Option<bool>> {
-        let environ = fs::read(format!("/proc/{pid}/environ"))?;
-        Ok((!environ.is_empty())
-            .then(|| environ.split(|byte| *byte == 0).any(|item| item == entry)))
     }
 
     fn marker(run: &str) -> Vec<u8> {
@@ -536,18 +501,13 @@ mod process {
         if birth.is_some_and(|birth| birth != current) {
             return Liveness::Gone;
         }
-        match environ_has(pid, &marker(run)) {
+        match os::environ_has(pid, &marker(run)) {
             Ok(Some(true)) if birth.is_some() => Liveness::Running,
             // Without a recorded start time the run id alone is not enough to signal it.
             Ok(Some(true)) => Liveness::Unverified("no start time was recorded".into()),
             Ok(Some(false)) => Liveness::Gone,
             Ok(None) => Liveness::Unverified("its environment is empty (still starting?)".into()),
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                Liveness::Gone
-            }
+            Err(error) if os::process_gone(&error) => Liveness::Gone,
             Err(error) => Liveness::Unverified(format!("its environment cannot be read: {error}")),
         }
     }
@@ -560,149 +520,53 @@ mod process {
         run: &str,
         signal: Signal,
     ) -> Result<Sent> {
-        let Ok(raw_pid) = i32::try_from(pid) else {
-            bail!("invalid process id {pid}");
-        };
-        // SAFETY: plain system call; the result is checked before use.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0) };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(Sent::Gone);
-            }
-            bail!("could not open process {pid} to signal it safely: {error}");
+        let mut unverified = None;
+        let sent = os::signal_checked(
+            pid,
+            || match liveness(pid, birth, run) {
+                Liveness::Running => Check::Verified,
+                Liveness::Gone => Check::Gone,
+                Liveness::Unverified(why) => {
+                    unverified = Some(why.clone());
+                    Check::Unverified(why)
+                }
+            },
+            signal.stop(),
+        );
+        if let Some(why) = unverified {
+            bail!("process {pid} is not verified as the recorded leader ({why}); not signalled")
         }
-        // SAFETY: `fd` is a new descriptor this function owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        match liveness(pid, birth, run) {
-            Liveness::Running => {}
-            Liveness::Gone => return Ok(Sent::Gone),
-            Liveness::Unverified(why) => {
-                bail!("process {pid} is not verified as the recorded leader ({why}); not signalled")
-            }
+        match sent {
+            Ok(true) => Ok(Sent::Sent),
+            Ok(false) => Ok(Sent::Gone),
+            Err(error) => Err(error.into()),
         }
-        // SAFETY: plain system call on a descriptor this function owns.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                fd.as_raw_fd(),
-                signal.number(),
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(Sent::Gone);
-            }
-            bail!("could not send {} to process {pid}: {error}", signal.name());
-        }
-        Ok(Sent::Sent)
-    }
-
-    struct Stat {
-        pid: u32,
-        parent: u32,
-        zombie: bool,
-        cpu_ticks: u64,
-    }
-
-    fn stat(pid: &str) -> Option<Stat> {
-        let line = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let mut fields = line.rsplit_once(')')?.1.split_whitespace();
-        let state = fields.next()?;
-        let parent = fields.next()?.parse().ok()?;
-        let mut rest = fields.skip(9);
-        let user: u64 = rest.next()?.parse().ok()?;
-        let system: u64 = rest.next()?.parse().ok()?;
-        Some(Stat {
-            pid: pid.parse().ok()?,
-            parent,
-            zombie: matches!(state, "Z" | "X"),
-            cpu_ticks: user + system,
-        })
-    }
-
-    fn all() -> Vec<Stat> {
-        fs::read_dir("/proc")
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let name = name.to_str()?;
-                name.bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| stat(name))?
-            })
-            .collect()
     }
 
     /// Processor time used by `pid` and its live descendants, in milliseconds.
     pub(super) fn tree_cpu_ms(pid: u32) -> Option<u64> {
-        let all = all();
-        all.iter().find(|stat| stat.pid == pid && !stat.zombie)?;
-        let mut tree = BTreeSet::from([pid]);
-        loop {
-            let before = tree.len();
-            for stat in &all {
-                if tree.contains(&stat.parent) {
-                    tree.insert(stat.pid);
-                }
-            }
-            if tree.len() == before {
-                break;
-            }
-        }
-        let ticks: u64 = all
-            .iter()
-            .filter(|stat| tree.contains(&stat.pid))
-            .map(|stat| stat.cpu_ticks)
-            .sum();
-        // SAFETY: sysconf has no preconditions.
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        let hz = u64::try_from(hz).ok().filter(|hz| *hz > 0).unwrap_or(100);
-        Some(ticks * 1000 / hz)
+        os::tree_cpu_ms(pid)
     }
 
     /// `pid` and its ancestors.
     pub(super) fn ancestors(pid: u32) -> Vec<u32> {
-        let mut found = vec![pid];
-        let mut current = pid;
-        while current > 1 && found.len() < 64 {
-            let Some(stat) = stat(&current.to_string()) else {
-                break;
-            };
-            if stat.parent == current || stat.parent == 0 {
-                break;
-            }
-            found.push(stat.parent);
-            current = stat.parent;
-        }
-        found
+        os::ancestors(pid)
     }
 
     /// Live processes carrying the run id, apart from known clipboard helpers.
     pub(super) fn carrying(run: &str) -> Vec<LeftoverProcess> {
         let marker = marker(run);
-        let mut processes: Vec<_> = all()
+        let mut processes: Vec<_> = os::list()
             .into_iter()
-            .filter(|stat| !stat.zombie)
-            .filter(|stat| matches!(environ_has(stat.pid, &marker), Ok(Some(true))))
-            .filter_map(|stat| {
-                let pid = stat.pid;
-                let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
-                let name = exe.as_ref().and_then(|path| path.file_name());
-                if matches!(
-                    name.and_then(|name| name.to_str()),
-                    Some("wl-copy" | "xclip" | "xsel")
-                ) {
+            .filter(|info| !info.exited)
+            .filter(|info| matches!(os::environ_has(info.pid, &marker), Ok(Some(true))))
+            .filter_map(|info| {
+                let pid = info.pid;
+                let name = os::exe_name(pid);
+                if matches!(name.as_deref(), Some("wl-copy" | "xclip" | "xsel")) {
                     return None;
                 }
                 let name = name
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .or_else(|| fs::read_to_string(format!("/proc/{pid}/comm")).ok())
                     .map(|name| name.chars().filter(|c| !c.is_control()).collect())
                     .unwrap_or_else(|| "unknown process".into());
                 Some(LeftoverProcess { pid, name })
