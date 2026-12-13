@@ -70,6 +70,8 @@ fn pressure_avg10(pressure: &str) -> f64 {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cost {
     pub peak_mb: u64,
+    /// How many measured runs the number comes from; 0 for a language default.
+    pub learned_runs: usize,
 }
 
 pub fn default_cost(language: &str) -> Cost {
@@ -80,7 +82,10 @@ pub fn default_cost(language: &str) -> Cost {
         "java" => 3072,
         _ => 1536, // Node and all other languages.
     };
-    Cost { peak_mb }
+    Cost {
+        peak_mb,
+        learned_runs: 0,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,9 +128,13 @@ pub fn admit(
         .saturating_sub(policy.reserve_desktop_mb)
         .saturating_sub(reserved_mb);
     if free_mb < cost.peak_mb {
+        let learned = match cost.learned_runs {
+            0 => String::new(),
+            runs => format!(", learned from {runs} runs"),
+        };
         return Decision::Wait {
             reason: format!(
-                "waiting for memory, {free_mb} MB free, needs {} MB",
+                "waiting for memory, {free_mb} MB free, needs {} MB{learned}",
                 cost.peak_mb
             ),
         };
@@ -171,6 +180,13 @@ pub fn command_language(command: &str) -> &'static str {
 pub struct Gate {
     pub dir: PathBuf,
     pub policy: Policy,
+}
+
+impl Gate {
+    /// The room state folder the ledger lives in, where the learned costs are kept too.
+    pub fn room_state(&self) -> Option<&Path> {
+        self.dir.parent()
+    }
 }
 
 /// The wait between two asks starts at the first and doubles up to the second.
@@ -253,27 +269,28 @@ fn try_admit(
     Ok(Ok(Reservation { path }))
 }
 
-/// Waits until `command` may start under the room's ledger, and reserves its memory.
+/// Waits until a command that costs `cost` may start under the room's ledger, and reserves its
+/// memory. The caller picks the cost: [`default_cost`] of [`command_language`], or what the room
+/// learned (`admission_costs::cost_for`).
 ///
 /// Each refusal is passed to `waiting` (the job phase); the wait between asks doubles from
 /// `backoff.0` up to `backoff.1`. `cancelled` is checked while waiting. A host without a
 /// snapshot, or a ledger that cannot be used, admits at once.
 pub fn acquire(
     gate: &Gate,
-    command: &str,
+    cost: &Cost,
     snapshot: impl Fn() -> io::Result<Snapshot>,
     waiting: impl Fn(&str),
     cancelled: impl Fn() -> bool,
     backoff: (Duration, Duration),
 ) -> Admission {
-    let cost = default_cost(command_language(command));
     let mut delay = backoff.0;
     loop {
         if cancelled() {
             return Admission::Cancelled;
         }
         let snapshot = snapshot().ok();
-        match try_admit(&gate.dir, snapshot.as_ref(), &cost, &gate.policy) {
+        match try_admit(&gate.dir, snapshot.as_ref(), cost, &gate.policy) {
             Ok(Ok(reservation)) => return Admission::Admitted(Some(reservation)),
             Ok(Err(reason)) => waiting(&reason),
             Err(_) => return Admission::Admitted(None),
@@ -321,7 +338,7 @@ mod tests {
             ("Java", 3072),
             ("other", 1536),
         ] {
-            assert_eq!(default_cost(language), Cost { peak_mb }, "{language}");
+            assert_eq!(default_cost(language), Cost { peak_mb, learned_runs: 0 }, "{language}");
         }
     }
 
@@ -352,9 +369,29 @@ mod tests {
             mem_pressure_avg10: 0.0,
         };
         assert_eq!(
-            admit(&snapshot, 0, &Cost { peak_mb: 4500 }, &Policy::default(), 1),
+            admit(&snapshot, 0, &Cost { peak_mb: 4500, learned_runs: 0 }, &Policy::default(), 1),
             Decision::Wait {
                 reason: "waiting for memory, 3100 MB free, needs 4500 MB".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn says_when_the_cost_was_learned() {
+        let snapshot = Snapshot {
+            mem_available_mb: 6172,
+            cpu_pressure_avg10: 0.0,
+            mem_pressure_avg10: 0.0,
+        };
+        let cost = Cost {
+            peak_mb: 4500,
+            learned_runs: 7,
+        };
+        assert_eq!(
+            admit(&snapshot, 0, &cost, &Policy::default(), 1),
+            Decision::Wait {
+                reason: "waiting for memory, 3100 MB free, needs 4500 MB, learned from 7 runs"
+                    .to_owned(),
             }
         );
     }
@@ -458,7 +495,7 @@ mod tests {
         let waits = Mutex::new(Vec::new());
         let admission = acquire(
             &gate,
-            "cargo test",
+            &default_cost("rust"),
             roomy,
             |reason| waits.lock().unwrap().push(reason.to_owned()),
             || false,
@@ -487,7 +524,7 @@ mod tests {
         });
         let admission = acquire(
             &gate,
-            "cargo test",
+            &default_cost("rust"),
             roomy,
             |reason| waits.lock().unwrap().push(reason.to_owned()),
             || false,
@@ -509,7 +546,7 @@ mod tests {
         let (mut child, entry) = other_gate(&gate, 100_000);
         child.kill().unwrap();
         child.wait().unwrap();
-        let admission = acquire(&gate, "cargo test", roomy, |_| {}, || false, FAST);
+        let admission = acquire(&gate, &default_cost("rust"), roomy, |_| {}, || false, FAST);
         assert!(matches!(admission, Admission::Admitted(Some(_))));
         assert!(!entry.exists());
     }
@@ -522,7 +559,7 @@ mod tests {
         let asked = AtomicUsize::new(0);
         let admission = acquire(
             &gate,
-            "cargo test",
+            &default_cost("rust"),
             roomy,
             |_| {},
             || asked.fetch_add(1, Ordering::SeqCst) >= 5,
@@ -540,7 +577,7 @@ mod tests {
         let gate = gate(dir.path());
         let (mut child, _entry) = other_gate(&gate, 100_000);
         let unreadable = || Err(io::Error::from(io::ErrorKind::NotFound));
-        let admission = acquire(&gate, "cargo test", unreadable, |_| {}, || false, FAST);
+        let admission = acquire(&gate, &default_cost("rust"), unreadable, |_| {}, || false, FAST);
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(matches!(admission, Admission::Admitted(Some(_))));

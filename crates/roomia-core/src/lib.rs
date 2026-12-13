@@ -4,6 +4,7 @@ mod activity;
 pub mod adapter;
 pub mod adapters;
 pub mod admission;
+pub mod admission_costs;
 pub mod attribution;
 pub mod blame;
 pub mod burn;

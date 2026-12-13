@@ -2304,12 +2304,25 @@ pub(crate) fn quiet_exit_code(mut cmd: Command, timeout: Duration) -> Option<i32
 pub(crate) fn spawn_checked(
     cmd: Command,
     limits: impl Into<ProcessLimits>,
+    on_line: impl FnMut(&[u8]) -> Result<()>,
+    check: impl FnMut() -> Result<()>,
+) -> Result<Output> {
+    spawn_checked_observed(cmd, limits, |_| {}, on_line, check)
+}
+
+/// `spawn_checked` that also tells `spawned` the pid of the child once it runs (it leads its own
+/// process group), so the caller can watch the process tree while the call lasts.
+pub(crate) fn spawn_checked_observed(
+    cmd: Command,
+    limits: impl Into<ProcessLimits>,
+    spawned: impl FnOnce(u32),
     mut on_line: impl FnMut(&[u8]) -> Result<()>,
     check: impl FnMut() -> Result<()>,
 ) -> Result<Output> {
     spawn_watched(
         cmd,
         limits.into(),
+        spawned,
         |line| on_line(line).map(|()| false),
         check,
     )
@@ -2326,12 +2339,13 @@ pub(crate) fn spawn_until_final(
     limits: ProcessLimits,
     on_line: impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<(Output, bool)> {
-    spawn_watched(cmd, limits, on_line, || Ok(()))
+    spawn_watched(cmd, limits, |_| {}, on_line, || Ok(()))
 }
 
 fn spawn_watched(
     mut cmd: Command,
     limits: ProcessLimits,
+    spawned: impl FnOnce(u32),
     mut on_line: impl FnMut(&[u8]) -> Result<bool>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<(Output, bool)> {
@@ -2363,6 +2377,7 @@ fn spawn_watched(
     if limits.cli {
         jobs::update_cli(|cli| cli.spawned = true);
     }
+    spawned(child.id());
     let started = Instant::now();
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
