@@ -2,8 +2,8 @@
 //! and the short briefing that tells it. The setup is every installed account, whether it is free,
 //! its windows (5 h, weekly, monthly) with usage, thresholds and reset, and above all the leader's own
 //! account. Every rule lives in [`assess`]; `posture` in `~/.config/roomia/settings.json`
-//! (falling back to `[posture]` in `config.toml`) and `room.toml` (the room wins per field) tunes
-//! the thresholds, forces a mode or replaces a text.
+//! and `room.toml` tune the thresholds, force a mode or replace an advice text. The room wins
+//! per field.
 //!
 //! The per-action cost estimate (`action_cost`) takes the same [`Setup`]. [`assess`] and
 //! [`briefing`] are pure, so they can run at any time.
@@ -220,9 +220,8 @@ fn config_dir(home: &Path, xdg: Option<PathBuf>) -> PathBuf {
 }
 
 impl Rules {
-    /// `posture` from `settings.json` (falling back to `config.toml`), then from the room (the
-    /// room wins per field).
-    /// The user files are read from `$XDG_CONFIG_HOME/roomia`, else `HOME/.config/roomia`, like
+    /// `posture` from `settings.json`, then from `room.toml` (the room wins per field).
+    /// The user settings are read from `$XDG_CONFIG_HOME/roomia`, else `HOME/.config/roomia`, like
     /// every other roomia config reader.
     pub fn load(home: Option<&Path>, room: &Path) -> Self {
         let dir = home
@@ -232,15 +231,11 @@ impl Rules {
 
     fn load_from(dir: Option<&Path>, room: &Path) -> Self {
         let mut rules = Self::default();
-        if let Some(dir) = dir {
-            if let Ok(text) = fs::read_to_string(dir.join("config.toml")) {
-                rules.apply(&text);
-            }
-            if let Ok(file) = SettingsFile::load(&dir.join(settings::FILE_NAME))
-                && let Some(table) = file.section_toml("posture")
-            {
-                rules.apply_table(table);
-            }
+        if let Some(dir) = dir
+            && let Ok(file) = SettingsFile::load(&dir.join(settings::FILE_NAME))
+            && let Some(table) = file.section_toml("posture")
+        {
+            rules.apply_table(table);
         }
         if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
             rules.apply(&text);
@@ -1041,8 +1036,8 @@ mod tests {
         let home = dir.path();
         fs::create_dir_all(home.join(".config/roomia")).unwrap();
         fs::write(
-            home.join(".config/roomia/config.toml"),
-            "[posture]\ntight_used = 70\navoid_used = 85\n",
+            home.join(".config/roomia/settings.json"),
+            r#"{"posture": {"tight_used": 70, "avoid_used": 85}}"#,
         )
         .unwrap();
         fs::write(home.join("room.toml"), "[posture]\ntight_used = 75\n").unwrap();
@@ -1051,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_posture_from_settings_json_with_config_toml_fallback() {
+    fn loads_posture_from_settings_json() {
         // Only settings.json.
         let json_only = tempfile::tempdir().unwrap();
         let room = tempfile::tempdir().unwrap();
@@ -1067,50 +1062,6 @@ mod tests {
         assert_eq!(rules.tight_used, 62.5);
         assert_eq!(rules.leader.as_deref(), Some("claude2"));
         assert_eq!(rules.advice(Mode::Balanced), "From JSON.");
-
-        // Only config.toml.
-        let toml_only = tempfile::tempdir().unwrap();
-        let config = toml_only.path().join(".config/roomia");
-        fs::create_dir_all(&config).unwrap();
-        fs::write(
-            config.join("config.toml"),
-            "[posture]\nmode = \"conserve\"\ntight_used = 70\navoid_used = 85\n",
-        )
-        .unwrap();
-        let rules = Rules::load_from(Some(&config_dir(toml_only.path(), None)), room.path());
-        assert_eq!(rules.mode, Some(Mode::Conserve));
-        assert_eq!((rules.tight_used, rules.avoid_used), (70.0, 85.0));
-
-        // Both present with a conflict: settings.json wins per field, config.toml fills the rest.
-        let both = tempfile::tempdir().unwrap();
-        let config = both.path().join(".config/roomia");
-        fs::create_dir_all(&config).unwrap();
-        fs::write(
-            config.join("config.toml"),
-            "[posture]\nmode = \"conserve\"\ntight_used = 70\navoid_used = 85\nleader = \"codex\"\n",
-        )
-        .unwrap();
-        fs::write(
-            config.join("settings.json"),
-            r#"{"posture": {"mode": "balanced", "tight_used": 65}}"#,
-        )
-        .unwrap();
-        let rules = Rules::load_from(Some(&config_dir(both.path(), None)), room.path());
-        assert_eq!(rules.mode, Some(Mode::Balanced));
-        assert_eq!(rules.tight_used, 65.0);
-        assert_eq!(rules.avoid_used, 85.0);
-        assert_eq!(rules.leader.as_deref(), Some("codex"));
-
-        // room.toml still wins over both user files.
-        fs::write(
-            room.path().join("room.toml"),
-            "[posture]\ntight_used = 55\n",
-        )
-        .unwrap();
-        let rules = Rules::load_from(Some(&config_dir(both.path(), None)), room.path());
-        assert_eq!(rules.tight_used, 55.0);
-        assert_eq!(rules.mode, Some(Mode::Balanced));
-        assert_eq!(rules.avoid_used, 85.0);
     }
 
     #[test]

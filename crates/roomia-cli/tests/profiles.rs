@@ -256,6 +256,14 @@ fn init_with_a_profile_writes_its_settings_and_the_default_comes_from_config() -
     let output = fixture.roomia(&["init"])?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("with profile small"));
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.config().join("settings.json"))?)?;
+    assert_eq!(settings["profile"]["default"], "small");
+    assert!(!fixture.config().join("config.toml").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.config().join("config.toml.migrated"))?,
+        "[profile]\ndefault = \"small\"\n"
+    );
     let room = fixture.room();
     let config = fs::read_to_string(room.join("room.toml"))?;
     assert!(config.contains("name = \"small\""), "{config}");
@@ -282,7 +290,7 @@ fn init_with_a_profile_writes_its_settings_and_the_default_comes_from_config() -
 }
 
 #[test]
-fn init_default_profile_reads_settings_json_before_config_toml() -> Result<()> {
+fn init_keeps_the_json_default_profile_during_migration() -> Result<()> {
     // Only settings.json.
     let fixture = Fixture::new()?;
     fixture.install("codex")?;
@@ -295,14 +303,14 @@ fn init_default_profile_reads_settings_json_before_config_toml() -> Result<()> {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("with profile from-json"));
 
-    // Both settings.json and config.toml with a conflict: settings.json wins.
+    // Keep the profile table from settings.json and migrate the missing chairs table.
     let conflict = Fixture::new()?;
     conflict.install("codex")?;
     conflict.profile("from-json", "agents = [\"codex\"]\n[room]\nchairs = 2\n")?;
     conflict.profile("from-toml", "agents = [\"codex\"]\n[room]\nchairs = 5\n")?;
     fs::write(
         conflict.config().join("config.toml"),
-        "[profile]\ndefault = \"from-toml\"\n",
+        "[profile]\ndefault = \"from-toml\"\n[chairs]\ncodex = 4\n",
     )?;
     fs::write(
         conflict.config().join("settings.json"),
@@ -313,6 +321,38 @@ fn init_default_profile_reads_settings_json_before_config_toml() -> Result<()> {
     assert!(stdout(&output).contains("with profile from-json"));
     let room_toml = fs::read_to_string(conflict.room().join("room.toml"))?;
     assert!(room_toml.contains("chairs = 2"), "{room_toml}");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(conflict.config().join("settings.json"))?)?;
+    assert_eq!(settings["profile"]["default"], "from-json");
+    assert_eq!(settings["chairs"]["codex"], 4);
+    assert!(!conflict.config().join("config.toml").exists());
+    assert!(conflict.config().join("config.toml.migrated").is_file());
+    Ok(())
+}
+
+#[test]
+fn profile_show_reports_broken_legacy_config_and_keeps_both_files() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let config = fixture.config();
+    let legacy = config.join("config.toml");
+    let settings = config.join("settings.json");
+    let broken = "[profile\ndefault = 'mine'\n";
+    let json = r#"{"future":{"keep":true}}"#;
+    fs::write(&legacy, broken)?;
+    fs::write(&settings, json)?;
+
+    let output = fixture.roomia(&["profile", "show"])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).starts_with("# profile standard"));
+    let errors = stderr(&output);
+    assert_eq!(errors.matches("could not migrate").count(), 1, "{errors}");
+    assert!(
+        errors.contains("config.toml") && errors.contains("parsing"),
+        "{errors}"
+    );
+    assert_eq!(fs::read_to_string(&legacy)?, broken);
+    assert_eq!(fs::read_to_string(&settings)?, json);
+    assert!(!config.join("config.toml.migrated").exists());
     Ok(())
 }
 
@@ -444,6 +484,7 @@ fn profile_list_and_show() -> Result<()> {
 fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Result<()> {
     let fixture = Fixture::new()?;
     let legacy = fixture.config().join("config.toml");
+    let archive = fixture.config().join("config.toml.migrated");
     let legacy_text = "# mine\n[posture]\nmode = \"balanced\"\n";
     fs::write(&legacy, legacy_text)?;
     let settings = fixture.config().join("settings.json");
@@ -454,11 +495,12 @@ fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Resul
     let text = fs::read_to_string(fixture.config().join("profiles/mine.toml"))?;
     assert!(text.contains("leader_may_change = []"), "{text}");
     assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
-    // setup writes settings.json, keeps unknown keys, and never touches config.toml.
-    assert_eq!(fs::read_to_string(&legacy)?, legacy_text);
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_to_string(&archive)?, legacy_text);
     let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
     assert_eq!(saved["profile"]["default"], "mine");
     assert_eq!(saved["future"]["keep"], true);
+    assert_eq!(saved["posture"]["mode"], "balanced");
 
     // Never over an existing profile; another name can stay out of the default.
     let again = fixture.roomia(&["setup", "--yes"])?;
@@ -476,7 +518,8 @@ fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Resul
     assert!(other.status.success(), "{}", stderr(&other));
     let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
     assert_eq!(saved["profile"]["default"], "mine");
-    assert_eq!(fs::read_to_string(&legacy)?, legacy_text);
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_to_string(&archive)?, legacy_text);
 
     let init = fixture.roomia(&["init"])?;
     assert!(init.status.success(), "{}", stderr(&init));

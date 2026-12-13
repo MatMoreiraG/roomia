@@ -579,58 +579,27 @@ pub(crate) fn lock_chairs() -> Result<fs::File> {
     Ok(file)
 }
 
-/// Maximum running jobs per agent over all rooms, from `[chairs]` in the user-wide config text.
-/// Zero, negative and non-integer values are ignored.
-pub fn parse_caps(text: &str) -> BTreeMap<String, usize> {
-    let Ok(mut root) = toml::from_str::<toml::Table>(text) else {
-        return BTreeMap::new();
-    };
-    let Some(toml::Value::Table(table)) = root.remove("chairs") else {
-        return BTreeMap::new();
-    };
-    parse_caps_table(table)
-}
-
-fn parse_caps_table(table: toml::Table) -> BTreeMap<String, usize> {
-    table
-        .into_iter()
-        .filter_map(|(agent, cap)| {
-            let cap = usize::try_from(cap.as_integer()?).ok()?;
-            (cap > 0).then_some((agent, cap))
-        })
-        .collect()
-}
-
-/// The caps in `settings.json` in the roomia config folder `config` (falling back to
-/// `config.toml` there); none when neither file sets them. When both define an agent,
-/// `settings.json` wins. Callers pass [`crate::quota::config_root`], which follows
-/// `XDG_CONFIG_HOME`. A `settings.json` that fails its checks elsewhere (one bad key) still gives
-/// its `chairs` caps, with a warning, so a typo never lifts a cap.
+/// The caps in `settings.json` in the roomia config folder. Callers pass
+/// [`crate::quota::config_root`], which follows `XDG_CONFIG_HOME`. A `settings.json` that fails
+/// validation still gives its valid chair caps, with a warning, so a typo never lifts a cap.
 pub fn user_caps(config: Option<&Path>) -> BTreeMap<String, usize> {
     let Some(dir) = config else {
         return BTreeMap::new();
     };
-    let mut caps = fs::read_to_string(dir.join("config.toml"))
-        .map(|text| parse_caps(&text))
-        .unwrap_or_default();
     let path = dir.join(crate::settings::FILE_NAME);
     match crate::settings::SettingsFile::load(&path) {
-        Ok(file) => {
-            if let Some(table) = file.section_toml("chairs") {
-                caps.extend(parse_caps_table(table));
-            }
-        }
+        Ok(file) => file.settings().chairs.clone(),
         Err(error) => {
-            if let Ok(text) = fs::read_to_string(&path) {
-                eprintln!(
-                    "roomia: {} is not valid ({error:#}); using only its chairs caps",
-                    path.display()
-                );
-                caps.extend(chairs_from_json(&text));
-            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                return BTreeMap::new();
+            };
+            eprintln!(
+                "roomia: {} is not valid ({error:#}); using only its chairs caps",
+                path.display()
+            );
+            chairs_from_json(&text)
         }
     }
-    caps
 }
 
 /// The positive integer caps of the `chairs` object of a settings.json text.
@@ -644,7 +613,7 @@ fn chairs_from_json(text: &str) -> BTreeMap<String, usize> {
     chairs
         .into_iter()
         .filter_map(|(agent, cap)| {
-            let cap = usize::try_from(cap.as_i64()?).ok()?;
+            let cap = usize::try_from(cap.as_u64()?).ok()?;
             (cap > 0).then_some((agent, cap))
         })
         .collect()
@@ -1135,28 +1104,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_chair_caps_from_the_user_config() {
-        let caps = parse_caps(
-            "[statusline]\nkeep_prompts = 2\n[chairs]\ncodex = 3\nlocal = 1\nagy = 0\nclaude = \"x\"\nopencode = -1\n",
-        );
-        assert_eq!(
-            caps,
-            BTreeMap::from([("codex".to_owned(), 3), ("local".to_owned(), 1)])
-        );
-        assert!(parse_caps("[statusline]\nicons = \"text\"").is_empty());
-        assert!(parse_caps("not toml [").is_empty());
+    fn reads_chair_caps_from_settings_json() {
         assert!(user_caps(None).is_empty());
         let dir = tempfile::tempdir().unwrap();
-        assert!(user_caps(Some(dir.path())).is_empty());
-        fs::write(dir.path().join("config.toml"), "[chairs]\ncodex = 2\n").unwrap();
-        assert_eq!(user_caps(Some(dir.path())).get("codex"), Some(&2));
-    }
-
-    #[test]
-    fn reads_chair_caps_from_settings_json_with_config_toml_fallback() {
-        // Only settings.json.
-        let json_only = tempfile::tempdir().unwrap();
-        let config = json_only.path();
+        let config = dir.path();
+        assert!(user_caps(Some(config)).is_empty());
         fs::write(
             config.join("settings.json"),
             r#"{"chairs": {"codex": 4, "local": 1}}"#,
@@ -1166,41 +1118,6 @@ mod tests {
             user_caps(Some(config)),
             BTreeMap::from([("codex".to_owned(), 4), ("local".to_owned(), 1)])
         );
-
-        // Only config.toml.
-        let toml_only = tempfile::tempdir().unwrap();
-        let config = toml_only.path();
-        fs::write(
-            config.join("config.toml"),
-            "[chairs]\ncodex = 2\nclaude = 3\n",
-        )
-        .unwrap();
-        assert_eq!(
-            user_caps(Some(config)),
-            BTreeMap::from([("claude".to_owned(), 3), ("codex".to_owned(), 2)])
-        );
-
-        // Both present with a conflict: settings.json wins per agent.
-        let both = tempfile::tempdir().unwrap();
-        let config = both.path();
-        fs::write(
-            config.join("config.toml"),
-            "[chairs]\ncodex = 2\nclaude = 3\n",
-        )
-        .unwrap();
-        fs::write(
-            config.join("settings.json"),
-            r#"{"chairs": {"codex": 5, "local": 1}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            user_caps(Some(config)),
-            BTreeMap::from([
-                ("claude".to_owned(), 3),
-                ("codex".to_owned(), 5),
-                ("local".to_owned(), 1),
-            ])
-        );
     }
 
     /// W3: one bad key elsewhere in settings.json does not drop its chair caps.
@@ -1208,18 +1125,13 @@ mod tests {
     fn chair_caps_survive_a_bad_key_in_settings_json() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
-            dir.path().join("config.toml"),
-            "[chairs]\ncodex = 9\nclaude = 3\n",
-        )
-        .unwrap();
-        fs::write(
             dir.path().join("settings.json"),
             r#"{"chairs": {"codex": 2, "local": 0}, "poll": {"room_mss": 5}, "nope": true}"#,
         )
         .unwrap();
         assert_eq!(
             user_caps(Some(dir.path())),
-            BTreeMap::from([("claude".to_owned(), 3), ("codex".to_owned(), 2)])
+            BTreeMap::from([("codex".to_owned(), 2)])
         );
         assert_eq!(chairs_from_json("not json"), BTreeMap::new());
     }

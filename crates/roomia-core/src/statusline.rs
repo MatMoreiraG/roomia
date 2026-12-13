@@ -93,9 +93,6 @@ impl Config {
         let mut call_defaults = None;
         if let Some(home) = home {
             let dir = settings::config_dir_for(home);
-            if let Ok(text) = fs::read_to_string(dir.join("config.toml")) {
-                let _ = config.apply(&text, true);
-            }
             if let Ok(file) = SettingsFile::load(&dir.join(settings::FILE_NAME)) {
                 if let Some(table) = file.section_toml("on_finish") {
                     config.apply_on_finish(table);
@@ -107,7 +104,7 @@ impl Config {
             }
         }
         if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
-            let _ = config.apply(&text, false);
+            let _ = config.apply(&text);
         }
         // An account's `call_defaults.<account>.model` is its default; `[statusline.default_models]` wins.
         if let Some(call_defaults) = call_defaults {
@@ -147,27 +144,17 @@ impl Config {
         }
     }
 
-    fn apply(&mut self, text: &str, user_defaults: bool) -> Result<()> {
+    fn apply(&mut self, text: &str) -> Result<()> {
         let Ok(mut root) = toml::from_str::<toml::Table>(text) else {
             return Ok(());
         };
-        let section = root.remove("statusline");
         if let Some(toml::Value::Table(table)) = root.remove("on_finish") {
             self.apply_on_finish(table);
         }
-        let mut error = None;
-        if user_defaults && let Err(err) = self.apply_fields(root) {
-            error = Some(err);
+        if let Some(toml::Value::Table(table)) = root.remove("statusline") {
+            self.apply_fields(table)?;
         }
-        if let Some(toml::Value::Table(table)) = section
-            && let Err(err) = self.apply_fields(table)
-        {
-            error = Some(err);
-        }
-        match error {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     fn apply_on_finish(&mut self, mut table: toml::Table) {
@@ -568,11 +555,11 @@ mod tests {
     fn reads_on_finish_settings() {
         let mut config = Config::default();
         config
-            .apply("[on_finish]\nreport = false\nleave_after = 5", true)
+            .apply("[on_finish]\nreport = false\nleave_after = 5")
             .unwrap();
         assert!(!config.on_finish_report && config.leave_after_read_minutes == 5.0);
         config
-            .apply("[on_finish]\nreport = true\nleave_after = -1", false)
+            .apply("[on_finish]\nreport = true\nleave_after = -1")
             .unwrap();
         assert!(config.on_finish_report && config.leave_after_read_minutes == 5.0);
     }
@@ -581,9 +568,9 @@ mod tests {
     fn quota_is_shown_unless_the_setting_hides_it() {
         let mut config = Config::default();
         assert!(config.show_quota);
-        config.apply("[statusline]\nquota = false", false).unwrap();
+        config.apply("[statusline]\nquota = false").unwrap();
         assert!(!config.show_quota);
-        config.apply("[statusline]\nquota = true", false).unwrap();
+        config.apply("[statusline]\nquota = true").unwrap();
         assert!(config.show_quota);
     }
 
@@ -591,18 +578,12 @@ mod tests {
     fn reads_the_job_line_toggles() -> anyhow::Result<()> {
         let mut config = Config::default();
         assert!(config.show_role && config.show_chair && config.show_time && config.show_account);
-        config.apply(
-            "[statusline]\nrole = false\nchair = false\ntime = false\naccount = false",
-            false,
-        )?;
+        config.apply("[statusline]\nrole = false\nchair = false\ntime = false\naccount = false")?;
         assert!(!config.show_role);
         assert!(!config.show_chair);
         assert!(!config.show_time);
         assert!(!config.show_account);
-        config.apply(
-            "[statusline]\nrole = true\nchair = true\ntime = true\naccount = true",
-            false,
-        )?;
+        config.apply("[statusline]\nrole = true\nchair = true\ntime = true\naccount = true")?;
         assert!(config.show_role && config.show_chair && config.show_time && config.show_account);
         Ok(())
     }
@@ -655,7 +636,6 @@ mod tests {
         assert_eq!(config.model_mode, ModelMode::Auto);
         config.apply(
             "[statusline]\nmodel = 'always'\n[statusline.default_models]\nclaude3 = 'claude-sonnet-5-5'",
-            false,
         )?;
         assert_eq!(config.model_mode, ModelMode::Always);
         assert_eq!(
@@ -692,7 +672,7 @@ mod tests {
     #[test]
     fn always_shows_a_present_model_and_never_shows_one() -> anyhow::Result<()> {
         let mut config = Config::default();
-        config.apply("[statusline]\nmodel = 'always'", false)?;
+        config.apply("[statusline]\nmodel = 'always'")?;
         assert_eq!(
             config
                 .shown_model("claude3", Some("vendor/model"))
@@ -700,7 +680,7 @@ mod tests {
             Some("Model")
         );
         assert_eq!(config.shown_model("claude3", None), None);
-        config.apply("[statusline]\nmodel = 'never'", false)?;
+        config.apply("[statusline]\nmodel = 'never'")?;
         assert_eq!(config.shown_model("claude3", Some("vendor/model")), None);
         Ok(())
     }
@@ -709,7 +689,7 @@ mod tests {
     fn a_bad_model_setting_is_an_error() {
         let mut config = Config::default();
         let error = config
-            .apply("[statusline]\nmodel = 'sometimes'", false)
+            .apply("[statusline]\nmodel = 'sometimes'")
             .unwrap_err();
         assert!(error.to_string().contains("model"));
         assert_eq!(config.model_mode, ModelMode::Auto);
@@ -719,12 +699,10 @@ mod tests {
     fn reads_dismiss_settings() {
         let mut config = Config::default();
         config
-            .apply("[statusline]\ndismiss = 'leader'\nleader_grace = 30", false)
+            .apply("[statusline]\ndismiss = 'leader'\nleader_grace = 30")
             .unwrap();
         assert!(config.leader_dismiss && config.leader_grace_minutes == 30.0);
-        config
-            .apply("[statusline]\ndismiss = 'auto'", false)
-            .unwrap();
+        config.apply("[statusline]\ndismiss = 'auto'").unwrap();
         assert!(!config.leader_dismiss);
     }
 
@@ -828,8 +806,8 @@ mod tests {
         let user = home.path().join(".config/roomia");
         fs::create_dir_all(&user)?;
         fs::write(
-            user.join("config.toml"),
-            "[statusline]\nkeep_prompts = 7\nkeep_minutes = 8.5\nicons = 'text'",
+            user.join("settings.json"),
+            r#"{"statusline": {"keep_prompts": 7, "keep_minutes": 8.5, "icons": "text"}}"#,
         )?;
         fs::write(
             room.path().join("room.toml"),
@@ -843,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_statusline_from_settings_json_with_config_toml_fallback() -> anyhow::Result<()> {
+    fn loads_statusline_from_settings_json() -> anyhow::Result<()> {
         let room = tempfile::tempdir()?;
 
         // Only settings.json.
@@ -867,68 +845,18 @@ mod tests {
         );
         assert!(!config.on_finish_report);
         assert_eq!(config.leave_after_read_minutes, 4.5);
-
-        // Only config.toml.
-        let toml_only = tempfile::tempdir()?;
-        let user = toml_only.path().join(".config/roomia");
-        fs::create_dir_all(&user)?;
-        fs::write(
-            user.join("config.toml"),
-            "[statusline]\nkeep_prompts = 7\nkeep_minutes = 8.5\nicons = 'text'\n\
-             [on_finish]\nreport = false\nchannel = false\n",
-        )?;
-        let config = Config::load(Some(toml_only.path()), room.path());
-        assert_eq!(config.keep_prompts, 7);
-        assert_eq!(config.keep_minutes, 8.5);
-        assert!(config.text_icons);
-        assert!(!config.on_finish_report);
-        assert!(!config.on_finish_channel);
-
-        // Both present with a conflict: settings.json wins per key, config.toml fills the rest.
-        let both = tempfile::tempdir()?;
-        let user = both.path().join(".config/roomia");
-        fs::create_dir_all(&user)?;
-        fs::write(
-            user.join("config.toml"),
-            "[statusline]\nkeep_prompts = 7\nkeep_minutes = 8.5\nicons = 'text'\n\
-             [statusline.default_models]\nclaude = 'haiku'\ncodex = 'gpt-old'\n\
-             [on_finish]\nreport = false\nchannel = false\n",
-        )?;
-        fs::write(
-            user.join("settings.json"),
-            r#"{"statusline": {"keep_prompts": 2, "icons": "nerd",
-                    "default_models": {"claude": "sonnet"}},
-                "on_finish": {"report": true}}"#,
-        )?;
-        let config = Config::load(Some(both.path()), room.path());
-        assert_eq!(config.keep_prompts, 2);
-        assert_eq!(config.keep_minutes, 8.5);
-        assert!(!config.text_icons);
-        assert_eq!(
-            config.default_models.get("claude").map(String::as_str),
-            Some("sonnet")
-        );
-        assert_eq!(
-            config.default_models.get("codex").map(String::as_str),
-            Some("gpt-old")
-        );
-        assert!(config.on_finish_report);
-        assert!(!config.on_finish_channel);
         Ok(())
     }
 
     #[test]
     fn unrecognized_model_mode_does_not_skip_following_fields() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
         let room = tempfile::tempdir()?;
-        let user = home.path().join(".config/roomia");
-        fs::create_dir_all(&user)?;
         fs::write(
-            user.join("config.toml"),
+            room.path().join("room.toml"),
             "[statusline]\nmodel = 'bogus'\nicons = 'text'\n\
              [statusline.default_models]\nclaude = 'sonnet'\n",
         )?;
-        let config = Config::load(Some(home.path()), room.path());
+        let config = Config::load(None, room.path());
         assert_eq!(config.model_mode, ModelMode::Auto);
         assert!(config.text_icons);
         assert_eq!(

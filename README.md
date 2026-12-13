@@ -300,7 +300,12 @@ Profiles and themes live in the roomia config folder, `$XDG_CONFIG_HOME/roomia` 
 | `profiles/NAME.toml` | a room profile: every room setting except quota in one file, used by `roomia init NAME`. `standard` is built in; the rest are yours |
 | `theme.toml` | the default theme file the app reads |
 | `themes/NAME.toml` | extra themes offered in Settings > Appearance |
-| `settings.json` | your default profile and the theme picked in Settings > Appearance (`theme_file`) |
+| `settings.json` | user settings, including your default profile, posture, global chair caps, status line, job completion behavior and selected theme |
+
+On load, Roomia copies any missing `profile`, `posture`, `chairs`, `statusline` and `on_finish`
+tables from legacy `config.toml` into `settings.json`, then renames the legacy file to
+`config.toml.migrated`. Existing JSON tables take precedence in full. If the copy fails,
+Roomia reports the error and leaves both files untouched.
 
 Check a file before it bites:
 

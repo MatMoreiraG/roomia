@@ -60,7 +60,6 @@ pub fn watch_paths(room: &Room) -> WatchSet {
                 "accounts.json",
                 "names.json",
                 "settings.json",
-                "config.toml",
                 "budgets.toml",
                 "budgets",
             ]

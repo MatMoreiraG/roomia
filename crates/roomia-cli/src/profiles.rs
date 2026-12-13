@@ -260,8 +260,9 @@ fn installed_agents(dir: &Path) -> Vec<String> {
 }
 
 /// The install questionnaire: asks each profile setting with its value pre-selected and the
-/// 'leader may change' checkbox off, writes `profiles/NAME.toml` and, when chosen, sets it as the
-/// default profile. Not `interactive`, it accepts every pre-selected answer. Returns the name.
+/// 'leader may change' checkbox off, writes `profiles/NAME.toml` and, when chosen, sets
+/// `profile.default` in `settings.json`. In noninteractive mode it accepts every pre-selected
+/// answer. Returns the profile name.
 pub fn setup(
     options: &SetupOptions,
     input: &mut impl BufRead,

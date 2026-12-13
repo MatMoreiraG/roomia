@@ -340,8 +340,9 @@ Misc (budgets, routing, accounts, trust) are placeholders until plan slices 5 to
 - **settings.json** lives in the roomia config folder. It is strict JSON with no comments; help
   text is in the view, from `roomia_core::settings::FIELDS`. A missing key keeps its default, a
   missing file means every default. Keys this version does not read are listed in the page header
-  and kept on every save. The `config.toml` tables (`profile`, `posture`, `chairs`, `statusline`)
-  are kept as written and not reported; they move here in slice 8.
+  and kept on every save. Roomia copies missing `profile`, `posture`, `chairs`, `statusline`
+  and `on_finish` tables from legacy `config.toml` on load, then archives it as
+  `config.toml.migrated`. Each table already present in `settings.json` takes precedence.
 - **Saving.** Each control saves one key: core changes that key in the object read from disk,
   checks the whole result as a read would, and replaces the file atomically. If the file changed
   on disk since it was read, nothing is written and the header offers Reload or Keep mine (read
