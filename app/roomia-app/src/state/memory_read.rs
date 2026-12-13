@@ -11,7 +11,7 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     room::Room,
-    vault::{NoteActor, Vault, note::Note, stale::Staleness},
+    vault::{NoteActor, RebuildReport, Vault, note::Note, stale::Staleness},
 };
 
 use super::hardware::HardwareLevel;
@@ -492,6 +492,17 @@ pub fn states_of(snapshot: &Snapshot) -> HashMap<String, Staleness> {
         .iter()
         .map(|note| (note.path.clone(), note.state))
         .collect()
+}
+
+/// `roomia vault rebuild` for the Memory tab's button: writes the day and agent pages again from
+/// the session notes and commits them. Runs no agent. Blocking: call it off the UI thread.
+pub fn rebuild_pages(room_path: &Path) -> Result<RebuildReport, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Err("No vault yet: run `roomia vault init`.".to_owned());
+    }
+    vault.rebuild().map_err(|error| format!("{error:#}"))
 }
 
 pub fn create_user_note(room_path: &Path) -> Result<String, String> {
