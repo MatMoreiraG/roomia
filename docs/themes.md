@@ -64,6 +64,9 @@ ui = ["Inter", "Noto Sans"]
 [sizes]
 sidebar_logo = 22
 sidebar_title = 16
+project_row_height = 28
+project_list_width = 320
+project_list_text = 16
 
 [card]
 border = 0.2

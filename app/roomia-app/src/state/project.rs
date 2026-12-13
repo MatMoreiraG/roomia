@@ -235,6 +235,10 @@ impl ProjectTab {
         self.rows.get(self.selected)
     }
 
+    pub fn select(&mut self, row: usize) {
+        self.selected = row.min(self.rows.len().saturating_sub(1));
+    }
+
     // ---- view feedback ----
 
     pub fn set_page(&mut self, rows: usize) {
