@@ -30,8 +30,9 @@ use crate::{registry::RoomPaths, state};
 
 mod history;
 pub use history::{
-    LastSession, last_session, last_session_located, remember_exit, remember_start, saved_rooms,
-    saved_rooms_located, sessions_for,
+    HistoryMoveJournal, LastSession, commit_history_move, last_session, last_session_located,
+    remember_exit, remember_start, repair_history_located, rollback_history_move, saved_rooms,
+    saved_rooms_located, sessions_for, sessions_for_located, stage_history_move,
 };
 
 /// The environment variable that carries a leader run's id into its CLI.
@@ -72,6 +73,10 @@ pub struct Record {
     pub resumed: Option<String>,
     #[serde(default)]
     pub fork: bool,
+    /// The room's identity marker when the leader started, so the record still names the room
+    /// after its folder moves.
+    #[serde(default)]
+    pub room_id: Option<String>,
 }
 
 /// What a record's process is now.
@@ -196,6 +201,180 @@ pub fn running_for(dir: &Path, room: &Path) -> Vec<Found> {
         .into_iter()
         .filter(|found| found.liveness != Liveness::Gone && canonical(&found.record.room) == room)
         .collect()
+}
+
+/// A leader that keeps a room from being renamed: its process still runs, verified or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockingLeader {
+    pub pid: u32,
+    pub wrapper: u32,
+    pub account: String,
+    pub program: String,
+    pub run: String,
+    pub session: Option<String>,
+    pub workspace: PathBuf,
+    pub liveness: Liveness,
+}
+
+/// Whether `record` belongs to the room now at `room` (canonical): the same room id, the same
+/// path, or a recorded path the room registry maps to it.
+fn same_room(record: &Record, room: &Path, room_id: Option<&str>, paths: &RoomPaths) -> bool {
+    if room_id.is_some() && record.room_id.as_deref() == room_id {
+        return true;
+    }
+    if canonical(&record.room) == room {
+        return true;
+    }
+    matches!(paths.saved(&record.room), Ok(Some(location)) if location.room == room)
+}
+
+/// `found` with its room and folder as they are now, when the registry knows the room moved.
+fn locate_found(mut found: Found, room: &Path, paths: &RoomPaths) -> Found {
+    if let Ok(Some(location)) = paths.saved(&found.record.room) {
+        found.record.workspace = location.remap_path(&found.record.workspace);
+        found.record.room = location.room;
+    } else if canonical(&found.record.room) != room {
+        found.record.room = room.to_owned();
+    }
+    found
+}
+
+/// The running leaders of the room now at `room`, including those that started before it
+/// moved, with their room and folder as they are now. Oldest first.
+pub fn running_for_located(
+    dir: &Path,
+    room: &Path,
+    room_id: Option<&str>,
+    paths: &RoomPaths,
+) -> Vec<Found> {
+    let room = canonical(room);
+    all_in(dir)
+        .into_iter()
+        .filter(|found| found.liveness != Liveness::Gone)
+        .filter(|found| same_room(&found.record, &room, room_id, paths))
+        .map(|found| locate_found(found, &room, paths))
+        .collect()
+}
+
+/// The record of run `run` in the room now at `room`, running or not.
+pub fn find_run_located(
+    dir: &Path,
+    room: &Path,
+    room_id: Option<&str>,
+    run: &str,
+    paths: &RoomPaths,
+) -> Option<Found> {
+    let room = canonical(room);
+    all_in(dir)
+        .into_iter()
+        .find(|found| found.record.run == run && same_room(&found.record, &room, room_id, paths))
+        .map(|found| locate_found(found, &room, paths))
+}
+
+/// Where the room a leader recorded as `room` (with `room_id`, when known) is now, by its
+/// recorded path or its identity.
+pub fn locate_room(
+    room: &Path,
+    room_id: Option<&str>,
+    paths: &RoomPaths,
+) -> Option<crate::room_locator::RoomLocation> {
+    if let Ok(Some(location)) = paths.saved(room) {
+        return Some(location);
+    }
+    let id = crate::room_identity::RoomId::parse(room_id?)?;
+    paths.locate(&id).ok()
+}
+
+/// Every leader whose process still runs (verified or not) in the room now at `room`. A managed
+/// rename refuses to start while this is not empty, and leaves the records as they are.
+pub fn blocking_for(
+    dir: &Path,
+    room: &Path,
+    room_id: Option<&str>,
+    paths: &RoomPaths,
+) -> Vec<BlockingLeader> {
+    running_for_located(dir, room, room_id, paths)
+        .into_iter()
+        .map(|found| BlockingLeader {
+            pid: found.record.pid,
+            wrapper: found.record.wrapper,
+            account: found.record.account,
+            program: found.record.program,
+            run: found.record.run,
+            session: found.record.session,
+            workspace: found.record.workspace,
+            liveness: found.liveness,
+        })
+        .collect()
+}
+
+/// The folder a leader of `room` runs in. The root is the room's verified workspace binding
+/// (the room folder itself for a room without a workspace); a room whose configured workspace
+/// is not its verified binding is refused. `candidate` (a saved or current folder) is moved
+/// across the verified old and new workspace roots only, and must exist inside the root.
+/// Without a candidate, the root.
+pub fn resolve_leader_cwd(
+    room: &crate::room::Room,
+    candidate: Option<&Path>,
+    paths: Option<&RoomPaths>,
+) -> Result<PathBuf> {
+    let read;
+    let paths = match paths {
+        Some(paths) => paths,
+        None => {
+            read = RoomPaths::read();
+            &read
+        }
+    };
+    let room_path = canonical(room.path());
+    let configured = canonical(&room.workspace());
+    let (root, previous) = match paths.current(&room_path) {
+        Some(location) => {
+            anyhow::ensure!(
+                configured == location.workspace || configured == location.recorded_workspace,
+                "the room's workspace {} is not its verified workspace {}; the workspace binding \
+                 is unverified",
+                configured.display(),
+                location.workspace.display()
+            );
+            (location.workspace, Some(location.recorded_workspace))
+        }
+        // A room without a workspace runs its leader in the room folder.
+        None if configured == room_path => (room_path, None),
+        // A room the registry has no binding for (made before room identities): its configured
+        // workspace, which must exist.
+        None => {
+            anyhow::ensure!(
+                configured.is_dir(),
+                "the room's workspace {} is missing or inaccessible",
+                configured.display()
+            );
+            (configured, None)
+        }
+    };
+    let Some(candidate) = candidate else {
+        return Ok(root);
+    };
+    let mut candidate = candidate.to_owned();
+    if let Some(old) = previous.filter(|old| *old != root)
+        && !candidate.starts_with(&root)
+        && let Ok(relative) = candidate.strip_prefix(&old)
+    {
+        candidate = root.join(relative);
+    }
+    let resolved = candidate.canonicalize().with_context(|| {
+        format!(
+            "the leader's folder {} is missing or inaccessible",
+            candidate.display()
+        )
+    })?;
+    anyhow::ensure!(
+        resolved.is_dir() && resolved.starts_with(&root),
+        "the leader's folder {} is outside the room's verified workspace {}",
+        resolved.display(),
+        root.display()
+    );
+    Ok(resolved)
 }
 
 /// Remove the records in `dir` whose process is gone. Returns how many were removed.
@@ -886,6 +1065,7 @@ mod tests {
             started: Utc::now(),
             resumed: None,
             fork: false,
+            room_id: None,
         }
     }
 
@@ -994,6 +1174,40 @@ mod tests {
         assert_eq!(all_in(dir.path()).len(), 1, "readers do not remove it");
         assert_eq!(sweep(dir.path()), 1);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn live_leader_blocks_managed_rename_and_keeps_chair() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("leaders");
+        let moved = root.path().join("moved");
+        fs::create_dir(&moved).unwrap();
+        let run = new_run_id();
+        let child = ChildGuard(marked_child(&run, "sleep", &["30"]));
+        // Recorded under the room's old path, which no longer exists; the room id still names it.
+        let mut rec = record(&root.path().join("old"), child.0.id(), &run);
+        rec.room_id = Some("room-1".into());
+        let path = write(&dir, &rec).unwrap();
+        let paths = RoomPaths::default();
+
+        assert!(blocking_for(&dir, &moved, None, &paths).is_empty());
+        let blocking = blocking_for(&dir, &moved, Some("room-1"), &paths);
+        assert_eq!(blocking.len(), 1, "{blocking:?}");
+        let leader = &blocking[0];
+        assert_eq!(leader.pid, child.0.id());
+        assert_eq!(leader.account, "work");
+        assert_eq!(leader.program, "claude");
+        assert_eq!(leader.run, run);
+        assert_eq!(leader.liveness, Liveness::Running);
+        let found = find_run_located(&dir, &moved, Some("room-1"), &run, &paths).unwrap();
+        assert_eq!(found.record.room, moved.canonicalize().unwrap());
+
+        // Checking leaves the record and its process as they were.
+        assert!(path.exists());
+        assert_eq!(read_json::<Record>(&path).unwrap(), rec);
+        assert_eq!(liveness(&rec), Liveness::Running);
+        drop(child);
+        assert!(blocking_for(&dir, &moved, Some("room-1"), &paths).is_empty());
     }
 
     #[test]

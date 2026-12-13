@@ -532,6 +532,7 @@ mod tests {
             started: now,
             resumed: None,
             fork: false,
+            room_id: None,
         };
         leaders::remember_start(&leaders_dir, &record, None).unwrap();
         let project = temp.path().join("renamed-project");
@@ -662,6 +663,7 @@ mod tests {
             started: Utc::now(),
             resumed: None,
             fork: false,
+            room_id: None,
         };
         leaders::remember_start(&dir, &record, None).unwrap();
         let saved = room_details_or_panic(fixture.path()).last_session.unwrap();

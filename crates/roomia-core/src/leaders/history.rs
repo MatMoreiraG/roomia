@@ -1,7 +1,12 @@
 //! The latest leader session per room and account, kept after the process exits.
+//!
+//! Sessions are kept under `last/<room key>/`, one file per account. When a room moves, a managed
+//! rename moves them with [`stage_history_move`], [`commit_history_move`] and, on failure,
+//! [`rollback_history_move`]; after an external move, readers find them through the room
+//! registry and [`repair_history_located`] moves them once no leader runs.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     path::{Path, PathBuf},
 };
@@ -26,6 +31,9 @@ pub struct LastSession {
     session_store: Option<PathBuf>,
     started: DateTime<Utc>,
     run: String,
+    /// The room's identity marker, when known.
+    #[serde(default)]
+    pub room_id: Option<String>,
 }
 
 impl LastSession {
@@ -33,17 +41,46 @@ impl LastSession {
         super::resume_for(&self.program, self.session.as_deref())
     }
 
-    /// Recheck the session before launching from a view that may have been drawn earlier.
+    /// The leader run that saved this session.
+    pub fn run(&self) -> &str {
+        &self.run
+    }
+
+    /// Where the program keeps this session, when roomia knows it.
+    pub fn session_store(&self) -> Option<&Path> {
+        self.session_store.as_deref()
+    }
+
+    /// Recheck the session before launching from a view that may have been drawn earlier. The
+    /// starting folder must be inside the room's verified workspace
+    /// ([`super::resolve_leader_cwd`]) when the room can be opened.
     pub fn check_resume(&self, dir: &Path) -> Result<()> {
+        let paths = RoomPaths::read();
         ensure!(
-            !self.is_running(&super::running_located(dir, &RoomPaths::read())),
+            !self.is_running(&super::running_located(dir, &paths)),
             "A leader is already running. Use the take-over choices when it runs elsewhere."
         );
-        ensure!(
-            self.workspace.is_dir(),
-            "The session's starting folder is missing or inaccessible: {}",
-            self.workspace.display()
-        );
+        let room = match paths.current(&self.room) {
+            Some(location) => crate::room::Room::open_located(&location).ok(),
+            None => crate::room::Room::open(&self.room).ok(),
+        };
+        match room {
+            Some(room) => {
+                super::resolve_leader_cwd(&room, Some(&self.workspace), Some(&paths))
+                    .with_context(|| {
+                        format!(
+                            "The session's starting folder is missing or inaccessible: {}",
+                            self.workspace.display()
+                        )
+                    })?;
+            }
+            // A room that cannot be opened is refused again when the leader starts.
+            None => ensure!(
+                self.workspace.is_dir(),
+                "The session's starting folder is missing or inaccessible: {}",
+                self.workspace.display()
+            ),
+        }
         let TakeOver::ById(id) = self.resume_choice() else {
             return Ok(());
         };
@@ -70,7 +107,7 @@ impl LastSession {
         Ok(())
     }
 
-    fn is_running(&self, running: &std::collections::BTreeMap<PathBuf, Vec<Found>>) -> bool {
+    fn is_running(&self, running: &BTreeMap<PathBuf, Vec<Found>>) -> bool {
         running.contains_key(&self.room)
             || running.values().flatten().any(|found| {
                 let other = &found.record;
@@ -88,12 +125,74 @@ fn room_history(dir: &Path, room: &Path) -> PathBuf {
     dir.join("last").join(room_key(room))
 }
 
+fn history_at(dir: &Path, key: &str) -> PathBuf {
+    dir.join("last").join(key)
+}
+
 /// The saved session of each account for this room, most recently used first. Reads only.
 pub fn sessions_for(dir: &Path, room: &Path) -> Vec<LastSession> {
     let room = canonical(room);
     let mut sessions: Vec<LastSession> = read_sessions(&room_history(dir, &room))
         .filter(|saved| saved.room == room)
         .collect();
+    sessions.sort_by(|a, b| (b.last_used, &b.run).cmp(&(a.last_used, &a.run)));
+    sessions
+}
+
+/// The history keys a room may have saved sessions under: its current path, and the original and
+/// recorded paths the registry has for it.
+fn located_keys(room: &Path, room_id: Option<&str>, paths: &RoomPaths) -> BTreeSet<String> {
+    let mut keys = BTreeSet::from([room_key(room)]);
+    let mut add = |location: crate::room_locator::RoomLocation| {
+        keys.insert(location.room_key[..32].to_owned());
+        keys.insert(room_key(&location.recorded_room));
+    };
+    if let Some(location) = paths.current(room) {
+        add(location);
+    }
+    if let Some(location) = room_id
+        .and_then(crate::room_identity::RoomId::parse)
+        .and_then(|id| paths.locate(&id).ok())
+        .filter(|location| location.room == room)
+    {
+        add(location);
+    }
+    keys
+}
+
+/// The saved session of each account for the room now at `room`, including those saved before
+/// it moved, with their paths as they are now. Most recently used first; one per account and run.
+pub fn sessions_for_located(
+    dir: &Path,
+    room: &Path,
+    room_id: Option<&str>,
+    paths: &RoomPaths,
+) -> Vec<LastSession> {
+    let room = canonical(room);
+    let mut latest: BTreeMap<(String, String), LastSession> = BTreeMap::new();
+    for saved in located_keys(&room, room_id, paths)
+        .into_iter()
+        .flat_map(|key| read_sessions(&history_at(dir, &key)))
+        .filter_map(|saved| located(saved, paths))
+        .filter(|saved| {
+            saved.room == room || (room_id.is_some() && saved.room_id.as_deref() == room_id)
+        })
+    {
+        let key = (saved.account.clone(), saved.run.clone());
+        let kept = latest
+            .get(&key)
+            .is_some_and(|kept| kept.last_used >= saved.last_used);
+        if !kept {
+            latest.insert(
+                key,
+                LastSession {
+                    room: room.clone(),
+                    ..saved
+                },
+            );
+        }
+    }
+    let mut sessions: Vec<LastSession> = latest.into_values().collect();
     sessions.sort_by(|a, b| (b.last_used, &b.run).cmp(&(a.last_used, &a.run)));
     sessions
 }
@@ -118,14 +217,17 @@ fn saved_in(dir: &Path) -> impl Iterator<Item = LastSession> + use<> {
         .flat_map(|entry| read_sessions(&entry.path()))
 }
 
-fn read_sessions(directory: &Path) -> impl Iterator<Item = LastSession> + use<> {
+fn session_files(directory: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     fs::read_dir(directory)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| read_json(&path))
+}
+
+fn read_sessions(directory: &Path) -> impl Iterator<Item = LastSession> + use<> {
+    session_files(directory).filter_map(|path| read_json(&path))
 }
 
 /// The most recent room session, when it can be resumed and there is no running leader.
@@ -138,18 +240,9 @@ pub fn last_session(dir: &Path, room: &Path) -> Option<LastSession> {
 /// Read saved sessions at the current and historical keys. Return the most recent session
 /// with verified room and workspace paths for resuming it from the app.
 pub fn last_session_located(dir: &Path, room: &Path, paths: &RoomPaths) -> Option<LastSession> {
-    let room = canonical(room);
-    let mut keys = BTreeSet::from([room_key(&room)]);
-    if let Some(location) = paths.current(&room) {
-        keys.insert(location.room_key[..32].to_owned());
-        keys.insert(room_key(&location.recorded_room));
-    }
-    let saved = keys
+    let saved = sessions_for_located(dir, room, None, paths)
         .into_iter()
-        .flat_map(|key| read_sessions(&dir.join("last").join(key)))
-        .filter_map(|saved| located(saved, paths))
-        .filter(|saved| saved.room == room)
-        .max_by(|a, b| (a.last_used, &a.run).cmp(&(b.last_used, &b.run)))?;
+        .next()?;
     (!matches!(saved.resume_choice(), TakeOver::No(_))
         && !saved.is_running(&super::running_located(dir, paths)))
     .then_some(saved)
@@ -165,24 +258,67 @@ fn located(mut saved: LastSession, paths: &RoomPaths) -> Option<LastSession> {
     Some(saved)
 }
 
-/// Serialize changes for this account. The lock has its own file so an atomic rename of the
-/// saved session does not change which file other writers lock.
-fn with_saved<T>(
-    dir: &Path,
-    record: &Record,
-    update: impl FnOnce(&Path, Option<LastSession>) -> Result<T>,
-) -> Result<T> {
-    let history = room_history(dir, &record.room);
-    private_dir(&history)?;
-    let account = crate::state::path_digest(Path::new(&record.account));
+/// Where a record's session is saved: the history of the room as the registry locates it now,
+/// and the history under the recorded path when the room has moved since.
+struct Target {
+    history: PathBuf,
+    room: PathBuf,
+    previous: Option<PathBuf>,
+}
+
+fn target(dir: &Path, room: &Path) -> Target {
+    let recorded = canonical(room);
+    if let Ok(Some(location)) = RoomPaths::read().saved(room)
+        && location.room != recorded
+    {
+        return Target {
+            history: room_history(dir, &location.room),
+            previous: Some(room_history(dir, &recorded)),
+            room: location.room,
+        };
+    }
+    Target {
+        history: room_history(dir, &recorded),
+        room: recorded,
+        previous: None,
+    }
+}
+
+fn account_file(account: &str) -> String {
+    crate::state::path_digest(Path::new(account))
+}
+
+/// Lock `account_name`'s lock file in `history` (created). The lock has its own file so an atomic
+/// rename of the saved session does not change which file other writers lock.
+fn lock_in(history: &Path, account_name: &str) -> Result<File> {
+    private_dir(history)?;
     let lock = File::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(history.join(format!("{account}.lock")))?;
+        .open(history.join(format!("{account_name}.lock")))?;
     lock.lock()?;
-    let path = history.join(format!("{account}.json"));
-    update(&path, read_json(&path))
+    Ok(lock)
+}
+
+/// Serialize changes for this account. After the room moved, the session is written under the
+/// room's current key; a session still under the old key is read from there.
+fn with_saved<T>(
+    dir: &Path,
+    record: &Record,
+    update: impl FnOnce(&Path, Option<LastSession>, &Path) -> Result<T>,
+) -> Result<T> {
+    let target = target(dir, &record.room);
+    let account = account_file(&record.account);
+    let _lock = lock_in(&target.history, &account)?;
+    let path = target.history.join(format!("{account}.json"));
+    let previous = read_json::<LastSession>(&path).or_else(|| {
+        let mut saved: LastSession =
+            read_json(&target.previous.as_ref()?.join(format!("{account}.json")))?;
+        saved.room.clone_from(&target.room);
+        Some(saved)
+    });
+    update(&path, previous, &target.room)
 }
 
 fn save(path: &Path, saved: &LastSession) -> Result<()> {
@@ -205,13 +341,15 @@ fn snapshot(
         session_store,
         started: record.started,
         run: record.run.clone(),
+        room_id: record.room_id.clone(),
     }
 }
 
 /// Save the session (or the program's picker entry) as soon as the leader starts.
 pub fn remember_start(dir: &Path, record: &Record, session_store: Option<PathBuf>) -> Result<()> {
-    with_saved(dir, record, |path, previous| {
+    with_saved(dir, record, |path, previous, room| {
         let mut saved = snapshot(record, session_store, record.started);
+        saved.room = room.to_owned();
         if let Some(previous) = previous {
             if (previous.started, &previous.run) >= (record.started, &record.run) {
                 return Ok(());
@@ -230,11 +368,14 @@ pub fn remember_start(dir: &Path, record: &Record, session_store: Option<PathBuf
 
 /// The exit time is a better last-used time when this is still the account's latest run.
 pub fn remember_exit(dir: &Path, record: &Record) -> Result<()> {
-    with_saved(dir, record, |path, previous| {
+    with_saved(dir, record, |path, previous, _| {
         if let Some(mut saved) = previous.filter(|saved| saved.run == record.run) {
             saved.last_used = saved.last_used.max(Utc::now());
             if saved.session.is_none() && record.session.is_some() {
                 saved.session = record.session.clone();
+            }
+            if saved.room_id.is_none() {
+                saved.room_id = record.room_id.clone();
             }
             save(path, &saved)?;
         }
@@ -248,7 +389,7 @@ pub(super) fn report(
     session: &str,
     transcript: Option<&Path>,
 ) -> Result<bool> {
-    with_saved(dir, &found.record, |path, previous| {
+    with_saved(dir, &found.record, |path, previous, room| {
         let Some(mut record) = read_json::<Record>(&found.path) else {
             return Ok(false);
         };
@@ -278,11 +419,352 @@ pub(super) fn report(
             let store = previous
                 .filter(|saved| saved.run == record.run)
                 .and_then(|saved| saved.session_store);
-            save(path, &snapshot(&record, store, Utc::now()))?;
+            let mut saved = snapshot(&record, store, Utc::now());
+            saved.room = room.to_owned();
+            save(path, &saved)?;
         }
         if changed {
             crate::room::atomic_write(&found.path, &serde_json::to_vec_pretty(&record)?)?;
         }
         Ok(changed || update)
     })
+}
+
+/// What a managed rename needs to put the saved sessions back: the raw files under the old key
+/// and the files that were under the new key before the move.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryMoveJournal {
+    pub old_key: String,
+    pub new_key: String,
+    pub old_files: Vec<(String, Vec<u8>)>,
+    pub new_prior_files: Vec<(String, Vec<u8>)>,
+}
+
+/// The saved-session files in `history`, as raw bytes, each read under its account lock.
+fn snapshot_files(history: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for path in session_files(history) {
+        let (Some(name), Some(stem)) = (
+            path.file_name().and_then(|name| name.to_str()),
+            path.file_stem().and_then(|stem| stem.to_str()),
+        ) else {
+            continue;
+        };
+        let _lock = lock_in(history, stem)?;
+        let bytes = fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
+        files.push((name.to_owned(), bytes));
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// `path` moved from under `old` to under `new`, unless it is a program's own store in a dot
+/// folder of the home folder (which a workspace at or above the home folder would contain).
+fn move_path(path: &Path, roots: &[(&Path, &Path)], home: Option<&Path>) -> PathBuf {
+    for (old, new) in roots {
+        let Ok(relative) = path.strip_prefix(old) else {
+            continue;
+        };
+        if let Some(home) = home
+            && home.starts_with(old)
+            && path
+                .strip_prefix(home)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with('.'))
+        {
+            return path.to_owned();
+        }
+        return new.join(relative);
+    }
+    path.to_owned()
+}
+
+/// Before a managed rename: snapshot the saved sessions of the room at `old_room` and build them
+/// as they will be at `new_room`. Run, session, start and last-used times, account and program
+/// are kept; the room, its id, the workspace (to `new_verified_workspace`) and any transcript or
+/// store under the old workspace or room move with it. Stores in the home folder's dot folders
+/// are left alone. Nothing is written.
+pub fn stage_history_move(
+    dir: &Path,
+    old_room: &Path,
+    new_room: &Path,
+    room_id: Option<&str>,
+    old_workspace: Option<&Path>,
+    new_verified_workspace: Option<&Path>,
+) -> Result<(HistoryMoveJournal, Vec<(String, LastSession)>)> {
+    let old_room = canonical(old_room);
+    let old_key = room_key(&old_room);
+    let new_key = room_key(new_room);
+    let old_files = snapshot_files(&history_at(dir, &old_key))?;
+    let new_prior_files = snapshot_files(&history_at(dir, &new_key))?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut roots: Vec<(&Path, &Path)> = Vec::new();
+    let old_workspace = old_workspace.map(canonical);
+    if let (Some(old), Some(new)) = (old_workspace.as_deref(), new_verified_workspace) {
+        roots.push((old, new));
+    }
+    roots.push((old_room.as_path(), new_room));
+    // The nested folder first, so a room inside its workspace keeps its own place.
+    roots.sort_by_key(|(old, _)| std::cmp::Reverse(old.components().count()));
+    let mut staged = Vec::new();
+    for (name, bytes) in &old_files {
+        let Ok(mut saved) = serde_json::from_slice::<LastSession>(bytes) else {
+            continue;
+        };
+        if saved.room != old_room {
+            continue;
+        }
+        saved.room = new_room.to_owned();
+        if room_id.is_some() {
+            saved.room_id = room_id.map(str::to_owned);
+        }
+        saved.workspace = move_path(&saved.workspace, &roots, None);
+        saved.transcript = saved
+            .transcript
+            .map(|path| move_path(&path, &roots, home.as_deref()));
+        saved.session_store = saved
+            .session_store
+            .map(|path| move_path(&path, &roots, home.as_deref()));
+        staged.push((name.clone(), saved));
+    }
+    Ok((
+        HistoryMoveJournal {
+            old_key,
+            new_key,
+            old_files,
+            new_prior_files,
+        },
+        staged,
+    ))
+}
+
+/// After the room moved: write the staged sessions under the new key (a newer run already there
+/// wins) and remove the old files.
+pub fn commit_history_move(
+    dir: &Path,
+    journal: &HistoryMoveJournal,
+    staged: &[(String, LastSession)],
+) -> Result<()> {
+    let history = history_at(dir, &journal.new_key);
+    private_dir(&history)?;
+    for (name, saved) in staged {
+        let stem = name.strip_suffix(".json").unwrap_or(name);
+        let _lock = lock_in(&history, stem)?;
+        let path = history.join(name);
+        let newer = read_json::<LastSession>(&path)
+            .is_some_and(|there| (there.started, &there.run) > (saved.started, &saved.run));
+        if !newer {
+            save(&path, saved)?;
+        }
+    }
+    if journal.old_key != journal.new_key {
+        let old = history_at(dir, &journal.old_key);
+        for (name, _) in &journal.old_files {
+            let stem = name.strip_suffix(".json").unwrap_or(name);
+            let _lock = lock_in(&old, stem)?;
+            match fs::remove_file(old.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Put the saved sessions back as the journal found them: the new key's files as they were
+/// before the move, then the old key's files byte for byte.
+pub fn rollback_history_move(dir: &Path, journal: &HistoryMoveJournal) -> Result<()> {
+    let restore = |key: &str, files: &[(String, Vec<u8>)]| -> Result<()> {
+        let history = history_at(dir, key);
+        private_dir(&history)?;
+        let keep: BTreeSet<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        for path in session_files(&history) {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if !keep.contains(name) {
+                fs::remove_file(&path)
+                    .with_context(|| format!("could not remove {}", path.display()))?;
+            }
+        }
+        for (name, bytes) in files {
+            let stem = name.strip_suffix(".json").unwrap_or(name);
+            let _lock = lock_in(&history, stem)?;
+            crate::room::atomic_write(&history.join(name), bytes)?;
+        }
+        Ok(())
+    };
+    if journal.old_key != journal.new_key {
+        restore(&journal.new_key, &journal.new_prior_files)?;
+    }
+    restore(&journal.old_key, &journal.old_files)
+}
+
+/// After an external move, once no leader of the room runs: move the saved sessions found under
+/// the room's original and recorded keys to its current key. Returns how many were moved.
+pub fn repair_history_located(
+    dir: &Path,
+    room: &crate::room::Room,
+    paths: &RoomPaths,
+) -> Result<usize> {
+    let current = canonical(room.path());
+    let Some(location) = paths.current(&current) else {
+        return Ok(0);
+    };
+    let room_id = location.id.to_string();
+    if !super::blocking_for(dir, &current, Some(&room_id), paths).is_empty() {
+        return Ok(0);
+    }
+    let new_key = room_key(&current);
+    let history = history_at(dir, &new_key);
+    let mut moved = 0;
+    for key in [
+        location.room_key[..32].to_owned(),
+        room_key(&location.recorded_room),
+    ] {
+        if key == new_key {
+            continue;
+        }
+        let old = history_at(dir, &key);
+        for path in session_files(&old).collect::<Vec<_>>() {
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let Some(mut saved) =
+                read_json::<LastSession>(&path).and_then(|saved| located(saved, paths))
+            else {
+                continue;
+            };
+            if saved.room != current {
+                continue;
+            }
+            if saved.room_id.is_none() {
+                saved.room_id = Some(room_id.clone());
+            }
+            let _old_lock = lock_in(&old, stem)?;
+            let _lock = lock_in(&history, stem)?;
+            let target = history.join(format!("{stem}.json"));
+            let newer = read_json::<LastSession>(&target)
+                .is_some_and(|there| (there.started, &there.run) > (saved.started, &saved.run));
+            if !newer {
+                save(&target, &saved)?;
+            }
+            fs::remove_file(&path).with_context(|| format!("could not remove {}", path.display()))?;
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(room: &Path, workspace: &Path, account: &str, program: &str, run: &str) -> Record {
+        Record {
+            room: room.to_owned(),
+            account: account.into(),
+            program: program.into(),
+            pid: 0,
+            birth: None,
+            wrapper: 0,
+            run: run.into(),
+            session: None,
+            transcript: None,
+            workspace: workspace.to_owned(),
+            started: Utc::now(),
+            resumed: None,
+            fork: false,
+            room_id: Some("room-1".into()),
+        }
+    }
+
+    #[test]
+    fn history_run_and_session_ids_survive_managed_and_external_moves() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let records = root.join("leaders");
+        let old_project = root.join("old-project");
+        let old_room = old_project.join(".roomia");
+        fs::create_dir_all(&old_room)?;
+        let old_room = old_room.canonicalize()?;
+        let old_project = old_project.canonicalize()?;
+        let home_store = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/home/u".into()))
+            .join(".claude/projects/x");
+
+        let mut claude = record(&old_room, &old_project, "claude", "claude", "claude-run");
+        claude.session = Some("claude-session".into());
+        claude.transcript = Some(old_project.join("t.jsonl"));
+        remember_start(&records, &claude, Some(home_store.clone()))?;
+        let mut agy = record(&old_room, &old_project, "agy", "agy", "agy-run");
+        agy.session = Some("agy-session".into());
+        let agy_store = old_project.join(".agy");
+        remember_start(&records, &agy, Some(agy_store))?;
+        let before = snapshot_files(&room_history(&records, &old_room))?;
+        assert_eq!(before.len(), 2);
+
+        // Managed move.
+        let new_project = root.join("new-project");
+        let new_room = new_project.join(".roomia");
+        let (journal, staged) = stage_history_move(
+            &records,
+            &old_room,
+            &new_room,
+            Some("room-1"),
+            Some(&old_project),
+            Some(&new_project),
+        )?;
+        fs::rename(&old_project, &new_project)?;
+        commit_history_move(&records, &journal, &staged)?;
+        let moved = sessions_for(&records, &new_room);
+        assert!(sessions_for(&records, &old_room).is_empty());
+        let runs: BTreeSet<_> = moved
+            .iter()
+            .map(|saved| (saved.run.clone(), saved.session.clone()))
+            .collect();
+        assert_eq!(
+            runs,
+            BTreeSet::from([
+                ("agy-run".to_owned(), Some("agy-session".to_owned())),
+                ("claude-run".to_owned(), Some("claude-session".to_owned())),
+            ])
+        );
+        let new_project = new_project.canonicalize()?;
+        for saved in &moved {
+            assert_eq!(saved.workspace, new_project);
+            assert_eq!(saved.room_id.as_deref(), Some("room-1"));
+        }
+        let claude_saved = moved.iter().find(|saved| saved.program == "claude").unwrap();
+        assert_eq!(claude_saved.session_store(), Some(home_store.as_path()));
+        assert_eq!(
+            claude_saved.transcript.as_deref(),
+            Some(new_project.join("t.jsonl").as_path())
+        );
+        let agy_saved = moved.iter().find(|saved| saved.program == "agy").unwrap();
+        assert_eq!(
+            agy_saved.session_store(),
+            Some(new_project.join(".agy").as_path())
+        );
+        assert_eq!(
+            last_session(&records, &new_room).map(|saved| saved.run),
+            Some(moved[0].run.clone())
+        );
+
+        // Rollback restores the old history byte for byte.
+        fs::rename(&new_project, &old_project)?;
+        rollback_history_move(&records, &journal)?;
+        assert_eq!(snapshot_files(&room_history(&records, &old_room))?, before);
+        assert!(sessions_for(&records, &new_room).is_empty());
+
+        // An external move without a registry binding: the sessions stay under the old key and
+        // a reader with the room id still finds them by their exact ids.
+        let paths = RoomPaths::default();
+        let found = sessions_for_located(&records, &old_room, Some("room-1"), &paths);
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            last_session_located(&records, &old_room, &paths).map(|saved| saved.run),
+            Some(found[0].run.clone())
+        );
+        Ok(())
+    }
 }
