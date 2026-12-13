@@ -313,6 +313,7 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     next.initialized()?;
     let notice = next.receive()?;
     let content = notice["params"]["content"].as_str().unwrap();
+    let content = without_mail(content);
     let ids: Vec<_> = content
         .lines()
         .skip(1)
