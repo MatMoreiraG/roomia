@@ -2093,7 +2093,7 @@ mod tests {
 
     fn pending_merge(room: &Room, id: &str) -> Result<PendingMerge> {
         let worktree = Worktree::create(room, id)?;
-        let file = PathBuf::from(format!("{id}.txt"));
+        let file = format!("{id}.txt");
         fs::write(worktree.path.join(&file), format!("{id}\n"))?;
         let head = worktree.seal(id, &[file])?;
         Ok(PendingMerge::new(worktree, head))
