@@ -999,7 +999,12 @@ mod tests {
                 .filter_map(|(key, value)| (key == name).then_some(value.as_str()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(values("user-agent"), ["roomia-plugin/test-plugin"]);
+        let expected_user_agent = if path == "/different-plugin" {
+            "roomia-plugin/different-plugin"
+        } else {
+            "roomia-plugin/test-plugin"
+        };
+        assert_eq!(values("user-agent"), [expected_user_agent]);
         assert_eq!(values("host"), [format!("fetch.test:{port}").as_str()]);
         assert_eq!(values("connection"), ["close"]);
         let content_lengths = values("content-length");
@@ -1027,7 +1032,7 @@ mod tests {
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {MIB}\r\n\r\n").unwrap();
                 stream.write_all(&vec![0; MIB]).unwrap();
             }
-            "/empty" => {
+            "/empty" | "/different-plugin" => {
                 assert!(body.is_empty());
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
             }
@@ -1199,7 +1204,7 @@ mod tests {
             ),
             Err(limit("daily network byte quota exceeded"))
         );
-        let request = harness.request("fetch.test", "/empty");
+        let request = harness.request("fetch.test", "/different-plugin");
         assert_eq!(
             harness
                 .client
