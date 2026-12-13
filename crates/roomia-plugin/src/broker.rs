@@ -29,7 +29,14 @@ use frames::{
 };
 use roomia_core::room::Room;
 
-const CAPABILITIES: [Capability; 3] = [Capability::Settings, Capability::Timer, Capability::Net];
+const CAPABILITIES: [Capability; 6] = [
+    Capability::Settings,
+    Capability::Timer,
+    Capability::Net,
+    Capability::Storage,
+    Capability::Secrets,
+    Capability::RoomStatus,
+];
 const REVOKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub fn default_log_dir() -> Option<PathBuf> {
@@ -111,7 +118,7 @@ impl Snapshot {
     }
 }
 
-/// Common imports supported by the broker. The host wire protocol currently carries settings.
+/// Common imports backed by broker state.
 pub enum CommonCall {
     SettingsGet(String),
     SettingsKeys,
@@ -126,6 +133,22 @@ pub enum CommonCall {
 }
 
 impl CommonCall {
+    fn from_import(call: Import) -> Option<Self> {
+        Some(match call {
+            Import::SettingsGet(key) => Self::SettingsGet(key),
+            Import::SettingsKeys => Self::SettingsKeys,
+            Import::StorageGet(key) => Self::StorageGet(key),
+            Import::StorageSet(key, bytes) => Self::StorageSet(key, bytes),
+            Import::StorageDelete(key) => Self::StorageDelete(key),
+            Import::StorageList(prefix) => Self::StorageList(prefix),
+            Import::SecretGet(name) => Self::SecretGet(name),
+            Import::Room => Self::Room,
+            Import::Jobs(limit) => Self::Jobs(limit),
+            Import::Quotas => Self::Quotas,
+            Import::TimerSetInterval | Import::TimerClear | Import::NetFetch => return None,
+        })
+    }
+
     fn permission(&self) -> &'static str {
         match self {
             Self::SettingsGet(_) | Self::SettingsKeys => "settings",
@@ -150,6 +173,21 @@ pub enum CommonValue {
     Quotas(Vec<room_status::Quota>),
 }
 
+impl From<CommonValue> for ImportValue {
+    fn from(value: CommonValue) -> Self {
+        match value {
+            CommonValue::Unit => Self::Unit,
+            CommonValue::Setting(value) => Self::Setting(value),
+            CommonValue::Keys(keys) => Self::Keys(keys),
+            CommonValue::Bytes(bytes) => Self::Bytes(bytes),
+            CommonValue::Secret(secret) => Self::Secret(frames::Secret(secret.as_str().to_owned())),
+            CommonValue::Room(room) => Self::Room(room),
+            CommonValue::Jobs(jobs) => Self::Jobs(jobs),
+            CommonValue::Quotas(quotas) => Self::Quotas(quotas),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CommonError {
     Denied,
@@ -169,30 +207,51 @@ impl From<storage::Error> for CommonError {
     }
 }
 
+impl CommonError {
+    fn host_error(self, capability: Capability) -> HostError {
+        match self {
+            Self::Denied => HostError::Denied(capability),
+            Self::Invalid(message) => HostError::Invalid(message.into()),
+            Self::Limit(message) => HostError::CapabilityLimit(message.into()),
+            Self::Unavailable => HostError::Unavailable(capability),
+            Self::Failed(message) => HostError::Failed(message.into()),
+        }
+    }
+}
+
 pub struct CommonCapabilities {
     grants: Snapshot,
     manifest: Manifest,
     settings: Settings,
     storage: PathBuf,
     room: Option<Room>,
+    #[cfg(test)]
+    test_secret: Option<fn() -> secrets::Secret>,
 }
 
 impl CommonCapabilities {
     pub fn open(paths: &Paths, manifest: Manifest, room: Option<Room>) -> Result<Self> {
+        let mut common = Self::new(paths, manifest, room)?;
+        if let Err(error) = common.refresh_settings() {
+            eprintln!("{error:#}");
+        }
+        Ok(common)
+    }
+
+    fn new(paths: &Paths, manifest: Manifest, room: Option<Room>) -> Result<Self> {
         let grants = Snapshot::read(paths.grants())?;
-        let mut settings = Settings::new(
+        let settings = Settings::new(
             settings::file_path(&paths.config, &manifest),
             settings::defaults(&manifest)?,
         );
-        if let Err(error) = settings.refresh() {
-            eprintln!("{error:#}");
-        }
         Ok(Self {
             grants,
             manifest,
             settings,
             storage: paths.storage.clone(),
             room,
+            #[cfg(test)]
+            test_secret: None,
         })
     }
 
@@ -210,6 +269,10 @@ impl CommonCapabilities {
         if self.grants.refresh().is_err() || !self.has_grant(call.permission()) {
             return Err(CommonError::Denied);
         }
+        self.import_granted(call)
+    }
+
+    fn import_granted(&self, call: CommonCall) -> std::result::Result<CommonValue, CommonError> {
         let store = || Storage::new(&self.storage, &self.manifest.id);
         let room = |limit| {
             room_status::Snapshot::read(self.room.as_ref().ok_or(CommonError::Unavailable)?, limit)
@@ -231,6 +294,10 @@ impl CommonCapabilities {
             CommonCall::SecretGet(name) => {
                 let entry = secrets::Entry::new(&self.manifest, &name)
                     .map_err(|_| CommonError::Invalid("secret name is not declared"))?;
+                #[cfg(test)]
+                if let Some(read_secret) = self.test_secret {
+                    return Ok(CommonValue::Secret(read_secret()));
+                }
                 CommonValue::Secret(entry.get().map_err(|_| {
                     CommonError::Failed("secret is missing or the keyring is unavailable")
                 })?)
@@ -267,21 +334,28 @@ impl Broker {
 
     fn import(&mut self, call: Import, output: &mut impl Write) -> Result<()> {
         let capability = call.capability();
+        let name = call.name();
         let grants = self.common.grants.refresh();
         let result = if grants.is_err() || !self.common.has_grant(capability.permission()) {
-            self.refuse(&call, Decision::Denied, "denied")?;
             Err(HostError::Denied(capability))
         } else {
-            match call {
-                Import::SettingsGet(key) => Ok(ImportValue::Setting(self.common.setting(&key))),
-                Import::SettingsKeys => Ok(ImportValue::Keys(self.common.setting_keys())),
-                Import::TimerSetInterval | Import::TimerClear => Ok(ImportValue::Unit),
-                Import::NetFetch => {
-                    self.refuse(&call, Decision::Unavailable, "unavailable")?;
-                    Err(HostError::Unavailable(capability))
-                }
+            match CommonCall::from_import(call) {
+                Some(call) => self
+                    .common
+                    .import_granted(call)
+                    .map(ImportValue::from)
+                    .map_err(|error| error.host_error(capability)),
+                None if capability == Capability::Timer => Ok(ImportValue::Unit),
+                None => Err(HostError::Unavailable(capability)),
             }
         };
+        match result {
+            Err(HostError::Denied(_)) => self.refuse(name, Decision::Denied, "denied")?,
+            Err(HostError::Unavailable(_)) => {
+                self.refuse(name, Decision::Unavailable, "unavailable")?
+            }
+            _ => {}
+        }
         write_frame(output, &Request::ImportResult(result))?;
         grants
     }
@@ -303,9 +377,9 @@ impl Broker {
         }
     }
 
-    fn refuse(&mut self, call: &Import, decision: Decision, result: &str) -> Result<()> {
+    fn refuse(&mut self, call: &str, decision: Decision, result: &str) -> Result<()> {
         self.log.append(
-            Entry::new(Kind::Refuse, call.name())
+            Entry::new(Kind::Refuse, call)
                 .decision(decision)
                 .result(result),
         )?;
@@ -428,13 +502,42 @@ pub fn run(
     log_dir: &Path,
     settings: BTreeMap<String, Value>,
 ) -> Result<()> {
-    roomia_plugin_log::check_id(&manifest.id)?;
-    let path = verified_component(dir, &manifest)?;
     let config = grants_path.parent().unwrap_or(Path::new("."));
     let mut defaults = settings::defaults(&manifest)?;
     defaults.extend(settings);
     let settings = Settings::new(settings::file_path(config, &manifest), defaults);
-    let grants = Snapshot::read(grants_path)?;
+    let common = CommonCapabilities {
+        grants: Snapshot::read(grants_path)?,
+        manifest,
+        settings,
+        storage: Paths::user()?.storage,
+        room: None,
+        #[cfg(test)]
+        test_secret: None,
+    };
+    run_session(host, dir, common, log_dir)
+}
+
+pub fn run_in_room(
+    host: &Path,
+    dir: &Path,
+    manifest: Manifest,
+    paths: &Paths,
+    log_dir: &Path,
+    room: Option<Room>,
+) -> Result<()> {
+    run_session(
+        host,
+        dir,
+        CommonCapabilities::new(paths, manifest, room)?,
+        log_dir,
+    )
+}
+
+fn run_session(host: &Path, dir: &Path, common: CommonCapabilities, log_dir: &Path) -> Result<()> {
+    let manifest = &common.manifest;
+    roomia_plugin_log::check_id(&manifest.id)?;
+    let path = verified_component(dir, manifest)?;
     fs::create_dir_all(log_dir)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -458,13 +561,7 @@ pub fn run(
         Options::default(),
     )?;
     let mut broker = Broker {
-        common: CommonCapabilities {
-            grants,
-            manifest,
-            settings,
-            storage: Paths::user()?.storage,
-            room: None,
-        },
+        common,
         settings_error: None,
         log,
     };
@@ -538,6 +635,7 @@ mod tests {
                 ),
                 storage: dir.join("plugin-data"),
                 room: None,
+                test_secret: None,
             },
             settings_error: None,
             log,
@@ -616,6 +714,108 @@ mod tests {
         );
         assert!(records.iter().all(|record| record.args.is_empty()));
         broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn common_import_frames_require_a_live_grant_and_a_declaration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut broker = broker(dir.path());
+        let path = dir.path().join(grants::FILE_NAME);
+        let text = MANIFEST.replace(
+            "common = [\"settings\", \"timer\"]",
+            "common = [\"storage\", \"secrets\", \"room-status\"]",
+        );
+        broker.common.manifest = Manifest::parse(
+            Path::new("manifest.toml"),
+            &format!("{text}\n[secrets.names]\ntoken = 'Token'\n"),
+        )
+        .unwrap();
+        broker.common.room = Some(Room::init(dir.path().join("room"))?);
+        broker.common.test_secret = Some(|| secrets::Secret::for_test("test credential"));
+
+        for import in [
+            Import::StorageSet("key".into(), b"value".to_vec()),
+            Import::SecretGet("token".into()),
+            Import::Room,
+        ] {
+            let capability = import.capability();
+            assert_eq!(
+                call(&mut broker, import),
+                Request::ImportResult(Err(HostError::Denied(capability)))
+            );
+        }
+        assert!(!broker.common.storage.exists());
+        Grants::update(&path, |grants| {
+            for permission in ["storage", "secrets", "room-status"] {
+                grants.grant(
+                    &broker.common.manifest,
+                    permission,
+                    By::Terminal,
+                    Utc::now(),
+                )?;
+            }
+            Ok(())
+        })?;
+        for (import, value) in [
+            (
+                Import::StorageSet("key".into(), b"value".to_vec()),
+                ImportValue::Unit,
+            ),
+            (
+                Import::StorageGet("key".into()),
+                ImportValue::Bytes(Some(b"value".to_vec())),
+            ),
+            (
+                Import::StorageList("k".into()),
+                ImportValue::Keys(vec!["key".into()]),
+            ),
+            (Import::StorageDelete("key".into()), ImportValue::Unit),
+            (Import::StorageGet("key".into()), ImportValue::Bytes(None)),
+            (
+                Import::SecretGet("token".into()),
+                ImportValue::Secret(frames::Secret("test credential".into())),
+            ),
+            (Import::Jobs(5), ImportValue::Jobs(vec![])),
+        ] {
+            assert_eq!(call(&mut broker, import), Request::ImportResult(Ok(value)));
+        }
+        assert!(matches!(
+            call(&mut broker, Import::Room),
+            Request::ImportResult(Ok(ImportValue::Room(_)))
+        ));
+        assert!(matches!(
+            call(&mut broker, Import::Quotas),
+            Request::ImportResult(Ok(ImportValue::Quotas(_)))
+        ));
+        assert_eq!(
+            call(&mut broker, Import::SecretGet("other".into())),
+            Request::ImportResult(Err(HostError::Invalid(
+                "secret name is not declared".into()
+            )))
+        );
+
+        // A grant remains on disk for the same ID and module hash.
+        broker.common.manifest = manifest();
+        assert_eq!(
+            call(&mut broker, Import::StorageGet("key".into())),
+            Request::ImportResult(Err(HostError::Denied(Capability::Storage)))
+        );
+        let records = show(dir.path(), "hello", &Filter::default())?.records;
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (record.kind, record.call.as_str(), record.decision))
+                .collect::<Vec<_>>(),
+            [
+                (Kind::Refuse, "storage.set", Some(Decision::Denied)),
+                (Kind::Refuse, "secrets.get", Some(Decision::Denied)),
+                (Kind::Refuse, "room-status.room", Some(Decision::Denied)),
+                (Kind::Refuse, "storage.get", Some(Decision::Denied)),
+            ]
+        );
+        assert!(records.iter().all(|record| record.args.is_empty()));
+        broker.log.close()?;
+        Ok(())
     }
 
     #[test]

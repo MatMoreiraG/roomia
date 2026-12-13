@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use roomia_plugin_host::Runtime;
 use roomia_plugin_host::frames::{
     API_VERSION, Call, Capability, Event, HostError, Import, ImportValue, Limit, Limits, Load,
-    MAX_FRAME_BYTES, Request, Response, Value, read_frame, write_frame,
+    MAX_FRAME_BYTES, Request, Response, RoomInfo, Secret, Value, read_frame, write_frame,
 };
 
 const COMPONENT: &str = r#"
@@ -161,6 +161,9 @@ fn recursion_hits_call_depth_limit() {
 fn undeclared_and_inexact_imports_are_refused_before_start() {
     for name in [
         "roomia:plugin/settings@0.1.0",
+        "roomia:plugin/storage@0.1.0",
+        "roomia:plugin/secrets@0.1.0",
+        "roomia:plugin/room-status@0.1.0",
         "roomia:plugin/host@0.1.1",
         "roomia:plugin/net@0.1.0",
         "wasi:cli/environment@0.2.0",
@@ -254,6 +257,146 @@ fn brokered_host_checks_again_after_a_grant_is_revoked() {
     }
     drop(input);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn brokered_guest_calls_storage_secrets_and_room_status() {
+    let wat = COMPONENT
+        .replace(
+            "{imports}",
+            r#"
+            (import "roomia:plugin/timer@0.1.0" (instance $timer
+                (type $error (variant (case "denied" string) (case "limit" string)
+                    (case "invalid" string) (case "unavailable" string) (case "failed" string)))
+                (export "error" (type (eq $error)))))
+            (alias export $timer "error" (type $timer-error))
+            (import "roomia:plugin/types@0.1.0" (instance $types
+                (alias outer 1 $timer-error (type $error))
+                (export "error" (type (eq $error)))))
+            (alias export $types "error" (type $shared-error))
+            (import "roomia:plugin/storage@0.1.0" (instance $storage
+                (type $bytes (list u8))
+                (type $value (option $bytes))
+                (export "get" (func (param "key" string) (result $value)))))
+            (import "roomia:plugin/secrets@0.1.0" (instance $secrets
+                (alias outer 1 $shared-error (type $error))
+                (export "error" (type $exported-error (eq $error)))
+                (type $value (result string (error $exported-error)))
+                (export "get" (func (param "name" string) (result $value)))))
+            (import "roomia:plugin/room-status@0.1.0" (instance $room
+                (type $info (record (field "name" string)
+                    (field "chairs-busy" u8) (field "chairs-total" u8)))
+                (export "room-info" (type $room-info (eq $info)))
+                (export "room" (func (result $room-info)))))
+            (core module $abi
+                (memory (export "memory") 1)
+                (data (i32.const 16) "keytoken")
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024))
+            (core instance $abi-instance (instantiate $abi))
+            (alias core export $abi-instance "memory" (core memory $abi-memory))
+            (alias core export $abi-instance "realloc" (core func $abi-realloc))
+            (core func $storage-get (canon lower (func $storage "get")
+                (memory $abi-memory) (realloc $abi-realloc)))
+            (core func $secret-get (canon lower (func $secrets "get")
+                (memory $abi-memory) (realloc $abi-realloc)))
+            (core func $room-get (canon lower (func $room "room")
+                (memory $abi-memory) (realloc $abi-realloc)))
+            (core instance $imports
+                (export "memory" (memory $abi-memory))
+                (export "storage-get" (func $storage-get))
+                (export "secret-get" (func $secret-get))
+                (export "room-get" (func $room-get)))
+            "#,
+        )
+        .replace(
+            "{core_imports}",
+            r#"
+            (import "common" "storage-get" (func $storage-get (param i32 i32 i32)))
+            (import "common" "secret-get" (func $secret-get (param i32 i32 i32)))
+            (import "common" "room-get" (func $room-get (param i32)))
+            "#,
+        )
+        .replace("{instance_args}", r#"(with "common" (instance $imports))"#)
+        .replace(
+            r#"(memory (export "memory") {pages})"#,
+            r#"(import "common" "memory" (memory $memory 1)) (export "memory" (memory $memory))"#,
+        )
+        .replace("{extra}", "")
+        .replace(
+            "{init}",
+            r#"
+            (call $storage-get (i32.const 16) (i32.const 3) (i32.const 32))
+            (call $secret-get (i32.const 19) (i32.const 5) (i32.const 32))
+            (call $room-get (i32.const 32))
+            "#,
+        )
+        .replace("{on_event}", "");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plugin.wasm");
+    write_component(&path, &wat);
+    let mut load = load_request(path);
+    load.declared = BTreeSet::from([
+        Capability::Storage,
+        Capability::Secrets,
+        Capability::RoomStatus,
+    ]);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roomia-plugin-host"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    write_frame(&mut input, &Request::BrokeredLoad(load)).unwrap();
+    let response = read_frame(&mut output).unwrap();
+    assert!(
+        matches!(response, Some(Response::Loaded(Ok(_)))),
+        "{response:?}"
+    );
+    write_frame(&mut input, &Request::Call(Call::Init)).unwrap();
+    for (call, reply) in [
+        (
+            Import::StorageGet("key".into()),
+            ImportValue::Bytes(Some(vec![42])),
+        ),
+        (
+            Import::SecretGet("token".into()),
+            ImportValue::Secret(Secret("sample".into())),
+        ),
+        (
+            Import::Room,
+            ImportValue::Room(RoomInfo {
+                name: "room".into(),
+                chairs_busy: 0,
+                chairs_total: 1,
+            }),
+        ),
+    ] {
+        assert_eq!(
+            read_frame(&mut output).unwrap(),
+            Some(Response::Import(call))
+        );
+        write_frame(&mut input, &Request::ImportResult(Ok(reply))).unwrap();
+    }
+    let Some(Response::Called(reply)) = read_frame(&mut output).unwrap() else {
+        panic!("expected a call reply");
+    };
+    assert_eq!(reply.result, Ok(()));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn shared_types_do_not_allow_an_undeclared_timer_function() {
+    assert_eq!(
+        init_result(&timer_component(), |load| {
+            load.declared.insert(Capability::Storage);
+        }),
+        Err(HostError::UndeclaredImport(
+            "roomia:plugin/timer@0.1.0".into()
+        ))
+    );
 }
 
 #[test]

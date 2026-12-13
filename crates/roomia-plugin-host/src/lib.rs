@@ -24,6 +24,8 @@ use limits::{EpochTicker, ExecutionLimits};
 #[cfg(feature = "runtime")]
 use wasmparser::{ComponentTypeRef, Encoding, Parser, Payload};
 #[cfg(feature = "runtime")]
+use wasmtime::component::types::ComponentItem;
+#[cfg(feature = "runtime")]
 use wasmtime::component::{Component, HasSelf, Linker};
 #[cfg(feature = "runtime")]
 use wasmtime::{Config, Engine, Store, Trap, UpdateDeadline};
@@ -32,7 +34,16 @@ use wasmtime::{Config, Engine, Store, Trap, UpdateDeadline};
 mod bindings {
     wasmtime::component::bindgen!({
         path: "../../wit/roomia-plugin",
-        world: "plugin",
+        inline: "
+            package roomia:plugin-host;
+            world runtime {
+                include roomia:plugin/plugin@0.1.0;
+                import roomia:plugin/storage@0.1.0;
+                import roomia:plugin/secrets@0.1.0;
+                import roomia:plugin/room-status@0.1.0;
+            }
+        ",
+        world: "roomia:plugin-host/runtime",
         imports: { default: trappable },
     });
 }
@@ -40,7 +51,7 @@ mod bindings {
 #[cfg(feature = "runtime")]
 use bindings::exports::roomia::plugin::guest;
 #[cfg(feature = "runtime")]
-use bindings::roomia::plugin::{host, settings, timer};
+use bindings::roomia::plugin::{host, room_status, secrets, settings, storage, timer};
 
 #[cfg(feature = "runtime")]
 const HOST_INTERFACE: &str = "roomia:plugin/host@0.1.0";
@@ -49,11 +60,19 @@ const SETTINGS_INTERFACE: &str = "roomia:plugin/settings@0.1.0";
 #[cfg(feature = "runtime")]
 const TIMER_INTERFACE: &str = "roomia:plugin/timer@0.1.0";
 #[cfg(feature = "runtime")]
+const STORAGE_INTERFACE: &str = "roomia:plugin/storage@0.1.0";
+#[cfg(feature = "runtime")]
+const SECRETS_INTERFACE: &str = "roomia:plugin/secrets@0.1.0";
+#[cfg(feature = "runtime")]
+const ROOM_STATUS_INTERFACE: &str = "roomia:plugin/room-status@0.1.0";
+#[cfg(feature = "runtime")]
+const TYPES_INTERFACE: &str = "roomia:plugin/types@0.1.0";
+#[cfg(feature = "runtime")]
 const MAX_STRING_BYTES: usize = 64 * 1024;
 
 #[cfg(feature = "runtime")]
 pub struct Runtime {
-    plugin: bindings::Plugin,
+    plugin: bindings::Runtime,
     store: Store<Host>,
     limits: ExecutionLimits,
     state: State,
@@ -107,8 +126,6 @@ impl Runtime {
                 load.component_path.display()
             ))
         })?;
-        check_imports(&bytes, &load.declared)?;
-
         // The build omits Wasmtime's threads, GC, cache, and async features.
         let mut config = Config::new();
         config
@@ -120,19 +137,40 @@ impl Runtime {
             .memory_reservation_for_growth(0);
         let engine = Engine::new(&config).map_err(load_error)?;
         let component = Component::new(&engine, &bytes).map_err(load_error)?;
+        check_imports(&bytes, &load.declared, &engine, &component)?;
 
         let mut linker = Linker::new(&engine);
+        let uses_shared_types = uses_shared_types(&load.declared);
         host::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host).map_err(load_error)?;
         if load.declared.contains(&Capability::Settings) {
             settings::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
                 .map_err(load_error)?;
+        } else if uses_shared_types {
+            linker.instance(SETTINGS_INTERFACE).map_err(load_error)?;
         }
         if load.declared.contains(&Capability::Timer) {
             timer::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
                 .map_err(load_error)?;
+        } else if uses_shared_types {
+            linker.instance(TIMER_INTERFACE).map_err(load_error)?;
+        }
+        if uses_shared_types {
+            linker.instance(TYPES_INTERFACE).map_err(load_error)?;
+        }
+        if load.declared.contains(&Capability::Storage) {
+            storage::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
+                .map_err(load_error)?;
+        }
+        if load.declared.contains(&Capability::Secrets) {
+            secrets::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
+                .map_err(load_error)?;
+        }
+        if load.declared.contains(&Capability::RoomStatus) {
+            room_status::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
+                .map_err(load_error)?;
         }
         let pre = linker.instantiate_pre(&component).map_err(load_error)?;
-        let pre = bindings::PluginPre::new(pre).map_err(load_error)?;
+        let pre = bindings::RuntimePre::new(pre).map_err(load_error)?;
 
         let mut store = Store::new(&engine, Host::new(load, limits.memory_bytes, broker));
         store.limiter(|host| &mut host.resources);
@@ -277,7 +315,18 @@ pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -
 }
 
 #[cfg(feature = "runtime")]
-fn check_imports(bytes: &[u8], declared: &BTreeSet<Capability>) -> Result<(), HostError> {
+fn uses_shared_types(declared: &BTreeSet<Capability>) -> bool {
+    declared.contains(&Capability::Storage) || declared.contains(&Capability::Secrets)
+}
+
+#[cfg(feature = "runtime")]
+fn check_imports(
+    bytes: &[u8],
+    declared: &BTreeSet<Capability>,
+    engine: &Engine,
+    component: &Component,
+) -> Result<(), HostError> {
+    let component_type = component.component_type();
     let mut depth = 0;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(|error| HostError::Load(error.to_string()))? {
@@ -293,10 +342,28 @@ fn check_imports(bytes: &[u8], declared: &BTreeSet<Capability>) -> Result<(), Ho
                 for import in imports {
                     let import = import.map_err(|error| HostError::Load(error.to_string()))?;
                     let name = import.name.full_name();
+                    // Storage and secrets use the shared WIT error type. Its
+                    // dependencies can import types without importing functions.
+                    let type_only_dependency = || {
+                        uses_shared_types(declared)
+                            && matches!(
+                                component_type.get_import(engine, name.as_ref()),
+                                Some(ComponentItem::ComponentInstance(instance))
+                                    if instance.exports(engine).all(|(_, item)| matches!(item, ComponentItem::Type(_)))
+                            )
+                    };
                     let allowed = match name.as_ref() {
                         HOST_INTERFACE => true,
-                        SETTINGS_INTERFACE => declared.contains(&Capability::Settings),
-                        TIMER_INTERFACE => declared.contains(&Capability::Timer),
+                        SETTINGS_INTERFACE => {
+                            declared.contains(&Capability::Settings) || type_only_dependency()
+                        }
+                        TIMER_INTERFACE => {
+                            declared.contains(&Capability::Timer) || type_only_dependency()
+                        }
+                        TYPES_INTERFACE => type_only_dependency(),
+                        STORAGE_INTERFACE => declared.contains(&Capability::Storage),
+                        SECRETS_INTERFACE => declared.contains(&Capability::Secrets),
+                        ROOM_STATUS_INTERFACE => declared.contains(&Capability::RoomStatus),
                         _ => false,
                     };
                     if !allowed || !matches!(import.ty, ComponentTypeRef::Instance(_)) {
