@@ -16,12 +16,7 @@ use anyhow::{Context, Result};
 /// refuses to expose to a job; naming the file there is protection, not a read.
 const ALLOWED: &[(&str, &str)] = &[("platform/mod.rs", ".netrc")];
 
-const FRAGMENTS: &[&str] = &[
-    ".credentials.json",
-    "auth.json",
-    ".netrc",
-    ".ssh/id_",
-];
+const FRAGMENTS: &[&str] = &[".credentials.json", "auth.json", ".netrc", ".ssh/id_"];
 
 #[test]
 fn no_source_reads_known_credential_files() -> Result<()> {
@@ -98,9 +93,7 @@ fn walk(root: &Path, path: &Path, hits: &mut Vec<(String, usize)>) -> Result<()>
             depth -= line.matches('}').count() as i64;
             // Leave when the module's braces close: the `}` at the opener's
             // indentation, or the per-line count reaching zero first.
-            if trimmed == "}" && line.len() - trimmed.len() == opener_indent {
-                in_test_module = false;
-            } else if depth <= 0 {
+            if (trimmed == "}" && line.len() - trimmed.len() == opener_indent) || depth <= 0 {
                 in_test_module = false;
             }
             continue;
@@ -121,10 +114,10 @@ fn walk(root: &Path, path: &Path, hits: &mut Vec<(String, usize)>) -> Result<()>
             cfg_pending = true;
             continue;
         }
-        if let Some(fragment) = line_fragment(line) {
-            if !allowed(&relative, fragment) {
-                hits.push((relative.clone(), number));
-            }
+        if let Some(fragment) = line_fragment(line)
+            && !allowed(&relative, fragment)
+        {
+            hits.push((relative.clone(), number));
         }
     }
     Ok(())
