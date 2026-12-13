@@ -1204,6 +1204,7 @@ fn check_text(run: roomia_core::check::CheckRun) -> (String, i32) {
         ),
         CheckRun::Failed { digest } => (format!("Check failed.\n{digest}"), 1),
         CheckRun::Skipped(reason) => (format!("Check did not run: {reason}"), 2),
+        CheckRun::Killed(reason) => (format!("Check did not finish: {reason}"), 2),
     }
 }
 
