@@ -1204,7 +1204,7 @@ fn read_routing_with(
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
 
-    let (seen, table, routing_settings, markers, mut accounts) = if let Some(room) = room {
+    let (seen, table, routing_settings, profile, markers, mut accounts) = if let Some(room) = room {
         let seen = Seen::read(room)?;
         let mut document: toml_edit::DocumentMut = seen
             .routing_text()
@@ -1244,13 +1244,14 @@ fn read_routing_with(
             Some((room.to_owned(), seen)),
             Some(table),
             Some(routing_settings),
+            profile,
             markers,
             accounts,
         )
     } else {
         let defaults = route::Settings::default();
         let accounts: BTreeSet<_> = defaults.agents().map(str::to_owned).collect();
-        (None, None, None, BTreeMap::new(), accounts)
+        (None, None, None, None, BTreeMap::new(), accounts)
     };
 
     for account in registered_accounts {
@@ -1309,8 +1310,14 @@ fn read_routing_with(
                                 Some((parent, child)) => fields.get(parent)?.get(child),
                                 None => fields.get(field.key),
                             });
-                            // An advanced row is on the page once the agent's table has its key.
-                            if !field.shown(raw.is_some()) {
+                            // The generated tier lists preserve the routing defaults in the file.
+                            // Show the row when the profile sets tiers or the room changes them.
+                            let inherited_tiers = field.key == "tiers"
+                                && marker.is_none()
+                                && profile.as_ref().is_some_and(|profile| {
+                                    profile.routing_value(&name, "tiers").is_none()
+                                });
+                            if !field.shown(raw.is_some() && !inherited_tiers) {
                                 return None;
                             }
                             let value = match (field.key, raw) {
@@ -2121,16 +2128,27 @@ mod tests {
         // routing.toml: a key in an agent's table shows that row for that agent only.
         standard_room(dir.path())?;
         let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
-        let action = MiscAction {
+        MiscAction {
             key: "routing.codex.weight".into(),
             value: Some(toml::Value::Integer(13)),
-        };
-        action.run(&page, false)?;
+        }
+        .run(&page, false)?;
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        MiscAction {
+            key: "routing.codex.tiers".into(),
+            value: Some(vec!["heavy".to_owned()].into()),
+        }
+        .run(&page, false)?;
         let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
         let row = routing_row(&page, "routing.codex.weight").unwrap();
         assert!(row.field.advanced && row.editable);
         assert_eq!(row.value, "13");
         assert!(routing_row(&page, "routing.claude.weight").is_none());
+        let tiers = routing_row(&page, "routing.codex.tiers").unwrap();
+        assert!(tiers.field.advanced && tiers.editable);
+        assert_eq!(tiers.value, "heavy");
+        assert_eq!(tiers.marker, Some("(custom)"));
+        assert!(routing_row(&page, "routing.claude.tiers").is_none());
         // settings.json: an effort for an account shows its effort row.
         std::fs::write(&path, r#"{"call_defaults": {"codex": {"effort": "high"}}}"#)?;
         let page = read_routing_with(Some(dir.path()), Some(&path), &[], &no_models)?;

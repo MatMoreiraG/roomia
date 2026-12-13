@@ -474,6 +474,11 @@ impl Profile {
         leader::lookup(&self.room, &keys)
     }
 
+    /// The value explicitly set in the profile's `[routing.AGENT]` table.
+    pub fn routing_value(&self, agent: &str, key: &str) -> Option<&toml::Value> {
+        self.routing.get(agent)?.get(key)
+    }
+
     pub(crate) fn room_table(&self) -> &toml::Table {
         &self.room
     }
