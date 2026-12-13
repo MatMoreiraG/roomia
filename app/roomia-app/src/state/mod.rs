@@ -54,6 +54,7 @@ pub mod project_tree;
 pub mod quota_refresh;
 pub mod read;
 pub mod room;
+pub mod room_actions;
 pub mod room_usage;
 pub mod rooms;
 pub mod settings;
@@ -63,7 +64,10 @@ pub mod updates;
 pub mod vault_index;
 pub mod vault_index_sync;
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use roomia_core::view::RoomEntry;
 
@@ -85,6 +89,8 @@ pub struct Shell {
     entries: Option<Result<Vec<RoomEntry>, String>>,
     pub list: RoomList,
     pub show_missing: bool,
+    hidden: Vec<String>,
+    room_ids: HashMap<PathBuf, String>,
     selected: Option<PathBuf>,
     /// Counts selections, so each one can start its own animation.
     pub selection: u64,
@@ -133,10 +139,64 @@ impl Shell {
         self.rebuild();
     }
 
+    /// The hidden rooms (`sidebar.hidden_rooms`): room ids, or the folder of a room without one.
+    pub fn set_hidden(&mut self, hidden: Vec<String>) {
+        if self.hidden != hidden {
+            self.hidden = hidden;
+            self.rebuild();
+        }
+    }
+
+    pub fn hidden(&self) -> &[String] {
+        &self.hidden
+    }
+
+    /// The ids of listed rooms, read with the registry, for matching the hidden list.
+    pub fn set_room_ids(&mut self, ids: HashMap<PathBuf, String>) {
+        if self.room_ids != ids {
+            self.room_ids = ids;
+            self.rebuild();
+        }
+    }
+
+    /// One room's id, read when it is hidden, before the next registry read brings all of them.
+    pub fn add_room_id(&mut self, room: PathBuf, id: String) {
+        if self.room_ids.get(&room) != Some(&id) {
+            self.room_ids.insert(room, id);
+            self.rebuild();
+        }
+    }
+
+    /// The key a room is hidden under: its id when known, else its folder.
+    pub fn hide_key(&self, room: &Path) -> String {
+        self.room_ids
+            .get(room)
+            .cloned()
+            .unwrap_or_else(|| room.to_string_lossy().into_owned())
+    }
+
+    pub fn is_hidden(&self, room: &Path) -> bool {
+        !self.hidden.is_empty()
+            && (self.room_ids.get(room).is_some_and(|id| self.hidden.contains(id))
+                || self.hidden.iter().any(|key| Path::new(key) == room))
+    }
+
     fn rebuild(&mut self) {
         let entries = match &self.entries {
             Some(Ok(entries)) => entries.as_slice(),
             _ => &[],
+        };
+        // Hidden rooms leave the list only; `entries` keeps them for the close-jobs check.
+        let shown: Vec<RoomEntry>;
+        let entries = if self.hidden.is_empty() {
+            entries
+        } else {
+            shown = entries
+                .iter()
+                .filter(|entry| !self.is_hidden(&entry.room))
+                .cloned()
+                .collect();
+            shown.as_slice()
         };
         self.list = RoomList::build(entries, self.show_missing);
     }
@@ -251,6 +311,30 @@ mod tests {
         assert!(shell.set_entries(Err("registry unreadable".into())));
         assert_eq!(shell.index_error(), Some("registry unreadable"));
         assert!(shell.list.rows.is_empty());
+    }
+
+    #[test]
+    fn hidden_rooms_leave_the_list_by_id_or_folder_but_stay_in_the_entries() {
+        let mut shell = Shell::default();
+        shell.set_entries(Ok(vec![
+            entry("/a", true, 0),
+            entry("/b", true, 1),
+            entry("/c", true, 0),
+        ]));
+        shell.set_room_ids(HashMap::from([(PathBuf::from("/a"), "id-a".to_owned())]));
+        assert_eq!(shell.hide_key(Path::new("/a")), "id-a");
+        assert_eq!(shell.hide_key(Path::new("/c")), "/c");
+        shell.set_hidden(vec!["id-a".into(), "/c".into()]);
+        assert!(shell.is_hidden(Path::new("/a")) && shell.is_hidden(Path::new("/c")));
+        assert_eq!(shell.list.rows.len(), 1);
+        assert_eq!(shell.list.rows[0].path, Path::new("/b"));
+        assert_eq!(shell.entries().len(), 3);
+        // The id follows a renamed room.
+        shell.set_entries(Ok(vec![entry("/a2", true, 0), entry("/b", true, 1)]));
+        shell.set_room_ids(HashMap::from([(PathBuf::from("/a2"), "id-a".to_owned())]));
+        assert_eq!(shell.list.rows.len(), 1);
+        shell.set_hidden(Vec::new());
+        assert_eq!(shell.list.rows.len(), 2);
     }
 
     #[test]

@@ -161,8 +161,49 @@ pub fn remember_room(room: &Path) -> Result<(), String> {
     roomia_core::room::atomic_write(&file, text.as_bytes()).map_err(|error| format!("{error:#}"))
 }
 
+/// Hides or shows a room in the sidebar: adds `key` (its id, or the folder of a room without one)
+/// to `sidebar.hidden_rooms` in `settings.json`, or removes it, keeping the file's other keys.
+/// Returns the list now saved. Blocking; run off the UI thread.
+pub fn set_room_hidden(path: &Path, key: &str, hidden: bool) -> Result<Vec<String>, String> {
+    use roomia_core::settings::HIDDEN_ROOMS_KEY;
+
+    let mut file = SettingsFile::load(path).map_err(|error| format!("{error:#}"))?;
+    let mut list = file.settings().sidebar.hidden_rooms.clone();
+    let present = list.iter().any(|item| item == key);
+    match (hidden, present) {
+        (true, true) | (false, false) => return Ok(list),
+        (true, false) => list.push(key.to_owned()),
+        (false, true) => list.retain(|item| item != key),
+    }
+    if list.is_empty() {
+        file.unset(HIDDEN_ROOMS_KEY)
+    } else {
+        file.set(HIDDEN_ROOMS_KEY, serde_json::json!(list))
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(list)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hiding_a_room_keeps_the_other_settings_and_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{\"poll\": {\"room_ms\": 400}}").unwrap();
+        assert_eq!(set_room_hidden(&path, "id-a", true).unwrap(), ["id-a"]);
+        assert_eq!(set_room_hidden(&path, "/w/b", true).unwrap(), ["id-a", "/w/b"]);
+        assert_eq!(set_room_hidden(&path, "id-a", true).unwrap(), ["id-a", "/w/b"]);
+        let file = SettingsFile::load(&path).unwrap();
+        assert_eq!(file.settings().poll.room_ms, 400);
+        assert_eq!(file.settings().sidebar.hidden_rooms, ["id-a", "/w/b"]);
+        assert_eq!(set_room_hidden(&path, "id-a", false).unwrap(), ["/w/b"]);
+        assert!(set_room_hidden(&path, "/w/b", false).unwrap().is_empty());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("hidden_rooms"), "{text}");
+        assert!(text.contains("room_ms"), "{text}");
+    }
+
     #[test]
     fn effective_interval_scales_and_never_drops_below_base() {
         use super::effective_interval as e;

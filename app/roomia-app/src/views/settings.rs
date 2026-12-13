@@ -37,6 +37,7 @@ use crate::{
         hardware::{HardwareConfig, HardwareSource},
         line_input::{self, LineInput, Outcome},
         model_menu::{ModelEntry, ModelMenu, ModelPick},
+        room_actions::text as room_text,
         settings::{SettingsSource, ms},
         settings_view::{
             self, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
@@ -1230,6 +1231,62 @@ impl SettingsWindow {
             .child(div().h(px(1.0)).bg(hsla(c.line_soft)))
     }
 
+    /// The rooms hidden from the sidebar (`sidebar.hidden_rooms`, set by the room menu's Hide),
+    /// each with Show. The names come from the main window's last registry read.
+    fn hidden_rooms_section(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let hidden = self
+            .main
+            .upgrade()
+            .map(|main| main.read(cx).hidden_room_labels())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .child(self.settings_section_header(room_text::HIDDEN_ROOMS))
+            .when(hidden.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(room_text::HIDDEN_NONE),
+                )
+            })
+            .children(hidden.into_iter().enumerate().map(|(index, (key, label))| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.text))
+                            .child(label),
+                    )
+                    .child(
+                        button(
+                            &theme,
+                            ElementId::NamedInteger("settings-show-room".into(), index as u64),
+                            room_text::SHOW,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let key = key.clone();
+                            let _ = this.main.update(cx, |app, cx| app.show_hidden_room(key, cx));
+                            cx.notify();
+                        })),
+                    )
+            }))
+    }
+
     /// A page for one file: its title and header, then a row per setting.
     fn file_page(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
@@ -1253,7 +1310,10 @@ impl SettingsWindow {
                 rows.into_iter()
                     .enumerate()
                     .map(|(index, row)| self.setting_row(page, index, row, cx)),
-            );
+            )
+            .when(matches!(page, Page::General), |el| {
+                el.child(self.hidden_rooms_section(cx))
+            });
         div()
             .flex_1()
             .min_h_0()

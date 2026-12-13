@@ -539,6 +539,8 @@ pub struct Sizes {
     /// Columns of a dropdown row: who ran it and its state; the title takes the rest.
     pub top_menu_who_width: f32,
     pub top_menu_state_width: f32,
+    /// Width of the room dialogs (Rename, Delete).
+    pub dialog_width: f32,
     pub quota_card_height: f32,
     pub quota_card_min_height: f32,
     /// The largest share of the sidebar the quota card can occupy.
@@ -925,6 +927,7 @@ impl Default for Sizes {
             top_menu_max_height: 360.0,
             top_menu_who_width: 170.0,
             top_menu_state_width: 72.0,
+            dialog_width: 460.0,
             quota_card_height: 336.0,
             quota_card_min_height: 112.0,
             quota_max_height_fraction: 0.55,
@@ -1144,6 +1147,7 @@ impl Theme {
             ("top_menu_max_height", s.top_menu_max_height),
             ("top_menu_who_width", s.top_menu_who_width),
             ("top_menu_state_width", s.top_menu_state_width),
+            ("dialog_width", s.dialog_width),
         ] {
             if !(value.is_finite() && value > 0.0) {
                 return Err(format!("sizes.{name} must be a positive number"));

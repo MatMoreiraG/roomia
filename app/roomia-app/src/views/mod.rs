@@ -16,6 +16,7 @@ mod motion;
 mod new_room_dialog;
 mod project;
 mod quota;
+mod room_menu;
 mod settings;
 mod sidebar;
 mod terminal;
@@ -323,6 +324,9 @@ pub struct RoomiaApp {
     close_focus: gpui::FocusHandle,
     /// Takes the keys while the New room dialog is shown.
     new_room_focus: gpui::FocusHandle,
+    /// Takes the keys while the room menu (right click on a room) or its Rename or Delete dialog
+    /// is shown.
+    room_menu_focus: gpui::FocusHandle,
     /// The Sign in screen while it is open (`login`).
     login: Option<login::LoginScreen>,
     /// "Resume here and end the other" in progress.
@@ -416,6 +420,7 @@ impl RoomiaApp {
         }
         let mut shell = Shell::default();
         shell.set_show_missing(settings.sidebar.show_missing);
+        shell.set_hidden(settings.sidebar.hidden_rooms.clone());
         // A platform quit skips the close confirmation; still leave no leader behind.
         let quit = cx.on_app_quit(|app, _| {
             app.end_leaders_now();
@@ -511,6 +516,7 @@ impl RoomiaApp {
             close_rooms: Vec::new(),
             close_focus: cx.focus_handle(),
             new_room_focus: cx.focus_handle(),
+            room_menu_focus: cx.focus_handle(),
             login: None,
             takeover: None,
             approvals: Default::default(),
@@ -531,17 +537,18 @@ impl RoomiaApp {
             let mut startup = true;
             let mut pane_ids = HashMap::new();
             loop {
-                let Ok((show_temporary, pane_rooms)) = this.read_with(cx, |app, _| {
+                let Ok((show_temporary, pane_rooms, hiding)) = this.read_with(cx, |app, _| {
                     (
                         app.settings.sidebar.show_temporary,
                         app.pane_room_paths()
                             .map(Path::to_owned)
                             .collect::<Vec<_>>(),
+                        !app.shell.hidden().is_empty(),
                     )
                 }) else {
                     break;
                 };
-                let (entries, took, moved, ids) = cx
+                let (entries, took, moved, ids, room_ids) = cx
                     .background_executor()
                     .spawn(async move {
                         let paths = roomia_core::registry::RoomPaths::read();
@@ -569,13 +576,29 @@ impl RoomiaApp {
                             &paths,
                             &mut pane_ids,
                         );
-                        (entries, took, moved, pane_ids)
+                        // Hidden rooms are kept by id; read the ids only while some are hidden.
+                        let room_ids = match &entries {
+                            Ok(entries) if hiding => Some(
+                                entries
+                                    .iter()
+                                    .filter_map(|entry| {
+                                        let id = paths.current(&entry.room)?.id.to_string();
+                                        Some((entry.room.clone(), id))
+                                    })
+                                    .collect::<HashMap<_, _>>(),
+                            ),
+                            _ => None,
+                        };
+                        (entries, took, moved, pane_ids, room_ids)
                     })
                     .await;
                 pane_ids = ids;
                 startup &= entries.is_err();
                 let alive = this.update(cx, |app, cx| {
                     app.index_took = Some(took);
+                    if let Some(room_ids) = room_ids {
+                        app.shell.set_room_ids(room_ids);
+                    }
                     let first = !app.shell.index_loaded();
                     if app.shell.set_entries(entries) || first || !moved.is_empty() {
                         if app.shell.index_error().is_none() {
@@ -1106,6 +1129,10 @@ impl RoomiaApp {
         let new = self.settings.clone();
         if old.sidebar.show_missing != new.sidebar.show_missing {
             self.shell.set_show_missing(new.sidebar.show_missing);
+        }
+        // Ids of rooms hidden by hand in settings.json come with the next registry read.
+        if old.sidebar.hidden_rooms != new.sidebar.hidden_rooms {
+            self.shell.set_hidden(new.sidebar.hidden_rooms.clone());
         }
         if old.roomia_binary != new.roomia_binary && self.roomia_flag.is_none() {
             self.roomia = find_roomia(None, &new);
@@ -1706,6 +1733,8 @@ impl Render for RoomiaApp {
             .children(self.approval_overlay(cx))
             .children(self.takeover_overlay(cx))
             .children(self.new_room_overlay(cx))
+            .children(self.room_menu_overlay(cx))
+            .children(self.room_dialog_overlay(cx))
             .children(self.closing_overlay(cx))
             .children(self.fps_overlay(frame_started))
             .children({

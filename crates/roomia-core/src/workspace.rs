@@ -1993,6 +1993,31 @@ pub fn list_leftovers(room: &Room) -> Result<Vec<Leftover>> {
     Ok(found.into_values().collect())
 }
 
+/// The folders of this room's kept job checkouts in roomia's state folder, for the app's Delete
+/// room. Only real folders named for this room are listed; nothing is reattached, and nothing
+/// under the room or the project (such as its pins) is listed.
+pub fn job_checkout_dirs(room: &Room) -> Result<Vec<PathBuf>> {
+    let directory = state::directory("worktrees")?;
+    state::external(&directory, room)?;
+    let prefix = format!(
+        "{}-",
+        crate::registry::storage_key(&crate::registry::directory()?, room)?
+    );
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix));
+        if ours && entry.file_type()?.is_dir() {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// Build output directories at the workspace root that a job checkout does not get. A job
 /// that builds in its checkout fills its own copy from cold.
 const BUILD_DIRS: [&str; 6] = ["target", "node_modules", ".venv", "venv", "build", "dist"];

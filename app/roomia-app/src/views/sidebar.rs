@@ -61,6 +61,10 @@ pub(super) struct SidebarState {
     pub(super) new_room: Option<super::new_room_dialog::Dialog>,
     /// The rooms filter, always shown at the top of the room list.
     filter: LineInput,
+    /// The room menu (right click on a room) while it is open.
+    pub(super) room_menu: Option<super::room_menu::RoomMenu>,
+    /// The room menu's Rename or Delete dialog while it is open.
+    pub(super) room_dialog: Option<super::room_menu::RoomDialog>,
 }
 
 impl SidebarState {
@@ -783,6 +787,14 @@ impl RoomiaApp {
                             },
                             |drag, _, _, cx| cx.new(|_| drag.clone()),
                         )
+                    })
+                    // A right click opens the room menu at the pointer; it does not select.
+                    .on_mouse_down(MouseButton::Right, {
+                        let path = path.clone();
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_room_menu(path.clone(), event.position, window, cx);
+                        })
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.select(path.clone(), cx)));
                 if !is_selected {

@@ -30,7 +30,8 @@ use crate::{registry::RoomPaths, state};
 
 mod history;
 pub use history::{
-    HistoryMoveJournal, LastSession, commit_history_move, last_session, last_session_located,
+    HistoryMoveJournal, LastSession, commit_history_move, forget_history_located, last_session,
+    last_session_located,
     remember_exit, remember_start, repair_history_located, rollback_history_move, saved_rooms,
     saved_rooms_located, sessions_for, sessions_for_located, stage_history_move,
 };
