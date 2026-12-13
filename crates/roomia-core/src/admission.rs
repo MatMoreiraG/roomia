@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use roomia_platform::process::{birth, pid_is_running};
+
 use crate::state::UnlockOnDrop;
 
 #[derive(Debug, PartialEq)]
@@ -196,7 +198,8 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(15);
 /// How often a waiting gate looks for a cancel.
 const POLL: Duration = Duration::from_millis(100);
 
-/// One running gate's entry in the ledger: the file `<pid>` holds `RESERVED_MB START_UNIX_SECS`.
+/// One running gate's entry in the ledger. The file `<pid>` holds
+/// `RESERVED_MB START_UNIX_SECS PROCESS_BIRTH`. A dash means the birth time was unavailable.
 /// Dropping it removes the file.
 #[derive(Debug)]
 pub struct Reservation {
@@ -217,9 +220,11 @@ pub enum Admission {
     Cancelled,
 }
 
-/// The sum of the live entries in the ledger and their count. Entries of dead pids, and files
-/// this code did not write, are deleted.
-fn live_entries(dir: &Path) -> io::Result<(u64, usize)> {
+/// The sum and count of live ledger entries. Entries for dead or reused pids are deleted.
+fn live_entries(
+    dir: &Path,
+    process_birth: impl Fn(u32) -> Option<u64>,
+) -> io::Result<(u64, usize)> {
     let (mut reserved_mb, mut running) = (0, 0);
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -227,18 +232,23 @@ fn live_entries(dir: &Path) -> io::Result<(u64, usize)> {
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.parse::<u32>().ok());
-        let mb = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| text.split_whitespace().next()?.parse::<u64>().ok());
-        match (pid, mb) {
-            (Some(pid), Some(mb)) if roomia_platform::process::pid_is_running(pid) => {
+        let text = fs::read_to_string(&path).ok();
+        if let (Some(pid), Some(text)) = (pid, text) {
+            let mut fields = text.split_whitespace();
+            let mb = fields.next().and_then(|field| field.parse::<u64>().ok());
+            let recorded_birth = fields.nth(1).and_then(|field| field.parse::<u64>().ok());
+            if let Some(mb) = mb
+                && pid_is_running(pid)
+                && recorded_birth.is_none_or(|recorded| {
+                    process_birth(pid).is_none_or(|current| current == recorded)
+                })
+            {
                 reserved_mb += mb;
                 running += 1;
-            }
-            _ => {
-                let _ = fs::remove_file(&path);
+                continue;
             }
         }
+        let _ = fs::remove_file(&path);
     }
     Ok((reserved_mb, running))
 }
@@ -255,17 +265,22 @@ fn try_admit(
     let lock = fs::File::open(dir)?;
     lock.lock()?;
     let _lock = UnlockOnDrop(lock);
-    let (reserved_mb, running) = live_entries(dir)?;
+    let (reserved_mb, running) = live_entries(dir, birth)?;
     if let Some(snapshot) = snapshot
         && let Decision::Wait { reason } = admit(snapshot, reserved_mb, cost, policy, running)
     {
         return Ok(Err(reason));
     }
-    let path = dir.join(std::process::id().to_string());
+    let pid = std::process::id();
+    let path = dir.join(pid.to_string());
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    fs::write(&path, format!("{} {started}\n", cost.peak_mb))?;
+    let process_birth = birth(pid).map_or_else(|| "-".to_owned(), |value| value.to_string());
+    fs::write(
+        &path,
+        format!("{} {started} {process_birth}\n", cost.peak_mb),
+    )?;
     Ok(Ok(Reservation { path }))
 }
 
@@ -520,12 +535,61 @@ mod tests {
         let Admission::Admitted(Some(reservation)) = admission else {
             panic!("not admitted");
         };
-        let entry = gate.dir.join(std::process::id().to_string());
+        let pid = std::process::id();
+        let entry = gate.dir.join(pid.to_string());
         let text = fs::read_to_string(&entry).unwrap();
-        assert_eq!(text.split(' ').next(), Some("4096"));
+        let mut fields = text.split_whitespace();
+        assert_eq!(fields.next(), Some("4096"));
+        assert!(fields.next().unwrap().parse::<u64>().is_ok());
+        let expected_birth = birth(pid).map_or_else(|| "-".to_owned(), |value| value.to_string());
+        assert_eq!(fields.next(), Some(expected_birth.as_str()));
+        assert_eq!(fields.next(), None);
         assert!(waits.lock().unwrap().is_empty());
         drop(reservation);
         assert!(!entry.exists());
+    }
+
+    #[cfg(unix)]
+    fn write_own_entry(dir: &Path, text: &str) -> PathBuf {
+        let path = dir.join(std::process::id().to_string());
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_entries_with_matching_births() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = write_own_entry(dir.path(), "4096 0 123\n");
+        assert_eq!(live_entries(dir.path(), |_| Some(123)).unwrap(), (4096, 1));
+        assert!(entry.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removes_entries_with_different_births() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = write_own_entry(dir.path(), "4096 0 123\n");
+        assert_eq!(live_entries(dir.path(), |_| Some(124)).unwrap(), (0, 0));
+        assert!(!entry.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_old_format_entries_for_running_pids() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = write_own_entry(dir.path(), "4096 0\n");
+        assert_eq!(live_entries(dir.path(), birth).unwrap(), (4096, 1));
+        assert!(entry.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_entries_when_the_current_birth_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = write_own_entry(dir.path(), "4096 0 123\n");
+        assert_eq!(live_entries(dir.path(), |_| None).unwrap(), (4096, 1));
+        assert!(entry.exists());
     }
 
     #[test]
