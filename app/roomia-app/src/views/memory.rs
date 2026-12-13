@@ -22,9 +22,11 @@ use super::{
 };
 use crate::state::line_input::{edit_chars, typed};
 use crate::{
+    state::dropdown::TopCard,
     state::memory::{
         self, BodyRequest, BodyView, MemoryNote, MemoryView, NoteRefresh, NoteReview, OutcomeTone,
-        is_proposed, is_unverified, note_title, outcome_tone, resolve_link, thousands,
+        VaultResultKind, is_proposed, is_unverified, note_title, outcome_tone, resolve_link,
+        thousands,
     },
     state::memory_index::Backlinks,
     state::note_blocks::{Block, Span},
@@ -102,52 +104,7 @@ impl RoomiaApp {
                 button(&theme, "memory-list-toggle", "List", list_open)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_memory_list(cx))),
             )
-            .child(self.obsidian_button(cx))
-            .child(self.page_rebuild_button(cx))
-            .child(self.note_refresh_control(cx))
-            .child(self.note_review_control(cx))
-            .when_some(self.memory.page_rebuild.message(), |el, (text, failed)| {
-                el.child(
-                    div()
-                        .id("memory-rebuild-result")
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(if failed { c.bad } else { c.faint }))
-                        .child(text),
-                )
-            })
-            .when_some(self.memory.note_refresh.message(), |el, (text, failed)| {
-                el.child(
-                    div()
-                        .id("memory-refresh-result")
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(if failed { c.bad } else { c.faint }))
-                        .child(text),
-                )
-            })
-            .when_some(self.memory.note_review.message(), |el, (text, failed)| {
-                el.child(
-                    div()
-                        .id("memory-review-result")
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(if failed { c.bad } else { c.faint }))
-                        .child(text),
-                )
-            })
+            .child(self.vault_actions(cx))
             .child(if self.memory.saving || editor_open {
                 button(&theme, "memory-new", "New note", false)
                     .text_color(hsla(c.faint))
@@ -211,6 +168,23 @@ impl RoomiaApp {
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
             .child(heading)
+            .when_some(self.memory.vault_result.as_ref(), |el, result| {
+                let id = match result.kind {
+                    VaultResultKind::Rebuild => "memory-rebuild-result",
+                    VaultResultKind::Refresh => "memory-refresh-result",
+                    VaultResultKind::Review => "memory-review-result",
+                };
+                el.child(
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .px(px(s.pad))
+                        .py(px(s.pad_small))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(if result.failed { c.bad } else { c.faint }))
+                        .child(result.text.clone()),
+                )
+            })
             .when_some(self.memory.obsidian_help.clone(), |el, vault| {
                 let text = obsidian::help_text(&vault);
                 let copy = vault.display().to_string();
@@ -258,58 +232,130 @@ impl RoomiaApp {
             .child(body)
     }
 
-    fn obsidian_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let theme = self.theme.clone();
-        if self.memory.obsidian_installed() {
-            let vault = self.memory.vault_root().map(Path::to_path_buf);
-            button(
-                &theme,
-                "memory-obsidian",
-                "Open this vault in Obsidian",
-                false,
+    fn vault_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.dropdown.open() == Some(TopCard::VaultActions);
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                button(&self.theme, "memory-vault-actions", "Vault actions", open).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_dropdown(TopCard::VaultActions, true, window, cx);
+                    }),
+                ),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let Some(vault) = vault.clone() else {
-                    return;
-                };
-                // Read-only look at Obsidian's config: the link is opened only when Obsidian
-                // already knows the vault, otherwise "Vault not found" would show.
-                if obsidian_status(&vault) == ObsidianVault::Known {
-                    this.memory.obsidian_help = None;
-                    cx.open_url(&format!("obsidian://open?path={}", encode_uri_path(&vault)));
-                } else {
-                    this.memory.obsidian_help = Some(vault);
-                }
-                cx.notify();
+            .when(self.memory.note_refresh.card_open(), |el| {
+                el.child(deferred(self.note_refresh_card(cx)).with_priority(1))
+            })
+            .when(self.memory.note_review.card_open(), |el| {
+                el.child(deferred(self.note_review_card(cx)).with_priority(1))
+            })
+            .when(open, |el| {
+                // A running refresh or review can still have its card open.
+                el.child(deferred(self.vault_actions_menu(cx)).with_priority(1))
+            })
+    }
+
+    fn vault_actions_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let installed = self.memory.obsidian_installed();
+        let obsidian =
+            self.vault_action_row("memory-obsidian", "Open this vault in Obsidian", installed);
+        let obsidian = if installed {
+            obsidian.on_click(cx.listener(|this, _, _, cx| {
+                this.close_dropdown(cx);
+                this.open_obsidian(cx);
             }))
         } else {
-            button(
-                &theme,
-                "memory-obsidian",
-                "Open this vault in Obsidian",
-                false,
-            )
-            .text_color(hsla(theme.colors.faint))
-            .tooltip(tip(
+            obsidian.tooltip(tip(
                 "Obsidian is not installed.".into(),
-                theme,
+                self.theme.clone(),
                 self.fonts.ui.clone(),
             ))
-        }
+        };
+
+        let rebuild = &self.memory.page_rebuild;
+        let refresh = &self.memory.note_refresh;
+        let review = &self.memory.note_review;
+        self.note_card("memory-vault-actions-menu")
+            .w(px(260.))
+            .px_0()
+            .py(px(self.theme.sizes.tiny))
+            .gap_0()
+            .child(obsidian)
+            .child(
+                self.vault_action_row(
+                    "memory-rebuild-pages",
+                    rebuild.label(),
+                    !rebuild.is_running(),
+                )
+                .when(!rebuild.is_running(), |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.close_dropdown(cx);
+                        this.rebuild_memory_pages(cx);
+                    }))
+                }),
+            )
+            .child(
+                self.vault_action_row(
+                    "memory-refresh-notes",
+                    refresh.label(),
+                    !refresh.is_running(),
+                )
+                .when(!refresh.is_running(), |el| {
+                    el.on_click(cx.listener(|this, _, window, cx| {
+                        this.dropdown.close();
+                        this.open_note_refresh(window, cx);
+                        cx.notify();
+                    }))
+                }),
+            )
+            .child(
+                self.vault_action_row("memory-review-notes", review.label(), !review.is_running())
+                    .when(!review.is_running(), |el| {
+                        el.on_click(cx.listener(|this, _, window, cx| {
+                            this.dropdown.close();
+                            this.open_note_review(window, cx);
+                            cx.notify();
+                        }))
+                    }),
+            )
     }
 
-    /// "Rebuild day and agent pages": `Vault::rebuild` on a background thread (no agent, no
-    /// tokens), then the notes are read again the way a change on disk reads them.
-    fn page_rebuild_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let theme = self.theme.clone();
-        let state = &self.memory.page_rebuild;
-        let el = button(&theme, "memory-rebuild-pages", state.label(), false);
-        if state.is_running() {
-            return el.text_color(hsla(theme.colors.faint));
-        }
-        el.on_click(cx.listener(|this, _, _, cx| this.rebuild_memory_pages(cx)))
+    fn vault_action_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        enabled: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        div()
+            .id(id)
+            .px(px(s.pad))
+            .py(px(s.tiny))
+            .text_size(px(s.text_label))
+            .when(enabled, |el| {
+                el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
+            })
+            .when(!enabled, |el| el.text_color(hsla(c.faint)))
+            .child(label)
     }
 
+    fn open_obsidian(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = self.memory.vault_root().map(Path::to_path_buf) else {
+            return;
+        };
+        // Open the link only if Obsidian already knows the vault, to avoid "Vault not found".
+        if obsidian_status(&vault) == ObsidianVault::Known {
+            self.memory.obsidian_help = None;
+            cx.open_url(&format!("obsidian://open?path={}", encode_uri_path(&vault)));
+        } else {
+            self.memory.obsidian_help = Some(vault);
+        }
+        cx.notify();
+    }
+
+    /// `Vault::rebuild` on a background thread, then reads the notes again.
     fn rebuild_memory_pages(&mut self, cx: &mut Context<Self>) {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
@@ -326,6 +372,7 @@ impl RoomiaApp {
             let _ = this.update(cx, |app, cx| {
                 app.memory.page_rebuild.finish(result);
                 if app.shell.selected() == Some(room.as_path()) {
+                    app.memory.record_vault_result(VaultResultKind::Rebuild);
                     app.read_memory(cx);
                 } else {
                     // The result belongs to a room no longer shown.
@@ -336,26 +383,6 @@ impl RoomiaApp {
         })
         .detach();
         cx.notify();
-    }
-
-    /// "Refresh notes with AI" and, while open, its card under it (see [`NoteRefresh`]).
-    fn note_refresh_control(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme.clone();
-        let state = &self.memory.note_refresh;
-        let el = button(&theme, "memory-refresh-notes", state.label(), false);
-        let el = if state.is_running() {
-            el.text_color(hsla(theme.colors.faint))
-        } else {
-            el.on_click(cx.listener(|this, _, window, cx| this.open_note_refresh(window, cx)))
-        };
-        div()
-            .relative()
-            .flex_none()
-            .child(el)
-            .when(state.card_open(), |el| {
-                el.child(deferred(self.note_refresh_card(cx)).with_priority(1))
-            })
-            .into_any_element()
     }
 
     /// While the card is open and nothing runs yet: an invisible layer over the window that
@@ -513,8 +540,11 @@ impl RoomiaApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 // A plan for a room no longer shown is dropped.
-                if app.shell.selected() == Some(room.as_path()) {
+                if app.shell.selected() == Some(room.as_path())
+                    && matches!(app.memory.note_refresh, NoteRefresh::Planning)
+                {
                     app.memory.note_refresh.planned(result);
+                    app.memory.record_vault_result(VaultResultKind::Refresh);
                     cx.notify();
                 }
             });
@@ -567,6 +597,7 @@ impl RoomiaApp {
                     if let Some(result) = ended {
                         app.memory.note_refresh.finish(result);
                         if app.shell.selected() == Some(room.as_path()) {
+                            app.memory.record_vault_result(VaultResultKind::Refresh);
                             app.read_memory(cx);
                         } else {
                             // The result belongs to a room no longer shown.
@@ -681,26 +712,6 @@ impl RoomiaApp {
                 }))
             }));
         (stepper, quick)
-    }
-
-    /// "Review pending notes" and, while open, its card under it (see [`NoteReview`]).
-    fn note_review_control(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme.clone();
-        let state = &self.memory.note_review;
-        let el = button(&theme, "memory-review-notes", state.label(), false);
-        let el = if state.is_running() {
-            el.text_color(hsla(theme.colors.faint))
-        } else {
-            el.on_click(cx.listener(|this, _, window, cx| this.open_note_review(window, cx)))
-        };
-        div()
-            .relative()
-            .flex_none()
-            .child(el)
-            .when(state.card_open(), |el| {
-                el.child(deferred(self.note_review_card(cx)).with_priority(1))
-            })
-            .into_any_element()
     }
 
     /// The review card's click-outside and Escape layer, as the refresh card's.
@@ -915,8 +926,11 @@ impl RoomiaApp {
                 .spawn(async move { crate::state::memory_read::review_plan(&plan_room) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.shell.selected() == Some(room.as_path()) {
+                if app.shell.selected() == Some(room.as_path())
+                    && matches!(app.memory.note_review, NoteReview::Planning)
+                {
                     app.memory.note_review.planned(result);
+                    app.memory.record_vault_result(VaultResultKind::Review);
                     cx.notify();
                 }
             });
@@ -970,6 +984,7 @@ impl RoomiaApp {
                     if let Some(result) = ended {
                         app.memory.note_review.finish(result);
                         if app.shell.selected() == Some(room.as_path()) {
+                            app.memory.record_vault_result(VaultResultKind::Review);
                             app.read_memory(cx);
                         } else {
                             app.memory.note_review.clear();

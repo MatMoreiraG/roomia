@@ -2444,7 +2444,7 @@ impl PageRebuild {
         }
     }
 
-    /// The line shown next to the button, and whether it is an error.
+    /// The result text and whether it is an error.
     pub fn message(&self) -> Option<(String, bool)> {
         match self {
             Self::Idle | Self::Running => None,
@@ -2724,7 +2724,7 @@ impl NoteRefresh {
         }
     }
 
-    /// The line shown next to the button after a run, and whether it is an error.
+    /// The result text and whether it is an error.
     pub fn message(&self) -> Option<(String, bool)> {
         match self {
             Self::Done { filed, failed } => Some((
@@ -3216,7 +3216,7 @@ impl NoteReview {
         }
     }
 
-    /// The line shown next to the button after a run, and whether it is an error.
+    /// The result text and whether it is an error.
     pub fn message(&self) -> Option<(String, bool)> {
         match self {
             Self::Done { reviewed, failed } => Some((
@@ -3416,6 +3416,20 @@ mod note_review_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultResultKind {
+    Rebuild,
+    Refresh,
+    Review,
+}
+
+#[derive(Debug)]
+pub struct VaultResult {
+    pub kind: VaultResultKind,
+    pub text: String,
+    pub failed: bool,
+}
+
 #[derive(Debug)]
 pub struct MemoryTab {
     room: Option<PathBuf>,
@@ -3461,6 +3475,8 @@ pub struct MemoryTab {
     pub note_refresh: NoteRefresh,
     /// The "Review pending notes" button's card, run and last result. Not persisted.
     pub note_review: NoteReview,
+    /// The latest result for this room, in completion order.
+    pub vault_result: Option<VaultResult>,
     pub error: Option<String>,
     pub graph: GraphState,
     /// The sidebar card's mode. A preference of the app: it survives a change of room.
@@ -3529,6 +3545,7 @@ impl Default for MemoryTab {
             page_rebuild: PageRebuild::Idle,
             note_refresh: NoteRefresh::Idle,
             note_review: NoteReview::Idle,
+            vault_result: None,
             error: None,
             graph: GraphState::default(),
             preview: VaultPreview::default(),
@@ -3542,6 +3559,17 @@ impl Default for MemoryTab {
 }
 
 impl MemoryTab {
+    pub fn record_vault_result(&mut self, kind: VaultResultKind) {
+        let message = match kind {
+            VaultResultKind::Rebuild => self.page_rebuild.message(),
+            VaultResultKind::Refresh => self.note_refresh.message(),
+            VaultResultKind::Review => self.note_review.message(),
+        };
+        if let Some((text, failed)) = message {
+            self.vault_result = Some(VaultResult { kind, text, failed });
+        }
+    }
+
     /// Creates a `MemoryTab` backed by the user's persisted `graph-filters.toml`.
     pub fn with_persisted_filter() -> Self {
         let path = GraphFilter::default_path();
@@ -3605,6 +3633,7 @@ impl MemoryTab {
         self.page_rebuild.clear();
         self.note_refresh.clear();
         self.note_review.clear();
+        self.vault_result = None;
         self.error = None;
         self.graph = GraphState::default();
         self.bodies.get_mut().clear();
@@ -4758,6 +4787,49 @@ pub(crate) mod tests {
             note: Note::parse(&format!("---\n{front}\n---\n{body}")),
             state: Staleness::Fresh,
         }
+    }
+
+    #[test]
+    fn vault_result_follows_completion_order_and_clears_on_room_change() {
+        let mut tab = MemoryTab::default();
+        tab.show_room(Path::new("/room-a"));
+        assert!(tab.vault_result.is_none());
+
+        tab.note_review.open();
+        tab.note_review.planned(Err("Review plan failed".into()));
+        tab.record_vault_result(VaultResultKind::Review);
+        let result = tab.vault_result.as_ref().unwrap();
+        assert_eq!(result.kind, VaultResultKind::Review);
+        assert_eq!(result.text, "Review plan failed");
+        assert!(result.failed);
+
+        tab.page_rebuild.start();
+        tab.page_rebuild
+            .finish(Ok(roomia_core::vault::RebuildReport {
+                days: 2,
+                agents: 1,
+                committed: true,
+            }));
+        tab.record_vault_result(VaultResultKind::Rebuild);
+        let result = tab.vault_result.as_ref().unwrap();
+        assert_eq!(result.kind, VaultResultKind::Rebuild);
+        assert_eq!(result.text, "Rebuilt 2 day pages and 1 agent pages");
+        assert!(!result.failed);
+
+        tab.note_refresh.open();
+        tab.record_vault_result(VaultResultKind::Refresh);
+        assert_eq!(
+            tab.vault_result.as_ref().unwrap().kind,
+            VaultResultKind::Rebuild
+        );
+        tab.note_refresh.planned(Err("Refresh plan failed".into()));
+        tab.record_vault_result(VaultResultKind::Refresh);
+        assert_eq!(
+            tab.vault_result.as_ref().unwrap().kind,
+            VaultResultKind::Refresh
+        );
+        tab.show_room(Path::new("/room-b"));
+        assert!(tab.vault_result.is_none());
     }
 
     #[test]
