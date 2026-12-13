@@ -818,6 +818,7 @@ fn a_review_logs_the_score_commits_verified_by_and_requeues_a_weak_note() -> Res
         author: "opencode",
         model: "m1",
         job: Some("j9"),
+        tokens: 0,
     };
     let note = "files/merge_queue.rs.md";
 
@@ -913,6 +914,7 @@ fn plan(sizes: &[usize], spent: u64, limit: u64) -> GardenPlan {
         spent,
         limit,
         agents: vec!["opencode".into()],
+        order: Vec::new(),
     }
 }
 
@@ -1001,13 +1003,289 @@ fn take_notes_keeps_whole_batches_then_part_of_the_last() {
         ],
     };
     let batches = [first.clone(), second];
-    assert!(take_notes(&batches, 0).is_empty());
-    assert_eq!(take_notes(&batches, 2), [first]);
-    let three = take_notes(&batches, 3);
+    assert!(take_notes(&batches, &[], 0).is_empty());
+    assert_eq!(take_notes(&batches, &[], 2), [first]);
+    let three = take_notes(&batches, &[], 3);
     assert_eq!(three.len(), 2);
     assert_eq!(three[1].id, "concepts", "the part keeps its batch id");
     assert_eq!(three[1].items, [concept_item("Lane")]);
-    assert_eq!(take_notes(&batches, 9), batches);
+    assert_eq!(take_notes(&batches, &[], 9), batches);
+}
+
+fn age(note: &str, first: bool, touched: i64) -> NoteAge {
+    NoteAge {
+        note: note.into(),
+        first,
+        touched,
+    }
+}
+
+#[test]
+fn order_puts_group_one_first_then_the_oldest_and_keeps_ties_stable() {
+    let ages = [
+        age("new-plain", false, 300),
+        age("old-plain", false, 100),
+        age("new-changed", true, 200),
+        age("old-changed", true, 50),
+        age("tie-a", false, 100),
+        age("tie-b", true, 50),
+    ];
+    let names: Vec<&str> = order_notes(&ages)
+        .into_iter()
+        .map(|index| ages[index].note.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "old-changed",
+            "tie-b",
+            "new-changed",
+            "old-plain",
+            "tie-a",
+            "new-plain"
+        ]
+    );
+    // N cuts from the front, never the newest.
+    let first_two: Vec<usize> = order_notes(&ages).into_iter().take(2).collect();
+    assert_eq!(first_two, [3, 5]);
+    assert!(order_notes(&[]).is_empty());
+}
+
+#[test]
+fn note_age_takes_the_later_of_write_and_review_and_marks_group_one() {
+    let critical = vec!["files/core".to_owned(), "src/hot/".to_owned()];
+    // Written at 100, reviewed at 300: touched 300; a source change at 200 is older.
+    let quiet = note_age(
+        "files/a.md",
+        Some("src/a.rs"),
+        Some(100),
+        Some(300),
+        Some(200),
+        &[],
+    );
+    assert_eq!((quiet.first, quiet.touched), (false, 300));
+    // The source changed after the review: group 1.
+    let changed = note_age(
+        "files/a.md",
+        Some("src/a.rs"),
+        Some(100),
+        Some(300),
+        Some(400),
+        &[],
+    );
+    assert!(changed.first);
+    // Unknown times count as the oldest.
+    assert_eq!(
+        note_age("files/a.md", None, None, None, None, &[]).touched,
+        0
+    );
+    // Critical by vault path or by source folder.
+    assert!(note_age("files/core/x.md", None, Some(1), None, None, &critical).first);
+    assert!(
+        note_age(
+            "files/y.md",
+            Some("src/hot/y.rs"),
+            Some(1),
+            None,
+            None,
+            &critical
+        )
+        .first
+    );
+    assert!(
+        !note_age(
+            "files/y.md",
+            Some("src/cold/y.rs"),
+            Some(1),
+            None,
+            None,
+            &critical
+        )
+        .first
+    );
+}
+
+#[test]
+fn take_notes_follows_the_order_and_keeps_batch_ids() {
+    let first = Batch {
+        id: "src".into(),
+        group: "src".into(),
+        items: vec![merge_item(), concept_item("Gate")],
+    };
+    let second = Batch {
+        id: "concepts".into(),
+        group: "concepts".into(),
+        items: vec![
+            concept_item("Lane"),
+            concept_item("Seal"),
+            concept_item("Mark"),
+        ],
+    };
+    let batches = [first.clone(), second.clone()];
+    let note = |index: usize, batch: &Batch| batch.items[index].note.clone();
+    let ages = [
+        age(&note(0, &first), false, 500),
+        age(&note(1, &first), false, 400),
+        age(&note(0, &second), false, 100),
+        // Changed since written: group 1, first despite being newest.
+        age(&note(2, &second), true, 900),
+        age(&note(1, &second), false, 300),
+    ];
+    let one = take_notes(&batches, &ages, 1);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].id, "concepts");
+    assert_eq!(one[0].items, [concept_item("Mark")]);
+    let three = take_notes(&batches, &ages, 3);
+    assert_eq!(three.len(), 1, "Mark, Lane and Seal are one batch");
+    assert_eq!(three[0], second, "the whole batch, in its own order");
+    let four = take_notes(&batches, &ages, 4);
+    assert_eq!(four[1].id, "src");
+    assert_eq!(four[1].items, [concept_item("Gate")]);
+    assert_eq!(take_notes(&batches, &ages, 99).len(), 2);
+
+    // The plan prices the same notes the run takes.
+    let costs = vec![
+        BatchCost {
+            head: 4_000,
+            items: vec![400; 2],
+        },
+        BatchCost {
+            head: 4_000,
+            items: vec![400; 3],
+        },
+    ];
+    let order = plan_order(&batches, &ages);
+    assert_eq!(order[..2], [(1, 2), (1, 0)]);
+    let plan = GardenPlan {
+        costs,
+        spent: 0,
+        limit: 1_000_000,
+        agents: Vec::new(),
+        order,
+    };
+    let summary = garden_summary(&plan, 4);
+    assert_eq!((summary.notes, summary.batches), (4, 2));
+    assert_eq!(summary.tokens, by_hand(3) + by_hand(1));
+    let tight = GardenPlan {
+        limit: by_hand(3) + by_hand(1) - 1,
+        ..plan.clone()
+    };
+    assert_eq!(tight.fitting_count(), 3);
+}
+
+#[test]
+fn review_state_and_pending() {
+    assert_eq!(review_state(Some(10), None, None), ReviewState::Never);
+    assert_eq!(
+        review_state(Some(10), Some(20), Some(15)),
+        ReviewState::Current
+    );
+    assert_eq!(review_state(Some(30), Some(20), None), ReviewState::Changed);
+    assert_eq!(
+        review_state(Some(10), Some(20), Some(25)),
+        ReviewState::Changed
+    );
+    assert!(ReviewState::Never.pending() && ReviewState::Changed.pending());
+    assert!(!ReviewState::Current.pending());
+}
+
+fn pending(note: &str, tokens: u64) -> PendingReview {
+    PendingReview {
+        note: note.into(),
+        tokens,
+        ..PendingReview::default()
+    }
+}
+
+#[test]
+fn review_summary_counts_one_call_per_note_and_the_budget() {
+    let plan = ReviewPlan {
+        pending: vec![
+            pending("a", 1_000),
+            pending("b", 2_000),
+            pending("c", 3_000),
+        ],
+        spent: 500,
+        limit: 4_000,
+        ..ReviewPlan::default()
+    };
+    assert_eq!(plan.fitting_count(), 2);
+    let two = review_summary(&plan, 2);
+    assert_eq!((two.notes, two.batches, two.tokens), (2, 2, 3_000));
+    assert_eq!(two.budget_left, 500);
+    assert!(!two.over_budget);
+    let all = review_summary(&plan, 99);
+    assert_eq!(all.notes, 3);
+    assert!(all.over_budget);
+    assert_eq!(all.budget_left, 0);
+    assert_eq!(plan.take(1)[0].note, "a");
+    assert_eq!(review_estimate(400), 100 + REVIEW_OUTPUT_TOKENS);
+}
+
+#[test]
+fn the_default_reviewer_is_the_strongest_with_quota_left() {
+    let agent = |name: &str, senior: bool, weight: i64, quota_left: bool| ReviewAgent {
+        agent: name.into(),
+        senior,
+        weight,
+        quota_left,
+        ..ReviewAgent::default()
+    };
+    let mut agents = vec![
+        agent("cheap", false, 9, true),
+        agent("spent", true, 5, false),
+        agent("strong", true, 3, true),
+        agent("strong2", true, 3, true),
+    ];
+    rank_reviewers(&mut agents);
+    let names: Vec<&str> = agents.iter().map(|a| a.agent.as_str()).collect();
+    assert_eq!(names, ["spent", "strong", "strong2", "cheap"]);
+    assert_eq!(default_reviewer(&agents), Some(1));
+    assert_eq!(default_reviewer(&[agent("x", true, 1, false)]), None);
+}
+
+#[test]
+fn last_commits_take_the_newest_sighting() {
+    let log = "\u{1}300\n\nsrc/a.rs\n\u{1}200\n\nsrc/a.rs\nsrc/b.rs\n";
+    let times = parse_last_commits(log);
+    assert_eq!(times.get("src/a.rs"), Some(&300));
+    assert_eq!(times.get("src/b.rs"), Some(&200));
+}
+
+#[test]
+fn the_review_plan_lists_written_notes_never_reviewed_and_changed() -> Result<()> {
+    let fixture = Fixture::new();
+    let written = "---\ntype: file\nstatus: written\nwriter: roomia\nauthors: [opencode]\npath: src/merge_queue.rs\n---\nBody\n";
+    fixture.put("files/merge_queue.rs.md", written);
+    fixture.put("files/stub.rs.md", STUB);
+    fixture.vault.commit(CODE_WRITER, "Notes")?;
+    let plan = fixture.vault.review_plan()?;
+    assert_eq!((plan.never, plan.changed, plan.current), (1, 0, 0));
+    assert_eq!(plan.pending.len(), 1);
+    assert_eq!(plan.pending[0].note, "files/merge_queue.rs.md");
+    assert_eq!(plan.pending[0].author, "opencode");
+    assert!(plan.pending[0].tokens > REVIEW_OUTPUT_TOKENS);
+
+    let by = ReviewAuthor {
+        reviewer: "claude2",
+        author: "opencode",
+        model: "",
+        job: None,
+        tokens: 1_234,
+    };
+    let good = "correct: 8\nclear: 8\ncomplete: 8\nsentence: Good.";
+    fixture
+        .vault
+        .garden_review("files/merge_queue.rs.md", good, &by)?
+        .expect("a review");
+    let plan = fixture.vault.review_plan()?;
+    assert_eq!(
+        (plan.never, plan.changed, plan.current),
+        (0, 0, 1),
+        "its own verified_by commit does not make it changed"
+    );
+    assert!(plan.spent >= 1_234, "review tokens count against today");
+    Ok(())
 }
 
 #[test]
@@ -1020,7 +1298,7 @@ fn costs_estimate_what_the_packet_of_the_first_notes_would() -> Result<()> {
         .vault
         .garden_costs(std::slice::from_ref(&batch), &inventory())?;
     for notes in 1..=2 {
-        let part = &take_notes(std::slice::from_ref(&batch), notes)[0];
+        let part = &take_notes(std::slice::from_ref(&batch), &[], notes)[0];
         let packet = fixture.vault.garden_packet(part, &inventory())?;
         assert_eq!(costs[0].estimate(notes), estimate_tokens(&packet, notes));
     }

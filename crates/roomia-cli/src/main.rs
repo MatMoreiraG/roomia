@@ -722,9 +722,28 @@ enum VaultAction {
         /// Print the prompt batch N (1 is the first listed) would send; nothing is sent.
         #[arg(long, value_name = "N", conflicts_with = "apply")]
         packet: Option<usize>,
-        /// Only the first N notes in plan order: whole batches, then part of the next one.
+        /// Only the first N notes: notes whose source changed since their last write or review
+        /// and critical notes first, then the others, the oldest first in each group.
         #[arg(long, value_name = "N")]
         count: Option<usize>,
+    },
+    /// Review the notes never reviewed or changed since their last review, one read-only job
+    /// per note, in the garden's order (changed and critical first, oldest first). A score of 7
+    /// or more sets `verified_by`; under 5 queues the note again. Without `--apply` only the
+    /// counts are shown.
+    Review {
+        /// Call the reviewer and file the scores in vault-reviews.jsonl.
+        #[arg(long)]
+        apply: bool,
+        /// Only the first N pending notes (all when omitted).
+        #[arg(long, value_name = "N")]
+        count: Option<usize>,
+        /// Agent or account to review with; auto routes by `kind = "review"`.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Model to review with instead of the account's default.
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Look a term up in the vault: up to 5 notes with path, type, status, staleness, markers,
     /// summary and the start of their first section, at most 600 bytes. Notes the term names
@@ -2187,6 +2206,15 @@ fn run(
                 } => print!(
                     "{}",
                     vault::garden(&room, &cwd, apply, only.as_deref(), packet, count)?
+                ),
+                VaultAction::Review {
+                    apply,
+                    count,
+                    agent,
+                    model,
+                } => print!(
+                    "{}",
+                    vault::review(&room, apply, count, agent.as_deref(), model.as_deref())?
                 ),
                 VaultAction::Log {
                     agent,

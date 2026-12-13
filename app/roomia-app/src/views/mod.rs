@@ -290,6 +290,8 @@ pub struct RoomiaApp {
     memory_editor_focus_pending: bool,
     /// Takes Escape while the Memory tab's "Refresh notes with AI" card is open.
     note_refresh_focus: gpui::FocusHandle,
+    /// Takes Escape while the Memory tab's "Review pending notes" card is open.
+    note_review_focus: gpui::FocusHandle,
     /// The graph takes the focus on a press, so Escape leaves an open region.
     graph_focus: gpui::FocusHandle,
     memory_input: MemoryInput,
@@ -490,6 +492,7 @@ impl RoomiaApp {
             memory_editor_focus: cx.focus_handle(),
             memory_editor_focus_pending: false,
             note_refresh_focus: cx.focus_handle(),
+            note_review_focus: cx.focus_handle(),
             graph_focus: cx.focus_handle(),
             memory_input: MemoryInput::None,
             memory_cursor: 0,
@@ -1692,6 +1695,11 @@ impl Render for RoomiaApp {
             .children(
                 (shown == Tab::Memory)
                     .then(|| self.note_refresh_backdrop(cx))
+                    .flatten(),
+            )
+            .children(
+                (shown == Tab::Memory)
+                    .then(|| self.note_review_backdrop(cx))
                     .flatten(),
             )
             .children(self.login_overlay(cx))

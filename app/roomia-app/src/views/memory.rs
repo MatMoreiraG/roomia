@@ -21,8 +21,8 @@ use super::{
 use crate::state::line_input::{edit_chars, typed};
 use crate::{
     state::memory::{
-        self, BodyRequest, BodyView, MemoryNote, MemoryView, NoteRefresh, OutcomeTone, is_proposed,
-        is_unverified, note_title, outcome_tone, resolve_link, thousands,
+        self, BodyRequest, BodyView, MemoryNote, MemoryView, NoteRefresh, NoteReview, OutcomeTone,
+        is_proposed, is_unverified, note_title, outcome_tone, resolve_link, thousands,
     },
     state::memory_index::Backlinks,
     state::note_blocks::{Block, Span},
@@ -103,6 +103,7 @@ impl RoomiaApp {
             .child(self.obsidian_button(cx))
             .child(self.page_rebuild_button(cx))
             .child(self.note_refresh_control(cx))
+            .child(self.note_review_control(cx))
             .when_some(self.memory.page_rebuild.message(), |el, (text, failed)| {
                 el.child(
                     div()
@@ -121,6 +122,20 @@ impl RoomiaApp {
                 el.child(
                     div()
                         .id("memory-refresh-result")
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(if failed { c.bad } else { c.faint }))
+                        .child(text),
+                )
+            })
+            .when_some(self.memory.note_review.message(), |el, (text, failed)| {
+                el.child(
+                    div()
+                        .id("memory-review-result")
                         .flex_shrink(1.)
                         .min_w_0()
                         .overflow_hidden()
@@ -380,29 +395,7 @@ impl RoomiaApp {
         let state = &self.memory.note_refresh;
         let line = |text: String| div().text_size(px(s.text_small)).child(text);
         let faint = |text: String| line(text).text_color(hsla(c.faint));
-        let mut card = div()
-            .id("memory-refresh-card")
-            .absolute()
-            .top(gpui::relative(1.))
-            .right_0()
-            .mt(px(s.tiny))
-            .w(px(NOTE_REFRESH_CARD_WIDTH))
-            .flex()
-            .flex_col()
-            .gap(px(s.small))
-            .px(px(s.pad))
-            .py(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border(px(s.card_border_width))
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
-            .occlude();
+        let mut card = self.note_card("memory-refresh-card");
         match state {
             NoteRefresh::Planning => {
                 card = card.child(faint("Computing the plan (no agent is called)...".into()));
@@ -429,57 +422,17 @@ impl RoomiaApp {
                 );
             }
             NoteRefresh::Planned { plan, .. } => {
-                let count = &state.count().unwrap_or_default();
+                let count = state.count().unwrap_or_default();
                 let summary = state.summary().unwrap_or_default();
                 let notes = plan.notes();
-                let step = |id: &'static str, label: &'static str, by: isize| {
-                    button(&theme, id, label, false).on_click(cx.listener(move |this, _, _, cx| {
-                        this.memory.note_refresh.step_count(by);
-                        cx.notify();
-                    }))
-                };
-                let stepper = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.tiny))
-                    .child(step("memory-refresh-minus-10", "−10", -10))
-                    .child(step("memory-refresh-minus-1", "−1", -1))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(thousands(*count as u64)),
-                    )
-                    .child(step("memory-refresh-plus-1", "+1", 1))
-                    .child(step("memory-refresh-plus-10", "+10", 10));
-                let choices = div().flex().gap(px(s.tiny)).children(
-                    NoteRefresh::CHOICES
-                        .iter()
-                        .enumerate()
-                        .map(|(index, choice)| {
-                            let label = choice
-                                .map(|n| thousands(n as u64))
-                                .unwrap_or_else(|| "All".to_owned());
-                            let picked = choice.unwrap_or(notes).min(notes) == *count;
-                            let choice = *choice;
-                            button(
-                                &theme,
-                                ElementId::NamedInteger(
-                                    "memory-refresh-choice".into(),
-                                    index as u64,
-                                ),
-                                label,
-                                picked,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.memory.note_refresh.set_count(choice);
-                                    cx.notify();
-                                },
-                            ))
-                        }),
+                let (stepper, choices) = self.count_controls(
+                    "memory-refresh",
+                    count,
+                    notes,
+                    &NoteRefresh::CHOICES,
+                    |this, by| this.memory.note_refresh.step_count(by),
+                    |this, choice| this.memory.note_refresh.set_count(choice),
+                    cx,
                 );
                 let estimate = format!(
                     "Estimated: {} tokens in {} calls{}",
@@ -545,7 +498,8 @@ impl RoomiaApp {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
         };
-        if !self.memory.note_refresh.open() {
+        // One card at a time: the review card's run or plan keeps this one shut.
+        if self.memory.note_review.card_open() || !self.memory.note_refresh.open() {
             return;
         }
         self.note_refresh_focus.focus(window, cx);
@@ -616,6 +570,409 @@ impl RoomiaApp {
                         } else {
                             // The result belongs to a room no longer shown.
                             app.memory.note_refresh.clear();
+                        }
+                        cx.notify();
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The floating card under a header button, as the refresh and review cards draw it.
+    fn note_card(&self, id: &'static str) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        div()
+            .id(id)
+            .absolute()
+            .top(gpui::relative(1.))
+            .right_0()
+            .mt(px(s.tiny))
+            .w(px(NOTE_REFRESH_CARD_WIDTH))
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .rounded(px(theme.radii.card))
+            .border(px(s.card_border_width))
+            .border_color(hsla(c.line))
+            .bg(hsla(c.card_base))
+            .when(super::motion::shadow(), |el| {
+                el.shadow(vec![
+                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
+                        .blur_radius(px(theme.card.shadow_blur)),
+                ])
+            })
+            .occlude()
+    }
+
+    /// The count stepper (−10, −1, +1, +10) and the quick counts (`None` is "All") both cards
+    /// share; ids start with `prefix`.
+    #[allow(clippy::too_many_arguments)]
+    fn count_controls(
+        &self,
+        prefix: &'static str,
+        count: usize,
+        notes: usize,
+        choices: &[Option<usize>],
+        step: fn(&mut Self, isize),
+        set: fn(&mut Self, Option<usize>),
+        cx: &mut Context<Self>,
+    ) -> (gpui::Div, gpui::Div) {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let step_button = |name: &str, label: &'static str, by: isize| {
+            button(
+                &theme,
+                ElementId::Name(format!("{prefix}-{name}").into()),
+                label,
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                step(this, by);
+                cx.notify();
+            }))
+        };
+        let stepper = div()
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .child(step_button("minus-10", "−10", -10))
+            .child(step_button("minus-1", "−1", -1))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(thousands(count as u64)),
+            )
+            .child(step_button("plus-1", "+1", 1))
+            .child(step_button("plus-10", "+10", 10));
+        let quick = div()
+            .flex()
+            .gap(px(s.tiny))
+            .children(choices.iter().enumerate().map(|(index, choice)| {
+                let label = choice
+                    .map(|n| thousands(n as u64))
+                    .unwrap_or_else(|| "All".to_owned());
+                let picked = choice.unwrap_or(notes).min(notes) == count;
+                let choice = *choice;
+                button(
+                    &theme,
+                    ElementId::NamedInteger(format!("{prefix}-choice").into(), index as u64),
+                    label,
+                    picked,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    set(this, choice);
+                    cx.notify();
+                }))
+            }));
+        (stepper, quick)
+    }
+
+    /// "Review pending notes" and, while open, its card under it (see [`NoteReview`]).
+    fn note_review_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let state = &self.memory.note_review;
+        let el = button(&theme, "memory-review-notes", state.label(), false);
+        let el = if state.is_running() {
+            el.text_color(hsla(theme.colors.faint))
+        } else {
+            el.on_click(cx.listener(|this, _, window, cx| this.open_note_review(window, cx)))
+        };
+        div()
+            .relative()
+            .flex_none()
+            .child(el)
+            .when(state.card_open(), |el| {
+                el.child(deferred(self.note_review_card(cx)).with_priority(1))
+            })
+            .into_any_element()
+    }
+
+    /// The review card's click-outside and Escape layer, as the refresh card's.
+    pub(super) fn note_review_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = &self.memory.note_review;
+        if !state.card_open() || state.is_running() {
+            return None;
+        }
+        Some(
+            div()
+                .id("memory-review-backdrop")
+                .absolute()
+                .inset_0()
+                .track_focus(&self.note_review_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_note_review(cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_note_review(cx)),
+                )
+                .occlude()
+                .into_any_element(),
+        )
+    }
+
+    fn close_note_review(&mut self, cx: &mut Context<Self>) {
+        self.memory.note_review.close();
+        cx.notify();
+    }
+
+    fn note_review_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let state = &self.memory.note_review;
+        let line = |text: String| div().text_size(px(s.text_small)).child(text);
+        let faint = |text: String| line(text).text_color(hsla(c.faint));
+        let cancel = |cx: &mut Context<Self>| {
+            button(&theme, "memory-review-cancel", "Cancel", false)
+                .on_click(cx.listener(|this, _, _, cx| this.close_note_review(cx)))
+        };
+        let mut card = self.note_card("memory-review-card");
+        match state {
+            NoteReview::Planning => {
+                card = card.child(faint("Computing the plan (no agent is called)...".into()));
+            }
+            NoteReview::Running {
+                count,
+                done,
+                tokens,
+            } => {
+                card = card
+                    .child(line(format!(
+                        "Reviewing: {} of {} notes reviewed",
+                        thousands(*done as u64),
+                        thousands(*count as u64)
+                    )))
+                    .child(faint(format!("{} tokens spent so far", thousands(*tokens))));
+            }
+            NoteReview::Planned { plan, .. } => {
+                let counts = faint(format!(
+                    "Reviewed and current: {} · never reviewed: {} · changed since the last review: {}",
+                    thousands(plan.current as u64),
+                    thousands(plan.never as u64),
+                    thousands(plan.changed as u64)
+                ));
+                if state.nothing_to_review() {
+                    card = card
+                        .child(line("Nothing to review".into()))
+                        .child(counts)
+                        .child(div().flex().justify_end().child(cancel(cx)));
+                    return card.into_any_element();
+                }
+                let count = state.count().unwrap_or_default();
+                let summary = state.summary().unwrap_or_default();
+                let notes = plan.notes();
+                let (stepper, choices) = self.count_controls(
+                    "memory-review",
+                    count,
+                    notes,
+                    &NoteReview::CHOICES,
+                    |this, by| this.memory.note_review.step_count(by),
+                    |this, choice| this.memory.note_review.set_count(choice),
+                    cx,
+                );
+                let chosen = state.reviewer();
+                let picked_agent = chosen.map(|(agent, _)| agent.agent.clone());
+                let agents = div().flex().flex_wrap().gap(px(s.tiny)).children(
+                    plan.agents.iter().enumerate().map(|(index, agent)| {
+                        let label = if agent.quota_left {
+                            agent.agent.clone()
+                        } else {
+                            format!("{} (no quota)", agent.agent)
+                        };
+                        button(
+                            &theme,
+                            ElementId::NamedInteger("memory-review-agent".into(), index as u64),
+                            label,
+                            picked_agent.as_deref() == Some(agent.agent.as_str()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.memory.note_review.set_reviewer(index);
+                            cx.notify();
+                        }))
+                    }),
+                );
+                let models = chosen.map(|(agent, model)| {
+                    let mut listed: Vec<Option<String>> = vec![None];
+                    for model in agent.model.iter().chain(&agent.models) {
+                        if !listed.iter().flatten().any(|seen| seen == model) {
+                            listed.push(Some(model.clone()));
+                        }
+                    }
+                    let current = model.map(str::to_owned);
+                    div().flex().flex_wrap().gap(px(s.tiny)).children(
+                        listed.into_iter().enumerate().map(|(index, choice)| {
+                            let label = choice.clone().unwrap_or_else(|| "Default".to_owned());
+                            let picked = choice == current;
+                            button(
+                                &theme,
+                                ElementId::NamedInteger("memory-review-model".into(), index as u64),
+                                label,
+                                picked,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.memory.note_review.set_model(choice.clone());
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    )
+                });
+                let estimate = format!(
+                    "Estimated: {} notes in {} calls, {} tokens{}",
+                    thousands(summary.notes as u64),
+                    thousands(summary.batches as u64),
+                    thousands(summary.tokens),
+                    if summary.over_budget {
+                        ", over today's budget"
+                    } else {
+                        ""
+                    }
+                );
+                let run = button(&theme, "memory-review-run", "Run", state.can_run());
+                let run = if state.can_run() {
+                    run.on_click(cx.listener(|this, _, _, cx| this.run_note_review(cx)))
+                } else {
+                    run.text_color(hsla(c.faint))
+                };
+                card = card
+                    .child(line(format!("{} notes pending", thousands(notes as u64))))
+                    .child(counts)
+                    .child(faint("How many to review now:".into()))
+                    .child(stepper)
+                    .child(choices)
+                    .child(faint("Reviewer:".into()))
+                    .map(|el| {
+                        if plan.agents.is_empty() {
+                            el.child(
+                                line("No installed, enabled agent to review with".into())
+                                    .text_color(hsla(c.warn)),
+                            )
+                        } else {
+                            el.child(agents)
+                        }
+                    })
+                    .when_some(models, |el, models| {
+                        el.child(faint("Model:".into())).child(models)
+                    })
+                    .child(
+                        line(estimate).when(summary.over_budget, |el| el.text_color(hsla(c.warn))),
+                    )
+                    .child(faint(format!(
+                        "Today: {} of {} tokens used, {} left after this",
+                        thousands(plan.spent),
+                        thousands(plan.limit),
+                        thousands(summary.budget_left)
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(s.small))
+                            .child(cancel(cx))
+                            .child(run),
+                    );
+            }
+            NoteReview::Idle | NoteReview::Done { .. } | NoteReview::Failed(_) => {}
+        }
+        card.into_any_element()
+    }
+
+    /// A click on "Review pending notes": opens the card and computes the review plan on a
+    /// background thread. No agent is called.
+    fn open_note_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        // One card at a time: the refresh card's run or plan keeps this one shut.
+        if self.memory.note_refresh.card_open() || !self.memory.note_review.open() {
+            return;
+        }
+        self.note_review_focus.focus(window, cx);
+        let plan_room = room.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::state::memory_read::review_plan(&plan_room) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.shell.selected() == Some(room.as_path()) {
+                    app.memory.note_review.planned(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Run: `roomia vault review --apply --count N --agent A [--model M]` on a background
+    /// thread, `vault-reviews.jsonl` read each second for the notes reviewed and tokens spent,
+    /// the notes read again at the end.
+    fn run_note_review(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let Some(run) = self.memory.note_review.run() else {
+            return;
+        };
+        let binary = self.roomia.clone();
+        cx.spawn(async move |this, cx| {
+            let log_room = room.clone();
+            let log_start = cx
+                .background_executor()
+                .spawn(async move { crate::state::memory_read::review_log_len(&log_room) })
+                .await;
+            let outcome: Arc<std::sync::Mutex<Option<Result<(usize, usize), String>>>> =
+                Arc::default();
+            let run_room = room.clone();
+            let run_outcome = outcome.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let result =
+                        crate::state::memory_read::run_review(binary, &run_room, &run, log_start);
+                    if let Ok(mut slot) = run_outcome.lock() {
+                        *slot = Some(result);
+                    }
+                })
+                .detach();
+            loop {
+                cx.background_executor().timer(NOTE_REFRESH_POLL).await;
+                let ended = outcome.lock().ok().and_then(|mut slot| slot.take());
+                let read_room = room.clone();
+                let reviews = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::state::memory_read::reviews_since(&read_room, log_start)
+                    })
+                    .await;
+                let (done, tokens) = memory::review_progress(&reviews);
+                let alive = this.update(cx, |app, cx| {
+                    app.memory.note_review.progress(done, tokens);
+                    if let Some(result) = ended {
+                        app.memory.note_review.finish(result);
+                        if app.shell.selected() == Some(room.as_path()) {
+                            app.read_memory(cx);
+                        } else {
+                            app.memory.note_review.clear();
                         }
                         cx.notify();
                         return false;

@@ -407,6 +407,7 @@ fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Resul
         packet,
         (agent == "auto").then_some(garden::ROUTE_KIND),
         format!("{}{}", garden::BATCH_REASON_PREFIX, batch.id),
+        None,
     )
 }
 
@@ -416,12 +417,17 @@ fn call_garden_job(
     packet: &str,
     kind: Option<&str>,
     reason: String,
+    model: Option<&str>,
 ) -> Result<GardenCall> {
     let started = crate::calls::call(
         room,
         agent,
         packet,
         crate::calls::Options {
+            model: model.map(str::to_owned),
+            model_reason: model.map(|_| {
+                "The person picked this reviewer model in the Memory tab's review card.".to_owned()
+            }),
             kind: kind.map(str::to_owned),
             read_only: true,
             no_report: true,
@@ -464,6 +470,7 @@ fn review_run(room: &Room, vault: &Vault, run: &GardenRun, out: &mut String) {
                 author: &run.account,
                 model: run.model.as_deref().unwrap_or(""),
                 job: call.job.as_deref(),
+                tokens: call.tokens,
             };
             vault.garden_review(&note, &call.text, &by)
         });
@@ -495,7 +502,111 @@ fn call_reviewer(room: &Room, packet: &str, note: &str) -> Result<GardenCall> {
         packet,
         Some("review"),
         format!("{}{note}", garden::REVIEW_REASON_PREFIX),
+        None,
     )
+}
+
+/// `roomia vault review [--apply] [--count N] [--agent A] [--model M]`: the notes never
+/// reviewed or changed since their last review, in [`garden::order_notes`] order. Without
+/// `--apply` the counts and the first notes; with it, one read-only review job per note of the
+/// first N (all when no count) on `agent` (`auto` routes by `kind = "review"`), each reply filed
+/// with [`Vault::garden_review`], until the notes or `[vault] garden_daily_tokens` run out.
+pub fn review(
+    room: &Room,
+    apply: bool,
+    count: Option<usize>,
+    agent: Option<&str>,
+    model: Option<&str>,
+) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
+    let plan = vault.review_plan()?;
+    let notes = plan.take(count.unwrap_or(plan.notes()));
+    let mut out = format!(
+        "Review: {} pending ({} never reviewed, {} changed since), {} current; today {} of {} tokens spent.\n",
+        plan.notes(),
+        plan.never,
+        plan.changed,
+        plan.current,
+        plan.spent,
+        plan.limit
+    );
+    if !apply {
+        for note in notes.iter().take(BATCH_LIST * 2) {
+            let _ = writeln!(
+                out,
+                "- {} ({:?}, ~{} tokens)",
+                note.note, note.state, note.tokens
+            );
+        }
+        if !notes.is_empty() {
+            out.push_str("Nothing sent; run `roomia vault review --apply` to call a reviewer.\n");
+        }
+        return Ok(out);
+    }
+    ensure!(
+        plan.limit > 0,
+        "[vault] garden_daily_tokens is 0 in room.toml: reviewing is off"
+    );
+    let agent = agent.unwrap_or("auto");
+    let (mut spent, mut reviewed, mut verified, mut requeued, mut failed) =
+        (plan.spent, 0, 0, 0, 0);
+    for note in notes {
+        if spent.saturating_add(note.tokens) > plan.limit {
+            let _ = writeln!(out, "Stopped at {}: the daily budget is spent.", note.note);
+            break;
+        }
+        eprintln!("Review: {}...", note.note);
+        let done = vault.review_packet(&note.note).and_then(|packet| {
+            let call = call_garden_job(
+                room,
+                agent,
+                &packet,
+                (agent == "auto").then_some("review"),
+                format!("{}{}", garden::PENDING_REVIEW_REASON_PREFIX, note.note),
+                model,
+            )?;
+            let tokens = if call.tokens == 0 {
+                note.tokens
+            } else {
+                call.tokens
+            };
+            spent = spent.saturating_add(tokens);
+            let by = garden::ReviewAuthor {
+                reviewer: &call.account,
+                author: &note.author,
+                model: "",
+                job: call.job.as_deref(),
+                tokens,
+            };
+            vault.garden_review(&note.note, &call.text, &by)
+        });
+        match done {
+            Ok(Some(done)) => {
+                reviewed += 1;
+                verified += usize::from(done.verified);
+                requeued += usize::from(done.requeued);
+                let _ = writeln!(out, "- {}: {:.1}/10", note.note, done.score);
+            }
+            Ok(None) => {
+                failed += 1;
+                let _ = writeln!(out, "- {}: the reply had no readable scores", note.note);
+            }
+            Err(error) => {
+                failed += 1;
+                let _ = writeln!(out, "- {}: not done: {error:#}", note.note);
+                if stops_the_run(&format!("{error:#}")) {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "Review done: {reviewed} reviewed, {failed} failed, {verified} verified, {requeued} queued again; today {spent} of {} tokens spent.",
+        plan.limit
+    );
+    Ok(out)
 }
 
 /// The day's garden spending and limit, for the budget check before each call.
@@ -644,7 +755,8 @@ pub fn garden(
         .transpose()?;
     let mut batches = vault.garden_plan(&found, only.as_deref())?;
     if let Some(count) = count {
-        batches = garden::take_notes(&batches, count);
+        let ages = vault.plan_ages(&batches);
+        batches = garden::take_notes(&batches, &ages, count);
     }
     if let Some(number) = packet {
         let batch = number
