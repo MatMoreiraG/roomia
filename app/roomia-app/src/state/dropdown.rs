@@ -21,19 +21,26 @@ pub enum SettingCard {
     Row(usize),
 }
 
-#[derive(Debug, Default)]
-pub struct Dropdown {
-    open: Option<TopCard>,
+/// Which list is open; `T` names the lists of one view.
+#[derive(Debug)]
+pub struct Dropdown<T = TopCard> {
+    open: Option<T>,
 }
 
-impl Dropdown {
-    pub fn open(&self) -> Option<TopCard> {
+impl<T> Default for Dropdown<T> {
+    fn default() -> Self {
+        Self { open: None }
+    }
+}
+
+impl<T: Copy + PartialEq> Dropdown<T> {
+    pub fn open(&self) -> Option<T> {
         self.open
     }
 
     /// A click on a card: opens its list (closing the other), or closes it when it is open. A
     /// card with nothing to list does not open.
-    pub fn toggle(&mut self, card: TopCard, has_items: bool) {
+    pub fn toggle(&mut self, card: T, has_items: bool) {
         self.open = if self.open == Some(card) || !has_items {
             None
         } else {
