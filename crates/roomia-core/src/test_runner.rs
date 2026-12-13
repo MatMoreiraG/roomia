@@ -17,6 +17,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
 use crate::{
     adapter::{CallTimeout, spawn_checked},
+    admission,
     call_policy::TestPolicy,
     languages::{self, CommandTrust, LanguageSet},
     room::{Room, atomic_write},
@@ -34,7 +35,7 @@ pub struct TestCmd {
 pub const KILL_PAUSE: Duration = Duration::from_secs(5);
 
 /// Per-command execution settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunOpts {
     pub timeout: Duration,
     /// Retry a command once after a nonzero exit. Timeouts are never retried.
@@ -44,6 +45,8 @@ pub struct RunOpts {
     pub env: BTreeMap<String, String>,
     /// Keep at most this many trailing output lines.
     pub tail_lines: usize,
+    /// Wait for memory and CPU before each command starts. `None` skips the check.
+    pub admission: Option<admission::Gate>,
 }
 
 impl Default for RunOpts {
@@ -54,6 +57,7 @@ impl Default for RunOpts {
             kill_pause: KILL_PAUSE,
             env: BTreeMap::new(),
             tail_lines: 40,
+            admission: None,
         }
     }
 }
@@ -807,7 +811,7 @@ pub(crate) fn run_cancellable(
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: impl Fn() -> bool,
 ) -> TestOutcome {
-    run_with_progress(checkout, cmds, opts, sandbox, cancelled, |_| {})
+    run_with_progress(checkout, cmds, opts, sandbox, cancelled, |_| {}, |_| {})
 }
 
 pub(crate) fn run_with_progress(
@@ -817,6 +821,7 @@ pub(crate) fn run_with_progress(
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: impl Fn() -> bool,
     starting: impl Fn(&TestCmd),
+    waiting: impl Fn(&str),
 ) -> TestOutcome {
     if cmds.is_empty() {
         return TestOutcome::unverified("no test command configured or detected");
@@ -825,9 +830,24 @@ pub(crate) fn run_with_progress(
     let commands: Vec<TestCommandOutcome> = cmds
         .iter()
         .take_while(|_| !cancelled())
-        .map(|cmd| {
+        .map_while(|cmd| {
+            // Held until the command ends. A cancel while waiting skips the command.
+            let _reservation = match &opts.admission {
+                Some(gate) => match admission::acquire(
+                    gate,
+                    &cmd.command,
+                    admission::Snapshot::read,
+                    &waiting,
+                    &cancelled,
+                    (admission::MIN_BACKOFF, admission::MAX_BACKOFF),
+                ) {
+                    admission::Admission::Admitted(reservation) => reservation,
+                    admission::Admission::Cancelled => return None,
+                },
+                None => None,
+            };
             starting(cmd);
-            run_one(checkout, cmd, opts, sandbox, &cancelled)
+            Some(run_one(checkout, cmd, opts, sandbox, &cancelled))
         })
         .collect();
     // A cancel that skipped commands must not read as a pass for the ones that never ran.
@@ -1110,6 +1130,7 @@ mod tests {
             kill_pause: Duration::ZERO,
             env: BTreeMap::new(),
             tail_lines,
+            admission: None,
         }
     }
 
@@ -1802,6 +1823,7 @@ mod tests {
             kill_pause: Duration::ZERO,
             env,
             tail_lines: 40,
+            admission: None,
         };
         let outcome = run(dir.path(), &[cmd("", "cargo test")], &options);
         assert_eq!(outcome.state, TestState::Failed);
@@ -1844,6 +1866,7 @@ mod tests {
             kill_pause: Duration::ZERO,
             env,
             tail_lines: 40,
+            admission: None,
         };
         let outcome = run(dir.path(), &[cmd("", "pytest -q")], &options);
         assert_eq!(outcome.state, TestState::Failed);

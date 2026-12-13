@@ -91,7 +91,7 @@ pub const ROOM_TABLES: [&str; 18] = [
 ];
 
 /// Top-level names accepted by the room.toml readers, including room-owned tables.
-pub(crate) const ROOM_TOML_TABLES: [&str; 20] = [
+pub(crate) const ROOM_TOML_TABLES: [&str; 21] = [
     "room",
     "workspace",
     "calls",
@@ -112,9 +112,10 @@ pub(crate) const ROOM_TOML_TABLES: [&str; 20] = [
     Vault::SETTINGS_TABLE,
     "profile",
     "languages",
+    "admission",
 ];
 
-const NOT_IN_PROFILES: [(&str, &str); 2] = [
+const NOT_IN_PROFILES: [(&str, &str); 3] = [
     (
         "profile",
         "profile belongs in a room's room.toml, not in a profile",
@@ -122,6 +123,10 @@ const NOT_IN_PROFILES: [(&str, &str); 2] = [
     (
         "languages",
         "[languages] holds local test command approvals and proposals",
+    ),
+    (
+        "admission",
+        "[admission] tunes this machine's memory reserve, so it belongs in the room's room.toml",
     ),
 ];
 
