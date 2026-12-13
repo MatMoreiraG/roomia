@@ -16,7 +16,7 @@ use roomia_core::{
     view::{AccountQuota, JobView, LeaderView, LocalView, RoomView},
 };
 
-use super::merge::MergeSummary;
+use super::merge::{MergeSummary, QueueState};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomDetails {
@@ -28,6 +28,7 @@ pub struct RoomDetails {
     pub leader: Leader,
     pub chairs_total: usize,
     pub chairs_busy: usize,
+    /// Finished job results nobody has seen. Spend notices live in the event log, not here.
     pub unread: usize,
     /// One slot per chair, then any seated job whose chair is beyond the configured count.
     pub chairs: Vec<Chair>,
@@ -48,6 +49,8 @@ pub struct RoomDetails {
     pub existing: Vec<super::existing::ExistingLeader>,
     pub last_session: Option<LastSession>,
     pub merge: MergeSummary,
+    /// Jobs in the merge gate that no chair shows, then those blocked until a retry.
+    pub gate: Vec<GateJob>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -751,6 +754,7 @@ impl RoomDetails {
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
         details.unread = view.unread.len();
         details.merge = MergeSummary::build(&view.merge_queue, &view.room, &view.jobs);
+        details.gate = gate_jobs(&details.merge, &details.chairs, now);
         details
     }
 
@@ -813,8 +817,72 @@ impl RoomDetails {
             existing: Vec::new(),
             last_session: None,
             merge: MergeSummary::default(),
+            gate: Vec::new(),
         }
     }
+}
+
+/// One line of the Chairs card about the merge gate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateJob {
+    pub id: String,
+    pub state: QueueState,
+    /// Seconds since the job entered the merge queue; `None` for a blocked job.
+    pub seconds: Option<i64>,
+}
+
+impl GateJob {
+    pub fn blocked(&self) -> bool {
+        matches!(self.state, QueueState::Parked(_))
+    }
+
+    /// `gate: ID testing 3m`, or `blocked: ID` for a job waiting for a retry.
+    pub fn line(&self) -> String {
+        if self.blocked() {
+            return format!("blocked: {}", self.id);
+        }
+        let stage = match self.state {
+            QueueState::Testing => "testing",
+            QueueState::Landing => "landing",
+            _ => "queued",
+        };
+        match self.seconds {
+            Some(seconds) => format!("gate: {} {stage} {}m", self.id, seconds / 60),
+            None => format!("gate: {} {stage}", self.id),
+        }
+    }
+}
+
+/// The queue's jobs that hold no chair (a chair tile already shows the others) and the parked
+/// ones. A job that landed outside the queue is in neither.
+fn gate_jobs(merge: &MergeSummary, chairs: &[Chair], now: DateTime<Utc>) -> Vec<GateJob> {
+    let seated = |id: &str| {
+        chairs
+            .iter()
+            .filter_map(|chair| chair.job.as_ref())
+            .any(|job| job.id == id && job.holds_chair())
+    };
+    merge
+        .entries
+        .iter()
+        .filter(|entry| match entry.state {
+            QueueState::LandedOutside(_) => false,
+            QueueState::Parked(_) => true,
+            _ => !seated(&entry.id),
+        })
+        .map(|entry| GateJob {
+            id: entry.id.clone(),
+            // The phase names a test run even before the job has its queue entry.
+            state: match entry.phase.as_deref() {
+                Some(phase) if phase.starts_with("testing") => QueueState::Testing,
+                _ => entry.state.clone(),
+            },
+            seconds: entry
+                .since
+                .filter(|_| !matches!(entry.state, QueueState::Parked(_)))
+                .map(|since| (now - since).num_seconds().max(0)),
+        })
+        .collect()
 }
 
 /// The program behind an instance name: `claude2` is `claude`, `codex-review` is `codex`. Names

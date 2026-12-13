@@ -457,6 +457,54 @@ mod tests {
         assert_eq!(merge.other_rooms, 0, "{merge:?}");
     }
 
+    /// Issue 161: a retried merge holds no chair, so the card names it apart; a spend notice in
+    /// the event log is not an unread job result.
+    #[test]
+    fn counts_gate_jobs_and_leaves_spend_notices_out_of_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        if isolated(
+            "state::read::tests::counts_gate_jobs_and_leaves_spend_notices_out_of_unread",
+            dir.path(),
+        ) {
+            return;
+        }
+        let workspace = dir.path().join("project");
+        let room_path = workspace.join(".roomia");
+        let jobs = room_path.join("jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::write(room_path.join("sessions.json"), "{}").unwrap();
+        fs::write(
+            room_path.join("room.toml"),
+            format!("workspace = {workspace:?}\n[room]\nchairs = 2\n"),
+        )
+        .unwrap();
+        let room = Room::open(&room_path).unwrap();
+        let merging = Utc::now() - chrono::Duration::minutes(3);
+        let record = serde_json::json!({
+            "id": "gated", "status": "merging", "chair": null, "phase": "testing crates/x",
+            "agent": "codex", "task": "Fix the panel", "started": merging,
+            "merge_started": merging, "pid": std::process::id(), "birth": own_birth(),
+        });
+        fs::write(jobs.join("gated.json"), record.to_string()).unwrap();
+        let rise = roomia_core::spend::Unexplained {
+            account: "codex".into(),
+            window: "5 h".into(),
+            from: merging,
+            to: Utc::now(),
+            before: 1.0,
+            after: 9.0,
+        };
+        let notices = roomia_core::events::spend(&[&rise], str::to_owned);
+        let added = roomia_core::events::append(room.path(), notices).unwrap();
+        assert_eq!(added.len(), 1);
+
+        let details = room_details_or_panic(room.path());
+        assert_eq!(details.chairs_busy, 0);
+        assert_eq!(details.unread, 0);
+        let lines: Vec<_> = details.gate.iter().map(|job| job.line()).collect();
+        assert_eq!(lines, ["gate: gated testing 3m"]);
+    }
+
     fn room_details_or_panic(path: &Path) -> RoomDetails {
         match room(path, &[], RoomRead::default()) {
             Ok(details) => details,
