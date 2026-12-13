@@ -158,9 +158,11 @@ Changed 2026-12-13
 
 - The origin is where the install came from: the verified index, the community index, a source
   URL, or a local folder or archive.
-- Secrets, plugin data (`plugin-data/`), settings and grants are keyed by origin plus id, not by id
-  alone. In the paths above and the keyring service name below, `ID` stands for that key. The exact
-  encoding in file names is left to milestone 6.
+- The installer records the origin in `.roomia-pin.toml`. It uses the source kind and a SHA-256
+  digest of the canonical local path or the requested HTTPS URL without its fragment.
+- Secrets, plugin data (`plugin-data/`), settings and grants use a key formed by joining the ID
+  and origin with a dot. An installed package without a recorded origin uses `legacy` and keeps
+  its existing ID-only state names and grants.
 - An install whose id already exists under another origin is refused, with both origins in the
   message. The user removes the installed one first.
 
@@ -471,8 +473,7 @@ carries over to the same id from another origin.
 `grants.toml` example:
 
 ```toml
-[solar-system.net]
-origin = "verified"    # Changed 2026-12-13: grants are keyed by origin plus id
+["solar-system.url-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".net]
 scope = { hosts = ["api.le-systeme-solaire.net"], requests_per_minute = 10 }
 module_sha256 = "9f2c...e1"
 at = "2026-12-12T10:04:00Z"
@@ -738,7 +739,8 @@ Engine setup (`wasmtime::Config`):
   Changed 2026-12-13: the ticker is a thread in the runtime (`EpochTicker` in
   `crates/roomia-plugin-host/src/lib.rs`), not in the broker.
 - `max_wasm_stack(512 KiB)`.
-- `StoreLimitsBuilder`: memory `memory_mib`, 1 memory, 1 instance, tables of 10,000 elements.
+- `ResourceLimiter`: memory `memory_mib`, one memory, up to 32 core instances, and up to four
+  tables of 10,000 elements each.
 - No compiled module cache in step 0: `Module::deserialize` is unsafe on untrusted bytes, and a
   cache would be another file to protect. Modules are compiled at load.
 
@@ -746,9 +748,10 @@ Load check:
 
 1. SHA-256 of the module equals `module_sha256` and the install record.
 2. The hash is not in `revoked.toml`.
-3. `wasmparser` lists the component's imports. Each import must be either the core `host`
-   interface, an interface whose permission the manifest declares, or a WASI interface from the
-   fixed list below. Anything else refuses the load and logs a `refuse` record.
+3. The component file is capped at 8 MiB before hashing and loading. Before compilation,
+   `wasmparser` validates the component, rejects core and component start sections, and checks
+   imports against the allowed interface names and the manifest declarations. The shared types
+   interface may export only types.
 4. Each declared permission without a grant is linked as a stub returning `denied`.
 
 WASI: Rust's `wasm32-wasip2` target imports WASI interfaces even for code that never touches files.
@@ -795,9 +798,8 @@ by the broker outside. No home folder is mounted, so no login or key file is rea
 an escape from `wasmtime`. The seccomp filter that limits process creation (process limits above)
 is passed with `--seccomp`; a wider syscall filter is a later hardening and is not designed here.
 Changed 2026-12-13
-If `bwrap` is missing, plugins do not run on Linux, unless the user sets
-`[plugins] allow_without_bwrap = true` in `$XDG_CONFIG_HOME/roomia/plugins/host.toml`, which the
-app shows as a warning.
+Running plugins requires the Linux `bwrap` sandbox. When it is unavailable, Roomia refuses to
+launch the plugin and reports the reason.
 
 Ask-each-time mode: for unverified plugins, every dangerous call opens a dialog in the app: the
 plugin, the call, the summary that goes to the log ("POST to api.example.com, 2 KB"), Allow once,

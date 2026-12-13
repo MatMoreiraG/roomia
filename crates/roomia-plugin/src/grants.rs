@@ -13,7 +13,9 @@ use roomia_core::toml_diagnostic::line_of;
 use tempfile::NamedTempFile;
 use toml_edit::{Document, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
-use crate::manifest::{COMMON, DANGEROUS, DEFAULT_LEASE_DAYS, Manifest, valid_id};
+use crate::manifest::{
+    COMMON, DANGEROUS, DEFAULT_LEASE_DAYS, LEGACY_ORIGIN, Manifest, valid_id, valid_origin,
+};
 
 pub const FILE_NAME: &str = "grants.toml";
 const LEASE_KEYS: &[&str] = &["last_check", "lease_days", "expiry"];
@@ -212,14 +214,22 @@ impl Grants {
         let document = Document::parse(text)
             .map_err(|error| source.error(error.span().map(|span| span.start), error.message()))?;
         let mut plugins = BTreeMap::new();
-        for (id, item) in document.iter() {
-            let offset = key_offset(document.as_table(), id);
+        for (key, item) in document.iter() {
+            let offset = key_offset(document.as_table(), key);
+            let id = if let Some((id, origin)) = key.split_once('.') {
+                if origin == LEGACY_ORIGIN || !valid_origin(origin) {
+                    return Err(source.error(offset, format!("invalid plugin origin {origin:?}")));
+                }
+                id
+            } else {
+                key
+            };
             valid_id(id)
                 .map_err(|err| source.error(offset, format!("invalid plugin ID {id:?}: {err}")))?;
             let table = item
                 .as_table()
                 .ok_or_else(|| source.error(offset, "expected a plugin table"))?;
-            plugins.insert(id.to_owned(), source.plugin(table, offset)?);
+            plugins.insert(key.to_owned(), source.plugin(table, offset)?);
         }
         Ok(Self(plugins))
     }
@@ -253,12 +263,14 @@ impl Grants {
         Ok(result)
     }
 
-    pub fn lease(&self, id: &str) -> Option<&Lease> {
-        self.0.get(id).map(|plugin| &plugin.lease)
+    pub fn lease(&self, manifest: &Manifest) -> Option<&Lease> {
+        self.0
+            .get(manifest.state_key().as_ref())
+            .map(|plugin| &plugin.lease)
     }
 
     pub fn lease_expired(&self, manifest: &Manifest, now: DateTime<Utc>) -> bool {
-        self.lease(&manifest.id).is_some_and(|lease| {
+        self.lease(manifest).is_some_and(|lease| {
             lease.expired(now)
                 || now.signed_duration_since(lease.last_check)
                     >= TimeDelta::days(manifest.lease_days as i64)
@@ -269,7 +281,7 @@ impl Grants {
     pub fn renew(&mut self, manifest: &Manifest, now: DateTime<Utc>) -> Result<()> {
         let lease = Lease::new(now, manifest.lease_days)?;
         self.0
-            .entry(manifest.id.clone())
+            .entry(manifest.state_key().into_owned())
             .and_modify(|plugin| plugin.lease = lease.clone())
             .or_insert_with(|| PluginGrants {
                 lease,
@@ -298,7 +310,7 @@ impl Grants {
         // person at a terminal or the app switch, never from a plugin call or a roomia call.
         self.renew(manifest, at)?;
         self.0
-            .get_mut(&manifest.id)
+            .get_mut(manifest.state_key().as_ref())
             .expect("lease exists")
             .grants
             .insert(
@@ -313,22 +325,27 @@ impl Grants {
         Ok(())
     }
 
-    pub fn revoke(&mut self, id: &str, permission: Option<&str>) -> usize {
-        let Some(plugin) = self.0.get_mut(id) else {
+    pub fn revoke(&mut self, manifest: &Manifest, permission: Option<&str>) -> usize {
+        let Some(plugin) = self.0.get_mut(manifest.state_key().as_ref()) else {
             return 0;
         };
-        match permission {
-            Some(permission) => usize::from(plugin.grants.remove(permission).is_some()),
-            None => {
-                let count = plugin.grants.len();
-                plugin.grants.clear();
-                count
-            }
+        revoke(plugin, permission)
+    }
+
+    /// Administrative revocation by ID, including records left by removed or damaged installs.
+    pub fn revoke_id(&mut self, id: &str, permission: Option<&str>) -> usize {
+        if valid_id(id).is_err() {
+            return 0;
         }
+        self.0
+            .iter_mut()
+            .filter(|(key, _)| key.split('.').next() == Some(id))
+            .map(|(_, plugin)| revoke(plugin, permission))
+            .sum()
     }
 
     pub fn is_granted(&self, manifest: &Manifest, permission: &str, now: DateTime<Utc>) -> bool {
-        let Some(plugin) = self.0.get(&manifest.id) else {
+        let Some(plugin) = self.0.get(manifest.state_key().as_ref()) else {
             return false;
         };
         if !declared(manifest, permission) || self.lease_expired(manifest, now) {
@@ -369,6 +386,17 @@ impl Grants {
             document.insert(id, Item::Table(table));
         }
         document.to_string()
+    }
+}
+
+fn revoke(plugin: &mut PluginGrants, permission: Option<&str>) -> usize {
+    match permission {
+        Some(permission) => usize::from(plugin.grants.remove(permission).is_some()),
+        None => {
+            let count = plugin.grants.len();
+            plugin.grants.clear();
+            count
+        }
     }
 }
 
@@ -632,9 +660,30 @@ megabytes_per_day = 2
             "a".repeat(64),
         );
         let grants = Grants::parse(Path::new(FILE_NAME), &text).unwrap();
-        assert_eq!(grants.lease("hello").unwrap().lease_days, 3);
+        assert_eq!(grants.lease(&manifest()).unwrap().lease_days, 3);
         assert!(grants.is_granted(&manifest(), "timer", time() + TimeDelta::days(2)));
         assert!(!grants.is_granted(&manifest(), "timer", time() + TimeDelta::days(3)));
+    }
+
+    #[test]
+    fn grants_and_leases_are_scoped_to_the_origin() {
+        let mut first = manifest();
+        first.origin = format!("url-{}", "0".repeat(64));
+        let mut second = manifest();
+        second.origin = format!("url-{}", "1".repeat(64));
+        let mut grants = Grants::default();
+        let now = time();
+        grants.grant(&first, "timer", By::App, now).unwrap();
+        assert!(grants.lease(&second).is_none());
+        assert!(!grants.is_granted(&second, "timer", now));
+        assert!(!grants.is_granted(&manifest(), "timer", now));
+        grants.grant(&second, "timer", By::App, now).unwrap();
+        let mut grants = Grants::parse(Path::new(FILE_NAME), &grants.to_toml()).unwrap();
+        assert_eq!(grants.revoke(&second, Some("timer")), 1);
+        assert!(!grants.is_granted(&second, "timer", now));
+        assert!(grants.is_granted(&first, "timer", now));
+        assert_eq!(grants.revoke_id("hello", None), 1);
+        assert!(!grants.is_granted(&first, "timer", now));
     }
 
     #[test]
@@ -649,12 +698,12 @@ megabytes_per_day = 2
                 .unwrap();
         }
         let expiry = at + TimeDelta::days(1);
-        assert_eq!(grants.lease("hello").unwrap().expiry, expiry);
+        assert_eq!(grants.lease(&manifest).unwrap().expiry, expiry);
         assert!(grants.is_granted(&manifest, "timer", expiry - TimeDelta::nanoseconds(1)));
         assert!(!grants.is_granted(&manifest, "timer", expiry));
         assert!(!grants.is_granted(&manifest, "net", expiry));
         grants.renew(&manifest, expiry).unwrap();
-        let lease = grants.lease("hello").unwrap();
+        let lease = grants.lease(&manifest).unwrap();
         assert_eq!(lease.last_check, expiry);
         assert_eq!(lease.lease_days, 1);
         assert_eq!(lease.expiry, expiry + TimeDelta::days(1));
@@ -671,7 +720,7 @@ megabytes_per_day = 2
         assert!(grants.lease_expired(&manifest, late));
         assert!(!grants.is_granted(&manifest, "timer", late));
         grants.grant(&manifest, "timer", By::App, late).unwrap();
-        let lease = grants.lease("hello").unwrap();
+        let lease = grants.lease(&manifest).unwrap();
         assert_eq!(lease.last_check, late);
         assert_eq!(lease.expiry, late + TimeDelta::days(3));
         assert!(grants.is_granted(&manifest, "timer", late));
@@ -682,12 +731,12 @@ megabytes_per_day = 2
         let manifest = manifest();
         let mut grants = Grants::default();
         grants.grant(&manifest, "timer", By::App, time()).unwrap();
-        let before = grants.lease("hello").cloned();
-        assert_eq!(grants.revoke("hello", Some("timer")), 1);
-        assert_eq!(grants.lease("hello").cloned(), before);
+        let before = grants.lease(&manifest).cloned();
+        assert_eq!(grants.revoke(&manifest, Some("timer")), 1);
+        assert_eq!(grants.lease(&manifest).cloned(), before);
         grants.grant(&manifest, "net", By::App, time()).unwrap();
-        assert_eq!(grants.revoke("hello", None), 1);
-        assert_eq!(grants.lease("hello").cloned(), before);
+        assert_eq!(grants.revoke(&manifest, None), 1);
+        assert_eq!(grants.lease(&manifest).cloned(), before);
     }
 
     #[test]
@@ -708,16 +757,16 @@ megabytes_per_day = 2
 
         let before = fs::read(&path).unwrap();
         let error = Grants::update(&path, |grants| -> Result<()> {
-            assert_eq!(grants.revoke("hello", None), 3);
+            assert_eq!(grants.revoke(&manifest(), None), 3);
             anyhow::bail!("aborted grant update");
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "aborted grant update");
         assert_eq!(fs::read(&path).unwrap(), before);
         Grants::update(&path, |grants| {
-            assert_eq!(grants.revoke("hello", Some("settings")), 1);
+            assert_eq!(grants.revoke(&manifest(), Some("settings")), 1);
             assert!(grants.is_granted(&manifest(), "timer", time()));
-            assert_eq!(grants.revoke("hello", None), 2);
+            assert_eq!(grants.revoke(&manifest(), None), 2);
             Ok(())
         })
         .unwrap();

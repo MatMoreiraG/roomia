@@ -1,4 +1,10 @@
 pub mod frames;
+use std::{
+    fs::File,
+    io::{self, Read},
+    path::Path,
+};
+
 #[cfg(feature = "runtime")]
 mod imports;
 #[cfg(feature = "runtime")]
@@ -9,7 +15,7 @@ use std::cell::RefCell;
 #[cfg(feature = "runtime")]
 use std::collections::BTreeSet;
 #[cfg(feature = "runtime")]
-use std::io::{self, Read, Write};
+use std::io::Write;
 #[cfg(feature = "runtime")]
 use std::rc::Rc;
 
@@ -23,9 +29,9 @@ use imports::{Broker, Host};
 #[cfg(feature = "runtime")]
 use limits::{EpochTicker, ExecutionLimits};
 #[cfg(feature = "runtime")]
-use wasmparser::{ComponentTypeRef, Encoding, Parser, Payload};
-#[cfg(feature = "runtime")]
-use wasmtime::component::types::ComponentItem;
+use wasmparser::{
+    ComponentTypeRef, Encoding, Parser, Payload, Validator, component_types::ComponentEntityType,
+};
 #[cfg(feature = "runtime")]
 use wasmtime::component::{Component, HasSelf, Linker};
 #[cfg(feature = "runtime")]
@@ -78,6 +84,31 @@ const TYPES_INTERFACE: &str = "roomia:plugin/types@0.1.0";
 #[cfg(feature = "runtime")]
 const MEMORY_GUARD_BYTES: u64 = 64 * 1024;
 
+const MAX_COMPONENT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read a component within the same size limit used by the installer and runtime.
+pub fn read_component(path: &Path) -> io::Result<Vec<u8>> {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular component file",
+        ));
+    }
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "component exceeds 8 MiB");
+    if metadata.len() > MAX_COMPONENT_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_COMPONENT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_COMPONENT_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 #[cfg(feature = "runtime")]
 pub struct Runtime {
     plugin: bindings::Runtime,
@@ -128,12 +159,13 @@ impl Runtime {
         }
 
         let limits = ExecutionLimits::new(load.limits)?;
-        let bytes = std::fs::read(&load.component_path).map_err(|error| {
+        let bytes = read_component(&load.component_path).map_err(|error| {
             HostError::Load(format!(
                 "reading {}: {error}",
                 load.component_path.display()
             ))
         })?;
+        check_imports(&bytes, &load.declared)?;
         // The build omits Wasmtime's threads, GC, cache, and async features.
         let mut config = Config::new();
         config
@@ -146,7 +178,6 @@ impl Runtime {
             .memory_reservation_for_growth(0);
         let engine = Engine::new(&config).map_err(load_error)?;
         let component = Component::new(&engine, &bytes).map_err(load_error)?;
-        check_imports(&bytes, &load.declared, &engine, &component)?;
 
         let mut linker = Linker::new(&engine);
         host::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host).map_err(load_error)?;
@@ -315,16 +346,12 @@ pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -
 }
 
 #[cfg(feature = "runtime")]
-fn check_imports(
-    bytes: &[u8],
-    declared: &BTreeSet<Capability>,
-    engine: &Engine,
-    component: &Component,
-) -> Result<(), HostError> {
-    let component_type = component.component_type();
+fn check_imports(bytes: &[u8], declared: &BTreeSet<Capability>) -> Result<(), HostError> {
+    let parse_error = |error: wasmparser::BinaryReaderError| load_error(error.into());
+    let mut types_imports = Vec::new();
     let mut depth = 0;
     for payload in Parser::new(0).parse_all(bytes) {
-        match payload.map_err(|error| HostError::Load(error.to_string()))? {
+        match payload.map_err(parse_error)? {
             Payload::Version { encoding, .. } => {
                 if depth == 0 && encoding != Encoding::Component {
                     return Err(HostError::Load("expected a WebAssembly component".into()));
@@ -332,23 +359,22 @@ fn check_imports(
                 depth += 1;
             }
             Payload::End(_) => depth -= 1,
+            Payload::StartSection { .. } | Payload::ComponentStartSection { .. } => {
+                return Err(HostError::Load(
+                    "WebAssembly start sections are not allowed".into(),
+                ));
+            }
             // Nested imports can only be wired up from within the component.
             Payload::ComponentImportSection(imports) if depth == 1 => {
                 for import in imports {
-                    let import = import.map_err(|error| HostError::Load(error.to_string()))?;
+                    let import = import.map_err(parse_error)?;
                     let name = import.name.full_name();
-                    // Every capability uses the shared WIT types. Their interface
-                    // may be imported for its types, never for functions.
-                    let types_only = || {
-                        matches!(
-                            component_type.get_import(engine, name.as_ref()),
-                            Some(ComponentItem::ComponentInstance(instance))
-                                if instance.exports(engine).all(|(_, item)| matches!(item, ComponentItem::Type(_)))
-                        )
-                    };
                     let allowed = match name.as_ref() {
                         HOST_INTERFACE => true,
-                        TYPES_INTERFACE => types_only(),
+                        TYPES_INTERFACE => {
+                            types_imports.push(import.name.name);
+                            true
+                        }
                         SETTINGS_INTERFACE => declared.contains(&Capability::Settings),
                         TIMER_INTERFACE => declared.contains(&Capability::Timer),
                         STORAGE_INTERFACE => declared.contains(&Capability::Storage),
@@ -365,6 +391,17 @@ fn check_imports(
                 }
             }
             _ => {}
+        }
+    }
+    let types = Validator::new().validate_all(bytes).map_err(parse_error)?;
+    // Every capability uses the shared WIT types. This interface exports only types.
+    for name in types_imports {
+        if !matches!(
+            types.component_item_for_import(name).map(|item| item.ty),
+            Some(ComponentEntityType::Instance(instance))
+                if types[instance].exports.values().all(|item| matches!(item.ty, ComponentEntityType::Type { .. }))
+        ) {
+            return Err(HostError::UndeclaredImport(TYPES_INTERFACE.into()));
         }
     }
     Ok(())

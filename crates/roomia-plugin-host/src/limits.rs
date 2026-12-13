@@ -86,6 +86,10 @@ impl ResourceLimiter for Resources {
     fn memories(&self) -> usize {
         1
     }
+
+    fn tables(&self) -> usize {
+        4
+    }
 }
 
 /// Epochs belong to this engine, so the ticker lives in the runtime process.
