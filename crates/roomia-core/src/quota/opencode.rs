@@ -748,6 +748,14 @@ fn model_prefixes(models: &[String]) -> Vec<String> {
     prefixes
 }
 
+/// Removes providers that are known to be unusable (e.g., their models fail at launch).
+fn filter_usable_providers(names: Vec<String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| !UNUSABLE_PROVIDERS.contains(&name.as_str()))
+        .collect()
+}
+
 /// Refreshes the cached OpenCode model catalog, which supplies the provider prefixes.
 pub fn learn_opencode_providers(config: &Config) {
     let _ = opencode::refresh_catalog(config);
@@ -758,12 +766,11 @@ pub fn opencode_providers(config: &Config, room: &Path, now: DateTime<Utc>) -> V
     let agent = config.instance.as_deref().unwrap_or("opencode");
     let catalog = opencode::cached_catalog(config);
     let overrides = ProviderOverrides::load(&config.home);
-    let mut names = model_prefixes(&catalog.models);
+    let mut names = filter_usable_providers(model_prefixes(&catalog.models));
     names.sort_unstable();
     let costs = read_costs(room);
     names
         .into_iter()
-        .filter(|name| !UNUSABLE_PROVIDERS.contains(&name.as_str()))
         .map(|name| {
             let mut status = provider_status(config, &catalog, &overrides, name, now);
             status.tokens = daily_tokens(&costs, config, agent, &status.name, now, |model| {
@@ -1005,9 +1012,8 @@ mod tests {
 
     #[test]
     fn unusable_providers_are_skipped() {
-        let models = ["github-copilot/auto", "groq/openai/gpt-oss-120b"]
-            .map(str::to_owned);
-        assert_eq!(model_prefixes(&models), ["groq"]);
+        let names = ["github-copilot", "groq"].map(str::to_owned);
+        assert_eq!(filter_usable_providers(names), ["groq"]);
     }
 
     #[test]
