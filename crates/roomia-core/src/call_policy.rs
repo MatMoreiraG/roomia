@@ -9,7 +9,12 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{platform::SandboxHome, profile::ROOM_TOML_TABLES, workspace::Access};
+use crate::{
+    adapter::{Config, Effort},
+    platform::SandboxHome,
+    profile::ROOM_TOML_TABLES,
+    workspace::Access,
+};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -255,6 +260,92 @@ impl Default for SessionOptions {
             max_context: 120_000,
             on_max_context: OnMaxContext::FreshSummary,
         }
+    }
+}
+
+/// A named set of call options (`call_agent` `preset`, `roomia call --preset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallPreset {
+    pub name: &'static str,
+    pub max_context: u64,
+    pub reply_lines: usize,
+    pub effort: Effort,
+    /// The idle timeout, as `--timeout`.
+    pub timeout: Duration,
+}
+
+const fn preset(
+    name: &'static str,
+    max_context: u64,
+    reply_lines: usize,
+    effort: Effort,
+    minutes: u64,
+) -> CallPreset {
+    CallPreset {
+        name,
+        max_context,
+        reply_lines,
+        effort,
+        timeout: Duration::from_secs(minutes * 60),
+    }
+}
+
+#[rustfmt::skip]
+pub const CALL_PRESETS: [CallPreset; 3] = [
+    //     name        max_context  reply_lines  effort          timeout (minutes)
+    preset("low",           60_000,           3, Effort::Low,     5),
+    preset("standard",     120_000,           5, Effort::Medium, 10),
+    preset("high",         200_000,          10, Effort::High,   20),
+];
+
+/// What a call passes next to a preset. Each value given wins over the preset's.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PresetOverrides {
+    pub max_context: Option<u64>,
+    pub reply_lines: Option<usize>,
+    pub effort: Option<Effort>,
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresetValues {
+    pub max_context: u64,
+    pub reply_lines: usize,
+    /// None when no effort was passed and the agent takes none.
+    pub effort: Option<Effort>,
+    pub timeout: Duration,
+}
+
+impl CallPreset {
+    /// The preset's effort, or None for an agent or model that takes none. agy is left out
+    /// because its effort is part of the model name.
+    pub fn effort_for(&self, adapter: &str, model: Option<&str>) -> Option<Effort> {
+        (adapter != "agy" && Config::takes_effort(adapter, model)).then_some(self.effort)
+    }
+
+    pub fn resolve(
+        &self,
+        explicit: PresetOverrides,
+        adapter: &str,
+        model: Option<&str>,
+    ) -> PresetValues {
+        PresetValues {
+            max_context: explicit.max_context.unwrap_or(self.max_context),
+            reply_lines: explicit.reply_lines.unwrap_or(self.reply_lines),
+            effort: explicit.effort.or_else(|| self.effort_for(adapter, model)),
+            timeout: explicit.timeout.unwrap_or(self.timeout),
+        }
+    }
+}
+
+impl FromStr for CallPreset {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        CALL_PRESETS
+            .into_iter()
+            .find(|preset| preset.name == value)
+            .context("preset must be low, standard or high")
     }
 }
 
@@ -879,6 +970,74 @@ pub(crate) fn sandbox_settings(root: &mut toml::Table) -> Result<(SandboxHome, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_preset_resolves_to_its_table_values() -> Result<()> {
+        for (name, max_context, reply_lines, effort, minutes) in [
+            ("low", 60_000, 3, Effort::Low, 5),
+            ("standard", 120_000, 5, Effort::Medium, 10),
+            ("high", 200_000, 10, Effort::High, 20),
+        ] {
+            let preset: CallPreset = name.parse()?;
+            assert_eq!(
+                preset.resolve(PresetOverrides::default(), "codex", None),
+                PresetValues {
+                    max_context,
+                    reply_lines,
+                    effort: Some(effort),
+                    timeout: Duration::from_secs(minutes * 60),
+                }
+            );
+        }
+        assert!("medium".parse::<CallPreset>().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_values_win_over_a_preset() {
+        let explicit = PresetOverrides {
+            max_context: Some(0),
+            reply_lines: Some(7),
+            effort: Some(Effort::Max),
+            timeout: Some(Duration::from_secs(90)),
+        };
+        for preset in CALL_PRESETS {
+            // An explicit effort is kept even for an agent the preset would leave without one.
+            for adapter in ["codex", "opencode"] {
+                assert_eq!(
+                    preset.resolve(explicit, adapter, None),
+                    PresetValues {
+                        max_context: 0,
+                        reply_lines: 7,
+                        effort: Some(Effort::Max),
+                        timeout: Duration::from_secs(90),
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_preset_drops_the_effort_an_agent_does_not_take() {
+        for preset in CALL_PRESETS {
+            for (adapter, model) in [
+                ("opencode", Some("anthropic/claude")),
+                ("agy", Some("gemini-4-neon")),
+                ("devin", None),
+                ("cursor", Some("auto")),
+                ("copilot", None),
+                ("copilot", Some("auto")),
+            ] {
+                let values = preset.resolve(PresetOverrides::default(), adapter, model);
+                assert_eq!(values.effort, None, "{adapter} {model:?}");
+                assert_eq!(values.max_context, preset.max_context);
+            }
+            assert_eq!(
+                preset.effort_for("copilot", Some("gpt-5")),
+                Some(preset.effort)
+            );
+        }
+    }
 
     fn default_of(model: Option<&str>, effort: Option<&str>) -> crate::settings::CallDefault {
         crate::settings::CallDefault {

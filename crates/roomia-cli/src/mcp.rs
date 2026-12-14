@@ -19,7 +19,7 @@ use roomia_core::merge_queue;
 use roomia_core::{
     action_cost,
     adapter::Effort,
-    call_policy::{RoomPolicy, parse_duration},
+    call_policy::{CALL_PRESETS, CallPreset, RoomPolicy, parse_duration},
     events, instances,
     jobs::{JobPolls, JobWait, Jobs},
     leader_switch,
@@ -711,6 +711,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
     let effort = json!({"type": "string", "description": "Reasoning effort. See agent_manual for the agent’s supported values."});
+    let preset = json!({"type": "string", "enum": CALL_PRESETS.map(|preset| preset.name), "description": "Sets max_context, reply lines, effort and timeout together. An effort or timeout passed with it wins; an effort the agent does not support is left out."});
     let session = json!({"type": "number", "exclusiveMinimum": 0, "description": "Hours you expect your session to go on."});
     let reason = json!({"type": "string", "description": "One or two lines explaining why you are delegating or why you need this model. Kept with the job."});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -735,7 +736,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let mut call = tool(
         "call_agent",
         "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Set plan for every call. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
-        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns every refusal at once, the approvals it would ask, and the capability contract. No job, no approval card, no spend."}}),
+        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns every refusal at once, the approvals it would ask, and the capability contract. No job, no approval card, no spend."}}),
         &["task", "plan"],
     );
     call["inputSchema"]["if"] = json!({"properties": {"plan": {"const": "none"}}});
@@ -832,7 +833,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         tool(
             "job_continue",
             "Leader only. Resume the session of a job that failed, timed out or hit a limit, telling the agent where it was cut off, so it finishes instead of starting over. Runs as call_agent with continue set to the job ID (same checks, quota and chairs); other call_agent arguments such as background or effort pass through. A job in its own checkout starts from the room branch: for a job stopped at a limit pass from_saved set to its ID, otherwise job_salvage first if the agent should see its earlier edits.",
-            json!({"id": job, "task": {"type": "string", "description": "Extra instructions after the cut-off note."}, "from_saved": {"type": "string", "description": "Start the checkout from this job's saved work (usually the same ID)."}, "background": {"type": "boolean"}, "effort": string, "plan": string, "reason": string, "dry_run": {"type": "boolean"}}),
+            json!({"id": job, "task": {"type": "string", "description": "Extra instructions after the cut-off note."}, "from_saved": {"type": "string", "description": "Start the checkout from this job's saved work (usually the same ID)."}, "background": {"type": "boolean"}, "effort": string, "preset": preset, "plan": string, "reason": string, "dry_run": {"type": "boolean"}}),
             &["id"],
         ),
         tool(
@@ -1036,6 +1037,10 @@ fn call_tool(
             let estimated_effort = effort
                 .as_deref()
                 .and_then(|value| value.parse::<Effort>().ok());
+            let preset = args
+                .get("preset")
+                .map(|_| string("preset")?.parse::<CallPreset>())
+                .transpose()?;
             let allow_unknown_model = flag("allow_unknown_model")?;
             let name = args.get("agent").map(|_| string("agent")).transpose()?;
             let role = args
@@ -1163,6 +1168,7 @@ fn call_tool(
                     allow_unknown_model,
                     role,
                     effort,
+                    preset,
                     estimate,
                     override_quota_prediction,
                     worktree,
@@ -1196,14 +1202,19 @@ fn call_tool(
                         (settings.as_ref()?.adapter(agent) == Some("opencode"))
                             .then(|| posture::is_free("opencode", None, Some(model)))
                     });
+                    let model = args["model"]
+                        .as_str()
+                        .or_else(|| settings.as_ref()?.default_model(agent, &call_defaults));
                     let delegate = action_cost::Delegate {
                         agent,
                         name: names.show(agent),
                         free,
-                        model: args["model"]
-                            .as_str()
-                            .or_else(|| settings.as_ref()?.default_model(agent, &call_defaults)),
-                        effort: estimated_effort.or_else(|| settings.as_ref()?.effort(agent)),
+                        model,
+                        effort: estimated_effort
+                            .or_else(|| {
+                                preset?.effort_for(settings.as_ref()?.adapter(agent)?, model)
+                            })
+                            .or_else(|| settings.as_ref()?.effort(agent)),
                     };
                     result["cost_estimate"] =
                         action_cost::estimate(setup, costs, [delegate], task, ask, *now).into();

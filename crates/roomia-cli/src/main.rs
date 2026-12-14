@@ -210,6 +210,10 @@ enum Action {
         /// Effort level for the call. Codex can also use ultra on a model that reports it.
         #[arg(long)]
         effort: Option<String>,
+        /// low, standard or high: sets max_context, reply lines, effort and timeout together.
+        /// --effort and --timeout still win; an effort the agent does not support is left out.
+        #[arg(long, value_name = "NAME")]
+        preset: Option<roomia_core::call_policy::CallPreset>,
         /// Expected duration in minutes, used for quota sizing.
         #[arg(long, value_name = "MINUTES")]
         estimate: Option<f64>,
@@ -2009,6 +2013,7 @@ fn run(
             allow_unknown_model,
             role,
             effort,
+            preset,
             estimate,
             override_quota_prediction,
             read_only,
@@ -2061,6 +2066,7 @@ fn run(
                     allow_unknown_model,
                     role,
                     effort,
+                    preset,
                     estimate: estimate.map(calls::validate_estimate).transpose()?,
                     override_quota_prediction,
                     read_only,

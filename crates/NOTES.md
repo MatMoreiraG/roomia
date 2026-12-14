@@ -1140,6 +1140,8 @@ Calls start a fresh session by default, and each job records its session. Use `-
 
 Set `session` to `"fresh"` or `"continue"`, `max_context` to a token count (default 120,000, zero disables the cap), and `on_max_context` to `"fresh_summary"` or `"compact"`. Put these under `[calls]` in `room.toml` or override them per agent in `routing.toml`. Above the cap, the default starts fresh with excerpts from the prior task and reply and a Git diff stat. Compact mode keeps the session on Codex and on Claude versions with `--autocompact` at 100,000 tokens or more. Other cases use a fresh summary and record the reason in `costs.log`.
 
+A call may name a `preset` (`low`, `standard`, `high`; the table is `CALL_PRESETS` in `call_policy.rs`) that sets `max_context`, `reply_lines`, effort and the idle timeout over the room and agent settings; an explicit `--effort` or `--timeout` wins, an effort the agent does not take is left out, and the cost estimate tells presets apart by effort only.
+
 `roomia cost --since 1d --by agent` groups usage by agent. The default groups by job across the full log. The table shows input, cached input, output, the first and last measured prompt sizes, and the number of measured requests. The TOTAL row adds usage and steps across the displayed period. Codex keeps reported cumulative totals in the log and counts their per-call difference. Failed calls contribute usage when the adapter can recover it. Cost and job scans skip corrupt records and warn once per record on stderr during a process. Missing context and step counts display as a dash.
 
 ## OpenCode

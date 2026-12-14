@@ -11,7 +11,7 @@ use roomia_core::{
         opencode::{self, FreeLimit},
     },
     call_approval,
-    call_policy::{Continue, Mode, RoomPolicy, Runner},
+    call_policy::{CallPreset, Continue, Mode, PresetOverrides, RoomPolicy, Runner},
     instances::{self, Instance},
     jobs::{self, Jobs, Submission},
     merge_queue,
@@ -204,6 +204,8 @@ pub struct Options {
     pub model_reason: Option<String>,
     pub allow_unknown_model: bool,
     pub effort: Option<String>,
+    /// Sets max_context, reply lines, effort and timeout together; a value passed wins.
+    pub preset: Option<CallPreset>,
     pub estimate: Option<f64>,
     pub override_quota_prediction: bool,
     pub worktree: Option<bool>,
@@ -508,6 +510,36 @@ fn drop_default_effort(config: &mut Config, adapter: &str, requested: Option<&st
     }
 }
 
+/// Put the call's preset on `config`; the values the call passes win. Returns the effort the
+/// preset set, if any. One the agent or model does not support is left out without an error.
+fn apply_preset(
+    config: &mut Config,
+    instance: &Instance,
+    settings: &Settings,
+    options: &Options,
+) -> Option<Effort> {
+    let preset = options.preset?;
+    let explicit = PresetOverrides {
+        timeout: options.timeout,
+        ..PresetOverrides::default()
+    };
+    let adapter = instance.adapter().name();
+    let values = preset.resolve(explicit, adapter, config.model.as_deref());
+    config.sessions.max_context = values.max_context;
+    config.prompt.reply_lines = values.reply_lines;
+    config.timeout = values.timeout;
+    if options.effort.is_some() {
+        return None;
+    }
+    let effort = values.effort.filter(|effort| {
+        Choices::load(instance, settings)
+            .efforts(config.model.as_deref(), Effort::Max)
+            .contains(effort)
+    })?;
+    config.effort = Some(effort);
+    Some(effort)
+}
+
 /// A call that names no model and goes to OpenCode takes the first row of the account's default
 /// models whose provider is available, and `config` records the row. Returns the default that a
 /// call naming a model is compared with: that same row. `None` for any other agent or no rows.
@@ -751,6 +783,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             instance.adapter().name(),
             options.effort.as_deref(),
         );
+        let preset_effort = apply_preset(&mut config, instance, &settings, &options);
         // Only `model_reason` satisfies the per-account `call_defaults` check; `reason` does not.
         let call_default_diff = match roomia_core::call_policy::check_call_default(
             instance.account_name(),
@@ -758,7 +791,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 .as_ref()
                 .or_else(|| call_defaults.get(instance.account_name())),
             options.model.as_deref(),
-            options.effort.as_deref(),
+            // A preset's effort is a requested one: it needs a reason like any other.
+            options
+                .effort
+                .as_deref()
+                .or_else(|| preset_effort.map(Effort::name)),
             model_reason.as_deref(),
         ) {
             Ok(diff) => diff,
