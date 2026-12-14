@@ -1,6 +1,9 @@
 //! The graph scene: what is on screen for a frame, built from the graph state and painted.
 
-use std::{cmp::Reverse, collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    cell::RefCell, cmp::Reverse, collections::BTreeMap, path::Path, rc::Rc, sync::Arc,
+    time::Duration,
+};
 
 use gpui::{
     Bounds, BoxShadow, ContentMask, Corners, FillOptions, FillRule, FontWeight, PathBuilder,
@@ -144,6 +147,124 @@ pub(super) struct Scene {
     labels: Vec<LabelDraw>,
     /// Map level only: region names at their cores, never overlapping, on top.
     region_labels: Vec<LabelDraw>,
+    /// The GPUI paths of the links, lands and cables, made by the first paint and kept for the
+    /// next ones while the scene is kept (see [`SceneCache`]).
+    paths: RefCell<Option<(Point<Pixels>, Rc<ScenePaths>)>>,
+}
+
+/// The tessellated paths of one scene at one window position, in the order `paint_scene`
+/// paints them. Tessellating them is the CPU part of painting links, lands and cables; a
+/// kept scene paints the same paths again instead of making them again.
+#[derive(Debug)]
+struct ScenePaths {
+    edges: Vec<Option<gpui::Path>>,
+    fans: Vec<Option<gpui::Path>>,
+    cables: Vec<Option<gpui::Path>>,
+    land_fills: Vec<Option<gpui::Path>>,
+    land_outlines: Vec<Option<gpui::Path>>,
+}
+
+impl ScenePaths {
+    fn build(scene: &Scene, origin: Point<Pixels>) -> Self {
+        Self {
+            edges: scene
+                .edges
+                .iter()
+                .map(|batch| edge_path(batch, origin))
+                .collect(),
+            fans: scene
+                .cables
+                .iter()
+                .map(|cable| {
+                    (!cable.fan.is_empty())
+                        .then(|| edge_shapes_path(&cable.fan, origin))
+                        .flatten()
+                })
+                .collect(),
+            cables: scene
+                .cables
+                .iter()
+                .map(|cable| cable_path(cable, origin))
+                .collect(),
+            land_fills: scene
+                .lands
+                .iter()
+                .map(|land| land.fill.and_then(|_| land_path(land, origin)))
+                .collect(),
+            land_outlines: scene
+                .lands
+                .iter()
+                .map(|land| {
+                    land.stroke
+                        .and_then(|stroke| edge_path(&land_outline(land, stroke), origin))
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Scene {
+    /// The paths of this scene at `origin`: made once, then shared by every paint at it.
+    fn paths_at(&self, origin: Point<Pixels>) -> Rc<ScenePaths> {
+        let mut kept = self.paths.borrow_mut();
+        if let Some((at, paths)) = kept.as_ref()
+            && *at == origin
+        {
+            return paths.clone();
+        }
+        let paths = Rc::new(ScenePaths::build(self, origin));
+        *kept = Some((origin, paths.clone()));
+        paths
+    }
+}
+
+/// The last scene built, kept for the next frame while nothing it is made from changed: the
+/// positions, filters, level, Map level, camera, pointer, selection, theme and budget. The
+/// globe's ticker (and anything else that repaints the app) renders the graph about thirty
+/// times a second with the layout at rest; those frames reuse the scene and its paths.
+#[derive(Default)]
+pub(super) struct SceneCache {
+    kept: Option<(SceneKey, Rc<Scene>)>,
+}
+
+struct SceneKey {
+    stamp: memory::SceneStamp,
+    selected: Option<usize>,
+    theme: Arc<crate::theme::Theme>,
+    budget: Budget,
+}
+
+impl SceneCache {
+    /// The scene for `graph`, and whether it is the one kept from the last frame. The theme
+    /// is compared by identity: a changed theme is a new `Arc`.
+    pub(super) fn scene(
+        &mut self,
+        graph: &GraphState,
+        selected: Option<usize>,
+        theme: &Arc<crate::theme::Theme>,
+        budget: &Budget,
+    ) -> (Rc<Scene>, bool) {
+        let stamp = graph.scene_stamp();
+        if let Some((key, scene)) = &self.kept
+            && key.selected == selected
+            && Arc::ptr_eq(&key.theme, theme)
+            && key.budget == *budget
+            && key.stamp == stamp
+        {
+            return (scene.clone(), true);
+        }
+        let scene = Rc::new(build_scene(graph, selected, theme, budget));
+        self.kept = Some((
+            SceneKey {
+                stamp,
+                selected,
+                theme: theme.clone(),
+                budget: *budget,
+            },
+            scene.clone(),
+        ));
+        (scene, false)
+    }
 }
 
 /// Coastline alpha when calm and when hovered, plus the faint hover tint.
@@ -339,7 +460,25 @@ pub(super) fn build_scene(
     // Curves only once zoomed in; `curved_edge_limit` then says how many edges (in drawing
     // order: lit first, then by importance) are curved.
     let curve_ok = !points && zoom >= 0.2;
-    let color = |index: usize| c.folder_color(&graph.info[index].folder);
+    // Every link and node asks for its folder's colour, a string-keyed lookup: the known
+    // folders' colours are worked out once per frame and picked by the node's group.
+    let known: Vec<Color> = memory::FOLDERS
+        .iter()
+        .map(|folder| c.folder_color(folder))
+        .collect();
+    let color = |index: usize| {
+        let folder = &graph.info[index].folder;
+        match graph.groups.get(index) {
+            Some(&group)
+                if memory::FOLDERS
+                    .get(group)
+                    .is_some_and(|name| *name == &**folder) =>
+            {
+                known[group]
+            }
+            _ => c.folder_color(folder),
+        }
+    };
     let base = theme.backdrop(c.base);
 
     // Folder halos and names, from where each folder's notes are (kept per physics frame).
@@ -1334,37 +1473,32 @@ pub(super) fn paint_scene(
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         // Links first, so a continent fill fades them and its border, the dots and the
         // names stay readable on top.
-        for batch in &scene.edges {
-            if let Some(path) = edge_path(batch, origin) {
-                window.paint_path(path, hsla(batch.color));
+        let paths = scene.paths_at(origin);
+        for (batch, path) in scene.edges.iter().zip(&paths.edges) {
+            if let Some(path) = path {
+                window.paint_path(path.clone(), hsla(batch.color));
             }
         }
-        for cable in &scene.cables {
-            if !cable.fan.is_empty()
-                && let Some(path) = edge_shapes_path(&cable.fan, origin)
-            {
+        for (cable, path) in scene.cables.iter().zip(&paths.fans) {
+            if let Some(path) = path {
                 let mut color = cable.color;
                 color.a *= 0.22;
-                window.paint_path(path, color);
+                window.paint_path(path.clone(), color);
             }
         }
-        for cable in &scene.cables {
-            if let Some(path) = cable_path(cable, origin) {
-                window.paint_path(path, cable.color);
+        for (cable, path) in scene.cables.iter().zip(&paths.cables) {
+            if let Some(path) = path {
+                window.paint_path(path.clone(), cable.color);
             }
         }
-        for land in &scene.lands {
-            if let Some(fill_color) = land.fill
-                && let Some(path) = land_path(land, origin)
-            {
-                window.paint_path(path, hsla(fill_color));
+        for (land, path) in scene.lands.iter().zip(&paths.land_fills) {
+            if let (Some(fill_color), Some(path)) = (land.fill, path) {
+                window.paint_path(path.clone(), hsla(fill_color));
             }
         }
-        for land in &scene.lands {
-            if let Some(stroke) = land.stroke
-                && let Some(path) = edge_path(&land_outline(land, stroke), origin)
-            {
-                window.paint_path(path, hsla(stroke));
+        for (land, path) in scene.lands.iter().zip(&paths.land_outlines) {
+            if let (Some(stroke), Some(path)) = (land.stroke, path) {
+                window.paint_path(path.clone(), hsla(stroke));
             }
         }
         for halo in &scene.halos {
@@ -1701,6 +1835,180 @@ mod tests {
         };
         let scene = build_scene(&graph, None, &theme, &flat);
         assert!(scene.nodes.iter().all(|node| node.shadow.is_none()));
+    }
+
+    /// Asks `cache` for the scene of `graph` as the view does and checks the answer is what a
+    /// fresh build gives, whether it was kept or not. Returns whether it was kept.
+    fn cached(
+        cache: &mut SceneCache,
+        graph: &GraphState,
+        selected: Option<usize>,
+        theme: &Arc<crate::theme::Theme>,
+        budget: &Budget,
+    ) -> (Rc<Scene>, bool) {
+        let (scene, kept) = cache.scene(graph, selected, theme, budget);
+        let fresh = build_scene(graph, selected, theme, budget);
+        assert_eq!(format!("{scene:?}"), format!("{fresh:?}"));
+        (scene, kept)
+    }
+
+    #[test]
+    fn a_scene_is_kept_until_something_it_is_made_from_changes() {
+        let notes = synthetic_notes(120, 5);
+        let theme = Arc::new(crate::theme::Theme::default());
+        let high = budget(Density::High);
+        let mut graph = settled(&notes);
+        let mut cache = SceneCache::default();
+
+        let (first, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept);
+        assert!(!first.nodes.is_empty());
+        // A repaint with nothing changed: the same scene.
+        let (again, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(kept && Rc::ptr_eq(&first, &again));
+        // An unchanged theme clone of the same `Arc` is the same theme.
+        let (_, kept) = cached(&mut cache, &graph, None, &theme.clone(), &high);
+        assert!(kept);
+
+        // Each of these changes the scene and builds a new one.
+        graph.hover = Some(3);
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept, "a hover");
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(kept);
+        graph.hover = None;
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept, "the hover leaving");
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &theme, &high);
+        assert!(!kept, "the selection");
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &theme, &high);
+        assert!(kept);
+        let other = Arc::new(crate::theme::Theme::default());
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &high);
+        assert!(!kept, "a new theme");
+        let light = budget(Density::Light);
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(!kept, "a new budget");
+        graph.camera.zoom_at([600.0, 400.0], 1.5);
+        settle_camera(&mut graph);
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(!kept, "a zoom");
+        graph.camera.pan_by([40.0, 0.0]);
+        settle_camera(&mut graph);
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(!kept, "a pan");
+        graph.lens = Lens { d: 0.3 };
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(!kept, "the lens");
+        graph.drag = Drag::Node {
+            node: 1,
+            grab: [0.0, 0.0],
+            last: [300.0, 300.0],
+            moved: 0.0,
+        };
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(!kept, "a held node");
+        graph.drag = Drag::None;
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(!kept, "the node let go");
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(kept);
+        // A new layout (the vault changed) is a new scene even where the numbers agree.
+        graph.set_notes(&notes, &[]);
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(!kept, "a new layout");
+    }
+
+    #[test]
+    fn moving_nodes_change_the_stamp_and_a_resting_graph_does_not() {
+        let notes = synthetic_notes(200, 9);
+        let mut graph = GraphState::default();
+        graph.lens = Lens::OFF;
+        graph.set_notes(&notes, &[]);
+        graph.viewport.set(Viewport {
+            origin: [0.0, 0.0],
+            size: [1200.0, 800.0],
+        });
+        graph.show();
+        let mut stamps = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let awake = graph.advance(Instant::now());
+            let stamp = graph.scene_stamp();
+            if !graph.positions().is_empty() && stamps.last() != Some(&stamp) {
+                stamps.push(stamp);
+            }
+            if (!awake && !graph.positions().is_empty()) || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // The positions arrived and moved on the way to rest: several distinct stamps.
+        assert!(
+            stamps.len() >= 2,
+            "{} stamps while the nodes moved",
+            stamps.len()
+        );
+        settle_camera(&mut graph);
+        let rest = graph.scene_stamp();
+        assert!(!graph.advance(Instant::now()));
+        assert!(graph.scene_stamp() == rest);
+    }
+
+    #[test]
+    fn a_kept_scene_keeps_its_paths_for_one_window_position() {
+        let notes = synthetic_notes(120, 5);
+        let theme = Arc::new(crate::theme::Theme::default());
+        let graph = settled(&notes);
+        let mut cache = SceneCache::default();
+        let (scene, _) = cache.scene(&graph, None, &theme, &budget(Density::High));
+        assert!(!scene.edges.is_empty());
+        let origin = point(px(10.0), px(20.0));
+        let first = scene.paths_at(origin);
+        assert_eq!(first.edges.len(), scene.edges.len());
+        assert!(first.edges.iter().all(Option::is_some));
+        assert!(Rc::ptr_eq(&first, &scene.paths_at(origin)));
+        // The paths hold window positions, so a moved graph makes them again.
+        let moved = scene.paths_at(point(px(30.0), px(20.0)));
+        assert!(!Rc::ptr_eq(&first, &moved));
+    }
+
+    #[test]
+    fn the_map_level_scene_is_kept_with_its_lands_and_cables() {
+        let theme = Arc::new(crate::theme::Theme::default());
+        let high = budget(Density::High);
+        let notes = realistic_vault(400, 3);
+        let snapshot = Snapshot::new(
+            std::path::PathBuf::from("/tmp/vault"),
+            notes.clone(),
+            false,
+            Vec::new(),
+            0,
+        );
+        let mut graph = settled(&notes);
+        let (_, _, level) = apply_ui_cost(&graph, &snapshot);
+        graph.map_level = Some(Rc::new(level));
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Map);
+        let mut cache = SceneCache::default();
+        let (scene, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept && !scene.lands.is_empty());
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(kept);
+        graph.hover_region = Some(0);
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept, "a land hovered");
+        // A rebuilt Map level (a filter or a new layout) is a new scene.
+        graph.map_level = graph.map_level.as_ref().map(|level| level.clone());
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(kept, "the same Map level");
+        let (_, _, level) = apply_ui_cost(&graph, &snapshot);
+        graph.map_level = Some(Rc::new(level));
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept, "a new Map level");
     }
 
     #[test]
@@ -2851,6 +3159,315 @@ mod tests {
             &[
                 "notes", "profile", "view", "zoom", "prep", "scene", "paths", "shape", "raster",
                 "total", "first", "nodes", "labels", "shaped", "glyphs", "gate",
+            ],
+            &rows,
+        );
+    }
+
+    /// The best of five batches' mean ms of `work` over `rounds` runs: a busy machine slows
+    /// a batch, never speeds it up.
+    fn mean_ms(rounds: usize, mut work: impl FnMut()) -> f64 {
+        (0..5)
+            .map(|_| {
+                let started = Instant::now();
+                for _ in 0..rounds {
+                    work();
+                }
+                started.elapsed().as_secs_f64() * 1000.0 / rounds as f64
+            })
+            .fold(f64::MAX, f64::min)
+    }
+
+    /// The link, land and cable paths of `scene`, each timed on its own (ms): what
+    /// `paint_scene` spends building the GPUI paths, which tessellates them.
+    fn path_parts(scene: &Scene, rounds: usize) -> (f64, f64, f64) {
+        let origin = Point::default();
+        let edges = mean_ms(rounds, || {
+            for batch in &scene.edges {
+                let _ = edge_path(batch, origin);
+            }
+        });
+        let lands = mean_ms(rounds, || {
+            for land in &scene.lands {
+                if land.fill.is_some() {
+                    let _ = land_path(land, origin);
+                }
+                if let Some(stroke) = land.stroke {
+                    let _ = edge_path(&land_outline(land, stroke), origin);
+                }
+            }
+        });
+        let cables = mean_ms(rounds, || {
+            for cable in &scene.cables {
+                let _ = cable_path(cable, origin);
+                if !cable.fan.is_empty() {
+                    let _ = edge_shapes_path(&cable.fan, origin);
+                }
+            }
+        });
+        (edges, lands, cables)
+    }
+
+    /// Label preparation of `scene`, in ms: shaping every distinct line cold (the first frame
+    /// and every new zoom size), rasterizing its glyphs cold, and the warm per-frame lookup
+    /// `paint_label` does (building the `LabelKey` and finding it in a map). The paint itself
+    /// (quads, glyph quads) needs a window and is not here.
+    fn label_parts(
+        scene: &Scene,
+        text: Option<&(std::sync::Arc<dyn gpui::PlatformTextSystem>, gpui::FontId)>,
+        rounds: usize,
+    ) -> (f64, f64, f64, usize) {
+        let labels: Vec<&LabelDraw> = scene
+            .folders
+            .iter()
+            .chain(&scene.labels)
+            .chain(&scene.region_labels)
+            .collect();
+        let family = gpui::font(SharedString::from("Inter"));
+        let key = |label: &LabelDraw| LabelKey {
+            text: label.text.clone(),
+            font: family.clone(),
+            size: label.size.to_bits(),
+            color: (label.color.rgb_u32(), label.color.a.to_bits()),
+        };
+        let mut kept: std::collections::HashMap<LabelKey, ()> = std::collections::HashMap::new();
+        for label in &labels {
+            kept.insert(key(label), ());
+        }
+        let warm = mean_ms(rounds, || {
+            for label in &labels {
+                assert!(kept.contains_key(&key(label)));
+            }
+        });
+        let Some((system, font)) = text else {
+            return (0.0, 0.0, warm, labels.len());
+        };
+        let started = Instant::now();
+        let mut glyphs = Vec::new();
+        for label in &labels {
+            let runs = [gpui::FontRun {
+                len: label.text.len(),
+                font_id: *font,
+            }];
+            let layout = system.layout_line(&label.text, px(label.size), &runs);
+            for run in &layout.runs {
+                for glyph in &run.glyphs {
+                    glyphs.push(gpui::RenderGlyphParams {
+                        font_id: run.font_id,
+                        glyph_id: glyph.id,
+                        font_size: px(label.size),
+                        subpixel_variant: point(
+                            (f32::from(glyph.position.x).fract() * 4.0) as u8,
+                            0,
+                        ),
+                        scale_factor: 1.0,
+                        is_emoji: false,
+                        subpixel_rendering: false,
+                        dilation: 0,
+                    });
+                }
+            }
+        }
+        let shape = started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
+        let mut seen = std::collections::HashSet::new();
+        for params in glyphs {
+            if !seen.insert(params.clone()) {
+                continue;
+            }
+            if let Ok(bounds) = system.glyph_raster_bounds(&params)
+                && bounds.size.width.0 > 0
+            {
+                let _ = system.rasterize_glyph(&params, bounds);
+            }
+        }
+        let raster = started.elapsed().as_secs_f64() * 1000.0;
+        (shape, raster, warm, labels.len())
+    }
+
+    /// Frame cost of the graph on about 2,000 notes, one headless table (no window, so GPU
+    /// submission and `Window::paint_*` bookkeeping are not in it): per view, `build_scene`, the
+    /// links', lands' and cables' path building (tessellation) and label preparation, timed
+    /// separately. The vault is `realistic_vault(2000, 42)`; the profile is High.
+    /// Run with
+    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml frame_cost_2000_notes -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "timing; run by hand in release"]
+    fn frame_cost_2000_notes() {
+        let n = 2_000;
+        let theme = crate::theme::Theme::default();
+        let text = bench_text();
+        let notes = realistic_vault(n, 42);
+        let snapshot = Snapshot::new(
+            std::path::PathBuf::from("/tmp/vault"),
+            notes.clone(),
+            false,
+            Vec::new(),
+            0,
+        );
+        let (_, knobs, high) = profiles()
+            .into_iter()
+            .find(|(name, ..)| name == "High")
+            .unwrap();
+        let prepared = PreparedGraph::build(&notes, &[], (0..notes.len()).collect(), 0);
+        let mut graph = GraphState::default();
+        // As the view sets it every frame: the theme's fisheye lens is on.
+        graph.lens = Lens {
+            d: theme.graph.lens,
+        };
+        graph.set_knobs(knobs);
+        graph.apply(prepared);
+        let (_, _, level) = apply_ui_cost(&graph, &snapshot);
+        graph.map_level = Some(std::rc::Rc::new(level));
+        graph.viewport.set(Viewport {
+            origin: [0.0, 0.0],
+            size: [1200.0, 800.0],
+        });
+        graph.show();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while graph.advance(Instant::now()) || graph.positions().is_empty() {
+            assert!(Instant::now() < deadline, "the physics never settled");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        graph.hide();
+        graph.poll();
+        graph.camera.fit();
+        settle_camera(&mut graph);
+        println!(
+            "{n} notes, {} links, {} regions",
+            graph.edges.len(),
+            graph.map_level.as_ref().map_or(0, |m| m.map.regions.len())
+        );
+
+        let rounds = 30;
+        let mut rows = Vec::new();
+        let mut measure = |view: &str, graph: &GraphState, high: &Budget| {
+            let scene_ms = mean_ms(rounds, || {
+                let _ = build_scene(graph, None, &theme, high);
+            });
+            let scene = build_scene(graph, None, &theme, high);
+            let (edges, lands, cables) = path_parts(&scene, rounds);
+            let (shape, raster, warm, labels) = label_parts(&scene, text.as_ref(), rounds);
+            let edge_count: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
+            let curved = scene
+                .edges
+                .iter()
+                .flat_map(|batch| &batch.edges)
+                .filter(|edge| edge.bow != 0.0)
+                .count();
+            let paths = edges + lands + cables;
+            // A repaint that changes nothing: the kept scene found by its stamp, and its paths
+            // cloned for the paint.
+            let shared = Arc::new(theme.clone());
+            let mut cache = SceneCache::default();
+            let (kept, _) = cache.scene(graph, None, &shared, high);
+            let held = kept.paths_at(Point::default());
+            let key_ms = mean_ms(rounds * 10, || {
+                let (_, reused) = cache.scene(graph, None, &shared, high);
+                assert!(reused);
+            });
+            let clone_ms = mean_ms(rounds, || {
+                for path in [&held.edges, &held.fans, &held.cables, &held.land_fills]
+                    .into_iter()
+                    .chain([&held.land_outlines])
+                    .flatten()
+                    .flatten()
+                {
+                    let copy = path.clone();
+                    std::hint::black_box(&copy);
+                }
+            });
+            rows.push(vec![
+                view.to_owned(),
+                format!("{scene_ms:.3}"),
+                format!("{edges:.3}"),
+                format!("{lands:.3}"),
+                format!("{cables:.3}"),
+                format!("{paths:.3}"),
+                format!("{warm:.3}"),
+                format!("{shape:.3}"),
+                format!("{raster:.3}"),
+                format!("{:.3}", scene_ms + paths + warm),
+                format!("{:.3}", key_ms + clone_ms + warm),
+                scene.nodes.len().to_string(),
+                format!("{edge_count} ({curved} curved)"),
+                scene.lands.len().to_string(),
+                scene.cables.len().to_string(),
+                labels.to_string(),
+            ]);
+        };
+
+        // The Map level: the whole vault zoomed out.
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Map);
+        measure("map", &graph, &high);
+        graph.hover_region = Some(0);
+        measure("map, region hovered", &graph, &high);
+        graph.hover_region = None;
+        // The Region level, as the overview and zoomed in until the names show.
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], 1.0 / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Region);
+        measure("region", &graph, &high);
+        graph.hover = (0..graph.len()).max_by_key(|&index| graph.neighbours[index].len());
+        measure("region, node hovered", &graph, &high);
+        graph.hover = None;
+        // Where the region scene's time goes: no curved links, no links, no names.
+        for (what, variant) in [
+            (
+                "region, straight links",
+                Budget {
+                    curved_edge_limit: 0,
+                    ..high
+                },
+            ),
+            (
+                "region, no links",
+                Budget {
+                    edge_limit: 0,
+                    ..high
+                },
+            ),
+            (
+                "region, no names",
+                Budget {
+                    label_limit: 0,
+                    ..high
+                },
+            ),
+        ] {
+            measure(what, &graph, &variant);
+        }
+        zoom_to_labels(&mut graph, &theme, &high);
+        measure("region, zoomed to names", &graph, &high);
+        print_table(
+            "frame_cost_2000_notes (ms per frame, High profile, 1200x800; paths = links + lands + \
+             cables; names warm = LabelKey lookup per frame; shape and glyphs = cold, once per size; \
+             repaint = the same frame when nothing changed: stamp compare + path clones + names \
+             warm)",
+            1,
+            &[
+                "view",
+                "scene",
+                "link paths",
+                "land paths",
+                "cable paths",
+                "paths",
+                "names warm",
+                "shape",
+                "glyphs",
+                "frame",
+                "repaint",
+                "nodes",
+                "links",
+                "lands",
+                "cables",
+                "names",
             ],
             &rows,
         );
