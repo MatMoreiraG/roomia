@@ -22,6 +22,7 @@ use roomia_core::{
     call_policy::{CALL_PRESETS, CallPreset, RoomPolicy, parse_duration},
     events, instances,
     jobs::{JobPolls, JobWait, Jobs},
+    leader_mail::{self, Listen, WAIT_TIMEOUT},
     leader_switch,
     names::Names,
     posture::{self, Mode},
@@ -50,7 +51,7 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-pub(crate) const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Delegate with call_agent. Write prompts and ask for reports in English. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nUse the agent cards when delegating. Log fit and quality with agent_lesson.\nNever ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back.\nRequest only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.\nUse job_wait to receive background results together.\nWrite .roomia/deliverables/handoff-leader.md when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read .roomia/deliverables/handoff-leader.md, verify its state, then read your own account's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+pub(crate) const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Delegate with call_agent. Write prompts and ask for reports in English. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nUse the agent cards when delegating. Log fit and quality with agent_lesson.\nNever ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back.\nRequest only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.\nRun readmail when a channel notice, awaitmail, or roomia mail await says `mail N`. Without a mail channel, run roomia mail await in a background shell while jobs run. Start it again after reading mail or after a timeout if jobs are still running.\nWrite .roomia/deliverables/handoff-leader.md when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read .roomia/deliverables/handoff-leader.md, verify its state, then read your own account's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -848,6 +849,12 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             &[],
         ),
         tool(
+            "awaitmail",
+            "Leader only. Wait up to 30 seconds for unread mail. Returns `mail N` immediately if mail is pending, or `no mail` on timeout. Run readmail to read it.",
+            json!({}),
+            &[],
+        ),
+        tool(
             "job_cancel",
             "Cancel a queued or running job.",
             json!({"id": job}),
@@ -1138,9 +1145,19 @@ fn call_tool(
                 args.as_object().is_some_and(|args| args.is_empty()),
                 "readmail takes no arguments"
             );
-            Ok(Value::String(roomia_core::leader_mail::read_text(
-                room.path(),
-            )?))
+            Ok(Value::String(leader_mail::read_text(room.path())?))
+        }
+        "awaitmail" => {
+            human_command()?;
+            ensure!(
+                args.as_object().is_some_and(|args| args.is_empty()),
+                "awaitmail takes no arguments"
+            );
+            match leader_mail::listen(room.path(), WAIT_TIMEOUT)? {
+                Listen::Mail(number) => Ok(Value::String(format!("mail {number}"))),
+                Listen::Timeout => Ok(Value::String("no mail".into())),
+                Listen::Busy => bail!("another mail waiter is already listening"),
+            }
         }
         "job_dismiss" => {
             human_command()?;

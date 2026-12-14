@@ -5,12 +5,11 @@
 //! number ever assigned, which only grows and survives reading and pruning) and `mark` (the
 //! number of the last message read). Mail is pending when the counter is above the mark.
 //!
-//! A writer holds the folder's file lock while it assigns a number, writes the message to a
-//! temporary file and renames it into `inbox/`, so a reader never sees half a message. A reader
-//! holds the lock only to list and to move files; it sets the mark to the highest number it
-//! returned, never to the counter, so a message delivered meanwhile stays pending.
+//! Writers and readers share the folder's file lock. A writer renames a complete message into
+//! `inbox/` before publishing its number in the counter. A reader moves its messages to the log
+//! and records the highest number it took before releasing the lock.
 //!
-//! Nothing here waits: every call returns at once.
+//! The counter can also be watched without taking the folder lock.
 
 use std::{
     fs::{self, File},
@@ -131,9 +130,66 @@ impl Mailbox {
 
     /// True when a message was delivered that has not been read.
     pub fn pending(&self) -> Result<bool> {
+        Ok(self.pending_number()?.is_some())
+    }
+
+    pub(crate) fn pending_number(&self) -> Result<Option<u64>> {
         // The mark first: a delivery between the two reads can only make the answer true.
         let mark = self.mark()?;
-        Ok(self.counter()? > mark)
+        let counter = self.counter()?;
+        Ok((counter > mark).then_some(counter))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wait_for_pending(&self, timeout: Duration) -> Result<Option<u64>> {
+        use std::{os::fd::AsFd, time::Instant};
+
+        use nix::{
+            errno::Errno,
+            poll::{PollFd, PollFlags, ppoll},
+            sys::inotify::{AddWatchFlags, InitFlags, Inotify},
+        };
+
+        let started = Instant::now();
+        let watch = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK)?;
+        // The counter is atomically replaced, so watch its parent and then recheck the
+        // counter to cover a delivery that happened before the watch was installed.
+        watch.add_watch(
+            &self.dir,
+            AddWatchFlags::IN_MOVED_TO | AddWatchFlags::IN_MOVE_SELF,
+        )?;
+        let mut fds = [PollFd::new(watch.as_fd(), PollFlags::POLLIN)];
+        loop {
+            if let Some(number) = self.pending_number()? {
+                return Ok(Some(number));
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            match ppoll(&mut fds, Some(remaining.into()), None) {
+                Ok(0) | Err(Errno::EINTR) => continue,
+                Ok(_) => match watch.read_events() {
+                    Ok(events) => anyhow::ensure!(
+                        !events.iter().any(|event| event
+                            .mask
+                            .intersects(AddWatchFlags::IN_IGNORED | AddWatchFlags::IN_MOVE_SELF)),
+                        "mailbox directory moved or removed while waiting"
+                    ),
+                    Err(Errno::EINTR | Errno::EAGAIN) => continue,
+                    Err(error) => return Err(error.into()),
+                },
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn wait_for_pending(&self, _timeout: Duration) -> Result<Option<u64>> {
+        if let Some(number) = self.pending_number()? {
+            return Ok(Some(number));
+        }
+        anyhow::bail!("waiting for new mail is supported on Linux")
     }
 
     /// Stores the message under the next number and returns that number.
@@ -186,6 +242,7 @@ impl Mailbox {
     /// Returns the inbox messages in number order, moves each to `log/` and sets the mark to the
     /// highest number returned.
     pub fn read(&self) -> Result<Vec<Envelope>> {
+        let _lock = self.lock()?;
         let messages = self.take()?;
         if let Some(last) = messages.last() {
             self.set_mark(last.number)?;
@@ -193,12 +250,11 @@ impl Mailbox {
         Ok(messages)
     }
 
-    /// The first half of [`Self::read`]: lists the inbox and moves the files, under the lock.
+    /// Lists the inbox and moves the files. The caller holds the folder lock.
     /// When the inbox is empty, everything delivered has been read (the lock keeps writers
     /// out), so the mark catches up with the counter; this heals a read that stopped before it
     /// wrote the mark.
     fn take(&self) -> Result<Vec<Envelope>> {
-        let _lock = self.lock()?;
         let numbers = self.inbox_numbers()?;
         if numbers.is_empty() {
             let counter = self.counter()?;
@@ -385,11 +441,17 @@ mod tests {
     fn a_message_delivered_between_the_listing_and_the_mark_is_still_pending() -> Result<()> {
         let (_root, mailbox) = mailbox()?;
         mailbox.deliver(job("a"))?;
-        let listed = mailbox.take()?;
+        let listed = {
+            let _lock = mailbox.lock()?;
+            mailbox.take()?
+        };
         assert_eq!(listed.len(), 1);
-        // Delivered after the listing, before the mark is written.
+        // A newer counter must never be used as the mark for an earlier batch of messages.
         assert_eq!(mailbox.deliver(job("b"))?, 2);
-        mailbox.set_mark(listed.last().map_or(0, |m| m.number))?;
+        {
+            let _lock = mailbox.lock()?;
+            mailbox.set_mark(listed[0].number)?;
+        }
         assert_eq!(mailbox.mark()?, 1);
         assert!(mailbox.pending()?);
         let next = mailbox.read()?;
@@ -404,7 +466,10 @@ mod tests {
         let (_root, mailbox) = mailbox()?;
         mailbox.deliver(job("a"))?;
         // The files were moved but the mark was never written.
-        mailbox.take()?;
+        {
+            let _lock = mailbox.lock()?;
+            mailbox.take()?;
+        }
         assert!(mailbox.pending()?);
         assert!(mailbox.read()?.is_empty());
         assert!(!mailbox.pending()?);
