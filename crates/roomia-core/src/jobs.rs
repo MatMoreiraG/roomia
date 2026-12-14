@@ -44,6 +44,9 @@ const QUEUE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_QUEUE_INTERVAL: Duration = Duration::from_secs(2);
 /// A chair wait that never expires, as every caller had before the limit existed.
 const NO_QUEUE_LIMIT: Duration = Duration::MAX;
+
+/// How long [`Jobs::await_chair`] waits for a chair before it reports a stuck queue.
+pub const DEFAULT_CHAIR_WAIT: Duration = Duration::from_secs(60 * 60);
 const OWED_IDS: usize = 3;
 const CANCELLED_ERROR: &str = "cancelled";
 /// How long a Gemini handoff waits for its result file before it counts as failed.
@@ -2500,9 +2503,9 @@ impl Jobs {
         Ok(())
     }
 
-    /// Waits for a chair with no limit: the callers have none of their own.
+    /// Waits for a chair for at most [`DEFAULT_CHAIR_WAIT`].
     fn await_chair(&self, id: &str) -> Result<()> {
-        self.await_chair_with(id, NO_QUEUE_LIMIT, Instant::now, thread::sleep)
+        self.await_chair_with(id, DEFAULT_CHAIR_WAIT, Instant::now, thread::sleep)
     }
 
     /// Waits until the job holds a chair. Stops with an error when the job was cancelled, the
@@ -2540,7 +2543,9 @@ impl Jobs {
                 let left = deadline.saturating_duration_since(now());
                 ensure!(
                     !left.is_zero(),
-                    "job {id} waited more than {limit:?} for a chair"
+                    "job {id} waited {} minutes for a chair; the queue looks stuck. \
+                     The leader can cancel the jobs holding chairs or call again.",
+                    limit.as_secs() / 60
                 );
                 sleep(interval.min(left));
             } else {
@@ -6897,11 +6902,42 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(error.to_string().contains("waited more than"), "{error}");
+        assert!(error.to_string().contains("for a chair"), "{error}");
         // The last sleep is cut to what is left of the limit.
         let millis: Vec<u128> = slept.iter().map(Duration::as_millis).collect();
         assert_eq!(millis, [200, 400, 400]);
         assert_eq!(jobs.read("waiting")?.status, Status::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_job_reports_a_stuck_queue_after_the_chair_wait() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let mut config = Config::default();
+        config.sessions.continuation = Continue::Latest(true);
+        let running = File::create(room.path().join(".codex.lock"))?;
+        running.lock_shared()?;
+        {
+            let _lock = jobs.lock()?;
+            queue(&jobs, "waiting", "codex", &config)?;
+        }
+        assert_eq!(DEFAULT_CHAIR_WAIT, Duration::from_secs(3600));
+        let clock = std::cell::Cell::new(Instant::now());
+        let error = jobs
+            .await_chair_with(
+                "waiting",
+                Duration::from_secs(120),
+                || clock.get(),
+                |delay| clock.set(clock.get() + delay),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "job waiting waited 2 minutes for a chair; the queue looks stuck. \
+             The leader can cancel the jobs holding chairs or call again."
+        );
         Ok(())
     }
 
