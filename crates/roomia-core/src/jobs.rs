@@ -42,7 +42,8 @@ const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
 const QUEUE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_QUEUE_INTERVAL: Duration = Duration::from_secs(2);
-/// A chair wait that never expires, as every caller had before the limit existed.
+/// A chair wait that never expires, for tests of the waiting loop.
+#[cfg(test)]
 const NO_QUEUE_LIMIT: Duration = Duration::MAX;
 
 /// How long [`Jobs::await_chair`] waits for a chair before it reports a stuck queue.
