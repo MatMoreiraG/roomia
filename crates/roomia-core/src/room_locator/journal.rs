@@ -1626,7 +1626,8 @@ fn write_synced(path: &Path, data: &[u8]) -> Result<()> {
     sync_parent(path)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use std::{
         env,
