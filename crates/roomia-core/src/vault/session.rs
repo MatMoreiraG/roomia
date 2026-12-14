@@ -273,24 +273,47 @@ pub(crate) fn parse_report(reply: &str) -> Report {
     report
 }
 
-/// What the agent says is still undone, when its reply declares the work unfinished: the text
-/// of the `Left:` section unless it says "nothing" or "none", or else the first line that starts
-/// with `Blocked:` or `Could not`. A reply without a recognizable shape counts as finished.
+/// What the agent says is still undone, when its reply declares the work unfinished. Cautious on
+/// purpose: most reports list small leftovers under `Left:` (docs, a check not run) and those jobs
+/// are finished. It counts as unfinished only when a line starts with `Blocked:`, when `Left:`
+/// says in words that the task is not finished, or when `Done:` is empty or says nothing while
+/// `Left:` has text. A reply without a recognizable shape counts as finished.
 pub(crate) fn declared_unfinished(reply: &str) -> Option<String> {
-    if let Some(left) = parse_report(reply).left {
-        let lower = left.trim().to_lowercase();
+    let report = parse_report(reply);
+    if let Some(left) = report.left {
+        let text = left.lines().collect::<Vec<_>>().join(" ");
+        let lower = text.trim().to_lowercase();
         let lower = lower.trim_matches(|c: char| !c.is_alphanumeric());
         let none = ["nothing", "none", "n/a", "no"]
             .iter()
             .any(|word| lower == *word || lower.starts_with(&format!("{word} ")));
         if !none {
-            return Some(left.lines().collect::<Vec<_>>().join(" "));
+            let says_unfinished = [
+                "not finished",
+                "unfinished",
+                "incomplete",
+                "not complete",
+                "not done",
+                "did not finish",
+                "could not finish",
+                "could not complete",
+                "task was not",
+            ]
+            .iter()
+            .any(|phrase| lower.contains(phrase));
+            let done = report.done.as_deref().unwrap_or("").trim().to_lowercase();
+            let done = done.trim_matches(|c: char| !c.is_alphanumeric());
+            let nothing_done = report.state != ReportState::Missing
+                && (done.is_empty() || done == "nothing" || done.starts_with("nothing "));
+            if says_unfinished || nothing_done {
+                return Some(text);
+            }
         }
     }
     reply
         .lines()
         .map(|line| strip_bullet(line.trim()).trim())
-        .find(|line| line.starts_with("Blocked:") || line.starts_with("Could not"))
+        .find(|line| line.starts_with("Blocked:"))
         .map(str::to_owned)
 }
 
@@ -1332,9 +1355,29 @@ mod tests {
         assert_eq!(unfinished("Done: all of it.\nLeft: nothing"), None);
         assert_eq!(unfinished("Done: x.\nLeft: None."), None);
         assert_eq!(unfinished("Fixed the parser, tests pass."), None);
+        // Ordinary leftovers do not make a job unfinished.
         assert_eq!(
-            unfinished("Done: half.\nLeft: the retry path is not written"),
-            Some("the retry path is not written".into())
+            unfinished("Done: the parser.\nLeft: docs are not updated"),
+            None
+        );
+        assert_eq!(
+            unfinished("Done: the fix.\nLeft: the clippy run is unverified"),
+            None
+        );
+        // Words that say the task itself is not finished do.
+        assert_eq!(
+            unfinished("Done: half.\nLeft: the task is not finished, the retry path is missing"),
+            Some("the task is not finished, the retry path is missing".into())
+        );
+        // Nothing done and something left.
+        assert_eq!(
+            unfinished("Done: nothing.\nLeft: the whole change"),
+            Some("the whole change".into())
+        );
+        // "Could not" inside a report is not a signal on its own.
+        assert_eq!(
+            unfinished("Done: the fix.\nWent wrong: could not run the suite.\nLeft: nothing"),
+            None
         );
         assert_eq!(
             unfinished("Blocked: the API key is missing\nDone: nothing"),
