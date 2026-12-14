@@ -115,6 +115,9 @@ const RETIRED: [&str; 7] = [
 ];
 const INDEX_NOTE: &str = "---\nwriter: roomia\n---\n# Vault\n\nRoomia keeps this page up to date. \
                           Notes live in concepts/, decisions/ and problems/; your own go in user/.\n";
+/// The `index.md` text older vaults got, replaced on init so they learn the new folders.
+const OLD_INDEX_NOTE: &str = "---\nwriter: roomia\n---\n# Vault\n\nRoomia keeps this page up to date. \
+                          Notes live in knowledge/, decisions/ and open/; your own go in user/.\n";
 const GITIGNORE: &str = ".drafts/\n";
 
 /// A vault and the project its notes talk about.
@@ -283,7 +286,11 @@ impl Vault {
         if has_head {
             vault.audit_locked(None, None)?;
         }
-        write_new(&vault.root.join("index.md"), INDEX_NOTE)?;
+        let index = vault.root.join("index.md");
+        write_new(&index, INDEX_NOTE)?;
+        if fs::read_to_string(&index).ok().as_deref() == Some(OLD_INDEX_NOTE) {
+            fs::write(&index, INDEX_NOTE)?;
+        }
         write_new(&vault.root.join(".gitignore"), GITIGNORE)?;
         write_new(&vault.root.join("Guide.md"), template::GUIDE)?;
         write_new(&vault.root.join("Start.md"), &template::start_page())?;
