@@ -868,7 +868,7 @@ impl SettingsWindow {
             .opacity(0.5)
             .cursor_default()
             .tooltip(wrapped_tip(
-                updates::update_button_tooltip(updates::PACKAGE_MANAGER),
+                updates::update_button_tooltip(updates::PACKAGE_MANAGER).into(),
                 theme.clone(),
                 self.fonts.ui.clone(),
                 360.,
