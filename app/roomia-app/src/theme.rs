@@ -696,9 +696,9 @@ impl Default for GraphTheme {
         Self {
             lens: 0.6,
             density: Density::Auto,
-            land_border: 5.6,
+            land_border: 3.4,
             land_fill_alpha: 0.072,
-            region_name_size: 1.25,
+            region_name_size: 1.0,
             region_name_halo: 0.85,
             link_rest_alpha: 0.22,
             link_dim_alpha: 0.06,
