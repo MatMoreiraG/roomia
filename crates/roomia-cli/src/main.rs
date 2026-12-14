@@ -1759,6 +1759,10 @@ fn run(
                     }
                 })
             });
+            // roomia never runs `git init`; stop before any room file is written.
+            roomia_core::workspace::require_git_repository(
+                &cwd.join(workspace.as_deref().unwrap_or(room_path)),
+            )?;
             let room = if configured {
                 // An existing room keeps its files; only missing ones are added, as before.
                 if let Some(name) = &profile {

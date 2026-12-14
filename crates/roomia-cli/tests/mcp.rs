@@ -786,11 +786,31 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
     Ok(())
 }
 
+/// The fixture PATH holds no git; `init` needs it to check the workspace.
+fn real_path() -> std::ffi::OsString {
+    std::env::var_os("PATH").unwrap_or_default()
+}
+
+/// roomia never runs `git init`, so a fixture that is initialized needs a repository first.
+fn git_init(dir: &Path) -> Result<()> {
+    anyhow::ensure!(
+        Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .arg(dir)
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
 #[test]
 fn init_without_a_room_creates_dot_roomia_working_on_the_project() -> Result<()> {
     let dir = fixture_dir()?;
+    git_init(dir.path())?;
     let init = || {
         roomia_command(dir.path())
+            .env("PATH", real_path())
             .current_dir(dir.path())
             .stdin(std::process::Stdio::null())
             .arg("init")
@@ -813,9 +833,11 @@ fn init_records_canonical_workspace_and_status_reports_it() -> Result<()> {
     let dir = fixture_dir()?;
     let workspace = dir.path().join("project");
     fs::create_dir(&workspace)?;
+    git_init(&workspace)?;
     assert!(
         roomia_command(dir.path())
             .current_dir(dir.path())
+            .env("PATH", real_path())
             .args(["--room", "room", "init", "--workspace", "./project"])
             .status()?
             .success()
@@ -837,9 +859,11 @@ fn init_records_canonical_workspace_and_status_reports_it() -> Result<()> {
 #[test]
 fn init_creates_missing_room_parents() -> Result<()> {
     let dir = fixture_dir()?;
+    git_init(dir.path())?;
     let path = dir.path().join("x/y/room");
     assert!(
         roomia_command(dir.path())
+            .env("PATH", real_path())
             .arg("--room")
             .arg(&path)
             .arg("init")

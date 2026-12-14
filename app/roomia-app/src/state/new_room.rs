@@ -141,6 +141,7 @@ fn initialization_error(folder: &Path, error: anyhow::Error) -> NewRoomError {
 }
 
 fn prepare_room(folder: &Path, profile_name: Option<&str>) -> Result<Room> {
+    roomia_core::workspace::require_git_repository(folder)?;
     let path = folder.join(".roomia");
     if let Some(existing) = find_room(folder) {
         return Room::open(existing);
@@ -184,6 +185,20 @@ mod tests {
     use super::*;
     use roomia_core::{leaders, view::RoomsIndex};
 
+    /// A project folder that is already a git repository, as roomia requires; it never runs
+    /// `git init` itself.
+    fn git_project() -> tempfile::TempDir {
+        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let status = std::process::Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .arg(project.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        project
+    }
+
     // Isolate the default profile and the registry without changing the test process environment.
     fn isolated(test: &str) -> bool {
         const CHILD: &str = "ROOMIA_NEW_ROOM_TEST";
@@ -213,7 +228,7 @@ mod tests {
         if isolated("state::new_room::tests::creates_a_room_and_lists_it_in_the_index") {
             return;
         }
-        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let project = git_project();
         let room = create_room(project.path()).unwrap();
         assert_eq!(room, project.path().canonicalize().unwrap().join(".roomia"));
         let opened = Room::open(&room).unwrap();
@@ -236,7 +251,7 @@ mod tests {
         }
         let (_, text) = profile::read(profile::STANDARD).unwrap();
         profile::setup::save("alternate", &text).unwrap();
-        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let project = git_project();
         let room = create_room_with(project.path(), "alternate").unwrap();
         let room_toml = fs::read_to_string(room.join("room.toml")).unwrap();
         assert!(room_toml.contains("name = \"alternate\""), "{room_toml}");
@@ -253,7 +268,7 @@ mod tests {
         if isolated("state::new_room::tests::reuses_an_existing_room_and_keeps_its_files") {
             return;
         }
-        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let project = git_project();
         let room = Room::init_with_workspace(project.path().join(".roomia"), Some(project.path()))
             .unwrap();
         let board = room.path().join("board.md");
@@ -285,6 +300,17 @@ mod tests {
     }
 
     #[test]
+    fn creating_a_room_without_git_explains_and_creates_nothing() {
+        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let error = create_room(project.path()).unwrap_err();
+        assert!(matches!(error, NewRoomError::Initialization(_, _)));
+        let text = error.to_string();
+        assert!(text.contains("is not a git repository"), "{text}");
+        assert!(text.contains("git init && git add -A"), "{text}");
+        assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn opening_a_folder_without_a_room_creates_nothing_and_points_to_new_room() {
         let project = tempfile::tempdir_in("/var/tmp").unwrap();
         let error = open_room(project.path()).unwrap_err();
@@ -313,7 +339,7 @@ mod tests {
         ) {
             return;
         }
-        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let project = git_project();
         let room = Room::init_with_workspace(project.path().join(".roomia"), Some(project.path()))
             .unwrap();
         let board = room.path().join("board.md");
@@ -335,7 +361,7 @@ mod tests {
         let dir = leaders::directory().unwrap().with_file_name("rooms");
         fs::create_dir_all(dir.parent().unwrap()).unwrap();
         fs::write(&dir, "blocks the index directory").unwrap();
-        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let project = git_project();
         let error = create_room(project.path()).unwrap_err();
         assert!(matches!(error, NewRoomError::Index(_, _)));
         assert!(error.to_string().contains("to the room index"));
