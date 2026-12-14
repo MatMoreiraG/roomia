@@ -534,7 +534,7 @@ Routing runs once on the goal (tier, kind, quota, `routes`, as `route`); within 
 goes to the ranked agent with the fewest tasks of that stage, agents at their `chairs` cap last,
 so disjoint tasks spread over the accounts. The leader's own account is ranked last. Each task
 carries the size of its paths (files and bytes, build folders skipped, 20,000 entries per plan)
-and its agent's median minutes (last ten finished jobs) and tokens (`costs.log`), else the room's.
+and minutes from `plan::estimate_minutes` (2 plus 1.5 per path plus 1 per 400 prompt characters, 3 to 90, no tokens), not the agent's median job. Agents the route left out for quota (`Decision.skipped`, for example "claude2 skipped: weekly share used") and agents with an intern ceiling on a task that needs edits or a shell (`needs_write`; review or explain kinds and read-only text are exempt) are named in each task's reason and never picked. A task whose goal rewrites history, renames or moves files or changes a shared module, or whose path sits in `shared` or `common`, moves to the end and lists every other task in `after` (not when all tasks match).
 The prompt is the goal, the task's paths, the paths other tasks of its stage hold, and the rule to
 report rather than edit outside its part. The plan is saved as `<room>/plans/ID.json` (with the
 prompts); MCP replies with the text, the file and the tasks without prompts.

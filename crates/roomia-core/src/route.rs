@@ -1038,6 +1038,9 @@ pub struct Decision {
     pub model: Option<String>,
     pub reason: String,
     pub ranked: Vec<Candidate>,
+    /// Agents left out for quota, each with why ("weekly share used"); empty when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<(String, String)>,
 }
 
 impl Decision {
@@ -1105,6 +1108,7 @@ pub fn route_with_defaults(
     let tier = tier_filter.unwrap_or_else(|| infer_tier(task));
     let large = is_large_task(task);
     let mut limited = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
     let mut ranked: Vec<_> = quotas
         .iter()
         .enumerate()
@@ -1122,6 +1126,7 @@ pub fn route_with_defaults(
             let configured_model = settings.default_model(&quota.agent, call_defaults);
             let quota = quota.for_model(configured_model);
             if let Err(error) = quota.check_caps(Default::default(), now) {
+                skipped.push((quota.agent.clone(), "past its cap".into()));
                 limited.push(error);
                 return None;
             }
@@ -1129,6 +1134,7 @@ pub fn route_with_defaults(
             let mut five_hour = None;
             for window in &quota.windows {
                 if window.used == Reading::Limited {
+                    skipped.push((quota.agent.clone(), "limited right now".into()));
                     return None;
                 }
                 let Some(used) = window.used.upper_used() else {
@@ -1139,9 +1145,11 @@ pub fn route_with_defaults(
                     continue;
                 }
                 if (window.is_five_hour() || window.name == "Free") && used >= 90.0 {
+                    skipped.push((quota.agent.clone(), "5-hour window full".into()));
                     return None;
                 }
                 if window.is_weekly() && used >= 95.0 {
+                    skipped.push((quota.agent.clone(), "weekly share used".into()));
                     return None;
                 }
                 if window.is_five_hour() {
@@ -1277,6 +1285,7 @@ pub fn route_with_defaults(
         model: chosen.model.clone(),
         reason,
         ranked,
+        skipped,
     })
 }
 

@@ -48,11 +48,24 @@ fn quota_note(candidate: &Candidate) -> Option<String> {
         .then(|| "weekly share used up".into())
 }
 
+/// True when the agent's role ceiling is intern: its calls cannot edit the workspace or run a shell.
+fn intern_only(
+    settings: &Settings,
+    policy: Option<&roomia_core::roles::Policy>,
+    agent: &str,
+) -> bool {
+    policy
+        .and_then(|policy| settings.agent_roles(agent, policy).ok())
+        .is_some_and(|roles| roles.max_role == "intern")
+}
+
 /// Build and save a plan. Routing runs once on the goal: quota, cost and fit are the same for
 /// every part, and the parts are then spread over the ranking.
 pub fn propose(room: &Room, request: Request) -> Result<Plan> {
     let settings = Settings::load(room.path())?;
-    let (ranked, route_error) = match crate::route_task(
+    let policy = roomia_core::roles::Policy::load(room).ok();
+    let names = Names::load();
+    let (ranked, skipped, route_error) = match crate::route_task(
         room,
         request.goal,
         request.tier,
@@ -66,13 +79,19 @@ pub fn propose(room: &Room, request: Request) -> Result<Plan> {
                 .map(|candidate| Ranked {
                     chairs: settings.chairs(&candidate.agent),
                     quota_note: quota_note(&candidate),
+                    intern_only: intern_only(&settings, policy.as_ref(), &candidate.agent),
                     agent: candidate.agent,
                     model: candidate.model,
                 })
                 .collect(),
+            decision
+                .skipped
+                .into_iter()
+                .map(|(agent, why)| (names.show(&agent).to_owned(), why))
+                .collect(),
             None,
         ),
-        Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+        Err(error) => (Vec::new(), Vec::new(), Some(format!("{error:#}"))),
     };
     let (avoid, costs) = match briefing::estimate_inputs(room, request.client) {
         Ok((setup, costs)) => (
@@ -101,6 +120,7 @@ pub fn propose(room: &Room, request: Request) -> Result<Plan> {
         ranked,
         route_error,
         avoid,
+        skipped,
         history: &history,
         costs: &costs,
         now: Utc::now(),
@@ -121,6 +141,7 @@ pub fn proposal_json(room: &Room, plan: &Plan) -> Result<Value> {
                 "n": task.n, "paths": task.paths, "stage": task.stage, "after": task.after,
                 "agent": task.agent.as_deref().map(|agent| names.show(agent)),
                 "model": task.model, "reason": task.reason, "estimate": task.estimate,
+                "read_only": task.read_only,
             })
         })
         .collect();
