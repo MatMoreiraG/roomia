@@ -259,7 +259,7 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
    claude mcp add roomia -- /path/to/roomia --room /path/to/.roomia mcp
    ```
 
-   and set `MCP_TOOL_TIMEOUT=660000` in the environment for slow calls. For Codex, add to `~/.codex/config.toml`:
+   A Claude Code session that is already running does not see a server added with `claude mcp add`. Start a new session, or start the leader with `roomia lead`, which attaches the server for you. Then set `MCP_TOOL_TIMEOUT=660000` in the environment for slow calls. For Codex, add to `~/.codex/config.toml`:
 
    ```toml
    [mcp_servers.roomia]
