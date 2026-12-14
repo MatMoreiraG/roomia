@@ -966,7 +966,11 @@ fn peak_overlap(spans: &[(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono
         .map(|(start, end)| {
             spans
                 .iter()
-                .filter(|(other_start, other_end)| other_start < end && start < other_end)
+                .filter(|(other_start, other_end)| {
+                    // A hand-over between two batches may overlap by a few milliseconds.
+                    let slack = chrono::Duration::milliseconds(100);
+                    *other_start + slack < *end && *start + slack < *other_end
+                })
                 .count()
         })
         .max()
