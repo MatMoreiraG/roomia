@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     adapter::{
-        self, Adapter, CallMetrics, Config, MeasuredUsage, ModelRow, ProcessLimits, Turn, Usage,
-        command, json_lines, spawn_checked, tokens, turn,
+        self, Adapter, CallMetrics, Config, MeasuredUsage, ModelRow, ProcessLimits, SessionRun,
+        Turn, Usage, command, json_lines, spawn_checked, tokens, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
     quota::{
@@ -137,6 +137,7 @@ pub(super) fn call(
                 limits.remaining(began.elapsed())?.for_cli(),
                 |line| {
                     if let Ok(event) = serde_json::from_slice(line) {
+                        observe_session(session, &event);
                         if agent == "opencode"
                             && provider.is_none()
                             && let Some(delay) = free_limit(&event)
@@ -163,7 +164,6 @@ pub(super) fn call(
                                 });
                             }
                         }
-                        session.observe(&event, "sessionID");
                         tool_used |= event["type"] == "tool_use";
                         steps.observe(&event);
                         role.check_usage(steps.usage)?;
@@ -1024,15 +1024,19 @@ pub(crate) fn event_text(event: &Value) -> Option<&str> {
         .flatten()
 }
 
+fn observe_session(session: &mut SessionRun, event: &Value) {
+    if session.observed.is_none() {
+        session.observe(event, "sessionID");
+    }
+}
+
 fn parse(bytes: &[u8]) -> Result<Turn> {
-    let mut session = None;
+    let mut session = SessionRun::default();
     let mut text = Vec::new();
     let mut steps = Steps::default();
     for event in json_lines(bytes) {
         steps.observe(&event);
-        if let Some(id) = event["sessionID"].as_str() {
-            session = Some(id.to_owned());
-        }
+        observe_session(&mut session, &event);
         match event["type"].as_str() {
             Some("error") => {
                 let error = &event["error"];
@@ -1051,7 +1055,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         }
     }
     let text = (!text.is_empty()).then(|| text.join("\n"));
-    let mut reply = turn(session.as_deref(), text.as_deref(), steps.usage)?;
+    let mut reply = turn(session.observed.as_deref(), text.as_deref(), steps.usage)?;
     reply.metrics = steps.metrics;
     Ok(reply)
 }
@@ -1545,6 +1549,34 @@ custom/unknown
     }
 
     #[test]
+    fn builds_headless_args_to_continue_a_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let config = Config {
+            model: Some("provider/model".into()),
+            ..Config::default()
+        };
+        let cmd = headless_cmd("opencode", &config, &room, Some("ses_1"), "prompt");
+        assert_eq!(cmd.get_program(), "opencode");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "run",
+                "--standalone",
+                "--format",
+                "json",
+                "--session",
+                "ses_1",
+                "--model",
+                "provider/model",
+                "--",
+                "prompt",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn merges_external_directory_deny() {
         for (existing, expected) in [
             (
@@ -1581,6 +1613,17 @@ custom/unknown
             config["permission"]["external_directory"],
             serde_json::json!({"*": "deny", "/tmp/room": "allow", "/tmp/room/*": "allow"})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_the_first_reported_session_id() -> Result<()> {
+        let out = br#"{"type":"step_start"}
+{"type":"step_start","sessionID":""}
+{"type":"step_start","sessionID":"ses_1","part":{"type":"step-start"}}
+{"type":"text","sessionID":"ses_2","part":{"type":"text","text":"Done"}}
+"#;
+        assert_eq!(parse(out)?.session_id, "ses_1");
         Ok(())
     }
 
