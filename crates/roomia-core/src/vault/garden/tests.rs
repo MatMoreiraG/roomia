@@ -1268,6 +1268,16 @@ fn the_default_reviewer_is_the_strongest_with_quota_left() {
     assert_eq!(names, ["spent", "strong", "strong2", "cheap"]);
     assert_eq!(default_reviewer(&agents), Some(1));
     assert_eq!(default_reviewer(&[agent("x", true, 1, false)]), None);
+    let mut agents = vec![
+        agent("strong", true, 9, true),
+        agent("mine", false, 8, true),
+        agent("cheap", false, 3, true),
+        agent("spent", false, 5, false),
+    ];
+    agents[1].leader = true;
+    assert_eq!(cheap_reviewer(&agents), Some(2));
+    assert_eq!(cheap_reviewer(&agents[..2]), Some(0));
+    assert_eq!(cheap_reviewer(&agents[1..2]), None);
 }
 
 #[test]

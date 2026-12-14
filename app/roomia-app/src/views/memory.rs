@@ -295,9 +295,9 @@ impl RoomiaApp {
                     !rebuild.is_running(),
                 )
                 .when(!rebuild.is_running(), |el| {
-                    el.on_click(cx.listener(|this, _, _, cx| {
-                        this.close_dropdown(cx);
-                        this.rebuild_memory_pages(cx);
+                    el.on_click(cx.listener(|this, _, window, cx| {
+                        this.dropdown.close();
+                        this.rebuild_or_choose(window, cx);
                     }))
                 }),
             )
@@ -358,6 +358,25 @@ impl RoomiaApp {
         } else {
             self.memory.obsidian_help = Some(vault);
         }
+        cx.notify();
+    }
+
+    /// A click on the rebuild button: when some section is stale, opens the review card with the
+    /// stale section named, the free local rebuild and the agents to redo it; otherwise rebuilds
+    /// the pages at once.
+    fn rebuild_or_choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stale = self
+            .memory
+            .snapshot()
+            .and_then(|snapshot| snapshot.as_ref().ok())
+            .and_then(|snapshot| memory::stale_section(&snapshot.notes));
+        if stale.is_none() {
+            self.close_dropdown(cx);
+            self.rebuild_memory_pages(cx);
+            return;
+        }
+        self.open_note_review(window, cx);
+        self.memory.rebuild_choice = self.memory.note_review.card_open();
         cx.notify();
     }
 
@@ -747,6 +766,7 @@ impl RoomiaApp {
     }
 
     fn close_note_review(&mut self, cx: &mut Context<Self>) {
+        self.memory.rebuild_choice = false;
         self.memory.note_review.close();
         cx.notify();
     }
@@ -763,6 +783,35 @@ impl RoomiaApp {
                 .on_click(cx.listener(|this, _, _, cx| this.close_note_review(cx)))
         };
         let mut card = self.note_card("memory-review-card");
+        if self.memory.rebuild_choice
+            && let Some((section, count)) = self
+                .memory
+                .snapshot()
+                .and_then(|snapshot| snapshot.as_ref().ok())
+                .and_then(|snapshot| memory::stale_section(&snapshot.notes))
+        {
+            card = card
+                .child(line(format!(
+                    "Stale section: {section} ({} notes maybe outdated)",
+                    thousands(count as u64)
+                )))
+                .child(
+                    button(
+                        &theme,
+                        "memory-rebuild-local",
+                        "Rebuild day and agent pages (free, no agent)",
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_note_review(cx);
+                        this.rebuild_memory_pages(cx);
+                    })),
+                )
+                .child(faint(
+                    "Or redo the notes with an agent (default: a cheap one, never the leader's account):"
+                        .into(),
+                ));
+        }
         match state {
             NoteReview::Planning => {
                 card = card.child(faint("Computing the plan (no agent is called)...".into()));
@@ -810,11 +859,16 @@ impl RoomiaApp {
                 let picked_agent = chosen.map(|(agent, _)| agent.agent.clone());
                 let agents = div().flex().flex_wrap().gap(px(s.tiny)).children(
                     plan.agents.iter().enumerate().map(|(index, agent)| {
-                        let label = if agent.quota_left {
+                        let mut label = if agent.quota_left {
                             agent.agent.clone()
                         } else {
                             format!("{} (no quota)", agent.agent)
                         };
+                        if agent.leader {
+                            label.push_str(" (leader)");
+                        }
+                        // The estimate counts packet tokens, the same for every agent.
+                        label.push_str(&format!(" · ~{} tokens", thousands(summary.tokens)));
                         button(
                             &theme,
                             ElementId::NamedInteger("memory-review-agent".into(), index as u64),
@@ -955,6 +1009,7 @@ impl RoomiaApp {
         let Some(run) = self.memory.note_review.run() else {
             return;
         };
+        self.memory.rebuild_choice = false;
         let binary = self.roomia.clone();
         cx.spawn(async move |this, cx| {
             let log_room = room.clone();

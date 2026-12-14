@@ -2892,6 +2892,8 @@ pub struct ReviewAgent {
     pub weight: i64,
     /// Routing would call it now (quota not spent, caps not reached).
     pub quota_left: bool,
+    /// The account the leader session runs on; never preselected ([`cheap_reviewer`]).
+    pub leader: bool,
 }
 
 /// Sorts `agents` by heavy-tier eligibility and then by weight, both descending. Tied agents keep
@@ -2904,6 +2906,18 @@ pub fn rank_reviewers(agents: &mut [ReviewAgent]) {
 /// left.
 pub fn default_reviewer(agents: &[ReviewAgent]) -> Option<usize> {
     agents.iter().position(|agent| agent.quota_left)
+}
+
+/// The cheap default reviewer of `agents`: an agent with quota left that is not the leader's
+/// account, preferring one without the `heavy` tier, then the highest weight. `None` when only
+/// the leader's account (or nothing) has quota left, so the person must choose.
+pub fn cheap_reviewer(agents: &[ReviewAgent]) -> Option<usize> {
+    agents
+        .iter()
+        .enumerate()
+        .filter(|(_, agent)| agent.quota_left && !agent.leader)
+        .min_by_key(|(index, agent)| (agent.heavy, std::cmp::Reverse(agent.weight), *index))
+        .map(|(index, _)| index)
 }
 
 /// The enabled, installed agents of `room` as [`ReviewAgent`]s, strongest first. Quotas are
@@ -2972,6 +2986,7 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
                 heavy: tiers.contains(&route::Tier::Heavy),
                 weight,
                 quota_left: left.contains(name),
+                leader: false,
             })
         })
         .collect();
