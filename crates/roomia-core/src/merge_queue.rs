@@ -497,6 +497,29 @@ pub fn process(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> Mer
     process_with(room, jobs, id, pending, &adapter::resolve_merge_conflict)
 }
 
+/// Parks the job of an agent that declared its work unfinished: nothing is queued or landed,
+/// the checkout stays for the leader (`roomia merge retry` lands it after review).
+pub fn park_unfinished(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    pending: &PendingMerge,
+    left: &str,
+) -> MergeOutcome {
+    let log = MergeLog::new(room, id);
+    let cancel = Cancel {
+        room: room.path(),
+        id,
+        own: true,
+    };
+    let reason = format!(
+        "unfinished: {left}; the agent said the work is not finished, so nothing landed. \
+         Review it, then `roomia merge retry` to land it"
+    );
+    let outcome = MergeOutcome::new(MergeState::Parked, reason);
+    finish(jobs, &log, pending, &cancel, Ok(outcome), false)
+}
+
 type ResolveConflict<'a> = dyn Fn(&Room, &str, &MergePolicy, &str) -> Result<()> + 'a;
 
 fn process_with(
