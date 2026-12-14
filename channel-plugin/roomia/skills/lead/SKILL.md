@@ -8,7 +8,7 @@ Report jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs wa
 Use the agent cards when delegating. Log fit and quality with agent_lesson.
 Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back.
 Request only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.
-Use job_wait to receive background results together.
+Run readmail when a channel notice, awaitmail, or roomia mail await says `mail N`. Without a mail channel, run roomia mail await in a background shell while jobs run. Start it again after reading mail or after a timeout if jobs are still running.
 Write .roomia/deliverables/handoff-leader.md when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.
 After writing the requested handoff, call handoff_done.
 Taking over: read .roomia/deliverables/handoff-leader.md, verify its state, then read your own account's memory; move what the project needs to board, issues or code.

@@ -1035,8 +1035,8 @@ enum LocalAction {
 
 #[derive(Subcommand)]
 enum MailAction {
-    /// For a background shell: print `mail N` and exit 0 as soon as unread mail is pending
-    /// (at once if it already is). Exit 2 when another `mail await` is already running.
+    /// Print `mail N` and exit 0 as soon as unread mail is pending. After 30 seconds with
+    /// no unread mail, print `no mail` and exit 1. Exit 2 when another waiter is active.
     Await,
     /// Print the unread mail and mark it read, or `no mail`.
     Read,
@@ -2945,21 +2945,27 @@ fn local_busy(room_path: &Path) -> Result<()> {
 }
 
 fn mail_command(command: MailAction, room_path: &Path) -> Result<()> {
+    human_command()?;
     let room = Room::open(room_path)?;
     match command {
         MailAction::Await => {
-            match roomia_core::leader_mail::listen(room.path(), roomia_core::leader_mail::POLL)? {
-                roomia_core::leader_mail::Listen::Mail(number) => {
+            use roomia_core::leader_mail::{Listen, WAIT_TIMEOUT, listen};
+
+            match listen(room.path(), WAIT_TIMEOUT)? {
+                Listen::Mail(number) => {
                     println!("mail {number}");
                 }
-                roomia_core::leader_mail::Listen::Busy => {
-                    eprintln!("another roomia mail await is already listening");
+                Listen::Timeout => {
+                    println!("no mail");
+                    std::process::exit(1);
+                }
+                Listen::Busy => {
+                    eprintln!("another mail waiter is already listening");
                     std::process::exit(2);
                 }
             }
         }
         MailAction::Read => {
-            human_command()?;
             println!("{}", roomia_core::leader_mail::read_text(room.path())?);
         }
     }

@@ -7,10 +7,10 @@
 //! and the message that carried it, so a restart never delivers an event twice and an event
 //! the log holds but the mailbox missed is delivered by the next append.
 //!
-//! [`listen`] is `roomia mail await`: it holds `listening.lock` and returns when mail is pending.
+//! [`listen`] backs `roomia mail await` and MCP `awaitmail`.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -27,8 +27,8 @@ use crate::{
 
 /// Events this close together share one message.
 pub const WINDOW: Duration = Duration::from_secs(20);
-/// How often [`listen`] looks at the counter.
-pub const POLL: Duration = Duration::from_millis(500);
+/// Maximum idle wait for an `awaitmail` request or `roomia mail await` command.
+pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const DELIVERED: &str = "delivered";
 const LOCK: &str = "listening.lock";
@@ -129,38 +129,45 @@ pub fn read_text(room: &Path) -> Result<String> {
 pub enum Listen {
     /// Mail is pending; the number is the highest message.
     Mail(u64),
-    /// Another `roomia mail await` holds the lock.
+    /// Another waiter holds the lock.
     Busy,
+    /// The wait elapsed with no unread mail.
+    Timeout,
 }
 
-/// Takes `listening.lock` without blocking, then checks the counter against the mark every
-/// `poll` until mail is pending (at once when it already is). It does no other work while it
-/// sleeps. The lock is released when this returns or the process dies.
-pub fn listen(room: &Path, poll: Duration) -> Result<Listen> {
+/// Returns pending mail immediately. With an empty mailbox, holds `listening.lock` until
+/// mail arrives or the timeout elapses. Waiting leaves the read mark alone.
+pub fn listen(room: &Path, timeout: Duration) -> Result<Listen> {
     let mailbox = open(room)?;
+    if let Some(number) = mailbox.pending_number()? {
+        return Ok(Listen::Mail(number));
+    }
+    if timeout.is_zero() {
+        return Ok(Listen::Timeout);
+    }
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(mailbox.dir().join(LOCK))?;
-    if lock.try_lock().is_err() {
-        return Ok(Listen::Busy);
-    }
-    let _lock = UnlockOnDrop(lock);
-    loop {
-        if mailbox.pending()? {
-            return Ok(Listen::Mail(mailbox.counter()?));
+    let _lock = match lock.try_lock() {
+        Ok(()) => UnlockOnDrop(lock),
+        Err(TryLockError::WouldBlock) => {
+            return Ok(mailbox.pending_number()?.map_or(Listen::Busy, Listen::Mail));
         }
-        std::thread::sleep(poll);
-    }
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    };
+    Ok(mailbox
+        .wait_for_pending(timeout)?
+        .map_or(Listen::Timeout, Listen::Mail))
 }
 
-/// True while some `roomia mail await` holds the lock.
+/// True while a CLI or MCP waiter holds the lock.
 pub fn listening(room: &Path) -> bool {
     let Ok(file) = File::open(dir(room).join(LOCK)) else {
         return false;
     };
-    file.try_lock().is_err()
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
 }
 
 #[cfg(test)]
@@ -309,35 +316,55 @@ mod tests {
     }
 
     #[test]
-    fn await_returns_at_once_when_mail_is_pending_and_frees_the_lock() -> Result<()> {
+    fn await_reports_the_highest_number_without_reading_mail() -> Result<()> {
         let room = room()?;
-        events::append(room.path(), [event("a", Kind::Finished, "job a finished")])?;
-        let sixty = Duration::from_secs(60);
-        assert_eq!(listen(room.path(), sixty)?, Listen::Mail(1));
+        let mailbox = open(room.path())?;
+        mailbox.deliver(Envelope::new("first"))?;
+        mailbox.deliver(Envelope::new("second"))?;
+        assert_eq!(listen(room.path(), Duration::ZERO)?, Listen::Mail(2));
         assert!(!listening(room.path()));
-        assert_eq!(listen(room.path(), sixty)?, Listen::Mail(1));
+        assert_eq!(mailbox.mark()?, 0);
+        assert_eq!(mailbox.read()?.len(), 2);
+        assert_eq!(listen(room.path(), Duration::ZERO)?, Listen::Timeout);
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_empty_wait_times_out_and_releases_the_listener_lock() -> Result<()> {
+        let room = room()?;
+        let timeout = Duration::from_millis(20);
+        let started = std::time::Instant::now();
+        assert_eq!(listen(room.path(), timeout)?, Listen::Timeout);
+        assert!(started.elapsed() >= timeout);
+        assert!(!listening(room.path()));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_second_await_is_refused_and_a_delivery_ends_the_first() -> Result<()> {
         let room = room()?;
         let path = room.path().to_path_buf();
-        let first = std::thread::spawn({
-            let path = path.clone();
-            move || listen(&path, Duration::from_millis(10))
+        let (send, received) = std::sync::mpsc::channel();
+        let first_path = path.clone();
+        let first = std::thread::spawn(move || {
+            send.send(listen(&first_path, Duration::from_secs(15)))
+                .expect("test receiver dropped");
         });
         let started = std::time::Instant::now();
         while !listening(&path) {
             assert!(started.elapsed() < Duration::from_secs(10), "no lock");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(listen(&path, Duration::from_millis(10))?, Listen::Busy);
-        // The refused copy did not end the first; a message does.
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(!first.is_finished());
+        assert_eq!(listen(&path, WAIT_TIMEOUT)?, Listen::Busy);
+        assert!(received.try_recv().is_err());
         events::append(&path, [event("a", Kind::Finished, "job a finished")])?;
-        assert_eq!(first.join().expect("thread panicked")?, Listen::Mail(1));
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5))??,
+            Listen::Mail(1)
+        );
+        first.join().expect("thread panicked");
         assert!(!listening(&path));
         Ok(())
     }

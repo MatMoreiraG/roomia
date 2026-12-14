@@ -218,6 +218,68 @@ fn content(reply: &Value) -> &str {
     reply["result"]["content"][0]["text"].as_str().unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn awaitmail_and_the_cli_share_the_waiter_and_leave_mail_for_readmail() -> Result<()> {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use roomia_core::{leader_mail, mailbox::Envelope};
+
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let mut child = mcp(&room, dir.path())?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(input, "{}", request(1, "tools/list", json!({})))?;
+    let listed = response(&mut output)?;
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "awaitmail")
+    );
+
+    writeln!(input, "{}", tool(2, "awaitmail", json!({})))?;
+    let started = Instant::now();
+    while !leader_mail::listening(room.path()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "awaitmail did not start"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let busy = cli(&room, dir.path()).args(["mail", "await"]).output()?;
+    assert_eq!(busy.status.code(), Some(2));
+
+    let mailbox = leader_mail::open(room.path())?;
+    assert_eq!(mailbox.deliver(Envelope::new("A job finished"))?, 1);
+    let ready = response(&mut output)?;
+    assert_eq!(ready["id"], 2);
+    assert_eq!(ready["result"]["isError"], false);
+    assert_eq!(content(&ready), "mail 1");
+    assert_eq!(mailbox.mark()?, 0);
+
+    let pending = cli(&room, dir.path()).args(["mail", "await"]).output()?;
+    assert!(pending.status.success());
+    assert_eq!(pending.stdout, b"mail 1\n");
+    writeln!(input, "{}", tool(3, "readmail", json!({})))?;
+    assert!(content(&response(&mut output)?).contains("A job finished"));
+    assert_eq!(mailbox.mark()?, 1);
+
+    writeln!(input, "{}", tool(4, "awaitmail", json!({"extra": true})))?;
+    let bad_args = response(&mut output)?;
+    assert_eq!(bad_args["result"]["isError"], true);
+    assert_eq!(content(&bad_args), "awaitmail takes no arguments");
+    drop(input);
+    assert!(child.wait()?.success());
+    Ok(())
+}
+
 fn data(reply: &Value) -> Value {
     assert_eq!(reply["result"]["isError"], false, "{}", content(reply));
     serde_json::from_str(content(reply)).unwrap()
@@ -2664,7 +2726,9 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "lead this room",
             "room_status",
             "call_agent",
-            "Use job_wait to receive background results together.",
+            "Run readmail when a channel notice, awaitmail, or roomia mail await says `mail N`.",
+            "run roomia mail await in a background shell while jobs run.",
+            "Start it again after reading mail or after a timeout if jobs are still running.",
             "If the user prefers",
             "Never read or copy any CLI's stored credentials (agy, codex, claude).",
             "if asked whether it is current, report and offer",
