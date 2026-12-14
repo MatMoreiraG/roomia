@@ -331,7 +331,7 @@ impl Batch {
     }
 }
 
-fn fold_title(title: &str) -> String {
+pub(super) fn fold_title(title: &str) -> String {
     title
         .trim()
         .trim_matches(['`', '*', '"', '\''])
