@@ -525,7 +525,12 @@ pub fn choose_model_row(
         .into_iter()
         .filter_map(|name| call_defaults.get(name))
         .find(|entry| !entry.rows().is_empty())?;
-    let row = opencode::preferred_row(config, default.rows(), Utc::now())?;
+    let Some(row) = opencode::preferred_row(config, default.rows(), Utc::now()) else {
+        if requested.is_none() {
+            config.model = None;
+        }
+        return None;
+    };
     let model = default.rows()[row.row - 1].clone();
     if requested.is_none() {
         config.model = Some(model.clone());

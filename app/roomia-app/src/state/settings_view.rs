@@ -2264,6 +2264,7 @@ mod tests {
                         provider: "kenari".into(),
                         model: model.into(),
                         variants: vec!["high".into()],
+                        enabled: true,
                         free: false,
                     })
                     .into();
