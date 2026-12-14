@@ -338,7 +338,10 @@ fn adopt_moved(dir: &Path, binding: &Binding, room: &Path) -> Result<bool> {
     }
     // Discovery verifies the directory identity of both folders; a copy or a lost workspace
     // cannot be adopted.
-    let candidates = Candidates { room: Some(room), workspace: None };
+    let candidates = Candidates {
+        room: Some(room),
+        workspace: None,
+    };
     let Ok(location) = locate_in(dir, &binding.id, candidates) else {
         return Ok(false);
     };
@@ -363,7 +366,10 @@ fn adopt_moved(dir: &Path, binding: &Binding, room: &Path) -> Result<bool> {
     // Move the activity entry first, so a failure of the binding write leaves a state the next
     // enrollment can adopt again.
     crate::registry::move_activity_entry(registry, binding, &location.room)?;
-    atomic_write(&binding.id.binding_path(dir), &serde_json::to_vec_pretty(&adopted)?)?;
+    atomic_write(
+        &binding.id.binding_path(dir),
+        &serde_json::to_vec_pretty(&adopted)?,
+    )?;
     Ok(true)
 }
 

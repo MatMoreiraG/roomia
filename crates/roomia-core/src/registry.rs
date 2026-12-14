@@ -279,7 +279,10 @@ pub(crate) fn activity_entry_movable(dir: &Path, binding: &Binding, room: &Path)
     if entry.room != binding.room && entry.room != room {
         return Ok(false);
     }
-    Ok(!entry.jobs.iter().any(|(id, process)| process.alive(room, id)))
+    Ok(!entry
+        .jobs
+        .iter()
+        .any(|(id, process)| process.alive(room, id)))
 }
 
 /// Reserves the storage key `key` for `id` in `key-owners`, so later records keep this room's
@@ -915,7 +918,10 @@ mod tests {
         let binding = Binding::read(&dir.join("by-id"), &id)?.unwrap();
         assert_eq!(binding.room, moved);
         assert_eq!(binding.workspace, moved);
-        assert_eq!(key_owner(&dir, &state::path_digest(room.path()))?, Some(id.to_string()));
+        assert_eq!(
+            key_owner(&dir, &state::path_digest(room.path()))?,
+            Some(id.to_string())
+        );
         Ok(())
     }
 
