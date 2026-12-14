@@ -8,9 +8,9 @@
 //! inside roomia's role sandbox instead of the shared background daemon. The reply's session id
 //! and token totals come from the `--export` file the CLI writes next to its own state. Devin
 //! quota comes from `quota::read_devin` (its `/usage` screen, read on a pseudo-terminal); a
-//! "quota exhausted"/"usage limit" failure is a
-//! [`QuotaRefused`] so routing can skip the agent. The login stays in the user's Devin account:
-//! roomia only runs the CLI, never reads its credentials.
+//! "quota exhausted"/"usage limit" refusal, on a failed call or on the CLI's own `Error:` line
+//! even when a reply parsed, is a [`QuotaRefused`] so routing can skip the agent. The login
+//! stays in the user's Devin account: roomia only runs the CLI, never reads its credentials.
 
 use std::{
     fs,
@@ -108,6 +108,11 @@ fn finish_call(
             metrics: Default::default(),
             totals: None,
         });
+    }
+    // A read-only run can print progress, write an export and exit zero, then end with the
+    // CLI's quota error line; that error still makes the call a limit hit, not a done job.
+    if quota_error(&output.stdout, &output.stderr) {
+        return Err(QuotaRefused.into());
     }
     if parsed.is_err() {
         // A quota refusal is not a generic CLI failure: the router skips the agent.
@@ -254,28 +259,45 @@ fn parse(bytes: &[u8], export: Option<&Value>) -> Result<Turn> {
     turn(Some(session), Some(text), usage)
 }
 
-/// The CLI's own quota/usage-limit refusal, matched on a failed call's combined output. The
-/// exact wording was not observed live (the free plan's error was not triggered); these are the
-/// phrases the CLI and its API use.
+/// Phrases the CLI and its API print for a quota refusal. `-32011` is the JSON-RPC code and
+/// `usage quota has been exhausted` the wording seen live.
+const QUOTA_PHRASES: [&str; 8] = [
+    "quota exhausted",
+    "usage limit",
+    "usage paused",
+    "rate limit",
+    "resource_exhausted",
+    "too many requests",
+    "usage quota has been exhausted",
+    "-32011",
+];
+
+fn has_quota_phrase(text: &str) -> bool {
+    let text = text.to_lowercase();
+    QUOTA_PHRASES.iter().any(|phrase| text.contains(phrase))
+}
+
+/// The CLI's own quota/usage-limit refusal, matched on a failed call's combined output.
 fn quota_refusal(stdout: &[u8], stderr: &[u8]) -> bool {
-    let text = format!(
+    has_quota_phrase(&format!(
         "{}\n{}",
         String::from_utf8_lossy(stdout),
         String::from_utf8_lossy(stderr)
-    )
-    .to_lowercase();
-    [
-        "quota exhausted",
-        "usage limit",
-        "usage paused",
-        "rate limit",
-        "resource_exhausted",
-        "too many requests",
-        "usage quota has been exhausted",
-        "-32011",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase))
+    ))
+}
+
+/// The CLI's quota error line, such as
+/// `Error: Agent error: Your daily usage quota has been exhausted.`. A read-only run may print
+/// progress and a reply and still write an export, so the reply parses even though the call
+/// stopped at the limit; this line makes it a limit hit whether the CLI exited zero or not.
+/// Only a line carrying the CLI's `Error:` marker counts, so a normal reply that merely
+/// mentions quotas stays a reply.
+fn quota_error(stdout: &[u8], stderr: &[u8]) -> bool {
+    [stdout, stderr].into_iter().any(|bytes| {
+        String::from_utf8_lossy(bytes).lines().any(|line| {
+            line.trim_start().to_lowercase().starts_with("error:") && has_quota_phrase(line)
+        })
+    })
 }
 
 /// The CLI's quota refusal, recognized like OpenCode's free-limit hit so the router can skip the
@@ -580,6 +602,23 @@ mod tests {
     }
 
     #[test]
+    fn quota_error_matches_the_live_error_line_but_not_a_reply_that_names_quotas() {
+        assert!(quota_error(
+            b"ran the tests\nAll good.\nError: Agent error: Your daily usage quota has been exhausted.",
+            b""
+        ));
+        assert!(quota_error(
+            b"",
+            b"Error: Agent error: Your daily usage quota has been exhausted.\n"
+        ));
+        // A progress line or a reply that only talks about quotas is not the CLI's error line.
+        assert!(!quota_error(b"Daily usage quota: 40% used.\n", b""));
+        assert!(!quota_error(b"Quota exhausted after 12 requests.\n", b""));
+        assert!(!quota_error(b"Usage limit: 100 requests a day.\n", b""));
+        assert!(!quota_error(b"", b"Error: not logged in\n"));
+    }
+
+    #[test]
     fn quota_is_unknown_and_not_free() {
         let quota = quota();
         assert_eq!(quota.agent, "devin");
@@ -669,5 +708,72 @@ mod tests {
                 output_tokens: 45,
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_quota_error_after_a_reply_is_a_limit_hit_with_or_without_a_zero_exit() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let export = serde_json::json!({
+            "session_id": "chat-quota",
+            "final_metrics": {
+                "total_prompt_tokens": 100,
+                "total_completion_tokens": 12,
+                "total_cached_tokens": 0
+            }
+        });
+        // The read-only run printed progress and a reply, wrote an export and exited zero,
+        // then ended with the CLI's quota error line: it must be a limit hit, not a done job.
+        let output = crate::adapter::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"Read src/lib.rs\nWrote a note\nError: Agent error: Your daily usage quota has been exhausted.\n"
+                .to_vec(),
+            stderr: Vec::new(),
+        };
+        let mut session = SessionRun::default();
+        let error = finish_call(&output, Some(&export), &mut session).unwrap_err();
+        assert!(error.is::<QuotaRefused>(), "{error:#}");
+        assert!(
+            session.measured.is_some(),
+            "the export usage must still be recorded"
+        );
+
+        // The same error on stderr with a failed exit is a limit hit too.
+        let failed = crate::adapter::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: b"progress\n".to_vec(),
+            stderr: b"Error: Agent error: Your daily usage quota has been exhausted.\n".to_vec(),
+        };
+        let mut session = SessionRun::default();
+        assert!(
+            finish_call(&failed, Some(&export), &mut session)
+                .unwrap_err()
+                .is::<QuotaRefused>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_that_only_mentions_quotas_is_not_a_limit_hit() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let export = serde_json::json!({
+            "session_id": "chat-plain",
+            "final_metrics": {
+                "total_prompt_tokens": 20,
+                "total_completion_tokens": 8,
+                "total_cached_tokens": 0
+            }
+        });
+        let reply = "Daily usage quota: 40% used. The free usage limit resets at noon.";
+        let output = crate::adapter::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: reply.as_bytes().to_vec(),
+            stderr: b"Quota read a moment ago.\n".to_vec(),
+        };
+        let mut session = SessionRun::default();
+        let turn = finish_call(&output, Some(&export), &mut session).unwrap();
+        assert_eq!(turn.text, reply);
     }
 }
