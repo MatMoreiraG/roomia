@@ -3985,6 +3985,28 @@ impl Jobs {
             .collect()
     }
 
+    /// Runs `act` under the jobs lock when job `id` is not running, queued or merging, so no
+    /// merge retry can claim its checkout meanwhile. A job with no record counts as idle.
+    pub(crate) fn while_idle<T>(&self, id: &str, act: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _lock = self.lock()?;
+        match self.read(id) {
+            Ok(mut job) => {
+                self.refresh(&mut job)?;
+                ensure!(
+                    !job.status.pending(),
+                    "job {id} is still {}; wait for it to finish or cancel it first",
+                    format!("{:?}", job.status).to_lowercase()
+                );
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        act()
+    }
+
     pub(crate) fn can_clean_worktree(&self, id: &str) -> Result<bool> {
         match self.read(id) {
             Ok(job) => Ok(job.status == Status::Done && job.merge_landed()),
