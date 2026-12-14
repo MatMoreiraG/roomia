@@ -1595,6 +1595,7 @@ fn ingest_job<'a>(id: &'a str, account: &'a str, reply: &'a str) -> JobNote<'a> 
         started: DateTime::parse_from_rfc3339("2026-12-07T09:59:00+01:00").unwrap(),
         finished: DateTime::parse_from_rfc3339("2026-12-07T10:00:00+01:00").unwrap(),
         report: true,
+        not_landed: false,
     }
 }
 
@@ -1757,6 +1758,75 @@ fn the_filed_note_is_linked_from_the_session_and_a_retry_keeps_the_link() -> Res
     assert_eq!(again.matches("## Filed notes").count(), 1, "{again}");
     assert!(!fixture.vault.root().join("concepts/Second try.md").exists());
     assert!(!fixture.vault.root().join("log").exists());
+    Ok(())
+}
+
+#[test]
+fn a_not_landed_draft_is_filed_with_the_tag_and_summary_prefix() -> Result<()> {
+    let fixture = Fixture::git();
+    fixture.vault.prepare_draft("nl001")?;
+    fs::write(
+        fixture.vault.root().join(".drafts/nl001/note.md"),
+        "---\ntype: trap\nsummary: Queue order\npaths: auto\n---\nThe order.\n",
+    )?;
+    let mut job = ingest_job("nl001", "codex", "Done: tried.\nWent wrong: it failed.");
+    job.status = "failed";
+    job.not_landed = true;
+    fixture.vault.record_job(&job)?;
+
+    let filed = "knowledge/not-landed-queue-order.md";
+    let text = fs::read_to_string(fixture.vault.root().join(filed))?;
+    let note = Note::parse(&text);
+    assert_eq!(note.summary(), Some("Not landed: Queue order"), "{text}");
+    assert!(note.list("tags").contains(&"not-landed"), "{text}");
+    let session = fs::read_to_string(
+        fixture
+            .vault
+            .root()
+            .join("sessions/2026-12/Job nl001 (2026-12-07).md"),
+    )?;
+    assert!(
+        session.contains("Notes: [[knowledge/not-landed-queue-order]]"),
+        "{session}"
+    );
+    assert!(!fixture.vault.root().join(".drafts/nl001/note.md").exists());
+    Ok(())
+}
+
+#[test]
+fn an_untouched_not_landed_draft_is_dropped() -> Result<()> {
+    let fixture = Fixture::git();
+    fixture.vault.prepare_draft("nl002")?;
+    let mut job = ingest_job("nl002", "codex", "Done: tried.\nWent wrong: it failed.");
+    job.status = "failed";
+    job.not_landed = true;
+    fixture.vault.record_job(&job)?;
+
+    let filed: Vec<_> = fs::read_dir(fixture.vault.root().join("knowledge"))?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    assert!(filed.is_empty(), "{filed:?}");
+    assert!(!fixture.vault.root().join(".drafts/nl002/note.md").exists());
+    Ok(())
+}
+
+#[test]
+fn a_landed_draft_is_filed_without_the_not_landed_mark() -> Result<()> {
+    let fixture = Fixture::git();
+    fixture.vault.prepare_draft("nl003")?;
+    fs::write(
+        fixture.vault.root().join(".drafts/nl003/note.md"),
+        "---\ntype: trap\nsummary: Queue order\npaths: auto\n---\nThe order.\n",
+    )?;
+    fixture
+        .vault
+        .record_job(&ingest_job("nl003", "codex", "Done: Wrote the note."))?;
+
+    let text = fs::read_to_string(fixture.vault.root().join("knowledge/queue-order.md"))?;
+    let note = Note::parse(&text);
+    assert_eq!(note.summary(), Some("Queue order"), "{text}");
+    assert!(!note.list("tags").contains(&"not-landed"), "{text}");
     Ok(())
 }
 
