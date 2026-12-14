@@ -500,9 +500,10 @@ fn a_blocked_draft_waits_and_uses_the_base_commit_on_dismissal() -> Result<()> {
     assert_eq!(job["status"], "blocked");
     let id = job["id"].as_str().context("missing job id")?;
     let draft = project.vault().join(".drafts").join(id).join("note.md");
+    // Dismissal abandons a job that never lands: the draft is filed marked `not-landed`.
     let filed = project
         .vault()
-        .join("knowledge/keep-alpha-in-its-function.md");
+        .join("knowledge/not-landed-keep-alpha-in-its.md");
     assert!(draft.is_file());
     assert!(!filed.exists());
     assert!(project.job_session(&job)?.contains("outcome: blocked"));
@@ -512,12 +513,14 @@ fn a_blocked_draft_waits_and_uses_the_base_commit_on_dismissal() -> Result<()> {
     let jobs = Jobs::new(&room);
     jobs.dismiss(&format!("id {id}"))?;
     assert!(!draft.exists());
-    let note = Note::parse(&fs::read_to_string(filed)?);
+    let note = Note::parse(&fs::read_to_string(&filed)?);
+    assert_eq!(note.summary(), Some("Not landed: Keep alpha in its function"));
+    assert!(note.list("tags").contains(&"not-landed"));
     assert_eq!(note.checked(), Some(project.head.as_str()));
     assert!(
         project
             .job_session(&job)?
-            .contains("Notes: [[knowledge/keep-alpha-in-its-function]]")
+            .contains("Notes: [[knowledge/not-landed-keep-alpha-in-its]]")
     );
     // Dismissing records the job again when the local zone differs from the UTC the call ran
     // in, so the history has three or four commits; the filed notes are always the newest.
