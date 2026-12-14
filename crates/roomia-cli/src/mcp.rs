@@ -77,6 +77,8 @@ struct Connection {
     initialized: AtomicBool,
     closed: AtomicBool,
     waits: Mutex<HashMap<String, bool>>,
+    /// Names this leader session in `card-reads.json`.
+    session: String,
 }
 
 impl Connection {
@@ -173,6 +175,11 @@ pub fn serve(
         claude_channel: claude_channel
             && !called_agent
             && StatuslineConfig::load(home.as_deref(), room.path()).on_finish_channel,
+        session: format!(
+            "{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ),
         ..Connection::default()
     };
     let writer = Mutex::new(Ok(output));
@@ -370,7 +377,16 @@ fn dispatch(
                         connection.brief(room).unwrap_or_default().into(),
                     );
                 }
-                None
+                // The leader card is a soft notice here, never a refusal.
+                (!connection.called_agent)
+                    .then(|| {
+                        roomia_core::card_reads::leader_notice(
+                            room.path(),
+                            &connection.session,
+                            Utc::now(),
+                        )
+                    })
+                    .flatten()
             } else {
                 connection.reminder(room)
             };
@@ -431,7 +447,11 @@ fn instructions(room: &Room, connection: &Connection) -> String {
         text.push_str(ON_FINISH);
     }
     if !connection.called_agent {
-        for card in manual::startup_cards(room) {
+        let cards = manual::startup_cards(room);
+        // The startup cards count as a read of each agent at session start (issue 142).
+        let read = cards.iter().filter_map(|card| card_name(card));
+        let _ = roomia_core::card_reads::record(room.path(), &connection.session, read, Utc::now());
+        for card in cards {
             text.push_str(&card);
         }
     }
@@ -441,6 +461,15 @@ fn instructions(room: &Room, connection: &Connection) -> String {
         text.push_str(&briefing);
     }
     text
+}
+
+/// The agent a startup card section is about (`leader` for the leader card).
+fn card_name(card: &str) -> Option<&str> {
+    if card.contains("<roomia-leader-card>") {
+        return Some("leader");
+    }
+    let rest = card.split_once("<roomia-agent-card name=\"")?.1;
+    Some(rest.split_once('"')?.0)
 }
 
 pub(crate) fn startup_sections(room: &Room) -> Vec<String> {
@@ -1187,6 +1216,7 @@ fn call_tool(
                     plan: Some(plan),
                     paths,
                     dry_run,
+                    leader_session: (!connection.called_agent).then(|| connection.session.clone()),
                 },
             );
             let result = result.map(|mut result| {
@@ -1528,10 +1558,21 @@ fn call_tool(
             room,
             string("agent")?,
         )?)?),
-        "agent_manual" => manual::read(
-            room,
-            args.get("agent").map(|_| string("agent")).transpose()?,
-        ),
+        "agent_manual" => {
+            let agent = args.get("agent").map(|_| string("agent")).transpose()?;
+            let card = manual::read(room, agent)?;
+            if let Some(agent) = agent
+                && !connection.called_agent
+            {
+                let _ = roomia_core::card_reads::record(
+                    room.path(),
+                    &connection.session,
+                    [agent],
+                    Utc::now(),
+                );
+            }
+            Ok(card)
+        }
         "quota" => {
             let settings = Settings::load(room.path())?;
             let name = args.get("agent").map(|_| string("agent")).transpose()?;

@@ -86,6 +86,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # [leader]
 # require_model_reason = true  # require a reason to use a model other than the routing default
 # max_unread = 0  # finished unread jobs allowed before another call
+# card_read_minutes = 30  # refuse a call to an agent whose card the leader last read longer ago; 0 turns it off
 # [accounts]
 # failover = false
 # [lessons]
