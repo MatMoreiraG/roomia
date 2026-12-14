@@ -1009,6 +1009,13 @@ impl Sizes {
             .max(self.free_chair_height() + self.chair_line_height() + self.progress)
             + self.chair_line_height()
     }
+
+    pub fn chair_tiles_height(&self, tile_count: usize, row_height: f32) -> f32 {
+        // The card width is resolved during layout. Reserve one row per tile,
+        // up to four rows, and let the body scroll for larger rooms.
+        let rows = tile_count.clamp(1, 4);
+        rows as f32 * row_height + (rows - 1) as f32 * self.icon_gap
+    }
 }
 
 impl Default for Radii {
@@ -1733,6 +1740,23 @@ impl Loaded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chair_tiles_height_reserves_wrapped_rows_and_gaps_up_to_four() {
+        let sizes = Sizes::default();
+        let free = sizes.free_chair_height();
+        let busy = sizes.busy_chair_height();
+
+        assert_eq!(sizes.chair_tiles_height(0, free), free);
+        assert_eq!(sizes.chair_tiles_height(1, free), free);
+        assert_eq!(
+            sizes.chair_tiles_height(2, free),
+            2.0 * free + sizes.icon_gap
+        );
+        let four_rows = 4.0 * busy + 3.0 * sizes.icon_gap;
+        assert_eq!(sizes.chair_tiles_height(4, busy), four_rows);
+        assert_eq!(sizes.chair_tiles_height(5, busy), four_rows);
+    }
 
     #[test]
     fn the_vault_card_and_the_chairs_strip_share_one_bottom_edge() {
