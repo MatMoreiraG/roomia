@@ -906,7 +906,10 @@ impl Vault {
     /// `checked` commit or has no diff; one chunk keeps the old single-call path.
     pub fn refresh_chunks(&self, item: &BatchItem) -> Result<Vec<String>> {
         if !item.refresh
-            || !matches!(item.kind, Kind::File | Kind::Setting | Kind::Screen | Kind::Program)
+            || !matches!(
+                item.kind,
+                Kind::File | Kind::Setting | Kind::Screen | Kind::Program
+            )
         {
             return Ok(Vec::new());
         }
@@ -2518,7 +2521,10 @@ impl Vault {
         inventory: &Inventory,
         call: &mut dyn FnMut(&str) -> Result<GardenReply>,
     ) -> Result<Ingested> {
-        let item = batch.items.first().context("a refresh batch asks for no note")?;
+        let item = batch
+            .items
+            .first()
+            .context("a refresh batch asks for no note")?;
         let chunks = self.refresh_chunks(item)?;
         if chunks.is_empty() {
             return Ok(Ingested::default());

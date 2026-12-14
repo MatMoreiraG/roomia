@@ -1348,7 +1348,9 @@ fn a_diff_over_the_cap_is_cut_into_chunks_that_cover_it() {
     let chunks = diff_chunks(&diff);
     assert!(chunks.len() > 1, "{chunks:?}");
     assert!(
-        chunks.iter().all(|chunk| chunk.lines().count() <= DIFF_LINES),
+        chunks
+            .iter()
+            .all(|chunk| chunk.lines().count() <= DIFF_LINES),
         "{chunks:?}"
     );
     assert_eq!(chunks.join("\n"), diff.trim_end_matches('\n'));
@@ -1368,7 +1370,9 @@ fn refresh_fixture(lines: usize) -> Result<Fixture> {
     );
     fixture.put("files/merge_queue.rs.md", &note);
     fixture.vault.commit(CODE_WRITER, "Note")?;
-    let source: String = (0..lines).map(|n| format!("pub fn f{n}() {{}}\n")).collect();
+    let source: String = (0..lines)
+        .map(|n| format!("pub fn f{n}() {{}}\n"))
+        .collect();
     fs::write(fixture.workspace.join("src/merge_queue.rs"), source)?;
     fixture.commit_workspace("Source change");
     Ok(fixture)
