@@ -678,10 +678,12 @@ enum VaultAction {
     /// Check the vault's notes for broken links, orphans and duplicates. Read-only;
     /// `--strict` exits non-zero when any check fails.
     Lint {
-        /// Exit non-zero when checks 1-5 find something or the link graph has
-        /// more than one component.
+        /// Exit non-zero when any check fails.
         #[arg(long)]
         strict: bool,
+        /// Print the lint report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Write `vault-inventory.json` in the room: files, modules, commands, MCP tools, settings,
     /// screens and programs of the workspace.
@@ -2425,8 +2427,8 @@ fn run(
                         std::process::exit(1);
                     }
                 }
-                VaultAction::Lint { strict } => {
-                    let (text, failed) = vault::lint(&room)?;
+                VaultAction::Lint { strict, json } => {
+                    let (text, failed) = vault::lint(&room, json)?;
                     print!("{text}");
                     if strict && failed {
                         std::process::exit(1);

@@ -985,16 +985,25 @@ pub fn coverage(room: &Room, only: Option<&str>) -> Result<(String, bool)> {
 }
 
 /// The lines `roomia vault lint` prints, and whether `--strict` should exit non-zero.
-pub fn lint(room: &Room) -> Result<(String, bool)> {
+pub fn lint(room: &Room, json: bool) -> Result<(String, bool)> {
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
         return Ok((
-            "This room has no vault yet; `roomia vault init` creates it.\n".to_owned(),
+            if json {
+                "null\n".to_owned()
+            } else {
+                "This room has no vault yet; `roomia vault init` creates it.\n".to_owned()
+            },
             false,
         ));
     }
     let report = vault.lint()?;
-    Ok((format_lint(&report), report.failed()))
+    let output = if json {
+        format!("{}\n", serde_json::to_string_pretty(&report)?)
+    } else {
+        format_lint(&report)
+    };
+    Ok((output, report.failed()))
 }
 
 /// Counts first, then each non-empty list capped at 20 entries.
@@ -1035,6 +1044,20 @@ fn format_lint(report: &LintReport) -> String {
             .collect::<Vec<_>>(),
     );
     section(&mut out, "Missing summaries", &report.missing_summary);
+    section(
+        &mut out,
+        "Missing properties",
+        &report
+            .missing_properties
+            .iter()
+            .map(|(note, property)| format!("{note}: {property}"))
+            .collect::<Vec<_>>(),
+    );
+    section(
+        &mut out,
+        "Empty parent_session",
+        &report.empty_parent_session,
+    );
     section(
         &mut out,
         "Smaller components",
