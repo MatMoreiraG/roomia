@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#1f2335">
   <title data-copy="ui.title">roomia | Put your coding agents in one room.</title>
   <meta name="description" content="Claude, Codex, Copilot, OpenCode and a model on your own machine share one project. One of them leads, and the others take the jobs.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -18,6 +19,7 @@
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
   <meta property="og:image:alt" content="The roomia logo and wordmark on a dark background">
+  <meta name="twitter:card" content="summary_large_image">
 </head>
 <body>
   <a class="skip-link" href="#top" data-copy="ui.skip">Skip to content</a>
@@ -46,8 +48,19 @@
 
     <section class="showcase wrap" aria-label="The roomia app">
       <figure class="shot hero-shot" data-shot="overview">
-        <img src="assets/app-overview.webp" width="2000" height="1250" alt="The roomia app: leader conversation, chairs and rooms in one window">
+        <img src="assets/app-overview.webp" width="2000" height="1250" alt="The roomia app: leader conversation, chairs and rooms in one window" fetchpriority="high">
       </figure>
+    </section>
+
+    <section id="how" class="how wrap" aria-labelledby="how-title">
+      <h2 id="how-title" data-copy="how.headline">How a job runs</h2>
+      <ol class="steps">
+        <li><strong data-copy="how.1.title">You ask the leader</strong> <span data-copy="how.1.text">Talk to it the way you already talk to your coding CLI. The leader is your own Claude, Codex, OpenCode, Copilot or Antigravity session with roomia attached.</span></li>
+        <li><strong data-copy="how.2.title">It splits the work</strong> <span data-copy="how.2.text">A goal with several parts becomes a plan: tasks with separate file paths, so they can run at the same time.</span></li>
+        <li><strong data-copy="how.3.title">Each job takes a chair</strong> <span data-copy="how.3.text">A room has four chairs by default. Each job runs in the background in its own Git worktree, on the account the leader picked or roomia routed.</span></li>
+        <li><strong data-copy="how.4.title">Tests before it lands</strong> <span data-copy="how.4.text">roomia commits the job's diff, and the merge queue runs your tests. Your branch moves only when they pass.</span></li>
+        <li><strong data-copy="how.5.title">The leader reports back</strong> <span data-copy="how.5.text">It reads each result and tells you what happened, including what it did not trust.</span></li>
+      </ol>
     </section>
 
     <section id="leader" class="feature leader wrap" aria-labelledby="leader-title">
@@ -102,6 +115,27 @@
       </div>
     </section>
 
+    <section id="safety" class="feature safety wrap" aria-labelledby="safety-title">
+      <div class="safety-layout">
+        <div>
+          <h2 id="safety-title" data-copy="safety.headline">What a called agent may touch</h2>
+          <p class="lead" data-copy="safety.line">The leader keeps the permissions of the CLI you run it in, because you watch it live. Every agent it calls gets one of three roles.</p>
+        </div>
+        <ul class="roles">
+          <li><code data-copy="safety.roles.1.name">intern</code> <span data-copy="safety.roles.1.text">Reads the workspace and writes its own report. No edits, no shell.</span></li>
+          <li><code data-copy="safety.roles.2.name">junior</code> <span data-copy="safety.roles.2.text">Edits files in its own disposable copy of the repository. No shell, so the merge queue runs the tests.</span></li>
+          <li><code data-copy="safety.roles.3.name">senior</code> <span data-copy="safety.roles.3.text">A junior with a shell. Builds and tests inside its copy.</span></li>
+          <li class="roles-rule" data-copy="safety.rule">No called role commits, pushes or lands anything.</li>
+        </ul>
+      </div>
+      <div class="guards">
+        <p class="point"><strong data-copy="safety.guards.1.title">Sandboxed</strong> <span data-copy="safety.guards.1.text">On Linux, called agents run inside bubblewrap, with SSH, GPG, cloud and CLI credential folders hidden.</span></p>
+        <p class="point"><strong data-copy="safety.guards.2.title">Checked</strong> <span data-copy="safety.guards.2.text">Git hooks check the role, and roomia compares refs and protected files before and after each call. A violation fails the job.</span></p>
+        <p class="point"><strong data-copy="safety.guards.3.title">Your logins stay put</strong> <span data-copy="safety.guards.3.text">roomia drives each official CLI with your own login. It never reads their credential files and never calls model APIs.</span></p>
+      </div>
+      <p class="fine-print" data-copy="safety.note">This guards against mistakes and prompt injection from a model. It is not a boundary against a hostile program running as you.</p>
+    </section>
+
     <section id="free-models" class="free-models" aria-labelledby="free-title">
       <div class="wrap">
         <h2 id="free-title" data-copy="free_models.heading">No subscription? No problem.</h2>
@@ -124,8 +158,24 @@
       <div class="prompt-bars" aria-hidden="true"><span></span><span></span><span></span></div>
     </section>
 
+    <section id="agents" class="agents wrap" aria-labelledby="agents-title">
+      <h2 id="agents-title" data-copy="agents.headline">Agents in the room</h2>
+      <p class="lead" data-copy="agents.line">roomia drives each one through its official CLI, with your own login, and reads each account's quota where the CLI reports it.</p>
+      <ul class="agent-grid">
+        <li><span class="agent-name" data-copy="agents.1.name">Claude Code</span><code data-copy="agents.1.cmd">claude -p</code></li>
+        <li><span class="agent-name" data-copy="agents.2.name">Codex</span><code data-copy="agents.2.cmd">codex exec</code></li>
+        <li><span class="agent-name" data-copy="agents.3.name">Antigravity</span><code data-copy="agents.3.cmd">agy, headless</code></li>
+        <li><span class="agent-name" data-copy="agents.4.name">Copilot</span><code data-copy="agents.4.cmd">copilot -p</code></li>
+        <li><span class="agent-name" data-copy="agents.5.name">OpenCode</span><code data-copy="agents.5.cmd">opencode run</code></li>
+        <li><span class="agent-name" data-copy="agents.6.name">Cursor</span><code data-copy="agents.6.cmd">agent -p</code></li>
+        <li><span class="agent-name" data-copy="agents.7.name">Devin</span><code data-copy="agents.7.cmd">devin -p</code></li>
+        <li><span class="agent-name" data-copy="agents.8.name">Local model</span><code data-copy="agents.8.cmd">llama.cpp or LM Studio, through OpenCode</code></li>
+      </ul>
+    </section>
+
     <section id="install" class="close wrap" aria-label="Install roomia">
       <p data-copy="close.line">Linux only for now, and early. Copy the snippet below and give your agents a room.</p>
+      <p class="requires" data-copy="close.requires">Needs Rust 1.89 or newer, git, gcc, make and bubblewrap at /usr/bin/bwrap. Ubuntu 24.04 also needs one system setting, which the installation guide covers.</p>
       <div class="install-snippet"><pre><code data-copy="close.snippet">git clone https://github.com/MatMoreiraG/roomia.git
 cd roomia
 cargo install --path crates/roomia-cli</code></pre></div>
@@ -139,5 +189,20 @@ cargo install --path crates/roomia-cli</code></pre></div>
   </footer>
   <script src="assets/globe-data.js" defer></script>
   <script src="globe.js" defer></script>
+  <script>
+    (function () {
+      var box = document.querySelector(".install-snippet"), code = box && box.querySelector("code");
+      if (!code || !navigator.clipboard) return;
+      var btn = document.createElement("button");
+      btn.type = "button"; btn.className = "copy-btn"; btn.textContent = "Copy";
+      btn.addEventListener("click", function () {
+        navigator.clipboard.writeText(code.textContent).then(function () {
+          btn.textContent = "Copied";
+          setTimeout(function () { btn.textContent = "Copy"; }, 2000);
+        });
+      });
+      box.appendChild(btn);
+    })();
+  </script>
 </body>
 </html>

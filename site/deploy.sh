@@ -23,7 +23,7 @@ cd "$here"
 tar czf - \
   --exclude='app-memory-graph-2.webp' \
   index.html style.css favicon.svg globe.js \
-  changelog.html docs.html faq.html forum.html assets \
+  changelog.html docs.html faq.html forum.html robots.txt sitemap.xml assets \
   | ssh "${ssh_opts[@]}" "$host" "tar xzf - -C '$root'"
 
 echo "published to $host:$root"
