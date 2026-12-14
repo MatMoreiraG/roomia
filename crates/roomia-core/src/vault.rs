@@ -288,7 +288,8 @@ impl Vault {
         }
         let index = vault.root.join("index.md");
         write_new(&index, INDEX_NOTE)?;
-        if fs::read_to_string(&index).ok().as_deref() == Some(OLD_INDEX_NOTE) {
+        let index_replaced = fs::read_to_string(&index).ok().as_deref() == Some(OLD_INDEX_NOTE);
+        if index_replaced {
             fs::write(&index, INDEX_NOTE)?;
         }
         write_new(&vault.root.join(".gitignore"), GITIGNORE)?;
@@ -302,6 +303,8 @@ impl Vault {
         }
         if !has_head {
             vault.commit(CODE_WRITER, "Start the vault")?;
+        } else if index_replaced {
+            vault.commit(CODE_WRITER, "Refresh the index text")?;
         }
         Ok(vault)
     }
