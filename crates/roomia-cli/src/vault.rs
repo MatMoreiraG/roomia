@@ -794,10 +794,7 @@ fn refresh_attempt(
                 };
                 run.tokens = run.tokens.saturating_add(tokens);
                 let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
-                budget.spent = budget
-                    .spent
-                    .saturating_sub(estimate)
-                    .saturating_add(tokens);
+                budget.spent = budget.spent.saturating_sub(estimate).saturating_add(tokens);
                 Ok(garden::GardenReply {
                     text: call.text,
                     account: call.account,
@@ -1090,8 +1087,7 @@ pub fn garden(
                         let Some(batch) = batches.get(index) else {
                             break;
                         };
-                        let report =
-                            garden_batch(room, &vault, &found, batch, &gardeners, &budget);
+                        let report = garden_batch(room, &vault, &found, batch, &gardeners, &budget);
                         if report.is_err()
                             || report.as_ref().is_ok_and(|report| report.halt.is_some())
                         {
@@ -1138,7 +1134,10 @@ pub fn garden(
     }
     // A retry that found the budget spent stops the run before any later batch prints its own
     // "Stopped at" line; name the first batch that never ran, as the sequential loop did.
-    if !stopped && budget_halted && let Some(index) = attempted.iter().position(|ran| !*ran) {
+    if !stopped
+        && budget_halted
+        && let Some(index) = attempted.iter().position(|ran| !*ran)
+    {
         let _ = writeln!(
             out,
             "Stopped at {}: the daily budget is spent; run --apply again tomorrow.",

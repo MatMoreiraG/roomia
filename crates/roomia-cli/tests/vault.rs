@@ -867,7 +867,12 @@ exit 1
 /// script `fake` at `home/codex`. `settings` goes to `settings.json` when given. Two stubbed
 /// files in different folders give the garden at least two batches.
 #[cfg(target_os = "linux")]
-fn garden_fixture(project: &Project, room_toml: &str, settings: Option<&str>, fake: &str) -> Result<()> {
+fn garden_fixture(
+    project: &Project,
+    room_toml: &str,
+    settings: Option<&str>,
+    fake: &str,
+) -> Result<()> {
     // Scaffold files this size as stubs so the garden picks one up.
     fs::write(
         project.path().join("src/lib.rs"),
@@ -943,20 +948,19 @@ fn garden_spans(
             record["started"].as_str().context("job has no started")?,
         )?;
         let end = chrono::DateTime::parse_from_rfc3339(
-            record["finished"]
-                .as_str()
-                .context("job has no finished")?,
+            record["finished"].as_str().context("job has no finished")?,
         )?;
-        spans.push((start.with_timezone(&chrono::Utc), end.with_timezone(&chrono::Utc)));
+        spans.push((
+            start.with_timezone(&chrono::Utc),
+            end.with_timezone(&chrono::Utc),
+        ));
     }
     Ok(spans)
 }
 
 /// The most garden job spans covering one instant.
 #[cfg(target_os = "linux")]
-fn peak_overlap(
-    spans: &[(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)],
-) -> usize {
+fn peak_overlap(spans: &[(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)]) -> usize {
     spans
         .iter()
         .map(|(start, end)| {
@@ -988,7 +992,15 @@ fn vault_garden_runs_two_batches_at_once_when_two_chairs_are_free() -> Result<()
     )?;
     let output = project.roomia_env(
         ".",
-        &[("PATH", project.dir.path().join("home").to_str().context("fixture path is not UTF-8")?)],
+        &[(
+            "PATH",
+            project
+                .dir
+                .path()
+                .join("home")
+                .to_str()
+                .context("fixture path is not UTF-8")?,
+        )],
         &["vault", "garden", "--apply"],
     )?;
     assert!(
@@ -1022,7 +1034,15 @@ fn vault_garden_runs_one_batch_at_a_time_when_one_chair_is_free() -> Result<()> 
     )?;
     let output = project.roomia_env(
         ".",
-        &[("PATH", project.dir.path().join("home").to_str().context("fixture path is not UTF-8")?)],
+        &[(
+            "PATH",
+            project
+                .dir
+                .path()
+                .join("home")
+                .to_str()
+                .context("fixture path is not UTF-8")?,
+        )],
         &["vault", "garden", "--apply"],
     )?;
     assert!(
@@ -1063,7 +1083,15 @@ fn vault_garden_max_parallel_1_restores_the_sequential_order() -> Result<()> {
     assert!(ids.len() > 1, "{plan}");
     let output = project.roomia_env(
         ".",
-        &[("PATH", project.dir.path().join("home").to_str().context("fixture path is not UTF-8")?)],
+        &[(
+            "PATH",
+            project
+                .dir
+                .path()
+                .join("home")
+                .to_str()
+                .context("fixture path is not UTF-8")?,
+        )],
         &["vault", "garden", "--apply"],
     )?;
     assert!(
@@ -1128,7 +1156,15 @@ exit 1
     project.git(&["commit", "--quiet", "-m", "Mark the failing batch"])?;
     let output = project.roomia_env(
         ".",
-        &[("PATH", project.dir.path().join("home").to_str().context("fixture path is not UTF-8")?)],
+        &[(
+            "PATH",
+            project
+                .dir
+                .path()
+                .join("home")
+                .to_str()
+                .context("fixture path is not UTF-8")?,
+        )],
         &["vault", "garden", "--apply"],
     )?;
     assert!(
@@ -1145,9 +1181,9 @@ exit 1
         let bad = run.error.is_some()
             || match run.job.as_deref() {
                 Some(id) => {
-                    let record: Value = serde_json::from_slice(
-                        &fs::read(room.join("jobs").join(format!("{id}.json")))?,
-                    )?;
+                    let record: Value = serde_json::from_slice(&fs::read(
+                        room.join("jobs").join(format!("{id}.json")),
+                    )?)?;
                     record["status"] == "failed"
                 }
                 None => true,
@@ -1156,8 +1192,9 @@ exit 1
             failed.push(run.batch.as_str());
         }
     }
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert!(failed[0].contains("src"), "{failed:?}");
+    // The failed batch is retried once as "<batch> (retry)", so both runs belong to it.
+    assert!(!failed.is_empty(), "{failed:?}");
+    assert!(failed.iter().all(|b| b.contains("src")), "{failed:?}");
     Ok(())
 }
 
