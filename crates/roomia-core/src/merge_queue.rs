@@ -16,8 +16,9 @@
 //!   dead holder got.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
@@ -32,7 +33,8 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::{
-    call_policy::{LandWhenDirty, OnConflict, RoomPolicy},
+    adapter,
+    call_policy::{LandWhenDirty, MergePolicy, OnConflict, RoomPolicy},
     check::PassedCheck,
     jobs::{self, Jobs},
     landed_outside::{self, OutsideLanding},
@@ -107,7 +109,7 @@ pub enum MergeState {
     Parked,
     /// The job was cancelled before landing; nothing landed.
     Cancelled,
-    /// `on_conflict = "same_agent"` or `"resolver"`: not implemented until J10.
+    /// Kept for merge records written before automatic conflict resolution.
     NotImplemented,
     /// Anything else that stopped the merge (Git failure, rewritten room branch, lost worktree).
     #[default]
@@ -180,7 +182,7 @@ pub struct MergeOutcome {
     pub from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
-    /// Conflicting paths only; no conflict markers are written anywhere.
+    /// Paths that stopped the merge.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
     pub tests: Vec<TestSummary>,
@@ -492,13 +494,25 @@ pub(crate) fn snapshot_dir(room: &Room) -> Result<PathBuf> {
 ///
 /// `room` must be the job's own room (not the isolated room of the worktree).
 pub fn process(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> MergeOutcome {
+    process_with(room, jobs, id, pending, &adapter::resolve_merge_conflict)
+}
+
+type ResolveConflict<'a> = dyn Fn(&Room, &str, &MergePolicy, &str) -> Result<()> + 'a;
+
+fn process_with(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    mut pending: PendingMerge,
+    resolve: &ResolveConflict<'_>,
+) -> MergeOutcome {
     let log = MergeLog::new(room, id);
     let cancel = Cancel {
         room: room.path(),
         id,
         own: true,
     };
-    match queue_and_run(room, jobs, id, &pending, &log, &cancel) {
+    match queue_and_run(room, jobs, id, &mut pending, &log, &cancel, resolve) {
         Ok(outcome) => outcome,
         Err(error) => finish(jobs, &log, &pending, &cancel, Err(error), false),
     }
@@ -508,9 +522,10 @@ fn queue_and_run(
     room: &Room,
     jobs: &Jobs,
     id: &str,
-    pending: &PendingMerge,
+    pending: &mut PendingMerge,
     log: &MergeLog,
     cancel: &Cancel<'_>,
+    resolve: &ResolveConflict<'_>,
 ) -> Result<MergeOutcome> {
     ensure!(valid_id(id), "invalid job id {id:?}");
     let queue = Queue::open(room)?;
@@ -526,6 +541,7 @@ fn queue_and_run(
         unverified: None,
         head: pending.head.clone(),
         source: Some(pending.worktree.merge_source()),
+        resolution: None,
         recovered: 0,
     };
     let path = queue.append(room, &entry)?;
@@ -555,11 +571,12 @@ fn queue_and_run(
     log.line("first in the queue");
     let outcome = run_entry(Step {
         room,
-        pending,
+        pending: &mut *pending,
         log,
         cancel,
         path: &path,
         entry,
+        resolve,
     });
     let outcome = finish(jobs, log, pending, cancel, outcome, false);
     // Keep the entry until its outcome has been recorded.
@@ -730,6 +747,27 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         }
     };
 
+    if entry.state == EntryState::Resolving {
+        let mut reason =
+            "the merge runner stopped during conflict resolution; nothing landed".to_owned();
+        let worktree = Worktree::load(&room, &id).ok();
+        if let Some(worktree) = &worktree {
+            if let Some(parent) = &entry.tested_parent
+                && let Err(error) = abort_conflict(&worktree.path, &entry.head, parent)
+            {
+                reason.push_str(&format!("; could not abort the conflict merge: {error:#}"));
+            }
+        }
+        let mut outcome = MergeOutcome::new(MergeState::Conflict, reason);
+        outcome.recovery = worktree.as_ref().map(Worktree::recovery);
+        outcome.head = Some(entry.head.clone());
+        outcome.conflicts = entry.resolution.clone().unwrap_or_default();
+        outcome.log = Some(log.path.clone());
+        outcome.recovered = true;
+        record(outcome);
+        return Ok(());
+    }
+
     // Check the queue candidate itself. An ancestor job head alone could be a manual merge.
     if entry.state == EntryState::Landing
         && let Some(candidate) = entry.candidate.as_ref().and_then(Candidate::commit)
@@ -783,7 +821,7 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         return Ok(());
     }
 
-    let pending = match PendingMerge::load(&room, &id) {
+    let mut pending = match PendingMerge::load(&room, &id) {
         Ok(pending) if entry.recovered < MAX_RECOVERIES => pending,
         Ok(pending) => {
             let mut outcome = MergeOutcome::new(
@@ -834,11 +872,12 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
     };
     let outcome = run_entry(Step {
         room: &room,
-        pending: &pending,
+        pending: &mut pending,
         log: &log,
         cancel: &cancel,
         path,
         entry,
+        resolve: &adapter::resolve_merge_conflict,
     });
     finish(&jobs, &log, &pending, &cancel, outcome, true);
     drop(guard);
@@ -848,11 +887,12 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
 /// One entry being worked on by the turn holder.
 struct Step<'a> {
     room: &'a Room,
-    pending: &'a PendingMerge,
+    pending: &'a mut PendingMerge,
     log: &'a MergeLog,
     cancel: &'a Cancel<'a>,
     path: &'a Path,
     entry: Entry,
+    resolve: &'a ResolveConflict<'a>,
 }
 
 enum Tested {
@@ -869,6 +909,121 @@ enum Tested {
 }
 
 impl Step<'_> {
+    fn resolve_conflict(
+        &mut self,
+        policy: &RoomPolicy,
+        parent: &str,
+        paths: &[String],
+        declared: &[String],
+    ) -> Result<()> {
+        self.entry.resolution = Some(paths.to_vec());
+        self.entry
+            .mark(self.path, EntryState::Resolving, None, Some(parent))?;
+        self.phase("resolving merge conflict");
+        let worktree = &self.pending.worktree;
+        let dir = &worktree.path;
+        let head = &self.pending.head;
+        let resolve = || -> Result<String> {
+            let branch = git_text(dir, &["symbolic-ref", "HEAD"])?;
+            let output = git(dir)
+                .args([
+                    "-c",
+                    "rerere.enabled=false",
+                    "-c",
+                    "user.name=Roomia",
+                    "-c",
+                    "user.email=roomia@localhost",
+                    "merge",
+                    "--no-commit",
+                    "--no-edit",
+                    "--no-autostash",
+                    parent,
+                ])
+                .output()
+                .context("could not start the conflict merge")?;
+            let unmerged = unmerged_paths(dir)?;
+            ensure!(
+                output.status.code() == Some(1)
+                    && git_text(dir, &["rev-parse", "--verify", "MERGE_HEAD"])? == parent
+                    && !unmerged.is_empty(),
+                "could not prepare the conflict in the job checkout ({})",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            let text_conflicts: BTreeSet<_> = unmerged
+                .into_iter()
+                .filter(|path| has_merge_markers(&dir.join(path)))
+                .collect();
+            let prompt = format!(
+                "Resolve the merge conflict in this job checkout. Conflicting files:\n{}\n\n\
+                 Resolve the conflict markers while keeping both sides' intent. Edit the files \
+                 in place, stage any conflicts without markers explicitly, and leave the merge \
+                 commit to Roomia.",
+                paths
+                    .iter()
+                    .map(|path| format!("- {path:?}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            (self.resolve)(self.room, &self.entry.id, &policy.merge, &prompt)?;
+            ensure!(!self.cancel.requested(), "job cancelled");
+            ensure!(
+                git_text(dir, &["symbolic-ref", "HEAD"])? == branch
+                    && git_text(dir, &["rev-parse", "HEAD"])? == *head
+                    && git_text(dir, &["rev-parse", "--verify", "MERGE_HEAD"])? == parent,
+                "the resolution call changed the Git merge state"
+            );
+            worktree.ensure_no_untracked_files(&[])?;
+            let unstaged = unmerged_paths(dir)?;
+            let unresolved: Vec<_> = unstaged
+                .difference(&text_conflicts)
+                .map(|path| path.display().to_string())
+                .collect();
+            ensure!(
+                unresolved.is_empty(),
+                "stage resolutions for conflicts without markers: {}",
+                unresolved.join(", ")
+            );
+            git_text(dir, &["add", "-u", "--", "."])?;
+            ensure_no_conflict_markers(dir)?;
+            let tree = git_text(dir, &["write-tree"])?;
+            let resolved = git_text(
+                dir,
+                &[
+                    "-c",
+                    "user.name=Roomia",
+                    "-c",
+                    "user.email=roomia@localhost",
+                    "commit-tree",
+                    &tree,
+                    "--no-gpg-sign",
+                    "-p",
+                    parent,
+                    "-p",
+                    head,
+                    "-m",
+                    &workspace::merge_subject(&self.entry.id),
+                ],
+            )?;
+            git_text(dir, &["merge", "--quit"])?;
+            git_text(dir, &["update-ref", "HEAD", &resolved, head])?;
+            worktree.seal(&self.entry.id, declared)
+        };
+        let resolved = match resolve() {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                abort_conflict(dir, head, parent)
+                    .with_context(|| format!("{error:#}; could not abort the conflict merge"))?;
+                return Err(error);
+            }
+        };
+        self.log
+            .line(format!("conflict resolution produced {resolved}"));
+        self.pending.head = resolved.clone();
+        self.pending.checked = None;
+        self.entry.head = resolved;
+        self.entry.mark(self.path, EntryState::Queued, None, None)
+    }
+
     fn outside(&self, previous: &Value) -> Option<OutsideLanding> {
         let source = self.pending.worktree.merge_source();
         landed_outside::detect(
@@ -878,19 +1033,6 @@ impl Step<'_> {
             Some(&source),
             Some(previous),
         )
-    }
-
-    /// Writes the entry's state before the step it names.
-    fn mark(
-        &mut self,
-        state: EntryState,
-        candidate: Option<&Candidate>,
-        parent: Option<&str>,
-    ) -> Result<()> {
-        self.entry.state = state;
-        self.entry.candidate = candidate.cloned();
-        self.entry.tested_parent = parent.map(str::to_owned);
-        write_entry(self.path, &self.entry)
     }
 
     fn phase(&self, phase: &str) {
@@ -1092,6 +1234,7 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                 "cancelled before the merge was tested; nothing landed",
             ));
         }
+        let worktree = &step.pending.worktree;
         let parent = project_head(step.room)?;
         let candidate = worktree.candidate(&parent)?;
         let mut deliverables = if candidate == Candidate::UpToDate {
@@ -1107,35 +1250,47 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         }
         step.log
             .line(format!("candidate on {parent}: {}", describe(&candidate)));
-        if let Candidate::Conflict(paths) = &candidate {
-            let mut outcome = match policy.merge.on_conflict {
-                OnConflict::AskLeader => MergeOutcome::new(
-                    MergeState::Conflict,
-                    format!(
-                        "the job does not merge cleanly with the room branch (CONFLICT in {}); \
-                         nothing landed and no conflict markers were written",
-                        paths.join(", ")
-                    ),
+        if let Candidate::Conflict(conflicts) = &candidate {
+            let reason = match policy.merge.on_conflict {
+                OnConflict::AskLeader => format!(
+                    "the job does not merge cleanly with the room branch (CONFLICT in {}); \
+                     nothing landed and no conflict markers were written",
+                    conflicts.join(", ")
                 ),
-                OnConflict::SameAgent | OnConflict::Resolver => MergeOutcome::new(
-                    MergeState::NotImplemented,
-                    format!(
-                        "on_conflict = \"{}\" is not implemented yet (issue 72, J10); the \
-                         conflict in {} is left for the leader",
-                        match policy.merge.on_conflict {
-                            OnConflict::SameAgent => "same_agent",
-                            _ => "resolver",
-                        },
-                        paths.join(", ")
-                    ),
+                _ if step.entry.resolution.is_some() => format!(
+                    "a conflict remains after one resolution round (CONFLICT in {}); nothing landed",
+                    conflicts.join(", ")
                 ),
+                OnConflict::SameAgent | OnConflict::Resolver => {
+                    match step.resolve_conflict(&policy, &parent, conflicts, &paths) {
+                        Ok(()) => continue,
+                        Err(error) => format!(
+                            "could not resolve the merge conflict in {}: {error:#}; nothing landed",
+                            conflicts.join(", ")
+                        ),
+                    }
+                }
             };
-            outcome.conflicts = paths.clone();
+            let mut outcome =
+                if policy.merge.on_conflict != OnConflict::AskLeader && step.cancel.requested() {
+                    MergeOutcome::new(
+                        MergeState::Cancelled,
+                        "cancelled during conflict resolution; nothing landed",
+                    )
+                } else {
+                    MergeOutcome::new(MergeState::Conflict, reason)
+                };
+            outcome.conflicts = conflicts.clone();
             outcome.retests = retests;
             return Ok(outcome);
         }
 
-        step.mark(EntryState::Testing, Some(&candidate), Some(&parent))?;
+        step.entry.mark(
+            step.path,
+            EntryState::Testing,
+            Some(&candidate),
+            Some(&parent),
+        )?;
         let tested = match (&candidate, &step.pending.checked) {
             (Candidate::FastForward(sha), Some(checked)) if *sha == step.pending.head => {
                 if checked.run.commands.is_empty()
@@ -1170,7 +1325,21 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                     }
                     Tested::Nothing
                 }
-                Some(sha) => step.test(&policy, sha)?,
+                Some(sha) => match step.test(&policy, sha) {
+                    Ok(tested) => tested,
+                    Err(error) => {
+                        let Some(paths) = &step.entry.resolution else {
+                            return Err(error);
+                        };
+                        let mut outcome = MergeOutcome::new(
+                            MergeState::Conflict,
+                            format!("the merge gate failed after conflict resolution: {error:#}"),
+                        );
+                        outcome.conflicts = paths.clone();
+                        outcome.retests = retests;
+                        return Ok(outcome);
+                    }
+                },
             },
         };
         let commit = candidate.commit().map(str::to_owned);
@@ -1217,7 +1386,18 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             } else {
                 "a test command failed on the candidate; nothing landed".into()
             };
-            let mut outcome = step.tested(MergeState::TestsFailed, reason, &tested, &policy);
+            let mut outcome = if let Some(paths) = &step.entry.resolution {
+                let mut outcome = step.tested(
+                    MergeState::Conflict,
+                    format!("the merge gate failed after conflict resolution: {reason}"),
+                    &tested,
+                    &policy,
+                );
+                outcome.conflicts = paths.clone();
+                outcome
+            } else {
+                step.tested(MergeState::TestsFailed, reason, &tested, &policy)
+            };
             outcome.tested = commit;
             outcome.retests = retests;
             return Ok(outcome);
@@ -1245,7 +1425,12 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             Tested::Unverified(reason) => Some(reason.clone()),
             _ => None,
         };
-        step.mark(EntryState::Landing, Some(&candidate), Some(&parent))?;
+        step.entry.mark(
+            step.path,
+            EntryState::Landing,
+            Some(&candidate),
+            Some(&parent),
+        )?;
         let parked = |reason: String| {
             let mut outcome = step.tested(MergeState::Parked, reason, &tested, &policy);
             outcome.tested = commit.clone();
@@ -1542,6 +1727,7 @@ impl MergeLog {
 #[serde(rename_all = "snake_case")]
 enum EntryState {
     Queued,
+    Resolving,
     Testing,
     Landing,
 }
@@ -1550,6 +1736,7 @@ impl EntryState {
     fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Resolving => "resolving",
             Self::Testing => "testing",
             Self::Landing => "landing",
         }
@@ -1624,12 +1811,29 @@ struct Entry {
     head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<MergeSource>,
+    /// The paths that triggered this entry's one resolution call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution: Option<Vec<String>>,
     /// How often another process took this entry over after its holder died.
     #[serde(default)]
     recovered: u32,
 }
 
 impl Entry {
+    /// Writes the entry's state before the step it names.
+    fn mark(
+        &mut self,
+        path: &Path,
+        state: EntryState,
+        candidate: Option<&Candidate>,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        self.state = state;
+        self.candidate = candidate.cloned();
+        self.tested_parent = parent.map(str::to_owned);
+        write_entry(path, self)
+    }
+
     fn holder_alive(&self, room: &Path) -> bool {
         valid_id(&self.id) && jobs::runner_alive(&room.join("jobs"), &self.id, self.pid, self.birth)
     }
@@ -1908,6 +2112,72 @@ fn on_branch(room: &Room, head: &str) -> Result<bool> {
     }
 }
 
+fn abort_conflict(path: &Path, head: &str, parent: &str) -> Result<()> {
+    if git_text(path, &["rev-parse", "--verify", "MERGE_HEAD"])
+        .as_deref()
+        .ok()
+        == Some(parent)
+        && git_text(path, &["rev-parse", "HEAD"]).as_deref().ok() == Some(head)
+    {
+        git_text(path, &["merge", "--abort"])?;
+    }
+    Ok(())
+}
+
+fn unmerged_paths(path: &Path) -> Result<BTreeSet<PathBuf>> {
+    let output = git(path).args(["ls-files", "-u", "-z"]).output()?;
+    ensure!(output.status.success(), "could not read the unmerged index");
+    Ok(output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter_map(|entry| entry.splitn(2, |&byte| byte == b'\t').nth(1))
+        .map(|path| roomia_platform::fs::path_from_bytes(path).into_owned())
+        .collect())
+}
+
+fn has_merge_markers(path: &Path) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let Ok(file) = platform::os::fs::open_nofollow(path, OpenOptions::new().read(true)) else {
+        return false;
+    };
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| {
+            line.strip_suffix(" HEAD")
+                .is_some_and(|prefix| !prefix.is_empty() && prefix.bytes().all(|byte| byte == b'<'))
+        })
+}
+
+fn ensure_no_conflict_markers(path: &Path) -> Result<()> {
+    let output = git(path)
+        .env("LC_ALL", "C")
+        .args(["diff", "--cached", "--check", "--"])
+        .output()
+        .context("could not check the resolution for conflict markers")?;
+    let markers: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.ends_with(": leftover conflict marker"))
+        .map(str::to_owned)
+        .collect();
+    ensure!(
+        markers.is_empty(),
+        "conflict markers remain in the proposed resolution: {}",
+        markers.join(", ")
+    );
+    ensure!(
+        output
+            .status
+            .code()
+            .is_some_and(|code| matches!(code, 0 | 2)),
+        "could not check the resolution for conflict markers: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
 fn git_text(path: &Path, args: &[&str]) -> Result<String> {
     let output = git(path).args(args).output().context("could not run git")?;
     ensure!(
@@ -1919,7 +2189,7 @@ fn git_text(path: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
 }
 
-/// Read-only Git in the room checkout, with hooks, fsmonitor and inherited Git variables off.
+/// Git with hooks, fsmonitor and inherited Git variables off.
 fn git(path: &Path) -> Command {
     #[cfg(test)]
     let mut cmd = crate::test_git(path);
@@ -2047,6 +2317,7 @@ mod tests {
                 unverified: None,
                 head: head.into(),
                 source: None,
+                resolution: None,
                 recovered,
             }
         }
@@ -2396,7 +2667,6 @@ mod tests {
         let fx = Fixture::new()?;
         let a = fx.pending("a", "seed", "from a\n")?;
         let b = fx.pending("b", "seed", "from b\n")?;
-        let c = fx.pending("c", "seed", "from c\n")?;
         let a_head = a.head.clone();
 
         let first = fx.process("a", a);
@@ -2411,19 +2681,188 @@ mod tests {
         assert!(!fx.project.join(".git/MERGE_HEAD").exists());
         assert!(Worktree::load(&fx.room, "b").is_ok());
 
-        fx.config("[merge]\non_conflict = \"same_agent\"\n")?;
-        let third = fx.process("c", c);
-        assert_eq!(third.state, MergeState::NotImplemented, "{third:?}");
+        assert!(fx.queue()?.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum FakeResolution {
+        Edit,
+        Fail,
+        LeaveMarkers,
+    }
+
+    fn conflict_resolution(
+        merge_config: &str,
+        resolver: &str,
+        action: FakeResolution,
+        test_command: &str,
+    ) -> Result<(Fixture, MergeOutcome, String, String)> {
+        let fx = Fixture::new()?;
+        fx.config(&format!(
+            "[room]\nchairs = 1\n[merge]\nsandbox_tests = false\nretry_failed_test = false\n\
+             {merge_config}\n[tests]\ncommand = '{test_command}'\n"
+        ))?;
+        let calls = std::cell::Cell::new(0);
+        let jobs = Jobs::new(&fx.room);
+        let (id, outcome, parent) = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit seed",
+            |id| {
+                jobs.record_session(id, "original-session")?;
+                let pending = fx.pending(id, "seed", "job change\n")?;
+                let parent = commit(&fx.project, "seed", "leader change\n")?;
+                jobs.enter_merge(id)?;
+                let resolve = |room: &Room, job: &str, policy: &MergePolicy, prompt: &str| {
+                    adapter::resolve_merge_conflict_with(
+                        room,
+                        job,
+                        policy,
+                        prompt,
+                        |instance, mut config, prompt| {
+                            assert_eq!(instance.name(), resolver);
+                            config.home = fx.dir.clone();
+                            adapter::call(
+                                instance.adapter().name(),
+                                room,
+                                &config,
+                                prompt,
+                                |run_room, _, _, session, prompt| {
+                                    calls.set(calls.get() + 1);
+                                    let child = jobs::current_id().expect("resolution chair job");
+                                    assert_ne!(child, id);
+                                    assert!(jobs::owns_chair(room.path(), &child, resolver));
+                                    assert!(!jobs::owns_chair(room.path(), id, "codex"));
+                                    assert_eq!(
+                                        session.resume.as_deref(),
+                                        (resolver == "codex").then_some("original-session")
+                                    );
+                                    assert!(prompt.contains("\"seed\""));
+                                    assert!(prompt.contains("both sides' intent"));
+                                    let seed = run_room.workspace().join("seed");
+                                    let markers = fs::read_to_string(&seed)?;
+                                    assert!(markers.contains("<<<<<<<"));
+                                    assert!(markers.contains("job change"));
+                                    assert!(markers.contains("leader change"));
+                                    match action {
+                                        FakeResolution::Edit => fs::write(seed, "both changes\n")?,
+                                        FakeResolution::Fail => bail!("fake resolver failed"),
+                                        FakeResolution::LeaveMarkers => {}
+                                    }
+                                    adapter::turn(
+                                        Some(
+                                            session.resume.as_deref().unwrap_or("resolver-session"),
+                                        ),
+                                        Some("resolution reply"),
+                                        adapter::Usage::default(),
+                                    )
+                                },
+                            )
+                        },
+                    )
+                };
+                let outcome = process_with(&fx.room, &jobs, id, pending, &resolve);
+                assert_eq!(jobs::current_id().as_deref(), Some(id));
+                jobs.finish_merge(id, outcome.state.landed(), outcome.reason.clone())?;
+                let job = jobs.status(Some(&format!("id {id}")))?;
+                assert_eq!(job["merge"], outcome.to_value());
+                Ok((id.to_owned(), outcome, parent))
+            },
+            |_| json!({"text": "original reply"}),
+        )?;
+        assert_eq!(calls.get(), 1);
+        assert!(fx.queue()?.entries()?.is_empty());
+        Ok((fx, outcome, id, parent))
+    }
+
+    #[test]
+    fn same_agent_resumes_the_original_session_and_tests_the_resolution() -> Result<()> {
+        let (fx, outcome, _, parent) = conflict_resolution(
+            "on_conflict = 'same_agent'",
+            "codex",
+            FakeResolution::Edit,
+            r#"grep -qx "both changes" seed"#,
+        )?;
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(outcome.tests[0].state, "passed");
+        assert_eq!(
+            fs::read_to_string(fx.project.join("seed"))?,
+            "both changes\n"
+        );
+        assert_eq!(git(&fx.project, &["rev-parse", "HEAD^1"])?, parent);
+        assert_eq!(outcome.head, outcome.to);
+        Ok(())
+    }
+
+    #[test]
+    fn resolver_agent_gets_a_fresh_session_in_the_conflicted_checkout() -> Result<()> {
+        let (fx, outcome, _, _) = conflict_resolution(
+            "on_conflict = 'resolver'\nresolver_agent = 'cursor'",
+            "cursor",
+            FakeResolution::Edit,
+            r#"grep -qx "both changes" seed"#,
+        )?;
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(outcome.tests[0].state, "passed");
+        assert_eq!(
+            fs::read_to_string(fx.project.join("seed"))?,
+            "both changes\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_or_unresolved_calls_park_the_original_job() -> Result<()> {
+        for (action, reason) in [
+            (FakeResolution::Fail, "fake resolver failed"),
+            (FakeResolution::LeaveMarkers, "conflict markers remain"),
+        ] {
+            let (fx, outcome, id, parent) = conflict_resolution(
+                "on_conflict = 'resolver'\nresolver_agent = 'cursor'",
+                "cursor",
+                action,
+                "true",
+            )?;
+            assert_eq!(outcome.state, MergeState::Conflict, "{outcome:?}");
+            assert_eq!(outcome.conflicts, ["seed"]);
+            assert!(
+                outcome.reason.as_deref().unwrap().contains(reason),
+                "{outcome:?}"
+            );
+            assert!(outcome.tests.is_empty());
+            assert_eq!(fx.head()?, parent);
+            let kept = Worktree::load(&fx.room, &id)?;
+            assert_eq!(fs::read_to_string(kept.path.join("seed"))?, "job change\n");
+            assert!(git(&kept.path, &["rev-parse", "--verify", "MERGE_HEAD"]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_gate_parks_the_resolved_checkout() -> Result<()> {
+        let (fx, outcome, id, parent) = conflict_resolution(
+            "on_conflict = 'resolver'\nresolver_agent = 'cursor'",
+            "cursor",
+            FakeResolution::Edit,
+            "false",
+        )?;
+        assert_eq!(outcome.state, MergeState::Conflict, "{outcome:?}");
         assert!(
-            third
+            outcome
                 .reason
                 .as_deref()
                 .unwrap()
-                .contains("not implemented yet")
+                .contains("merge gate failed")
         );
-        assert_eq!(third.conflicts, ["seed"]);
-        assert_eq!(fx.head()?, a_head);
-        assert!(fx.queue()?.entries()?.is_empty());
+        assert_eq!(outcome.tests[0].state, "failed");
+        assert_eq!(outcome.conflicts, ["seed"]);
+        assert_eq!(fx.head()?, parent);
+        let kept = Worktree::load(&fx.room, &id)?;
+        assert_eq!(
+            fs::read_to_string(kept.path.join("seed"))?,
+            "both changes\n"
+        );
         Ok(())
     }
 

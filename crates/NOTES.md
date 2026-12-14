@@ -464,6 +464,8 @@ meets uncommitted edits to the same paths ends `blocked`, and its checkout stays
 (`roomia worktrees`, `roomia merge retry ID`). Deliverables-only and read-only roles never get a
 checkout.
 
+`[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains.
+
 Set `worktrees = false` under `[workspace]` in `room.toml` to turn this off for a room; writing
 jobs then share the workspace under the locks below, as before. MCP `call_agent {worktree}` and
 `roomia call --worktree[=false]` override the room for one call. When a worktree cannot be used

@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::BTreeSet,
     env,
     ffi::OsStr,
@@ -21,9 +22,10 @@ use serde_json::{Value, json};
 use crate::{
     activity,
     call_policy::{
-        Continue, DEFAULT_HARD_TIMEOUT, DEFAULT_TIMEOUT, Notes, OnMaxContext, PromptOptions,
-        ReportForm, RoomPolicy, SessionOptions,
+        Continue, DEFAULT_HARD_TIMEOUT, DEFAULT_TIMEOUT, MergePolicy, Notes, OnConflict,
+        OnMaxContext, PromptOptions, ReportForm, RoomPolicy, SessionOptions,
     },
+    instances::Instance,
     jobs::{self, Jobs},
     merge_queue::{self, MergeOutcome, PendingMerge},
     platform::{self, HomeMounts, SandboxHome, SandboxPolicy},
@@ -825,6 +827,118 @@ pub(crate) fn call(
     Ok(turn)
 }
 
+thread_local! {
+    static CONFLICT_CHECKOUT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn resolve_merge_conflict(
+    room: &Room,
+    job: &str,
+    policy: &MergePolicy,
+    prompt: &str,
+) -> Result<()> {
+    resolve_merge_conflict_with(room, job, policy, prompt, |instance, config, prompt| {
+        instance.adapter().adapter(config).call(room, prompt)
+    })
+}
+
+pub(crate) fn resolve_merge_conflict_with(
+    room: &Room,
+    job: &str,
+    policy: &MergePolicy,
+    prompt: &str,
+    run: impl FnOnce(&Instance, Config, &str) -> Result<Turn>,
+) -> Result<()> {
+    let jobs = Jobs::new(room);
+    let (agent, mut config) = match policy.on_conflict {
+        OnConflict::SameAgent => jobs.conflict_author(job)?,
+        OnConflict::Resolver => (policy.resolver_agent.trim().to_owned(), Config::default()),
+        OnConflict::AskLeader => bail!("no conflict resolution agent requested"),
+    };
+    let settings = Settings::load(room.path())?;
+    let instance = Instance::resolve(room, &settings, &agent)?;
+    let adapter = instance.adapter().name();
+    let room_policy = RoomPolicy::load(room.path())?;
+    (config.timeout, config.hard_timeout, _) = settings.call_limits(instance.name(), &room_policy);
+    config.args = settings.args(instance.name()).to_vec();
+    let defaults = crate::settings::SettingsFile::load_default()
+        .map(|file| file.settings().call_defaults.clone())
+        .unwrap_or_default();
+    config.model = config.model.or_else(|| {
+        settings
+            .default_model(instance.name(), &defaults)
+            .map(str::to_owned)
+    });
+    config.effort = config.effort.or_else(|| {
+        defaults
+            .get(instance.account_name())
+            .and_then(|default| default.effort.as_deref())
+            .and_then(|effort| effort.parse().ok())
+            .or_else(|| settings.effort(instance.name()))
+    });
+    config.sessions.continuation = match policy.on_conflict {
+        OnConflict::SameAgent => Continue::Job(job.to_owned()),
+        _ => Continue::Latest(false),
+    };
+    // This round must use the exact requested session even when it is over the context limit
+    // that would normally make an adapter start fresh with a summary.
+    config.sessions.max_context = 0;
+    instance.configure(&mut config);
+    if instance.dir().is_some() {
+        config.env_remove = crate::accounts::AUTH_VARS
+            .iter()
+            .map(|&key| key.to_owned())
+            .collect();
+        if let Some(login) = instance.login() {
+            let account = crate::accounts::find(login)?
+                .with_context(|| format!("account {login} no longer exists"))?;
+            let variables: &[&str] = match (adapter, account.auth.as_str()) {
+                ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
+                ("claude", "key") => &["ANTHROPIC_API_KEY"],
+                ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+                _ => &[],
+            };
+            if !variables.is_empty() {
+                let path = account.dir.join(".roomia-secret");
+                let mut file = crate::platform::os::fs::open_nofollow(
+                    &path,
+                    fs::OpenOptions::new().read(true),
+                )
+                .with_context(|| format!("account {login} has no saved {}", account.auth))?;
+                let metadata = file.metadata()?;
+                anyhow::ensure!(
+                    metadata.is_file() && crate::platform::os::fs::is_private(&metadata),
+                    "the saved credential for {login} must be a private regular file"
+                );
+                let mut secret = String::new();
+                file.read_to_string(&mut secret)?;
+                config.env.0.extend(
+                    variables
+                        .iter()
+                        .map(|name| ((*name).to_owned(), secret.trim().to_owned())),
+                );
+            }
+        }
+    }
+    config.hidden_account_dirs = crate::accounts::all()
+        .iter()
+        .flat_map(crate::accounts::Account::session_dirs)
+        .collect();
+    CONFLICT_CHECKOUT.with(|checkout| {
+        let previous = checkout.replace(Some(job.to_owned()));
+        let result = jobs.run_sync(
+            adapter,
+            &config,
+            prompt,
+            |_| run(&instance, config.clone(), prompt),
+            |turn| turn.result(adapter, &config),
+        );
+        checkout.replace(previous);
+        result.with_context(|| format!("conflict resolution call to {agent} failed"))?;
+        Ok(())
+    })
+}
+
 /// A call past an ask level starts only after the user approved it in the app; the leader's call
 /// asked before the job existed. Anything else at the ask level (backlog, scheduled or queued
 /// work, a fallback account) has no one waiting to approve it, so it is not started.
@@ -894,6 +1008,11 @@ fn run_call(
             .map(|turn| (turn, None));
     };
     jobs.attempt(&job, adapter, &config)?;
+    let conflict_checkout = CONFLICT_CHECKOUT
+        .with_borrow(Clone::clone)
+        .map(|id| Worktree::load(room, &id))
+        .transpose()?;
+    let resolving = conflict_checkout.is_some();
     let open_lock = |name: String| {
         OpenOptions::new()
             .write(true)
@@ -927,6 +1046,11 @@ fn run_call(
     // Adapters enforce the resolved scope. Even deliverables-only roles can write to
     // workspace/deliverables, which other writers can also edit.
     let scope = capabilities.scope();
+    anyhow::ensure!(
+        !resolving || scope == roles::EditScope::Workspace,
+        "the {} role cannot edit files in the conflict checkout",
+        role.name
+    );
     let can_commit = capabilities.can.contains(&roles::Action::Commit);
     let writes_workspace = scope != roles::EditScope::ReadOnly || can_commit;
     let mut fallback_warning = None;
@@ -940,7 +1064,8 @@ fn run_call(
     // Worktrees are on by default. Falling back to the shared checkout (no Git, submodules, a
     // detached HEAD...) is only reported when the call or room.toml asked for a worktree.
     let requested = config.worktree.or(policy.worktrees);
-    if scope != roles::EditScope::Deliverables
+    if !resolving
+        && scope != roles::EditScope::Deliverables
         && writes_workspace
         && requested.unwrap_or(policy.worktrees())
     {
@@ -994,10 +1119,10 @@ fn run_call(
                 work.diff_stat
             ))
         }
-        (None, Continue::Job(parent)) => jobs.unused_saved_work(parent),
+        (None, Continue::Job(parent)) if !resolving => jobs.unused_saved_work(parent),
         _ => None,
     };
-    let workspace = (writes_workspace && worktree.is_none())
+    let workspace = (writes_workspace && worktree.is_none() && !resolving)
         .then(|| {
             let access = settings.role_access(agent, &policy, &role_policy, &role);
             Workspace::lock_for_job(room, access, &jobs, &job)
@@ -1088,8 +1213,18 @@ fn run_call(
     };
     let mut note = (adapter == "opencode" && config.effort.is_some() && config.model.is_none())
         .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
+    if resolving {
+        note = Some("merge conflict resolution".into());
+    }
     let mut session = SessionRun::default();
-    let worktree = worktree.as_ref();
+    if resolving
+        && let Some(session) = &resume
+        && let Some(reason) =
+            crate::check::cannot_resume(adapter, session, capabilities.session_continue)
+    {
+        bail!("{reason}");
+    }
+    let worktree = conflict_checkout.as_ref().or(worktree.as_ref());
     let isolated_room = if let Some(worktree) = worktree {
         role.protection.use_worktree(worktree);
         Some(room.in_worktree(&worktree.path))
@@ -1100,7 +1235,9 @@ fn run_call(
     let run_room = isolated_room.as_ref().unwrap_or(room);
     let project = room.workspace();
     let vault = Vault::at(room.path(), &project);
-    let report = report_form(&config, &policy, &vault);
+    let report = (!resolving)
+        .then(|| report_form(&config, &policy, &vault))
+        .flatten();
     let mut prompt = workspace_prompt(
         run_room,
         prompt,
@@ -1113,7 +1250,7 @@ fn run_call(
             .to_mut()
             .push_str("\n\nThis call is read-only. Return your findings in your reply.");
     }
-    if worktree.is_some() {
+    if worktree.is_some() && !resolving {
         prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared. Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
         if vault.exists() && !config.read_only {
             prompt.to_mut().push_str(&format!(
@@ -1206,14 +1343,16 @@ fn run_call(
         .map(|workspace| workspace.start(room, &job))
         .transpose()?;
     let mut prompt = prompt;
-    if let Some(prepared) = jobs.prepare_vault(
-        &job,
-        &vault,
-        task,
-        worktree.map(Worktree::base),
-        scope != roles::EditScope::ReadOnly,
-        report.is_some(),
-    )? {
+    if !resolving
+        && let Some(prepared) = jobs.prepare_vault(
+            &job,
+            &vault,
+            task,
+            worktree.map(Worktree::base),
+            scope != roles::EditScope::ReadOnly,
+            report.is_some(),
+        )?
+    {
         if !prepared.pointers.block.is_empty() {
             prompt.to_mut().push_str("\n\n");
             prompt.to_mut().push_str(&prepared.pointers.block);
@@ -1500,7 +1639,7 @@ fn run_call(
         room,
         jobs: &jobs,
         job: &job,
-        worktree,
+        worktree: if resolving { None } else { worktree },
         account: config.account_name(adapter),
         tokens: used_tokens,
         seconds,
@@ -1516,6 +1655,9 @@ fn run_call(
         return Err(error);
     }
     jobs::take_log_error()?;
+    if resolving {
+        return result.map(|turn| (turn, None));
+    }
     if let Some(worktree) = worktree {
         let mut turn = result?;
         let paths = jobs.declared_paths(&job);

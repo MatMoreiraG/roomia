@@ -3273,6 +3273,19 @@ impl Jobs {
         })
     }
 
+    pub(crate) fn conflict_author(&self, id: &str) -> Result<(String, Config)> {
+        let job = self.read(id)?;
+        Ok((
+            job.agent,
+            Config {
+                role: job.role,
+                model: job.model,
+                effort: job.effort,
+                ..Config::default()
+            },
+        ))
+    }
+
     pub(crate) fn wait_for_workspace(&self, id: &str, holder: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
@@ -5533,7 +5546,7 @@ pub(crate) fn with_test_output<T>(
 }
 
 fn with_output<T>(id: &str, log: File, cancellable: bool, run: impl FnOnce() -> T) -> T {
-    OUTPUT.set(Some(JobOutput {
+    let previous = OUTPUT.replace(Some(JobOutput {
         id: id.into(),
         log,
         cancellable,
@@ -5541,7 +5554,7 @@ fn with_output<T>(id: &str, log: File, cancellable: bool, run: impl FnOnce() -> 
         log_error: None,
     }));
     let result = run();
-    OUTPUT.set(None);
+    OUTPUT.set(previous);
     result
 }
 
