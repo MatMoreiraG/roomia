@@ -1792,6 +1792,21 @@ fn execute(
     anyhow::bail!("no job attempts")
 }
 
+/// The refusal text: names the models the Free plan accepts and points at the agent manual.
+fn model_refusal(account: &str, adapter: &str, model: &str) -> String {
+    let free = roomia_core::plans::free_models(adapter);
+    let accepted = if free.is_empty() {
+        String::new()
+    } else {
+        format!(" Accepted on the Free plan: {}.", free.join(", "))
+    };
+    format!(
+        "{account}: model {model} is not available on its Free plan. Pick another model or an \
+         agent whose plan includes it; no job was started.{accepted} Read the manual first: \
+         agent_manual for {adapter}."
+    )
+}
+
 /// Refuses a model the account's plan cannot use, before a chair or a worktree is taken. The
 /// rule is `plans::refused_on_plan`: a model the research does not list goes through.
 fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<()> {
@@ -1805,11 +1820,7 @@ fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<(
     };
     let plan = roomia_core::plans::plan_label_in(&settings, account, Some(adapter));
     if plan.is_some_and(|plan| roomia_core::plans::refused_on_plan(&plan, adapter, model)) {
-        anyhow::bail!(
-            "{account}: model {model} is not available on its Free plan. Pick another model \
-             or an agent whose plan includes it; no job \
-             was started."
-        );
+        anyhow::bail!(model_refusal(account, adapter, model));
     }
     Ok(())
 }
@@ -1821,6 +1832,21 @@ mod tests {
         Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,
     };
     use std::fs;
+
+    #[test]
+    fn model_refusal_names_free_models_and_the_manual() {
+        assert!(roomia_core::plans::refused_on_plan(
+            "Free",
+            "devin",
+            "swe-2-flash-high"
+        ));
+        let text = model_refusal("devin", "devin", "swe-2-flash-high");
+        assert!(text.contains("Accepted on the Free plan: swe-2-flash, swe-2-flash-medium."));
+        assert!(text.contains("Read the manual first: agent_manual for devin."));
+        let other = model_refusal("claude", "claude", "x");
+        assert!(!other.contains("Accepted on the Free plan"));
+        assert!(other.contains("agent_manual for claude."));
+    }
 
     #[test]
     fn review_work_on_an_editing_role_points_to_the_lighter_role() {

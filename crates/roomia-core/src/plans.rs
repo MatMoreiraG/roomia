@@ -57,6 +57,16 @@ pub(crate) const OPENCODE_FREE: [&str; 7] = [
     "iceman-free",
 ];
 
+pub(crate) const DEVIN_FREE: [&str; 2] = ["swe-2-flash", "swe-2-flash-medium"];
+
+/// The models known to be free on the Free plan for `agent`; empty when the research lists none.
+pub fn free_models(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "devin" => &DEVIN_FREE,
+        _ => &[],
+    }
+}
+
 /// Whether `model` is free for `agent`: `Some(true)` free or included in the plan, `Some(false)`
 /// paid, `None` when the research does not list it (unknown is not free). `agent` may be an
 /// account name such as `claude2`.
@@ -120,7 +130,7 @@ pub fn model_is_free(agent: &str, model: &str) -> Option<bool> {
             }
         }
         "devin" => {
-            if matches!(model, "swe-2-flash" | "swe-2-flash-medium") {
+            if DEVIN_FREE.contains(&model) {
                 Some(true)
             } else if model == "adaptive" || starts(&["swe-2", "deepseek-", "claude-", "gpt-"]) {
                 Some(false)
@@ -225,5 +235,16 @@ mod tests {
         assert_eq!(model_is_free("devin", "swe-2-1-high"), Some(false));
         assert_eq!(model_is_free("local", "anything"), Some(true));
         assert_eq!(model_is_free("nobody", "x"), None);
+    }
+
+    #[test]
+    fn free_models_are_all_free() {
+        assert_eq!(free_models("devin"), ["swe-2-flash", "swe-2-flash-medium"]);
+        assert!(free_models("claude").is_empty());
+        for agent in ["devin", "claude", "opencode", "local"] {
+            for model in free_models(agent) {
+                assert_eq!(model_is_free(agent, model), Some(true));
+            }
+        }
     }
 }
