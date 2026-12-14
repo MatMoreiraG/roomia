@@ -64,6 +64,8 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// The Call variant carries every call option and is much larger than the rest; issue 223 splits the dispatch.
+#[allow(clippy::large_enum_variant)]
 enum Action {
     /// Read the room without saving state or starting agent commands.
     Status {
