@@ -2296,7 +2296,7 @@ impl RoomiaApp {
                             "chairs-{}",
                             details.room.display()
                         )))
-                        .size_full()
+                        .w_full()
                         .overflow_y_scroll()
                         .child(
                             div()
@@ -2350,8 +2350,10 @@ impl RoomiaApp {
             card_head(theme, "Chairs", meta),
             body,
         )
+        // The height follows the content: one row of chairs, more only when they wrap.
+        // `body_height` is the most it grows before the body scrolls.
         .flex_none()
-        .h(px(s.card_height_with_body(body_height)))
+        .max_h(px(s.card_height_with_body(body_height)))
     }
 
     fn foreign_chair(&self, chair: &BusyChair) -> impl IntoElement {
