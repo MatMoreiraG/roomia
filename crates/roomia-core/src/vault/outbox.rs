@@ -7,23 +7,37 @@
 //! (the checkout is left with an empty outbox, so nothing of it can reach the job commit even
 //! when the exclude line was removed). Once the job lands, completion calls
 //! [`Vault::ingest_outbox`]: every note whose title names a gardened vault note goes through
-//! the gardener validator and [`Vault::garden_ingest`] exactly like a gardener's reply; a title
-//! that names no note is rejected. The outcome is kept in `.drafts/<id>/outbox.json` and the
-//! drafts outbox is removed, so a note is filed once.
+//! the gardener validator and [`Vault::garden_ingest`] exactly like a gardener's reply. A
+//! title that names no vault note (file name or alias) files a new one the way a job's draft
+//! is filed ([`Vault::file`]): the note needs a `type` and a `summary`, its folder comes from
+//! the type and its name from the title (the old types keep their summary slug), and it is
+//! stamped with the job's account, id and date. The job cannot set `status`, `scope` or
+//! `verified_by`. A title with no letter or digit or one that looks like a path, a likely
+//! secret, and a title naming a note the gardener does not write are rejected. The outcome is
+//! kept in `.drafts/<id>/outbox.json` and the drafts outbox is removed, so a note is filed
+//! once.
 
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Vault,
-    garden::{Batch, BatchItem, GardenAuthor, Ingested, OUTLINE_LINES, PRIORITY_STUB, Rejection},
+    Stamp, Vault,
+    coverage::scan_secrets,
+    filing_fields,
+    garden::{
+        Batch, BatchItem, GardenAuthor, Ingested, OUTLINE_LINES, PRIORITY_STUB, Rejection,
+        fold_title,
+    },
     inventory::{self, Inventory},
-    note::Note,
+    note::{Frontmatter, Note, Value},
+    note_title,
     schema::{Kind, USER_FOLDER},
 };
 use crate::workspace::OUTBOX;
@@ -59,6 +73,19 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
     }
     fs::copy(from, to)?;
     fs::remove_file(from)
+}
+
+/// Whether any vault note, the gardener's or not, has `name` as its file name or an alias.
+fn names_a_note(notes: &[(String, String)], name: &str) -> bool {
+    let wanted = fold_title(name);
+    notes.iter().any(|(rel, text)| {
+        let file = rel.rsplit('/').next().unwrap_or(rel);
+        fold_title(file.strip_suffix(".md").unwrap_or(file)) == wanted
+            || Note::parse(text)
+                .aliases()
+                .iter()
+                .any(|alias| fold_title(alias) == wanted)
+    })
 }
 
 /// The batch item an outbox note for the vault note `rel` asks for, or `None` when the note
@@ -229,11 +256,11 @@ impl Vault {
         } else {
             Inventory::default()
         };
+        let notes = self.note_texts();
         let known = Batch {
             id: format!("outbox {id}"),
             group: "outbox".to_owned(),
-            items: self
-                .note_texts()
+            items: notes
                 .iter()
                 .filter_map(|(rel, text)| outbox_item(rel, &Note::parse(text), &inventory))
                 .collect(),
@@ -241,6 +268,7 @@ impl Vault {
         let mut chosen: Vec<BatchItem> = Vec::new();
         let mut reply = String::new();
         let mut unknown = Vec::new();
+        let mut new = Vec::new();
         for (title, path) in &files {
             let text = fs::read_to_string(path)
                 .with_context(|| format!("could not read {}", path.display()))?;
@@ -253,12 +281,13 @@ impl Vault {
                     note: format!("{title}.md"),
                     reasons: vec![format!("a second outbox note for {}", item.note)],
                 }),
-                None => unknown.push(Rejection {
+                None if names_a_note(&notes, title) => unknown.push(Rejection {
                     note: format!("{title}.md"),
                     reasons: vec![format!(
                         "no vault note the gardener writes is named {title}"
                     )],
                 }),
+                None => new.push((title, text)),
             }
         }
         let mut done = if chosen.is_empty() {
@@ -275,6 +304,9 @@ impl Vault {
             self.garden_ingest(&batch, &reply, &by, &inventory)?
         };
         done.rejected.extend(unknown);
+        if !new.is_empty() {
+            self.file_outbox_notes(id, account, &new, &mut done)?;
+        }
         let result = OutboxResult {
             filed: done.filed.clone(),
             rejected: done.rejected.clone(),
@@ -283,6 +315,96 @@ impl Vault {
         super::atomic_write(&record, serde_json::to_string_pretty(&result)?.as_bytes())?;
         fs::remove_dir_all(&dir).with_context(|| format!("could not remove {}", dir.display()))?;
         Ok(Some(done))
+    }
+
+    /// Files each `(title, text)` of `new`, whose title names no vault note, as a new note of
+    /// the job (see the module docs) and adds the outcome to `done`.
+    fn file_outbox_notes(
+        &self,
+        id: &str,
+        account: &str,
+        new: &[(&String, String)],
+        done: &mut Ingested,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        self.audit_locked(None, None)?;
+        let date = Local::now().format("%Y-%m-%d").to_string();
+        let head = self.project_head();
+        let stamp = Stamp {
+            writer: account,
+            job: Some(id),
+            created: &date,
+            checked: head.as_deref(),
+        };
+        let mut filed = false;
+        for (title, text) in new {
+            match self.file_outbox_note(title, text, &stamp) {
+                Ok(path) => {
+                    done.filed.push(path);
+                    filed = true;
+                }
+                Err(error) => done.rejected.push(Rejection {
+                    note: format!("{title}.md"),
+                    reasons: vec![format!("{error:#}")],
+                }),
+            }
+        }
+        // A new note adds names that older notes can link, so the linker covers every note.
+        if filed && let Err(error) = self.link_locked(None, true) {
+            done.warnings.push(format!("linking failed: {error:#}"));
+        }
+        Ok(())
+    }
+
+    /// Files and commits one new outbox note, under the vault lock the caller holds.
+    fn file_outbox_note(&self, title: &str, text: &str, stamp: &Stamp) -> Result<String> {
+        ensure!(
+            title.chars().any(char::is_alphanumeric),
+            "the title has no letter or digit"
+        );
+        ensure!(
+            !title.contains("..") && !title.contains(['/', '\\', '›']),
+            "the title looks like a path"
+        );
+        let secrets: BTreeSet<&str> = scan_secrets(&format!("{title}\n{text}"))
+            .iter()
+            .map(|finding| finding.kind.name())
+            .collect();
+        ensure!(
+            secrets.is_empty(),
+            "contains a likely secret ({})",
+            Vec::from_iter(secrets).join(", ")
+        );
+        let mut note = Note::parse(text);
+        let front = note.frontmatter.get_or_insert_with(Frontmatter::default);
+        // These are not the job's to claim; `file` stamps the writer, job and dates.
+        for key in ["status", "scope", "verified_by"] {
+            front.remove(key);
+        }
+        if front.text("paths") == Some("auto") {
+            front.remove("paths");
+        }
+        front.set("title", Value::Text(title.to_owned()));
+        let (kind, summary) = filing_fields(&note)?;
+        ensure!(!summary.trim().is_empty(), "the summary is empty");
+        // The name a new kind is filed under can differ from the title (a command loses its
+        // arguments), and that name must be new as well.
+        if let Some(name) = note_title(&note, kind, summary) {
+            ensure!(
+                !names_a_note(&self.note_texts(), &name),
+                "a vault note is already named {name}"
+            );
+        }
+        let path = self.file(&note, stamp)?;
+        let message = format!(
+            "File a vault note from the outbox (job {})",
+            stamp.job.unwrap_or_default()
+        );
+        if let Err(error) = self.commit_paths(stamp.writer, &message, &[&path]) {
+            self.remove_uncommitted_note(&path);
+            return Err(error);
+        }
+        Ok(path)
     }
 }
 
@@ -511,6 +633,102 @@ A job that holds the lock for a long test run delays every job behind it.
         fs::write(fx.workspace.join(OUTBOX).join("a.md"), "x")?;
         assert!(none.harvest_outbox("job3", &fx.workspace)?.is_empty());
         assert!(fx.workspace.join(OUTBOX).join("a.md").is_file());
+        Ok(())
+    }
+
+    /// Puts `notes` in a checkout's outbox, then harvests and ingests them as job `id`.
+    fn ingest(fx: &Fixture, id: &str, notes: &[(&str, &str)]) -> Result<Ingested> {
+        let outbox = fx.workspace.join("checkout").join(OUTBOX);
+        fs::create_dir_all(&outbox)?;
+        for (name, text) in notes {
+            fs::write(outbox.join(name), text)?;
+        }
+        fx.vault
+            .harvest_outbox(id, &fx.workspace.join("checkout"))?;
+        Ok(fx.vault.ingest_outbox(id, "codex")?.expect("an outbox"))
+    }
+
+    const NEW: &str = "---
+type: concept
+summary: Jobs land one at a time so the main branch never moves twice at once.
+status: written
+writer: someone
+created: 2000-01-01
+---
+The queue holds finished jobs.
+";
+
+    #[test]
+    fn a_new_title_files_a_new_note() -> Result<()> {
+        let fx = Fixture::new();
+        let done = ingest(&fx, "job4", &[("Landing order.md", NEW)])?;
+        assert_eq!(done.filed, ["concepts/Landing order.md"], "{done:?}");
+        assert!(done.rejected.is_empty(), "{:?}", done.rejected);
+        let text = fs::read_to_string(fx.vault.root().join(&done.filed[0]))?;
+        let note = Note::parse(&text);
+        assert_eq!(note.field("writer"), Some("codex"), "{text}");
+        assert_eq!(note.field("job"), Some("job4"), "{text}");
+        assert_ne!(note.field("created"), Some("2000-01-01"), "{text}");
+        assert_ne!(note.status(), Some("written"), "{text}");
+        assert!(note.body.contains("finished jobs"), "{text}");
+        let log = git(fx.vault.root(), &["log", "--format=%an %s"]);
+        assert!(
+            log.contains("codex File a vault note from the outbox (job job4)"),
+            "{log}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_title_of_an_existing_note_never_files_a_second_one() -> Result<()> {
+        let fx = Fixture::new();
+        let mine = fx.vault.root().join("user/Mine.md");
+        fs::create_dir_all(mine.parent().expect("parent"))?;
+        fs::write(&mine, "my own note\n")?;
+        let done = ingest(
+            &fx,
+            "job5",
+            &[("Mine.md", NEW), ("merge_queue.rs.md", NOTE)],
+        )?;
+        assert_eq!(done.filed, ["files/merge_queue.rs.md"], "{done:?}");
+        assert_eq!(
+            done.rejected[0].reasons,
+            ["no vault note the gardener writes is named Mine"]
+        );
+        assert_eq!(fs::read_to_string(&mine)?, "my own note\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_note_with_a_bad_title_or_a_secret_is_rejected() -> Result<()> {
+        let fx = Fixture::new();
+        let secret = format!("{NEW}key = sk-abcdefghijklmnopqrstuvwxyz0123456789\n");
+        let done = ingest(
+            &fx,
+            "job6",
+            &[
+                ("!!!.md", NEW),
+                ("a..b.md", NEW),
+                ("a › b.md", NEW),
+                ("Leak.md", &secret),
+            ],
+        )?;
+        assert!(done.filed.is_empty(), "{done:?}");
+        let reasons: Vec<_> = done
+            .rejected
+            .iter()
+            .map(|rejection| (rejection.note.as_str(), rejection.reasons[0].as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("!!!.md", "the title has no letter or digit"),
+                ("Leak.md", "contains a likely secret (api-key)"),
+                ("a › b.md", "the title looks like a path"),
+                ("a..b.md", "the title looks like a path"),
+            ]
+        );
+        assert!(!fx.vault.root().join("concepts/Leak.md").exists());
         Ok(())
     }
 }
