@@ -4149,6 +4149,7 @@ impl MemoryTab {
         finder::search(&self.finder_query, &candidates, &self.recents, FINDER_ROWS)
     }
 
+    #[cfg(test)]
     pub fn visible_indices(&self) -> Vec<usize> {
         self.visible_cached().as_ref().clone()
     }

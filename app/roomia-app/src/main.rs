@@ -492,7 +492,9 @@ mod gpu {
     }
 
     fn read_trim(path: &Path) -> Option<String> {
-        fs::read_to_string(path).ok().map(|text| text.trim().to_owned())
+        fs::read_to_string(path)
+            .ok()
+            .map(|text| text.trim().to_owned())
     }
 
     /// The mains reading from `/sys/class/power_supply`, by each `Mains` supply's `online`
@@ -509,7 +511,10 @@ mod gpu {
         if mains.is_empty() {
             return Power::Unknown;
         }
-        if mains.iter().any(|dir| read_trim(&dir.join("online")).as_deref() == Some("1")) {
+        if mains
+            .iter()
+            .any(|dir| read_trim(&dir.join("online")).as_deref() == Some("1"))
+        {
             Power::Mains
         } else {
             Power::Battery
@@ -752,15 +757,27 @@ mod gpu {
             let nvidia = card("0000:01:00.0", NVIDIA, 0x2d98, false);
             let apu = card("0000:05:00.0", AMD, 0x1681, true);
             let both = [intel.clone(), nvidia.clone()];
-            assert_eq!(effective(Preference::Auto, &both, Power::Mains), Preference::Discrete);
-            assert_eq!(effective(Preference::Auto, &both, Power::Battery), Preference::Auto);
-            assert_eq!(effective(Preference::Auto, &both, Power::Unknown), Preference::Auto);
+            assert_eq!(
+                effective(Preference::Auto, &both, Power::Mains),
+                Preference::Discrete
+            );
+            assert_eq!(
+                effective(Preference::Auto, &both, Power::Battery),
+                Preference::Auto
+            );
+            assert_eq!(
+                effective(Preference::Auto, &both, Power::Unknown),
+                Preference::Auto
+            );
             // No discrete card: two integrated cards, or one card alone, keep `auto`.
             assert_eq!(
                 effective(Preference::Auto, &[intel.clone(), apu], Power::Mains),
                 Preference::Auto
             );
-            assert_eq!(effective(Preference::Auto, &both[..1], Power::Mains), Preference::Auto);
+            assert_eq!(
+                effective(Preference::Auto, &both[..1], Power::Mains),
+                Preference::Auto
+            );
             // An explicit choice is the user's and is never overridden.
             assert_eq!(
                 effective(Preference::Integrated, &both, Power::Mains),
