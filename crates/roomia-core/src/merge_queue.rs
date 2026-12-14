@@ -3959,6 +3959,12 @@ echo built > build-output
                 let checkout = pending.worktree.path.clone();
                 fs::create_dir_all(checkout.join("deliverables"))?;
                 fs::write(checkout.join("deliverables/audit.md"), "report\n")?;
+                // The job's commits live in its private Git directory until the queue imports
+                // them, so the leader fetches the head before merging it by hand.
+                git(
+                    &fx.project,
+                    &["fetch", "-q", &checkout.to_string_lossy(), &pending.head],
+                )?;
                 git(
                     &fx.project,
                     &["merge", "--no-ff", "-q", "-m", "merge by hand", &pending.head],
