@@ -1025,19 +1025,28 @@ fn write_titled(folder: &Path, title: &str, bytes: &[u8]) -> Result<String> {
 /// A file name for a summary: its first [`SLUG_WORDS`] words, lowercase, joined by `-`.
 /// Accented Latin letters lose their accents; other characters split words.
 pub fn slug(summary: &str) -> String {
-    let mut folded = String::with_capacity(summary.len());
-    for c in summary.chars().flat_map(char::to_lowercase) {
-        folded.push(fold_accent(c));
-    }
-    let words: Vec<&str> = folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .take(SLUG_WORDS)
-        .collect();
+    let words = slug_words(summary);
     if words.is_empty() {
         return "note".to_owned();
     }
-    words.join("-")
+    words
+        .into_iter()
+        .take(SLUG_WORDS)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// The words of a slug: `text` lowercased with accents folded, split on non-alphanumerics.
+pub(crate) fn slug_words(text: &str) -> Vec<String> {
+    let mut folded = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        folded.push(fold_accent(c));
+    }
+    folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn fold_accent(c: char) -> char {

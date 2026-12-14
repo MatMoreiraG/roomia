@@ -4,9 +4,12 @@
 //! `trap`) to `concepts/` and `problems/`, `open/` (`issue`) to `problems/`, `rule` notes to
 //! `decisions/` with `scope: room`, `log/jobs/YYYY-MM/<id>.md` to `sessions/YYYY-MM/` and the
 //! day files `log/DATE.md` to `bulletin/`. Only notes code wrote (`writer` set) are moved; a
-//! note without `writer` belongs to the person and stays where it is. The old file stem is kept
-//! as an alias so `[[old-name]]` links still resolve, and `[[old/path]]` links (with or without
-//! `|alias` or `#heading`) are rewritten to the new path in every note. `log/now.md` and `log/handoff.md` stay.
+//! note without `writer` belongs to the person and stays where it is. A moved note is named by
+//! a slug of its title (lowercase ASCII words joined by `-`, cut on a word boundary at about 50
+//! characters, `-2`, `-3`... on a collision) and keeps the full title in its `title` field. The
+//! old file stem is kept as an alias so `[[old-name]]` links still resolve, and `[[old/path]]`
+//! links (with or without `|alias`, `#heading` or both) are rewritten to the new path in every
+//! note. `log/now.md` and `log/handoff.md` stay.
 //!
 //! [`Vault::rebuild`] writes the day pages (`bulletin/`) and agent pages (`agents/`) again from
 //! the session notes. Both make one `roomia` commit with a `Roomia-Kind` trailer, and running
@@ -314,13 +317,15 @@ impl Vault {
         } else {
             wanted
         };
+        fill(&mut front, "title", Some(wanted.as_str()));
         let folder = kind.folder();
-        let mut title = wanted.clone();
+        let base = move_slug(&wanted);
+        let mut title = base.clone();
         let mut n = 2;
         while taken.contains(&format!("{folder}/{title}.md"))
             || self.root.join(folder).join(format!("{title}.md")).exists()
         {
-            title = format!("{wanted} ({n})");
+            title = format!("{base}-{n}");
             n += 1;
         }
         let to = format!("{folder}/{title}.md");
@@ -521,6 +526,30 @@ impl Vault {
             .join(month)
             .join(format!("{}.md", row.title));
         fs::read_to_string(path).ok().map(|text| Note::parse(&text))
+    }
+}
+
+/// The file stem of a moved note: its title as a slug of lowercase ASCII words joined by `-`,
+/// cut on a word boundary at about 50 characters. `note` when the title has no ASCII word.
+fn move_slug(title: &str) -> String {
+    let mut slug = String::new();
+    for word in super::slug_words(title) {
+        if !word.is_ascii() {
+            continue;
+        }
+        if slug.is_empty() {
+            slug = word.chars().take(50).collect();
+        } else if slug.len() + 1 + word.len() <= 50 {
+            slug.push('-');
+            slug.push_str(&word);
+        } else {
+            break;
+        }
+    }
+    if slug.is_empty() {
+        "note".to_owned()
+    } else {
+        slug
     }
 }
 
@@ -882,18 +911,22 @@ mod tests {
         assert_eq!(report.skipped, vec!["knowledge/mine.md".to_owned()]);
 
         let problem = fs::read_to_string(
-            root.join("problems/Holding the lock across a merge hangs the queue.md"),
+            root.join("problems/holding-the-lock-across-a-merge-hangs-the-queue.md"),
         )
         .unwrap();
         let note = Note::parse(&problem);
         assert_eq!(note.note_type(), Some("problem"));
         assert_eq!(note.status(), Some("resolved"));
+        assert_eq!(
+            note.field("title"),
+            Some("Holding the lock across a merge hangs the queue")
+        );
         assert!(note.aliases().contains(&"hold-no-lock"));
         assert!(note.list("sources").contains(&"src/merge.rs"));
-        let open = fs::read_to_string(root.join("problems/A flaky test in merge.md")).unwrap();
+        let open = fs::read_to_string(root.join("problems/a-flaky-test-in-merge.md")).unwrap();
         assert_eq!(Note::parse(&open).status(), Some("open"));
         let concept =
-            fs::read_to_string(root.join("concepts/How the merge queue works.md")).unwrap();
+            fs::read_to_string(root.join("concepts/how-the-merge-queue-works.md")).unwrap();
         assert_eq!(Note::parse(&concept).note_type(), Some("concept"));
         let rule = fs::read_to_string(root.join("decisions/no-force.md")).unwrap();
         let rule = Note::parse(&rule);
@@ -928,13 +961,13 @@ mod tests {
         assert!(again.moved.is_empty());
     }
 
-    const NEW_PROBLEM: &str = "problems/Holding the lock across a merge hangs the queue";
+    const NEW_PROBLEM: &str = "problems/holding-the-lock-across-a-merge-hangs-the-queue";
 
     fn add_linking_notes(root: &Path) {
         write(
             root,
             "notes/a.md",
-            "See [[knowledge/hold-no-lock]], [[knowledge/hold-no-lock|the lock]] and [[knowledge/hold-no-lock#Fix]].\nAlso [[knowledge/hold-no-lock-two]] and [[knowledge/queue-works]].\nCode: `[[knowledge/hold-no-lock]]`\n",
+            "See [[knowledge/hold-no-lock]], [[knowledge/hold-no-lock|the lock]], [[knowledge/hold-no-lock#Fix]] and [[knowledge/hold-no-lock#Fix|the fix]].\nAlso [[knowledge/hold-no-lock-two]] and [[knowledge/queue-works]].\nCode: `[[knowledge/hold-no-lock]]`\n",
         );
         write(
             root,
@@ -965,11 +998,12 @@ mod tests {
         assert!(a.contains(&format!("[[{NEW_PROBLEM}]]")), "{a}");
         assert!(a.contains(&format!("[[{NEW_PROBLEM}|the lock]]")), "{a}");
         assert!(a.contains(&format!("[[{NEW_PROBLEM}#Fix]]")), "{a}");
+        assert!(a.contains(&format!("[[{NEW_PROBLEM}#Fix|the fix]]")), "{a}");
         assert!(
             a.contains("[[knowledge/hold-no-lock-two]]"),
             "exact match only: {a}"
         );
-        assert!(a.contains("[[concepts/How the merge queue works]]"), "{a}");
+        assert!(a.contains("[[concepts/how-the-merge-queue-works]]"), "{a}");
         assert!(a.contains("`[[knowledge/hold-no-lock]]`"), "code span: {a}");
         let b = fs::read_to_string(root.join("notes/b.md")).unwrap();
         assert!(b.contains(&format!("[[{NEW_PROBLEM}|x]]")), "{b}");
@@ -1005,6 +1039,61 @@ mod tests {
         vault.migrate(false).unwrap();
         assert_eq!(fs::read_to_string(root.join("notes/a.md")).unwrap(), a);
         assert!(root.join("knowledge/hold-no-lock.md").exists());
+    }
+
+    #[test]
+    fn migrate_names_moved_notes_by_a_short_slug() {
+        let (_dir, vault) = old_vault();
+        let root = vault.root().to_owned();
+        let summary =
+            "A very long summary sentence that keeps going well past fifty characters in total";
+        write(
+            &root,
+            "knowledge/long.md",
+            &format!(
+                "---\ntype: how\nsummary: {summary}\nwriter: codex\ncreated: 2026-11-05\nstatus: active\n---\nLong.\n"
+            ),
+        );
+        vault.migrate(true).unwrap();
+
+        let slug = "a-very-long-summary-sentence-that-keeps-going-well";
+        assert!(slug.len() <= 50, "{slug}");
+        let path = format!("concepts/{slug}.md");
+        let note = Note::parse(&fs::read_to_string(root.join(&path)).unwrap());
+        assert_eq!(note.note_type(), Some("concept"));
+        assert_eq!(note.field("title"), Some(summary));
+        assert!(note.aliases().contains(&"long"));
+    }
+
+    #[test]
+    fn migrate_slug_collisions_get_a_numeric_suffix() {
+        let (_dir, vault) = old_vault();
+        let root = vault.root().to_owned();
+        for (file, summary) in [
+            ("knowledge/same-a.md", "Merge queue overview!"),
+            ("knowledge/same-b.md", "Merge queue overview?"),
+        ] {
+            write(
+                &root,
+                file,
+                &format!(
+                    "---\ntype: how\nsummary: {summary}\nwriter: codex\ncreated: 2026-11-06\nstatus: active\n---\nNote.\n"
+                ),
+            );
+        }
+        vault.migrate(true).unwrap();
+
+        assert!(root.join("concepts/merge-queue-overview.md").exists());
+        assert!(root.join("concepts/merge-queue-overview-2.md").exists());
+        let one = Note::parse(
+            &fs::read_to_string(root.join("concepts/merge-queue-overview.md")).unwrap(),
+        );
+        let two = Note::parse(
+            &fs::read_to_string(root.join("concepts/merge-queue-overview-2.md")).unwrap(),
+        );
+        assert_eq!(one.field("title"), Some("Merge queue overview!"));
+        assert_eq!(two.field("title"), Some("Merge queue overview?"));
+        assert_ne!(one.aliases(), two.aliases());
     }
 
     #[test]

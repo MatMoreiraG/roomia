@@ -576,6 +576,18 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   makes the vault its own git repository with a first commit by `roomia`. Its git runs with
   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, hooks off and its own author, so the
   user's git settings change nothing.
+- **Migration** (`vault/scaffold.rs`, `roomia vault migrate [--apply]`, `roomia vault
+  rebuild`). `migrate` moves a vault with the old layout to the new one: `knowledge/` (`how`,
+  `trap`) to `concepts/` and `problems/`, `open/` (`issue`) to `problems/`, `rule` notes to
+  `decisions/` with `scope: room`, `log/jobs/YYYY-MM/<id>.md` to `sessions/YYYY-MM/` and the
+  day files `log/DATE.md` to `bulletin/`. Only notes code wrote (`writer` set) move; a moved
+  note is named by a slug of its title (lowercase ASCII words joined by `-`, cut on a word
+  boundary at about 50 characters, `-2`, `-3`... on a collision) and keeps the full title in
+  its `title` field, the old file stem stays an alias, and `[[old/path]]` links (with or
+  without `|alias`, `#heading` or both) are rewritten to the new path in every note. Without
+  `--apply` it only reports. `rebuild` writes the day pages and agent pages again from the
+  session notes. Both make one `roomia` commit with a `Roomia-Kind` trailer, and a second run
+  changes nothing.
 - **After a landing** (`Vault::after_landing`, called from `record_vault_completion` once per
   job: a checkout job when its merge lands, an in-place job when it stops; `JobVault.landed`
   stops repeats). When the vault has a `Roomia-Kind: scaffold` commit and
