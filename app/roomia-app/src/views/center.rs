@@ -2278,10 +2278,8 @@ impl RoomiaApp {
                     .busy_elsewhere
                     .iter()
                     .filter(|chair| chair.room != details.room);
-                let body = if details.chairs.is_empty()
-                    && details.gate.is_empty()
-                    && foreign.clone().next().is_none()
-                {
+                let tile_count = details.chairs.len() + foreign.clone().count();
+                let body = if tile_count == 0 && details.gate.is_empty() {
                     self.chairs_note("This room has no chairs configured.")
                 } else {
                     let frame_requested = Rc::new(Cell::new(false));
@@ -2331,7 +2329,11 @@ impl RoomiaApp {
                 };
                 // Room for a few gate lines; the body scrolls past that.
                 let gate_height = details.gate.len().min(3) as f32 * s.chair_line_height();
-                (meta, body, row_height + gate_height)
+                (
+                    meta,
+                    body,
+                    s.chair_tiles_height(tile_count, row_height) + gate_height,
+                )
             }
             _ => {
                 let text = if room.is_some() {
