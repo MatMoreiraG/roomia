@@ -24,6 +24,7 @@ const LINUX_ITEMS: &[&str] = &[
     "crates/roomia-core/src/adapter.rs",  // Linux command and signal handling.
     "crates/roomia-core/src/blame.rs",    // Linux process lookup in tests.
     "crates/roomia-core/src/jobs.rs",     // Linux job runner and lock handling.
+    "crates/roomia-core/src/mailbox.rs",  // Linux inotify wait for new mail.
     "crates/roomia-core/src/platform/mod.rs", // Linux memory lookup.
     "crates/roomia-core/src/room.rs",     // Linux GNU process handling.
     "crates/roomia-core/src/state.rs",    // Linux OFD lock helpers.

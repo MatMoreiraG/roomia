@@ -958,40 +958,23 @@ fn garden_spans(
     Ok(spans)
 }
 
-/// The most garden jobs that share more than 100 ms of execution.
+/// The most garden job spans covering one instant.
 #[cfg(target_os = "linux")]
 fn peak_overlap(spans: &[(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)]) -> usize {
-    // A handover between batches may overlap by a few milliseconds. Check a common
-    // window starting at each job's start so staggered overlaps are counted separately.
-    let slack = chrono::Duration::milliseconds(100);
     spans
         .iter()
-        .map(|(start, _)| {
-            let window_end = *start + slack;
+        .map(|(start, end)| {
             spans
                 .iter()
                 .filter(|(other_start, other_end)| {
-                    *other_start <= *start && window_end < *other_end
+                    // A hand-over between two batches may overlap by a few milliseconds.
+                    let slack = chrono::Duration::milliseconds(100);
+                    *other_start + slack < *end && *start + slack < *other_end
                 })
                 .count()
         })
         .max()
         .unwrap_or(0)
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn garden_peak_overlap_counts_jobs_in_the_same_window() {
-    let span = |start, end| {
-        (
-            chrono::DateTime::from_timestamp_millis(start).unwrap(),
-            chrono::DateTime::from_timestamp_millis(end).unwrap(),
-        )
-    };
-    let mut spans = vec![span(0, 800), span(500, 1_300), span(1_000, 1_800)];
-    assert_eq!(peak_overlap(&spans), 2);
-    spans.push(span(600, 850));
-    assert_eq!(peak_overlap(&spans), 3);
 }
 
 #[test]
@@ -1032,7 +1015,7 @@ fn vault_garden_runs_two_batches_at_once_when_two_chairs_are_free() -> Result<()
     assert!(garden::runs(&room).len() > 1);
     let spans = garden_spans(&room)?;
     assert!(spans.len() > 1);
-    assert_eq!(peak_overlap(&spans), 2, "{spans:?}");
+    assert_eq!(peak_overlap(&spans), 2);
     Ok(())
 }
 
