@@ -678,7 +678,11 @@ impl Policy {
             max_role: ceiling.name().into(),
             default_role: default.name().into(),
             allowed_roles: names(&|role| role <= ceiling && self.enabled(role)),
-            approval_roles: names(&|role| role > ceiling && self.enabled(role)),
+            approval_roles: names(&|role| {
+                role > ceiling
+                    && self.enabled(role)
+                    && crate::agent_limits::role_lock(adapter, role).is_none()
+            }),
             disabled_roles: names(&|role| !self.enabled(role)),
             can: self.of(default).can.clone(),
         })

@@ -782,7 +782,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 instance.adapter().name(),
                 options.role.as_deref(),
             )?;
-            refuse_agy_above_intern(instance.adapter().name(), &grant)?;
+            refuse_locked_role(instance.adapter().name(), &grant)?;
             // A fallback must already qualify for the requested role. Ask only for the primary.
             ensure!(
                 index == 0 || grant.above.is_none(),
@@ -1794,7 +1794,10 @@ fn execute(
 }
 
 /// The refusal text: names the models the Free plan accepts and points at the agent manual.
-fn model_refusal(account: &str, adapter: &str, model: &str) -> String {
+fn model_refusal(account: &str, adapter: &str, model: &str, plan: &str) -> String {
+    let why = roomia_core::agent_limits::model_lock(adapter, plan, model)
+        .map(|limit| format!(" {}", limit.reason))
+        .unwrap_or_default();
     let free = roomia_core::plans::free_models(adapter);
     let accepted = if free.is_empty() {
         String::new()
@@ -1803,20 +1806,25 @@ fn model_refusal(account: &str, adapter: &str, model: &str) -> String {
     };
     format!(
         "{account}: model {model} is not available on its Free plan. Pick another model or an \
-         agent whose plan includes it; no job was started.{accepted} Read the manual first: \
+         agent whose plan includes it; no job was started.{why}{accepted} Read the manual first: \
          agent_manual for {adapter}."
     )
 }
 
-/// A headless agy call denies every tool, so a role above its highest one (intern unless
-/// routing.toml raises it) changes nothing: refused before any approval or spend.
-fn refuse_agy_above_intern(adapter: &str, grant: &roles::Grant) -> Result<()> {
-    ensure!(
-        adapter != "agy" || grant.above.is_none(),
-        "agy: role {} is above its highest role, intern. A headless agy call cannot use tools, \
-         so it only answers from the prompt; read agent_manual for agy. No job was started.",
-        grant.role
-    );
+/// A role above the agent's highest one that `agent_limits` locks cannot work, so it is refused
+/// before any approval or spend; the reason is the table's.
+fn refuse_locked_role(adapter: &str, grant: &roles::Grant) -> Result<()> {
+    let Some(ceiling) = grant.above else {
+        return Ok(());
+    };
+    if let Some(limit) = roomia_core::agent_limits::role_lock(adapter, grant.role) {
+        anyhow::bail!(
+            "{adapter}: role {} is above its highest role, {ceiling}. {} Read agent_manual for \
+             {adapter}. No job was started.",
+            grant.role,
+            limit.reason
+        );
+    }
     Ok(())
 }
 
@@ -1832,8 +1840,10 @@ fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<(
         return Ok(());
     };
     let plan = roomia_core::plans::plan_label_in(&settings, account, Some(adapter));
-    if plan.is_some_and(|plan| roomia_core::plans::refused_on_plan(&plan, adapter, model)) {
-        anyhow::bail!(model_refusal(account, adapter, model));
+    if let Some(plan) =
+        plan.filter(|plan| roomia_core::plans::refused_on_plan(plan, adapter, model))
+    {
+        anyhow::bail!(model_refusal(account, adapter, model, &plan));
     }
     Ok(())
 }
@@ -1843,21 +1853,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agy_refuses_a_role_above_intern_with_the_reason() {
+    fn a_locked_role_above_the_ceiling_is_refused_with_the_table_reason() {
         let above = roles::Grant {
             role: roles::Role::Operator,
             above: Some(roles::Role::Viewer),
         };
-        let error = refuse_agy_above_intern("agy", &above)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("cannot use tools") && error.contains("agent_manual for agy"));
-        assert!(refuse_agy_above_intern("codex", &above).is_ok());
+        let error = refuse_locked_role("agy", &above).unwrap_err().to_string();
+        assert!(error.contains("denies every tool") && error.contains("agent_manual for agy"));
+        assert!(refuse_locked_role("codex", &above).is_ok());
         let inside = roles::Grant {
             role: roles::Role::Viewer,
             above: None,
         };
-        assert!(refuse_agy_above_intern("agy", &inside).is_ok());
+        assert!(refuse_locked_role("agy", &inside).is_ok());
     }
     use roomia_core::call_policy::{
         Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,
@@ -1871,10 +1879,10 @@ mod tests {
             "devin",
             "swe-2-flash-high"
         ));
-        let text = model_refusal("devin", "devin", "swe-2-flash-high");
+        let text = model_refusal("devin", "devin", "swe-2-flash-high", "Free");
         assert!(text.contains("Accepted on the Free plan: swe-2-flash, swe-2-flash-medium."));
         assert!(text.contains("Read the manual first: agent_manual for devin."));
-        let other = model_refusal("claude", "claude", "x");
+        let other = model_refusal("claude", "claude", "x", "Free");
         assert!(!other.contains("Accepted on the Free plan"));
         assert!(other.contains("agent_manual for claude."));
     }

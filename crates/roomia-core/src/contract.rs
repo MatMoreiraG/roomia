@@ -187,18 +187,28 @@ pub fn prompt_tokens(prompt: &str) -> u64 {
     (prompt.len() as u64).div_ceil(4)
 }
 
+/// The refusal of a role without a shell for an agent whose CLI cannot turn its shell off; the
+/// reason is the `agent_limits` one.
+pub(crate) fn shell_refusal(adapter: &str, role_name: &str, review_hint: bool) -> String {
+    let reason = crate::agent_limits::role_lock(adapter, crate::roles::Role::Viewer)
+        .map_or("", |limit| limit.reason);
+    let hint = if review_hint {
+        ". For review work, call it as senior with read_only: true"
+    } else {
+        ""
+    };
+    format!(
+        "{adapter}: the {role_name} role has no shell. {reason} Only the senior role can run it{hint}"
+    )
+}
+
 impl Contract {
     /// Every reason this contract refuses a call with `role` (named `role_name`) and a prompt
     /// of `prompt` before it starts; empty when the call may go on. Spends nothing.
     pub fn refusals(&self, role_name: &str, role: &Capabilities, prompt: &str) -> Vec<String> {
         let mut refusals = Vec::new();
         if !self.shell_off && !role.unrestricted_shell() {
-            refusals.push(format!(
-                "{}: the {role_name} role has no shell, and the {} CLI cannot turn its shell off \
-                 in a headless call; only the senior role can run it. For review work, call it \
-                 as senior with read_only: true",
-                self.adapter, self.adapter
-            ));
+            refusals.push(shell_refusal(self.adapter, role_name, true));
         }
         if let Some(overhead) = self.fixed_overhead_tokens {
             let predicted = overhead + prompt_tokens(prompt);

@@ -142,9 +142,8 @@ impl std::error::Error for QuotaRefused {}
 fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
-        "cursor: the {} role has no shell, and the Cursor CLI cannot turn its shell off in a \
-         headless call; only the senior role can run it",
-        role.name
+        "{}",
+        crate::contract::shell_refusal("cursor", &role.name, false)
     );
     Ok(())
 }
