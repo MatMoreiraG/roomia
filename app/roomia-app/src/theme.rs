@@ -665,6 +665,13 @@ pub struct GraphTheme {
     /// How much the graph draws and simulates: light, medium, high, max, or auto (steps down
     /// when frames are slow).
     pub density: Density,
+    /// Width in pixels of a continent border on the Map level, at the zoom where the Map
+    /// level starts; it grows when zoomed further out so it stays readable.
+    pub land_border: f32,
+    /// Size of a region name on the Map level, as a multiple of its base size.
+    pub region_name_size: f32,
+    /// How opaque the dark backing behind a region name is, 0 to 1.
+    pub region_name_halo: f32,
 }
 
 impl Default for GraphTheme {
@@ -672,6 +679,9 @@ impl Default for GraphTheme {
         Self {
             lens: 0.6,
             density: Density::Auto,
+            land_border: 5.6,
+            region_name_size: 1.25,
+            region_name_halo: 0.85,
         }
     }
 }
@@ -1149,6 +1159,25 @@ impl Theme {
             return Err(format!(
                 "graph.lens must be between 0 and 1, not {}",
                 self.graph.lens
+            ));
+        }
+        let g = &self.graph;
+        if !(0.5..=24.0).contains(&g.land_border) {
+            return Err(format!(
+                "graph.land_border must be between 0.5 and 24, not {}",
+                g.land_border
+            ));
+        }
+        if !(0.5..=4.0).contains(&g.region_name_size) {
+            return Err(format!(
+                "graph.region_name_size must be between 0.5 and 4, not {}",
+                g.region_name_size
+            ));
+        }
+        if !(0.0..=1.0).contains(&g.region_name_halo) {
+            return Err(format!(
+                "graph.region_name_halo must be between 0 and 1, not {}",
+                g.region_name_halo
             ));
         }
         let s = &self.sizes;
@@ -1977,11 +2006,26 @@ mod tests {
             assert_eq!(crate::state::graph_density::name(theme.graph.density), d);
             assert_eq!(Theme::parse(&theme.to_toml()).unwrap().graph, theme.graph);
         }
+        let bold =
+            Theme::parse("[graph]\nland_border = 8\nregion_name_size = 2\nregion_name_halo = 1\n")
+                .unwrap();
+        assert_eq!(
+            (
+                bold.graph.land_border,
+                bold.graph.region_name_size,
+                bold.graph.region_name_halo
+            ),
+            (8.0, 2.0, 1.0)
+        );
+        assert_eq!(Theme::parse(&bold.to_toml()).unwrap().graph, bold.graph);
         assert!(Theme::parse("[graph]\ndensity = \"ultra\"\n").is_err());
         for bad in [
             "[graph]\nlens = -0.1\n",
             "[graph]\nlens = 1.5\n",
             "[graph]\nlens = nan\n",
+            "[graph]\nland_border = 0\n",
+            "[graph]\nregion_name_size = 9\n",
+            "[graph]\nregion_name_halo = 2\n",
             "[layout]\nsidebar_side = \"top\"\n",
             "[layout]\ntabs = []\n",
             "[layout]\ntabs = [\"leader\", \"leader\"]\n",

@@ -125,8 +125,10 @@ pub(super) struct LandDraw {
     contours: Vec<Vec<Vec2>>,
     /// Optional faint hover tint; `None` when calm so the dots colour the continent.
     fill: Option<Color>,
-    /// Coastline outline drawn `LAND_STROKE` pixels wide.
+    /// Coastline outline, in the folder colour.
     stroke: Option<Color>,
+    /// Outline width in pixels: `graph.land_border` scaled by the zoom.
+    width: f32,
 }
 
 /// Everything one frame of the graph draws, in pixels from the graph's top left, back to front.
@@ -154,8 +156,13 @@ const LAND_HOVER_TINT: f32 = 0.10;
 const LAND_TINT: f32 = 0.045;
 /// The other lands' coast and dot alpha while one is hovered.
 const LAND_DIM: f32 = 0.4;
-/// The continent coastline width, pixels.
-const LAND_STROKE: f32 = 5.6;
+/// How much border and region names grow when zoomed out past the Map level, at most.
+const MAP_ZOOM_BOOST: f32 = 2.0;
+
+/// Scale for border and names: 1 at the Map level's zoom, up to `MAP_ZOOM_BOOST` far out.
+fn map_zoom_boost(zoom: f32) -> f32 {
+    (MAP_ZOOM / zoom.max(f32::EPSILON)).clamp(1.0, MAP_ZOOM_BOOST)
+}
 /// Region name size per pixel of the square root of its area on screen, and its limits as
 /// multiples of the small text size.
 const REGION_LABEL_SCALE: f32 = 0.075;
@@ -983,6 +990,7 @@ pub(super) fn build_map_scene(
                 .collect(),
             fill,
             stroke,
+            width: theme.graph.land_border * map_zoom_boost(camera.zoom),
         });
     }
 
@@ -1118,7 +1126,7 @@ pub(super) fn build_map_scene(
             s.text_small * REGION_LABEL_SIZES.0,
             s.text_small * REGION_LABEL_SIZES.1,
         );
-        let size = (base_size * 1.25).round();
+        let size = (base_size * theme.graph.region_name_size * map_zoom_boost(zoom)).round();
         let label = LabelDraw {
             text: region.name.clone().into(),
             at: [at[0], at[1] - size * LABEL_LINE_HEIGHT * 0.5],
@@ -1129,7 +1137,7 @@ pub(super) fn build_map_scene(
             },
             size,
             bold: true,
-            backing: Some(base.alpha(0.85)),
+            backing: Some(base.alpha(theme.graph.region_name_halo)),
         };
         if place_label(&mut placed, &label) {
             region_labels.push(label);
@@ -1170,8 +1178,8 @@ fn land_outline(land: &LandDraw, color: Color) -> EdgeBatch {
             edges.push(EdgeShape {
                 from,
                 to: ring[(i + 1) % ring.len()],
-                start_width: LAND_STROKE,
-                end_width: LAND_STROKE,
+                start_width: land.width,
+                end_width: land.width,
                 bow: 0.0,
             });
         }
@@ -2467,6 +2475,7 @@ mod tests {
                 .colors
                 .folder_color(&level.map.regions[land.region as usize].name);
             assert_eq!(stroke.rgb_u32(), folder.rgb_u32());
+            assert!(land.width >= theme.graph.land_border);
         }
     }
 
