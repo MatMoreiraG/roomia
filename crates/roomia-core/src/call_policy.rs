@@ -16,6 +16,8 @@ pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const DEFAULT_PROGRESS_CHARS: usize = 400;
 /// Writing jobs run in their own Git checkout unless the room turns it off (issue 72).
 pub const DEFAULT_WORKTREES: bool = true;
+/// The leader must have read an agent's card within this many minutes to call it (issue 142).
+pub const DEFAULT_CARD_READ_MINUTES: u64 = 30;
 
 /// The only prefixes a plan-none call may use to say why it is outside a plan.
 pub const OUTSIDE_PLAN_PREFIXES: [&str; 3] = ["standalone:", "follow-up:", "outside this goal:"];
@@ -609,6 +611,9 @@ pub fn parse_memory(value: &str) -> Result<u64> {
 pub struct LeaderPolicy {
     pub require_model_reason: bool,
     pub max_unread: usize,
+    /// `[leader] card_read_minutes`: a leader call to an agent is refused when the leader last
+    /// read that agent's card longer ago than this. 0 turns the check off.
+    pub card_read_minutes: u64,
 }
 
 impl Default for LeaderPolicy {
@@ -616,6 +621,7 @@ impl Default for LeaderPolicy {
         Self {
             require_model_reason: true,
             max_unread: 0,
+            card_read_minutes: DEFAULT_CARD_READ_MINUTES,
         }
     }
 }
@@ -786,6 +792,9 @@ impl RoomPolicy {
         policy.leader.max_unread = field(&mut leader, "max_unread")
             .context("[leader]")?
             .unwrap_or(policy.leader.max_unread);
+        policy.leader.card_read_minutes = field(&mut leader, "card_read_minutes")
+            .context("[leader]")?
+            .unwrap_or(policy.leader.card_read_minutes);
         known_fields(&leader, "leader")?;
         Ok(policy)
     }

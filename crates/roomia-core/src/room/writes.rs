@@ -28,6 +28,7 @@ const APPEND_LOGS: &[&str] = &[
 const REPLACED_FILES: &[&str] = &[
     "board.md",
     "leader-inbox.json",
+    "card-reads.json",
     "vault-index.json",
     "sessions.json",
     "sessions.json.bak",

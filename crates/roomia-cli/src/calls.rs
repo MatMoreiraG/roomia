@@ -235,6 +235,9 @@ pub struct Options {
     /// and return what would happen. No job, no approval card, no agent run, no quota spent;
     /// quota is read from cached files only.
     pub dry_run: bool,
+    /// The leader's MCP session, set only on a leader's `call_agent` (never for a called agent):
+    /// the call is refused when the agent's card was not read lately (`[leader] card_read_minutes`).
+    pub leader_session: Option<String>,
 }
 
 /// What a `dry_run` call collects instead of acting: every refusal (not only the first) and
@@ -675,6 +678,22 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         "{}",
         roomia_core::route::NO_AGENTS_INSTALLED
     );
+    if let Some(session) = options
+        .leader_session
+        .as_deref()
+        .filter(|_| !options.dry_run)
+    {
+        // An auto call is checked against the agent routing ranks first.
+        for agent in agents.iter().take(if auto { 1 } else { agents.len() }) {
+            roomia_core::card_reads::check(
+                room.path(),
+                session,
+                agent.name(),
+                policy.leader.card_read_minutes,
+                chrono::Utc::now(),
+            )?;
+        }
+    }
     // An explicit call is checked the same way from the CLI and from MCP.
     let checked = !auto;
     let measured = |instance: &Instance| matches!(instance.adapter(), Agent::Claude | Agent::Codex);

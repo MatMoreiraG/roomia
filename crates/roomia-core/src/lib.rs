@@ -11,6 +11,7 @@ pub mod blame;
 pub mod burn;
 pub mod call_approval;
 pub mod call_policy;
+pub mod card_reads;
 pub mod check;
 pub mod contract;
 pub mod cost_summary;

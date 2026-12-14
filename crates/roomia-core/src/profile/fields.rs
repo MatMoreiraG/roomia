@@ -390,6 +390,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Finished unread jobs allowed before the leader starts another call; 0 for no limit.",
     },
     RoomField {
+        key: "leader.card_read_minutes",
+        section: "leader",
+        label: "Agent card read window",
+        kind: integer(0, None),
+        applies: Applies::Live,
+        default: DefaultValue::Integer(30),
+        help: "A call to an agent is refused when the leader last read its card more than this many minutes ago; 0 turns the check off.",
+    },
+    RoomField {
         key: "leader.require_model_reason",
         section: "leader",
         label: "Require model override reason",
