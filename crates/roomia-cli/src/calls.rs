@@ -782,6 +782,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 instance.adapter().name(),
                 options.role.as_deref(),
             )?;
+            refuse_agy_above_intern(instance.adapter().name(), &grant)?;
             // A fallback must already qualify for the requested role. Ask only for the primary.
             ensure!(
                 index == 0 || grant.above.is_none(),
@@ -1807,6 +1808,18 @@ fn model_refusal(account: &str, adapter: &str, model: &str) -> String {
     )
 }
 
+/// A headless agy call denies every tool, so a role above its highest one (intern unless
+/// routing.toml raises it) changes nothing: refused before any approval or spend.
+fn refuse_agy_above_intern(adapter: &str, grant: &roles::Grant) -> Result<()> {
+    ensure!(
+        adapter != "agy" || grant.above.is_none(),
+        "agy: role {} is above its highest role, intern. A headless agy call cannot use tools, \
+         so it only answers from the prompt; read agent_manual for agy. No job was started.",
+        grant.role
+    );
+    Ok(())
+}
+
 /// Refuses a model the account's plan cannot use, before a chair or a worktree is taken. The
 /// rule is `plans::refused_on_plan`: a model the research does not list goes through.
 fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<()> {
@@ -1828,6 +1841,24 @@ fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_refuses_a_role_above_intern_with_the_reason() {
+        let above = roles::Grant {
+            role: roles::Role::Operator,
+            above: Some(roles::Role::Viewer),
+        };
+        let error = refuse_agy_above_intern("agy", &above)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot use tools") && error.contains("agent_manual for agy"));
+        assert!(refuse_agy_above_intern("codex", &above).is_ok());
+        let inside = roles::Grant {
+            role: roles::Role::Viewer,
+            above: None,
+        };
+        assert!(refuse_agy_above_intern("agy", &inside).is_ok());
+    }
     use roomia_core::call_policy::{
         Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,
     };

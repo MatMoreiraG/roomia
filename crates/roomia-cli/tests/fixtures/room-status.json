@@ -37,12 +37,12 @@
         {
           "adapter": "agy",
           "agent": "agy",
-          "allowed_roles": ["intern", "junior", "senior"],
-          "approval_roles": [],
+          "allowed_roles": ["intern"],
+          "approval_roles": ["junior", "senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "intern",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "intern"
         },
         {
           "adapter": "opencode",
@@ -284,12 +284,12 @@
         {
           "adapter": "agy",
           "agent": "agy",
-          "allowed_roles": ["intern", "junior", "senior"],
-          "approval_roles": [],
+          "allowed_roles": ["intern"],
+          "approval_roles": ["junior", "senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "intern",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "intern"
         },
         {
           "adapter": "opencode",

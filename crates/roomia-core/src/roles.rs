@@ -417,10 +417,11 @@ impl Assignment {
 }
 
 /// The highest role an agent gets without asking when routing.toml does not set one. Cursor and
-/// Devin cannot turn their shell off in a headless call, so they need senior to run at all.
+/// Devin cannot turn their shell off in a headless call, so they need senior to run at all. A
+/// headless agy call denies every tool, so a higher role changes nothing and it stays at intern.
 pub(crate) fn default_role(adapter: &str) -> Role {
     match adapter {
-        "codex" | "claude" | "agy" | "cursor" | "devin" => Role::Operator,
+        "codex" | "claude" | "cursor" | "devin" => Role::Operator,
         "opencode" | "copilot" => Role::Contributor,
         _ => Role::Viewer,
     }
@@ -1103,7 +1104,7 @@ mod tests {
         for (adapter, ceiling) in [
             ("codex", Role::Operator),
             ("claude", Role::Operator),
-            ("agy", Role::Operator),
+            ("agy", Role::Viewer),
             ("cursor", Role::Operator),
             ("devin", Role::Operator),
             ("opencode", Role::Contributor),
