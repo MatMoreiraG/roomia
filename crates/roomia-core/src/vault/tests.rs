@@ -345,6 +345,27 @@ fn an_edited_template_is_not_overwritten() {
 }
 
 #[test]
+fn init_replaces_the_old_index_sentence() {
+    let fixture = Fixture::plain();
+    let index = fixture.vault.root().join("index.md");
+    fs::write(&index, OLD_INDEX_NOTE).expect("old index");
+    fixture.vault.commit(CODE_WRITER, "Old index").expect("commit");
+    Vault::init(&fixture.room, &fixture.workspace).expect("init again");
+    assert_eq!(fs::read_to_string(&index).expect("index.md"), INDEX_NOTE);
+}
+
+#[test]
+fn init_leaves_a_different_index_alone() {
+    let fixture = Fixture::plain();
+    let index = fixture.vault.root().join("index.md");
+    let custom = "---\nwriter: roomia\n---\n# Vault\n\nMy own words.\n";
+    fs::write(&index, custom).expect("index");
+    fixture.vault.commit(CODE_WRITER, "Custom index").expect("commit");
+    Vault::init(&fixture.room, &fixture.workspace).expect("init again");
+    assert_eq!(fs::read_to_string(&index).expect("index.md"), custom);
+}
+
+#[test]
 fn slugs_take_six_words() {
     assert_eq!(
         slug("Reap must skip processes holding a jobs/*.run lock"),
