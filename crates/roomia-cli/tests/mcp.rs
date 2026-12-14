@@ -26,7 +26,22 @@ const OUTSIDE_REASON: &str = "standalone: fixture work.";
 
 const OUTSIDE_CALL: [&str; 3] = ["call", "--plan=none", "--reason=standalone: fixture work."];
 
-fn tool(id: u32, name: &str, arguments: Value) -> Value {
+/// An MCP `tools/call` request. These tests read the reply of the call itself, so a delegating
+/// call without `background` waits in the foreground; pass `null` to send it omitted.
+fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
+    if matches!(name, "call_agent" | "job_continue") {
+        if let Some(arguments) = arguments.as_object_mut() {
+            match arguments.get("background") {
+                None => {
+                    arguments.insert("background".into(), json!(false));
+                }
+                Some(Value::Null) => {
+                    arguments.remove("background");
+                }
+                Some(_) => {}
+            }
+        }
+    }
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
 }
 
