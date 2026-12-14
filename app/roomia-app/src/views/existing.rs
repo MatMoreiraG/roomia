@@ -9,14 +9,14 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div,
     prelude::*, px,
 };
-use roomia_core::leaders::{Activity, Grace, LeftoverProcess, TakeOver};
+use roomia_core::leaders::{Activity, Grace, TakeOver};
 
 use super::{
     RoomiaApp,
     widgets::{button, hsla, tint_dot},
 };
 use crate::state::{
-    existing::{self, ExistingLeader, Resume},
+    existing::{self, ExistingLeader, Leftovers, Resume},
     leader::Launch,
     room::RoomDetails,
 };
@@ -39,7 +39,7 @@ pub enum Stage {
     Ending,
     CheckingLeftovers,
     /// The leader exited. Ask about the processes still running.
-    LeftOver(Vec<LeftoverProcess>),
+    LeftOver(Leftovers),
     /// It could not be ended or confirmed gone; nothing was resumed.
     Failed(String),
 }
@@ -282,7 +282,7 @@ impl RoomiaApp {
                 };
                 let stage = match ended {
                     Ok(Resume::Ready) => return this.resume_ended(takeover, window, cx),
-                    Ok(Resume::AskAbout(processes)) => Stage::LeftOver(processes),
+                    Ok(Resume::AskAbout(leftovers)) => Stage::LeftOver(leftovers),
                     Err(why) => Stage::Failed(why),
                 };
                 this.takeover = Some(Takeover { stage, ..takeover });
@@ -473,19 +473,27 @@ impl RoomiaApp {
             .child(div().text_color(hsla(color)).child(text))
             .when_some(
                 match &takeover.stage {
-                    Stage::LeftOver(processes) => Some(processes),
+                    Stage::LeftOver(leftovers) => Some(leftovers),
                     _ => None,
                 },
-                |el, processes| {
+                |el, leftovers| {
                     el.child(
                         div()
                             .id("takeover-leftovers")
                             .max_h(px(s.zone_height))
                             .overflow_y_scroll()
-                            .children(processes.iter().map(|process| {
+                            .children(leftovers.remaining.iter().map(|process| {
                                 div().child(format!("{} (PID {})", process.name, process.pid))
                             })),
                     )
+                    .when(!leftovers.replaced.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.faint))
+                                .child("older roomia processes (replaced by an install)"),
+                        )
+                    })
                 },
             )
             .when(!busy, |el| {

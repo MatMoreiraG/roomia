@@ -126,17 +126,39 @@ pub fn activity(record: &Record, sample: Duration) -> Activity {
     leaders::activity(record, sample)
 }
 
+/// The processes still worth showing after the other leader exited, apart from the ones that are
+/// not its leftovers at all.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Leftovers {
+    /// The old leader's processes that still run; these need a decision.
+    pub remaining: Vec<LeftoverProcess>,
+    /// Older roomia processes whose binary an install replaced (`... (deleted)`); mentioned in one
+    /// short line, never blocking.
+    pub replaced: Vec<LeftoverProcess>,
+}
+
+impl Leftovers {
+    /// `Ready` once nothing remains that needs a decision.
+    fn into_resume(self) -> Resume {
+        if self.remaining.is_empty() {
+            Resume::Ready
+        } else {
+            Resume::AskAbout(self)
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resume {
     Ready,
-    AskAbout(Vec<LeftoverProcess>),
+    AskAbout(Leftovers),
 }
 
 /// End the other leader. Ask before resuming if any remaining processes need attention.
 pub fn end_for_resume(record: &Record, grace: Grace) -> Result<Resume, String> {
     match leaders::end(record, grace) {
         Ok(Ended::Gone { .. }) => Ok(Resume::Ready),
-        Ok(Ended::LeftOver { processes, .. }) => Ok(Resume::AskAbout(processes)),
+        Ok(Ended::LeftOver { processes, .. }) => Ok(resolve(processes)),
         Err(error) => Err(format!(
             "could not end the other leader: {error:#}. Nothing was resumed."
         )),
@@ -145,12 +167,58 @@ pub fn end_for_resume(record: &Record, grace: Grace) -> Result<Resume, String> {
 
 /// Retry after the leader's exit was confirmed. Only check the remaining processes.
 pub fn check_leftovers(record: &Record, wait: Duration) -> Resume {
-    let processes = leaders::wait_for_leftovers(&record.run, wait);
-    if processes.is_empty() {
-        Resume::Ready
-    } else {
-        Resume::AskAbout(processes)
+    resolve(leaders::wait_for_leftovers(&record.run, wait))
+}
+
+/// Split what `wait_for_leftovers` found from the processes that are not the old leader's.
+fn resolve(leftovers: Vec<LeftoverProcess>) -> Resume {
+    let processes = roomia_term::reap::processes();
+    filter_leftovers(std::process::id(), &processes, leftovers).into_resume()
+}
+
+/// The leftovers that are the old leader's, split from the app's own processes and the older
+/// roomia processes an install replaced. Pure: the process list is passed in.
+///
+/// The app's own process and every descendant of it (its terminals, the leader's CLI and the new
+/// session's MCP server) inherited the run id but are not the old leader's, so they are dropped. A
+/// process whose executable an install replaced (`... (deleted)`) is kept apart instead of
+/// blocking.
+pub fn filter_leftovers(
+    own: u32,
+    processes: &[roomia_term::reap::Process],
+    leftovers: Vec<LeftoverProcess>,
+) -> Leftovers {
+    let own_tree = own_tree(processes, own);
+    let mut split = Leftovers::default();
+    for leftover in leftovers {
+        if own_tree.contains(&leftover.pid) {
+            continue;
+        }
+        if leftover.name.ends_with(" (deleted)") {
+            split.replaced.push(leftover);
+        } else {
+            split.remaining.push(leftover);
+        }
     }
+    split
+}
+
+/// `own` and every descendant of it in `processes`.
+fn own_tree(processes: &[roomia_term::reap::Process], own: u32) -> BTreeSet<u32> {
+    let mut found = BTreeSet::from([own]);
+    loop {
+        let before = found.len();
+        found.extend(
+            processes
+                .iter()
+                .filter(|process| found.contains(&process.parent))
+                .map(|process| process.pid),
+        );
+        if found.len() == before {
+            break;
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -311,6 +379,69 @@ mod tests {
         assert_eq!(lead_args(&TakeOver::No("x".into()), false), None);
     }
 
+    fn fake_process(pid: u32, parent: u32) -> roomia_term::reap::Process {
+        roomia_term::reap::Process {
+            pid,
+            parent,
+            session: pid,
+            zombie: false,
+        }
+    }
+
+    fn leftover(pid: u32, name: &str) -> LeftoverProcess {
+        LeftoverProcess {
+            pid,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn filter_leftovers_drops_the_app_and_everything_under_it() {
+        let processes = [
+            fake_process(100, 1),   // the app
+            fake_process(101, 100), // a terminal it started
+            fake_process(102, 101), // the leader's CLI
+            fake_process(103, 102), // the new session's MCP server
+            fake_process(200, 1),   // the old leader's process
+        ];
+        let split = filter_leftovers(
+            100,
+            &processes,
+            vec![
+                leftover(100, "roomia-app"),
+                leftover(101, "sh"),
+                leftover(103, "roomia"),
+                leftover(200, "sleep"),
+            ],
+        );
+        assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
+        assert!(split.replaced.is_empty());
+    }
+
+    #[test]
+    fn filter_leftovers_separates_a_binary_replaced_by_an_install() {
+        let processes = [fake_process(100, 1)];
+        let split = filter_leftovers(
+            100,
+            &processes,
+            vec![leftover(300, "roomia (deleted)"), leftover(301, "claude")],
+        );
+        assert_eq!(split.remaining, vec![leftover(301, "claude")]);
+        assert_eq!(split.replaced, vec![leftover(300, "roomia (deleted)")]);
+    }
+
+    #[test]
+    fn a_replaced_binary_alone_does_not_block() {
+        let split = filter_leftovers(
+            100,
+            &[fake_process(100, 1)],
+            vec![leftover(300, "roomia (deleted)")],
+        );
+        assert!(split.remaining.is_empty());
+        assert_eq!(split.replaced, vec![leftover(300, "roomia (deleted)")]);
+        assert_eq!(split.into_resume(), Resume::Ready);
+    }
+
     /// The whole "resume here and end the other" path with stand-ins: the other leader (started
     /// by this test) is ended and confirmed gone, then the fake `roomia` is started here with
     /// `lead work --resume ID` in the other leader's folder.
@@ -382,16 +513,16 @@ mod tests {
         };
         let ended = end_for_resume(&rec, grace).unwrap();
         reaper.join().unwrap().unwrap();
-        let Resume::AskAbout(processes) = ended else {
+        let Resume::AskAbout(leftovers) = ended else {
             panic!("expected a remaining process, got {ended:?}");
         };
-        assert_eq!(processes.len(), 1);
-        assert_eq!(processes[0].name, "sleep");
-        assert_ne!(processes[0].pid, rec.pid);
+        assert_eq!(leftovers.remaining.len(), 1);
+        assert_eq!(leftovers.remaining[0].name, "sleep");
+        assert_ne!(leftovers.remaining[0].pid, rec.pid);
         assert_eq!(leaders::liveness(&rec), Liveness::Gone);
         assert_eq!(
             check_leftovers(&rec, Duration::ZERO),
-            Resume::AskAbout(processes)
+            Resume::AskAbout(leftovers)
         );
         assert_eq!(check_leftovers(&rec, Duration::from_secs(5)), Resume::Ready);
     }
