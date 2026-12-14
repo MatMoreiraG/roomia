@@ -556,6 +556,15 @@ pub fn review_plan(room_path: &Path) -> Result<ReviewPlan, String> {
     let error = |error: anyhow::Error| format!("{error:#}");
     let mut plan = vault.review_plan().map_err(error)?;
     plan.agents = garden::review_agents(&room).map_err(error)?;
+    // The leader's account is never the default reviewer.
+    if let Some(leader) = std::env::var(roomia_core::instances::LEADER_VAR)
+        .ok()
+        .filter(|name| !name.is_empty())
+    {
+        for agent in plan.agents.iter_mut().filter(|agent| agent.agent == leader) {
+            agent.leader = true;
+        }
+    }
     Ok(plan)
 }
 

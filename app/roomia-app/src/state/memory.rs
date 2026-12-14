@@ -15,7 +15,7 @@ use roomia_core::vault::{
     Listed,
     garden::{
         GardenPlan, GardenRun, GardenSummary, ReviewAgent, ReviewPlan, ReviewSummary,
-        default_reviewer, garden_summary, review_summary,
+        cheap_reviewer, garden_summary, review_summary,
     },
     metrics::ReviewRecord,
     note::{Frontmatter, Note},
@@ -3099,6 +3099,27 @@ pub enum NoteReview {
     Failed(String),
 }
 
+/// The vault section (first folder of the path) with the most notes found stale, and how many.
+/// Ties go to the first name in alphabetical order. `None` when no note is stale.
+pub fn stale_section(notes: &[MemoryNote]) -> Option<(String, usize)> {
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for note in notes.iter().filter(|note| is_stale(note)) {
+        let section = note.path.split_once('/').map_or("", |(dir, _)| dir);
+        *counts.entry(section).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(name, count)| (*count, std::cmp::Reverse(*name)))
+        .map(|(name, count)| {
+            let name = if name.is_empty() { "(top level)" } else { name };
+            (name.to_owned(), count)
+        })
+}
+
+fn is_stale(note: &MemoryNote) -> bool {
+    matches!(note.state, Staleness::MaybeOutdated | Staleness::AnchorLost)
+}
+
 impl NoteReview {
     pub const LABEL: &'static str = "Review pending notes";
     pub const RUNNING_LABEL: &'static str = "Reviewing...";
@@ -3124,7 +3145,7 @@ impl NoteReview {
         *self = match result {
             Ok(plan) => {
                 let count = plan.fitting_count();
-                let reviewer = default_reviewer(&plan.agents);
+                let reviewer = cheap_reviewer(&plan.agents);
                 let model = reviewer.and_then(|index| plan.agents[index].model.clone());
                 Self::Planned {
                     plan,
@@ -3324,7 +3345,8 @@ pub fn review_progress(reviews: &[ReviewRecord]) -> (usize, u64) {
 
 #[cfg(test)]
 mod note_review_tests {
-    use super::{NoteReview, ReviewRun, review_progress};
+    use super::{MemoryNote, NoteReview, ReviewRun, Staleness, review_progress, stale_section};
+    use roomia_core::vault::note::Note;
     use roomia_core::vault::{
         garden::{PendingReview, ReviewAgent, ReviewPlan, ReviewState},
         metrics::ReviewRecord,
@@ -3338,6 +3360,7 @@ mod note_review_tests {
             heavy: true,
             weight: 1,
             quota_left,
+            leader: false,
         }
     }
 
@@ -3390,6 +3413,38 @@ mod note_review_tests {
         assert!(state.can_run());
         let all = planned(50, 100_000_000);
         assert_eq!(all.count(), Some(50), "never above the pending notes");
+    }
+
+    #[test]
+    fn the_default_reviewer_is_never_the_leaders_account() {
+        let mut only = plan(5, 100_000);
+        only.agents = vec![agent("mine", None, true)];
+        only.agents[0].leader = true;
+        let mut state = NoteReview::default();
+        assert!(state.open());
+        state.planned(Ok(only));
+        assert!(state.reviewer().is_none(), "the person must choose");
+        assert!(!state.can_run());
+        state.set_reviewer(0);
+        assert!(state.can_run(), "a choice runs");
+    }
+
+    #[test]
+    fn the_stale_section_is_the_folder_with_most_stale_notes() {
+        let made = |path: &str, state| MemoryNote {
+            path: path.into(),
+            note: Note::parse("---\n---\nx"),
+            state,
+        };
+        let stale = |path: &str| made(path, Staleness::MaybeOutdated);
+        let notes = vec![
+            stale("concepts/a.md"),
+            stale("problems/b.md"),
+            stale("problems/c.md"),
+            made("decisions/d.md", Staleness::Fresh),
+        ];
+        assert_eq!(stale_section(&notes), Some(("problems".to_owned(), 2)));
+        assert_eq!(stale_section(&notes[3..]), None);
     }
 
     #[test]
@@ -3557,6 +3612,8 @@ pub struct MemoryTab {
     pub note_refresh: NoteRefresh,
     /// The "Review pending notes" button's card, run and last result. Not persisted.
     pub note_review: NoteReview,
+    /// The review card was opened from the rebuild button and shows the stale section first.
+    pub rebuild_choice: bool,
     /// The latest result for this room, in completion order.
     pub vault_result: Option<VaultResult>,
     pub error: Option<String>,
@@ -3633,6 +3690,7 @@ impl Default for MemoryTab {
             page_rebuild: PageRebuild::Idle,
             note_refresh: NoteRefresh::Idle,
             note_review: NoteReview::Idle,
+            rebuild_choice: false,
             vault_result: None,
             error: None,
             graph: GraphState::default(),

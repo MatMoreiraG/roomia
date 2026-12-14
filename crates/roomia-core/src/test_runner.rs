@@ -433,7 +433,9 @@ fn workspace_edges(checkout: &Path, prefix: &Path) -> Option<Edges> {
         !exclude.contains(member) && root.join(member).join("Cargo.toml").is_file()
     });
 
-    let workspace_deps = workspace.get("dependencies").and_then(toml::Value::as_table);
+    let workspace_deps = workspace
+        .get("dependencies")
+        .and_then(toml::Value::as_table);
     let mut edges = BTreeMap::new();
     for member in &members {
         let member_path = prefix.join(member);
@@ -1532,7 +1534,10 @@ mod tests {
         assert_eq!(closure.changed, folder_set(&["crates/base"]));
         assert!(closure.dependents.is_empty());
         assert_eq!(closure.other_workspaces, folder_set(&["app"]));
-        assert_eq!(closure.note(), "dependents of crates/base also covered: app");
+        assert_eq!(
+            closure.note(),
+            "dependents of crates/base also covered: app"
+        );
 
         let mut always = Vec::new();
         let changed = vec![PathBuf::from("crates/base/src/lib.rs")];
@@ -1554,7 +1559,10 @@ mod tests {
         fake_app_workspace(&dir, &[("gui", &[("base", "../crates/base")])])?;
         let folders = folders(&[("app", "cargo test --all")]);
         // `solo` is not a dependency of any app member, so the app is left out.
-        assert_eq!(closure_with(&dir, &["crates/solo/src/lib.rs"], &folders), None);
+        assert_eq!(
+            closure_with(&dir, &["crates/solo/src/lib.rs"], &folders),
+            None
+        );
         Ok(())
     }
 
