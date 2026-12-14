@@ -47,7 +47,8 @@ Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The 
   `link_dim_alpha` (default 0.06) for the other links under a hover, and `link_lit_alpha`
   (default 0.95) for the links of the hovered note or region.
   `land_border` is the width in pixels of a continent border on the Map level (default 5.6, from
-  0.5 to 24). `region_name_size` scales the region names on the Map level as a multiplier
+  0.5 to 24). `land_fill_alpha` is the opacity of a continent fill (default 0.072, from 0 to 1);
+  links are drawn under the fill, so a higher value fades them more. `region_name_size` scales the region names on the Map level as a multiplier
   (default 1.25, from 0.5 to 4). `region_name_halo` is the alpha of the dark backing behind a
   region name (default 0.85, from 0 to 1).
 - debug: switches, all off by default. A bad value reads as off, so a typo never rejects the

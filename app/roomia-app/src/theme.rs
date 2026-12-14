@@ -668,6 +668,9 @@ pub struct GraphTheme {
     /// Width in pixels of a continent border on the Map level, at the zoom where the Map
     /// level starts; it grows when zoomed further out so it stays readable.
     pub land_border: f32,
+    /// Opacity of a continent fill on the Map level, 0 to 1. Links are drawn under it, so a
+    /// firmer fill fades them as they enter a continent.
+    pub land_fill_alpha: f32,
     /// Size of a region name on the Map level, as a multiple of its base size.
     pub region_name_size: f32,
     /// How opaque the dark backing behind a region name is, 0 to 1.
@@ -686,6 +689,7 @@ impl Default for GraphTheme {
             lens: 0.6,
             density: Density::Auto,
             land_border: 5.6,
+            land_fill_alpha: 0.072,
             region_name_size: 1.25,
             region_name_halo: 0.85,
             link_rest_alpha: 0.22,
@@ -1175,6 +1179,12 @@ impl Theme {
             return Err(format!(
                 "graph.land_border must be between 0.5 and 24, not {}",
                 g.land_border
+            ));
+        }
+        if !(0.0..=1.0).contains(&g.land_fill_alpha) {
+            return Err(format!(
+                "graph.land_fill_alpha must be between 0 and 1, not {}",
+                g.land_fill_alpha
             ));
         }
         if !(0.5..=4.0).contains(&g.region_name_size) {
@@ -2037,6 +2047,14 @@ mod tests {
         );
         assert_eq!(Theme::parse(&bold.to_toml()).unwrap().graph, bold.graph);
         let graph = Theme::default().graph;
+        assert_eq!(graph.land_fill_alpha, 0.072);
+        assert_eq!(
+            Theme::parse("[graph]\nland_fill_alpha = 1\n")
+                .unwrap()
+                .graph
+                .land_fill_alpha,
+            1.0
+        );
         assert_eq!(
             (
                 graph.link_rest_alpha,
@@ -2064,6 +2082,7 @@ mod tests {
             "[graph]\nlens = 1.5\n",
             "[graph]\nlens = nan\n",
             "[graph]\nland_border = 0\n",
+            "[graph]\nland_fill_alpha = 1.5\n",
             "[graph]\nregion_name_size = 9\n",
             "[graph]\nregion_name_halo = 2\n",
             "[graph]\nlink_rest_alpha = -0.1\n",

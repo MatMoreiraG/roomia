@@ -152,8 +152,6 @@ const LAND_COAST_ALPHA: f32 = 0.85;
 const LAND_DIM_COAST_ALPHA: f32 = 0.5;
 const LAND_HOVER_COAST_ALPHA: f32 = 0.95;
 const LAND_HOVER_TINT: f32 = 0.10;
-/// The land fill at rest, barely there.
-const LAND_TINT: f32 = 0.045;
 /// The other lands' coast and dot alpha while one is hovered.
 const LAND_DIM: f32 = 0.4;
 /// How much border and region names grow when zoomed out past the Map level, at most.
@@ -996,11 +994,11 @@ pub(super) fn build_map_scene(
         let color = c.folder_color(&region.name);
         let hovered = hover == Some(id as u8);
         let fill = Some(color.alpha(if hovered {
-            LAND_HOVER_TINT
+            LAND_HOVER_TINT.max(theme.graph.land_fill_alpha)
         } else if hover.is_some() {
-            LAND_TINT * LAND_DIM
+            theme.graph.land_fill_alpha * LAND_DIM
         } else {
-            LAND_TINT
+            theme.graph.land_fill_alpha
         }));
         let stroke = Some(if hovered {
             color.alpha(LAND_HOVER_COAST_ALPHA)
@@ -1334,6 +1332,27 @@ pub(super) fn paint_scene(
 ) {
     let origin = bounds.origin;
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // Links first, so a continent fill fades them and its border, the dots and the
+        // names stay readable on top.
+        for batch in &scene.edges {
+            if let Some(path) = edge_path(batch, origin) {
+                window.paint_path(path, hsla(batch.color));
+            }
+        }
+        for cable in &scene.cables {
+            if !cable.fan.is_empty()
+                && let Some(path) = edge_shapes_path(&cable.fan, origin)
+            {
+                let mut color = cable.color;
+                color.a *= 0.22;
+                window.paint_path(path, color);
+            }
+        }
+        for cable in &scene.cables {
+            if let Some(path) = cable_path(cable, origin) {
+                window.paint_path(path, cable.color);
+            }
+        }
         for land in &scene.lands {
             if let Some(fill_color) = land.fill
                 && let Some(path) = land_path(land, origin)
@@ -1359,25 +1378,6 @@ pub(super) fn paint_scene(
         }
         for label in &scene.folders {
             paint_label(label, origin, window, cx);
-        }
-        for batch in &scene.edges {
-            if let Some(path) = edge_path(batch, origin) {
-                window.paint_path(path, hsla(batch.color));
-            }
-        }
-        for cable in &scene.cables {
-            if !cable.fan.is_empty()
-                && let Some(path) = edge_shapes_path(&cable.fan, origin)
-            {
-                let mut color = cable.color;
-                color.a *= 0.22;
-                window.paint_path(path, color);
-            }
-        }
-        for cable in &scene.cables {
-            if let Some(path) = cable_path(cable, origin) {
-                window.paint_path(path, cable.color);
-            }
         }
         for node in &scene.nodes {
             let area = disc(origin, node.at, node.radius);
@@ -2440,9 +2440,11 @@ mod tests {
         assert!(scene.halos.is_empty() && scene.folders.is_empty());
         assert!(!scene.region_labels.is_empty());
         assert!(!scene.nodes.is_empty());
-        assert!(scene.lands.iter().all(
-            |land| land.fill.is_some_and(|f| f.a <= LAND_TINT + 1e-6) && land.stroke.is_some()
-        ));
+        assert!(scene.lands.iter().all(|land| {
+            land.fill
+                .is_some_and(|f| f.a <= theme.graph.land_fill_alpha + 1e-6)
+                && land.stroke.is_some()
+        }));
         graph.hover = None;
 
         // The pointer over a region's core hovers that region, not a note.
@@ -2484,7 +2486,10 @@ mod tests {
         assert!(scene.labels.is_empty());
         for land in &scene.lands {
             assert!(!land.contours.is_empty());
-            assert!(land.fill.is_some_and(|f| f.a <= LAND_TINT + 1e-6));
+            assert!(
+                land.fill
+                    .is_some_and(|f| f.a <= theme.graph.land_fill_alpha + 1e-6)
+            );
             let stroke = land.stroke.expect("coastline stroke");
             let folder = theme
                 .colors
@@ -2971,7 +2976,7 @@ mod tests {
             .iter()
             .filter(|l| l.region != target_sub)
         {
-            assert!(other.fill.unwrap().a <= LAND_TINT + 1e-6);
+            assert!(other.fill.unwrap().a <= theme.graph.land_fill_alpha + 1e-6);
             let calm_other = scene
                 .lands
                 .iter()
