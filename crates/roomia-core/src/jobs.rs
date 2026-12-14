@@ -2915,6 +2915,44 @@ impl Jobs {
         job_result: impl FnOnce(&T) -> Value,
         submission: Submission,
     ) -> Result<T> {
+        self.run_sync_in(None, agent, config, task, execute, job_result, submission)
+    }
+
+    /// Runs a call in the chair `holder` keeps, such as the resolver of its merge conflict. A job
+    /// holds its chair until its check gate passes, so a call that works for it must not wait for
+    /// another one. The chair is handed back before the call is settled. A holder without a chair
+    /// makes this an ordinary [`Jobs::run_sync`].
+    pub(crate) fn run_in_chair_of<T>(
+        &self,
+        holder: &str,
+        agent: &str,
+        config: &Config,
+        task: &str,
+        execute: impl FnOnce(&str) -> Result<T>,
+        job_result: impl FnOnce(&T) -> Value,
+    ) -> Result<T> {
+        self.run_sync_in(
+            Some(holder),
+            agent,
+            config,
+            task,
+            execute,
+            job_result,
+            Submission::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_sync_in<T>(
+        &self,
+        holder: Option<&str>,
+        agent: &str,
+        config: &Config,
+        task: &str,
+        execute: impl FnOnce(&str) -> Result<T>,
+        job_result: impl FnOnce(&T) -> Value,
+        submission: Submission,
+    ) -> Result<T> {
         let room = self.0.parent().context("missing room")?;
         let capacity = RoomPolicy::load(room)?.chairs;
         let settings = Settings::load(room)?;
@@ -2938,18 +2976,58 @@ impl Jobs {
             }
             let mut job = Job::queued(id.clone(), agent, config, task, process::id());
             Self::apply_submission(&mut job, submission, link.as_ref());
-            self.seat_submission(room, &job, capacity, &settings, link)
-                .map_err(|error| self.discard_start(&id, error))?;
+            let lent = match holder {
+                Some(holder) => self
+                    .lend_chair(holder, &mut job)
+                    .map_err(|error| self.discard_start(&id, error))?,
+                None => false,
+            };
+            if !lent {
+                self.seat_submission(room, &job, capacity, &settings, link)
+                    .map_err(|error| self.discard_start(&id, error))?;
+            }
             (id, log)
         };
         let run = with_output(&id, log, false, || {
             self.await_chair(&id)?;
             execute(&id)
         });
+        if let Some(holder) = holder {
+            self.return_lent_chair(holder, &id)?;
+        }
         let finish = self.finish(&id, run.as_ref().map(job_result));
         let result = run?;
         finish?;
         Ok(result)
+    }
+
+    /// Moves the chair of `holder` to `borrower` and saves both. Returns false, saving nothing,
+    /// when `holder` has no chair. The caller holds the jobs lock.
+    fn lend_chair(&self, holder: &str, borrower: &mut Job) -> Result<bool> {
+        let mut lender = self.read(holder)?;
+        if !lender.has_seat() {
+            return Ok(false);
+        }
+        borrower.chair = lender.chair.take();
+        borrower.status = Status::Running;
+        borrower.started = Utc::now();
+        self.save(&lender)?;
+        self.save(borrower)?;
+        Ok(true)
+    }
+
+    /// Gives the chair `borrower` still has back to `holder`, in one step under the jobs lock so
+    /// no queued job takes it in between.
+    fn return_lent_chair(&self, holder: &str, borrower: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut borrower = self.read(borrower)?;
+        let mut lender = self.read(holder)?;
+        if lender.chair.is_some() || !(lender.status.seated() || lender.status == Status::Merging) {
+            return Ok(());
+        }
+        lender.chair = borrower.chair.take();
+        self.save(&borrower)?;
+        self.save(&lender)
     }
 
     fn finish(&self, id: &str, run: Result<Value, &anyhow::Error>) -> Result<()> {

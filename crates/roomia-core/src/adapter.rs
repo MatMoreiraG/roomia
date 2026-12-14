@@ -929,7 +929,9 @@ pub(crate) fn resolve_merge_conflict_with(
         .collect();
     CONFLICT_CHECKOUT.with(|checkout| {
         let previous = checkout.replace(Some(job.to_owned()));
-        let result = jobs.run_sync(
+        // The resolver works for this job, in the chair it still holds.
+        let result = jobs.run_in_chair_of(
+            job,
             adapter,
             &config,
             prompt,

@@ -2759,7 +2759,7 @@ mod tests {
                 let parent = commit(&fx.project, "seed", "leader change\n")?;
                 jobs.enter_merge(id)?;
                 let resolve = |room: &Room, job: &str, policy: &MergePolicy, prompt: &str| {
-                    adapter::resolve_merge_conflict_with(
+                    let resolved = adapter::resolve_merge_conflict_with(
                         room,
                         job,
                         policy,
@@ -2804,7 +2804,10 @@ mod tests {
                                 },
                             )
                         },
-                    )
+                    );
+                    // The borrowed chair is back with the job, however the resolver ended.
+                    assert!(Jobs::owns_chair(room.path(), id, "codex"));
+                    resolved
                 };
                 let outcome = process_with(&fx.room, &jobs, id, pending, &resolve);
                 assert_eq!(jobs::current_id().as_deref(), Some(id));
