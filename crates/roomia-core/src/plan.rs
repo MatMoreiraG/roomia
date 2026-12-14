@@ -226,10 +226,10 @@ pub fn assign(groups: &[Group], ranked: &[Ranked], writes: &[bool]) -> Vec<Optio
             let pick = (0..ranked.len())
                 .filter(|&rank| !(writes && ranked[rank].intern_only))
                 .min_by_key(|&rank| {
-                let count = counts.get(&(group.stage, rank)).copied().unwrap_or(0);
-                let full = ranked[rank].chairs.is_some_and(|chairs| count >= chairs);
-                (ranked[rank].quota_note.is_some(), full, count, rank)
-            })?;
+                    let count = counts.get(&(group.stage, rank)).copied().unwrap_or(0);
+                    let full = ranked[rank].chairs.is_some_and(|chairs| count >= chairs);
+                    (ranked[rank].quota_note.is_some(), full, count, rank)
+                })?;
             *counts.entry((group.stage, pick)).or_default() += 1;
             Some(pick)
         })
@@ -336,7 +336,7 @@ pub fn order_last(groups: Vec<Group>, ordered: &[bool]) -> (Vec<Group>, Vec<bool
     let mut groups: Vec<Group> = items.iter().map(|(group, _)| group.clone()).collect();
     let flags: Vec<bool> = items.iter().map(|(_, flag)| *flag).collect();
     // The tasks moved, so numbers in `after` are rebuilt from the paths, then the rule is added.
-    for index in 0..groups.len() {
+    for (index, &flagged) in flags.iter().enumerate() {
         let (earlier, rest) = groups.split_at_mut(index);
         let group = &mut rest[0];
         let mut after: BTreeSet<usize> = earlier
@@ -345,7 +345,7 @@ pub fn order_last(groups: Vec<Group>, ordered: &[bool]) -> (Vec<Group>, Vec<bool
             .filter(|(_, other)| other.overlaps(group))
             .map(|(number, _)| number + 1)
             .collect();
-        if flags[index] {
+        if flagged {
             after.extend(1..=first_flagged);
         }
         group.after = after.into_iter().collect();
@@ -641,7 +641,10 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
         .iter()
         .map(|group| {
             let paths: Vec<String> = group.areas.iter().map(Area::shown).collect();
-            needs_write(&format!("{goal} {}", paths.join(" ")), inputs.kind.as_deref())
+            needs_write(
+                &format!("{goal} {}", paths.join(" ")),
+                inputs.kind.as_deref(),
+            )
         })
         .collect();
     let picks = assign(&groups, &ranked, &writes);
@@ -1338,7 +1341,10 @@ mod tests {
             );
         }
         let text = plan.text(str::to_owned);
-        assert!(text.contains("claude2 skipped: weekly share used"), "{text}");
+        assert!(
+            text.contains("claude2 skipped: weekly share used"),
+            "{text}"
+        );
         Ok(())
     }
 
@@ -1370,7 +1376,9 @@ mod tests {
         assert!(!plan.tasks[0].read_only);
         assert_eq!(plan.tasks[0].agent.as_deref(), Some("codex"));
         assert!(
-            plan.tasks[0].reason.contains("agy skipped: role ceiling is intern"),
+            plan.tasks[0]
+                .reason
+                .contains("agy skipped: role ceiling is intern"),
             "{}",
             plan.tasks[0].reason
         );
