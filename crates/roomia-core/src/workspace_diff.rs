@@ -498,6 +498,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn scan_skips_symlink_entries_and_roots() -> Result<()> {
         use std::os::unix::fs::symlink;
@@ -522,6 +523,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_cargo_manifest_still_marks_the_target_directory() -> Result<()> {
         use std::os::unix::fs::symlink;
@@ -540,6 +542,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn cargo_target_summary_ignores_symlinks() -> Result<()> {
         use std::{os::unix::fs::symlink, time::Duration};

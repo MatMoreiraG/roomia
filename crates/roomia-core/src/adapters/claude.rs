@@ -1000,6 +1000,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejected_five_hour_rate_limit_reports_account_limit_and_marks_partial_work() -> Result<()> {
         use std::os::unix::process::ExitStatusExt;

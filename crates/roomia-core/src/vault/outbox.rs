@@ -431,6 +431,7 @@ A job that holds the lock for a long test run delays every job behind it.
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_harvested_note_is_filed_through_the_validator_once() -> Result<()> {
         let fx = Fixture::new();

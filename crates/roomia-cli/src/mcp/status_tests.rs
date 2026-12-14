@@ -1,13 +1,13 @@
-use std::{
-    fs,
-    os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
-};
+use std::{fs, path::Path};
+
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 use chrono::TimeDelta;
 
 use super::*;
 
+#[cfg(unix)]
 #[test]
 fn room_status_matches_legacy_snapshots() {
     crate::with_test_home(
@@ -47,6 +47,7 @@ fn room_status_includes_active_phase_text() {
     );
 }
 
+#[cfg(unix)]
 fn compare_status(home: &Path) -> Result<()> {
     // The snapshots show the senior role on, its default where a real sandbox exists. Elsewhere
     // it starts off and every agent's role lists differ.

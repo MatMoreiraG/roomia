@@ -190,6 +190,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_state_inside_a_room_opened_through_a_symlink() -> Result<()> {
         let dir = tempfile::tempdir()?;

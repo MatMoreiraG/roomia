@@ -4,10 +4,12 @@
 use std::{
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result};
 use roomia_core::{room::Room, route::Settings};
@@ -51,6 +53,7 @@ impl Fixture {
     fn install(&self, name: &str) -> Result<()> {
         let path = self.home().join("bin").join(name);
         fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
         Ok(())
     }
@@ -940,6 +943,7 @@ fn profile_check_reports_a_bad_file_with_its_line_and_does_not_check_readiness()
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn profile_check_probes_a_login_without_writing_the_status_cache() -> Result<()> {
     let fixture = Fixture::new()?;

@@ -294,6 +294,7 @@ mod tests {
         assert!(!card.contains("## Room notes"), "{card}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn notes_outside_the_dir_are_ignored() {
         let root = tempfile::tempdir().unwrap();

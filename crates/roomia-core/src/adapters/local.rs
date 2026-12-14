@@ -666,7 +666,10 @@ fn healthy(room: &Room) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -695,6 +698,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_refused_call_leaves_no_failed_job() -> Result<()> {
         let dir = tempfile::tempdir()?;

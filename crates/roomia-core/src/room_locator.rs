@@ -395,6 +395,7 @@ fn absent(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use super::*;
@@ -484,6 +485,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn supplied_alias_relinks_a_cross_parent_move() -> Result<()> {
         let root = tempfile::tempdir()?;

@@ -1,9 +1,11 @@
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result, ensure};
 use roomia_core::{
@@ -186,6 +188,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fixture-session"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"First reply line.\nSecond reply line."}}'
 "#,
         )?;
+        #[cfg(unix)]
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
         self.stdout(".", &["trust"])?;
         let mut args = vec!["call", "vault-chair", draft, "--effort", "high"];

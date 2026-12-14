@@ -448,6 +448,7 @@ fn caches_claude_statusline_readings_per_account() -> Result<()> {
 /// A leader session running from `~/.claude-claude2` (the owner's interactive launcher) is the
 /// registered account claude2, not an unknown account or the primary: its status line reading
 /// lands on claude2, the briefing names it as the leader and lists the primary as an agent.
+#[cfg(unix)]
 #[test]
 fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result<()> {
     let root = tempfile::tempdir()?;

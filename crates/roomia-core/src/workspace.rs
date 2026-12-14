@@ -3883,6 +3883,7 @@ mod tests {
         assert!(worktree_git(&job.project, ["show-ref", "--verify", &job.base_ref]).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn checkout_estimate_counts_tracked_files_and_ignored_build_output() -> Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -4291,6 +4292,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn integration_imports_executable_without_running_it_as_a_hook() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -4425,6 +4427,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_modified_job_alternates_and_object_symlinks() -> Result<()> {
         let (_dir, project) = worktree_project()?;
@@ -4531,6 +4534,7 @@ mod tests {
         git_text(project, &["rev-parse", "HEAD"])
     }
 
+    #[cfg(unix)]
     #[test]
     fn seal_refuses_each_tamper_case() -> Result<()> {
         type Tamper = fn(&Worktree) -> Result<()>;

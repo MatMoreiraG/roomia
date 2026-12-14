@@ -1,13 +1,18 @@
 //! `roomia lead NAME` for each leader CLI, against fake executables that record their arguments
 //! and environment.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result};
 use roomia_core::room::Room;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
 mod terminal;
+#[cfg(unix)]
 use terminal::terminal_output;
 
 struct Fixture {
@@ -27,10 +32,12 @@ impl Fixture {
     }
 
     /// A fake `cli` that writes its arguments (one per line) and environment next to it.
+    #[cfg(unix)]
     fn fake(&self, cli: &str) -> Result<()> {
         self.fake_with(cli, "")
     }
 
+    #[cfg(unix)]
     fn fake_with(&self, cli: &str, script: &str) -> Result<()> {
         let path = self.home().join(cli);
         fs::write(
@@ -115,6 +122,7 @@ impl Fixture {
     }
 }
 
+#[cfg(unix)]
 fn run(command: &mut Command) -> Result<std::process::Output> {
     let output = terminal_output(command)?;
     anyhow::ensure!(
@@ -335,6 +343,7 @@ fn stderr(output: &std::process::Output) -> String {
 const PLUGIN_CHANNEL: [&str; 2] = ["--channels", "plugin:roomia@roomia-local"];
 const DEV_CHANNEL: [&str; 2] = ["--dangerously-load-development-channels", "server:roomia"];
 
+#[cfg(unix)]
 #[test]
 fn claude_lead_installs_the_channel_plugin_in_local_scope_and_drops_the_old_entry() -> Result<()> {
     let claude = Claude::new()?;
@@ -426,6 +435,7 @@ fn claude_lead_installs_the_channel_plugin_in_local_scope_and_drops_the_old_entr
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn claude_lead_migrates_the_legacy_channel_plugin_in_local_scope() -> Result<()> {
     let claude = Claude::new()?;
@@ -487,6 +497,7 @@ fn claude_lead_migrates_the_legacy_channel_plugin_in_local_scope() -> Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn claude_lead_falls_back_to_the_development_channel_when_the_plugin_fails() -> Result<()> {
     let claude = Claude::new()?;
@@ -516,6 +527,7 @@ fn claude_lead_falls_back_to_the_development_channel_when_the_plugin_fails() -> 
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn claude_lead_before_2_1_341_registers_the_channel_server_in_local_scope_and_replaces_a_stale_one()
 -> Result<()> {
@@ -578,6 +590,7 @@ fn claude_lead_before_2_1_341_registers_the_channel_server_in_local_scope_and_re
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn claude_lead_keeps_a_foreign_roomia_entry_and_falls_back_on_failure() -> Result<()> {
     let claude = Claude::new()?;
@@ -615,6 +628,7 @@ fn claude_lead_keeps_a_foreign_roomia_entry_and_falls_back_on_failure() -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn claude_lead_without_notices_removes_a_leftover_channel_entry() -> Result<()> {
     let claude = Claude::new()?;
@@ -651,6 +665,7 @@ fn claude_lead_without_notices_removes_a_leftover_channel_entry() -> Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn opencode_leads_with_roomia_in_its_config_content_and_keeps_its_own_environment() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -698,6 +713,7 @@ fn opencode_leads_with_roomia_in_its_config_content_and_keeps_its_own_environmen
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn copilot_leads_with_an_additional_mcp_config() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -740,6 +756,7 @@ fn copilot_leads_with_an_additional_mcp_config() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn agy_registers_roomia_before_starting_and_preserves_other_servers() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -814,6 +831,7 @@ fn agy_registers_roomia_before_starting_and_preserves_other_servers() -> Result<
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn an_unknown_leader_names_the_supported_clis() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -856,6 +874,7 @@ exit 3
 "#;
 
 impl Fixture {
+    #[cfg(unix)]
     fn fake_recorded(&self) -> Result<()> {
         let path = self.home().join("copilot");
         fs::write(&path, FAKE_RECORDED)?;
@@ -880,6 +899,7 @@ impl Fixture {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn lead_records_the_running_leader_and_removes_the_record_when_it_exits() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -924,6 +944,7 @@ fn lead_records_the_running_leader_and_removes_the_record_when_it_exits() -> Res
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn lead_passes_a_terminate_signal_on_to_the_leader_and_still_removes_its_record() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -936,6 +957,7 @@ fn lead_passes_a_terminate_signal_on_to_the_leader_and_still_removes_its_record(
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn codex_gets_the_leader_run_id_in_its_mcp_server_env() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -948,6 +970,7 @@ fn codex_gets_the_leader_run_id_in_its_mcp_server_env() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn lead_resumes_or_branches_each_program_its_own_way() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -994,6 +1017,7 @@ exit 0
 
 impl Fixture {
     /// The room's vault, initialised, and a fake leader for [`FAKE_NOTE_LEADER`].
+    #[cfg(unix)]
     fn note_leader(&self) -> Result<roomia_core::vault::Vault> {
         let vault = roomia_core::vault::Vault::init(self.room.path(), &self.room.workspace())?;
         let path = self.home().join("copilot");
@@ -1032,6 +1056,7 @@ fn leader_notes(vault: &roomia_core::vault::Vault) -> Vec<(String, String)> {
     notes
 }
 
+#[cfg(unix)]
 #[test]
 fn lead_exit_without_a_note_writes_a_skeleton() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -1054,6 +1079,7 @@ fn lead_exit_without_a_note_writes_a_skeleton() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_leader_note_written_during_the_run_leaves_no_skeleton() -> Result<()> {
     let fixture = Fixture::new()?;
