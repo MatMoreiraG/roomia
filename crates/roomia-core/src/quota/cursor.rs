@@ -43,11 +43,7 @@ const USAGE_IS_REMAINING: bool = true;
 
 /// Percent used, from the percent `agent usage` printed (see [`USAGE_IS_REMAINING`]).
 fn used_percent(printed: f32, remaining: bool) -> f32 {
-    if remaining {
-        100.0 - printed
-    } else {
-        printed
-    }
+    if remaining { 100.0 - printed } else { printed }
 }
 
 pub fn read_cursor(home: &Path, now: DateTime<Utc>) -> Quota {
