@@ -1056,6 +1056,7 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
+        let f = &theme.finder;
         let hits = self.memory.finder_hits();
         let row = self.memory.finder_row.min(hits.len().saturating_sub(1));
         let heading = if self.memory.finder_query.trim().is_empty() {
@@ -1096,6 +1097,10 @@ impl RoomiaApp {
             .children(hits.into_iter().enumerate().map(|(position, hit)| {
                 let path = hit.path.clone();
                 let selected = position == row;
+                let tag = hit
+                    .strongest()
+                    .zip(crate::state::finder::tag_label(&hit))
+                    .map(|(reason, label)| (label, f.color(reason)));
                 div()
                     .id(ElementId::NamedInteger(
                         "memory-finder-hit".into(),
@@ -1112,12 +1117,32 @@ impl RoomiaApp {
                     .when(!selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
                     .child(
                         div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.text))
-                            .child(hit.title),
+                            .flex()
+                            .items_center()
+                            .gap(px(s.pad_small))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.text))
+                                    .child(hit.title),
+                            )
+                            .when_some(tag, |el, (label, color)| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(f.tag_pad))
+                                        .rounded(px(f.tag_radius))
+                                        .bg(hsla(color.fade(f.tag_fill_alpha)))
+                                        .text_size(px(f.tag_size))
+                                        .text_color(hsla(color))
+                                        .child(label),
+                                )
+                            }),
                     )
                     .child(
                         div()

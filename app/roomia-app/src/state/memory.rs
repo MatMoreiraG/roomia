@@ -4122,27 +4122,28 @@ impl MemoryTab {
         self.selected.as_deref()
     }
 
-    #[cfg(test)]
     /// The Finder rows for the box text: the best notes, or the recent ones when it is empty.
     pub fn finder_hits(&self) -> Vec<Hit> {
-        let aliases: Vec<Vec<&str>> = self
-            .notes()
+        let notes = self.notes();
+        let aliases: Vec<Vec<&str>> = notes.iter().map(|note| note.note.aliases()).collect();
+        let tags: Vec<Vec<&str>> = notes.iter().map(|note| note.note.list("tags")).collect();
+        let links: Vec<Vec<String>> = notes.iter().map(|note| note.note.links()).collect();
+        let titles: Vec<String> = notes.iter().map(note_title).collect();
+        let candidates: Vec<Candidate> = notes
             .iter()
-            .map(|note| note.note.aliases())
-            .collect();
-        let titles: Vec<String> = self.notes().iter().map(note_title).collect();
-        let candidates: Vec<Candidate> = self
-            .notes()
-            .iter()
-            .zip(&aliases)
-            .zip(&titles)
-            .map(|((note, aliases), title)| Candidate {
+            .enumerate()
+            .map(|(index, note)| Candidate {
                 path: &note.path,
-                title,
-                aliases,
+                title: &titles[index],
+                aliases: &aliases[index],
                 link_target: md_stem(&note.path),
+                links: &links[index],
+                author: note.note.writer(),
+                tags: &tags[index],
                 summary: note.note.summary(),
                 body: &note.note.body,
+                date: note.note.created(),
+                written: note.note.belongs_to_user(),
             })
             .collect();
         finder::search(&self.finder_query, &candidates, &self.recents, FINDER_ROWS)

@@ -159,6 +159,8 @@ pub struct Theme {
     pub transparency: Transparency,
     pub motion: Motion,
     pub graph: GraphTheme,
+    /// The Memory Finder's reason tags.
+    pub finder: FinderTheme,
     /// Debug switches (Settings, Misc, Debug options).
     pub debug: DebugTheme,
     pub terminal: TerminalTheme,
@@ -699,6 +701,62 @@ impl Default for GraphTheme {
     }
 }
 
+/// The Memory Finder's reason tag, the small word at the right edge of a row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FinderTheme {
+    /// Text size of the tag in pixels.
+    pub tag_size: f32,
+    /// Space left and right of the tag text in pixels.
+    pub tag_pad: f32,
+    /// Corner radius of the tag in pixels.
+    pub tag_radius: f32,
+    /// Opacity of the tag's background, 0 to 1 (the text stays opaque).
+    pub tag_fill_alpha: f32,
+    /// Tag colour for each reason, which also tints its background.
+    pub title: Color,
+    pub alias: Color,
+    pub author: Color,
+    pub tag: Color,
+    pub heading: Color,
+    pub link: Color,
+    pub text: Color,
+}
+
+impl Default for FinderTheme {
+    fn default() -> Self {
+        Self {
+            tag_size: 10.5,
+            tag_pad: 5.0,
+            tag_radius: 4.0,
+            tag_fill_alpha: 0.16,
+            title: Color::rgb(0xe8b84a),
+            alias: Color::rgb(0xd9955a),
+            author: Color::rgb(0xc47fd0),
+            tag: Color::rgb(0x6fb7e8),
+            heading: Color::rgb(0x62c9a8),
+            link: Color::rgb(0x8f9be8),
+            text: Color::rgb(0x8d95a5),
+        }
+    }
+}
+
+impl FinderTheme {
+    /// The colour of the tag for `reason`.
+    pub fn color(&self, reason: crate::state::finder::Reason) -> Color {
+        use crate::state::finder::Reason;
+        match reason {
+            Reason::Title => self.title,
+            Reason::Alias => self.alias,
+            Reason::Author => self.author,
+            Reason::Tag => self.tag,
+            Reason::Heading => self.heading,
+            Reason::Link => self.link,
+            Reason::Text => self.text,
+        }
+    }
+}
+
 /// Debug switches. Every one is off by default and a bad value reads as off, so a typo never
 /// rejects the whole theme.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -828,6 +886,7 @@ impl Default for Theme {
             transparency: Transparency::default(),
             motion: Motion::default(),
             graph: GraphTheme::default(),
+            finder: FinderTheme::default(),
             debug: DebugTheme::default(),
             terminal: TerminalTheme::default(),
             tints: [
@@ -1207,6 +1266,22 @@ impl Theme {
             if !(0.0..=1.0).contains(&value) {
                 return Err(format!("graph.{name} must be between 0 and 1, not {value}"));
             }
+        }
+        let fd = &self.finder;
+        for (name, value) in [
+            ("tag_size", fd.tag_size),
+            ("tag_pad", fd.tag_pad),
+            ("tag_radius", fd.tag_radius),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("finder.{name} must be positive, not {value}"));
+            }
+        }
+        if !(0.0..=1.0).contains(&fd.tag_fill_alpha) {
+            return Err(format!(
+                "finder.tag_fill_alpha must be between 0 and 1, not {}",
+                fd.tag_fill_alpha
+            ));
         }
         let s = &self.sizes;
         for (name, value) in [
@@ -2024,6 +2099,23 @@ mod tests {
         assert_eq!(back.icons, theme.icons);
         assert_eq!(back.colors.folders, theme.colors.folders);
         assert_eq!(back.motion, theme.motion);
+        let finder = Theme::parse(
+            "[finder]\ntag_size = 12\ntag_fill_alpha = 0\ntitle = \"#112233\"\n",
+        )
+        .unwrap();
+        assert_eq!(finder.finder.tag_size, 12.0);
+        assert_eq!(finder.finder.title, Color::rgb(0x112233));
+        assert_eq!(finder.finder.text, Theme::default().finder.text);
+        assert_eq!(Theme::parse(&finder.to_toml()).unwrap().finder, finder.finder);
+        for bad in [
+            "[finder]\ntag_size = 0\n",
+            "[finder]\ntag_pad = -1\n",
+            "[finder]\ntag_fill_alpha = 2\n",
+            "[finder]\ntext = \"nothex\"\n",
+            "[finder]\nunknown = 1\n",
+        ] {
+            assert!(Theme::parse(bad).is_err(), "{bad} should be refused");
+        }
         let lensed = Theme::parse("[graph]\nlens = 0.25\n").unwrap();
         assert_eq!(lensed.graph.lens, 0.25);
         assert_eq!(Theme::parse(&lensed.to_toml()).unwrap().graph, lensed.graph);
