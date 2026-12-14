@@ -1,14 +1,19 @@
 //! New room: after the folder is picked, a dialog asks which profile the room starts from. It can
-//! also save a copy of the standard profile under a new name first.
+//! also save a copy of the standard profile under a new name first. Once the profile is confirmed
+//! it asks, on a second step, whether to trust the folder, like `roomia init` does.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use gpui::{
     AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, ParentElement, SharedString,
     Styled, Window, div, prelude::*, px,
 };
-use roomia_core::profile::{self, Source, setup};
+use roomia_core::{
+    profile::{self, Source, setup},
+    room::Room,
+    trust,
+};
 
 use super::{
     RoomiaApp,
@@ -43,6 +48,51 @@ impl Choice {
     }
 }
 
+/// Which step of the dialog is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    /// The profile is chosen.
+    Profile,
+    /// The folder trust is asked, after the profile is confirmed.
+    Trust,
+}
+
+/// What a key does in the dialog, decided without the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Transition {
+    /// Cancel the whole dialog.
+    Cancel,
+    /// Go back a step.
+    Back,
+    /// Confirm the profile and ask about folder trust.
+    Advance,
+    /// Make the room, recording trust only when `trust` is true.
+    Create { trust: bool },
+    /// Move the profile selection by this many rows.
+    Move(isize),
+    /// Nothing.
+    None,
+}
+
+/// The key to transition mapping for a step. Enter on the trust step means "Don't trust": trust is
+/// recorded only by the Trust folder button, never by a key.
+fn transition(step: Step, key: &str) -> Transition {
+    match step {
+        Step::Profile => match key {
+            "escape" => Transition::Cancel,
+            "enter" => Transition::Advance,
+            "up" => Transition::Move(-1),
+            "down" => Transition::Move(1),
+            _ => Transition::None,
+        },
+        Step::Trust => match key {
+            "escape" => Transition::Back,
+            "enter" => Transition::Create { trust: false },
+            _ => Transition::None,
+        },
+    }
+}
+
 /// What the dialog is waiting for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Busy {
@@ -58,6 +108,8 @@ pub(super) struct Dialog {
     folder: PathBuf,
     choices: Vec<Choice>,
     selected: String,
+    /// Which step is shown: the profile first, then the folder trust.
+    step: Step,
     /// The name of a new profile while its field is shown.
     naming: Option<LineInput>,
     error: Option<SharedString>,
@@ -85,6 +137,7 @@ impl Dialog {
             folder,
             choices,
             selected,
+            step: Step::Profile,
             naming: None,
             error: None,
             busy: Busy::No,
@@ -98,7 +151,7 @@ impl Dialog {
     }
 
     /// Moves the selection `by` rows over the profiles that can be used.
-    fn step(&mut self, by: isize) {
+    fn move_selection(&mut self, by: isize) {
         let usable: Vec<&Choice> = self.choices.iter().filter(|c| c.error.is_none()).collect();
         let at = usable.iter().position(|c| c.name == self.selected);
         let next = match at {
@@ -111,6 +164,14 @@ impl Dialog {
             self.selected = choice.name.clone();
         }
     }
+}
+
+/// Records trust for the workspace of the room at `room_path`, like the CLI after `roomia init`.
+/// Only ever called to add trust; it never removes an existing entry.
+fn record_trust(room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    trust::set(&room.workspace(), true)?;
+    Ok(())
 }
 
 impl RoomiaApp {
@@ -210,13 +271,44 @@ impl RoomiaApp {
         .detach();
     }
 
-    /// Create room: makes the room with the selected profile off the UI thread, then opens it.
-    /// A failure goes to the sidebar's error line like the other ways to add a room.
-    fn start_new_room(&mut self, cx: &mut Context<Self>) {
+    /// The Create room button on the profile step: moves the dialog to the trust step.
+    fn advance_to_trust(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = &mut self.sidebar_state.new_room else {
             return;
         };
         if dialog.busy != Busy::No || !dialog.selectable(&dialog.selected) {
+            return;
+        }
+        dialog.step = Step::Trust;
+        dialog.error = None;
+        cx.notify();
+    }
+
+    /// The trust step's Escape: back to the profile step. Nothing is created.
+    fn back_to_profile(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.sidebar_state.new_room else {
+            return;
+        };
+        if dialog.busy != Busy::No {
+            return;
+        }
+        dialog.step = Step::Profile;
+        dialog.error = None;
+        cx.notify();
+    }
+
+    /// Create room: makes the room with the selected profile off the UI thread, then opens it.
+    /// `trust` records folder trust for the made room and is only ever true from the Trust folder
+    /// button. A failure to create goes to the sidebar's error line like the other ways to add a
+    /// room; a failure to record trust keeps and selects the made room and shows the error there.
+    fn start_new_room(&mut self, trust: bool, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.sidebar_state.new_room else {
+            return;
+        };
+        if dialog.busy != Busy::No
+            || dialog.step != Step::Trust
+            || !dialog.selectable(&dialog.selected)
+        {
             return;
         }
         dialog.busy = Busy::Creating;
@@ -228,12 +320,25 @@ impl RoomiaApp {
         cx.spawn(async move |this, cx| {
             let made = cx
                 .background_executor()
-                .spawn(async move { new_room::create_room_with(&folder, &profile_name) })
+                .spawn(async move {
+                    let room = new_room::create_room_with(&folder, &profile_name)?;
+                    let trust_error = if trust {
+                        record_trust(&room).err().map(|error| format!("{error:#}"))
+                    } else {
+                        None
+                    };
+                    Ok::<_, new_room::NewRoomError>((room, trust_error))
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.sidebar_state.new_room = None;
                 match made {
-                    Ok(room) => app.select(room, cx),
+                    Ok((room, trust_error)) => {
+                        if let Some(error) = trust_error {
+                            app.sidebar_state.creation_error = Some(error.into());
+                        }
+                        app.select(room, cx);
+                    }
                     Err(error) => app.sidebar_state.creation_error = Some(error.to_string().into()),
                 }
                 app.focus_pending = true;
@@ -252,7 +357,7 @@ impl RoomiaApp {
         if dialog.busy != Busy::No {
             return;
         }
-        if let Some(input) = &mut dialog.naming {
+        if dialog.step == Step::Profile && let Some(input) = &mut dialog.naming {
             let typed = line_input::typed(
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers.control,
@@ -268,12 +373,13 @@ impl RoomiaApp {
                 }
             }
         } else {
-            match keystroke.key.as_str() {
-                "escape" => self.cancel_new_room(cx),
-                "enter" => self.start_new_room(cx),
-                "up" => dialog.step(-1),
-                "down" => dialog.step(1),
-                _ => {}
+            match transition(dialog.step, &keystroke.key) {
+                Transition::Cancel => self.cancel_new_room(cx),
+                Transition::Back => self.back_to_profile(cx),
+                Transition::Advance => self.advance_to_trust(cx),
+                Transition::Create { trust } => self.start_new_room(trust, cx),
+                Transition::Move(by) => dialog.move_selection(by),
+                Transition::None => {}
             }
         }
         cx.notify();
@@ -386,6 +492,95 @@ impl RoomiaApp {
                 })
         });
 
+        let question = trust::question(&dialog.folder);
+
+        let profile_step = div()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .child("Profile for the new room:")
+            .child(
+                div()
+                    .id("new-room-profiles")
+                    .flex()
+                    .flex_col()
+                    .gap(px(s.small))
+                    .max_h(px(s.sidebar_width))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .children(naming)
+            .children(dialog.error.clone().map(|error| {
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.bad))
+                    .child(error)
+            }))
+            .child(
+                div()
+                    .pt(px(s.small))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(
+                        button(theme, "new-room-create-profile", "Create profile", false)
+                            .when(busy, |el| el.cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.create_profile(cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button(theme, "new-room-cancel", "Cancel", false)
+                            .when(busy, |el| el.cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_new_room(cx))),
+                    )
+                    .child(
+                        button(theme, "new-room-create", "Create room", true)
+                            .when(busy, |el| el.cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.advance_to_trust(cx))),
+                    ),
+            );
+
+        let trust_step = div()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .child(
+                div()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(c.text))
+                    .child(question),
+            )
+            .child(
+                div()
+                    .pt(px(s.small))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(div().flex_1())
+                    .child(
+                        button(theme, "new-room-trust-cancel", "Cancel", false)
+                            .when(busy, |el| el.cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_new_room(cx))),
+                    )
+                    .child(
+                        button(theme, "new-room-no-trust", "Don't trust", false)
+                            .when(busy, |el| el.cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.start_new_room(false, cx))),
+                    )
+                    .child(
+                        button(theme, "new-room-trust", "Trust folder", true)
+                            .when(busy, |el| el.cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.start_new_room(true, cx))),
+                    ),
+            );
+
+        let step = match dialog.step {
+            Step::Profile => profile_step.into_any_element(),
+            Step::Trust => trust_step.into_any_element(),
+        };
+
         let card = div()
             .w(px(s.sidebar_width * 1.8))
             .max_h_full()
@@ -424,59 +619,7 @@ impl RoomiaApp {
                     .text_color(hsla(c.text))
                     .child(dialog.folder.display().to_string()),
             )
-            .child("Profile for the new room:")
-            .child(
-                div()
-                    .id("new-room-profiles")
-                    .flex()
-                    .flex_col()
-                    .gap(px(s.small))
-                    .max_h(px(s.sidebar_width))
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
-            .children(naming)
-            .when_some(dialog.error.clone(), |el, error| {
-                el.child(
-                    div()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.bad))
-                        .child(error),
-                )
-            })
-            .child(
-                div()
-                    .pt(px(s.small))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(
-                        button(theme, "new-room-create-profile", "Create profile", false)
-                            .when(busy, |el| el.cursor_default())
-                            .on_click(cx.listener(|this, _, _, cx| this.create_profile(cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        button(theme, "new-room-cancel", "Cancel", false)
-                            .when(busy, |el| el.cursor_default())
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_new_room(cx))),
-                    )
-                    .child(
-                        button(
-                            theme,
-                            "new-room-create",
-                            if dialog.busy == Busy::Creating {
-                                "Creating..."
-                            } else {
-                                "Create room"
-                            },
-                            true,
-                        )
-                        .when(busy, |el| el.cursor_default())
-                        .on_click(cx.listener(|this, _, _, cx| this.start_new_room(cx))),
-                    ),
-            );
+            .child(step);
         Some(
             div()
                 .id("new-room-dialog")
@@ -501,5 +644,27 @@ impl RoomiaApp {
                 .child(card)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_profile_step_advances_to_trust_and_never_trusts_on_a_key() {
+        assert_eq!(transition(Step::Profile, "enter"), Transition::Advance);
+        assert_eq!(transition(Step::Profile, "escape"), Transition::Cancel);
+        assert_eq!(transition(Step::Profile, "up"), Transition::Move(-1));
+        assert_eq!(transition(Step::Profile, "down"), Transition::Move(1));
+        assert_eq!(transition(Step::Profile, "x"), Transition::None);
+    }
+
+    #[test]
+    fn the_trust_step_goes_back_on_escape_and_does_not_trust_on_enter() {
+        assert_eq!(transition(Step::Trust, "escape"), Transition::Back);
+        // Enter means "Don't trust": trust is only ever recorded by the button.
+        assert_eq!(transition(Step::Trust, "enter"), Transition::Create { trust: false });
+        assert_eq!(transition(Step::Trust, "x"), Transition::None);
     }
 }
