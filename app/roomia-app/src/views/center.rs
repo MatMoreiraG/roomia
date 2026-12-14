@@ -41,10 +41,7 @@ use crate::{
         merge::{DiffKind, diff_spans},
         panes::{self, Layout, Split},
         plan_label,
-        room::{
-            Chair, GateJob, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock,
-            place_gate,
-        },
+        room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
         settings::ms,
     },
     theme::{Color, Theme},
@@ -85,17 +82,14 @@ fn pane_close_warning(busy: usize) -> Option<String> {
     ))
 }
 
-/// The Chairs card title. A gate job holds no chair but the work is not done, so it counts as
-/// working and the gate part is named: `sala · 4 chairs · 1 working (1 in gate)`. Without a gate
-/// job the text stays as it was.
-fn chairs_meta(name: &str, chairs_total: usize, chairs_busy: usize, in_gate: usize) -> String {
-    if in_gate == 0 {
-        return format!("{name} · {chairs_total} chairs · {chairs_busy} working");
+/// The Chairs card title. Every held chair counts as working, and those in the check gate are
+/// named: `sala · 4 chairs · 2 working (1 testing)`.
+fn chairs_meta(name: &str, chairs_total: usize, chairs_busy: usize, testing: usize) -> String {
+    let meta = format!("{name} · {chairs_total} chairs · {chairs_busy} working");
+    if testing == 0 {
+        return meta;
     }
-    format!(
-        "{name} · {chairs_total} chairs · {} working ({in_gate} in gate)",
-        chairs_busy + in_gate
-    )
+    format!("{meta} ({testing} testing)")
 }
 
 #[derive(Default)]
@@ -2273,27 +2267,21 @@ impl RoomiaApp {
         let details = room.and_then(|room| self.pane_details(room));
         let (meta, body, body_height) = match details {
             Some(Details::Ready(details)) => {
-                let in_gate = details.gate.iter().filter(|job| !job.blocked()).count();
+                let testing = details
+                    .chairs
+                    .iter()
+                    .filter(|chair| chair.job.as_ref().is_some_and(JobLine::testing))
+                    .count();
                 let mut meta = chairs_meta(
                     &details.name,
                     details.chairs_total,
                     details.chairs_busy,
-                    in_gate,
+                    testing,
                 );
                 if details.unread > 0 {
                     meta.push_str(&format!(" · {} unread", details.unread));
                 }
-                let free_chairs: Vec<usize> = details
-                    .chairs
-                    .iter()
-                    .filter(|chair| chair.job.is_none())
-                    .map(|chair| chair.number)
-                    .collect();
-                let (placed, extra) = place_gate(&free_chairs, &details.gate);
-                // A tagged free chair grows a line, so every tile in the row follows.
-                let row_height = if !placed.is_empty()
-                    || details.chairs.iter().any(|chair| chair.job.is_some())
-                {
+                let row_height = if details.chairs.iter().any(|chair| chair.job.is_some()) {
                     s.busy_chair_height()
                 } else {
                     s.free_chair_height()
@@ -2304,7 +2292,7 @@ impl RoomiaApp {
                     .iter()
                     .filter(|chair| chair.room != details.room);
                 let tile_count = details.chairs.len() + foreign.clone().count();
-                let body = if tile_count == 0 && details.gate.is_empty() {
+                let body = if tile_count == 0 {
                     self.chairs_note("This room has no chairs configured.")
                 } else {
                     let frame_requested = Rc::new(Cell::new(false));
@@ -2316,21 +2304,6 @@ impl RoomiaApp {
                             .h(px(row_height))
                             .min_w(px(s.chair_min_width))
                     };
-                    let extra_line = extra.first().map(|first| {
-                        let text = extra
-                            .iter()
-                            .map(|job| job.tag())
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        div()
-                            .h(px(s.chair_line_height()))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(first.state.color(theme)))
-                            .child(text)
-                    });
                     div()
                         .id(SharedString::from(format!(
                             "chairs-{}",
@@ -2347,14 +2320,9 @@ impl RoomiaApp {
                                 .min_w_0()
                                 .gap(px(s.icon_gap))
                                 .children(details.chairs.iter().map(|chair| {
-                                    let gate = placed
-                                        .iter()
-                                        .find(|(number, _)| *number == chair.number)
-                                        .map(|(_, job)| *job);
                                     tile().child(self.chair(
                                         &details.room,
                                         chair,
-                                        gate,
                                         frame_requested.clone(),
                                         cx,
                                     ))
@@ -2363,20 +2331,9 @@ impl RoomiaApp {
                                     foreign.map(|chair| tile().child(self.foreign_chair(chair))),
                                 ),
                         )
-                        .children(extra_line)
                         .into_any_element()
                 };
-                // The gate tags live on the free chairs; only the leftover jobs add a line.
-                let extra_height = if extra.is_empty() {
-                    0.0
-                } else {
-                    s.chair_line_height()
-                };
-                (
-                    meta,
-                    body,
-                    s.chair_tiles_height(tile_count, row_height) + extra_height,
-                )
+                (meta, body, s.chair_tiles_height(tile_count, row_height))
             }
             _ => {
                 let text = if room.is_some() {
@@ -2455,34 +2412,16 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The small tag a free chair wears while a job is in the merge gate: the tag is the only
-    /// thing on the card that says work is going on, so it keeps the theme's gate colour.
-    fn gate_tag(&self, job: &GateJob) -> Div {
-        let theme = &self.theme;
-        pill(
-            theme,
-            job.tag(),
-            job.state.color(theme),
-            theme.colors.raised,
-        )
-        .flex_none()
-        .overflow_hidden()
-        .text_ellipsis()
-    }
-
     fn chair(
         &self,
         room: &Path,
         chair: &Chair,
-        gate: Option<&GateJob>,
         frame_requested: Rc<Cell<bool>>,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
-        let free = chair.job.is_none();
-        let faded = theme.opacity.free_chair;
         let tint = chair
             .job
             .as_ref()
@@ -2497,63 +2436,38 @@ impl RoomiaApp {
         let glyph = chair.job.as_ref().map_or(glyph, |job| {
             ChairGlyph::Agent(icon_style::icon(theme, &job.agent, &job.program))
         });
-        // A free chair is dimmed; scaling the tint keeps its gate tag at full strength.
-        let base_fade = if free { faded } else { 1.0 };
         let base = div()
             .flex_none()
             .flex()
             .flex_col()
             .rounded(px(theme.radii.chair))
             .overflow_hidden()
-            .bg(hsla(tint.alpha(theme.card.head * base_fade)))
+            .bg(hsla(tint.alpha(theme.card.head)))
             .border(px(s.card_border_width))
-            .border_color(hsla(tint.alpha(theme.card.border * 0.9 * base_fade)))
+            .border_color(hsla(tint.alpha(theme.card.border * 0.9)))
             .text_size(px(s.text_label))
             .line_height(px(s.chair_line_height()))
             .whitespace_nowrap();
         let content = div().flex_1().min_h_0().px(px(s.pad_small)).py(px(s.tiny));
         let Some(job) = &chair.job else {
-            let head = div()
-                .flex()
-                .items_center()
-                .gap(px(s.icon_gap))
+            return base
+                .h(px(s.free_chair_height()))
+                .opacity(theme.opacity.free_chair)
                 .child(
-                    div()
+                    content
                         .flex()
                         .items_center()
                         .gap(px(s.icon_gap))
-                        .opacity(faded)
                         .child(chair_glyph(theme, glyph, s.icon_small, icon_color))
-                        .child(format!("chair {}", chair.number)),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.faint))
-                        .opacity(faded)
-                        .child("free"),
-                );
-            return match gate {
-                Some(job) => base.h(px(s.busy_chair_height())).child(
-                    content
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .child(head)
+                        .child(format!("chair {}", chair.number))
+                        .child(div().flex_1())
                         .child(
                             div()
-                                .flex_none()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(self.gate_tag(job)),
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.faint))
+                                .child("free"),
                         ),
-                ),
-                None => base
-                    .h(px(s.free_chair_height()))
-                    .child(content.flex().items_center().child(head)),
-            };
+                );
         };
         let (fg, _) = state_colors(theme, job.state);
         let chair_group = SharedString::from(format!("chair-{}", chair.number));
@@ -2694,7 +2608,13 @@ impl RoomiaApp {
                                     .gap(px(s.small))
                                     .text_size(px(s.text_small))
                                     .items_center()
-                                    .text_color(hsla(if over { c.warn } else { fg }))
+                                    .text_color(hsla(if over {
+                                        c.warn
+                                    } else if job.testing() {
+                                        c.muted
+                                    } else {
+                                        fg
+                                    }))
                                     .when(finished, |el| {
                                         el.child(
                                             div()
@@ -2929,18 +2849,13 @@ mod pane_tests {
     };
 
     #[test]
-    fn chairs_title_counts_gate_jobs_as_working_and_names_the_gate() {
+    fn chairs_title_names_how_many_chairs_are_testing() {
         // Without a gate job the text is what it always was.
         assert_eq!(chairs_meta("sala", 4, 0, 0), "sala · 4 chairs · 0 working");
         assert_eq!(chairs_meta("sala", 4, 2, 0), "sala · 4 chairs · 2 working");
-        // A gate job holds no chair but the count and the name show the work.
         assert_eq!(
-            chairs_meta("sala", 4, 0, 1),
-            "sala · 4 chairs · 1 working (1 in gate)"
-        );
-        assert_eq!(
-            chairs_meta("sala", 4, 2, 3),
-            "sala · 4 chairs · 5 working (3 in gate)"
+            chairs_meta("sala", 4, 2, 1),
+            "sala · 4 chairs · 2 working (1 testing)"
         );
     }
 

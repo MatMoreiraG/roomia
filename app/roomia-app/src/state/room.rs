@@ -16,7 +16,7 @@ use roomia_core::{
     view::{AccountQuota, JobView, LeaderView, LocalView, RoomView},
 };
 
-use super::merge::{MergeSummary, QueueState};
+use super::merge::MergeSummary;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomDetails {
@@ -49,8 +49,6 @@ pub struct RoomDetails {
     pub existing: Vec<super::existing::ExistingLeader>,
     pub last_session: Option<LastSession>,
     pub merge: MergeSummary,
-    /// Jobs in the merge gate that no chair shows, then those blocked until a retry.
-    pub gate: Vec<GateJob>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,10 +160,22 @@ impl JobLine {
         self.chair.is_some() && !self.chair_freed && self.state.holds_chair(self.phase.as_deref())
     }
 
-    /// What the chair tile shows as the job's state: the phase text of a merging job, else
+    /// Whether this job holds its chair while the check gate tests its work.
+    pub fn testing(&self) -> bool {
+        self.holds_chair()
+            && self.state == JobState::Merging
+            && self
+                .phase
+                .as_deref()
+                .is_some_and(|phase| phase.starts_with("testing"))
+    }
+
+    /// What the chair tile shows as the job's state: `testing` in the check gate, the phase
+    /// text of any other merging job, else
     /// the state's word.
     pub fn state_text(&self) -> &str {
         match (&self.state, &self.phase) {
+            (JobState::Merging, Some(phase)) if phase.starts_with("testing") => "testing",
             (JobState::Merging, Some(phase)) if !phase.trim().is_empty() => phase,
             _ => self.state.label(),
         }
@@ -768,7 +778,6 @@ impl RoomDetails {
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
         details.unread = view.unread.len();
         details.merge = MergeSummary::build(&view.merge_queue, &view.room, &view.jobs);
-        details.gate = gate_jobs(&details.merge, &details.chairs, now);
         details
     }
 
@@ -831,90 +840,8 @@ impl RoomDetails {
             existing: Vec::new(),
             last_session: None,
             merge: MergeSummary::default(),
-            gate: Vec::new(),
         }
     }
-}
-
-/// A job in the merge gate that no chair shows; the Chairs card tags a free chair with it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GateJob {
-    pub id: String,
-    pub state: QueueState,
-    /// Seconds since the job entered the merge queue; `None` for a blocked job.
-    pub seconds: Option<i64>,
-}
-
-impl GateJob {
-    pub fn blocked(&self) -> bool {
-        matches!(self.state, QueueState::Parked(_))
-    }
-
-    /// The short tag a free chair wears while the job is in the gate:
-    /// `gate 7yk58 testing 2m`, or `gate 7yk58 blocked` for a job waiting for a retry.
-    pub fn tag(&self) -> String {
-        if self.blocked() {
-            return format!("gate {} blocked", self.id);
-        }
-        let stage = match self.state {
-            QueueState::Testing => "testing",
-            QueueState::Landing => "landing",
-            _ => "queued",
-        };
-        match self.seconds {
-            Some(seconds) => format!("gate {} {stage} {}m", self.id, seconds / 60),
-            None => format!("gate {} {stage}", self.id),
-        }
-    }
-}
-
-/// The queue's jobs that hold no chair (a chair tile already shows the others) and the parked
-/// ones. A job that landed outside the queue is in neither.
-fn gate_jobs(merge: &MergeSummary, chairs: &[Chair], now: DateTime<Utc>) -> Vec<GateJob> {
-    let seated = |id: &str| {
-        chairs
-            .iter()
-            .filter_map(|chair| chair.job.as_ref())
-            .any(|job| job.id == id && job.holds_chair())
-    };
-    merge
-        .entries
-        .iter()
-        .filter(|entry| match entry.state {
-            QueueState::LandedOutside(_) => false,
-            QueueState::Parked(_) => true,
-            _ => !seated(&entry.id),
-        })
-        .map(|entry| GateJob {
-            id: entry.id.clone(),
-            // The phase names a test run even before the job has its queue entry.
-            state: match entry.phase.as_deref() {
-                Some(phase) if phase.starts_with("testing") => QueueState::Testing,
-                _ => entry.state.clone(),
-            },
-            seconds: entry
-                .since
-                .filter(|_| !matches!(entry.state, QueueState::Parked(_)))
-                .map(|since| (now - since).num_seconds().max(0)),
-        })
-        .collect()
-}
-
-/// Pairs each gate job with the lowest free chair, in order. A job that finds no free chair is
-/// left over for the one line under the tiles. `free` is the chair numbers that show no job.
-pub fn place_gate<'a>(
-    free: &[usize],
-    gate: &'a [GateJob],
-) -> (Vec<(usize, &'a GateJob)>, Vec<&'a GateJob>) {
-    let mut placed = Vec::new();
-    let mut extra = Vec::new();
-    for (index, job) in gate.iter().enumerate() {
-        match free.get(index) {
-            Some(&number) => placed.push((number, job)),
-            None => extra.push(job),
-        }
-    }
-    (placed, extra)
 }
 
 /// The program behind an instance name: `claude2` is `claude`, `codex-review` is `codex`. Names
@@ -1232,7 +1159,8 @@ mod tests {
         let shown = room.chairs[0].job.as_ref().unwrap();
         assert_eq!(shown.state, JobState::Merging);
         assert_eq!(shown.agent, "work");
-        assert_eq!(shown.state_text(), "testing crates/x");
+        assert_eq!(shown.state_text(), "testing");
+        assert!(shown.testing());
         assert_eq!(
             room.chairs[2].job.as_ref().unwrap().state_text(),
             "fixing round 2 (120k tokens)"
@@ -1304,50 +1232,6 @@ mod tests {
             ]
         );
         assert_eq!(room.chairs_busy, 2);
-    }
-
-    fn gate(id: &str, state: QueueState, seconds: Option<i64>) -> GateJob {
-        GateJob {
-            id: id.into(),
-            state,
-            seconds,
-        }
-    }
-
-    #[test]
-    fn gate_jobs_take_the_lowest_free_chairs_and_the_rest_line_up() {
-        let free = [1usize, 3, 4];
-        // No gate job: nothing placed and nothing left over.
-        let no_gate: [GateJob; 0] = [];
-        let (placed, extra) = place_gate(&free, &no_gate);
-        assert!(placed.is_empty());
-        assert!(extra.is_empty());
-        // One gate job takes the lowest free chair.
-        let one = [gate("7yk58", QueueState::Testing, Some(120))];
-        let (placed, extra) = place_gate(&free, &one);
-        let tagged: Vec<_> = placed
-            .iter()
-            .map(|(chair, job)| (*chair, job.id.as_str()))
-            .collect();
-        assert_eq!(tagged, [(1, "7yk58")]);
-        assert!(extra.is_empty());
-        assert_eq!(one[0].tag(), "gate 7yk58 testing 2m");
-        // More gate jobs than free chairs: the lowest chairs fill first, the rest line up.
-        let many = [
-            gate("a", QueueState::Testing, Some(60)),
-            gate("b", QueueState::Landing, None),
-            gate("c", QueueState::Parked("waiting for a retry".into()), None),
-            gate("d", QueueState::Waiting, Some(30)),
-        ];
-        let (placed, extra) = place_gate(&free, &many);
-        let tagged: Vec<_> = placed
-            .iter()
-            .map(|(chair, job)| (*chair, job.id.as_str()))
-            .collect();
-        assert_eq!(tagged, [(1, "a"), (3, "b"), (4, "c")]);
-        let left: Vec<_> = extra.iter().map(|job| job.id.as_str()).collect();
-        assert_eq!(left, ["d"]);
-        assert_eq!(many[2].tag(), "gate c blocked");
     }
 
     #[test]

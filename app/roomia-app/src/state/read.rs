@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(
             chairs,
             [
-                (1, "m1", "codex", "testing crates/x"),
+                (1, "m1", "codex", "testing"),
                 (2, "m2", "codex", "queued behind m1")
             ]
         );
@@ -498,10 +498,10 @@ mod tests {
     /// Issue 161: a retried merge holds no chair, so the card names it apart; a spend notice in
     /// the event log is not an unread job result.
     #[test]
-    fn counts_gate_jobs_and_leaves_spend_notices_out_of_unread() {
+    fn a_job_without_a_chair_and_spend_notices_stay_out_of_the_counts() {
         let dir = tempfile::tempdir().unwrap();
         if isolated(
-            "state::read::tests::counts_gate_jobs_and_leaves_spend_notices_out_of_unread",
+            "state::read::tests::a_job_without_a_chair_and_spend_notices_stay_out_of_the_counts",
             dir.path(),
         ) {
             return;
@@ -539,8 +539,6 @@ mod tests {
         let details = room_details_or_panic(room.path());
         assert_eq!(details.chairs_busy, 0);
         assert_eq!(details.unread, 0);
-        let tags: Vec<_> = details.gate.iter().map(|job| job.tag()).collect();
-        assert_eq!(tags, ["gate gated testing 3m"]);
     }
 
     fn room_details_or_panic(path: &Path) -> RoomDetails {

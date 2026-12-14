@@ -55,8 +55,7 @@ impl LastRead {
     /// `None` when the next read must not be skipped: a job holds a chair or waits in the merge
     /// gate, so its clock and progress move while the watched paths stay the same.
     pub fn new(signals: Signals, details: &RoomDetails, at: Instant) -> Option<Self> {
-        let live = details.jobs.iter().any(|job| job.holds_chair())
-            || details.gate.iter().any(|job| job.seconds.is_some());
+        let live = details.jobs.iter().any(|job| job.holds_chair());
         (!live).then_some(Self { signals, at })
     }
 
