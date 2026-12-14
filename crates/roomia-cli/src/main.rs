@@ -1205,6 +1205,7 @@ fn check_text(run: roomia_core::check::CheckRun) -> (String, i32) {
         CheckRun::Passed {
             on_retry: false,
             commands,
+            ..
         } => (
             format!(
                 "Check passed ({commands} command{}).",

@@ -47,11 +47,11 @@ pub enum CheckRun {
     Passed {
         on_retry: bool,
         commands: usize,
+        /// Commands whose output printed a skip note, see [`skip_notes`].
+        skipped: Vec<String>,
     },
     /// Failed twice in a row (or timed out); the digest is what the agent and the leader see.
-    Failed {
-        digest: String,
-    },
+    Failed { digest: String },
     /// The check did not run; the reason says why. The merge queue still tests the job.
     Skipped(String),
     /// A command was killed by a signal on its rerun too: not a code failure, so the agent is
@@ -175,6 +175,7 @@ pub fn from_outcome(outcome: &TestOutcome, error_lines: usize) -> CheckRun {
         TestState::Passed | TestState::PassedOnRetry => CheckRun::Passed {
             on_retry: outcome.state == TestState::PassedOnRetry,
             commands: outcome.commands.len(),
+            skipped: skip_notes(outcome),
         },
         TestState::Unverified => CheckRun::Skipped(
             outcome
@@ -192,6 +193,27 @@ pub fn from_outcome(outcome: &TestOutcome, error_lines: usize) -> CheckRun {
             digest: digest(outcome, error_lines),
         },
     }
+}
+
+/// At most this many commands are named in [`GateOutcome::skipped`].
+const MAX_SKIP_NOTES: usize = 5;
+
+/// The commands whose output has a line containing "skipping" or "skipped", each as the
+/// command and that line (cut like a digest line). At most [`MAX_SKIP_NOTES`] entries.
+fn skip_notes(outcome: &TestOutcome) -> Vec<String> {
+    outcome
+        .commands
+        .iter()
+        .filter_map(|command| {
+            let line = command.excerpt.lines().map(str::trim).find(|line| {
+                let line = line.to_lowercase();
+                line.contains("skipping") || line.contains("skipped")
+            })?;
+            let line: String = line.chars().take(LINE_CHARS).collect();
+            Some(format!("{}: {line}", command.command))
+        })
+        .take(MAX_SKIP_NOTES)
+        .collect()
 }
 
 /// A short digest of the failing commands: per failure its name (a test name, a compiler
@@ -958,6 +980,10 @@ pub struct GateOutcome {
     /// Fix rounds: how often the agent's session was resumed.
     pub resumes: usize,
     pub passed_on_retry: bool,
+    /// Commands of a passing check whose output printed a skip note, so a green gate does not
+    /// hide a skipped case.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
     /// Input plus output tokens of the job, fix rounds included.
     pub tokens: u64,
     /// Input plus output tokens of the fix rounds alone.
@@ -1001,6 +1027,7 @@ pub fn gate(
         runs: 0,
         resumes: 0,
         passed_on_retry: false,
+        skipped: Vec::new(),
         tokens,
         fix_tokens: 0,
         budget: limits.budget,
@@ -1015,8 +1042,13 @@ pub fn gate(
                 outcome.reason = reason;
                 return Ok(outcome);
             }
-            CheckRun::Passed { on_retry, commands } => {
+            CheckRun::Passed {
+                on_retry,
+                commands,
+                skipped,
+            } => {
                 outcome.passed_on_retry = on_retry;
+                outcome.skipped = skipped;
                 outcome.reason = match (outcome.resumes, on_retry) {
                     (0, false) => format!("passed ({commands} command{})", plural(commands)),
                     (0, true) => "passed on the retry".into(),
@@ -1103,6 +1135,7 @@ mod tests {
         CheckRun::Passed {
             on_retry: false,
             commands: 1,
+            skipped: Vec::new(),
         }
     }
 
@@ -1172,7 +1205,8 @@ mod tests {
             check,
             CheckRun::Passed {
                 on_retry: true,
-                commands: 1
+                commands: 1,
+                skipped: Vec::new(),
             }
         );
         let (outcome, prompts) = play(&limits(2), None, vec![check]);
@@ -1435,6 +1469,39 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn a_green_gate_lists_commands_that_printed_a_skip_note() {
+        let command = |name: &str, excerpt: &str| crate::test_runner::TestCommandOutcome {
+            folder: Default::default(),
+            command: name.into(),
+            state: TestState::Passed,
+            status: Some(0),
+            timed_out: false,
+            killed: false,
+            retried: false,
+            excerpt: excerpt.into(),
+            counts: None,
+        };
+        let run = TestOutcome {
+            state: TestState::Passed,
+            counts: None,
+            excerpt: String::new(),
+            reason: None,
+            commands: vec![
+                command("make a", "ok\n  Skipping the slow case\ndone"),
+                command("make b", "all fine"),
+                command("make c", "1 test skipped"),
+            ],
+        };
+        let check = from_outcome(&run, 3);
+        let (outcome, _) = play(&limits(2), None, vec![check]);
+        assert_eq!(outcome.state, GateState::Passed);
+        assert_eq!(
+            outcome.skipped,
+            ["make a: Skipping the slow case", "make c: 1 test skipped"]
+        );
     }
 
     #[test]

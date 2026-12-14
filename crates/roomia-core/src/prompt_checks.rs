@@ -14,6 +14,11 @@ static TEST_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
         | \brun\s+clippy\b
         | \b(?:end|finish)\s+with\s+fmt\s*,\s*clippy\s*,?\s+and\s+tests?\b
         | \breport\s+(?:the\s+)?test\s+counts\b
+        | \b(?:execute|launch|kick\s+off|start)\s+
+            (?:(?:the|all|full|entire|whole|unit|integration|workspace|your|own|crate)\s+)*
+            (?:tests|test\s+suites?|suite)\b
+        | \b(?:print|show|list|report)\s+(?:the\s+)?(?:pass(?:/|\s+and\s+|\s*,\s*)fail|passed\s+and\s+failed)\s+(?:counts?|totals?|numbers?)\b
+        | \brun\s+(?:(?:the|whole|full|entire)\s+)+suite\b
         | \bpassed\s*,\s*failed\s*,?\s+and\s+ignored\b",
     )
     .unwrap()
@@ -58,6 +63,16 @@ mod tests {
             "Report the test counts.",
             "Include passed, failed and ignored counts.",
             "Include passed, failed, and ignored/skipped counts.",
+            "Execute the test suite.",
+            "Launch the whole suite before you finish.",
+            "Kick off the suite.",
+            "Start the unit tests.",
+            "Print the pass/fail counts.",
+            "Show the pass and fail counts.",
+            "List the passed and failed totals.",
+            "Report the pass/fail numbers.",
+            "Run the suite.",
+            "Run the whole suite.",
         ] {
             let task = format!("Update the parser.\n  {line}\nReply in English.");
             assert_eq!(asks_to_run_tests(&task).as_deref(), Some(line), "{task}");
@@ -85,6 +100,14 @@ mod tests {
             "Read tests/mcp.rs lines 100 to 140 to see how the fixture is built.",
             "Add a test for the empty case.",
             "The gate runs the tests and resumes you with the failure.",
+            "The gate handles the suite.",
+            "The whole suite is the gate's job.",
+            "Start with the parser.",
+            "Launch the server.",
+            "Show the tests file path.",
+            "Open the file called tests and list its functions.",
+            "Print the failed login count.",
+            "Do not start the suite, the gate does.",
         ] {
             assert_eq!(asks_to_run_tests(task), None, "{task}");
         }
