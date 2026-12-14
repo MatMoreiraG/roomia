@@ -440,13 +440,29 @@ pub(super) fn build_scene(
                 bow: if curved { 0.12 } else { 0.0 },
             };
             if touches {
-                push_edge(&mut lit, color(from).alpha(0.9), shape);
+                push_edge(
+                    &mut lit,
+                    color(from).alpha(theme.graph.link_lit_alpha),
+                    shape,
+                );
             } else if hover.is_some() {
-                push_edge(&mut dim, c.line_soft.alpha(0.08), shape);
+                push_edge(
+                    &mut dim,
+                    c.line_soft.alpha(theme.graph.link_dim_alpha),
+                    shape,
+                );
             } else if ghostly {
-                push_edge(&mut normal, color(from).alpha(0.32 * GHOST_ALPHA), shape);
+                push_edge(
+                    &mut normal,
+                    color(from).alpha(theme.graph.link_rest_alpha * GHOST_ALPHA),
+                    shape,
+                );
             } else {
-                push_edge(&mut normal, color(from).alpha(0.32), shape);
+                push_edge(
+                    &mut normal,
+                    color(from).alpha(theme.graph.link_rest_alpha),
+                    shape,
+                );
             }
         };
     // The region's links, at most `budget.edge_limit`: those touching the hovered or the
@@ -801,7 +817,7 @@ fn map_edges(
     hover: Option<u8>,
     limit: usize,
     bundle_links: usize,
-    muted: Color,
+    theme: &crate::theme::Theme,
     region_color: impl Fn(u8) -> Color,
 ) -> (Vec<EdgeBatch>, Vec<CableDraw>) {
     let mut edges = Vec::new();
@@ -811,6 +827,13 @@ fn map_edges(
     }
     let single_alpha = ((zoom - EDGE_BUNDLE_ZOOM) / (MAP_ZOOM - EDGE_BUNDLE_ZOOM)).clamp(0.0, 1.0);
     let bundle_alpha = 1.0 - single_alpha;
+    let muted = theme.colors.muted;
+    let &crate::theme::GraphTheme {
+        link_rest_alpha,
+        link_dim_alpha,
+        link_lit_alpha,
+        ..
+    } = &theme.graph;
     let mut singles = Vec::new();
     let mut single_count = 0;
     let mut pairs: BTreeMap<(u8, u8), Vec<MapLink>> = BTreeMap::new();
@@ -850,13 +873,11 @@ fn map_edges(
     for [a, b] in singles.into_iter().take(single_budget) {
         let (ra, rb) = (a.region, b.region);
         let touches_hover = hover.is_some_and(|h| h == ra || h == rb);
-        let (color, alpha) = match (ra == rb, touches_hover, hover.is_some()) {
-            (true, true, _) => (region_color(ra), 0.42),
-            (true, false, true) => (region_color(ra), 0.06),
-            (true, false, false) => (region_color(ra), 0.22),
-            (false, true, _) => (muted, 0.28),
-            (false, false, true) => (muted, 0.03),
-            (false, false, false) => (muted, 0.11),
+        let color = if ra == rb { region_color(ra) } else { muted };
+        let alpha = match hover {
+            Some(_) if touches_hover => link_lit_alpha,
+            Some(_) => link_dim_alpha,
+            None => link_rest_alpha,
         };
         push_edge(
             &mut edges,
@@ -873,9 +894,9 @@ fn map_edges(
     for ((ra, rb), group) in groups {
         let mut color = blend_region_colors(hsla(region_color(ra)), hsla(region_color(rb)));
         let alpha = match hover {
-            Some(h) if h == ra || h == rb => 0.88,
-            Some(_) => 0.35,
-            None => 0.66,
+            Some(h) if h == ra || h == rb => link_lit_alpha,
+            Some(_) => link_dim_alpha,
+            None => link_rest_alpha,
         };
         color.a = alpha * bundle_alpha;
         let mut from = [0.0; 2];
@@ -1072,7 +1093,7 @@ pub(super) fn build_map_scene(
         hover,
         budget.edge_limit.min(budget.point_edges),
         budget.bundle_links,
-        c.muted,
+        theme,
         |id| c.folder_color(&map.regions[id as usize].name),
     );
     dots.sort_by_key(|(rank, _)| Reverse(*rank));
@@ -2221,7 +2242,7 @@ mod tests {
             None,
             1_000,
             bundle_links,
-            colors.muted,
+            &theme,
             region,
         );
         assert!(edges.is_empty());
@@ -2238,32 +2259,18 @@ mod tests {
         assert_eq!(cables[0].tie, [125.0, 14.5]);
         assert_eq!(cables[0].fan.len(), 40);
         assert!(cables[0].width() > cables[12].width());
-        assert!(cables[0].color.a >= 0.35 && cables[0].color.s > 0.0);
+        assert_eq!(cables[0].color.a, theme.graph.link_rest_alpha);
+        assert!(cables[0].color.s > 0.0);
         assert!(cable_path(&cables[0], Point::default()).is_some());
 
         let zoom = (EDGE_BUNDLE_ZOOM + MAP_ZOOM) * 0.5;
-        let (edges, fading) = map_edges(
-            links(),
-            zoom,
-            None,
-            1_000,
-            bundle_links,
-            colors.muted,
-            region,
-        );
+        let (edges, fading) = map_edges(links(), zoom, None, 1_000, bundle_links, &theme, region);
         assert_eq!(count_edges(&edges), 251);
         assert_eq!(fading.len(), 13);
         assert!((fading[0].color.a * 2.0 - cables[0].color.a).abs() < 1e-5);
 
-        let (edges, cables) = map_edges(
-            links(),
-            MAP_ZOOM,
-            None,
-            1_000,
-            bundle_links,
-            colors.muted,
-            region,
-        );
+        let (edges, cables) =
+            map_edges(links(), MAP_ZOOM, None, 1_000, bundle_links, &theme, region);
         assert_eq!(count_edges(&edges), 251);
         assert!(cables.is_empty());
 
@@ -2277,7 +2284,7 @@ mod tests {
             None,
             3,
             bundle_links,
-            colors.muted,
+            &theme,
             region,
         );
         assert!(edges.is_empty());
@@ -2309,7 +2316,7 @@ mod tests {
                 None,
                 1_000,
                 bundle_links,
-                colors.muted,
+                &theme,
                 region,
             );
             assert!(cables.iter().all(|cable| cable.links <= bundle_links));
@@ -2338,7 +2345,7 @@ mod tests {
                 None,
                 100,
                 budget(Density::High).bundle_links,
-                colors.muted,
+                &theme,
                 |_| colors.muted,
             )
             .1

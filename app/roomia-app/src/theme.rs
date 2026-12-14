@@ -672,6 +672,12 @@ pub struct GraphTheme {
     pub region_name_size: f32,
     /// How opaque the dark backing behind a region name is, 0 to 1.
     pub region_name_halo: f32,
+    /// How opaque a link is when nothing is hovered, 0 to 1.
+    pub link_rest_alpha: f32,
+    /// How opaque the other links are under a hover, 0 to 1.
+    pub link_dim_alpha: f32,
+    /// How opaque the links of the hovered note or region are, 0 to 1.
+    pub link_lit_alpha: f32,
 }
 
 impl Default for GraphTheme {
@@ -682,6 +688,9 @@ impl Default for GraphTheme {
             land_border: 5.6,
             region_name_size: 1.25,
             region_name_halo: 0.85,
+            link_rest_alpha: 0.22,
+            link_dim_alpha: 0.06,
+            link_lit_alpha: 0.95,
         }
     }
 }
@@ -1179,6 +1188,15 @@ impl Theme {
                 "graph.region_name_halo must be between 0 and 1, not {}",
                 g.region_name_halo
             ));
+        }
+        for (name, value) in [
+            ("link_rest_alpha", g.link_rest_alpha),
+            ("link_dim_alpha", g.link_dim_alpha),
+            ("link_lit_alpha", g.link_lit_alpha),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                return Err(format!("graph.{name} must be between 0 and 1, not {value}"));
+            }
         }
         let s = &self.sizes;
         for (name, value) in [
@@ -2018,6 +2036,28 @@ mod tests {
             (8.0, 2.0, 1.0)
         );
         assert_eq!(Theme::parse(&bold.to_toml()).unwrap().graph, bold.graph);
+        let graph = Theme::default().graph;
+        assert_eq!(
+            (
+                graph.link_rest_alpha,
+                graph.link_dim_alpha,
+                graph.link_lit_alpha
+            ),
+            (0.22, 0.06, 0.95)
+        );
+        let linked = Theme::parse(
+            "[graph]\nlink_rest_alpha = 0\nlink_dim_alpha = 0.5\nlink_lit_alpha = 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                linked.graph.link_rest_alpha,
+                linked.graph.link_dim_alpha,
+                linked.graph.link_lit_alpha
+            ),
+            (0.0, 0.5, 1.0)
+        );
+        assert_eq!(Theme::parse(&linked.to_toml()).unwrap().graph, linked.graph);
         assert!(Theme::parse("[graph]\ndensity = \"ultra\"\n").is_err());
         for bad in [
             "[graph]\nlens = -0.1\n",
@@ -2026,6 +2066,9 @@ mod tests {
             "[graph]\nland_border = 0\n",
             "[graph]\nregion_name_size = 9\n",
             "[graph]\nregion_name_halo = 2\n",
+            "[graph]\nlink_rest_alpha = -0.1\n",
+            "[graph]\nlink_dim_alpha = 2\n",
+            "[graph]\nlink_lit_alpha = nan\n",
             "[layout]\nsidebar_side = \"top\"\n",
             "[layout]\ntabs = []\n",
             "[layout]\ntabs = [\"leader\", \"leader\"]\n",

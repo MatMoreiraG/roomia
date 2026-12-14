@@ -43,6 +43,9 @@ Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The 
   scrolling of long chair lines (`chair_marquee`).
 - graph: the Memory tab's graph. `lens` is the fisheye strength from 0 to 1 (0 turns it off).
   `density` is `light`, `medium`, `high`, `max` or `auto`.
+  Link opacity, from 0 to 1: `link_rest_alpha` (default 0.22) when nothing is hovered,
+  `link_dim_alpha` (default 0.06) for the other links under a hover, and `link_lit_alpha`
+  (default 0.95) for the links of the hovered note or region.
 - debug: switches, all off by default. A bad value reads as off, so a typo never rejects the
   theme. The only key is `fps_overlay`.
 - terminal: the leader terminal. It has its own colours; see the next section.
