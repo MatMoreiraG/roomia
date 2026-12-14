@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     room::{Room, atomic_write},
+    room_locator::{Candidates, locate_in},
     state::{self, UnlockOnDrop},
     workspace::git_command,
 };
@@ -212,8 +213,8 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
     let directory = DirectoryId::of(&fs::metadata(&room)?)?;
     if let Some(id) = read_marker(&room)?
         && let Some(binding) = Binding::read(dir, &id)?
+        && binding.verify_owner(&room, &directory).is_ok()
     {
-        binding.verify_owner(&room, &directory)?;
         return Ok(id);
     }
 
@@ -234,6 +235,14 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
     if let Some(id) = &marker
         && let Some(binding) = Binding::read(dir, id)?
     {
+        if binding.verify_owner(&room, &directory).is_ok() {
+            return Ok(id.clone());
+        }
+        // The recorded folder is gone and this directory is the recorded one: a move made
+        // outside Roomia. Adopt it unless the activity entry still lists a live job.
+        if adopt_moved(dir, &binding, &room)? {
+            return Ok(id.clone());
+        }
         binding.verify_owner(&room, &directory)?;
         return Ok(id.clone());
     }
@@ -313,6 +322,49 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
         room_lock.0.sync_all()?;
     }
     Ok(id)
+}
+
+/// Adopts a room whose folder was moved outside Roomia. The recorded folder must be gone (an
+/// existing one is a copy or a reused path), discovery must verify `room` as the recorded
+/// directory, and the activity entry must list no live job. Updates the identity binding to the
+/// discovered location and moves the activity entry to its new key. Returns whether it adopted.
+fn adopt_moved(dir: &Path, binding: &Binding, room: &Path) -> Result<bool> {
+    if binding.room == room {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(&binding.room) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Ok(false),
+    }
+    // Discovery verifies the directory identity of both folders; a copy or a lost workspace
+    // cannot be adopted.
+    let candidates = Candidates { room: Some(room), workspace: None };
+    let Ok(location) = locate_in(dir, &binding.id, candidates) else {
+        return Ok(false);
+    };
+    if location.room != room {
+        return Ok(false);
+    }
+    let Some(registry) = dir.parent() else {
+        return Ok(false);
+    };
+    if !crate::registry::activity_entry_movable(registry, binding, room)? {
+        return Ok(false);
+    }
+    let adopted = Binding {
+        room: location.room.clone(),
+        workspace: location.workspace.clone(),
+        room_key: location.room_key.clone(),
+        workspace_key: location.workspace_key.clone(),
+        room_directory: DirectoryId::of(&fs::metadata(&location.room)?)?,
+        workspace_directory: DirectoryId::of(&fs::metadata(&location.workspace)?)?,
+        ..binding.clone()
+    };
+    // Move the activity entry first, so a failure of the binding write leaves a state the next
+    // enrollment can adopt again.
+    crate::registry::move_activity_entry(registry, binding, &location.room)?;
+    atomic_write(&binding.id.binding_path(dir), &serde_json::to_vec_pretty(&adopted)?)?;
+    Ok(true)
 }
 
 fn existing_reservation(dir: &Path, key: &str, room: &Path) -> Result<Option<Binding>> {

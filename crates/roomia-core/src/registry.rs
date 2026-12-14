@@ -267,6 +267,58 @@ pub(crate) fn storage_key(dir: &Path, room: &Room) -> Result<String> {
     Ok(legacy)
 }
 
+/// Whether the activity entry recorded for `binding` may follow the room to `room`. The entry
+/// must belong to the same room (or already record the new one) and list no job whose runner is
+/// still alive at the new path; an absent entry is nothing to take over and is allowed.
+pub(crate) fn activity_entry_movable(dir: &Path, binding: &Binding, room: &Path) -> Result<bool> {
+    let key = binding_key(dir, &binding.room_key, &binding.id)?;
+    let path = keyed_entry(dir, &key);
+    let Some(entry) = read_entry(&path) else {
+        return Ok(true);
+    };
+    if entry.room != binding.room && entry.room != room {
+        return Ok(false);
+    }
+    Ok(!entry.jobs.iter().any(|(id, process)| process.alive(room, id)))
+}
+
+/// Reserves the storage key `key` for `id` in `key-owners`, so later records keep this room's
+/// activity and path-keyed stores under the key it had before a move instead of following the
+/// path's new digest. Idempotent; refuses a key owned by another room.
+fn reserve_key(dir: &Path, key: &str, id: &RoomId) -> Result<()> {
+    let path = key_owner_path(dir, key);
+    match key_owner(dir, key)? {
+        Some(owner) if owner == id.to_string() => return Ok(()),
+        Some(_) => anyhow::bail!("room storage key belongs to another room"),
+        None => {}
+    }
+    fs::create_dir_all(path.parent().context("room storage key has no parent")?)?;
+    crate::room::atomic_write(&path, id.to_string().as_bytes())
+}
+
+/// Moves the activity entry of `binding` to `room`: freezes the room's storage key in
+/// `key-owners` (so later records keep the entry under the key the room had before the move
+/// instead of following the path's new digest) and records `room` in the entry. Called before
+/// the identity binding is rewritten, and written to be retried.
+pub(crate) fn move_activity_entry(dir: &Path, binding: &Binding, room: &Path) -> Result<()> {
+    let key = binding_key(dir, &binding.room_key, &binding.id)?;
+    reserve_key(dir, &key, &binding.id)?;
+    let path = keyed_entry(dir, &key);
+    let Some(entry) = read_entry(&path) else {
+        return Ok(());
+    };
+    ensure!(
+        entry.room == binding.room || entry.room == room,
+        "room registry entry {} belongs to {}",
+        path.display(),
+        entry.room.display()
+    );
+    state::edit_json(&path, |entry: &mut Entry| {
+        entry.room = room.to_owned();
+        Ok(())
+    })
+}
+
 pub(crate) fn update_lock_path(dir: &Path) -> PathBuf {
     dir.join(".registry-update.lock")
 }
@@ -835,6 +887,85 @@ mod tests {
         fs::copy(room.join("room-id"), copy.join("room-id"))?;
         assert!(register_room(&copy, now()).is_err());
         assert!(!entry_path(&dir, &copy).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn adopts_a_room_moved_outside_roomia() -> Result<()> {
+        use crate::{room::Room, room_identity::Binding};
+
+        let root = tempfile::tempdir()?;
+        let project = root.path().join("project");
+        fs::create_dir(&project)?;
+        let room = Room::init(project.join(".roomia"))?;
+        register_room(room.path(), now())?;
+        let dir = directory()?;
+        let old_path = entry_path(&dir, room.path());
+        assert_eq!(read_entry(&old_path).unwrap().room, room.path());
+
+        let moved_project = root.path().join("moved");
+        fs::rename(&project, &moved_project)?;
+        let moved = moved_project.join(".roomia").canonicalize()?;
+        register_room(&moved, now() + TimeDelta::seconds(1))?;
+
+        assert_eq!(read_entry(&old_path).unwrap().room, moved);
+        assert!(!entry_path(&dir, &moved).exists());
+        assert_eq!(entries(&dir).count(), 1);
+        let id = Room::open(&moved)?.id()?.unwrap();
+        let binding = Binding::read(&dir.join("by-id"), &id)?.unwrap();
+        assert_eq!(binding.room, moved);
+        assert_eq!(binding.workspace, moved);
+        assert_eq!(key_owner(&dir, &state::path_digest(room.path()))?, Some(id.to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_adopt_a_copied_room() -> Result<()> {
+        use crate::room::Room;
+
+        let root = tempfile::tempdir()?;
+        let project = root.path().join("project");
+        fs::create_dir(&project)?;
+        let room = Room::init(project.join(".roomia"))?;
+        register_room(room.path(), now())?;
+        let dir = directory()?;
+        let recorded = entry_path(&dir, room.path());
+
+        // The same marker in another folder, with the recorded folder still present.
+        let copy = root.path().join("copy/.roomia");
+        fs::create_dir_all(copy.join("jobs"))?;
+        fs::write(copy.join("sessions.json"), "{}\n")?;
+        fs::copy(room.path().join("room-id"), copy.join("room-id"))?;
+        let copy = copy.canonicalize()?;
+        assert!(register_room(&copy, now()).is_err());
+        assert_eq!(read_entry(&recorded).unwrap().room, room.path());
+        assert!(!entry_path(&dir, &copy).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_adopt_a_room_whose_entry_lists_a_live_job() -> Result<()> {
+        use crate::room::Room;
+
+        let root = tempfile::tempdir()?;
+        let project = root.path().join("project");
+        fs::create_dir(&project)?;
+        let room = Room::init(project.join(".roomia"))?;
+        register_room(room.path(), now())?;
+        let dir = directory()?;
+        let recorded = entry_path(&dir, room.path());
+        state::edit_json(&recorded, |entry: &mut Entry| {
+            entry.jobs.insert("job".into(), me());
+            entry.seated.insert("job".into(), "codex".into());
+            Ok(())
+        })?;
+
+        let moved_project = root.path().join("moved");
+        fs::rename(&project, &moved_project)?;
+        let moved = moved_project.join(".roomia").canonicalize()?;
+        assert!(register_room(&moved, now() + TimeDelta::seconds(1)).is_err());
+        assert_eq!(read_entry(&recorded).unwrap().room, room.path());
+        assert!(!entry_path(&dir, &moved).exists());
         Ok(())
     }
 
