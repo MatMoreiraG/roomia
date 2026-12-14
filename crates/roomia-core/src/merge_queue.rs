@@ -3967,7 +3967,14 @@ echo built > build-output
                 )?;
                 git(
                     &fx.project,
-                    &["merge", "--no-ff", "-q", "-m", "merge by hand", &pending.head],
+                    &[
+                        "merge",
+                        "--no-ff",
+                        "-q",
+                        "-m",
+                        "merge by hand",
+                        &pending.head,
+                    ],
                 )?;
                 jobs.save_reply(id, "reply")?;
                 jobs.enter_merge(id)?;
@@ -3981,7 +3988,10 @@ echo built > build-output
         let copy = fx.room.path().join("deliverables/audit.md");
         assert_eq!(fs::read_to_string(&copy)?, "report\n");
         assert!(
-            outcome.reason.unwrap().contains(&copy.display().to_string()),
+            outcome
+                .reason
+                .unwrap()
+                .contains(&copy.display().to_string()),
             "{id}"
         );
         assert!(checkout.exists());
