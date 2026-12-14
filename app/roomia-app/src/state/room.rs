@@ -836,7 +836,7 @@ impl RoomDetails {
     }
 }
 
-/// One line of the Chairs card about the merge gate.
+/// A job in the merge gate that no chair shows; the Chairs card tags a free chair with it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GateJob {
     pub id: String,
@@ -850,10 +850,11 @@ impl GateJob {
         matches!(self.state, QueueState::Parked(_))
     }
 
-    /// `gate: ID testing 3m`, or `blocked: ID` for a job waiting for a retry.
-    pub fn line(&self) -> String {
+    /// The short tag a free chair wears while the job is in the gate:
+    /// `gate 7yk58 testing 2m`, or `gate 7yk58 blocked` for a job waiting for a retry.
+    pub fn tag(&self) -> String {
         if self.blocked() {
-            return format!("blocked: {}", self.id);
+            return format!("gate {} blocked", self.id);
         }
         let stage = match self.state {
             QueueState::Testing => "testing",
@@ -861,8 +862,8 @@ impl GateJob {
             _ => "queued",
         };
         match self.seconds {
-            Some(seconds) => format!("gate: {} {stage} {}m", self.id, seconds / 60),
-            None => format!("gate: {} {stage}", self.id),
+            Some(seconds) => format!("gate {} {stage} {}m", self.id, seconds / 60),
+            None => format!("gate {} {stage}", self.id),
         }
     }
 }
@@ -897,6 +898,23 @@ fn gate_jobs(merge: &MergeSummary, chairs: &[Chair], now: DateTime<Utc>) -> Vec<
                 .map(|since| (now - since).num_seconds().max(0)),
         })
         .collect()
+}
+
+/// Pairs each gate job with the lowest free chair, in order. A job that finds no free chair is
+/// left over for the one line under the tiles. `free` is the chair numbers that show no job.
+pub fn place_gate<'a>(
+    free: &[usize],
+    gate: &'a [GateJob],
+) -> (Vec<(usize, &'a GateJob)>, Vec<&'a GateJob>) {
+    let mut placed = Vec::new();
+    let mut extra = Vec::new();
+    for (index, job) in gate.iter().enumerate() {
+        match free.get(index) {
+            Some(&number) => placed.push((number, job)),
+            None => extra.push(job),
+        }
+    }
+    (placed, extra)
 }
 
 /// The program behind an instance name: `claude2` is `claude`, `codex-review` is `codex`. Names
@@ -1286,6 +1304,50 @@ mod tests {
             ]
         );
         assert_eq!(room.chairs_busy, 2);
+    }
+
+    fn gate(id: &str, state: QueueState, seconds: Option<i64>) -> GateJob {
+        GateJob {
+            id: id.into(),
+            state,
+            seconds,
+        }
+    }
+
+    #[test]
+    fn gate_jobs_take_the_lowest_free_chairs_and_the_rest_line_up() {
+        let free = [1usize, 3, 4];
+        // No gate job: nothing placed and nothing left over.
+        let no_gate: [GateJob; 0] = [];
+        let (placed, extra) = place_gate(&free, &no_gate);
+        assert!(placed.is_empty());
+        assert!(extra.is_empty());
+        // One gate job takes the lowest free chair.
+        let one = [gate("7yk58", QueueState::Testing, Some(120))];
+        let (placed, extra) = place_gate(&free, &one);
+        let tagged: Vec<_> = placed
+            .iter()
+            .map(|(chair, job)| (*chair, job.id.as_str()))
+            .collect();
+        assert_eq!(tagged, [(1, "7yk58")]);
+        assert!(extra.is_empty());
+        assert_eq!(one[0].tag(), "gate 7yk58 testing 2m");
+        // More gate jobs than free chairs: the lowest chairs fill first, the rest line up.
+        let many = [
+            gate("a", QueueState::Testing, Some(60)),
+            gate("b", QueueState::Landing, None),
+            gate("c", QueueState::Parked("waiting for a retry".into()), None),
+            gate("d", QueueState::Waiting, Some(30)),
+        ];
+        let (placed, extra) = place_gate(&free, &many);
+        let tagged: Vec<_> = placed
+            .iter()
+            .map(|(chair, job)| (*chair, job.id.as_str()))
+            .collect();
+        assert_eq!(tagged, [(1, "a"), (3, "b"), (4, "c")]);
+        let left: Vec<_> = extra.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(left, ["d"]);
+        assert_eq!(many[2].tag(), "gate c blocked");
     }
 
     #[test]

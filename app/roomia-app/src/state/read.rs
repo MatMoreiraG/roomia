@@ -539,8 +539,8 @@ mod tests {
         let details = room_details_or_panic(room.path());
         assert_eq!(details.chairs_busy, 0);
         assert_eq!(details.unread, 0);
-        let lines: Vec<_> = details.gate.iter().map(|job| job.line()).collect();
-        assert_eq!(lines, ["gate: gated testing 3m"]);
+        let tags: Vec<_> = details.gate.iter().map(|job| job.tag()).collect();
+        assert_eq!(tags, ["gate gated testing 3m"]);
     }
 
     fn room_details_or_panic(path: &Path) -> RoomDetails {
