@@ -1,16 +1,24 @@
-//! The Memory tab's Finder: live search over the vault's notes and the short list of notes opened
-//! lately. No GPUI types and no file reads; the caller hands in what it knows of each note.
+//! The Memory tab's Finder: Ctrl+F over the whole vault. No GPUI types and no file reads; the
+//! caller hands in what it knows of each note.
 //!
-//! A note matches in the first of these places that contains the query, best first: title, alias,
-//! link target (the name a `[[wikilink]]` uses), heading, body. Inside one place an exact match
-//! beats a prefix and a prefix beats a substring. Equal hits go to the note opened most recently,
-//! then to the path.
+//! Matching is case and accent insensitive. A word of the query matches a field when the field
+//! contains it, when its letters appear in order in a short field (a subsequence), or, for a word
+//! of [`TYPO_MIN_CHARS`] or more characters, when a word of the field is one edit away (a missing,
+//! extra or wrong letter, or two letters swapped). A query of several words needs every word to
+//! match somewhere in the note, not always in the same field.
+//!
+//! Every hit lists the reasons it matched, strongest first (see [`Reason`]). Hits are ordered by
+//! one weighted score, see [`score`]: match strength first, then notes the person opened or wrote,
+//! then the most recent, with the number of mentions as a minor term. Equal scores go to the path.
 
 /// Notes the recent list keeps.
 pub const RECENT_LIMIT: usize = 8;
 
 /// Characters of a hit's one-line summary.
 const SUMMARY_CHARS: usize = 110;
+
+/// A query word of at least this many characters tolerates one typo.
+pub const TYPO_MIN_CHARS: usize = 4;
 
 /// What the Finder knows of one note. `body` may be empty (the Memory snapshot keeps stubs).
 #[derive(Clone, Copy, Debug)]
@@ -20,20 +28,64 @@ pub struct Candidate<'a> {
     pub aliases: &'a [&'a str],
     /// The name a wikilink to this note uses (the file stem).
     pub link_target: &'a str,
+    /// The `[[wikilinks]]` the note makes.
+    pub links: &'a [String],
+    pub author: Option<&'a str>,
+    pub tags: &'a [&'a str],
     pub summary: Option<&'a str>,
     pub body: &'a str,
+    /// The note's date, `YYYY-MM-DD` at the start (the `created` field). Newer ranks higher.
+    pub date: Option<&'a str>,
+    /// The person wrote this note (it has no `writer`).
+    pub written: bool,
 }
 
-/// Where a query was found. The order is the ranking.
+/// Why a note matched. The order is the strength: the first one is the strongest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Place {
+pub enum Reason {
     Title,
     Alias,
-    LinkTarget,
+    Author,
+    Tag,
     Heading,
-    Body,
-    /// No query: the note is in the recent list.
-    Recent,
+    Link,
+    Text,
+}
+
+impl Reason {
+    /// The word the row's tag shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Alias => "alias",
+            Self::Author => "author",
+            Self::Tag => "tag",
+            Self::Heading => "heading",
+            Self::Link => "link",
+            Self::Text => "text",
+        }
+    }
+
+    /// Points of match strength. The gaps are wider than any [`Quality`] bonus.
+    fn weight(self) -> u64 {
+        match self {
+            Self::Title => 140,
+            Self::Alias => 120,
+            Self::Author => 100,
+            Self::Tag => 80,
+            Self::Heading => 60,
+            Self::Link => 40,
+            Self::Text => 20,
+        }
+    }
+}
+
+/// Where the first text match is and how often the query shows up. `line` counts from 1 in the
+/// note body (the frontmatter is not counted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextMatch {
+    pub line: usize,
+    pub count: usize,
 }
 
 /// One result row.
@@ -41,9 +93,33 @@ pub enum Place {
 pub struct Hit {
     pub path: String,
     pub title: String,
-    pub place: Place,
+    /// Strongest first. Empty when there is no query (the note is in the recent list).
+    pub reasons: Vec<Reason>,
+    /// Set when `reasons` has [`Reason::Text`].
+    pub text: Option<TextMatch>,
     /// One line: the note's summary, else its first line of text, else the title.
     pub summary: String,
+    pub score: u64,
+}
+
+impl Hit {
+    /// The strongest reason, which gives the row's tag and its colour.
+    pub fn strongest(&self) -> Option<Reason> {
+        self.reasons.first().copied()
+    }
+}
+
+/// The small tag at the right edge of a row: the strongest reason, and for a text match where it
+/// is and how many times (`text · line 42 · 7x`). To hide the line and count, return
+/// `reason.label()` for every reason.
+pub fn tag_label(hit: &Hit) -> Option<String> {
+    let reason = hit.strongest()?;
+    Some(match (reason, hit.text) {
+        (Reason::Text, Some(found)) => {
+            format!("text · line {} · {}x", found.line, found.count)
+        }
+        _ => reason.label().to_owned(),
+    })
 }
 
 /// Notes opened lately, newest first.
@@ -70,26 +146,134 @@ impl Recents {
     }
 }
 
-/// How well one text matches the query (both lowercase): lower is better.
-fn quality(text: &str, query: &str) -> Option<u8> {
-    let text = text.to_lowercase();
-    if text == query {
-        Some(0)
-    } else if text.starts_with(query) {
-        Some(1)
-    } else if text.contains(query) {
-        Some(2)
+/// How well one word matched one field: higher is better.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Quality {
+    Typo,
+    Subsequence,
+    Substring,
+    Prefix,
+    Exact,
+}
+
+impl Quality {
+    fn bonus(self) -> u64 {
+        match self {
+            Self::Typo => 1,
+            Self::Subsequence => 3,
+            Self::Substring => 6,
+            Self::Prefix => 8,
+            Self::Exact => 10,
+        }
+    }
+}
+
+/// One letter without its case and accent.
+fn fold(c: char) -> char {
+    let c = c.to_lowercase().next().unwrap_or(c);
+    match c {
+        'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'ď' => 'd',
+        'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'ī' => 'i',
+        'ł' => 'l',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => 'o',
+        'ř' => 'r',
+        'š' | 'ś' => 's',
+        'ť' => 't',
+        'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ž' | 'ź' | 'ż' => 'z',
+        other => other,
+    }
+}
+
+/// `text` lowercase and without accents. One letter in, at most one out, so a position in the
+/// result is a position in the text.
+fn normalize(text: &str) -> String {
+    text.chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .map(fold)
+        .collect()
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+}
+
+/// Whether the letters of `needle` appear in `text` in order.
+fn is_subsequence(needle: &str, text: &str) -> bool {
+    let mut letters = text.chars();
+    needle.chars().all(|n| letters.any(|c| c == n))
+}
+
+/// Whether `a` and `b` are at most one edit apart: one letter more, less or different, or two
+/// neighbours swapped.
+fn within_one_edit(a: &str, b: &str) -> bool {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    if long.len() - short.len() > 1 {
+        return false;
+    }
+    if short.len() == long.len() {
+        let wrong: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        return match wrong.as_slice() {
+            [] | [_] => true,
+            [i, j] => *j == i + 1 && a[*i] == b[*j] && a[*j] == b[*i],
+            _ => false,
+        };
+    }
+    let start = (0..short.len())
+        .find(|&i| short[i] != long[i])
+        .unwrap_or(short.len());
+    short[start..] == long[start + 1..]
+}
+
+/// Whether some word of `text` is one edit from `term` (or from its start, so a half-typed
+/// word with a typo still matches). Only for a `term` long enough to tolerate a typo.
+fn typo_match(term: &str, text: &str) -> bool {
+    let size = term.chars().count();
+    size >= TYPO_MIN_CHARS
+        && words(text).any(|word| {
+            within_one_edit(word, term) || {
+                let start: String = word.chars().take(size).collect();
+                start.chars().count() == size && within_one_edit(&start, term)
+            }
+        })
+}
+
+/// How well `term` matches the normalized `text`. `loose` also allows a subsequence, which only
+/// suits short fields.
+fn quality(text: &str, term: &str, loose: bool) -> Option<Quality> {
+    if text == term {
+        Some(Quality::Exact)
+    } else if text.starts_with(term) {
+        Some(Quality::Prefix)
+    } else if text.contains(term) {
+        Some(Quality::Substring)
+    } else if loose && is_subsequence(term, text) {
+        Some(Quality::Subsequence)
+    } else if typo_match(term, text) {
+        Some(Quality::Typo)
     } else {
         None
     }
 }
 
-/// The best (smallest) quality among `texts`.
-fn best<'a>(texts: impl IntoIterator<Item = &'a str>, query: &str) -> Option<u8> {
+/// The best quality among `texts`.
+fn best<'a>(
+    texts: impl IntoIterator<Item = &'a String>,
+    term: &str,
+    loose: bool,
+) -> Option<Quality> {
     texts
         .into_iter()
-        .filter_map(|text| quality(text, query))
-        .min()
+        .filter_map(|text| quality(text, term, loose))
+        .max()
 }
 
 /// The text of the Markdown headings in `body`.
@@ -101,24 +285,162 @@ fn headings(body: &str) -> impl Iterator<Item = &str> {
         .filter(|text| !text.is_empty())
 }
 
-/// The first place the query is found in `note`, with how well.
-fn locate(note: &Candidate, query: &str) -> Option<(Place, u8)> {
-    if let Some(found) = quality(note.title, query) {
-        return Some((Place::Title, found));
+/// A note's searchable text, normalized once per search.
+struct Folded {
+    title: String,
+    aliases: Vec<String>,
+    author: Vec<String>,
+    tags: Vec<String>,
+    headings: Vec<String>,
+    links: Vec<String>,
+    lines: Vec<String>,
+}
+
+impl Folded {
+    fn new(note: &Candidate) -> Self {
+        Self {
+            title: normalize(note.title),
+            aliases: note.aliases.iter().map(|alias| normalize(alias)).collect(),
+            author: note.author.map(normalize).into_iter().collect(),
+            tags: note
+                .tags
+                .iter()
+                .map(|tag| normalize(tag.trim_start_matches('#')))
+                .collect(),
+            headings: headings(note.body).map(normalize).collect(),
+            links: std::iter::once(note.link_target)
+                .chain(note.links.iter().map(String::as_str))
+                .map(normalize)
+                .collect(),
+            lines: note.body.lines().map(normalize).collect(),
+        }
     }
-    if let Some(found) = best(note.aliases.iter().copied(), query) {
-        return Some((Place::Alias, found));
+
+    /// How `term` matches each place but the text, strongest place first.
+    fn field_matches(&self, term: &str) -> Vec<(Reason, Quality)> {
+        let title = quality(&self.title, term, true);
+        let found = [
+            (Reason::Title, title),
+            (Reason::Alias, best(&self.aliases, term, true)),
+            (Reason::Author, best(&self.author, term, true)),
+            (Reason::Tag, best(&self.tags, term, true)),
+            (Reason::Heading, best(&self.headings, term, true)),
+            (Reason::Link, best(&self.links, term, true)),
+        ];
+        found
+            .into_iter()
+            .filter_map(|(reason, found)| Some((reason, found?)))
+            .collect()
     }
-    if let Some(found) = quality(note.link_target, query) {
-        return Some((Place::LinkTarget, found));
+
+    /// Where `term` first shows in the text and how many times. A word one typo away counts when
+    /// the term is not there exactly.
+    fn text_matches(&self, term: &str) -> Option<(TextMatch, Quality)> {
+        let exact: Vec<usize> = self
+            .lines
+            .iter()
+            .map(|line| line.matches(term).count())
+            .collect();
+        let (counts, quality) = if exact.iter().any(|&n| n > 0) {
+            (exact, Quality::Substring)
+        } else if term.chars().count() >= TYPO_MIN_CHARS {
+            let size = term.chars().count();
+            let fuzzy: Vec<usize> = self
+                .lines
+                .iter()
+                .map(|line| {
+                    words(line)
+                        .filter(|word| {
+                            within_one_edit(word, term)
+                                || (word.chars().count() > size && typo_match(term, word))
+                        })
+                        .count()
+                })
+                .collect();
+            (fuzzy, Quality::Typo)
+        } else {
+            return None;
+        };
+        let line = counts.iter().position(|&n| n > 0)?;
+        Some((
+            TextMatch {
+                line: line + 1,
+                count: counts.iter().sum(),
+            },
+            quality,
+        ))
     }
-    if let Some(found) = best(headings(note.body), query) {
-        return Some((Place::Heading, found));
+}
+
+/// What a note matched: the reasons, the weakest word's strength, the text match.
+struct Found {
+    reasons: Vec<Reason>,
+    strength: u64,
+    text: Option<TextMatch>,
+}
+
+/// Matches every word of `terms` (all must match somewhere) against `note`.
+fn locate(note: &Candidate, terms: &[String]) -> Option<Found> {
+    let folded = Folded::new(note);
+    let mut reasons = Vec::new();
+    let mut strength = u64::MAX;
+    let mut text: Option<TextMatch> = None;
+    for term in terms {
+        let mut best_points = 0;
+        for (reason, quality) in folded.field_matches(term) {
+            reasons.push(reason);
+            best_points = best_points.max(reason.weight() + quality.bonus());
+        }
+        if let Some((found, quality)) = folded.text_matches(term) {
+            reasons.push(Reason::Text);
+            best_points = best_points.max(Reason::Text.weight() + quality.bonus());
+            text = Some(match text {
+                Some(before) => TextMatch {
+                    line: before.line.min(found.line),
+                    count: before.count + found.count,
+                },
+                None => found,
+            });
+        }
+        if best_points == 0 {
+            return None;
+        }
+        strength = strength.min(best_points);
     }
-    note.body
-        .to_lowercase()
-        .contains(query)
-        .then_some((Place::Body, 2))
+    reasons.sort();
+    reasons.dedup();
+    Some(Found {
+        reasons,
+        strength,
+        text,
+    })
+}
+
+/// The leading `YYYY-MM-DD` of a date as one number that grows with time; 0 when there is none.
+fn date_key(date: Option<&str>) -> u64 {
+    let digits: String = date
+        .unwrap_or_default()
+        .chars()
+        .take(10)
+        .filter(char::is_ascii_digit)
+        .collect();
+    digits.parse().unwrap_or(0)
+}
+
+/// The one score that orders hits, highest first. Its terms never overlap, so each only breaks
+/// ties of the one before: match strength (title and alias above author and tag, above heading,
+/// above link, above text), then notes opened lately (the newer the more) and notes the person
+/// wrote, then the newest note, then the mentions (at most 99).
+fn score(found: &Found, note: &Candidate, recents: &Recents) -> u64 {
+    let opened = recents
+        .rank(note.path)
+        .map_or(0, |rank| RECENT_LIMIT.saturating_sub(rank) as u64 * 2);
+    let touched = opened + u64::from(note.written);
+    let mentions = found.text.map_or(0, |text| text.count.min(99) as u64);
+    found.strength * 1_000_000_000_000
+        + touched * 10_000_000_000
+        + date_key(note.date) * 100
+        + mentions
 }
 
 /// The one-line summary of `note`.
@@ -143,45 +465,46 @@ fn summarize(note: &Candidate) -> String {
     cut
 }
 
-fn hit(note: &Candidate, place: Place) -> Hit {
+fn hit(note: &Candidate, found: Option<(Found, u64)>) -> Hit {
+    let (reasons, text, score) = match found {
+        Some((found, score)) => (found.reasons, found.text, score),
+        None => (Vec::new(), None, 0),
+    };
     Hit {
         path: note.path.to_owned(),
         title: note.title.to_owned(),
-        place,
+        reasons,
+        text,
         summary: summarize(note),
+        score,
     }
 }
 
 /// The Finder's rows for `query`: at most `limit`. An empty (or blank) query gives the recent
 /// notes that still exist, newest first.
 pub fn search(query: &str, notes: &[Candidate], recents: &Recents, limit: usize) -> Vec<Hit> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    let terms: Vec<String> = query.split_whitespace().map(normalize).collect();
+    if terms.is_empty() {
         return recents
             .paths()
             .iter()
             .filter_map(|path| notes.iter().find(|note| note.path == path.as_str()))
             .take(limit)
-            .map(|note| hit(note, Place::Recent))
+            .map(|note| hit(note, None))
             .collect();
     }
-    let mut found: Vec<(Place, u8, usize, &Candidate)> = notes
+    let mut found: Vec<(u64, &Candidate, Found)> = notes
         .iter()
         .filter_map(|note| {
-            let (place, quality) = locate(note, &query)?;
-            let rank = recents.rank(note.path).unwrap_or(usize::MAX);
-            Some((place, quality, rank, note))
+            let found = locate(note, &terms)?;
+            Some((score(&found, note, recents), note, found))
         })
         .collect();
-    found.sort_by(|a, b| {
-        (a.0, a.1, a.2)
-            .cmp(&(b.0, b.1, b.2))
-            .then_with(|| a.3.path.cmp(b.3.path))
-    });
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(b.1.path)));
     found
         .into_iter()
         .take(limit)
-        .map(|(place, _, _, note)| hit(note, place))
+        .map(|(score, note, found)| hit(note, Some((found, score))))
         .collect()
 }
 
@@ -204,8 +527,13 @@ mod tests {
             title,
             aliases: &[],
             link_target: path,
+            links: &[],
+            author: None,
+            tags: &[],
             summary: None,
             body: "",
+            date: None,
+            written: false,
         }
     }
 
@@ -213,8 +541,12 @@ mod tests {
         hits.iter().map(|hit| hit.path.as_str()).collect()
     }
 
+    fn find(query: &str, notes: &[Candidate]) -> Vec<Hit> {
+        search(query, notes, &Recents::default(), 10)
+    }
+
     #[test]
-    fn title_beats_alias_beats_link_target_beats_heading_beats_body() {
+    fn title_and_alias_beat_heading_beats_link_beats_text() {
         let aliases = ["graph"];
         let notes = [
             Candidate {
@@ -222,7 +554,7 @@ mod tests {
                 ..note("body", "Plain")
             },
             Candidate {
-                body: "# The graph\ntext",
+                body: "# The graph\nfiller",
                 ..note("heading", "Other")
             },
             Candidate {
@@ -235,13 +567,13 @@ mod tests {
             },
             note("title", "Graph view"),
         ];
-        let hits = search("graph", &notes, &Recents::default(), 10);
+        let hits = find("graph", &notes);
         assert_eq!(
             paths(&hits),
-            ["title", "alias", "target", "heading", "body"]
+            ["title", "alias", "heading", "target", "body"]
         );
-        assert_eq!(hits[0].place, Place::Title);
-        assert_eq!(hits[4].place, Place::Body);
+        assert_eq!(hits[0].strongest(), Some(Reason::Title));
+        assert_eq!(hits[4].strongest(), Some(Reason::Text));
     }
 
     #[test]
@@ -251,18 +583,195 @@ mod tests {
             note("b", "Vault tour"),
             note("a", "Vault"),
         ];
-        let hits = search("VAULT", &notes, &Recents::default(), 10);
-        assert_eq!(paths(&hits), ["a", "b", "c"]);
+        assert_eq!(paths(&find("VAULT", &notes)), ["a", "b", "c"]);
     }
 
     #[test]
-    fn ties_go_to_the_most_recent_then_the_path() {
-        let notes = [note("a", "Alpha"), note("b", "Alpha"), note("c", "Alpha")];
+    fn reasons_come_strongest_first() {
+        let tags = ["graph"];
+        let links = ["graph".to_owned()];
+        let aliases = ["The graph"];
+        let all = Candidate {
+            aliases: &aliases,
+            author: Some("graph bot"),
+            tags: &tags,
+            links: &links,
+            body: "# Graph\nthe graph is here",
+            ..note("n", "Graph")
+        };
+        let hits = find("graph", &[all]);
+        assert_eq!(
+            hits[0].reasons,
+            [
+                Reason::Title,
+                Reason::Alias,
+                Reason::Author,
+                Reason::Tag,
+                Reason::Heading,
+                Reason::Link,
+                Reason::Text
+            ]
+        );
+        let author_only = Candidate {
+            author: Some("Ana"),
+            body: "ana wrote this",
+            ..note("m", "Zed")
+        };
+        let hits = find("ana", &[author_only]);
+        assert_eq!(hits[0].reasons, [Reason::Author, Reason::Text]);
+        assert_eq!(tag_label(&hits[0]).unwrap(), "author");
+    }
+
+    #[test]
+    fn text_match_keeps_first_line_and_mentions() {
+        let body = "intro\n\nthe Vault is big\nnothing\nvault, vault and VAULT";
+        let hits = find(
+            "vault",
+            &[Candidate {
+                body,
+                ..note("a", "Other")
+            }],
+        );
+        assert_eq!(hits[0].reasons, [Reason::Text]);
+        assert_eq!(hits[0].text, Some(TextMatch { line: 3, count: 4 }));
+        assert_eq!(tag_label(&hits[0]).unwrap(), "text · line 3 · 4x");
+        let title = find("other", &[note("b", "Other")]);
+        assert_eq!(title[0].text, None);
+        assert_eq!(tag_label(&title[0]).unwrap(), "title");
+    }
+
+    #[test]
+    fn ignores_case_and_accents_both_ways() {
+        let notes = [
+            Candidate {
+                body: "o açúcar e o café",
+                ..note("a", "Receitas")
+            },
+            note("b", "Cafe Müller"),
+        ];
+        assert_eq!(paths(&find("ACUCAR", &notes)), ["a"]);
+        assert_eq!(paths(&find("café", &notes)), ["b", "a"]);
+        assert_eq!(paths(&find("muller", &notes)), ["b"]);
+        assert_eq!(normalize("Ação"), "acao");
+        assert_eq!(normalize("e\u{301}"), "e");
+    }
+
+    #[test]
+    fn subsequence_matches_short_fields() {
+        let notes = [note("a", "Memory finder"), note("b", "Other")];
+        assert_eq!(paths(&find("mfndr", &notes)), ["a"]);
+    }
+
+    #[test]
+    fn one_typo_is_ok_from_four_characters() {
+        let notes = [
+            Candidate {
+                body: "the finder works",
+                ..note("a", "Plain")
+            },
+            note("b", "Graph view"),
+        ];
+        // wrong, missing, extra letter and a swap
+        assert_eq!(paths(&find("fonder", &notes)), ["a"]);
+        assert_eq!(paths(&find("grph", &notes)), ["b"]);
+        assert_eq!(paths(&find("graaph", &notes)), ["b"]);
+        assert_eq!(paths(&find("grpah", &notes)), ["b"]);
+        // two edits do not match, and a short word has no tolerance
+        assert!(find("gxxph", &notes).is_empty());
+        assert!(find("gaph", &[note("c", "Grxxh")]).is_empty());
+        assert!(find("gx", &[note("c", "go")]).is_empty());
+        assert!(find("vie", &[note("c", "vXe")]).is_empty());
+        let typo = find("fnder", &notes);
+        assert_eq!(typo[0].text, Some(TextMatch { line: 1, count: 1 }));
+    }
+
+    #[test]
+    fn every_word_must_match_somewhere_in_the_note() {
+        let tags = ["memory"];
+        let notes = [
+            Candidate {
+                tags: &tags,
+                body: "about the finder",
+                ..note("both", "Notes")
+            },
+            Candidate {
+                body: "only the finder",
+                ..note("one", "Notes")
+            },
+            note("title", "Finder memory"),
+        ];
+        let hits = find("memory finder", &notes);
+        assert_eq!(paths(&hits), ["title", "both"]);
+        assert_eq!(hits[1].reasons, [Reason::Tag, Reason::Text]);
+        // a weak word holds the whole note down
+        let weak = Candidate {
+            body: "memory",
+            ..note("w", "Finder")
+        };
+        let strong = note("s", "Finder memory");
+        assert_eq!(paths(&find("finder memory", &[weak, strong])), ["s", "w"]);
+    }
+
+    #[test]
+    fn opened_and_written_notes_win_ties_then_newer_then_mentions() {
+        let notes = [
+            note("a", "Alpha"),
+            note("b", "Alpha"),
+            note("c", "Alpha"),
+            Candidate {
+                written: true,
+                ..note("w", "Alpha")
+            },
+        ];
         let mut recents = Recents::default();
         recents.touch("c");
         recents.touch("b");
         let hits = search("alpha", &notes, &recents, 10);
-        assert_eq!(paths(&hits), ["b", "c", "a"]);
+        assert_eq!(paths(&hits), ["b", "c", "w", "a"]);
+
+        let old = Candidate {
+            date: Some("2026-01-02"),
+            ..note("old", "Beta")
+        };
+        let new = Candidate {
+            date: Some("2026-11-30T10:00"),
+            ..note("new", "Beta")
+        };
+        assert_eq!(paths(&find("beta", &[old, new])), ["new", "old"]);
+
+        let few = Candidate {
+            body: "beta",
+            ..note("few", "Zeta")
+        };
+        let many = Candidate {
+            body: "beta beta\nbeta",
+            ..note("many", "Zeta")
+        };
+        assert_eq!(paths(&find("beta", &[few, many])), ["many", "few"]);
+    }
+
+    #[test]
+    fn strength_beats_opened_and_opened_beats_newer() {
+        let mut recents = Recents::default();
+        recents.touch("text");
+        let notes = [
+            Candidate {
+                body: "alpha",
+                ..note("text", "Zed")
+            },
+            note("title", "Alpha"),
+        ];
+        assert_eq!(paths(&search("alpha", &notes, &recents, 10)), ["title", "text"]);
+        let notes = [
+            Candidate {
+                date: Some("2026-12-30"),
+                ..note("new", "Alpha")
+            },
+            note("opened", "Alpha"),
+        ];
+        let mut recents = Recents::default();
+        recents.touch("opened");
+        assert_eq!(paths(&search("alpha", &notes, &recents, 10)), ["opened", "new"]);
     }
 
     #[test]
@@ -274,7 +783,8 @@ mod tests {
         recents.touch("gone");
         let hits = search("  ", &notes, &recents, 10);
         assert_eq!(paths(&hits), ["c", "a"]);
-        assert!(hits.iter().all(|hit| hit.place == Place::Recent));
+        assert!(hits.iter().all(|hit| hit.reasons.is_empty()));
+        assert_eq!(tag_label(&hits[0]), None);
         assert!(search("", &notes, &Recents::default(), 10).is_empty());
     }
 

@@ -51,6 +51,14 @@ Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The 
   links are drawn under the fill, so a higher value fades them more. `region_name_size` scales the region names on the Map level as a multiplier
   (default 1.25, from 0.5 to 4). `region_name_halo` is the alpha of the dark backing behind a
   region name (default 0.85, from 0 to 1).
+- finder: the small tag at the right edge of a Memory Finder row, which names why the note
+  matched (`title`, `alias`, `author`, `tag`, `heading`, `link` or `text`; a text match also
+  shows `line 42 · 7x`). `tag_size` is the text size in pixels (default 10.5), `tag_pad` the
+  space left and right of the text (5), `tag_radius` the corner radius (4) and
+  `tag_fill_alpha` the opacity of the tag background from 0 to 1 (0.16). The sizes must be
+  positive. One colour per reason, each a `#rrggbb` string: `title` (default `#e8b84a`),
+  `alias` (`#d9955a`), `author` (`#c47fd0`), `tag` (`#6fb7e8`), `heading` (`#62c9a8`), `link`
+  (`#8f9be8`) and `text` (`#8d95a5`).
 - debug: switches, all off by default. A bad value reads as off, so a typo never rejects the
   theme. The only key is `fps_overlay`.
 - terminal: the leader terminal. It has its own colours; see the next section.
