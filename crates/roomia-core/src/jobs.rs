@@ -5605,7 +5605,15 @@ pub(crate) fn output(bytes: &[u8]) {
 
 pub fn check_cancelled() -> Result<()> {
     ensure!(!roomia_platform::process::stop_requested(), "job cancelled");
+    #[cfg(test)]
+    ensure!(!TEST_STOP.get(), "job cancelled");
     Ok(())
+}
+
+// A stop request for one test thread: the process flag would cancel its neighbours too.
+#[cfg(test)]
+thread_local! {
+    static TEST_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn cancelled_record(room: &Path, id: &str) -> bool {
@@ -7180,10 +7188,10 @@ mod tests {
         let error = jobs
             .await_chair_with("waiting", NO_QUEUE_LIMIT, Instant::now, |_| {
                 sleeps += 1;
-                roomia_platform::process::set_stop_requested(true);
+                TEST_STOP.set(true);
             })
             .unwrap_err();
-        roomia_platform::process::set_stop_requested(false);
+        TEST_STOP.set(false);
         assert_eq!(error.to_string(), "job cancelled");
         assert_eq!(sleeps, 1);
         Ok(())
