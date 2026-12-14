@@ -135,7 +135,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         kind: FieldKind::Choice(&["sync", "background", "auto"]),
         applies: Applies::Live,
         default: DefaultValue::Text("sync"),
-        help: "Wait for replies, run in the background, or decide by sync_limit.",
+        help: "Wait for replies, run in the background, or decide by sync_limit. MCP calls default to background when unset.",
     },
     RoomField {
         key: "calls.timeout",

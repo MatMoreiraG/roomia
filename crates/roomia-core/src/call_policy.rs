@@ -725,7 +725,9 @@ pub struct RoomPolicy {
     pub account_failover: bool,
     pub timeout: Duration,
     pub hard_timeout: Duration,
-    pub mode: Mode,
+    /// `[calls] mode`; `None` when room.toml leaves it out, so a caller can tell an explicit
+    /// value from the built-in default.
+    pub mode: Option<Mode>,
     /// `[calls] runner` as configured; read it through [`Self::runner`], which applies the
     /// environment override.
     pub runner: Runner,
@@ -755,7 +757,7 @@ impl Default for RoomPolicy {
             account_failover: false,
             timeout: DEFAULT_TIMEOUT,
             hard_timeout: DEFAULT_HARD_TIMEOUT,
-            mode: Mode::Sync,
+            mode: None,
             runner: Runner::Inline,
             sync_limit: Duration::from_secs(300),
             report_after_minutes: 10,
@@ -825,7 +827,7 @@ impl RoomPolicy {
         let opts = Overrides::take(&mut calls).context("[calls]")?;
         policy.timeout = opts.timeout.unwrap_or(policy.timeout);
         policy.hard_timeout = opts.hard_timeout.unwrap_or(policy.hard_timeout);
-        policy.mode = opts.mode.unwrap_or_default();
+        policy.mode = opts.mode;
         policy.sessions.continuation = Continue::Latest(opts.resume.unwrap_or(false));
         policy.sessions.max_context = opts.max_context.unwrap_or(policy.sessions.max_context);
         policy.sessions.on_max_context = opts.on_max_context.unwrap_or_default();
@@ -1224,8 +1226,8 @@ hide = [
         let policy = RoomPolicy::parse(
             "[calls]\nmode = 'auto'\nsync_limit = '5m'\n[mcp]\nmax_block = '9m'",
         )?;
-        assert!(!policy.background(policy.mode, parse_duration("5m")?));
-        assert!(policy.background(policy.mode, parse_duration("301s")?));
+        assert!(!policy.background(policy.mode.unwrap_or_default(), parse_duration("5m")?));
+        assert!(policy.background(policy.mode.unwrap_or_default(), parse_duration("301s")?));
         assert_eq!(policy.max_block, Some(parse_duration("9m")?));
         Ok(())
     }

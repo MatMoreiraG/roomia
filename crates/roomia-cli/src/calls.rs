@@ -642,7 +642,13 @@ pub fn config(
     let mode = match options.background {
         Some(true) => Mode::Background,
         Some(false) => Mode::Sync,
-        None => mode,
+        // An MCP call returns once its job starts unless calls.mode or a routing mode was set;
+        // the plain CLI keeps the sync default.
+        None => mode.unwrap_or(if options.mcp {
+            Mode::Background
+        } else {
+            Mode::Sync
+        }),
     };
     (config, mode)
 }
@@ -2689,6 +2695,51 @@ reply_lines = 6
         );
         fs::write(dir.path().join("room.toml"), "[mcp]\nmax_block = 'bad'")?;
         assert!(format!("{:#}", RoomPolicy::load(dir.path()).err().unwrap()).contains("room.toml"));
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_calls_run_in_the_background_unless_a_mode_is_set() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let empty_defaults = std::collections::BTreeMap::new();
+        let mode_for = |options: &Options| -> Result<Mode> {
+            let (_, mode) = config(
+                "codex",
+                "codex",
+                options,
+                &Settings::load(dir.path())?,
+                &RoomPolicy::load(dir.path())?,
+                &empty_defaults,
+            );
+            Ok(mode)
+        };
+        // call_agent and job_continue (which forwards to it) omit background: background.
+        let mcp = Options {
+            mcp: true,
+            ..Options::default()
+        };
+        assert_eq!(mode_for(&mcp)?, Mode::Background);
+        let continued = Options {
+            mcp: true,
+            continuation: Some(Continue::Job("abc123".into())),
+            ..Options::default()
+        };
+        assert_eq!(mode_for(&continued)?, Mode::Background);
+        // background: false stays the opt-in foreground wait.
+        let foreground = Options {
+            mcp: true,
+            background: Some(false),
+            ..Options::default()
+        };
+        assert_eq!(mode_for(&foreground)?, Mode::Sync);
+        // The plain CLI keeps its sync default.
+        assert_eq!(mode_for(&Options::default())?, Mode::Sync);
+        // An explicit calls.mode wins over the MCP default, room-wide and per agent.
+        fs::write(dir.path().join("room.toml"), "[calls]\nmode = 'sync'\n")?;
+        assert_eq!(mode_for(&mcp)?, Mode::Sync);
+        fs::write(dir.path().join("room.toml"), "")?;
+        fs::write(dir.path().join("routing.toml"), "[codex]\nmode = 'auto'\n")?;
+        assert_eq!(mode_for(&mcp)?, Mode::Auto);
         Ok(())
     }
 

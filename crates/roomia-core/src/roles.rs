@@ -68,7 +68,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # token_budget = true  # fix rounds stop once they spend max(300k, first run / 2) tokens
 # error_lines = 3  # lines kept per failure in the digest
 # [calls]
-# mode = "sync"
+# mode = "sync"  # unset: sync for the CLI, background for MCP calls
 # runner = "inline"  # "detached": every call runs in a detached job; sync waits on it
 # timeout = "10m"
 # hard_timeout = "60m"
