@@ -79,6 +79,8 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
 
    The binary is `app/target/release/roomia-app`.
 
+   A package manager that builds this for you can set `ROOMIA_PACKAGE_MANAGER=NAME` (for example `pacman`) on the build; the About page's disabled Update button then says updates are handled by NAME instead of "Coming later" (`packaging/aur/NOTES.md`).
+
 7. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install both into the same folder:
 
    ```sh
@@ -167,6 +169,8 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    ```
 
    The binary is `app/target/release/roomia-app`.
+
+   A package manager that builds this for you can set `ROOMIA_PACKAGE_MANAGER=NAME` (for example `apt`) on the build; the About page's disabled Update button then says updates are handled by NAME instead of "Coming later" (`packaging/aur/NOTES.md`).
 
 8. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install both into the same folder:
 

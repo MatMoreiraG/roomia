@@ -35,6 +35,20 @@ pub const BUILD: Build = Build {
     date: env!("ROOMIA_GIT_DATE"),
 };
 
+/// The package manager that built this binary, when its package set `ROOMIA_PACKAGE_MANAGER` at
+/// build time (a name such as `pacman` or `apt`). A package manager updates the binary itself, so
+/// the app names it instead of offering an in-app update.
+pub const PACKAGE_MANAGER: Option<&'static str> = option_env!("ROOMIA_PACKAGE_MANAGER");
+
+/// The disabled Update button's tooltip: the package manager's name when the build declared one,
+/// else "Coming later". A blank name counts as not set.
+pub fn update_button_tooltip(package_manager: Option<&str>) -> String {
+    match package_manager.map(str::trim) {
+        Some(name) if !name.is_empty() => format!("Updates are handled by {name}"),
+        _ => "Coming later".into(),
+    }
+}
+
 impl Build {
     /// The About page's build line.
     pub fn line(&self) -> String {
@@ -272,5 +286,29 @@ mod tests {
             BUILT.line(),
             "Version 3.10.0, tag v3.10.0, commit abc1234, 2026-12-10T12:00:00+01:00"
         );
+    }
+
+    #[test]
+    fn a_package_manager_names_the_update_button() {
+        assert_eq!(
+            update_button_tooltip(Some("pacman")),
+            "Updates are handled by pacman"
+        );
+        assert_eq!(
+            update_button_tooltip(Some("apt")),
+            "Updates are handled by apt"
+        );
+        // A name with surrounding space is still used, without the space.
+        assert_eq!(
+            update_button_tooltip(Some(" pacman ")),
+            "Updates are handled by pacman"
+        );
+    }
+
+    #[test]
+    fn an_unset_or_blank_package_manager_keeps_the_old_tooltip() {
+        assert_eq!(update_button_tooltip(None), "Coming later");
+        assert_eq!(update_button_tooltip(Some("")), "Coming later");
+        assert_eq!(update_button_tooltip(Some("   ")), "Coming later");
     }
 }
