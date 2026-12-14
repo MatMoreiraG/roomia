@@ -22,6 +22,7 @@ use super::job_channel::{first_line, run_claude};
 pub(crate) const ID: &str = "roomia@roomia-local";
 const LEGACY_ID: &str = "roomia-channel@roomia-local";
 const MARKETPLACE: &str = "roomia-local";
+const PLUGIN_MANIFEST: &str = ".claude-plugin/plugin.json";
 
 const MARKETPLACE_JSON: &str =
     include_str!("../../../../../channel-plugin/.claude-plugin/marketplace.json");
@@ -44,18 +45,35 @@ pub(crate) fn directory(home: &Path) -> PathBuf {
 
 /// Writes the marketplace files into `dir`, leaving files that are already current alone.
 fn materialize(dir: &Path) -> Result<(), String> {
-    for (path, text) in [
-        ("roomia/.claude-plugin/plugin.json", PLUGIN_JSON),
-        (".claude-plugin/marketplace.json", MARKETPLACE_JSON),
-    ] {
-        let path = dir.join(path);
-        if fs::read_to_string(&path).is_ok_and(|current| current == text) {
-            continue;
-        }
-        let parent = path.parent().expect("a file under the marketplace dir");
-        fs::create_dir_all(parent)
-            .and_then(|()| fs::write(&path, text))
-            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    sync_file(&dir.join("roomia").join(PLUGIN_MANIFEST), PLUGIN_JSON)?;
+    sync_file(
+        &dir.join(".claude-plugin/marketplace.json"),
+        MARKETPLACE_JSON,
+    )
+}
+
+fn sync_file(path: &Path, text: &str) -> Result<(), String> {
+    let bytes = text.as_bytes();
+    match fs::read(path) {
+        Ok(current) if current == bytes => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("reading {}: {error}", path.display())),
+    }
+    let parent = path.parent().expect("plugin file has a parent");
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("creating {}: {error}", parent.display()))?;
+    roomia_core::room::atomic_write(path, bytes)
+        .map_err(|error| format!("writing {}: {error}", path.display()))
+}
+
+fn refresh_installed<'a>(local: impl Iterator<Item = &'a Value>) -> Result<(), String> {
+    for dir in local
+        .filter(|entry| entry["id"].as_str() == Some(ID))
+        .filter_map(|entry| entry["installPath"].as_str().map(Path::new))
+        .filter(|path| path.is_absolute())
+    {
+        sync_file(&dir.join(PLUGIN_MANIFEST), PLUGIN_JSON)?;
     }
     Ok(())
 }
@@ -81,14 +99,15 @@ pub(crate) fn ensure(base: &Command, home: &Path) -> Result<(), String> {
             &["plugin", "uninstall", LEGACY_ID, "--scope", "local"],
         )?;
     }
+    let dir = directory(home);
+    // Claude can load from the marketplace directory or from an installed copy.
+    materialize(&dir)?;
+    refresh_installed(local())?;
     match installed(local(), ID) {
         Installed::Enabled => return Ok(()),
         Installed::Disabled => return enable(base),
         Installed::Unknown => {}
     }
-    let dir = directory(home);
-    // An existing registration reads the marketplace manifest from this directory.
-    materialize(&dir)?;
     if !marketplace_added(base) {
         let dir = dir.display().to_string();
         tolerating_already(run(base, &["plugin", "marketplace", "add", &dir]))?;
@@ -96,7 +115,12 @@ pub(crate) fn ensure(base: &Command, home: &Path) -> Result<(), String> {
     match run(base, &["plugin", "install", ID, "--scope", "local"]) {
         Err(reason) if reason.to_lowercase().contains("already") => enable(base),
         result => result,
+    }?;
+    // An install can reuse a cache directory left by an earlier installation.
+    if let Some(plugins) = list(base, &["plugin", "list", "--json"]) {
+        refresh_installed(local_installations(&plugins, folder.as_deref()))?;
     }
+    Ok(())
 }
 
 /// With job notices off, disables either version of the plugin in the leader's folder, so a

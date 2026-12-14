@@ -315,8 +315,8 @@ still load). Local scope, not user scope: the plugin's server is
 `--channels` last (before a `--`). A local `roomia` entry of ours (below) is then removed. With
 notices off, a plugin enabled for the folder is disabled (`claude plugin disable … --scope
 local`). If any plugin step fails, `roomia lead` prints one line and goes on with the development
-flag below. The plugin's copy in Claude's plugin cache is not refreshed when roomia's embedded
-files change; `claude plugin update` would be needed (not done).
+flag below.
+`roomia lead` atomically replaces stale embedded files in the local marketplace and Claude's plugin cache.
 
 For Claude Code 2.1.80 up to 2.1.340, or when the plugin fails, `roomia lead` requests the channel
 with `--dangerously-load-development-channels server:roomia`; Claude Code then shows a "WARNING:
@@ -338,8 +338,8 @@ cannot send notices or name another room. A local roomia entry without that flag
 own and stays. Only `claude mcp` and `claude plugin` commands are used; roomia does not read or
 write Claude's config files, and roomia itself writes no project file (the plugin install does,
 above). The check costs one `claude mcp get` per launch, which also connects to the configured
-server, plus one `claude plugin list --json` on the plugin path and with notices off. Two leaders
-started in the same folder with the same config dir share the entry; the later launch's room wins
+server, plus `claude plugin list --json` on the plugin path, after install, and with notices off.
+Two leaders started in the same folder with the same config dir share the entry; the later launch's room wins
 for any restart of the server. Tested with a fake `claude` (`tests/lead.rs`); the `claude mcp get`
 output format is taken from 2.1.x and anything it does not recognize counts as not roomia. The
 `claude plugin list --json` and `marketplace list --json` shapes (`id`, `scope`, `projectPath`,

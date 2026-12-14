@@ -152,6 +152,7 @@ if [ "$1" = plugin ]; then
     config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
     market="$config/marketplace-roomia-local"
     plugin="$config/plugin-roomia"
+    cache="$config/plugins/cache/roomia-local/roomia/0.1.0"
     if [ "$FAKE_PLUGIN_FAIL" = "$2" ]; then
         echo 'plugin command failed' >&2
         exit 1
@@ -185,8 +186,8 @@ if [ "$1" = plugin ]; then
         for name in roomia roomia-channel; do
             entry="$config/plugin-$name"
             [ -f "$entry" ] || continue
-            printf '%s{"id":"%s@roomia-local","scope":"local","projectPath":"%s","enabled":%s}' \
-                "$separator" "$name" "$(sed -n 1p "$entry")" "$(sed -n 2p "$entry")"
+            printf '%s{"id":"%s@roomia-local","scope":"local","projectPath":"%s","enabled":%s,"installPath":"%s"}' \
+                "$separator" "$name" "$(sed -n 1p "$entry")" "$(sed -n 2p "$entry")" "$cache"
             separator=,
         done
         printf ']\n'
@@ -206,6 +207,10 @@ if [ "$1" = plugin ]; then
         if [ -f "$plugin" ]; then
             echo 'Plugin roomia@roomia-local is already installed' >&2
             exit 1
+        fi
+        if [ ! -f "$cache/.claude-plugin/plugin.json" ]; then
+            mkdir -p "$cache/.claude-plugin" || exit 1
+            cp "$dir/roomia/.claude-plugin/plugin.json" "$cache/.claude-plugin/plugin.json" || exit 1
         fi
         printf '%s\ntrue\n' "$PWD" > "$plugin"
         exit 0 ;;
@@ -396,6 +401,7 @@ fn claude_lead_installs_the_channel_plugin_in_local_scope_and_drops_the_old_entr
             "plugin marketplace list --json".to_owned(),
             format!("plugin marketplace add {}", marketplace.display()),
             "plugin install roomia@roomia-local --scope local".to_owned(),
+            "plugin list --json".to_owned(),
             "mcp get roomia".to_owned(),
             "mcp remove --scope local roomia".to_owned(),
         ]
@@ -435,6 +441,58 @@ fn claude_lead_installs_the_channel_plugin_in_local_scope_and_drops_the_old_entr
             "mcp get roomia"
         ]
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_lead_refreshes_stale_plugin_files_and_keeps_current_mtimes() -> Result<()> {
+    let claude = Claude::new()?;
+    let cache = claude
+        .config
+        .join("plugins/cache/roomia-local/roomia/0.1.0/.claude-plugin/plugin.json");
+    fs::create_dir_all(cache.parent().unwrap())?;
+    fs::write(&cache, "stale cache")?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../channel-plugin/roomia/.claude-plugin/plugin.json");
+    let expected = fs::read(source)?;
+
+    let output = run(&mut claude.lead("2.1.341", &[]))?;
+    assert_eq!(stderr(&output), "");
+    assert_eq!(fs::read(&cache)?, expected);
+
+    let marketplace = claude
+        .fixture
+        .home()
+        .join(".local/share/roomia/channel-plugin");
+    let plugin = marketplace.join("roomia/.claude-plugin/plugin.json");
+    let manifest = marketplace.join(".claude-plugin/marketplace.json");
+    fs::write(&cache, "stale again")?;
+    fs::write(&plugin, "stale marketplace copy")?;
+    fs::File::options()
+        .write(true)
+        .open(&manifest)?
+        .set_modified(std::time::UNIX_EPOCH)?;
+    let manifest_mtime = fs::metadata(&manifest)?.modified()?;
+
+    let output = run(&mut claude.lead("2.1.341", &[]))?;
+    assert_eq!(stderr(&output), "");
+    assert_eq!(fs::read(&cache)?, expected);
+    assert_eq!(fs::read(&plugin)?, expected);
+    assert_eq!(fs::metadata(&manifest)?.modified()?, manifest_mtime);
+
+    for path in [&cache, &plugin] {
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::UNIX_EPOCH)?;
+    }
+    let paths = [cache.as_path(), plugin.as_path(), manifest.as_path()];
+    let mtime = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let before = paths.map(mtime);
+    let output = run(&mut claude.lead("2.1.341", &[]))?;
+    assert_eq!(stderr(&output), "");
+    assert_eq!(paths.map(mtime), before);
     Ok(())
 }
 
@@ -492,6 +550,7 @@ fn claude_lead_migrates_the_legacy_channel_plugin_in_local_scope() -> Result<()>
             "plugin uninstall roomia-channel@roomia-local --scope local",
             "plugin marketplace list --json",
             "plugin install roomia@roomia-local --scope local",
+            "plugin list --json",
             "mcp get roomia",
             "mcp remove --scope local roomia",
         ]
