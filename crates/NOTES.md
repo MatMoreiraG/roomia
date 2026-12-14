@@ -483,7 +483,9 @@ Each checkout starts without build output. On this repository a checkout takes a
 3.7 MiB, and a job that builds pays a cold build of about 35 s and 1.4 GiB in its own `target/`
 until its checkout is removed. A shared `CARGO_TARGET_DIR` saves little here, because the
 workspace crates rebuild in every new checkout (issue 72 J9 report). Accepted checkouts are
-removed; `roomia worktrees --clean` removes merged leftovers.
+removed; `roomia worktrees --clean` removes merged leftovers. `roomia worktrees remove JOB_ID`
+deletes one job's retained checkout, private repository and starting ref after confirmation
+(`--yes` skips it), lists commits that never landed, and refuses a running or queued job.
 
 Check gate (#88, `roomia-core/src/check.rs`, `adapter.rs` `check_gate` and `fix_round`). With
 `[check] enabled = true`, a job in its own checkout does not go to the merge queue straight

@@ -2054,6 +2054,197 @@ pub enum LeftoverState {
     PinOnly,
 }
 
+/// Everything `roomia worktrees remove` deletes for one job: its state directory (checkout and
+/// private repository) and the starting ref in the project. The paths come from the room and
+/// the job id, never from files the job could write.
+pub struct Removal {
+    pub id: String,
+    job_dir: Option<PathBuf>,
+    pub checkout: Option<PathBuf>,
+    pub private_git: Option<PathBuf>,
+    pub base_ref: Option<String>,
+    project: PathBuf,
+    base: Option<String>,
+    /// Allocated bytes of the state directory; a lower bound when `partial`.
+    pub bytes: u64,
+    pub partial: bool,
+    /// Commits (`<short id> <subject>`) the room branch does not hold, or why that is unknown.
+    pub unlanded: Result<Vec<String>, String>,
+    /// Changed and untracked files in the checkout, when it could still be inspected.
+    pub uncommitted: Option<usize>,
+}
+
+impl Removal {
+    /// Looks up what is left of job `id`. Fails when the job is running, queued or merging, or
+    /// when nothing is left.
+    pub fn plan(room: &Room, id: &str) -> Result<Self> {
+        ensure!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid job id {id:?}"
+        );
+        ensure_not_queued(room, id)?;
+        jobs::Jobs::new(room).while_idle(id, || Self::inspect(room, id))
+    }
+
+    fn inspect(room: &Room, id: &str) -> Result<Self> {
+        let layout = Layout::new(room, id)?;
+        let job_dir = match fs::symlink_metadata(layout.job_dir()) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_dir(),
+                    "{} is not a directory; remove it by hand",
+                    layout.job_dir().display()
+                );
+                Some(layout.job_dir().to_owned())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let base = git_text(
+            &layout.project,
+            &["rev-parse", "--verify", "--quiet", &layout.base_ref],
+        )
+        .ok();
+        ensure!(
+            job_dir.is_some() || base.is_some(),
+            "no retained checkout for job {id}"
+        );
+        let present = |path: &Path| fs::symlink_metadata(path).is_ok().then(|| path.to_owned());
+        let checkout = present(&layout.path);
+        let private_git = present(&layout.common_git_dir);
+        let (bytes, complete) = job_dir
+            .as_deref()
+            .map_or((0, true), |dir| disk_use(dir, BUILD_SCAN_LIMIT));
+        let unlanded = match &private_git {
+            Some(_) => {
+                unlanded_commits(&layout, id, base.as_deref()).map_err(|error| format!("{error:#}"))
+            }
+            None => Ok(Vec::new()),
+        };
+        // Git runs in the checkout only when it passes the same tamper checks as a merge.
+        let uncommitted = checkout.as_ref().and_then(|path| {
+            Worktree::load(room, id).ok()?.verify_admin().ok()?;
+            let output = status(path, false).ok()?;
+            let entries = output.split(|byte| *byte == 0);
+            Some(entries.filter(|field| field.get(2) == Some(&b' ')).count())
+        });
+        Ok(Self {
+            id: id.into(),
+            job_dir,
+            checkout,
+            private_git,
+            base_ref: base.is_some().then_some(layout.base_ref),
+            project: layout.project,
+            base,
+            bytes,
+            partial: !complete,
+            unlanded,
+            uncommitted,
+        })
+    }
+
+    /// Deletes what [`Removal::plan`] listed, after checking again that the job is idle. The
+    /// ref goes last, so a failure leaves something `roomia worktrees` still lists.
+    pub fn remove(&self, room: &Room) -> Result<()> {
+        ensure_not_queued(room, &self.id)?;
+        jobs::Jobs::new(room).while_idle(&self.id, || {
+            if let Some(dir) = &self.job_dir {
+                fs::remove_dir_all(dir)
+                    .with_context(|| format!("could not delete {}", dir.display()))?;
+            }
+            if let (Some(base_ref), Some(base)) = (&self.base_ref, &self.base) {
+                worktree_git(&self.project, ["update-ref", "-d", base_ref, base])?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn ensure_not_queued(room: &Room, id: &str) -> Result<()> {
+    let queue = crate::merge_queue::snapshot(room)?;
+    ensure!(
+        !queue
+            .entries
+            .iter()
+            .any(|entry| entry.id == id && entry.room == room.path()),
+        "job {id} is queued in the merge queue; wait for the merge or cancel the job first"
+    );
+    Ok(())
+}
+
+/// The commits in the job's private repository that the room branch does not hold.
+fn unlanded_commits(layout: &Layout, id: &str, base: Option<&str>) -> Result<Vec<String>> {
+    let target = sealed_target(layout).unwrap_or_else(|| "HEAD".into());
+    let target = git_text(&layout.project, &["rev-parse", "--verify", &target])
+        .or_else(|_| git_text(&layout.project, &["rev-parse", "--verify", "HEAD"]))?;
+    let refs = |dir: &Path| -> Result<BTreeMap<String, String>> {
+        let format = "--format=%(refname) %(objectname)";
+        let text = git_text(dir, &["for-each-ref", format, "refs/heads", "refs/stash"])?;
+        Ok(text
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, oid)| (name.to_owned(), oid.to_owned()))
+            .collect())
+    };
+    let dir = &layout.common_git_dir;
+    let project = refs(&layout.project)?;
+    let own = format!("refs/heads/{}", layout.branch);
+    let mut tips = BTreeSet::new();
+    for (name, oid) in refs(dir)? {
+        // The private repository mirrors the project's branches; those are not job work.
+        let mirrored = name != own
+            && name != format!("refs/heads/{}", saved_branch(id))
+            && match project.get(&name) {
+                Some(there) => *there == oid || is_ancestor(dir, &oid, there)?,
+                None => false,
+            };
+        if !mirrored {
+            tips.insert(oid);
+        }
+    }
+    // A detached HEAD in the checkout is on no branch.
+    if let Ok(head) = git_text(dir, &["rev-parse", "--verify", "worktrees/checkout/HEAD"]) {
+        tips.insert(head);
+    }
+    if let Some(base) = base {
+        let mut missing = BTreeSet::new();
+        for tip in tips {
+            // A cherry-picked or squashed result counts as landed.
+            if holds_job_work(dir, base, &tip, &target)?.is_none() {
+                missing.insert(tip);
+            }
+        }
+        tips = missing;
+    }
+    if tips.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["log", "--no-show-signature", "--format=%h %s"];
+    args.extend(tips.iter().map(String::as_str));
+    args.push("--not");
+    args.push(&target);
+    args.extend(base);
+    args.push("--");
+    Ok(git_text(dir, &args)?.lines().map(str::to_owned).collect())
+}
+
+/// The room branch the job was queued for, from its worktree record, when readable.
+fn sealed_target(layout: &Layout) -> Option<String> {
+    let path = layout.job_dir().join(RECORD);
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let record: Record<MergeSource> = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    Some(record.worktree.target)
+}
+
+/// A retained checkout for the CLI tests, made the way a job's is.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn retain_test_checkout(room: &Room, id: &str) -> Result<PathBuf> {
+    Ok(Worktree::create_from(room, id, None)?.path)
+}
+
 /// Job worktrees and pins this room left behind (after a crash, a blocked merge, or a
 /// failed cleanup). The integration checkout is not listed.
 pub fn list_leftovers(room: &Room) -> Result<Vec<Leftover>> {

@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::Duration};
+use std::{io::Write, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -1565,6 +1565,59 @@ pub fn worktrees(room: &Room, clean: bool) -> Result<()> {
             println!("  removed {path}");
         }
     }
+    Ok(())
+}
+
+pub fn remove_worktree(room: &Room, id: &str, yes: bool) -> Result<()> {
+    let plan = workspace::Removal::plan(room, id)?;
+    println!("Removing job {id} deletes:");
+    let gone = "(already gone)".to_owned();
+    let shown = |path: &Option<PathBuf>| {
+        path.as_ref()
+            .map_or_else(|| gone.clone(), |path| path.display().to_string())
+    };
+    println!("  checkout      {}", shown(&plan.checkout));
+    println!("  private repo  {}", shown(&plan.private_git));
+    println!(
+        "  ref           {}",
+        plan.base_ref.as_ref().unwrap_or(&gone)
+    );
+    let at_least = if plan.partial { "at least " } else { "" };
+    let size = workspace::human_bytes(plan.bytes);
+    println!("  size          {at_least}{size}");
+    match &plan.unlanded {
+        Ok(commits) if commits.is_empty() => {}
+        Ok(commits) => {
+            println!(
+                "This checkout holds commits that never landed ({}); they will be lost:",
+                commits.len()
+            );
+            for commit in commits {
+                println!("  {commit}");
+            }
+        }
+        Err(reason) => println!("Could not check for commits that never landed: {reason}"),
+    }
+    match plan.uncommitted {
+        Some(0) => {}
+        Some(count) => println!("Uncommitted files in the checkout, also lost: {count}"),
+        None if plan.checkout.is_some() => {
+            println!("Could not check the checkout for uncommitted files.")
+        }
+        None => {}
+    }
+    if !yes {
+        print!("Delete? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        ensure!(
+            matches!(line.trim(), "y" | "Y" | "yes"),
+            "cancelled; nothing was deleted (--yes skips the question)"
+        );
+    }
+    plan.remove(room)?;
+    println!("Removed job {id}.");
     Ok(())
 }
 

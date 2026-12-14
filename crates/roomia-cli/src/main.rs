@@ -415,11 +415,14 @@ enum Action {
         #[arg(long)]
         clear: bool,
     },
-    /// List leftover job worktrees and their state.
+    /// List leftover job worktrees and their state, or remove one job's retained checkout.
+    #[command(args_conflicts_with_subcommands = true)]
     Worktrees {
         /// Remove clean, merged worktrees from accepted jobs or jobs with no record.
         #[arg(long)]
         clean: bool,
+        #[command(subcommand)]
+        action: Option<WorktreesAction>,
     },
     /// Manage merges of job worktrees.
     Merge {
@@ -886,6 +889,19 @@ fn parse_task_agent(value: &str) -> Result<(usize, String), String> {
         .parse()
         .map_err(|_| format!("invalid task number in {value}"))?;
     Ok((n, parse_agent_name(agent.trim())?))
+}
+
+#[derive(Subcommand)]
+enum WorktreesAction {
+    /// Delete a job's checkout, private repository and starting ref, after confirmation.
+    Remove {
+        /// The job ID, as `roomia worktrees` lists it.
+        #[arg(value_name = "JOB_ID")]
+        id: String,
+        /// Delete without asking.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2273,7 +2289,14 @@ fn run(
                 }
             }
         }
-        Action::Worktrees { clean } => calls::worktrees(&Room::open(room_path)?, clean)?,
+        Action::Worktrees {
+            action: Some(WorktreesAction::Remove { id, yes }),
+            ..
+        } => calls::remove_worktree(&Room::open(room_path)?, &id, yes)?,
+        Action::Worktrees {
+            clean,
+            action: None,
+        } => calls::worktrees(&Room::open(room_path)?, clean)?,
         Action::Merge {
             action: MergeAction::Retry { id },
         } => println!("{}", calls::retry_merge(&Room::open(room_path)?, &id)?),
