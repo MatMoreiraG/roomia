@@ -694,7 +694,7 @@ pub const FIELDS: &[Field] = &[
     Field {
         key: "render.gpu",
         label: "Graphics card",
-        kind: Kind::Choice(&["integrated", "discrete", "auto"]),
+        kind: Kind::Choice(&["auto", "integrated", "discrete"]),
         applies: Applies::Restart,
         help: "Use `auto` to let the renderer choose, `integrated` to prefer the lower-power card (which can avoid waking a suspended card), or `discrete` for the dedicated card. The default is `auto`.",
         advanced: false,

@@ -1677,8 +1677,8 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// The Performance page: `level` of hardware.toml, then the `[custom]` knob pins under an
-    /// Advanced header.
+    /// The Performance page: `level` of hardware.toml, the Graphics card row (a settings.json
+    /// key), then the `[custom]` knob pins under a Custom header.
     fn performance_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -1950,6 +1950,12 @@ impl SettingsWindow {
             }
             Page::General => (
                 settings_view::general_value(&self.settings, key),
+                self.settings_file
+                    .as_ref()
+                    .is_some_and(|file| file.explicit(key).is_some()),
+            ),
+            Page::Performance if key == settings_view::GPU_KEY => (
+                settings_view::gpu_value(&self.settings),
                 self.settings_file
                     .as_ref()
                     .is_some_and(|file| file.explicit(key).is_some()),
@@ -2922,7 +2928,9 @@ impl SettingsWindow {
             return;
         }
         let label = settings_view::find_row(page, key).map_or(key, |row| row.label);
-        let source = if key == THEME_FILE_KEY {
+        // Both `theme_file` and `render.gpu` are settings.json keys shown on another page, so
+        // their saves go through the General page's settings.json path.
+        let source = if key == THEME_FILE_KEY || key == settings_view::GPU_KEY {
             Page::General
         } else {
             page

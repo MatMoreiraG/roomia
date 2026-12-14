@@ -326,7 +326,9 @@ of the knob list in `state/hardware.rs`). The built-in presets live in
 - Reload: the file is checked every `poll.files_ms` like the theme and settings files; a bad
   edit reloads as defaults plus warnings instead of failing.
 - Settings: the Performance page edits `level` and the `[custom]` pins through
-  `roomia_core::settings::TomlFile`, so comments and key order survive and a save refuses to
+  `roomia_core::settings::TomlFile`, plus the Graphics card row (`render.gpu`), a settings.json
+  key saved through `SettingsFile` because the renderer reads it at start, so comments and key
+  order survive and a save refuses to
   overwrite an edit made on disk since the read (Reload or Keep mine, as on the other pages).
   The knobs themselves take effect in later slices (H4b, H5, H6, H8); today only the config
   is loaded, watched and editable.
@@ -335,7 +337,7 @@ of the knob list in `state/hardware.rs`). The built-in presets live in
 
 The gear at the foot of the sidebar opens the Settings view in the centre; the gear or the X
 closes it. One page is one file: General (`settings.json`), Room, Appearance (`theme.toml`),
-Performance (`hardware.toml`) and Misc. Room (profile fields with a `(custom)` marker) and
+Performance (`hardware.toml`, plus the `render.gpu` settings.json row) and Misc. Room (profile fields with a `(custom)` marker) and
 Misc (budgets, routing, accounts, trust) are placeholders until plan slices 5 to 7.
 
 - **settings.json** lives in the roomia config folder. It is strict JSON with no comments; help

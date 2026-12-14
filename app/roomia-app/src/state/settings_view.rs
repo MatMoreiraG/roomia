@@ -2,7 +2,8 @@
 //! progress and what the last save did.
 //!
 //! One page is one file. General lists `roomia_core::settings::FIELDS` (settings.json); Appearance
-//! lists [`APPEARANCE`] (the theme file); Performance lists [`PERFORMANCE`] (hardware.toml); Room
+//! lists [`APPEARANCE`] (the theme file); Performance lists [`PERFORMANCE`] (hardware.toml) plus
+//! the Graphics card row ([`gpu_row`]), a settings.json key the renderer reads at start; Room
 //! lists `roomia_core::profile::fields` for the selected room's room.toml, compared with the
 //! room's profile ([`RoomPage`]). Misc has one sub-tab per file. About has no file: the build and the
 //! update check (`super::updates`).
@@ -101,7 +102,9 @@ fn every_general_row() -> Vec<Row> {
 fn all_general_rows(shown: impl Fn(&settings::Field) -> bool) -> Vec<Row> {
     settings::FIELDS
         .iter()
-        .filter(|field| field.key != THEME_FILE_KEY && shown(field))
+        // The theme file and the graphics card are settings.json keys owned by another page
+        // (Appearance and Performance), so General leaves them out.
+        .filter(|field| field.key != THEME_FILE_KEY && field.key != GPU_KEY && shown(field))
         .map(|field| {
             let (kind, unit) = match field.kind {
                 Kind::Bool => (RowKind::Toggle, ""),
@@ -199,14 +202,48 @@ fn shown_rows(rows: &[Row], file: Option<&TomlFile>) -> Vec<Row> {
         .collect()
 }
 
+/// The Graphics card row's settings.json key. The renderer reads it at start, so it stays a
+/// settings.json key even though the row sits on the Performance page.
+pub const GPU_KEY: &str = "render.gpu";
+
+/// The Graphics card row, taken from the same `settings::FIELDS` entry the General page would
+/// show; the Performance page owns it (the renderer reads it at start). `auto` is the default.
+pub fn gpu_row() -> Row {
+    let field = settings::field(GPU_KEY).expect("render.gpu is a settings::FIELDS entry");
+    let (kind, unit) = match field.kind {
+        Kind::Bool => (RowKind::Toggle, ""),
+        Kind::Number { unit, .. } => (RowKind::Whole, unit),
+        Kind::Choice(words) => (RowKind::Choice(words), ""),
+        Kind::Text => (RowKind::Text, ""),
+    };
+    Row {
+        key: field.key,
+        label: field.label,
+        kind,
+        advanced: false,
+        default: "auto",
+        restart: field.applies == Applies::Restart,
+        help: field.help,
+        unit,
+    }
+}
+
+/// The Graphics card value in `settings`, as the row shows it.
+pub fn gpu_value(settings: &Settings) -> String {
+    settings.render.gpu.clone()
+}
+
 /// The Appearance page's rows for the theme file being edited.
 pub fn appearance_rows(file: Option<&TomlFile>) -> Vec<Row> {
     shown_rows(APPEARANCE, file)
 }
 
-/// The Performance page's rows for hardware.toml.
+/// The Performance page's rows for hardware.toml, with the Graphics card row (a settings.json key)
+/// after the level and before the `[custom]` knobs.
 pub fn performance_rows(file: Option<&TomlFile>) -> Vec<Row> {
-    shown_rows(PERFORMANCE, file)
+    let mut rows = shown_rows(PERFORMANCE, file);
+    rows.insert(1.min(rows.len()), gpu_row());
+    rows
 }
 
 /// The change a Reset link makes. A row that is not advanced loses its key ([`Change::Reset`]).
@@ -511,7 +548,11 @@ pub fn find_row(page: Page, key: &str) -> Option<Row> {
     match page {
         Page::General => every_general_row().into_iter().find(|row| row.key == key),
         Page::Appearance => APPEARANCE.iter().copied().find(|row| row.key == key),
-        Page::Performance => PERFORMANCE.iter().copied().find(|row| row.key == key),
+        Page::Performance => PERFORMANCE
+            .iter()
+            .copied()
+            .chain(std::iter::once(gpu_row()))
+            .find(|row| row.key == key),
         Page::Room => fields::room_field(key).map(room_row),
         Page::Rooms | Page::Misc | Page::About => None,
     }
@@ -2444,8 +2485,10 @@ mod tests {
     #[test]
     fn general_rows_follow_core_fields() {
         let rows = every_general_row();
-        assert_eq!(rows.len(), settings::FIELDS.len() - 1);
+        assert_eq!(rows.len(), settings::FIELDS.len() - 2);
         assert!(find_row(Page::General, THEME_FILE_KEY).is_none());
+        // The graphics card is a Performance row, not a General one.
+        assert!(find_row(Page::General, GPU_KEY).is_none());
         let tab = find_row(Page::General, "startup.tab").unwrap();
         assert_eq!(tab.kind, RowKind::Choice(&["leader", "jobs", "memory"]));
         assert!(find_row(Page::General, "startup.room").unwrap().restart);
@@ -2550,6 +2593,7 @@ mod tests {
             keys(&performance),
             [
                 "level",
+                GPU_KEY,
                 "custom.motion.animations",
                 "custom.effects.shadows",
                 "custom.terminal.scrollback"
@@ -2905,22 +2949,22 @@ mod tests {
         assert_eq!(config.knobs.graph_curved_edge_limit, 7);
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
         let file = TomlFile::load(&path)?;
-        assert_eq!(performance_rows(Some(&file)).len(), 8);
+        assert_eq!(performance_rows(Some(&file)).len(), 9);
         Ok(())
     }
 
     #[test]
     fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General: 46 rows (45 before `project_editor`), 24 of them advanced.
-        assert_eq!(every_general_row().len(), 46);
-        assert_eq!(general_rows(None).len(), 22);
+        // General: 45 rows (46 before `render.gpu` moved to Performance), 24 of them advanced.
+        assert_eq!(every_general_row().len(), 45);
+        assert_eq!(general_rows(None).len(), 21);
         // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
         assert_eq!(APPEARANCE.len(), 18);
         assert_eq!(appearance_rows(None).len(), 16);
-        // Performance: 8 before, 4 now.
+        // Performance: 8 hardware.toml rows, plus the Graphics card row (settings.json).
         assert_eq!(PERFORMANCE.len(), 8);
-        assert_eq!(performance_rows(None).len(), 4);
+        assert_eq!(performance_rows(None).len(), 5);
         standard_room(dir.path())?;
         let room = RoomPage::read(dir.path(), false).map_err(|error| anyhow!(error))?;
         let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
@@ -3192,6 +3236,69 @@ mod tests {
                 .kind,
             RowKind::Choice(&["flat", "soft", "full"])
         );
+    }
+
+    #[test]
+    fn the_performance_page_carries_the_graphics_card_row() {
+        let rows = performance_rows(None);
+        let gpu = rows
+            .iter()
+            .copied()
+            .find(|row| row.key == GPU_KEY)
+            .expect("the Graphics card row");
+        assert_eq!(gpu.label, "Graphics card");
+        assert_eq!(gpu.kind, RowKind::Choice(&["auto", "integrated", "discrete"]));
+        // The help says it applies after restart.
+        assert!(gpu.restart);
+        // It sits right after the hardware level, before the `[custom]` knobs.
+        assert_eq!(
+            keys(&rows),
+            [
+                "level",
+                GPU_KEY,
+                "custom.motion.animations",
+                "custom.effects.shadows",
+                "custom.terminal.scrollback"
+            ]
+        );
+        // The General page does not list it: the Performance page owns it.
+        assert!(every_general_row().iter().all(|row| row.key != GPU_KEY));
+        assert!(find_row(Page::Performance, GPU_KEY).is_some());
+    }
+
+    #[test]
+    fn the_graphics_card_row_writes_a_choice_and_rejects_an_unknown_one() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let file = SettingsFile::load(&path)?;
+        // The default applies until the file names the key.
+        assert_eq!(gpu_value(file.settings()), "auto");
+        assert!(file.explicit(GPU_KEY).is_none());
+
+        // The dropdown writes one of the row's words through the settings file.
+        let gpu = performance_rows(None)
+            .into_iter()
+            .find(|row| row.key == GPU_KEY)
+            .unwrap();
+        let value = Value::parse(gpu.kind, "discrete").unwrap();
+        let mut file = SettingsFile::load(&path)?;
+        file.set(GPU_KEY, value.to_json())?;
+        let file = SettingsFile::load(&path)?;
+        assert_eq!(gpu_value(file.settings()), "discrete");
+        assert_eq!(file.explicit(GPU_KEY), Some(&serde_json::json!("discrete")));
+
+        // An unknown word is refused by the write path, and nothing changes.
+        let unknown = Value::parse(gpu.kind, "fastest").unwrap();
+        let mut file = SettingsFile::load(&path)?;
+        assert!(file.set(GPU_KEY, unknown.to_json()).is_err());
+        let file = SettingsFile::load(&path)?;
+        assert_eq!(gpu_value(file.settings()), "discrete");
+
+        // Reset removes the key, so the default applies again.
+        let mut file = SettingsFile::load(&path)?;
+        file.unset(GPU_KEY)?;
+        assert_eq!(gpu_value(SettingsFile::load(&path)?.settings()), "auto");
+        Ok(())
     }
 
     #[test]
