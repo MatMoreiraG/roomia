@@ -946,36 +946,44 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     ]
 }
 
-fn call_tool(
-    room: &Room,
-    params: &Value,
-    connection: &Connection,
-    write: &impl Fn(Option<Value>),
-    rpc_id: &str,
-    active_wait: &mut Option<JobWait>,
-) -> Result<Value> {
-    let name = params["name"].as_str().context("expected a tool name")?;
-    let empty = json!({});
-    let args = params.get("arguments").unwrap_or(&empty);
-    ensure!(args.is_object(), "arguments must be an object");
-    let string = |key: &str| {
-        args[key]
+/// What a tool call shares: the room, its arguments and the connection it came in on, plus the
+/// readers for typed arguments.
+struct ToolContext<'a, W: Fn(Option<Value>)> {
+    room: &'a Room,
+    args: &'a Value,
+    connection: &'a Connection,
+    write: &'a W,
+    rpc_id: &'a str,
+}
+
+impl<W: Fn(Option<Value>)> ToolContext<'_, W> {
+    fn string(&self, key: &str) -> Result<&str> {
+        self.args[key]
             .as_str()
             .with_context(|| format!("{key} must be a string"))
-    };
-    let tier = || {
-        args.get("tier")
-            .map(|_| string("tier")?.parse::<Tier>())
+    }
+
+    fn tier(&self) -> Result<Option<Tier>> {
+        self.args
+            .get("tier")
+            .map(|_| self.string("tier")?.parse::<Tier>())
             .transpose()
-    };
-    let kind = || {
-        args.get("kind")
-            .map(|_| string("kind").map(str::to_owned))
+    }
+
+    fn kind(&self) -> Result<Option<String>> {
+        self.args
+            .get("kind")
+            .map(|_| self.string("kind").map(str::to_owned))
             .transpose()
-    };
-    let job = || job_selector(&args["id"]);
-    let flag = |key: &str| -> Result<bool> {
-        args.get(key)
+    }
+
+    fn job(&self) -> Result<String> {
+        job_selector(&self.args["id"])
+    }
+
+    fn flag(&self, key: &str) -> Result<bool> {
+        self.args
+            .get(key)
             .map(|value| {
                 value
                     .as_bool()
@@ -983,10 +991,12 @@ fn call_tool(
             })
             .transpose()
             .map(|value| value.unwrap_or(false))
-    };
-    // The leader's session-length guess and reason for the call.
-    let ask = || -> Result<(action_cost::Ask, Option<String>)> {
-        let session_hours = args
+    }
+
+    /// The leader's session-length guess and reason for the call.
+    fn ask(&self) -> Result<(action_cost::Ask, Option<String>)> {
+        let session_hours = self
+            .args
             .get("session_hours")
             .map(|value| {
                 value
@@ -995,10 +1005,11 @@ fn call_tool(
                     .context("session_hours must be a positive number of hours")
             })
             .transpose()?;
-        let reason = args
+        let reason = self
+            .args
             .get("reason")
             .map(|_| {
-                string("reason").map(|reason| {
+                self.string("reason").map(|reason| {
                     let reason = reason.trim();
                     let lines = reason.lines().take(2).collect::<Vec<_>>().join("\n");
                     lines.chars().take(300).collect::<String>()
@@ -1011,11 +1022,32 @@ fn call_tool(
             reasoned: reason.is_some(),
         };
         Ok((ask, reason))
+    }
+}
+
+fn call_tool(
+    room: &Room,
+    params: &Value,
+    connection: &Connection,
+    write: &impl Fn(Option<Value>),
+    rpc_id: &str,
+    active_wait: &mut Option<JobWait>,
+) -> Result<Value> {
+    let name = params["name"].as_str().context("expected a tool name")?;
+    let empty = json!({});
+    let args = params.get("arguments").unwrap_or(&empty);
+    ensure!(args.is_object(), "arguments must be an object");
+    let cx = &ToolContext {
+        room,
+        args,
+        connection,
+        write,
+        rpc_id,
     };
 
     if name == "job_continue" {
         // One door (C11): continuing is a call_agent call with `continue` set to the job.
-        let (id, brief) = Jobs::new(room).continuation(&job()?)?;
+        let (id, brief) = Jobs::new(room).continuation(&cx.job()?)?;
         let mut call = args.as_object().cloned().unwrap_or_default();
         call.remove("id");
         let extra = call
@@ -1037,7 +1069,7 @@ fn call_tool(
     }
     match name {
         "room_status" => {
-            let compact = flag("compact")?;
+            let compact = cx.flag("compact")?;
             let n = match args.get("n") {
                 Some(n) => n
                     .as_u64()
@@ -1048,326 +1080,44 @@ fn call_tool(
             connection.ensure_trust(room, write)?;
             room_status(room, compact, n)
         }
-        "call_agent" => {
-            can_delegate()?;
-            let plan = calls::PlanMembership::from_mcp(&args["plan"], args["reason"].as_str())?;
-            let model = args
-                .get("model")
-                .map(|_| string("model").map(str::to_owned))
-                .transpose()?;
-            let model_reason = args
-                .get("model_reason")
-                .map(|_| string("model_reason").map(str::to_owned))
-                .transpose()?;
-            let effort = args
-                .get("effort")
-                .map(|_| string("effort").map(str::to_owned))
-                .transpose()?;
-            let estimated_effort = effort
-                .as_deref()
-                .and_then(|value| value.parse::<Effort>().ok());
-            let preset = args
-                .get("preset")
-                .map(|_| string("preset")?.parse::<CallPreset>())
-                .transpose()?;
-            let allow_unknown_model = flag("allow_unknown_model")?;
-            let name = args.get("agent").map(|_| string("agent")).transpose()?;
-            let role = args
-                .get("role")
-                .map(|_| string("role").map(str::to_owned))
-                .transpose()?;
-            let timeout = args
-                .get("timeout")
-                .map(|_| parse_duration(string("timeout")?))
-                .transpose()?;
-            let estimate = args
-                .get("estimate")
-                .map(|value| {
-                    calls::validate_estimate(
-                        value
-                            .as_f64()
-                            .context("estimate must be a number of minutes")?,
-                    )
-                })
-                .transpose()?;
-            let override_quota_prediction = args
-                .get("override_quota_prediction")
-                .map(|value| {
-                    value
-                        .as_bool()
-                        .context("override_quota_prediction must be a boolean")
-                })
-                .transpose()?
-                .unwrap_or_default();
-            let background = args
-                .get("background")
-                .map(|value| value.as_bool().context("background must be a boolean"))
-                .transpose()?;
-            let worktree = args
-                .get("worktree")
-                .map(|value| value.as_bool().context("worktree must be a boolean"))
-                .transpose()?;
-            let read_only = args
-                .get("read_only")
-                .map(|value| value.as_bool().context("read_only must be a boolean"))
-                .transpose()?
-                .unwrap_or_default();
-            let report = args
-                .get("report")
-                .map(|value| value.as_bool().context("report must be a boolean"))
-                .transpose()?
-                .unwrap_or(true);
-            let dry_run = args
-                .get("dry_run")
-                .map(|value| value.as_bool().context("dry_run must be a boolean"))
-                .transpose()?
-                .unwrap_or_default();
-            let continuation = args
-                .get("continue")
-                .map(|value| {
-                    serde_json::from_value(value.clone())
-                        .context("continue must be a boolean or job ID")
-                })
-                .transpose()?;
-            let from_saved = args
-                .get("from_saved")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .filter(|id| !id.trim().is_empty())
-                        .map(|id| id.trim().to_owned())
-                        .context("from_saved must be a job ID")
-                })
-                .transpose()?;
-            if let (Some(name), Some(role)) = (name.filter(|name| *name != "auto"), role.as_deref())
-            {
-                let policy = roles::Policy::load(room)?;
-                let settings = Settings::load(room.path())?;
-                let instance = instances::Instance::resolve(room, &settings, name)?;
-                settings.validate_call_role(&policy, instance.name(), role)?;
-            }
-            let (ask, reason) = ask()?;
-            if reason.is_none()
-                && let Some(name) = name.filter(|name| *name != "auto")
-                && let Ok((setup, _)) =
-                    briefing::estimate_inputs(room, connection.client().as_deref())
-            {
-                let own = setup
-                    .leader()
-                    .map(|leader| leader.agents.as_slice())
-                    .unwrap_or_default();
-                let settings = Settings::load(room.path())?;
-                require_reason_for_own_account(own, &settings, &Names::load(), name)?;
-            }
-            let trusted = connection.ensure_trust(room, write)?;
-            let estimate_inputs = if matches!(
-                continuation,
-                Some(roomia_core::call_policy::Continue::Job(_))
-            ) {
-                None
-            } else {
-                briefing::estimate_inputs(room, connection.client().as_deref())
-                    .ok()
-                    .map(|(setup, costs)| (setup, costs, Utc::now()))
-            };
-            let task = string("task")?;
-            let paths: Vec<String> = args["paths"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let decision = (reason.is_some() || ask.session_hours.is_some()).then(|| {
-                briefing::decision(
-                    estimate_inputs.as_ref().map(|(setup, _, _)| setup),
-                    ask,
-                    reason.as_deref(),
-                )
-            });
-            let result = calls::call(
-                room,
-                name.unwrap_or("auto"),
-                task,
-                calls::Options {
-                    model,
-                    model_reason,
-                    allow_unknown_model,
-                    role,
-                    effort,
-                    preset,
-                    estimate,
-                    override_quota_prediction,
-                    worktree,
-                    read_only,
-                    no_report: !report,
-                    tier: tier()?,
-                    kind: kind()?,
-                    timeout,
-                    background,
-                    mcp: true,
-                    interactive: true,
-                    call_default_wait: None,
-                    decision,
-                    continuation,
-                    from_saved,
-                    plan: Some(plan),
-                    paths,
-                    dry_run,
-                    leader_session: (!connection.called_agent).then(|| connection.session.clone()),
-                },
-            );
-            let result = result.map(|mut result| {
-                let names = Names::load();
-                if let Some((setup, costs, now)) = &estimate_inputs
-                    && let Some(agent) = result["agent"].as_str()
-                {
-                    let settings = Settings::load(room.path()).ok();
-                    let call_defaults = roomia_core::settings::SettingsFile::load_default()
-                        .map(|file| file.settings().call_defaults.clone())
-                        .unwrap_or_default();
-                    let free = args["model"].as_str().and_then(|model| {
-                        (settings.as_ref()?.adapter(agent) == Some("opencode"))
-                            .then(|| posture::is_free("opencode", None, Some(model)))
-                    });
-                    let model = args["model"]
-                        .as_str()
-                        .or_else(|| settings.as_ref()?.default_model(agent, &call_defaults));
-                    let delegate = action_cost::Delegate {
-                        agent,
-                        name: names.show(agent),
-                        free,
-                        model,
-                        effort: estimated_effort
-                            .or_else(|| {
-                                preset?.effort_for(settings.as_ref()?.adapter(agent)?, model)
-                            })
-                            .or_else(|| settings.as_ref()?.effort(agent)),
-                    };
-                    result["cost_estimate"] =
-                        action_cost::estimate(setup, costs, [delegate], task, ask, *now).into();
-                }
-                if let Some(agent) = result["agent"].as_str() {
-                    result["agent"] = names.show(agent).into();
-                }
-                result
-            });
-            if trusted || connection.sent_trust_notice.swap(true, Ordering::Relaxed) {
-                return job_reply(result, false);
-            }
-            let notice = trust::notice(room);
-            let mut result = job_reply(result.with_context(|| notice.clone()), false)?;
-            let permissions = agent_roles(room)?;
-            result["trust_notice"] = notice.into();
-            result["ignored_settings"] = permissions["ignored_settings"].clone();
-            Ok(result)
-        }
-        "backlog_approve" => {
-            human_command()?;
-            let file = string("file")?;
-            ensure!(
-                connection.ensure_trust(room, write)?,
-                "{}",
-                trust::notice(room)
-            );
-            let approved = worker::approve_with(room, file, |preview| {
-                let question = format!(
-                    "Approve these backlog tasks in {}?\n{preview}",
-                    room.workspace().display()
-                );
-                match connection.ask(&question, write) {
-                    Some(answer) => Ok(answer),
-                    None => bail!(
-                        "needs approval: run roomia --room {} backlog approve {}",
-                        shell_quote(&room.path().to_string_lossy()),
-                        shell_quote(file)
-                    ),
-                }
-            })?;
-            Ok(json!({"approved": approved}))
-        }
+        "call_agent" => tool_call_agent(cx),
+        "backlog_approve" => tool_backlog_approve(cx),
         "cost" => {
             use crate::cost::{By, table};
             use clap::ValueEnum;
             let since = args
                 .get("since")
-                .map(|_| parse_duration(string("since")?))
+                .map(|_| parse_duration(cx.string("since")?))
                 .transpose()?;
             let by = args
                 .get("by")
-                .map(|_| By::from_str(string("by")?, false).map_err(anyhow::Error::msg))
+                .map(|_| By::from_str(cx.string("by")?, false).map_err(anyhow::Error::msg))
                 .transpose()?
                 .unwrap_or(By::Job);
             Ok(table(room, since, by)?.into())
         }
         "gemini_handoff" => {
             can_delegate()?;
-            Ok(json!(handoff::gemini(room, string("task")?)?))
+            Ok(json!(handoff::gemini(room, cx.string("task")?)?))
         }
         "job_status" => Jobs::new(room).poll_status(
-            args.get("id").map(|_| job()).transpose()?.as_deref(),
+            args.get("id").map(|_| cx.job()).transpose()?.as_deref(),
             RoomPolicy::load(room.path())?.progress_chars,
             &mut connection.polls.lock().unwrap(),
         ),
         "job_result" => {
-            let full = flag("full")?;
+            let full = cx.flag("full")?;
             let result = Jobs::new(room).peek_result_with_note(
-                &job()?,
-                args.get("note").map(|_| string("note")).transpose()?,
+                &cx.job()?,
+                args.get("note").map(|_| cx.string("note")).transpose()?,
             );
             job_reply(result, full)
         }
-        "job_wait" => {
-            let ids = args["ids"].as_array().context("ids must be an array")?;
-            ensure!(
-                (1..=MAX_WAIT_JOBS).contains(&ids.len()),
-                "ids must contain 1 to {MAX_WAIT_JOBS} job selectors"
-            );
-            let selectors = ids.iter().map(job_selector).collect::<Result<Vec<_>>>()?;
-            let seconds = match args.get("timeout_seconds") {
-                Some(value) => value
-                    .as_u64()
-                    .filter(|seconds| *seconds <= MAX_WAIT_SECONDS)
-                    .with_context(|| {
-                        format!("timeout_seconds must be an integer from 0 to {MAX_WAIT_SECONDS}")
-                    })?,
-                None => DEFAULT_WAIT_SECONDS,
-            };
-            let jobs = Jobs::new(room);
-            let mut finished = Vec::new();
-            let mut pending = Vec::new();
-            let mut pending_status = Vec::new();
-            let cancelled = || connection.wait_cancelled(rpc_id);
-            let started = Instant::now();
-            let wait = active_wait.insert(jobs.begin_wait(selectors.iter().map(String::as_str))?);
-            let ready = jobs.wait_for_any(wait, Duration::from_secs(seconds), cancelled)?;
-            ensure!(!cancelled(), "wait cancelled");
-            let mut has_unread = false;
-            for (id, status, seen) in ready {
-                if status.pending() {
-                    // Keep the explicit selector even for an ID made entirely of digits.
-                    pending.push(format!("id {id}"));
-                    pending_status.push(json!({"id": id, "status": status}));
-                    continue;
-                }
-                has_unread |= !seen;
-                finished.push(json!({"id": id, "status": status}));
-            }
-            let timed_out = !has_unread && !pending.is_empty() && seconds > 0;
-            let mut result = json!({"finished": finished, "pending": pending});
-            if timed_out {
-                result["timed_out"] = true.into();
-                result["waited_seconds"] = started.elapsed().as_secs_f64().into();
-                result["pending_status"] = pending_status.into();
-            }
-            Ok(result)
-        }
-        "job_cancel" => Jobs::new(room).cancel(&job()?),
+        "job_wait" => tool_job_wait(cx, active_wait),
+        "job_cancel" => Jobs::new(room).cancel(&cx.job()?),
         "job_salvage" => {
             human_command()?;
-            calls::salvage(room, &job()?)
+            calls::salvage(room, &cx.job()?)
         }
         "inbox" => {
             human_command()?;
@@ -1394,7 +1144,7 @@ fn call_tool(
         }
         "job_dismiss" => {
             human_command()?;
-            let mut result = Jobs::new(room).dismiss(&job()?)?;
+            let mut result = Jobs::new(room).dismiss(&cx.job()?)?;
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             let effective = StatuslineConfig::load(home.as_deref(), room.path()).leader_dismiss;
             result["effective"] = effective.into();
@@ -1405,161 +1155,22 @@ fn call_tool(
             }
             Ok(result)
         }
-        "handoff_done" => {
-            human_command()?;
-            ensure!(
-                args.as_object().is_some_and(|args| args.is_empty()),
-                "handoff_done takes no arguments"
-            );
-            let unread = unread_jobs(
-                room,
-                &ViewOptions {
-                    now: Utc::now(),
-                    mode: ViewMode::ReadOnly,
-                    progress_bytes: 0,
-                },
-            )?;
-            if !unread.is_empty() {
-                let ids = unread
-                    .iter()
-                    .map(|job| job.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                bail!(
-                    "Finished jobs are unread ({ids}). Read and dismiss them before handoff_done."
-                );
-            }
-            leader_switch::mark_ready(room)?;
-            Ok(json!({"ok": true}))
-        }
-        "route" => {
-            let task = string("task")?;
-            let decision = route_task(
-                room,
-                task,
-                tier()?,
-                kind()?.as_deref(),
-                &Settings::load(room.path())?,
-            )?;
-            let picks: Vec<_> = decision
-                .ranked
-                .iter()
-                .take(2)
-                .map(|candidate| candidate.agent.as_str())
-                .collect();
-            let (ask, _) = ask()?;
-            let estimate =
-                briefing::estimate(room, connection.client().as_deref(), &picks, task, ask);
-            let mut value = serde_json::to_value(decision.shown(&Names::load()))?;
-            if let Ok(estimate) = estimate {
-                value["cost_estimate"] = estimate.into();
-            }
-            Ok(value)
-        }
-        "plan" => {
-            if args.get("id").is_some() {
-                ensure!(
-                    args.get("goal").is_none() && args.get("paths").is_none(),
-                    "pass either id (to read a plan) or goal and paths (to propose one)"
-                );
-                let plan = roomia_core::plan::Plan::load(room.path(), string("id")?)?;
-                return crate::plan::status(room, &plan);
-            }
-            let paths: Vec<String> = args["paths"]
-                .as_array()
-                .context("paths must be an array of files or folders")?
-                .iter()
-                .map(|path| {
-                    path.as_str()
-                        .map(str::to_owned)
-                        .context("paths must be strings")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let max_tasks = args
-                .get("max_tasks")
-                .map(|value| {
-                    value
-                        .as_u64()
-                        .and_then(|max| usize::try_from(max).ok())
-                        .context("max_tasks must be a positive integer")
-                })
-                .transpose()?;
-            let client = connection.client();
-            let plan = crate::plan::propose(
-                room,
-                crate::plan::Request {
-                    goal: string("goal")?,
-                    paths: &paths,
-                    tier: tier()?,
-                    kind: kind()?,
-                    max_tasks,
-                    client: client.as_deref(),
-                },
-            )?;
-            crate::plan::proposal_json(room, &plan)
-        }
-        "plan_dispatch" => {
-            can_delegate()?;
-            let tasks = args
-                .get("tasks")
-                .map(|value| {
-                    value
-                        .as_array()
-                        .context("tasks must be an array of task numbers")?
-                        .iter()
-                        .map(|n| {
-                            n.as_u64()
-                                .and_then(|n| usize::try_from(n).ok())
-                                .context("tasks must be task numbers")
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?;
-            let agents = args
-                .get("agents")
-                .map(|value| {
-                    value
-                        .as_object()
-                        .context("agents must map task numbers to agents")?
-                        .iter()
-                        .map(|(n, agent)| {
-                            Ok((
-                                n.parse::<usize>()
-                                    .with_context(|| format!("invalid task number {n:?}"))?,
-                                agent
-                                    .as_str()
-                                    .context("agents must map task numbers to agent names")?
-                                    .to_owned(),
-                            ))
-                        })
-                        .collect::<Result<_>>()
-                })
-                .transpose()?
-                .unwrap_or_default();
-            connection.ensure_trust(room, write)?;
-            crate::plan::dispatch(
-                room,
-                string("id")?,
-                crate::plan::Dispatch {
-                    tasks,
-                    agents,
-                    mcp: true,
-                    unattended: false,
-                },
-            )
-        }
+        "handoff_done" => tool_handoff_done(cx),
+        "route" => tool_route(cx),
+        "plan" => tool_plan(cx),
+        "plan_dispatch" => tool_plan_dispatch(cx),
         "agent_lesson" => lesson_log::add(
             room,
-            string("agent")?,
-            string("lesson")?,
-            args.get("job").map(|_| string("job")).transpose()?,
+            cx.string("agent")?,
+            cx.string("lesson")?,
+            args.get("job").map(|_| cx.string("job")).transpose()?,
         ),
         "agent_lesson_review" => Ok(serde_json::to_value(lesson_log::review(
             room,
-            string("agent")?,
+            cx.string("agent")?,
         )?)?),
         "agent_manual" => {
-            let agent = args.get("agent").map(|_| string("agent")).transpose()?;
+            let agent = args.get("agent").map(|_| cx.string("agent")).transpose()?;
             let card = manual::read(room, agent)?;
             if let Some(agent) = agent
                 && !connection.called_agent
@@ -1573,50 +1184,19 @@ fn call_tool(
             }
             Ok(card)
         }
-        "quota" => {
-            let settings = Settings::load(room.path())?;
-            let name = args.get("agent").map(|_| string("agent")).transpose()?;
-            let agents = instances::quota_instances(room.path(), &settings, name)?;
-            refresh_quotas(room.path(), &room.workspace(), &settings, &agents)?;
-            let refresh = args
-                .get("refresh")
-                .map(|value| value.as_bool().context("refresh must be a boolean"))
-                .transpose()?
-                .unwrap_or(false);
-            let refreshed = refresh.then(|| {
-                refresh_accounts(
-                    room.path(),
-                    &room.workspace(),
-                    &settings,
-                    &agents,
-                    name.is_some(),
-                    false,
-                )
-            });
-            let now = Utc::now();
-            let names = Names::load();
-            let quotas: Vec<_> = instances::quotas(room.path(), &settings, &agents)?
-                .into_iter()
-                .map(|group| AccountQuota::with_names(group, &names))
-                .collect();
-            let mut reply = json!({"quotas": view_json::quotas_json(&quotas, now)});
-            if let Some(lines) = refreshed {
-                reply["refresh"] = json!(lines);
-            }
-            Ok(reply)
-        }
+        "quota" => tool_quota(cx),
         "append_minutes" => {
             ensure!(
                 env::var_os("ROOMIA_ROLE").is_none()
                     || env::var("ROOMIA_ROOM_WRITES").as_deref() == Ok("1"),
                 "the current role does not allow room writes"
             );
-            let author = string("author")?;
+            let author = cx.string("author")?;
             ensure!(
                 !author.contains(['\r', '\n']),
                 "author must be on a single line"
             );
-            room.append_minutes(author, string("text")?)?;
+            room.append_minutes(author, cx.string("text")?)?;
             Ok(json!({"ok": true}))
         }
         "write_board" => {
@@ -1625,77 +1205,557 @@ fn call_tool(
                     || env::var("ROOMIA_ROOM_WRITES").as_deref() == Ok("1"),
                 "the current role does not allow room writes"
             );
-            room.write_board(string("text")?)?;
+            room.write_board(cx.string("text")?)?;
             Ok(json!({"ok": true}))
         }
-        "open_command" => Ok(json!(open_command(string("agent")?, room)?)),
-        "profile_change" => {
-            ensure!(
-                env::var_os("ROOMIA_ROLE").is_none(),
-                "only the room's leader may change a room setting"
-            );
-            let by = connection.client().map_or_else(
-                || "leader".to_owned(),
-                |client| format!("leader ({client})"),
-            );
-            let value = args.get("value").context("value is required")?;
-            let change = roomia_core::profile::leader::change(
-                room.path(),
-                string("setting")?,
-                roomia_core::profile::leader::value_from_json(value)?,
-                string("reason")?,
-                &by,
-            )?;
-            Ok(json!({
-                "changed": change,
-                "log": room.path().join(roomia_core::profile::leader::LOG),
-            }))
-        }
-        "session_note" => {
-            ensure!(
-                env::var_os("ROOMIA_ROLE").is_none(),
-                "only the room's leader writes session notes"
-            );
-            let section = |key: &str| -> Result<Option<String>> {
-                args.get(key)
-                    .map(|_| string(key).map(str::to_owned))
-                    .transpose()
-            };
-            let sections = roomia_core::vault::LeaderSections {
-                asked: section("asked")?,
-                done: section("done")?,
-                went_wrong: section("went_wrong")?,
-                learned: section("learned")?,
-                decisions: section("decisions")?,
-                left: section("left")?,
-            };
-            Ok(json!({"path": crate::lead::session_note(room, sections)?}))
-        }
-        "vault_find" => Ok(json!(vault::find(room, string("term")?)?)),
-        "vault_log" => {
-            let option = |key: &str| -> Result<Option<String>> {
-                args.get(key)
-                    .map(|_| string(key).map(str::to_owned))
-                    .transpose()
-            };
-            let (agent, about, outcome, since) = (
-                option("agent")?,
-                option("about")?,
-                option("outcome")?,
-                option("since")?,
-            );
-            Ok(json!(vault::log(
-                room,
-                &roomia_core::vault::retrieve::LogFilter {
-                    agent: agent.as_deref(),
-                    about: about.as_deref(),
-                    outcome: outcome.as_deref(),
-                    since: since.as_deref(),
-                },
-            )?))
-        }
+        "open_command" => Ok(json!(open_command(cx.string("agent")?, room)?)),
+        "profile_change" => tool_profile_change(cx),
+        "session_note" => tool_session_note(cx),
+        "vault_find" => Ok(json!(vault::find(room, cx.string("term")?)?)),
+        "vault_log" => tool_vault_log(cx),
         _ => bail!("Unknown tool: {name}"),
     }
+}
+
+fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, args, connection, write) = (cx.room, cx.args, cx.connection, cx.write);
+    can_delegate()?;
+    let plan = calls::PlanMembership::from_mcp(&args["plan"], args["reason"].as_str())?;
+    let model = args
+        .get("model")
+        .map(|_| cx.string("model").map(str::to_owned))
+        .transpose()?;
+    let model_reason = args
+        .get("model_reason")
+        .map(|_| cx.string("model_reason").map(str::to_owned))
+        .transpose()?;
+    let effort = args
+        .get("effort")
+        .map(|_| cx.string("effort").map(str::to_owned))
+        .transpose()?;
+    let estimated_effort = effort
+        .as_deref()
+        .and_then(|value| value.parse::<Effort>().ok());
+    let preset = args
+        .get("preset")
+        .map(|_| cx.string("preset")?.parse::<CallPreset>())
+        .transpose()?;
+    let allow_unknown_model = cx.flag("allow_unknown_model")?;
+    let name = args.get("agent").map(|_| cx.string("agent")).transpose()?;
+    let role = args
+        .get("role")
+        .map(|_| cx.string("role").map(str::to_owned))
+        .transpose()?;
+    let timeout = args
+        .get("timeout")
+        .map(|_| parse_duration(cx.string("timeout")?))
+        .transpose()?;
+    let estimate = args
+        .get("estimate")
+        .map(|value| {
+            calls::validate_estimate(
+                value
+                    .as_f64()
+                    .context("estimate must be a number of minutes")?,
+            )
+        })
+        .transpose()?;
+    let override_quota_prediction = args
+        .get("override_quota_prediction")
+        .map(|value| {
+            value
+                .as_bool()
+                .context("override_quota_prediction must be a boolean")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let background = args
+        .get("background")
+        .map(|value| value.as_bool().context("background must be a boolean"))
+        .transpose()?;
+    let worktree = args
+        .get("worktree")
+        .map(|value| value.as_bool().context("worktree must be a boolean"))
+        .transpose()?;
+    let read_only = args
+        .get("read_only")
+        .map(|value| value.as_bool().context("read_only must be a boolean"))
+        .transpose()?
+        .unwrap_or_default();
+    let report = args
+        .get("report")
+        .map(|value| value.as_bool().context("report must be a boolean"))
+        .transpose()?
+        .unwrap_or(true);
+    let dry_run = args
+        .get("dry_run")
+        .map(|value| value.as_bool().context("dry_run must be a boolean"))
+        .transpose()?
+        .unwrap_or_default();
+    let continuation = args
+        .get("continue")
+        .map(|value| {
+            serde_json::from_value(value.clone()).context("continue must be a boolean or job ID")
+        })
+        .transpose()?;
+    let from_saved = args
+        .get("from_saved")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| id.trim().to_owned())
+                .context("from_saved must be a job ID")
+        })
+        .transpose()?;
+    if let (Some(name), Some(role)) = (name.filter(|name| *name != "auto"), role.as_deref()) {
+        let policy = roles::Policy::load(room)?;
+        let settings = Settings::load(room.path())?;
+        let instance = instances::Instance::resolve(room, &settings, name)?;
+        settings.validate_call_role(&policy, instance.name(), role)?;
+    }
+    let (ask, reason) = cx.ask()?;
+    if reason.is_none()
+        && let Some(name) = name.filter(|name| *name != "auto")
+        && let Ok((setup, _)) = briefing::estimate_inputs(room, connection.client().as_deref())
+    {
+        let own = setup
+            .leader()
+            .map(|leader| leader.agents.as_slice())
+            .unwrap_or_default();
+        let settings = Settings::load(room.path())?;
+        require_reason_for_own_account(own, &settings, &Names::load(), name)?;
+    }
+    let trusted = connection.ensure_trust(room, write)?;
+    let estimate_inputs = if matches!(
+        continuation,
+        Some(roomia_core::call_policy::Continue::Job(_))
+    ) {
+        None
+    } else {
+        briefing::estimate_inputs(room, connection.client().as_deref())
+            .ok()
+            .map(|(setup, costs)| (setup, costs, Utc::now()))
+    };
+    let task = cx.string("task")?;
+    let paths: Vec<String> = args["paths"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let decision = (reason.is_some() || ask.session_hours.is_some()).then(|| {
+        briefing::decision(
+            estimate_inputs.as_ref().map(|(setup, _, _)| setup),
+            ask,
+            reason.as_deref(),
+        )
+    });
+    let result = calls::call(
+        room,
+        name.unwrap_or("auto"),
+        task,
+        calls::Options {
+            model,
+            model_reason,
+            allow_unknown_model,
+            role,
+            effort,
+            preset,
+            estimate,
+            override_quota_prediction,
+            worktree,
+            read_only,
+            no_report: !report,
+            tier: cx.tier()?,
+            kind: cx.kind()?,
+            timeout,
+            background,
+            mcp: true,
+            interactive: true,
+            call_default_wait: None,
+            decision,
+            continuation,
+            from_saved,
+            plan: Some(plan),
+            paths,
+            dry_run,
+            leader_session: (!connection.called_agent).then(|| connection.session.clone()),
+        },
+    );
+    let result = result.map(|mut result| {
+        let names = Names::load();
+        if let Some((setup, costs, now)) = &estimate_inputs
+            && let Some(agent) = result["agent"].as_str()
+        {
+            let settings = Settings::load(room.path()).ok();
+            let call_defaults = roomia_core::settings::SettingsFile::load_default()
+                .map(|file| file.settings().call_defaults.clone())
+                .unwrap_or_default();
+            let free = args["model"].as_str().and_then(|model| {
+                (settings.as_ref()?.adapter(agent) == Some("opencode"))
+                    .then(|| posture::is_free("opencode", None, Some(model)))
+            });
+            let model = args["model"]
+                .as_str()
+                .or_else(|| settings.as_ref()?.default_model(agent, &call_defaults));
+            let delegate = action_cost::Delegate {
+                agent,
+                name: names.show(agent),
+                free,
+                model,
+                effort: estimated_effort
+                    .or_else(|| preset?.effort_for(settings.as_ref()?.adapter(agent)?, model))
+                    .or_else(|| settings.as_ref()?.effort(agent)),
+            };
+            result["cost_estimate"] =
+                action_cost::estimate(setup, costs, [delegate], task, ask, *now).into();
+        }
+        if let Some(agent) = result["agent"].as_str() {
+            result["agent"] = names.show(agent).into();
+        }
+        result
+    });
+    if trusted || connection.sent_trust_notice.swap(true, Ordering::Relaxed) {
+        return job_reply(result, false);
+    }
+    let notice = trust::notice(room);
+    let mut result = job_reply(result.with_context(|| notice.clone()), false)?;
+    let permissions = agent_roles(room)?;
+    result["trust_notice"] = notice.into();
+    result["ignored_settings"] = permissions["ignored_settings"].clone();
+    Ok(result)
+}
+
+fn tool_backlog_approve(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, connection, write) = (cx.room, cx.connection, cx.write);
+    human_command()?;
+    let file = cx.string("file")?;
+    ensure!(
+        connection.ensure_trust(room, write)?,
+        "{}",
+        trust::notice(room)
+    );
+    let approved = worker::approve_with(room, file, |preview| {
+        let question = format!(
+            "Approve these backlog tasks in {}?\n{preview}",
+            room.workspace().display()
+        );
+        match connection.ask(&question, write) {
+            Some(answer) => Ok(answer),
+            None => bail!(
+                "needs approval: run roomia --room {} backlog approve {}",
+                shell_quote(&room.path().to_string_lossy()),
+                shell_quote(file)
+            ),
+        }
+    })?;
+    Ok(json!({"approved": approved}))
+}
+
+fn tool_job_wait(
+    cx: &ToolContext<impl Fn(Option<Value>)>,
+    active_wait: &mut Option<JobWait>,
+) -> Result<Value> {
+    let (room, args, connection, rpc_id) = (cx.room, cx.args, cx.connection, cx.rpc_id);
+    let ids = args["ids"].as_array().context("ids must be an array")?;
+    ensure!(
+        (1..=MAX_WAIT_JOBS).contains(&ids.len()),
+        "ids must contain 1 to {MAX_WAIT_JOBS} job selectors"
+    );
+    let selectors = ids.iter().map(job_selector).collect::<Result<Vec<_>>>()?;
+    let seconds = match args.get("timeout_seconds") {
+        Some(value) => value
+            .as_u64()
+            .filter(|seconds| *seconds <= MAX_WAIT_SECONDS)
+            .with_context(|| {
+                format!("timeout_seconds must be an integer from 0 to {MAX_WAIT_SECONDS}")
+            })?,
+        None => DEFAULT_WAIT_SECONDS,
+    };
+    let jobs = Jobs::new(room);
+    let mut finished = Vec::new();
+    let mut pending = Vec::new();
+    let mut pending_status = Vec::new();
+    let cancelled = || connection.wait_cancelled(rpc_id);
+    let started = Instant::now();
+    let wait = active_wait.insert(jobs.begin_wait(selectors.iter().map(String::as_str))?);
+    let ready = jobs.wait_for_any(wait, Duration::from_secs(seconds), cancelled)?;
+    ensure!(!cancelled(), "wait cancelled");
+    let mut has_unread = false;
+    for (id, status, seen) in ready {
+        if status.pending() {
+            // Keep the explicit selector even for an ID made entirely of digits.
+            pending.push(format!("id {id}"));
+            pending_status.push(json!({"id": id, "status": status}));
+            continue;
+        }
+        has_unread |= !seen;
+        finished.push(json!({"id": id, "status": status}));
+    }
+    let timed_out = !has_unread && !pending.is_empty() && seconds > 0;
+    let mut result = json!({"finished": finished, "pending": pending});
+    if timed_out {
+        result["timed_out"] = true.into();
+        result["waited_seconds"] = started.elapsed().as_secs_f64().into();
+        result["pending_status"] = pending_status.into();
+    }
+    Ok(result)
+}
+
+fn tool_handoff_done(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, args) = (cx.room, cx.args);
+    human_command()?;
+    ensure!(
+        args.as_object().is_some_and(|args| args.is_empty()),
+        "handoff_done takes no arguments"
+    );
+    let unread = unread_jobs(
+        room,
+        &ViewOptions {
+            now: Utc::now(),
+            mode: ViewMode::ReadOnly,
+            progress_bytes: 0,
+        },
+    )?;
+    if !unread.is_empty() {
+        let ids = unread
+            .iter()
+            .map(|job| job.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("Finished jobs are unread ({ids}). Read and dismiss them before handoff_done.");
+    }
+    leader_switch::mark_ready(room)?;
+    Ok(json!({"ok": true}))
+}
+
+fn tool_route(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, connection) = (cx.room, cx.connection);
+    let task = cx.string("task")?;
+    let decision = route_task(
+        room,
+        task,
+        cx.tier()?,
+        cx.kind()?.as_deref(),
+        &Settings::load(room.path())?,
+    )?;
+    let picks: Vec<_> = decision
+        .ranked
+        .iter()
+        .take(2)
+        .map(|candidate| candidate.agent.as_str())
+        .collect();
+    let (ask, _) = cx.ask()?;
+    let estimate = briefing::estimate(room, connection.client().as_deref(), &picks, task, ask);
+    let mut value = serde_json::to_value(decision.shown(&Names::load()))?;
+    if let Ok(estimate) = estimate {
+        value["cost_estimate"] = estimate.into();
+    }
+    Ok(value)
+}
+
+fn tool_plan(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, args, connection) = (cx.room, cx.args, cx.connection);
+    if args.get("id").is_some() {
+        ensure!(
+            args.get("goal").is_none() && args.get("paths").is_none(),
+            "pass either id (to read a plan) or goal and paths (to propose one)"
+        );
+        let plan = roomia_core::plan::Plan::load(room.path(), cx.string("id")?)?;
+        return crate::plan::status(room, &plan);
+    }
+    let paths: Vec<String> = args["paths"]
+        .as_array()
+        .context("paths must be an array of files or folders")?
+        .iter()
+        .map(|path| {
+            path.as_str()
+                .map(str::to_owned)
+                .context("paths must be strings")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let max_tasks = args
+        .get("max_tasks")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|max| usize::try_from(max).ok())
+                .context("max_tasks must be a positive integer")
+        })
+        .transpose()?;
+    let client = connection.client();
+    let plan = crate::plan::propose(
+        room,
+        crate::plan::Request {
+            goal: cx.string("goal")?,
+            paths: &paths,
+            tier: cx.tier()?,
+            kind: cx.kind()?,
+            max_tasks,
+            client: client.as_deref(),
+        },
+    )?;
+    crate::plan::proposal_json(room, &plan)
+}
+
+fn tool_plan_dispatch(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, args, connection, write) = (cx.room, cx.args, cx.connection, cx.write);
+    can_delegate()?;
+    let tasks = args
+        .get("tasks")
+        .map(|value| {
+            value
+                .as_array()
+                .context("tasks must be an array of task numbers")?
+                .iter()
+                .map(|n| {
+                    n.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .context("tasks must be task numbers")
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    let agents = args
+        .get("agents")
+        .map(|value| {
+            value
+                .as_object()
+                .context("agents must map task numbers to agents")?
+                .iter()
+                .map(|(n, agent)| {
+                    Ok((
+                        n.parse::<usize>()
+                            .with_context(|| format!("invalid task number {n:?}"))?,
+                        agent
+                            .as_str()
+                            .context("agents must map task numbers to agent names")?
+                            .to_owned(),
+                    ))
+                })
+                .collect::<Result<_>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    connection.ensure_trust(room, write)?;
+    crate::plan::dispatch(
+        room,
+        cx.string("id")?,
+        crate::plan::Dispatch {
+            tasks,
+            agents,
+            mcp: true,
+            unattended: false,
+        },
+    )
+}
+
+fn tool_quota(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, args) = (cx.room, cx.args);
+    let settings = Settings::load(room.path())?;
+    let name = args.get("agent").map(|_| cx.string("agent")).transpose()?;
+    let agents = instances::quota_instances(room.path(), &settings, name)?;
+    refresh_quotas(room.path(), &room.workspace(), &settings, &agents)?;
+    let refresh = args
+        .get("refresh")
+        .map(|value| value.as_bool().context("refresh must be a boolean"))
+        .transpose()?
+        .unwrap_or(false);
+    let refreshed = refresh.then(|| {
+        refresh_accounts(
+            room.path(),
+            &room.workspace(),
+            &settings,
+            &agents,
+            name.is_some(),
+            false,
+        )
+    });
+    let now = Utc::now();
+    let names = Names::load();
+    let quotas: Vec<_> = instances::quotas(room.path(), &settings, &agents)?
+        .into_iter()
+        .map(|group| AccountQuota::with_names(group, &names))
+        .collect();
+    let mut reply = json!({"quotas": view_json::quotas_json(&quotas, now)});
+    if let Some(lines) = refreshed {
+        reply["refresh"] = json!(lines);
+    }
+    Ok(reply)
+}
+
+fn tool_profile_change(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, args, connection) = (cx.room, cx.args, cx.connection);
+    ensure!(
+        env::var_os("ROOMIA_ROLE").is_none(),
+        "only the room's leader may change a room setting"
+    );
+    let by = connection.client().map_or_else(
+        || "leader".to_owned(),
+        |client| format!("leader ({client})"),
+    );
+    let value = args.get("value").context("value is required")?;
+    let change = roomia_core::profile::leader::change(
+        room.path(),
+        cx.string("setting")?,
+        roomia_core::profile::leader::value_from_json(value)?,
+        cx.string("reason")?,
+        &by,
+    )?;
+    Ok(json!({
+        "changed": change,
+        "log": room.path().join(roomia_core::profile::leader::LOG),
+    }))
+}
+
+fn tool_session_note(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, args) = (cx.room, cx.args);
+    ensure!(
+        env::var_os("ROOMIA_ROLE").is_none(),
+        "only the room's leader writes session notes"
+    );
+    let section = |key: &str| -> Result<Option<String>> {
+        args.get(key)
+            .map(|_| cx.string(key).map(str::to_owned))
+            .transpose()
+    };
+    let sections = roomia_core::vault::LeaderSections {
+        asked: section("asked")?,
+        done: section("done")?,
+        went_wrong: section("went_wrong")?,
+        learned: section("learned")?,
+        decisions: section("decisions")?,
+        left: section("left")?,
+    };
+    Ok(json!({"path": crate::lead::session_note(room, sections)?}))
+}
+
+fn tool_vault_log(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
+    let (room, args) = (cx.room, cx.args);
+    let option = |key: &str| -> Result<Option<String>> {
+        args.get(key)
+            .map(|_| cx.string(key).map(str::to_owned))
+            .transpose()
+    };
+    let (agent, about, outcome, since) = (
+        option("agent")?,
+        option("about")?,
+        option("outcome")?,
+        option("since")?,
+    );
+    Ok(json!(vault::log(
+        room,
+        &roomia_core::vault::retrieve::LogFilter {
+            agent: agent.as_deref(),
+            about: about.as_deref(),
+            outcome: outcome.as_deref(),
+            since: since.as_deref(),
+        },
+    )?))
 }
 
 /// A call is refused once a 5 h or weekly window reads this much used. Caps in `budgets.toml`
