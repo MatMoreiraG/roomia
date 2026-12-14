@@ -1097,10 +1097,13 @@ impl RoomiaApp {
             .children(hits.into_iter().enumerate().map(|(position, hit)| {
                 let path = hit.path.clone();
                 let selected = position == row;
+                let mut labels = crate::state::finder::reason_labels(&hit);
                 let tag = hit
                     .strongest()
-                    .zip(crate::state::finder::tag_label(&hit))
+                    .zip(labels.next())
                     .map(|(reason, label)| (label, f.color(reason)));
+                let others = labels.collect::<Vec<_>>().join(", ");
+                let others = (!others.is_empty()).then(|| SharedString::from(others));
                 div()
                     .id(ElementId::NamedInteger(
                         "memory-finder-hit".into(),
@@ -1146,12 +1149,34 @@ impl RoomiaApp {
                     )
                     .child(
                         div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(hit.summary),
+                            .flex()
+                            .items_center()
+                            .gap(px(s.pad_small))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.faint))
+                                    .child(hit.summary),
+                            )
+                            .when_some(others, |el, labels| {
+                                el.child(
+                                    div()
+                                        .id("memory-finder-other-reasons")
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(f.tag_size.min(s.text_small)))
+                                        .text_color(hsla(c.muted))
+                                        .tooltip(tip(
+                                            labels.clone(),
+                                            theme.clone(),
+                                            self.fonts.ui.clone(),
+                                        ))
+                                        .child(labels),
+                                )
+                            }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_finder_note(&path, cx);
