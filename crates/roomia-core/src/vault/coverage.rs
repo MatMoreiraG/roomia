@@ -34,7 +34,7 @@ use super::{
 // ---------------------------------------------------------------------------------------------
 
 /// What sort of secret a line seems to hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub enum SecretKind {
     /// `sk-ant-...`
     AnthropicKey,
@@ -68,7 +68,7 @@ impl SecretKind {
 }
 
 /// A likely secret: its kind and the 1-based line. The secret itself is never kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct Finding {
     pub kind: SecretKind,
     pub line: usize,

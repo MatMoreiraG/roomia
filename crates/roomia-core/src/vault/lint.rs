@@ -24,7 +24,7 @@ use super::{
 const PLACEHOLDER_SUMMARY: &str = "not described yet";
 
 /// What [`Vault::lint`] found. Lists are sorted; paths are relative to the vault root.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub struct LintReport {
     /// Markdown notes scanned.
     pub notes: usize,
@@ -47,6 +47,8 @@ pub struct LintReport {
     /// whose `type` is one of the new kinds are checked (not the legacy names); sessions, days
     /// and maps are written by code and skipped.
     pub missing_properties: Vec<(String, String)>,
+    /// Job notes with a missing or blank `parent_session`.
+    pub empty_parent_session: Vec<String>,
     /// `(note, section)`: a hand-written section the kind requires and the note lacks.
     pub missing_sections: Vec<(String, String)>,
     /// `(note, status)`: a `status` the kind does not allow.
@@ -64,6 +66,7 @@ impl LintReport {
     /// Whether `--strict` fails: any check non-empty or not exactly one component.
     pub fn failed(&self) -> bool {
         !self.missing_properties.is_empty()
+            || !self.empty_parent_session.is_empty()
             || !self.missing_sections.is_empty()
             || !self.bad_status.is_empty()
             || !self.long_summary.is_empty()
@@ -115,6 +118,9 @@ impl Vault {
             };
             let checks = check_note(&rel, &text, body);
             extra.missing_properties.extend(checks.missing_properties);
+            extra
+                .empty_parent_session
+                .extend(checks.empty_parent_session);
             extra.missing_sections.extend(checks.missing_sections);
             extra.bad_status.extend(checks.bad_status);
             extra.long_summary.extend(checks.long_summary);
@@ -280,6 +286,7 @@ impl Vault {
         smaller_components.sort_by(|a, b| a[0].cmp(&b[0]));
 
         extra.missing_properties.sort();
+        extra.empty_parent_session.sort();
         extra.missing_sections.sort();
         extra.bad_status.sort();
         extra.long_summary.sort();
@@ -319,6 +326,15 @@ fn check_note(rel: &str, text: &str, body: &str) -> LintReport {
         .is_some_and(|summary| summary.chars().count() > SUMMARY_CHARS)
     {
         out.long_summary.push(rel.to_owned());
+    }
+
+    if note.kind() == Some(Kind::Session)
+        && note.job().is_some()
+        && note
+            .field("parent_session")
+            .is_none_or(|parent| parent.trim().is_empty())
+    {
+        out.empty_parent_session.push(rel.to_owned());
     }
 
     let Some(kind) = native_kind(&note) else {
@@ -600,6 +616,53 @@ mod tests {
             report.bad_status,
             [("files/Lint.md".into(), "finished".into())]
         );
+        assert!(report.failed());
+    }
+
+    #[test]
+    fn reports_only_job_notes_with_missing_or_blank_parent_session() {
+        let (_dir, vault) = vault_with(&[
+            (
+                "sessions/empty.md",
+                "---\ntype: session\njob: a\nparent_session:\n---\nEmpty parent.\n",
+            ),
+            (
+                "sessions/blank.md",
+                "---\ntype: session\njob: b\nparent_session: '  '\n---\nBlank parent.\n",
+            ),
+            (
+                "sessions/missing.md",
+                "---\ntype: session\njob: c\n---\nMissing parent.\n",
+            ),
+            (
+                "sessions/assigned.md",
+                "---\ntype: session\njob: d\nparent_session: run-1\n---\nAssigned parent.\n",
+            ),
+            (
+                "sessions/leader.md",
+                "---\ntype: session\nnumber: 1\n---\nLeader session.\n",
+            ),
+            ("files/Lint.md", FILE_NOTE),
+        ]);
+        let report = vault.lint().expect("lint");
+        assert_eq!(
+            report.empty_parent_session,
+            [
+                "sessions/blank.md",
+                "sessions/empty.md",
+                "sessions/missing.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_parent_session_fails_strict_lint_on_its_own() {
+        let mut report = LintReport {
+            components: 1,
+            ..LintReport::default()
+        };
+        assert!(!report.failed());
+        report.empty_parent_session.push("sessions/empty.md".into());
         assert!(report.failed());
     }
 
