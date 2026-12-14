@@ -768,8 +768,11 @@ impl RoomiaApp {
                     None => app.reloads.remove(&(path.clone(), selected)),
                 };
                 changed = if selected {
-                    crate::crash::event("room reload");
-                    app.shell.set_details(&path, details)
+                    let changed = app.shell.set_details(&path, details);
+                    if changed {
+                        crate::crash::event("room reload");
+                    }
+                    changed
                 } else {
                     app.center.set_details(&path, details)
                 };

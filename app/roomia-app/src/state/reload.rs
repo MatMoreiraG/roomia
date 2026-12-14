@@ -13,6 +13,10 @@ use super::{room::RoomDetails, settings::RoomRead};
 /// that exits, a quota reset that passes, the ages shown.
 const FULL_EVERY: Duration = Duration::from_secs(30);
 
+/// While a job holds a chair its clock and progress move without touching a watched path, so the
+/// room is read this often instead, and only then. An unchanged view stays at one `stat` per path.
+const LIVE_EVERY: Duration = Duration::from_secs(5);
+
 /// What a room read depends on, as it was when the read started. A change made during the read
 /// therefore shows at the next check.
 #[derive(Clone, Debug)]
@@ -49,19 +53,20 @@ fn stamp(path: &PathBuf) -> Option<(SystemTime, u64)> {
 pub struct LastRead {
     signals: Signals,
     at: Instant,
+    /// A job held a chair or waited in the merge gate.
+    live: bool,
 }
 
 impl LastRead {
-    /// `None` when the next read must not be skipped: a job holds a chair or waits in the merge
-    /// gate, so its clock and progress move while the watched paths stay the same.
-    pub fn new(signals: Signals, details: &RoomDetails, at: Instant) -> Option<Self> {
+    pub fn new(signals: Signals, details: &RoomDetails, at: Instant) -> Self {
         let live = details.jobs.iter().any(|job| job.holds_chair());
-        (!live).then_some(Self { signals, at })
+        Self { signals, at, live }
     }
 
     /// Whether what this read showed still holds at `now`.
     pub fn still_holds(&self, own: &[u32], settings: RoomRead, now: Instant) -> bool {
-        now.saturating_duration_since(self.at) < FULL_EVERY
+        let every = if self.live { LIVE_EVERY } else { FULL_EVERY };
+        now.saturating_duration_since(self.at) < every
             && self.signals.own == own
             && self.signals.settings == settings
             && self
@@ -97,7 +102,7 @@ mod tests {
     fn read_at(dir: &Path, at: Instant) -> LastRead {
         let paths = vec![dir.join("jobs"), dir.join("events.jsonl")];
         let signals = Signals::take(paths, &[7], RoomRead::default());
-        LastRead::new(signals, &details(), at).unwrap()
+        LastRead::new(signals, &details(), at)
     }
 
     fn holds(last: &LastRead, now: Instant) -> bool {
@@ -152,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seated_job_is_always_read() {
+    fn a_seated_job_is_read_every_few_seconds_not_every_poll() {
         let mut details = details();
         details.jobs.push(JobLine {
             id: "j1".into(),
@@ -173,7 +178,12 @@ mod tests {
             chair_freed: false,
             phase: None,
         });
+        let at = Instant::now();
         let signals = Signals::take(Vec::new(), &[], RoomRead::default());
-        assert!(LastRead::new(signals, &details, Instant::now()).is_none());
+        let last = LastRead::new(signals, &details, at);
+        let holds = |after| last.still_holds(&[], RoomRead::default(), at + after);
+        assert!(holds(Duration::from_millis(1500)));
+        assert!(holds(Duration::from_millis(4900)));
+        assert!(!holds(Duration::from_secs(5)));
     }
 }

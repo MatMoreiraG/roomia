@@ -110,7 +110,7 @@ pub fn room_if_changed(
     let signals = watched(path).map(|paths| Signals::take(paths, own, settings));
     let details = room(path, own, settings);
     let last = match (&details, signals) {
-        (Ok(details), Some(signals)) => LastRead::new(signals, details, now),
+        (Ok(details), Some(signals)) => Some(LastRead::new(signals, details, now)),
         _ => None,
     };
     Some((details, last))
