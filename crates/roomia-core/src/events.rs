@@ -42,6 +42,8 @@ pub enum Kind {
     Spend,
     /// Roomia stopped a job at a limit and saved its work; `text` holds the ask (C13).
     StoppedAtLimit,
+    /// A plan started a task by itself, could not, or has every task landed.
+    Plan,
 }
 
 impl Kind {
@@ -54,6 +56,7 @@ impl Kind {
             Self::Handoff => "handoff",
             Self::Spend => "spend",
             Self::StoppedAtLimit => "stopped_at_limit",
+            Self::Plan => "plan",
         }
     }
 }
@@ -254,6 +257,23 @@ pub fn first_line(text: &str, max: usize) -> String {
     clipped
 }
 
+/// A notice about a plan for the leader. `key` is logged once, so the same notice never repeats.
+pub fn plan_notice(key: String, line: String) -> Event {
+    Event {
+        seq: 0,
+        at: Utc::now(),
+        kind: Kind::Plan,
+        key,
+        job: None,
+        finished: None,
+        agent: None,
+        chair: None,
+        status: None,
+        line,
+        text: None,
+    }
+}
+
 /// One event per spend rise selected by the briefing.
 pub fn spend(entries: &[&crate::spend::Unexplained], show: impl Fn(&str) -> String) -> Vec<Event> {
     entries
@@ -371,6 +391,23 @@ mod tests {
         advance_for(room.path(), 10, true)?;
         assert_eq!(mark_all_delivered(room.path())?, 0);
         assert_eq!(cursor(room.path()), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_notice_is_logged_once_per_key() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let notice = || {
+            plan_notice(
+                "plan:p1:landed".into(),
+                "Plan p1: all 2 tasks landed.".into(),
+            )
+        };
+        assert_eq!(append(room.path(), [notice()])?.len(), 1);
+        assert!(append(room.path(), [notice()])?.is_empty());
+        let log = load(room.path());
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].kind.name(), "plan");
         Ok(())
     }
 

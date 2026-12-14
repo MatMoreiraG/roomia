@@ -71,7 +71,7 @@ pub fn deliver_pending(room: &Path, log: &[Event], first_new: u64) -> Result<Opt
     let mut jobs = Vec::new();
     let mut notices = Vec::new();
     for event in &events {
-        if event.kind == Kind::Spend {
+        if matches!(event.kind, Kind::Spend | Kind::Plan) {
             notices.push(event.line.clone());
         } else {
             jobs.push(event.line.clone());

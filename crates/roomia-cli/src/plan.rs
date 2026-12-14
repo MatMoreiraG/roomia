@@ -9,6 +9,7 @@ use chrono::Utc;
 use roomia_core::{
     adapters::{cursor, devin::QuotaRefused, opencode::FreeLimit},
     call_policy::RoomPolicy,
+    events,
     jobs::{Jobs, statusline_jobs},
     names::Names,
     plan::{self, Inputs, MAX_TASKS, Plan, Ranked, State, TaskRef},
@@ -183,6 +184,9 @@ pub struct Dispatch {
     /// Task number to agent, replacing the proposal.
     pub agents: BTreeMap<usize, String>,
     pub mcp: bool,
+    /// No leader waits on this dispatch (a task that started itself): a task at an ask level is
+    /// refused instead of asking in the app.
+    pub unattended: bool,
 }
 
 /// Start every selected task that is ready: not started yet and with each earlier overlapping
@@ -230,8 +234,8 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
                     task: task.n,
                 })),
                 mcp: request.mcp,
-                // The leader waits on the dispatch; a task at an ask level asks in the app.
-                interactive: true,
+                // The leader waits on a dispatch it asked for; a task at an ask level asks in the app.
+                interactive: !request.unattended,
                 ..Default::default()
             },
         );
@@ -328,4 +332,90 @@ pub fn print_status(reply: &Value) {
     if let Some(hint) = reply["hint"].as_str() {
         eprintln!("{hint}");
     }
+}
+
+/// Called once the job `job` has finished. When it was a task of a saved plan and it landed, start
+/// the tasks ordered right after it that are now ready, as `dispatch` would, and tell the leader
+/// once when the last task has landed. Safe to call again for the same job, after a restart too:
+/// a task with a job is never started, a refused task stays ready and is tried again only when a task before it lands, and a
+/// notice is logged once per key. Nothing here fails the job that called it.
+pub fn advance(room: &Room, job: &str) {
+    if let Err(error) = advance_inner(room, job) {
+        eprintln!("roomia: plan follow-up for job {job}: {error:#}");
+    }
+}
+
+fn advance_inner(room: &Room, job: &str) -> Result<()> {
+    // A called agent may not delegate, and a task start is a delegation.
+    if std::env::var_os("ROOMIA_ROLE").is_some()
+        && std::env::var("ROOMIA_DELEGATE").as_deref() != Ok("1")
+    {
+        return Ok(());
+    }
+    let Some(plan) = Plan::holding(room.path(), job) else {
+        return Ok(());
+    };
+    let Some(landed) = plan
+        .tasks
+        .iter()
+        .find(|task| task.job.as_deref() == Some(job))
+        .map(|task| task.n)
+    else {
+        return Ok(());
+    };
+    let jobs = Jobs::new(room);
+    let states = plan::states(&plan, |id| job_state(&jobs, id));
+    if states[landed - 1] != State::Landed {
+        return Ok(());
+    }
+    let ready = plan::ready_after(&plan, &states, landed);
+    if !ready.is_empty() {
+        let reply = dispatch(
+            room,
+            &plan.id,
+            Dispatch {
+                tasks: Some(ready),
+                // The leader's unread-results rule applies, as it does to `plan_dispatch`.
+                mcp: true,
+                unattended: true,
+                ..Default::default()
+            },
+        )?;
+        let notices: Vec<_> = reply["refused"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            // Another runner started the task first: nothing to report.
+            .filter(|refused| {
+                !refused["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("already has job"))
+            })
+            .map(|refused| {
+                let n = &refused["n"];
+                let why = events::first_line(refused["error"].as_str().unwrap_or_default(), 200);
+                events::plan_notice(
+                    format!("plan:{}:task:{n}:not-started", plan.id),
+                    format!(
+                        "Plan {}: task {n} did not start after task {landed} landed ({why}). \
+                         It stays ready: fix the cause and run plan_dispatch again.",
+                        plan.id
+                    ),
+                )
+            })
+            .collect();
+        events::append(room.path(), notices)?;
+    }
+    let plan = Plan::load(room.path(), &plan.id)?;
+    let states = plan::states(&plan, |id| job_state(&jobs, id));
+    if states.iter().all(|state| *state == State::Landed) {
+        events::append(
+            room.path(),
+            [events::plan_notice(
+                format!("plan:{}:landed", plan.id),
+                plan::summary(&plan, &states),
+            )],
+        )?;
+    }
+    Ok(())
 }

@@ -9541,6 +9541,11 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         "{refused}"
     );
 
+    // The runner of task 1 hit the same lock when it landed: one notice, task 4 still ready.
+    let not_started = format!("plan:{id}:task:4:not-started");
+    wait_for_event(&fixture.room, &not_started)?;
+    assert_eq!(event_count(&fixture.room, &not_started), 1);
+
     // With `[calls] runner = "detached"` the CLI dispatch meets the same lock; lift it.
     max_unread("max_unread = 0", "max_unread = 100")?;
     let output = fixture.command().args(["plan", "dispatch", &id]).output()?;
@@ -9559,6 +9564,11 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         stdout.starts_with(&format!("Plan {id}: all 4 tasks landed.")),
         "{stdout}"
     );
+    // The last landing told the leader once; the refused start was not told again.
+    let landed = format!("plan:{id}:landed");
+    wait_for_event(&fixture.room, &landed)?;
+    assert_eq!(event_count(&fixture.room, &landed), 1);
+    assert_eq!(event_count(&fixture.room, &not_started), 1);
     for (path, content) in [
         ("a/one", "one\n"),
         ("a/x", "x\n"),
@@ -9568,6 +9578,120 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         assert_eq!(fs::read_to_string(project.join(path))?, content);
     }
     assert_eq!(fixture.git(&project, &["status", "--porcelain"])?, "");
+    Ok(())
+}
+
+/// How many times the room's event log holds `key`.
+fn event_count(room: &Room, key: &str) -> usize {
+    roomia_core::events::load(room.path())
+        .iter()
+        .filter(|event| event.key == key)
+        .count()
+}
+
+/// Waits for a runner to log `key` after its job settled: the plan follow-up runs last.
+fn wait_for_event(room: &Room, key: &str) -> Result<()> {
+    let start = std::time::Instant::now();
+    while event_count(room, key) == 0 {
+        anyhow::ensure!(
+            start.elapsed().as_secs() < 120,
+            "timed out waiting for event {key}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_landed_task_starts_the_next_and_the_last_landing_is_told_once() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "off")?;
+    let room = &fixture.room;
+    let routing = room.path().join("routing.toml");
+    let mut text = fs::read_to_string(&routing)?;
+    text.push_str("[codex]\nenabled = false\n");
+    fs::write(&routing, text)?;
+    write_fixture_script(
+        &fixture.root.path().join("codex"),
+        r#"#!/bin/sh
+set -eu
+/bin/mkdir -p a
+case "$*" in
+    *"goal: a/x."*) printf 'x\n' > a/x ;;
+    *"goal: a."*) printf 'one\n' > a/one ;;
+    *) exit 3 ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"plan-thread"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+    )?;
+    let replies = transcript(
+        room,
+        fixture.root.path(),
+        &[tool(
+            1,
+            "plan",
+            json!({"goal": "Write your file", "paths": ["a", "a/x"]}),
+        )],
+        false,
+    )?;
+    let id = data(&replies[0])["id"]
+        .as_str()
+        .context("missing plan id")?
+        .to_owned();
+    let replies = transcript(
+        room,
+        fixture.root.path(),
+        &[tool(2, "plan_dispatch", json!({"id": id}))],
+        false,
+    )?;
+    let dispatched = data(&replies[0]);
+    // Only the first task is ready; the second waits for it.
+    assert_eq!(dispatched["started"].as_array().unwrap().len(), 1);
+    let first = dispatched["started"][0]["job"].as_str().unwrap().to_owned();
+    assert_eq!(wait_until_settled(room, &first)?["status"], "done");
+
+    // Nobody dispatches again: landing the first task starts the second.
+    let start = std::time::Instant::now();
+    let second = loop {
+        let saved = roomia_core::plan::Plan::load(room.path(), &id)?;
+        if let Some(job) = saved.tasks[1].job.clone() {
+            break job;
+        }
+        anyhow::ensure!(start.elapsed().as_secs() < 120, "task 2 never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_ne!(first, second);
+    assert_eq!(wait_until_settled(room, &second)?["status"], "done");
+
+    // One notice when the last task lands, and none for a task that started.
+    let landed = format!("plan:{id}:landed");
+    wait_for_event(room, &landed)?;
+    assert_eq!(event_count(room, &landed), 1);
+    let plan_events = roomia_core::events::load(room.path())
+        .into_iter()
+        .filter(|event| event.kind == roomia_core::events::Kind::Plan)
+        .count();
+    assert_eq!(plan_events, 1);
+
+    // A dispatch now starts nothing and tells nothing again.
+    let output = fixture.command().args(["plan", "dispatch", &id]).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = roomia_core::plan::Plan::load(room.path(), &id)?;
+    assert_eq!(saved.tasks[0].job.as_deref(), Some(first.as_str()));
+    assert_eq!(saved.tasks[1].job.as_deref(), Some(second.as_str()));
+    let job_files = fs::read_dir(room.path().join("jobs"))?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
+    assert_eq!(job_files, 2);
+    assert_eq!(event_count(room, &landed), 1);
+    assert!(
+        String::from_utf8(output.stdout)?.starts_with(&format!("Plan {id}: all 2 tasks landed."))
+    );
     Ok(())
 }
 

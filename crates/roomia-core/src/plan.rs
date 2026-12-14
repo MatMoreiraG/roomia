@@ -613,6 +613,22 @@ impl Plan {
         Ok(file)
     }
 
+    /// The saved plan that holds `job` on one of its tasks, if any.
+    pub fn holding(room: &Path, job: &str) -> Option<Self> {
+        let entries = fs::read_dir(room.join(DIR)).ok()?;
+        entries
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                (path.extension()? == "json").then_some(path)
+            })
+            .filter_map(|path| serde_json::from_slice::<Self>(&fs::read(path).ok()?).ok())
+            .find(|plan| {
+                plan.tasks
+                    .iter()
+                    .any(|task| task.job.as_deref() == Some(job))
+            })
+    }
+
     /// How many stages the plan's tasks are spread over.
     pub fn stages(&self) -> usize {
         self.tasks.iter().map(|task| task.stage).max().unwrap_or(0)
@@ -724,6 +740,20 @@ pub fn states(plan: &Plan, job: impl Fn(&str) -> State) -> Vec<State> {
         states.push(state);
     }
     states
+}
+
+/// The tasks to start by themselves now that `landed` has landed: ordered after it, ready (every
+/// earlier overlapping task landed), with no job. A task that never listed `landed` is left
+/// to the leader. A task an earlier try refused is tried again only when a task before it lands.
+pub fn ready_after(plan: &Plan, states: &[State], landed: usize) -> Vec<usize> {
+    plan.tasks
+        .iter()
+        .zip(states)
+        .filter(|(task, state)| {
+            **state == State::Proposed && task.job.is_none() && task.after.contains(&landed)
+        })
+        .map(|(task, _)| task.n)
+        .collect()
 }
 
 /// One line on the whole plan: all landed, or how many are where.
@@ -1079,6 +1109,39 @@ mod tests {
             State::of_job("failed", None, Some("boom")).label(),
             "did not land (failed: boom)"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn landing_makes_only_the_tasks_ordered_after_it_ready() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let paths: Vec<String> = ["a", "b", "a/x"].map(str::to_owned).into();
+        let mut plan = propose(inputs(workspace.path(), &paths, ranked(&["codex"])))?;
+        let landed = |_: &str| State::Landed;
+        // Task 1 has no job: task 3 waits, and tasks 1 and 2 never list a task before them.
+        let states = super::states(&plan, landed);
+        assert!(ready_after(&plan, &states, 1).is_empty());
+        assert!(ready_after(&plan, &states, 2).is_empty());
+        // Task 1 running: task 3 is not ready yet.
+        plan.tasks[0].job = Some("j1".into());
+        let running = |_: &str| State::Running("running".into());
+        let states = super::states(&plan, running);
+        assert!(ready_after(&plan, &states, 1).is_empty());
+        // Landed: it is ready, once. A started task is left alone.
+        let states = super::states(&plan, landed);
+        assert_eq!(ready_after(&plan, &states, 1), [3]);
+        // A refused try leaves it ready for the next landing.
+        plan.tasks[2].error = Some("claude is limited".into());
+        assert_eq!(ready_after(&plan, &states, 1), [3]);
+        plan.tasks[2].job = Some("j3".into());
+        let states = super::states(&plan, landed);
+        assert!(ready_after(&plan, &states, 1).is_empty());
+        // The plan is found by the job on one of its tasks.
+        plan.save(room.path())?;
+        let found = Plan::holding(room.path(), "j3").context("plan of j3")?;
+        assert_eq!(found.id, plan.id);
+        assert!(Plan::holding(room.path(), "other").is_none());
         Ok(())
     }
 }

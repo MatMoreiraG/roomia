@@ -2360,6 +2360,7 @@ fn run(
                             tasks: (!tasks.is_empty()).then_some(tasks),
                             agents: agents.into_iter().collect(),
                             mcp: false,
+                            unattended: false,
                         },
                     )?;
                     plan::print_status(&reply);

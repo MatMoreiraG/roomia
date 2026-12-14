@@ -1573,6 +1573,7 @@ pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
     let (id, pending) = jobs.begin_merge_retry(room, id)?;
     let outcome = merge_queue::process(room, &jobs, &id, pending);
     jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
+    crate::plan::advance(room, &id);
     Ok(json!({"id": id, "merge": outcome}))
 }
 
@@ -1584,10 +1585,18 @@ pub fn salvage(room: &Room, id: &str) -> Result<Value> {
     let (id, pending) = jobs.begin_salvage(room, id)?;
     let outcome = merge_queue::process(room, &jobs, &id, pending);
     jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
+    crate::plan::advance(room, &id);
     Ok(json!({"id": id, "salvaged": true, "merge": outcome}))
 }
 
+/// Runs the job, then lets its plan start the task ordered after it, if the job landed.
 pub fn run_job(room: &Room, id: &str) -> Result<()> {
+    let result = run_recorded(room, id);
+    crate::plan::advance(room, id);
+    result
+}
+
+fn run_recorded(room: &Room, id: &str) -> Result<()> {
     Jobs::new(room).run(id, |task, plan| {
         let attempts = plan["attempts"]
             .as_array()

@@ -549,12 +549,15 @@ task landed) as an ordinary background call with `worktree = true`, so it runs i
 and lands through the merge queue; quota, role, trust and `[leader] max_unread` apply per call. A
 refused call is listed under `refused` and stays ready; the others start. Call it again after
 earlier tasks land to start the ones ordered after them (a lock under `plans/` keeps a task from
-starting twice). `roomia plan status ID` and MCP `plan {id}` give one summary line, such as
+starting twice). It rarely needs to: when a job that is a plan task lands, its runner calls
+`plan::advance` (also after `merge retry` and `salvage`), which starts the tasks ordered after it
+that are now ready, as an unattended call under the unread-results rule, and logs one `plan` event
+for the leader when every task has landed (`plan:ID:landed`). A refused start leaves the task ready
+with one `plan:ID:task:N:not-started` event and is retried only when another earlier task lands.
+A merge recovered by another process does not trigger it. `roomia plan status ID` and MCP `plan {id}` give one summary line, such as
 `Plan ID: all 3 tasks landed.`, and each task's state (proposed, waiting for task N, the job
 status, landed, did not land with the reason). A job that finished without a merge record ran in
-the shared checkout and counts as landed. Not done: a model call when grouping cannot decide, a
-pushed notice when every task has landed (the leader asks for the status), and starting ordered
-tasks without a second dispatch.
+the shared checkout and counts as landed. Not done: a model call when grouping cannot decide.
 
 ## Room vault
 

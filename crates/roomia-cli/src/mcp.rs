@@ -1173,6 +1173,7 @@ fn call_tool(
                     timeout,
                     background,
                     mcp: true,
+                    unattended: false,
                     interactive: true,
                     call_default_wait: None,
                     decision,
