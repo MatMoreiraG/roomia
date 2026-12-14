@@ -236,7 +236,7 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 
 `roomia agents --manual [agent]` prints the bundled cards that tell the leader what each agent is good at. Put what you learn about an agent in `~/.config/roomia/agents/<name>.md` and every room shows it.
 
-Every `roomia call` and MCP `call_agent` specifies plan membership. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Plan card and Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
+Every `roomia call` and MCP `call_agent` specifies plan membership. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
 
 For standalone work, use `--plan none --reason "standalone: investigate a separate report"` or send `"plan": "none", "reason": "standalone: investigate a separate report"` in MCP. The reason must start with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`; several jobs sharing one goal belong in a plan with linked calls. Room status shows these reasons under `outside_plan_reasons`, keyed by job ID, even while a plan has open tasks.
 
