@@ -11,6 +11,8 @@ pub mod dropdown;
 pub mod editor;
 pub mod existing;
 pub mod finder;
+#[cfg(test)]
+mod finder_bench;
 pub mod frame_stats;
 pub mod free_tokens;
 pub mod graph_density;
