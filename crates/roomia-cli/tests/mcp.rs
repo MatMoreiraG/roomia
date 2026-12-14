@@ -2474,6 +2474,65 @@ fn agent_manual_leader_returns_the_leader_card() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn call_agent_is_refused_until_a_stale_agent_card_is_read_again() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    // 1 is the smallest window that keeps the check on; 0 turns it off.
+    fs::write(
+        room.path().join("room.toml"),
+        "[leader]\ncard_read_minutes = 1\n",
+    )?;
+    write_fixture_script(&dir.path().join("codex"), "#!/bin/sh\nexit 1\n")?;
+
+    let mut child = mcp(&room, dir.path())?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |line: Value| -> Result<Value> {
+        writeln!(input, "{line}")?;
+        response(&mut output)
+    };
+    send(request(1, "initialize", json!({})))?;
+
+    // Age the startup reads past the window instead of waiting for it.
+    let file = room.path().join(roomia_core::card_reads::FILE);
+    let mut state: Value = serde_json::from_slice(&fs::read(&file)?)?;
+    let old = json!(Utc::now() - Duration::minutes(10));
+    for session in state["sessions"].as_object_mut().unwrap().values_mut() {
+        let reads = session["reads"].as_object_mut().unwrap();
+        assert!(reads.contains_key("codex"), "{reads:?}");
+        reads.values_mut().for_each(|at| *at = old.clone());
+    }
+    fs::write(&file, serde_json::to_vec(&state)?)?;
+
+    let refusal = "Read agent_manual for codex, then call again.";
+    let args =
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Fix the parser"});
+    let mut dry_args = args.clone();
+    dry_args["dry_run"] = json!(true);
+
+    let refused = send(tool(2, "call_agent", args.clone()))?;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(content(&refused).contains(refusal), "{refused}");
+    assert_eq!(job_records(&room)?, 0);
+
+    let dry = send(tool(3, "call_agent", dry_args))?;
+    assert_eq!(data(&dry)["dry_run"], true, "{dry}");
+    assert!(!content(&dry).contains(refusal), "{dry}");
+
+    send(tool(4, "agent_manual", json!({"agent": "codex"})))?;
+    let called = send(tool(5, "call_agent", args))?;
+    assert!(!content(&called).contains(refusal), "{called}");
+    // The call got past the check and became a job.
+    assert_eq!(job_records(&room)?, 1, "{called}");
+
+    drop(input);
+    drop(output);
+    child.wait()?;
+    Ok(())
+}
+
 #[test]
 fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
     let dir = fixture_dir()?;
