@@ -1173,7 +1173,6 @@ fn call_tool(
                     timeout,
                     background,
                     mcp: true,
-                    unattended: false,
                     interactive: true,
                     call_default_wait: None,
                     decision,
@@ -1504,6 +1503,7 @@ fn call_tool(
                     tasks,
                     agents,
                     mcp: true,
+                    unattended: false,
                 },
             )
         }
