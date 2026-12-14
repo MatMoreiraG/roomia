@@ -751,12 +751,11 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         let mut reason =
             "the merge runner stopped during conflict resolution; nothing landed".to_owned();
         let worktree = Worktree::load(&room, &id).ok();
-        if let Some(worktree) = &worktree {
-            if let Some(parent) = &entry.tested_parent
-                && let Err(error) = abort_conflict(&worktree.path, &entry.head, parent)
-            {
-                reason.push_str(&format!("; could not abort the conflict merge: {error:#}"));
-            }
+        if let Some(worktree) = &worktree
+            && let Some(parent) = &entry.tested_parent
+            && let Err(error) = abort_conflict(&worktree.path, &entry.head, parent)
+        {
+            reason.push_str(&format!("; could not abort the conflict merge: {error:#}"));
         }
         let mut outcome = MergeOutcome::new(MergeState::Conflict, reason);
         outcome.recovery = worktree.as_ref().map(Worktree::recovery);
