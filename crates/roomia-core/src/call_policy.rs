@@ -983,6 +983,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_preset_limit_is_strictly_greater_than_the_previous_one() {
+        for pair in CALL_PRESETS.windows(2) {
+            let [lower, higher] = pair else {
+                unreachable!();
+            };
+            assert!(lower.max_context < higher.max_context);
+            assert!(lower.reply_lines < higher.reply_lines);
+            assert!(lower.effort < higher.effort);
+            assert!(lower.timeout < higher.timeout);
+        }
+    }
+
+    #[test]
     fn each_preset_resolves_to_its_table_values() -> Result<()> {
         for (name, max_context, reply_lines, effort, minutes) in [
             ("low", 60_000, 3, Effort::Low, 5),
