@@ -1028,7 +1028,7 @@ fn run_call(
     // resume one session, and takes the agent lock alone until it has picked that session, so
     // it never picks one a running call is still writing.
     let continues = config.sessions.continuation != Continue::Latest(false);
-    let mut session_lock = continues
+    let _session_lock = continues
         .then(|| -> Result<_> {
             let lock = open_lock(format!(".{agent}.session.lock"))?;
             workspace::acquire(&lock, Access::Exclusive)?;
@@ -1044,7 +1044,7 @@ fn run_call(
             Access::Shared
         },
     )?;
-    let mut agent_lock = Some(crate::state::UnlockOnDrop(lock));
+    let agent_lock = crate::state::UnlockOnDrop(lock);
     let capabilities = &role.capabilities;
     // Adapters enforce the resolved scope. Even deliverables-only roles can write to
     // workspace/deliverables, which other writers can also edit.
@@ -1204,7 +1204,7 @@ fn run_call(
     };
     if continues {
         // The session is picked and its lock held: fresh calls of this agent may start again.
-        drop(agent_lock.take());
+        drop(agent_lock);
     }
     let account_dir = config.account_dir(adapter);
     let previous = || {
@@ -1684,11 +1684,6 @@ fn run_call(
                 vault: &vault,
                 marker: &marker,
             };
-            // The work is delivered: the gate holds neither a chair nor the agent's locks,
-            // so calls seated meanwhile never wait for it.
-            jobs.enter_gate(&job)?;
-            drop(session_lock.take());
-            drop(agent_lock.take());
             (turn, head) = check_gate(&gate, &mut run, turn, head).map_err(|error| {
                 // A fix round past the hard token cap stops the job like the first round.
                 if let Some(round) = error
@@ -1856,11 +1851,7 @@ fn check_gate(
             .then(|| crate::check::fix_allowance(tokens)),
     };
     let state = std::cell::RefCell::new((first, head));
-    // A job in the gate is not seated, so a cancel only marks its record.
-    let cancelled = || {
-        (jobs::cancellable() && jobs::check_cancelled().is_err())
-            || jobs::cancelled_record(call.room.path(), call.job)
-    };
+    let cancelled = || jobs::cancellable() && jobs::check_cancelled().is_err();
     let mut passed = None;
     let mut round = 0;
     let mut outcome = crate::check::gate(
@@ -1922,8 +1913,6 @@ fn check_gate(
                     &format!("fixing round {round} ({spent} tokens spent)"),
                 );
             };
-            call.jobs.leave_gate(call.job)?;
-            let _locks = resume_locks(call.room, call.agent)?;
             report(spent);
             let mut next = fix_round(call, run, &session, totals, prompt)?;
             let tokens = next
@@ -1950,7 +1939,6 @@ fn check_gate(
                 ..next
             };
             *state = (merged, head);
-            call.jobs.enter_gate(call.job)?;
             Ok(tokens)
         },
     )?;
@@ -1958,24 +1946,6 @@ fn check_gate(
     let (mut turn, head) = state.into_inner();
     turn.check = Some(outcome);
     Ok((turn, head))
-}
-
-/// The locks of a call that resumes a session, in the order `run_call` takes them: no other
-/// call of the agent continues a session while a fix round writes to it.
-fn resume_locks(room: &Room, agent: &str) -> Result<[crate::state::UnlockOnDrop; 2]> {
-    let lock = |name: String, access| -> Result<_> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(room.path().join(name))?;
-        workspace::acquire(&file, access)?;
-        Ok(crate::state::UnlockOnDrop(file))
-    };
-    Ok([
-        lock(format!(".{agent}.session.lock"), Access::Exclusive)?,
-        lock(format!(".{agent}.lock"), Access::Shared)?,
-    ])
 }
 
 /// One fix round: resumes the agent's session in its checkout with `prompt`, audited and

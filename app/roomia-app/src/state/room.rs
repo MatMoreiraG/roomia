@@ -119,10 +119,10 @@ impl JobState {
         matches!(self, Self::Working | Self::Waiting)
     }
 
-    /// Whether a job in this state, with this phase text, holds its chair: running or waiting.
-    /// Core frees the chair at the hand-off to the merge queue, so a merging record names one
-    /// only when an older roomia wrote it. As core's `holds_merge_chair`, such a record holds
-    /// it while it has phase text.
+    /// Whether a job in this state, with this phase text, holds its chair: running, waiting, or
+    /// in the merge queue until it is accepted, blocked or failed. As core's
+    /// `holds_merge_chair`, a merging record without phase text is an older one whose chair
+    /// was already released.
     pub fn holds_chair(self, phase: Option<&str>) -> bool {
         self.seated() || (self == Self::Merging && phase.is_some())
     }

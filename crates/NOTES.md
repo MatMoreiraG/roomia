@@ -1002,11 +1002,8 @@ again as soon as it has picked its session. With `session = "continue"` as the d
 agent therefore run one at a time as before. Calls take the lowest free chair in arrival order among
 eligible jobs. An agent at its cap, or with a continuing call waiting, leaves its next job standing so
 other agents can take free chairs; its later jobs never pass that one. Jobs in their own checkout
-take no workspace lock. A job frees its chair when the agent delivers its work (issue 161): the check
-gate and the merge queue run without one, the job reads `merging`, and it also drops the agent and
-session locks. A fix round asks for a chair again through `await_chair` (`Jobs::leave_gate`), holds
-the session lock while it runs and frees both when it ends. The settled result returns to the released
-chair unless another job took it. `roomia jobs`, the Claude Code status line, and MCP `room_status` show
+take no workspace lock. A job keeps its chair through checks, fix rounds, and the merge queue until
+it reaches a final result. `roomia jobs`, the Claude Code status line, and MCP `room_status` show
 the current phase. In a room with worktrees off, the workspace lock still applies after admission.
 If a retry changes to a busy agent, the job rejoins the queue.
 
