@@ -1010,8 +1010,11 @@ impl SettingsWindow {
                         list = list.child(self.misc_row(index, row, cx));
                         index += 1;
                     }
-                    if routing && group.name == "agy" {
-                        list = list.child(self.locked_role_row());
+                    if routing
+                        && let Some((roles, reason)) =
+                            roomia_core::agent_limits::locked_roles(&group.name)
+                    {
+                        list = list.child(self.locked_role_row(&group.name, &roles, reason));
                     }
                 }
             }
@@ -1124,12 +1127,18 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// agy's role, read-only: a headless call denies every tool, so no higher role does anything.
-    fn locked_role_row(&self) -> AnyElement {
+    /// The roles a CLI cannot run, read-only, with the reason from `agent_limits` on hover.
+    fn locked_role_row(
+        &self,
+        agent: &str,
+        roles: &[roomia_core::roles::Role],
+        reason: &str,
+    ) -> AnyElement {
         let s = &self.theme.sizes;
         let c = &self.theme.colors;
+        let names: Vec<_> = roles.iter().map(|role| role.name()).collect();
         div()
-            .id("agy-role-locked")
+            .id(SharedString::from(format!("{agent}-role-locked")))
             .px(px(s.pad))
             .py(px(s.tiny))
             .flex()
@@ -1138,11 +1147,9 @@ impl SettingsWindow {
             .text_size(px(s.text_label))
             .text_color(hsla(c.faint))
             .child(icon(Icon::Lock, s.text_small, c.faint))
-            .child(div().child("Role: intern"))
+            .child(div().child(format!("Locked roles: {}", names.join(", "))))
             .tooltip(wrapped_tip(
-                "Headless agy cannot use tools, so it only answers from the prompt. A role above \
-                 intern would change nothing."
-                    .into(),
+                reason.to_owned().into(),
                 self.theme.clone(),
                 self.fonts.ui.clone(),
                 360.,

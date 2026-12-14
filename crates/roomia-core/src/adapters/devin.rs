@@ -122,10 +122,8 @@ fn finish_call(
 fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
-        "devin: the {} role has no shell, and the Devin CLI cannot turn its shell off in a \
-         headless call; only the senior role can run it. For review \
-         work, call it as senior with read_only: true",
-        role.name
+        "{}",
+        crate::contract::shell_refusal("devin", &role.name, true)
     );
     Ok(())
 }

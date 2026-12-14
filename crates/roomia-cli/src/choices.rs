@@ -175,8 +175,14 @@ impl<'a> Choices<'a> {
             } else {
                 allowed.iter().map(|effort| effort.name()).collect::<Vec<_>>().join(", ")
             };
+            let why = allowed
+                .is_empty()
+                .then(|| roomia_core::agent_limits::effort_lock(self.adapter.name(), None, model))
+                .flatten()
+                .map(|limit| format!(" {}", limit.reason))
+                .unwrap_or_default();
             let model = model.unwrap_or("the default model");
-            format!("{agent}: unsupported effort {requested:?} for {model} with role {role} (allowed: {values})")
+            format!("{agent}: unsupported effort {requested:?} for {model} with role {role} (allowed: {values}){why}")
         })
     }
 }
