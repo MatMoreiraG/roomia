@@ -34,14 +34,16 @@ const WINDOW: &str = "Usage";
 
 /// Whether `Usage: N%` is the share still LEFT (`true`) or the share used (`false`).
 ///
-/// Confirmed 2026-12-09: on the free plan `agent usage` printed `Usage: 0%` while real calls were refused
-/// with "You've hit your usage limit", which fits 0% left. If a later reading shows the other way
-/// round, flip this one constant; nothing else depends on it. The owner saw calls still refused at 0%.
+/// Confirmed 2026-12-13: on the exhausted free plan (calls refused) roomia showed "Usage
+/// 100%", which with this constant means `agent usage` printed `Usage: 0%` — 0% left on an
+/// exhausted plan, so the printed percent is what is LEFT. Read as "used" the same line
+/// would show 0% used, the opposite of the refused calls. If a later reading shows the
+/// other way round, flip this one constant; nothing else depends on it.
 const USAGE_IS_REMAINING: bool = true;
 
 /// Percent used, from the percent `agent usage` printed (see [`USAGE_IS_REMAINING`]).
-fn used_percent(printed: f32) -> f32 {
-    if USAGE_IS_REMAINING {
+fn used_percent(printed: f32, remaining: bool) -> f32 {
+    if remaining {
         100.0 - printed
     } else {
         printed
@@ -135,7 +137,7 @@ fn parse(text: &str, now: DateTime<Utc>) -> Result<Usage> {
         plan,
         windows: vec![UsageWindow {
             name: WINDOW.into(),
-            used: used_percent(printed),
+            used: used_percent(printed, USAGE_IS_REMAINING),
             resets_at: reset,
         }],
         read_at: now,
@@ -216,13 +218,35 @@ mod tests {
     #[test]
     fn the_constant_alone_decides_what_the_percent_means() {
         assert_eq!(
-            used_percent(0.0),
+            used_percent(0.0, USAGE_IS_REMAINING),
             if USAGE_IS_REMAINING { 100.0 } else { 0.0 }
         );
         assert_eq!(
-            used_percent(30.0),
+            used_percent(30.0, USAGE_IS_REMAINING),
             if USAGE_IS_REMAINING { 70.0 } else { 30.0 }
         );
+    }
+
+    #[test]
+    fn the_exhausted_plan_output_reads_as_fully_used() {
+        // The real output on the exhausted free plan (2026-12-13, calls refused): "Usage: 0%"
+        // is 0% left, so 100% used. The rejected "used" reading would say 0% used.
+        let now = local(2026, 12, 13, 12, 0);
+        let text = "Plan: Free\nUsage: 0%\nNext reset: December 20, 09:00\n";
+        let usage = parse(text, now).unwrap();
+        assert_eq!(usage.windows[0].used, 100.0);
+        assert_eq!(used_percent(0.0, false), 0.0);
+    }
+
+    #[test]
+    fn the_fresh_plan_output_reads_as_unused() {
+        // A fresh plan prints the whole allowance left; the rejected "used" reading of the
+        // same line would claim 100% used on a plan that has barely been touched.
+        let now = local(2026, 12, 13, 12, 0);
+        let text = "Plan: Free\nUsage: 100%\nNext reset: December 20, 09:00\n";
+        let usage = parse(text, now).unwrap();
+        assert_eq!(usage.windows[0].used, 0.0);
+        assert_eq!(used_percent(100.0, false), 100.0);
     }
 
     #[test]
