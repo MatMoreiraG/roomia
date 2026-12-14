@@ -1057,6 +1057,32 @@ impl Step<'_> {
         )
     }
 
+    /// Copies the job's untracked deliverables to the room before the checkout can be cleaned,
+    /// and records which ones were kept. Returns the note, if any file was copied. An error
+    /// means a copy failed, so the checkout must stay.
+    fn keep_deliverables(&self, deliverables: &[PathBuf]) -> Result<Option<String>> {
+        let kept = self
+            .pending
+            .worktree
+            .keep_deliverables(self.room, deliverables)?;
+        if kept.is_empty() {
+            return Ok(None);
+        }
+        let files: Vec<String> = kept
+            .iter()
+            .map(|(file, copy)| format!("{} as {}", file.display(), copy.display()))
+            .collect();
+        let note = format!(
+            "kept files the room branch does not hold: {}",
+            files.join(", ")
+        );
+        if let Err(error) = Jobs::new(self.room).add_changes(&self.entry.id, &note) {
+            self.log
+                .line(format!("could not record the kept files: {error:#}"));
+        }
+        Ok(Some(note))
+    }
+
     fn phase(&self, phase: &str) {
         let _ = Jobs::new(self.room).set_phase(&self.entry.id, phase);
     }
@@ -1217,11 +1243,16 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
     let worktree = &step.pending.worktree;
     let jobs = Jobs::new(step.room);
     let previous = previous_outcome(&jobs, &step.entry.id, step.entry.state.as_str());
-    if let Some(landing) = step.outside(&previous) {
-        worktree.ensure_no_untracked_files(&[])?;
-        return Ok(landing.outcome(&step.pending.head));
-    }
     let paths = jobs.declared_paths(&step.entry.id);
+    if let Some(landing) = step.outside(&previous) {
+        let deliverables = worktree.deliverable_paths(&paths)?;
+        worktree.ensure_no_untracked_files(&deliverables)?;
+        let mut outcome = landing.outcome(&step.pending.head);
+        if let Some(note) = step.keep_deliverables(&deliverables)? {
+            outcome.reason = outcome.reason.map(|reason| format!("{reason}; {note}"));
+        }
+        return Ok(outcome);
+    }
     let policy = RoomPolicy::load(step.room.path())?;
     if let Some(paths) = worktree.fixture_only_change()? {
         // A job that changed no source but left test fixtures behind would land them as its
@@ -1268,7 +1299,11 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         if candidate == Candidate::UpToDate
             && let Some(landing) = step.outside(&previous)
         {
-            return Ok(landing.outcome(&step.pending.head));
+            let mut outcome = landing.outcome(&step.pending.head);
+            if let Some(note) = step.keep_deliverables(&deliverables)? {
+                outcome.reason = outcome.reason.map(|reason| format!("{reason}; {note}"));
+            }
+            return Ok(outcome);
         }
         step.log
             .line(format!("candidate on {parent}: {}", describe(&candidate)));
@@ -1495,20 +1530,7 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                     }
                     // Cleanup can delete the only copy of a report. Keep the checkout if
                     // preservation fails.
-                    let kept = worktree.keep_deliverables(step.room, &deliverables)?;
-                    if !kept.is_empty() {
-                        let files: Vec<String> = kept
-                            .iter()
-                            .map(|(file, copy)| format!("{} as {}", file.display(), copy.display()))
-                            .collect();
-                        let note = format!(
-                            "kept files the room branch does not hold: {}",
-                            files.join(", ")
-                        );
-                        if let Err(error) = jobs.add_changes(&step.entry.id, &note) {
-                            step.log
-                                .line(format!("could not record the kept files: {error:#}"));
-                        }
+                    if let Some(note) = step.keep_deliverables(&deliverables)? {
                         outcome.reason = outcome.reason.map(|reason| format!("{reason}; {note}"));
                     }
                 }
@@ -3918,6 +3940,45 @@ echo built > build-output
         let id = job["id"].as_str().unwrap();
         let copy = kept.join(format!("audit-{id}.md"));
         assert_eq!(fs::read_to_string(copy)?, "report\n");
+        Ok(())
+    }
+
+    /// A job whose commit the room branch already holds, merged by hand before the queue ran
+    /// it, still keeps the files it left in `deliverables/` before its checkout goes.
+    #[test]
+    fn a_deliverable_is_kept_when_the_job_landed_outside_the_queue() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let (id, outcome, checkout) = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "feature", "one\ntwo\n")?;
+                let checkout = pending.worktree.path.clone();
+                fs::create_dir_all(checkout.join("deliverables"))?;
+                fs::write(checkout.join("deliverables/audit.md"), "report\n")?;
+                git(
+                    &fx.project,
+                    &["merge", "--no-ff", "-q", "-m", "merge by hand", &pending.head],
+                )?;
+                jobs.save_reply(id, "reply")?;
+                jobs.enter_merge(id)?;
+                let outcome = fx.process(id, pending);
+                jobs.finish_merge(id, outcome.state.landed(), outcome.reason.clone())?;
+                Ok((id.to_owned(), outcome, checkout))
+            },
+            |_| json!({"text": "reply"}),
+        )?;
+        assert_eq!(outcome.state, MergeState::LandedOutside, "{outcome:?}");
+        let copy = fx.room.path().join("deliverables/audit.md");
+        assert_eq!(fs::read_to_string(&copy)?, "report\n");
+        assert!(
+            outcome.reason.unwrap().contains(&copy.display().to_string()),
+            "{id}"
+        );
+        assert!(checkout.exists());
         Ok(())
     }
 }
