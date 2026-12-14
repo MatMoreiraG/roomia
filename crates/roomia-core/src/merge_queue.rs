@@ -2732,8 +2732,8 @@ mod tests {
                                     calls.set(calls.get() + 1);
                                     let child = jobs::current_id().expect("resolution chair job");
                                     assert_ne!(child, id);
-                                    assert!(jobs::owns_chair(room.path(), &child, resolver));
-                                    assert!(!jobs::owns_chair(room.path(), id, "codex"));
+                                    assert!(Jobs::owns_chair(room.path(), &child, resolver));
+                                    assert!(!Jobs::owns_chair(room.path(), id, "codex"));
                                     assert_eq!(
                                         session.resume.as_deref(),
                                         (resolver == "codex").then_some("original-session")
