@@ -2274,8 +2274,12 @@ impl RoomiaApp {
         let (meta, body, body_height) = match details {
             Some(Details::Ready(details)) => {
                 let in_gate = details.gate.iter().filter(|job| !job.blocked()).count();
-                let mut meta =
-                    chairs_meta(&details.name, details.chairs_total, details.chairs_busy, in_gate);
+                let mut meta = chairs_meta(
+                    &details.name,
+                    details.chairs_total,
+                    details.chairs_busy,
+                    in_gate,
+                );
                 if details.unread > 0 {
                     meta.push_str(&format!(" · {} unread", details.unread));
                 }
@@ -2455,10 +2459,15 @@ impl RoomiaApp {
     /// thing on the card that says work is going on, so it keeps the theme's gate colour.
     fn gate_tag(&self, job: &GateJob) -> Div {
         let theme = &self.theme;
-        pill(theme, job.tag(), job.state.color(theme), theme.colors.raised)
-            .flex_none()
-            .overflow_hidden()
-            .text_ellipsis()
+        pill(
+            theme,
+            job.tag(),
+            job.state.color(theme),
+            theme.colors.raised,
+        )
+        .flex_none()
+        .overflow_hidden()
+        .text_ellipsis()
     }
 
     fn chair(
@@ -2925,8 +2934,14 @@ mod pane_tests {
         assert_eq!(chairs_meta("sala", 4, 0, 0), "sala · 4 chairs · 0 working");
         assert_eq!(chairs_meta("sala", 4, 2, 0), "sala · 4 chairs · 2 working");
         // A gate job holds no chair but the count and the name show the work.
-        assert_eq!(chairs_meta("sala", 4, 0, 1), "sala · 4 chairs · 1 working (1 in gate)");
-        assert_eq!(chairs_meta("sala", 4, 2, 3), "sala · 4 chairs · 5 working (3 in gate)");
+        assert_eq!(
+            chairs_meta("sala", 4, 0, 1),
+            "sala · 4 chairs · 1 working (1 in gate)"
+        );
+        assert_eq!(
+            chairs_meta("sala", 4, 2, 3),
+            "sala · 4 chairs · 5 working (3 in gate)"
+        );
     }
 
     #[test]
