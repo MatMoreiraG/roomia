@@ -287,7 +287,9 @@ fn main() -> ExitCode {
 /// - `__EGL_VENDOR_LIBRARY_FILENAMES`, the EGL vendor manifests without NVIDIA's, for the GL
 ///   fallback.
 ///
-/// `discrete` sets only `ZED_DEVICE_ID`; `auto` sets nothing.
+/// `discrete` sets only `ZED_DEVICE_ID`. `auto` sets nothing, except that the start-up probe
+/// (the `effective` function) asks for the discrete card on a machine on mains power that has
+/// one, so a laptop on its charger uses it and a laptop on battery leaves it asleep.
 mod gpu {
     use std::{
         env, fs,
@@ -322,6 +324,17 @@ mod gpu {
                 Self::Auto => "auto",
             }
         }
+    }
+
+    /// What `/sys/class/power_supply` says about the mains.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Power {
+        /// A mains supply is online.
+        Mains,
+        /// A mains supply exists and none is online.
+        Battery,
+        /// No mains supply to read.
+        Unknown,
     }
 
     /// A display controller on the PCI bus.
@@ -381,8 +394,16 @@ mod gpu {
     /// Lists the cards, decides, and sets the renderer's variables. Call before any thread
     /// starts.
     pub fn prepare(preference: &str) -> Choice {
-        let preference = Preference::parse(preference);
+        let requested = Preference::parse(preference);
         let cards = cards(Path::new("/sys/bus/pci/devices"));
+        let preference = effective(
+            requested,
+            &cards,
+            power_source(Path::new("/sys/class/power_supply")),
+        );
+        if preference != requested {
+            eprintln!("render.gpu=auto: on mains power with a discrete card, using discrete");
+        }
         let card = pick(&cards, preference).cloned();
         let mut choice = Choice {
             preference,
@@ -450,6 +471,48 @@ mod gpu {
             Preference::Integrated => cards.iter().find(|card| card.integrated(cards.len())),
             Preference::Discrete => cards.iter().find(|card| !card.integrated(cards.len())),
             Preference::Auto => None,
+        }
+    }
+
+    /// The effective preference after the start-up probe.
+    ///
+    /// `auto` asks for the discrete card only on a machine on mains power that has one, so
+    /// `ZED_DEVICE_ID` sorts it first without touching any other case. On battery, with no
+    /// discrete card, or with no mains reading, `auto` is left to the renderer as before. An
+    /// explicit `integrated` or `discrete` is the user's choice and is returned unchanged.
+    pub fn effective(preference: Preference, cards: &[Card], power: Power) -> Preference {
+        if preference == Preference::Auto
+            && power == Power::Mains
+            && pick(cards, Preference::Discrete).is_some()
+        {
+            Preference::Discrete
+        } else {
+            preference
+        }
+    }
+
+    fn read_trim(path: &Path) -> Option<String> {
+        fs::read_to_string(path).ok().map(|text| text.trim().to_owned())
+    }
+
+    /// The mains reading from `/sys/class/power_supply`, by each `Mains` supply's `online`
+    /// file. `Unknown` without a mains supply.
+    pub fn power_source(root: &Path) -> Power {
+        let Ok(entries) = fs::read_dir(root) else {
+            return Power::Unknown;
+        };
+        let mains: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|dir| read_trim(&dir.join("type")).as_deref() == Some("Mains"))
+            .collect();
+        if mains.is_empty() {
+            return Power::Unknown;
+        }
+        if mains.iter().any(|dir| read_trim(&dir.join("online")).as_deref() == Some("1")) {
+            Power::Mains
+        } else {
+            Power::Battery
         }
     }
 
@@ -681,6 +744,54 @@ mod gpu {
                     card("0000:01:00.0", NVIDIA, 0x2d98, false),
                 ]
             );
+        }
+
+        #[test]
+        fn auto_asks_for_the_discrete_card_only_on_mains_power_with_one() {
+            let intel = card("0000:00:02.0", INTEL, 0xa7ab, true);
+            let nvidia = card("0000:01:00.0", NVIDIA, 0x2d98, false);
+            let apu = card("0000:05:00.0", AMD, 0x1681, true);
+            let both = [intel.clone(), nvidia.clone()];
+            assert_eq!(effective(Preference::Auto, &both, Power::Mains), Preference::Discrete);
+            assert_eq!(effective(Preference::Auto, &both, Power::Battery), Preference::Auto);
+            assert_eq!(effective(Preference::Auto, &both, Power::Unknown), Preference::Auto);
+            // No discrete card: two integrated cards, or one card alone, keep `auto`.
+            assert_eq!(
+                effective(Preference::Auto, &[intel.clone(), apu], Power::Mains),
+                Preference::Auto
+            );
+            assert_eq!(effective(Preference::Auto, &both[..1], Power::Mains), Preference::Auto);
+            // An explicit choice is the user's and is never overridden.
+            assert_eq!(
+                effective(Preference::Integrated, &both, Power::Mains),
+                Preference::Integrated
+            );
+            assert_eq!(
+                effective(Preference::Discrete, &both, Power::Battery),
+                Preference::Discrete
+            );
+        }
+
+        #[test]
+        fn reads_the_mains_reading_from_sysfs() {
+            let root = tempfile::tempdir().unwrap();
+            let supply = |name: &str, kind: &str, online: &str| {
+                let dir = root.path().join(name);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("type"), kind).unwrap();
+                fs::write(dir.join("online"), online).unwrap();
+            };
+            supply("AC", "Mains\n", "1\n");
+            supply("ucsi", "USB\n", "0\n");
+            assert_eq!(power_source(root.path()), Power::Mains);
+            fs::write(root.path().join("AC/online"), "0\n").unwrap();
+            assert_eq!(power_source(root.path()), Power::Battery);
+            // No mains supply at all: a battery alone, or an empty folder.
+            let only_battery = tempfile::tempdir().unwrap();
+            fs::create_dir_all(only_battery.path().join("BAT0")).unwrap();
+            fs::write(only_battery.path().join("BAT0/type"), "Battery\n").unwrap();
+            assert_eq!(power_source(only_battery.path()), Power::Unknown);
+            assert_eq!(power_source(&root.path().join("missing")), Power::Unknown);
         }
     }
 }
