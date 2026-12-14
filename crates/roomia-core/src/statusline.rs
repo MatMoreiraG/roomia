@@ -419,6 +419,7 @@ mod tests {
 
     fn job(status: Status, started: i64, finished: Option<i64>) -> JobSummary {
         JobSummary {
+            seated_at: None,
             role: None,
             model: None,
             id: "test".into(),
