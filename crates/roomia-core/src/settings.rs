@@ -91,6 +91,7 @@ pub struct Settings {
     pub call_defaults: BTreeMap<String, CallDefault>,
     pub statusline: StatuslineSettings,
     pub on_finish: OnFinishSettings,
+    pub garden: Garden,
 }
 
 /// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
@@ -308,6 +309,13 @@ pub struct OnFinishSettings {
     pub leave_after: f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Garden {
+    /// Batches `roomia vault garden --apply` may run at once; the room's free chairs apply too.
+    pub max_parallel: usize,
+}
+
 fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -445,6 +453,12 @@ impl Default for OnFinishSettings {
             channel: true,
             leave_after: 2.0,
         }
+    }
+}
+
+impl Default for Garden {
+    fn default() -> Self {
+        Self { max_parallel: 2 }
     }
 }
 
@@ -874,6 +888,14 @@ pub const FIELDS: &[Field] = &[
         applies: Applies::Live,
         help: "Controls whether a Claude Code leader receives completion notices for background jobs; the default is `true`. Turn it off with `false` if those notices are unwanted.",
         advanced: false,
+    },
+    Field {
+        key: "garden.max_parallel",
+        label: "Garden batches at once",
+        kind: number(1, 8, ""),
+        applies: Applies::Live,
+        help: "Sets how many `roomia vault garden --apply` batches may call their gardeners at the same time; the room's free chairs still apply. The default is `2`.",
+        advanced: true,
     },
 ];
 
