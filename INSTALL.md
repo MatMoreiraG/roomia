@@ -241,6 +241,8 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
 
    This makes `./.roomia` (or `./room` if it exists). `--room DIR` overrides the room location everywhere; without it roomia uses `./room` or the nearest `.roomia` above the current folder.
 
+   The folder must already be a git repository, because roomia gives each chair its own git worktree. roomia never runs `git init` for you. On a folder with no repository, `init` stops with an error and creates no room files; run `git init && git add -A && git commit -m "first commit"` there and try again. The app's New room checks the same.
+
 2. Check what roomia sees:
 
    ```sh

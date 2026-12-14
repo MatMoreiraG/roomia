@@ -90,6 +90,14 @@ fn temporary_rooms_are_opt_in_and_pruning_requires_confirmation() -> Result<()> 
     let _state = TestStateHome::set(state.clone());
     let regular = Room::init(root.path().join("regular"))?;
     let scratch = Room::init(root.path().join("scratch"))?;
+    // `init` needs the workspace (here the room folder) to be a repository, and git on PATH.
+    ensure!(
+        Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(scratch.path())
+            .status()?
+            .success()
+    );
     for room in [&regular, &scratch] {
         Jobs::new(room).gemini_handoff(room, "Fixture task")?;
     }
@@ -102,7 +110,7 @@ fn temporary_rooms_are_opt_in_and_pruning_requires_confirmation() -> Result<()> 
             .env_clear()
             .env("HOME", root.path().join("home"))
             .env("XDG_STATE_HOME", &state)
-            .env("PATH", root.path().join("bin"))
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .output()?;
         ensure!(
             output.status.success(),

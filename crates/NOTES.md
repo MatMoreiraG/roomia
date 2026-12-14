@@ -473,6 +473,8 @@ jobs then share the workspace under the locks below, as before. MCP `call_agent 
 directory tracked in Git, submodules or Git LFS) the job uses the shared checkout and lock. The
 reply only warns about this when the room or the call asked for worktrees explicitly.
 
+roomia never runs `git init`. `roomia init` and the app's New room refuse a workspace that is not inside a Git repository (`workspace::require_git_repository`) before writing any room file. Windows port: git for Windows is required too, since every chair works in its own worktree.
+
 Before the room's first job checkout, the call shows a disk estimate once: the tracked files at
 HEAD and the ignored build directories (`target`, `node_modules`, `.venv`, `venv`, `build`,
 `dist`) in the workspace. The CLI prints it before a blocking call starts. MCP runs that call in
@@ -1226,3 +1228,5 @@ land (conflict, failed tests, parked) is marked failed with the merge reason, an
 only after the job has landed. Approved verification commands run in the workspace under an exclusive workspace lock. They use `/bin/sh` under the worker's permissions and have a ten-minute timeout. Success requires agent success and any verification to exit zero. Keep the last 40 combined output lines. Each run writes a dated minutes summary and the same summary to stderr.
 
 Empty queues and local power waits recheck every 60 s. `--once` runs at most one task, exits when no approved tasks are queued and waits if the next task needs local power. `--max-hours` limits new starts. On Linux, SIGINT and SIGTERM let the current task finish and record its outcome before exit. Agent and verification timeouts kill the process group.
+
+A job whose final reply declares the work unfinished (a `Left:` section naming remaining work other than "nothing" or "none", or a line starting with `Blocked:` or `Could not`) is not queued for landing. `vault::session::declared_unfinished` reads the reply, `merge_queue::park_unfinished` records a parked outcome "unfinished: <Left text>" and the job ends blocked with its checkout kept; `roomia merge retry` lands it after review. A reply with no recognizable shape counts as finished.

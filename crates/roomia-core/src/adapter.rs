@@ -815,7 +815,10 @@ pub(crate) fn call(
         jobs.enter_merge(&id).with_context(|| worktree.recovery())?;
         let checked = turn.check.as_mut().and_then(|check| check.passed.take());
         let pending = PendingMerge::new(worktree, head).checked(checked);
-        let outcome = merge_queue::process(room, &jobs, &id, pending);
+        let outcome = match crate::vault::declared_unfinished(&turn.text) {
+            Some(left) => merge_queue::park_unfinished(room, &jobs, &id, &pending, &left),
+            None => merge_queue::process(room, &jobs, &id, pending),
+        };
         let landed = outcome.state.landed();
         turn.worktree_merge_blocked = !landed;
         turn.warning = Some(TurnReport {

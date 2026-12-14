@@ -24,6 +24,17 @@ impl Fixture {
         fs::create_dir_all(dir.path().join("bin"))?;
         fs::create_dir_all(dir.path().join("project"))?;
         fs::create_dir_all(dir.path().join(".config/roomia/profiles"))?;
+        // `init` needs a repository and git on PATH; the fixture PATH holds only what is put
+        // in `bin`.
+        anyhow::ensure!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(dir.path().join("project"))
+                .status()?
+                .success()
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(real_git()?, dir.path().join("bin/git"))?;
         Ok(Self { dir })
     }
 
@@ -96,6 +107,16 @@ impl Fixture {
     fn config(&self) -> PathBuf {
         self.home().join(".config/roomia")
     }
+}
+
+/// The git on the test runner's own PATH.
+#[cfg(unix)]
+fn real_git() -> Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .context("git is not on PATH")
 }
 
 /// The uncommented lines of `[name]` in a TOML text.
