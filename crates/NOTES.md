@@ -621,9 +621,11 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   failed notes are retried once on another `vault` agent. A verdict moves the concept stub to
   `.trash/` (alias-of first adds its name and aliases to the other note). Each call is a line in
   `vault-garden.jsonl` (tokens, filed, rejected with reasons); the day's sum stops the run at
-  `[vault] garden_daily_tokens` (default 300,000; 0 turns gardening off). Left open: calls run
-  one at a time, not in parallel up to the free chairs; nothing starts a batch by itself when 8
-  notes of one folder are queued; refreshes send `git diff checked..HEAD` only when ≤300 lines.
+  `[vault] garden_daily_tokens` (default 300,000; 0 turns gardening off). A refresh sends
+  `git diff checked..HEAD` instead of the source; a diff over 300 lines is sent in chunks of at
+  most 300 lines, one call each, applied in order and committed once (`garden::diff_chunks`,
+  `Vault::garden_refresh`). Left open: calls run one at a time, not in parallel up to the free
+  chairs; nothing starts a batch by itself when 8 notes of one folder are queued.
   `--count N` keeps the first N notes in `garden::order_notes` order (`garden::take_notes`; each
   batch keeps its id, `Batch::only` when partly taken). The order, shared with reviews: group 1
   (anchored source committed after the note's last write or review, or under `[vault]

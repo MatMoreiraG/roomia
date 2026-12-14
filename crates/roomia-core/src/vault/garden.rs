@@ -17,7 +17,8 @@
 //! **Packet** ([`Vault::garden_packet`]). The prompt of a read-only job: the rules and a Guide
 //! excerpt, the reply format, then per note its sections and length bounds, the current note,
 //! `git log -5 --format='%h %s'` of its source and the source itself (an outline for large
-//! files; `git diff checked..HEAD` instead for a refresh when that is at most [`DIFF_LINES`]).
+//! files; `git diff checked..HEAD` instead for a refresh, sent in chunks of at most
+//! [`DIFF_LINES`] lines, one call each and applied in order).
 //!
 //! **Reply** ([`parse_reply`]): `=== note: TITLE ===` blocks with a `summary:` line and `## `
 //! sections, and for concepts `=== verdict: TITLE | not a concept ===` or
@@ -80,7 +81,7 @@ pub const BATCH_NOTES: usize = 8;
 pub const CONCEPT_BATCH_NOTES: usize = 10;
 /// The most lines the outline of a large file takes.
 pub const OUTLINE_LINES: usize = 2_000;
-/// A refresh sends the diff since `checked` instead of the file when it is at most this long.
+/// A refresh sends its diff since `checked` in chunks of at most this many lines each.
 pub const DIFF_LINES: usize = 300;
 /// The most words one section may have.
 pub const SECTION_WORDS: usize = 200;
@@ -801,6 +802,40 @@ pub fn outline_text(file: &FileEntry, source: &str) -> String {
     lines.join("\n")
 }
 
+/// Cuts a refresh `diff` into chunks of at most [`DIFF_LINES`] lines each, ending a chunk at a
+/// hunk or file boundary when one falls within reach. A diff within the cap is one chunk, kept
+/// byte for byte. Empty for an empty diff.
+pub fn diff_chunks(diff: &str) -> Vec<String> {
+    if diff.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = diff.lines().collect();
+    if lines.len() <= DIFF_LINES {
+        return vec![diff.to_owned()];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < lines.len() {
+        let hard_end = (start + DIFF_LINES).min(lines.len());
+        let end = if hard_end == lines.len() {
+            lines.len()
+        } else {
+            // Prefer the last hunk or file boundary in the back half, so a chunk is never cut
+            // down to just the lines before the first hunk.
+            let back_half = start + DIFF_LINES / 2;
+            (back_half + 1..=hard_end)
+                .rev()
+                .find(|&index| {
+                    lines[index].starts_with("@@ ") || lines[index].starts_with("diff --git ")
+                })
+                .unwrap_or(hard_end)
+        };
+        chunks.push(lines[start..end].join("\n"));
+        start = end;
+    }
+    chunks
+}
+
 impl Vault {
     /// Every note in the vault as `(vault path, text)`, templates, Guide and Start left out.
     pub(super) fn note_texts(&self) -> Vec<(String, String)> {
@@ -852,11 +887,62 @@ impl Vault {
 
     /// `git diff checked..HEAD -- path`, when `checked` is a commit and the diff is short.
     fn refresh_diff(&self, checked: &str, path: &str) -> Option<String> {
+        let diff = self.refresh_diff_full(checked, path)?;
+        (diff.lines().count() <= DIFF_LINES).then_some(diff)
+    }
+
+    /// `git diff checked..HEAD -- path` without the [`DIFF_LINES`] cap; `None` when empty.
+    fn refresh_diff_full(&self, checked: &str, path: &str) -> Option<String> {
         let range = format!("{checked}..HEAD");
         let diff = git_text(&output(
             project_git(&self.workspace).args(["diff", &range, "--", path]),
         )?);
-        (!diff.trim().is_empty() && diff.lines().count() <= DIFF_LINES).then_some(diff)
+        (!diff.trim().is_empty()).then_some(diff)
+    }
+
+    /// The diff of a refresh item since it was checked, cut into calls of at most
+    /// [`DIFF_LINES`] lines each ([`diff_chunks`]). Empty when the note is not a refresh of a
+    /// kind the packet sends a diff for (`file`, `setting`, `screen`, `program`), has no
+    /// `checked` commit or has no diff; one chunk keeps the old single-call path.
+    pub fn refresh_chunks(&self, item: &BatchItem) -> Result<Vec<String>> {
+        if !item.refresh
+            || !matches!(item.kind, Kind::File | Kind::Setting | Kind::Screen | Kind::Program)
+        {
+            return Ok(Vec::new());
+        }
+        let Some(source) = item.source.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let text = fs::read_to_string(self.root.join(&item.note))
+            .with_context(|| format!("could not read the note {}", item.note))?;
+        let note = Note::parse(&text);
+        let Some(checked) = note.checked() else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .refresh_diff_full(checked, source)
+            .map(|diff| diff_chunks(&diff))
+            .unwrap_or_default())
+    }
+
+    /// The packet of one call of a chunked refresh: the head, the note as `text` and the given
+    /// diff chunk, numbered `index` of `total` (1-based).
+    fn chunk_packet(
+        &self,
+        item: &BatchItem,
+        inventory: &Inventory,
+        text: &str,
+        chunk: &str,
+        index: usize,
+        total: usize,
+    ) -> Result<String> {
+        let mut out = packet_head();
+        out.push_str(&notes_line(1));
+        out.push('\n');
+        let packet =
+            self.item_packet_with_note(1, item, inventory, text, Some((chunk, index, total)))?;
+        out.push_str(&packet);
+        Ok(out)
     }
 
     /// The prompt of one garden job (see the module docs).
@@ -899,7 +985,20 @@ impl Vault {
     ) -> Result<String> {
         let text = fs::read_to_string(self.root.join(&item.note))
             .with_context(|| format!("could not read the note {}", item.note))?;
-        let note = Note::parse(&text);
+        self.item_packet_with_note(number, item, inventory, &text, None)
+    }
+
+    /// [`Self::item_packet`] against `text` instead of the note on disk, with a refresh diff
+    /// chunk from [`Self::chunk_packet`] instead of the whole diff.
+    fn item_packet_with_note(
+        &self,
+        number: usize,
+        item: &BatchItem,
+        inventory: &Inventory,
+        text: &str,
+        chunk: Option<(&str, usize, usize)>,
+    ) -> Result<String> {
+        let note = Note::parse(text);
         let mut out = format!(
             "### {number}. {}\nA {} note; the reply's title is `{}`.\n",
             item.title,
@@ -959,13 +1058,26 @@ impl Vault {
         if matches!(item.kind, Kind::Module | Kind::Command | Kind::Concept) {
             return Ok(out);
         }
-        let diff = item
-            .refresh
-            .then(|| note.checked())
-            .flatten()
-            .and_then(|checked| self.refresh_diff(checked, source));
+        let diff = match chunk {
+            Some((chunk, _, _)) => Some(chunk.to_owned()),
+            None => item
+                .refresh
+                .then(|| note.checked())
+                .flatten()
+                .and_then(|checked| self.refresh_diff(checked, source)),
+        };
         if let Some(diff) = diff {
-            let _ = writeln!(out, "Changes to `{source}` since the note was checked:");
+            match chunk {
+                Some((_, index, total)) => {
+                    let _ = writeln!(
+                        out,
+                        "Changes to `{source}` since the note was checked (part {index} of {total}):"
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "Changes to `{source}` since the note was checked:");
+                }
+            }
             out.push_str(&fenced("diff", &diff));
             return Ok(out);
         }
@@ -2109,6 +2221,14 @@ pub struct GardenAuthor<'a> {
     pub job: Option<&'a str>,
 }
 
+/// What one call of a chunked refresh returned: the reply and who wrote it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GardenReply {
+    pub text: String,
+    pub account: String,
+    pub job: Option<String>,
+}
+
 /// A note that was not filed, and why.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2380,6 +2500,105 @@ impl Vault {
             .chain(&done.removed)
             .map(String::as_str)
             .collect();
+        if let Err(error) = unqueue(self.room_dir(), &finished) {
+            done.warnings
+                .push(format!("the queue was not updated: {error:#}"));
+        }
+        Ok(done)
+    }
+
+    /// Refreshes the one `batch` item when its diff is larger than [`DIFF_LINES`] (see
+    /// [`Self::refresh_chunks`]): one read-only call per chunk, each within the limit, applied
+    /// to the note in order, then written and committed once. `call` gets the packet of each
+    /// chunk and returns its reply and author. A reply that fails validation leaves the note as
+    /// it was, with the reasons, and is reported in [`Ingested::rejected`].
+    pub fn garden_refresh(
+        &self,
+        batch: &Batch,
+        inventory: &Inventory,
+        call: &mut dyn FnMut(&str) -> Result<GardenReply>,
+    ) -> Result<Ingested> {
+        let item = batch.items.first().context("a refresh batch asks for no note")?;
+        let chunks = self.refresh_chunks(item)?;
+        if chunks.is_empty() {
+            return Ok(Ingested::default());
+        }
+        let _lock = self.lock()?;
+        self.audit_locked(None, None)?;
+        let file = self.root.join(&item.note);
+        let old = fs::read_to_string(&file)
+            .with_context(|| format!("could not read the note {}", item.note))?;
+        let total = chunks.len();
+        let mut text = old;
+        let mut account = String::new();
+        let mut job: Option<String> = None;
+        let date = Local::now().format("%Y-%m-%d").to_string();
+        let mut done = Ingested::default();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let packet = self.chunk_packet(item, inventory, &text, chunk, index + 1, total)?;
+            let reply = call(&packet)?;
+            account = reply.account;
+            job = reply.job;
+            let parsed = parse_reply(&reply.text);
+            let probe = |name: &str| self.in_workspace(name);
+            let (judged, _stray) = judge_reply(batch, &parsed, inventory, &probe, &[]);
+            let outcome = judged
+                .into_iter()
+                .next()
+                .map(|(_, outcome)| outcome)
+                .unwrap_or(Outcome::Reject(vec!["missing from the reply".to_owned()]));
+            let reasons = match outcome {
+                Outcome::File => None,
+                Outcome::Reject(reasons) => Some(reasons),
+                Outcome::Remove | Outcome::Alias(_) => {
+                    Some(vec!["a verdict is only for concept notes".to_owned()])
+                }
+            };
+            if let Some(reasons) = reasons {
+                let rejected = rejected_text(&text, &reasons, &date, &account);
+                atomic_write(&file, rejected.as_bytes())?;
+                self.commit_paths_kind(
+                    &account,
+                    &format!("Garden {}", batch.id),
+                    &[item.note.as_str()],
+                    Some("garden"),
+                )?;
+                done.rejected.push(Rejection {
+                    note: item.note.clone(),
+                    reasons,
+                });
+                return Ok(done);
+            }
+            let reply_note = parsed
+                .notes
+                .iter()
+                .find(|note| batch.item(&note.title).is_some_and(|i| i.note == item.note))
+                .expect("a filed note has its reply");
+            let head = if index + 1 == total {
+                self.project_head()
+            } else {
+                None
+            };
+            text = super::coverage::redact_secrets(&written_text(
+                &text,
+                item.kind,
+                reply_note,
+                &account,
+                head.as_deref(),
+            ));
+        }
+        atomic_write(&file, text.as_bytes())?;
+        let mut message = format!("Garden {}", batch.id);
+        if let Some(job) = job.as_deref() {
+            let _ = write!(message, " (job {job})");
+        }
+        self.commit_paths_kind(&account, &message, &[item.note.as_str()], Some("garden"))?;
+        let linked = vec![item.note.clone()];
+        done.filed.push(item.note.clone());
+        if let Err(error) = self.link_locked(Some(&linked), true) {
+            done.warnings.push(format!("linking failed: {error:#}"));
+        }
+        let finished: BTreeSet<&str> = done.filed.iter().map(String::as_str).collect();
         if let Err(error) = unqueue(self.room_dir(), &finished) {
             done.warnings
                 .push(format!("the queue was not updated: {error:#}"));
