@@ -1386,37 +1386,38 @@ impl SettingsWindow {
                 }));
         let mut control = div().relative().child(trigger);
         if open {
-            let menu =
-                self.menu_card(SharedString::from(format!("{id}-menu")))
-                    .children(options.into_iter().enumerate().map(
-                        |(index, (label, edit, free))| {
-                            let chosen = label == shown;
-                            div()
-                                .id(ElementId::NamedInteger(id.clone(), index as u64))
-                                .px(px(s.pad))
-                                .py(px(s.tiny))
-                                .flex()
-                                .gap(px(s.pad_small))
-                                .items_baseline()
-                                .text_size(px(s.text_label))
-                                .cursor_pointer()
-                                .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
-                                .hover(|style| style.bg(hsla(c.hover)))
-                                .child(div().child(label))
-                                .when(free, |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(s.text_small))
-                                            .text_color(hsla(c.faint))
-                                            .child("free"),
-                                    )
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_dropdown(cx);
-                                    this.edit_model_rows(edit.clone(), cx);
-                                }))
-                        },
-                    ));
+            let menu = menu_card(&self.theme, SharedString::from(format!("{id}-menu"))).children(
+                options
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, edit, free))| {
+                        let chosen = label == shown;
+                        div()
+                            .id(ElementId::NamedInteger(id.clone(), index as u64))
+                            .px(px(s.pad))
+                            .py(px(s.tiny))
+                            .flex()
+                            .gap(px(s.pad_small))
+                            .items_baseline()
+                            .text_size(px(s.text_label))
+                            .cursor_pointer()
+                            .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .hover(|style| style.bg(hsla(c.hover)))
+                            .child(div().child(label))
+                            .when(free, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.faint))
+                                        .child("free"),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_dropdown(cx);
+                                this.edit_model_rows(edit.clone(), cx);
+                            }))
+                    }),
+            );
             control = control.child(deferred(menu).with_priority(1));
         }
         control.into_any_element()
