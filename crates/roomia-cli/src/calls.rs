@@ -652,32 +652,150 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     // The user may call an account by the name it chose; history and settings use the id.
     let names = roomia_core::names::Names::load();
     let name = instances::id(&settings, &names, name);
-    let policy = RoomPolicy::load(room.path())?;
-    let test_request = policy
-        .check
-        .enabled
-        .then(|| asks_to_run_tests(task))
-        .flatten();
-    let roles = roles::Policy::load(room)?;
-    let jobs = Jobs::new(room);
-    // C11: with `[calls] runner = "detached"` every call takes the one door (`submit`), and every
-    // origin gets the quota check MCP has (`strict`).
-    let detached = policy.runner()? == Runner::Detached;
-    let strict = options.mcp || detached;
-    let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
-    let tier = options.tier.unwrap_or_else(|| infer_tier(task));
-    let count = if options.mcp && tier == Tier::Light {
-        2
+    let cx = CallContext::load(room, settings, name, task, &options)?;
+    let agents = choose_agents(&cx, name, &mut options)?;
+    check_card_reads(&cx, &agents, &options)?;
+    let budgets = Budgets::load(Some(room.path()));
+    // A dry run reads only cached quota: a refresh may run a provider CLI.
+    let quota_mode = if options.dry_run {
+        roomia_core::view::Mode::ReadOnly
     } else {
-        1
+        roomia_core::view::Mode::Refresh
     };
+    let mut dry = options.dry_run.then(DryRun::default);
+    resolve_from_saved(&cx, &mut options, &mut dry)?;
+    let planned = plan_attempts(&cx, &agents, &options, &budgets, quota_mode, &mut dry)?;
+    let (preflight, primary_worktree) = run_preflight(&cx, &agents, &planned, &options, &mut dry)?;
+    let PlannedAttempts {
+        attempts,
+        quota_warnings,
+        background,
+        total,
+        primary_quota: _,
+    } = planned;
+    if let Some(dry) = dry.take_if(|_| attempts.is_empty()) {
+        return Ok(dry.result(&attempts, preflight, None, false, Vec::new()));
+    }
+    let first = attempts.first().context("no agent to call")?;
+    // Jobs record the instance (`claude2`), not the adapter.
+    let first_name = first.instance_name().to_owned();
+    let Notices {
+        background,
+        warnings,
+        displayed_warnings,
+    } = collect_notices(
+        &cx,
+        &agents,
+        &attempts,
+        &options,
+        dry.is_some(),
+        background,
+        total,
+        quota_warnings,
+    );
+    if let Some(mut dry) = dry {
+        // The unread lock the submission would meet (see `leader_lock` below).
+        if (options.mcp || (cx.detached && options.interactive))
+            && let Err(error) = cx.jobs.check_unread_lock(Some(cx.policy.leader.max_unread))
+        {
+            dry.refuse(&error);
+        }
+        let contract = Instance::resolve(room, &cx.settings, &first_name)
+            .ok()
+            .map(|instance| {
+                crate::preflight::contract(
+                    &instance,
+                    &cx.settings,
+                    &cx.roles,
+                    &first.config,
+                    primary_worktree,
+                )
+            });
+        return Ok(dry.result(&attempts, preflight, contract, background, warnings));
+    }
+    start_job(
+        &cx,
+        attempts,
+        &first_name,
+        options,
+        background,
+        warnings,
+        &displayed_warnings,
+    )
+}
+
+/// What `call` loads once; every later step only reads it.
+struct CallContext<'a> {
+    room: &'a Room,
+    task: &'a str,
+    settings: Settings,
+    policy: RoomPolicy,
+    roles: roles::Policy,
+    jobs: Jobs,
+    /// The line of the task that asks to run tests, when the room's check gate is on.
+    test_request: Option<String>,
+    detached: bool,
+    strict: bool,
+    auto: bool,
+    tier: Tier,
+}
+
+impl<'a> CallContext<'a> {
+    fn load(
+        room: &'a Room,
+        settings: Settings,
+        name: &str,
+        task: &'a str,
+        options: &Options,
+    ) -> Result<Self> {
+        let policy = RoomPolicy::load(room.path())?;
+        let test_request = policy
+            .check
+            .enabled
+            .then(|| asks_to_run_tests(task))
+            .flatten();
+        let roles = roles::Policy::load(room)?;
+        let jobs = Jobs::new(room);
+        // C11: with `[calls] runner = "detached"` every call takes the one door (`submit`), and every
+        // origin gets the quota check MCP has (`strict`).
+        let detached = policy.runner()? == Runner::Detached;
+        let strict = options.mcp || detached;
+        let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
+        let tier = options.tier.unwrap_or_else(|| infer_tier(task));
+        Ok(Self {
+            room,
+            task,
+            settings,
+            policy,
+            roles,
+            jobs,
+            test_request,
+            detached,
+            strict,
+            auto,
+            tier,
+        })
+    }
+}
+
+/// The agents to try, the primary first: the continued session's, the routed ones or the named one.
+fn choose_agents(cx: &CallContext, name: &str, options: &mut Options) -> Result<Vec<Instance>> {
+    let CallContext {
+        room,
+        task,
+        ref settings,
+        ref jobs,
+        auto,
+        tier,
+        ..
+    } = *cx;
     let agents = if let Some(Continue::Job(id)) = &mut options.continuation {
         let job = jobs.session_job_with_costs(
             id,
             (name != "auto").then_some(name),
             &room.cost_history()?,
         )?;
-        let instance = Instance::resolve(room, &settings, &job.agent)?;
+        let instance = Instance::resolve(room, settings, &job.agent)?;
         let mut identity = Config::default();
         instance.configure(&mut identity);
         ensure!(
@@ -695,21 +813,32 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 .tier
                 .or_else(|| options.kind.is_none().then_some(tier)),
             options.kind.as_deref(),
-            &settings,
+            settings,
         )?;
         decision
             .ranked
             .into_iter()
-            .map(|candidate| Instance::resolve(room, &settings, &candidate.agent))
+            .map(|candidate| Instance::resolve(room, settings, &candidate.agent))
             .collect::<Result<Vec<_>>>()?
     } else {
-        vec![Instance::resolve(room, &settings, name)?]
+        vec![Instance::resolve(room, settings, name)?]
     };
     anyhow::ensure!(
         !agents.is_empty(),
         "{}",
         roomia_core::route::NO_AGENTS_INSTALLED
     );
+    Ok(agents)
+}
+
+/// Refuse a leader's call to an agent whose card it did not read lately.
+fn check_card_reads(cx: &CallContext, agents: &[Instance], options: &Options) -> Result<()> {
+    let CallContext {
+        room,
+        ref policy,
+        auto,
+        ..
+    } = *cx;
     if let Some(session) = options
         .leader_session
         .as_deref()
@@ -726,18 +855,16 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             )?;
         }
     }
-    // An explicit call is checked the same way from the CLI and from MCP.
-    let checked = !auto;
-    let measured = |instance: &Instance| matches!(instance.adapter(), Agent::Claude | Agent::Codex);
-    let read_ahead = |instance: &Instance| reads_quota_ahead(instance.adapter());
-    let budgets = Budgets::load(Some(room.path()));
-    // A dry run reads only cached quota: a refresh may run a provider CLI.
-    let quota_mode = if options.dry_run {
-        roomia_core::view::Mode::ReadOnly
-    } else {
-        roomia_core::view::Mode::Refresh
-    };
-    let mut dry = options.dry_run.then(DryRun::default);
+    Ok(())
+}
+
+/// Turn the `from_saved` selector into the ID of the job whose saved work the checkout starts from.
+fn resolve_from_saved(
+    cx: &CallContext,
+    options: &mut Options,
+    dry: &mut Option<DryRun>,
+) -> Result<()> {
+    let CallContext { room, ref jobs, .. } = *cx;
     // `from_saved` (C13) is refused here, before any approval card, job or spend, when the job
     // has no saved work or its branch is gone. There is no fallback to a clean checkout.
     if let Some(selector) = options.from_saved.clone() {
@@ -756,15 +883,50 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             (Err(error), None) => return Err(error),
         }
     }
+    Ok(())
+}
+
+/// The attempts of a call and what building them found out.
+struct PlannedAttempts {
+    attempts: Vec<Attempt>,
+    quota_warnings: Vec<String>,
+    background: bool,
+    total: Duration,
+    primary_quota: Option<Quota>,
+}
+
+/// Build one attempt per agent that may take the call. The primary's refusals are the call's;
+/// a fallback that does not qualify is left out.
+fn plan_attempts(
+    cx: &CallContext,
+    agents: &[Instance],
+    options: &Options,
+    budgets: &Budgets,
+    quota_mode: roomia_core::view::Mode,
+    dry: &mut Option<DryRun>,
+) -> Result<PlannedAttempts> {
+    let CallContext {
+        room,
+        task,
+        ref settings,
+        ref policy,
+        ref jobs,
+        auto,
+        tier,
+        ..
+    } = *cx;
+    // An explicit call is checked the same way from the CLI and from MCP.
+    let checked = !auto;
+    let count = if options.mcp && tier == Tier::Light {
+        2
+    } else {
+        1
+    };
+    let measured = |instance: &Instance| matches!(instance.adapter(), Agent::Claude | Agent::Codex);
+    let read_ahead = |instance: &Instance| reads_quota_ahead(instance.adapter());
     let requested_model = options.model.as_deref();
     let primary_quota = (checked || read_ahead(&agents[0])).then(|| {
-        agents[0].quota_for_call(
-            room.path(),
-            &settings,
-            &budgets,
-            quota_mode,
-            requested_model,
-        )
+        agents[0].quota_for_call(room.path(), settings, budgets, quota_mode, requested_model)
     });
     let quota_history = agents
         .iter()
@@ -784,9 +946,9 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         let (mut config, mode) = config(
             instance.name(),
             instance.account_name(),
-            &options,
-            &settings,
-            &policy,
+            options,
+            settings,
+            policy,
             &call_defaults,
         );
         instance.configure(&mut config);
@@ -802,7 +964,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             instance.adapter().name(),
             options.effort.as_deref(),
         );
-        let preset_effort = apply_preset(&mut config, instance, &settings, &options);
+        let preset_effort = apply_preset(&mut config, instance, settings, options);
         // Only `model_reason` satisfies the per-account `call_defaults` check; `reason` does not.
         let call_default_diff = match roomia_core::call_policy::check_call_default(
             instance.account_name(),
@@ -829,104 +991,13 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 None
             }
         };
-        let mut prepare = || -> Result<_> {
-            refuse_model_above_plan(instance, config.model.as_deref())?;
-            let choices = Choices::load(instance, &settings);
-            let model_warning = choices.model_warning(
-                instance.name(),
-                config.model.as_deref(),
-                options.allow_unknown_model,
-            )?;
-            let grant = settings.authorize_role(
-                &roles,
-                instance.name(),
-                instance.adapter().name(),
-                options.role.as_deref(),
-            )?;
-            refuse_locked_role(instance.adapter().name(), &grant)?;
-            // A fallback must already qualify for the requested role. Ask only for the primary.
-            ensure!(
-                index == 0 || grant.above.is_none(),
-                "{}: role {} is above its highest role",
-                instance.name(),
-                grant.role
-            );
-            let role = grant.role.name();
-            let cap = roles.of(grant.role);
-            if let Some(requested) = options
-                .effort
-                .as_deref()
-                .or_else(|| config.effort.map(Effort::name))
-            {
-                config.effort = Some(choices.effort(
-                    instance.name(),
-                    config.model.as_deref(),
-                    role,
-                    cap.max_effort,
-                    requested,
-                )?);
-            }
-            config.apply_role(instance.adapter().name(), role, cap)?;
-            Ok((model_warning, grant))
+        let Some((model_warning, grant)) =
+            authorize_attempt(cx, instance, index, &mut config, options, dry)?
+        else {
+            continue;
         };
-        let (model_warning, grant) = match prepare() {
-            Ok((model_warning, grant)) => (model_warning, Some(grant)),
-            Err(error) if index == 0 => {
-                let note = options
-                    .role
-                    .as_deref()
-                    .map(roles::current_name)
-                    .and_then(|role| {
-                        review_role_note(
-                            &settings,
-                            &roles,
-                            instance.name(),
-                            role,
-                            task,
-                            options.kind.as_deref(),
-                        )
-                    });
-                let error = match note {
-                    Some(note) => error.context(note),
-                    None => error,
-                };
-                // A dry run goes on to the quota check, to report every refusal at once.
-                let Some(dry) = dry.as_mut() else {
-                    return Err(error);
-                };
-                dry.refuse(&error);
-                (None, None)
-            }
-            Err(_) => continue,
-        };
-        if let Some(line) = &test_request
-            && grant
-                .as_ref()
-                .is_some_and(|grant| matches!(grant.role, Role::Operator | Role::Contributor))
-        {
-            // A routed fallback must also be allowed to take this prompt in its own role.
-            if index != 0 {
-                continue;
-            }
-            let error = anyhow::anyhow!(
-                "The merge queue check gate runs this room's tests when the job finishes and \
-                 sends failures back to the agent. Remove the request to run tests or clippy \
-                 from the task. Ask for cargo fmt only. Test counts come from the merge record \
-                 in job_result.\nThe offending line is \"{line}\""
-            );
-            match dry.as_mut() {
-                Some(dry) => dry.refuse(&error),
-                None => return Err(error),
-            }
-        }
         let fallback_quota = (index != 0 && read_ahead(instance)).then(|| {
-            instance.quota_for_call(
-                room.path(),
-                &settings,
-                &budgets,
-                quota_mode,
-                requested_model,
-            )
+            instance.quota_for_call(room.path(), settings, budgets, quota_mode, requested_model)
         });
         let quota = if index == 0 {
             primary_quota.as_ref()
@@ -946,54 +1017,19 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 });
             // Auto can fall back if an attempt is refused. The adapter rechecks at dispatch.
             if index == 0 && checked {
-                let preflight = || -> Result<()> {
-                    quota
-                        .check_caps(forecast.for_dispatch(config.override_quota_prediction), now)?;
-                    quota.check_limited()?;
-                    if strict {
-                        check_quota(&quota)?;
-                    }
-                    Ok(())
-                };
-                let preflight = providers::agy::quota_refusal(preflight(), instance.adapter());
-                if let Some(warning) = quota.limits.warning() {
-                    eprintln!("Warning: {warning}");
-                }
-                match (preflight, dry.as_mut()) {
-                    (Err(error), Some(dry)) => dry.refuse(&error),
-                    (preflight, _) => preflight?,
-                }
+                check_primary_quota(cx, instance, &quota, forecast, &config, now, dry)?;
             }
             if index == 0 {
                 let forecast = forecast.for_dispatch(config.override_quota_prediction);
                 config.quota_approved = match dry.as_mut() {
                     Some(dry) => {
-                        dry_ask(dry, instance, &quota, forecast, now, &options);
+                        dry_ask(dry, instance, &quota, forecast, now, options);
                         false
                     }
-                    None => approve_at_ask(room, instance, &quota, forecast, now, task, &options)?,
+                    None => approve_at_ask(room, instance, &quota, forecast, now, task, options)?,
                 };
             }
-            quota_warnings.extend(
-                quota
-                    .call_warnings(options.estimate, forecast.five_hour, now)
-                    .into_iter()
-                    .map(|warning| {
-                        if index == 0 {
-                            warning
-                        } else {
-                            format!("If used as a fallback, {warning}")
-                        }
-                    }),
-            );
-            if let Some(warning) = quota.weekly_call_warning(forecast.weekly, now) {
-                let warning = if index == 0 {
-                    warning
-                } else {
-                    format!("If used as a fallback, {warning}")
-                };
-                quota_warnings.push(warning);
-            }
+            add_quota_warnings(&mut quota_warnings, index, &quota, forecast, now, options);
         }
         // Only a dry run reaches here without a grant: the primary's role check failed.
         let Some(grant) = grant else {
@@ -1007,7 +1043,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 grant.role,
                 ceiling,
                 task,
-                &options,
+                options,
                 dry.as_mut(),
             )?;
             config.role_approved = true;
@@ -1016,7 +1052,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             && let Some(diff) = &call_default_diff
             && let Some(reason) = model_reason.as_deref()
         {
-            approve_call_default(room, instance, diff, reason, task, &options, dry.as_mut())?;
+            approve_call_default(room, instance, diff, reason, task, options, dry.as_mut())?;
         }
         if let Some(warning) = budgets.warning(instance.account_name())
             && !quota_warnings.iter().any(|existing| existing == warning)
@@ -1039,13 +1075,214 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             model_warning,
         });
     }
-    // Preflight (comms C12): the explicit agent's commands and login, its quota reading and,
-    // for a call in its own checkout, the room checkout. An explicit call whose agent is
-    // missing or logged out is refused here, before a job record exists; auto routing already
-    // picks among installed agents.
+    Ok(PlannedAttempts {
+        attempts,
+        quota_warnings,
+        background,
+        total,
+        primary_quota,
+    })
+}
+
+/// Check model and role for one attempt and put effort and role limits on `config`. `None` leaves
+/// a fallback out. The grant is missing only in a dry run whose primary was refused.
+fn authorize_attempt(
+    cx: &CallContext,
+    instance: &Instance,
+    index: usize,
+    config: &mut Config,
+    options: &Options,
+    dry: &mut Option<DryRun>,
+) -> Result<Option<(Option<String>, Option<roles::Grant>)>> {
+    let CallContext {
+        task,
+        ref settings,
+        ref roles,
+        ref test_request,
+        ..
+    } = *cx;
+    let mut prepare = || -> Result<_> {
+        refuse_model_above_plan(instance, config.model.as_deref())?;
+        let choices = Choices::load(instance, settings);
+        let model_warning = choices.model_warning(
+            instance.name(),
+            config.model.as_deref(),
+            options.allow_unknown_model,
+        )?;
+        let grant = settings.authorize_role(
+            roles,
+            instance.name(),
+            instance.adapter().name(),
+            options.role.as_deref(),
+        )?;
+        refuse_locked_role(instance.adapter().name(), &grant)?;
+        // A fallback must already qualify for the requested role. Ask only for the primary.
+        ensure!(
+            index == 0 || grant.above.is_none(),
+            "{}: role {} is above its highest role",
+            instance.name(),
+            grant.role
+        );
+        let role = grant.role.name();
+        let cap = roles.of(grant.role);
+        if let Some(requested) = options
+            .effort
+            .as_deref()
+            .or_else(|| config.effort.map(Effort::name))
+        {
+            config.effort = Some(choices.effort(
+                instance.name(),
+                config.model.as_deref(),
+                role,
+                cap.max_effort,
+                requested,
+            )?);
+        }
+        config.apply_role(instance.adapter().name(), role, cap)?;
+        Ok((model_warning, grant))
+    };
+    let (model_warning, grant) = match prepare() {
+        Ok((model_warning, grant)) => (model_warning, Some(grant)),
+        Err(error) if index == 0 => {
+            let note = options
+                .role
+                .as_deref()
+                .map(roles::current_name)
+                .and_then(|role| {
+                    review_role_note(
+                        settings,
+                        roles,
+                        instance.name(),
+                        role,
+                        task,
+                        options.kind.as_deref(),
+                    )
+                });
+            let error = match note {
+                Some(note) => error.context(note),
+                None => error,
+            };
+            // A dry run goes on to the quota check, to report every refusal at once.
+            let Some(dry) = dry.as_mut() else {
+                return Err(error);
+            };
+            dry.refuse(&error);
+            (None, None)
+        }
+        Err(_) => return Ok(None),
+    };
+    if let Some(line) = test_request
+        && grant
+            .as_ref()
+            .is_some_and(|grant| matches!(grant.role, Role::Operator | Role::Contributor))
+    {
+        // A routed fallback must also be allowed to take this prompt in its own role.
+        if index != 0 {
+            return Ok(None);
+        }
+        let error = anyhow::anyhow!(
+            "The merge queue check gate runs this room's tests when the job finishes and \
+                 sends failures back to the agent. Remove the request to run tests or clippy \
+                 from the task. Ask for cargo fmt only. Test counts come from the merge record \
+                 in job_result.\nThe offending line is \"{line}\""
+        );
+        match dry.as_mut() {
+            Some(dry) => dry.refuse(&error),
+            None => return Err(error),
+        }
+    }
+    Ok(Some((model_warning, grant)))
+}
+
+/// Refuse an explicit call whose primary agent is at a cap or limit.
+fn check_primary_quota(
+    cx: &CallContext,
+    instance: &Instance,
+    quota: &Quota,
+    forecast: QuotaForecast,
+    config: &Config,
+    now: DateTime<Utc>,
+    dry: &mut Option<DryRun>,
+) -> Result<()> {
+    let strict = cx.strict;
+    let preflight = || -> Result<()> {
+        quota.check_caps(forecast.for_dispatch(config.override_quota_prediction), now)?;
+        quota.check_limited()?;
+        if strict {
+            check_quota(quota)?;
+        }
+        Ok(())
+    };
+    let preflight = providers::agy::quota_refusal(preflight(), instance.adapter());
+    if let Some(warning) = quota.limits.warning() {
+        eprintln!("Warning: {warning}");
+    }
+    match (preflight, dry.as_mut()) {
+        (Err(error), Some(dry)) => dry.refuse(&error),
+        (preflight, _) => preflight?,
+    }
+    Ok(())
+}
+
+/// Add what this attempt's quota reading says; a fallback's warning names itself as one.
+fn add_quota_warnings(
+    quota_warnings: &mut Vec<String>,
+    index: usize,
+    quota: &Quota,
+    forecast: QuotaForecast,
+    now: DateTime<Utc>,
+    options: &Options,
+) {
+    quota_warnings.extend(
+        quota
+            .call_warnings(options.estimate, forecast.five_hour, now)
+            .into_iter()
+            .map(|warning| {
+                if index == 0 {
+                    warning
+                } else {
+                    format!("If used as a fallback, {warning}")
+                }
+            }),
+    );
+    if let Some(warning) = quota.weekly_call_warning(forecast.weekly, now) {
+        let warning = if index == 0 {
+            warning
+        } else {
+            format!("If used as a fallback, {warning}")
+        };
+        quota_warnings.push(warning);
+    }
+}
+
+/// Preflight (comms C12): the explicit agent's commands and login, its quota reading and,
+/// for a call in its own checkout, the room checkout. An explicit call whose agent is
+/// missing or logged out is refused here, before a job record exists; auto routing already
+/// picks among installed agents. Also returns whether the primary attempt uses a checkout.
+fn run_preflight(
+    cx: &CallContext,
+    agents: &[Instance],
+    planned: &PlannedAttempts,
+    options: &Options,
+    dry: &mut Option<DryRun>,
+) -> Result<(Vec<crate::preflight::Check>, bool)> {
+    let CallContext {
+        room,
+        task,
+        ref policy,
+        ref roles,
+        auto,
+        ..
+    } = *cx;
+    let checked = !auto;
+    let PlannedAttempts {
+        attempts,
+        primary_quota,
+        ..
+    } = planned;
     let primary_worktree = attempts
         .first()
-        .is_some_and(|attempt| uses_worktree(&roles, &policy, &attempt.config));
+        .is_some_and(|attempt| uses_worktree(roles, policy, &attempt.config));
     // The reading of the model the call will use, like the check above.
     let preflight_quota = primary_quota.as_ref().map(|quota| {
         let mut quota = quota.for_model(
@@ -1075,7 +1312,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             crate::preflight::contract_check(
                 first.agent,
                 first.config.role.as_deref(),
-                &roles,
+                roles,
                 task,
             ),
         );
@@ -1108,16 +1345,41 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             None => return Err(error),
         }
     }
-    if let Some(dry) = dry.take_if(|_| attempts.is_empty()) {
-        return Ok(dry.result(&attempts, preflight, None, false, Vec::new()));
-    }
-    let first = attempts.first().context("no agent to call")?;
-    // Jobs record the instance (`claude2`), not the adapter.
-    let first_name = first.instance_name().to_owned();
+    Ok((preflight, primary_worktree))
+}
+
+/// The warnings a started or dry-run call reports.
+struct Notices {
+    background: bool,
+    warnings: Vec<String>,
+    /// Those already printed, so they are not repeated at the end of the call.
+    displayed_warnings: Vec<String>,
+}
+
+/// Gather the call's warnings and decide whether it starts in the background.
+#[allow(clippy::too_many_arguments)]
+fn collect_notices(
+    cx: &CallContext,
+    agents: &[Instance],
+    attempts: &[Attempt],
+    options: &Options,
+    dry_run: bool,
+    mut background: bool,
+    total: Duration,
+    mut quota_warnings: Vec<String>,
+) -> Notices {
+    let CallContext {
+        room,
+        task,
+        ref settings,
+        ref policy,
+        ref roles,
+        ..
+    } = *cx;
     // The room's first job checkout gets a disk estimate, shown before the job starts.
     let mut checkout_notice = attempts
         .iter()
-        .any(|attempt| uses_worktree(&roles, &policy, &attempt.config))
+        .any(|attempt| uses_worktree(roles, policy, &attempt.config))
         .then(|| workspace::first_checkout_notice(room).ok().flatten())
         .flatten();
     let mut displayed_warnings = Vec::new();
@@ -1126,7 +1388,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         // A blocking call would only show the quota warning once the work is done; start it in
         // the background so the leader reads the warning first and can cancel the job.
         background |= !quota_warnings.is_empty() || checkout_notice.is_some();
-    } else if !background && dry.is_none() {
+    } else if !background && !dry_run {
         // The CLI prints the warning before a blocking call starts, not after it ends.
         for warning in quota_warnings.drain(..) {
             displayed_warnings.push(warning.clone());
@@ -1143,7 +1405,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         .chain(
             attempts
                 .iter()
-                .filter_map(|attempt| attempt.estimate_warning(&roles)),
+                .filter_map(|attempt| attempt.estimate_warning(roles)),
         )
         .chain(
             attempts
@@ -1175,8 +1437,8 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         )
         .chain(attempts.first().and_then(|attempt| {
             review_role_note(
-                &settings,
-                &roles,
+                settings,
+                roles,
                 agents[0].name(),
                 attempt.config.role.as_deref()?,
                 task,
@@ -1189,26 +1451,35 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 .and_then(|attempt| output_path_note(room, attempt, task)),
         )
         .collect::<Vec<_>>();
-    if let Some(mut dry) = dry {
-        // The unread lock the submission would meet (see `leader_lock` below).
-        if (options.mcp || (detached && options.interactive))
-            && let Err(error) = jobs.check_unread_lock(Some(policy.leader.max_unread))
-        {
-            dry.refuse(&error);
-        }
-        let contract = Instance::resolve(room, &settings, &first_name)
-            .ok()
-            .map(|instance| {
-                crate::preflight::contract(
-                    &instance,
-                    &settings,
-                    &roles,
-                    &first.config,
-                    primary_worktree,
-                )
-            });
-        return Ok(dry.result(&attempts, preflight, contract, background, warnings));
+    Notices {
+        background,
+        warnings,
+        displayed_warnings,
     }
+}
+
+/// Start the job, in the background or waiting for it, and attach the warnings to the reply.
+fn start_job(
+    cx: &CallContext,
+    attempts: Vec<Attempt>,
+    first_name: &str,
+    options: Options,
+    background: bool,
+    warnings: Vec<String>,
+    displayed_warnings: &[String],
+) -> Result<Value> {
+    let CallContext {
+        room,
+        task,
+        ref policy,
+        ref jobs,
+        detached,
+        strict,
+        auto,
+        ..
+    } = *cx;
+    let first = attempts.first().context("no agent to call")?;
+    let model_reason = options.model_reason.as_deref().and_then(clean_model_reason);
     let warning = warnings
         .iter()
         .filter(|warning| !displayed_warnings.contains(warning))
@@ -1238,7 +1509,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         // and stays unread until the wait delivers it.
         submit(
             room,
-            &jobs,
+            jobs,
             &attempts,
             task,
             options.mcp,
@@ -1250,7 +1521,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             if background {
                 Ok(started)
             } else {
-                wait_submitted(&jobs, &started, &shown)
+                wait_submitted(jobs, &started, &shown)
             }
         })
     } else {
@@ -1266,7 +1537,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let mut result = result;
     if background
         && let Ok(value) = result.as_mut()
-        && let Some(note) = busy_agent_note(room, &jobs, &first_name, value)
+        && let Some(note) = busy_agent_note(room, jobs, first_name, value)
     {
         append_warning(value, note);
     }
