@@ -3247,7 +3247,10 @@ mod tests {
             .find(|row| row.key == GPU_KEY)
             .expect("the Graphics card row");
         assert_eq!(gpu.label, "Graphics card");
-        assert_eq!(gpu.kind, RowKind::Choice(&["auto", "integrated", "discrete"]));
+        assert_eq!(
+            gpu.kind,
+            RowKind::Choice(&["auto", "integrated", "discrete"])
+        );
         // The help says it applies after restart.
         assert!(gpu.restart);
         // It sits right after the hardware level, before the `[custom]` knobs.
