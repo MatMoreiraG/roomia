@@ -1189,6 +1189,7 @@ mod tests {
                     started,
                     finished: started,
                     report: true,
+                    not_landed: false,
                 })
                 .expect("record job");
         }

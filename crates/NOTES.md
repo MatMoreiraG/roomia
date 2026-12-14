@@ -667,7 +667,10 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   path, likely secrets, and titles naming a note the gardener does not write are rejected. The
   outcome is `.drafts/<id>/outbox.json` and the drafts outbox is removed, so a note is filed
   once. Cleanup drops the empty outbox before its `status --ignored` check; one still holding
-  notes keeps the worktree. Left open: a job that never lands keeps its drafts.
+  notes keeps the worktree. A job that never lands (failed, cancelled, timed out or abandoned)
+  still files its filled draft, tagged `not-landed` with a `Not landed:` summary prefix, and the
+  job result names the note; an untouched draft is dropped as before, and outbox notes stay in
+  `.drafts/`.
 `roomia vault init` also installs the room-memory block (`vault/install.rs`) in `CLAUDE.md` and
 `AGENTS.md` (and an existing `GEMINI.md`), replacing it by its markers; `--no-instructions` skips it.
 - **Notes** (`vault/note.rs`): markdown with an optional `---` block of flat `key: value` lines
@@ -694,7 +697,8 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   in `log/jobs/YYYY-MM/<id>.md` and adds one line to the local day's log. A merge retry updates
   the same entry. Landing files a filled draft and links it from the job note in one commit
   authored by the job's account. The shared checkout files drafts at job end. A retained checkout
-  waits for landing or dismissal, which files with the starting commit. The draft and its hint
+  waits for landing or dismissal, which files with the starting commit; a job that ends without
+  landing files its filled draft marked `not-landed` instead of keeping it. The draft and its hint
   are discarded when no summary or body was written.
 - **`roomia note new TYPE "summary" [--paths PATH ...]`**: the leader files a stamped note
   directly. In a writing job it fills that job's draft. The optional paths accept

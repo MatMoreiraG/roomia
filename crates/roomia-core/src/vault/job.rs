@@ -17,6 +17,9 @@ use super::{
 use crate::{jobs, workspace_diff::Paths};
 
 const DRAFT_HINT: &str = "<!-- Only what the next agent cannot see in the code. Empty is fine. -->";
+/// The `tags` entry and the summary prefix a draft of a job that never landed is filed with.
+const NOT_LANDED_TAG: &str = "not-landed";
+const NOT_LANDED_PREFIX: &str = "Not landed: ";
 
 /// The lines a job's session note gets for queued note changes that no longer applied at landing.
 fn skipped_record(skipped: &[String]) -> String {
@@ -95,6 +98,9 @@ pub(crate) struct JobNote<'a> {
     pub finished: DateTime<FixedOffset>,
     /// False when the call asked for no report (`report: off`).
     pub report: bool,
+    /// The job ended without its changes landing (failed, cancelled, timed out or abandoned):
+    /// its filled draft is still filed, marked `not-landed`.
+    pub not_landed: bool,
 }
 
 impl Vault {
@@ -254,6 +260,11 @@ impl Vault {
     /// (`bulletin/`) and its agent page (`agents/`), in one commit. Nothing is written in the
     /// legacy `log/` folder.
     pub(crate) fn record_job(&self, job: &JobNote<'_>) -> Result<()> {
+        self.record_job_filed(job).map(|_| ())
+    }
+
+    /// [`Vault::record_job`] returning the vault path of the draft it filed, when it filed one.
+    pub(crate) fn record_job_filed(&self, job: &JobNote<'_>) -> Result<Option<String>> {
         let _lock = self.lock()?;
         self.audit_locked(None, None)?;
         let date = job.at.format("%Y-%m-%d").to_string();
@@ -264,10 +275,12 @@ impl Vault {
             &paths.iter().map(String::as_str).collect::<Vec<_>>(),
         )?;
 
-        if job.ingest {
-            self.ingest(job, &date)?;
-        }
-        Ok(())
+        let filed = if job.ingest {
+            self.ingest(job, &date)?
+        } else {
+            None
+        };
+        Ok(filed)
     }
 
     /// Writes the job's session note (`sessions/`), its day page (`bulletin/`) and its agent
@@ -324,7 +337,9 @@ impl Vault {
         Ok(paths)
     }
 
-    fn ingest(&self, job: &JobNote<'_>, date: &str) -> Result<()> {
+    /// Files the draft and queued note changes, routes the learned facts and relinks; returns
+    /// the vault path of the note the draft was filed as, when one was.
+    fn ingest(&self, job: &JobNote<'_>, date: &str) -> Result<Option<String>> {
         // The session note as `write_session` left it: it keeps the link to the note an earlier
         // attempt filed, and gets the link and the skipped changes of this one.
         let session = session::session_path(job.id, date);
@@ -421,7 +436,7 @@ impl Vault {
             },
             true,
         )?;
-        Ok(())
+        Ok(filed)
     }
 
     fn file_draft(&self, job: &JobNote<'_>, date: &str, raw: &str) -> Result<Option<String>> {
@@ -458,6 +473,26 @@ impl Vault {
                 "paths",
                 Value::List(job.changes.iter().map(ChangedPath::anchor).collect()),
             );
+        }
+        if job.not_landed {
+            let summary = front.text("summary").unwrap_or_default();
+            let kept: String = summary
+                .chars()
+                .take(super::SUMMARY_CHARS - NOT_LANDED_PREFIX.len())
+                .collect();
+            front.set(
+                "summary",
+                Value::Text(format!("{NOT_LANDED_PREFIX}{kept}")),
+            );
+            let mut tags: Vec<String> = front
+                .list("tags")
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if !tags.iter().any(|tag| tag == NOT_LANDED_TAG) {
+                tags.push(NOT_LANDED_TAG.to_owned());
+            }
+            front.set("tags", Value::List(tags));
         }
         front.remove("status");
         front.remove("scope");

@@ -2081,6 +2081,13 @@ impl Jobs {
             None
         };
         let merge_commit = landed.and_then(|merge| merge["to"].as_str());
+        // A checkout job that ended without landing keeps its filled draft, filed marked
+        // `not-landed`. A blocked merge still waits for a retry or a dismissal; a landed one
+        // files as usual.
+        let not_landed = job.vault.as_ref().is_some_and(|run| run.checkout)
+            && landed.is_none()
+            && !job.status.pending()
+            && (job.dismissed.is_some() || job.status != Status::Blocked);
         let changes = landed
             .and_then(|merge| Some((merge["from"].as_str()?, merge["to"].as_str()?)))
             .filter(|(base, end)| base != end)
@@ -2140,7 +2147,7 @@ impl Jobs {
             })
         });
         let local = |time: DateTime<Utc>| time.with_timezone(&Local).fixed_offset();
-        vault.record_job(&JobNote {
+        let filed = vault.record_job_filed(&JobNote {
             id: &job.id,
             agent: &job.agent,
             account: job.account.as_deref().unwrap_or(&job.agent),
@@ -2159,7 +2166,10 @@ impl Jobs {
             reply: &reply,
             changes: active_changes,
             checked,
-            ingest: !run.checkout || landed.is_some() || job.dismissed.is_some(),
+            ingest: !run.checkout
+                || landed.is_some()
+                || job.dismissed.is_some()
+                || not_landed,
             task: &job.task,
             error: job.error.as_deref(),
             violation: job.violation.as_deref(),
@@ -2178,7 +2188,15 @@ impl Jobs {
             started: local(job.started),
             finished: local(finished),
             report: !run.report_off,
+            not_landed,
         })?;
+        if not_landed && let Some(note) = filed {
+            let warning = format!("Vault: the draft was filed as not landed: {note}");
+            if !job.warnings.contains(&warning) {
+                job.warnings.push(warning);
+                self.save(job)?;
+            }
+        }
         // Notes a checkout job left in its outbox are filed once its work has landed.
         if run.checkout && landed.is_some() {
             match vault.ingest_outbox(&job.id, job.account.as_deref().unwrap_or(&job.agent)) {
@@ -5997,6 +6015,64 @@ mod tests {
         );
         assert!(rows[2].starts_with("| 2 |") && rows[2].contains("| merged |"));
         assert!(note.contains("> Land it\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_checkout_job_files_its_filled_draft_as_not_landed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let workspace = room.workspace();
+        let vault = Vault::at(room.path(), &workspace);
+        if !vault.exists() {
+            Vault::init(room.path(), &workspace)?;
+        }
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let mut job = Job::running("nl004".into(), "claude", &Config::default(), "Fix it", 1);
+        job.status = Status::Failed;
+        job.finished = Some(Utc::now());
+        job.error = Some("the agent errored".into());
+        job.vault = Some(JobVault {
+            base: None,
+            checkout: true,
+            changes: Vec::new(),
+            checked: None,
+            logged_at: None,
+            shown: Vec::new(),
+            pointer_lines: 0,
+            pointer_tokens: 0,
+            pointer_stale: 0,
+            had_draft: true,
+            report_off: false,
+            metrics_logged: true,
+            retries: 0,
+            landed: false,
+        });
+        jobs.save(&job)?;
+        fs::write(jobs.path(&job.id, "md")?, "Done: tried.\nWent wrong: it failed.\n")?;
+        vault.prepare_draft(&job.id)?;
+        fs::write(
+            vault.root().join(format!(".drafts/{}/note.md", job.id)),
+            "---\ntype: trap\nsummary: Retry logic\npaths: auto\n---\nThe retry.\n",
+        )?;
+
+        jobs.record_vault_completion(&mut job)?;
+
+        let filed = vault.root().join("knowledge/not-landed-retry-logic.md");
+        let note = crate::vault::note::Note::parse(&fs::read_to_string(&filed)?);
+        assert_eq!(note.summary(), Some("Not landed: Retry logic"));
+        assert!(note.list("tags").contains(&"not-landed"));
+        let saved = jobs.read(&job.id)?;
+        assert!(
+            saved
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("knowledge/not-landed-retry-logic.md")),
+            "{:?}",
+            saved.warnings
+        );
+        assert!(!vault.root().join(format!(".drafts/{}/note.md", job.id)).exists());
         Ok(())
     }
 
