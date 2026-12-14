@@ -2099,14 +2099,16 @@ mod tests {
         assert_eq!(back.icons, theme.icons);
         assert_eq!(back.colors.folders, theme.colors.folders);
         assert_eq!(back.motion, theme.motion);
-        let finder = Theme::parse(
-            "[finder]\ntag_size = 12\ntag_fill_alpha = 0\ntitle = \"#112233\"\n",
-        )
-        .unwrap();
+        let finder =
+            Theme::parse("[finder]\ntag_size = 12\ntag_fill_alpha = 0\ntitle = \"#112233\"\n")
+                .unwrap();
         assert_eq!(finder.finder.tag_size, 12.0);
         assert_eq!(finder.finder.title, Color::rgb(0x112233));
         assert_eq!(finder.finder.text, Theme::default().finder.text);
-        assert_eq!(Theme::parse(&finder.to_toml()).unwrap().finder, finder.finder);
+        assert_eq!(
+            Theme::parse(&finder.to_toml()).unwrap().finder,
+            finder.finder
+        );
         for bad in [
             "[finder]\ntag_size = 0\n",
             "[finder]\ntag_pad = -1\n",

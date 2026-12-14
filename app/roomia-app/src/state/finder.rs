@@ -215,7 +215,11 @@ fn is_subsequence(needle: &str, text: &str) -> bool {
 fn within_one_edit(a: &str, b: &str) -> bool {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    let (short, long) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
     if long.len() - short.len() > 1 {
         return false;
     }
@@ -761,7 +765,10 @@ mod tests {
             },
             note("title", "Alpha"),
         ];
-        assert_eq!(paths(&search("alpha", &notes, &recents, 10)), ["title", "text"]);
+        assert_eq!(
+            paths(&search("alpha", &notes, &recents, 10)),
+            ["title", "text"]
+        );
         let notes = [
             Candidate {
                 date: Some("2026-12-30"),
@@ -771,7 +778,10 @@ mod tests {
         ];
         let mut recents = Recents::default();
         recents.touch("opened");
-        assert_eq!(paths(&search("alpha", &notes, &recents, 10)), ["opened", "new"]);
+        assert_eq!(
+            paths(&search("alpha", &notes, &recents, 10)),
+            ["opened", "new"]
+        );
     }
 
     #[test]
