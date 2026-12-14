@@ -1943,6 +1943,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
     let dir = fixture_dir()?;
@@ -6274,6 +6275,7 @@ fi
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn routes_instances_and_requires_opt_in_for_sibling_failover() -> Result<()> {
     let dir = fixture_dir()?;
