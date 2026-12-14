@@ -1149,7 +1149,7 @@ impl SettingsWindow {
             .child(icon(Icon::Lock, s.text_small, c.faint))
             .child(div().child(format!("Locked roles: {}", names.join(", "))))
             .tooltip(wrapped_tip(
-                reason.to_owned(),
+                reason.to_owned().into(),
                 self.theme.clone(),
                 self.fonts.ui.clone(),
                 360.,
