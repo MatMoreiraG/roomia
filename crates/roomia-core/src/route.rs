@@ -426,12 +426,16 @@ impl Settings {
         self.0.get(agent)?.effort
     }
 
-    pub fn call_limits(&self, agent: &str, room: &RoomPolicy) -> (Duration, Duration, Mode) {
+    pub fn call_limits(
+        &self,
+        agent: &str,
+        room: &RoomPolicy,
+    ) -> (Duration, Duration, Option<Mode>) {
         let agent = self.0.get(agent).map(|strength| &strength.calls);
         let timeout = agent
             .and_then(|rules| rules.timeout)
             .unwrap_or(room.timeout);
-        let mode = agent.and_then(|rules| rules.mode).unwrap_or(room.mode);
+        let mode = agent.and_then(|rules| rules.mode).or(room.mode);
         let hard_timeout = agent
             .and_then(|rules| rules.hard_timeout)
             .unwrap_or(room.hard_timeout);
