@@ -1136,16 +1136,23 @@ exit 1
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // The batch quoting the marker failed; every other batch's job finished.
+    // The batch quoting the marker failed; every other batch's job finished. A call that
+    // fails leaves the run without a job id, so a missing id counts as the failure too.
     let runs = garden::runs(&room);
     assert!(runs.len() > 1);
     let mut failed = Vec::new();
     for run in &runs {
-        let id = run.job.as_deref().context("missing garden job ID")?;
-        let record: Value = serde_json::from_slice(
-            &fs::read(room.join("jobs").join(format!("{id}.json")))?,
-        )?;
-        if record["status"] == "failed" {
+        let bad = run.error.is_some()
+            || match run.job.as_deref() {
+                Some(id) => {
+                    let record: Value = serde_json::from_slice(
+                        &fs::read(room.join("jobs").join(format!("{id}.json")))?,
+                    )?;
+                    record["status"] == "failed"
+                }
+                None => true,
+            };
+        if bad {
             failed.push(run.batch.as_str());
         }
     }
