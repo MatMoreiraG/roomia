@@ -16,9 +16,7 @@ use gpui::{
 
 use super::{
     RoomiaApp, globe,
-    graph_scene::{
-        POINT_EDGES, POINT_LIMIT, build_scene, frame_timing, paint_scene, set_label_limit,
-    },
+    graph_scene::{POINT_EDGES, POINT_LIMIT, frame_timing, paint_scene, set_label_limit},
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
@@ -80,7 +78,12 @@ impl RoomiaApp {
             .selected_path()
             .and_then(|path| graph_state.index_of(path));
         let started = Instant::now();
-        let scene = build_scene(graph_state, selected, &theme, &graph_state.budget());
+        // A repaint with nothing changed (the globe's ticker, another part of the window)
+        // keeps the scene and the paths it tessellated; panning, zooming, a hover or moving
+        // nodes build a new one.
+        let (scene, _) =
+            self.graph_scene
+                .scene(graph_state, selected, &theme, &graph_state.budget());
         let built = started.elapsed();
         let viewport = graph_state.viewport.clone();
         let frame_ms = graph_state.frame_ms.clone();

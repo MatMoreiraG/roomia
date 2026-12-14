@@ -432,6 +432,59 @@ pub enum Drag {
     },
 }
 
+/// What a built scene depends on in the graph (see [`GraphState::scene_stamp`]). The shared
+/// parts compare by identity: a new layout, region, filter or Map level is a new value, and the
+/// stamp holds them, so an identity cannot be reused for another one.
+#[derive(Clone, Debug)]
+pub struct SceneStamp {
+    input: Arc<GraphInput>,
+    importance: Arc<Importance>,
+    map_level: Option<Rc<MapLevel>>,
+    sub_level: Option<Rc<MapLevel>>,
+    /// The physics frame the positions come from: its graph and its publish count.
+    frame: (u64, u64),
+    published: bool,
+    bridge: usize,
+    build: u64,
+    filter_rev: u64,
+    region: Option<(u8, Option<u8>)>,
+    hover: Option<usize>,
+    hover_region: Option<u8>,
+    drag: Drag,
+    camera: Camera,
+    lens: Lens,
+    /// When the position index (which picks the nodes to draw) was last rebuilt.
+    space_at: Option<Instant>,
+}
+
+impl PartialEq for SceneStamp {
+    fn eq(&self, other: &Self) -> bool {
+        fn same<T>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        Arc::ptr_eq(&self.input, &other.input)
+            && Arc::ptr_eq(&self.importance, &other.importance)
+            && same(&self.map_level, &other.map_level)
+            && same(&self.sub_level, &other.sub_level)
+            && self.frame == other.frame
+            && self.published == other.published
+            && self.bridge == other.bridge
+            && self.build == other.build
+            && self.filter_rev == other.filter_rev
+            && self.region == other.region
+            && self.hover == other.hover
+            && self.hover_region == other.hover_region
+            && self.drag == other.drag
+            && self.camera == other.camera
+            && self.lens == other.lens
+            && self.space_at == other.space_at
+    }
+}
+
 /// The graph's physics, camera and pointer state.
 #[derive(Debug, Default)]
 pub struct GraphState {
@@ -1911,6 +1964,30 @@ impl GraphState {
     /// Counts applied graphs: a new value means a new layout.
     pub fn build_id(&self) -> u64 {
         self.build
+    }
+
+    /// Everything a scene is built from that can change between two frames, apart from what
+    /// the caller passes (the selection, the theme and the budget). Two equal stamps mean the
+    /// same scene, so the view builds it once and keeps it until the stamp changes.
+    pub fn scene_stamp(&self) -> SceneStamp {
+        SceneStamp {
+            input: self.input.clone(),
+            importance: self.importance.clone(),
+            map_level: self.map_level.clone(),
+            sub_level: self.sub_level().cloned(),
+            frame: (self.frame.generation, self.frame.version),
+            published: self.published(),
+            bridge: self.bridge.len(),
+            build: self.build,
+            filter_rev: self.filter_rev,
+            region: self.region.as_ref().map(|open| (open.id, open.sub)),
+            hover: self.hover,
+            hover_region: self.hover_region,
+            drag: self.drag,
+            camera: self.camera,
+            lens: self.lens,
+            space_at: self.space_at,
+        }
     }
 
     /// The level shown: the Region level while a region is open; else the Map below
