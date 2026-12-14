@@ -36,6 +36,15 @@ clones GPUI at the revision pinned in `app/Cargo.toml`). `build()` runs
 two never share a target dir. There is no `check()`: the merge queue gate and
 CI run the tests.
 
+## The update button
+
+The app's About page has a disabled Update button. `ROOMIA_PACKAGE_MANAGER`
+names the package manager that built the app: the button's tooltip then reads
+"Updates are handled by NAME" instead of "Coming later". `build()` sets it to
+`pacman` for the app build (`app/roomia-app/src/state/updates.rs`). The app only
+reports the name; it downloads nothing and replaces nothing. A build without
+the variable (plain `cargo`, the GPUI development build) keeps "Coming later".
+
 ## Dependencies
 
 Runtime (`depends`):

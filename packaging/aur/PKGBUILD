@@ -93,7 +93,11 @@ build() {
   # app/target/ (there is no .cargo/config.toml setting target-dir).
   CARGO_TARGET_DIR="$srcdir/target-cli" \
     cargo build --release --locked
-  CARGO_TARGET_DIR="$srcdir/target-app" \
+  # Tell the app it was installed by a package manager, so its About page says
+  # updates are handled by pacman instead of "Coming later"
+  # (app/roomia-app/src/state/updates.rs; see NOTES.md, "The update button").
+  ROOMIA_PACKAGE_MANAGER=pacman \
+    CARGO_TARGET_DIR="$srcdir/target-app" \
     cargo build --release --locked --manifest-path app/Cargo.toml
 }
 
