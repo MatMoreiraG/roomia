@@ -352,7 +352,7 @@ What enforces this, and how strongly:
 
 roomia never reads or copies the logins your agents' CLIs manage. Your logins stay wherever each CLI keeps them. To use a saved CLI login, roomia only stores the path to the account's folder.
 
-By default, `[sandbox] home` in `room.toml` is `hide-secrets`. It hides common secret paths and configured account folders, and makes the selected CLI's folder available to the job. See "Safety" for the sandbox settings.
+By default, `[sandbox] home` in `room.toml` is `hide-secrets`. It hides common secret paths and every configured account folder except the one the job uses, so a job sees only its own account's folder. See "Safety" for the sandbox settings.
 
 ## More than one account
 

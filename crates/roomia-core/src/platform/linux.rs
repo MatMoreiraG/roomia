@@ -1574,6 +1574,89 @@ mod tests {
         Ok(())
     }
 
+    /// Issue #135: a job for one account must not see another configured account's folder.
+    /// The test above hand-builds the mask list; this drives the real `adapter::role_command`
+    /// path, so a regression that drops a `config_dir` from the job's mask is caught.
+    #[test]
+    fn job_sandbox_masks_other_accounts_config_folders() -> Result<()> {
+        use crate::{adapter::Config, room::Room, route::Settings};
+
+        let mut probe = Command::new(BWRAP);
+        probe.args([
+            "--unshare-user",
+            "--disable-userns",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ]);
+        if !spawn(probe, Duration::from_secs(5), |_| Ok(()))
+            .is_ok_and(|output| output.status.success())
+        {
+            return Ok(());
+        }
+
+        // The sandbox gives itself a private /tmp, so keep the fixture dirs elsewhere.
+        let fixture = crate::sandbox_fixture_dir()?;
+        let home = fixture.path().join("home");
+        fs::create_dir_all(&home)?;
+        let room = Room::init(fixture.path().join("room"))?;
+        let root = room.path();
+        let selected = fixture.path().join("accounts/selected");
+        let sibling = fixture.path().join("accounts/sibling");
+        fs::create_dir_all(&selected)?;
+        fs::create_dir_all(&sibling)?;
+        let selected = selected.canonicalize()?;
+        let sibling = sibling.canonicalize()?;
+        fs::write(
+            root.join("routing.toml"),
+            format!(
+                "[claude2]\nadapter = 'claude'\nconfig_dir = '{}'\n\
+                 [claude3]\nadapter = 'claude'\nconfig_dir = '{}'\n",
+                selected.display(),
+                sibling.display()
+            ),
+        )?;
+        let settings = Settings::load(root)?;
+        let policy = crate::roles::Policy::load(&room)?;
+        let role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "claude2",
+            "claude",
+            Some("intern"),
+            false,
+        )?;
+        let config = Config {
+            home,
+            config_dir: Some(selected.clone()),
+            ..Config::default()
+        };
+        let command = crate::adapter::role_command(
+            Command::new("/bin/true"),
+            "claude",
+            &config,
+            &room,
+            &role,
+            || Ok(Vec::new()),
+        )?;
+        let args: Vec<_> = command.get_args().collect();
+        let sibling = sibling.to_str().unwrap();
+        let selected = selected.to_str().unwrap();
+        assert!(
+            args.windows(2).any(|args| args == ["--tmpfs", sibling]),
+            "another account's config folder was not masked: {args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|args| args == ["--bind", selected, selected]),
+            "the selected account's config folder was not bound: {args:?}"
+        );
+        assert!(!args.windows(2).any(|args| args == ["--tmpfs", selected]));
+        Ok(())
+    }
+
     #[test]
     fn sandbox_prevents_changes_to_role_mounts() -> Result<()> {
         use crate::{adapter::Config, roles, room::Room, route::Settings};
