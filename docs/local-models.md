@@ -120,5 +120,5 @@ from the room's workspace:
 - `start` and `stop`: start the server before a call when it is not answering, and stop it
   after a call that lost the `ok` gate, unless another job or a busy slot still uses it.
 
-The app reads `tomada=off`, `tampa=closed`, `gpu=NN°C` and the phrases `on battery`,
-`lid closed` and `too hot` in that line; anything else shows as `Not available`.
+The app reads `socket=on|off`, `lid=open|closed`, `server=running|stopped`, `gpu=NN°C` and the phrases `on battery`,
+`lid closed` and `too hot` in that line; anything else shows as `Not available`. The older Portuguese words `tomada`, `tampa` and `servidor` are still accepted until the helper script is migrated.
