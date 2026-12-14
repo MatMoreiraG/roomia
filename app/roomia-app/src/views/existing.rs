@@ -440,6 +440,7 @@ impl RoomiaApp {
         let has_leftovers = matches!(takeover.stage, Stage::LeftOver(_));
         let card = div()
             .w(px(s.sidebar_width * 1.9))
+            .max_h_full()
             .p(px(s.pad + s.small))
             .flex()
             .flex_col()
@@ -480,11 +481,26 @@ impl RoomiaApp {
                     el.child(
                         div()
                             .id("takeover-leftovers")
-                            .max_h(px(s.zone_height))
+                            .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(s.small))
                             .children(leftovers.remaining.iter().map(|process| {
                                 div().child(format!("{} (PID {})", process.name, process.pid))
-                            })),
+                            }))
+                            .when(!leftovers.jobs.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.faint))
+                                        .child("jobs running in this room (left alone):"),
+                                )
+                                .children(leftovers.jobs.iter().map(|process| {
+                                    div().child(format!("{} (PID {})", process.name, process.pid))
+                                }))
+                            }),
                     )
                     .when(!leftovers.replaced.is_empty(), |el| {
                         el.child(
@@ -537,9 +553,17 @@ impl RoomiaApp {
                 .flex()
                 .items_center()
                 .justify_center()
+                .p(px(s.pad))
                 .bg(hsla(c.shadow))
                 .occlude()
-                .child(card)
+                .child(
+                    // The card fits the window; the leftover list inside it scrolls.
+                    div()
+                        .id("takeover-scroll")
+                        .max_h_full()
+                        .overflow_y_scroll()
+                        .child(card),
+                )
                 .into_any_element(),
         )
     }
