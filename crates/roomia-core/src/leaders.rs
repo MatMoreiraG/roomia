@@ -611,10 +611,20 @@ pub fn end(record: &Record, grace: Grace) -> Result<Ended> {
 
 /// Wait for processes still carrying the run id after a leader exits. This only reads processes.
 pub fn wait_for_leftovers(run: &str, wait: Duration) -> Vec<LeftoverProcess> {
+    wait_for_leftovers_filtered(run, wait, |leftovers| !leftovers.is_empty())
+}
+
+/// Wait while `should_wait` finds a leftover that still needs attention, returning all processes
+/// carrying the run id at the end so callers can display processes they chose not to wait for.
+pub fn wait_for_leftovers_filtered(
+    run: &str,
+    wait: Duration,
+    mut should_wait: impl FnMut(&[LeftoverProcess]) -> bool,
+) -> Vec<LeftoverProcess> {
     let mut left = Vec::new();
     wait_until(wait, || {
         left = process::carrying(run);
-        left.is_empty()
+        !should_wait(&left)
     });
     left
 }

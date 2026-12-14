@@ -2361,6 +2361,11 @@ pub fn job_checkout_dirs(room: &Room) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// The state folder containing job and integration worktrees.
+pub fn worktrees_directory() -> Result<PathBuf> {
+    Ok(state::base_path()?.join("worktrees").canonicalize()?)
+}
+
 /// Build output directories at the workspace root that a job checkout does not get. A job
 /// that builds in its checkout fills its own copy from cold.
 const BUILD_DIRS: [&str; 6] = ["target", "node_modules", ".venv", "venv", "build", "dist"];
