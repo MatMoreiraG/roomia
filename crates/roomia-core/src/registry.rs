@@ -1066,6 +1066,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn pruning_previews_and_removes_only_registry_entries_for_missing_paths() -> Result<()> {
         let root = tempfile::tempdir()?;

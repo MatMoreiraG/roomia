@@ -2,11 +2,13 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, FileType},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     time::{Instant, SystemTime},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result, ensure};
 use chrono::{TimeDelta, Utc};
@@ -18,6 +20,7 @@ use roomia_core::{
 };
 use serde_json::{Value, json};
 
+#[cfg(unix)]
 #[test]
 fn snapshots_leave_state_and_processes_untouched() -> Result<()> {
     const FIXTURE: &str = "ROOMIA_READ_ONLY_FIXTURE";
@@ -46,6 +49,7 @@ fn snapshots_leave_state_and_processes_untouched() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn check_read_only(root: &Path) -> Result<()> {
     let now = Utc::now();
     let earlier = now - TimeDelta::hours(1);

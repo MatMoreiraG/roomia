@@ -1176,6 +1176,7 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn folders(entries: &[(&str, &str)]) -> BTreeMap<PathBuf, String> {
@@ -1921,6 +1922,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn cargo_counts_and_failures_excerpt() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1971,6 +1973,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn other_runners_fill_in_counts() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;

@@ -178,6 +178,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_a_symlink_that_could_retarget_a_moved_account() -> Result<()> {
         let root = tempfile::tempdir()?;

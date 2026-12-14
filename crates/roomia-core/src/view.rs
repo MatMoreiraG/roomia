@@ -541,9 +541,11 @@ pub fn local_view(room: &Room) -> Option<LocalView> {
 mod tests {
     use std::{
         fs,
-        os::unix::fs::symlink,
         process::{self, Command},
     };
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     use chrono::TimeDelta;
     use serde_json::{Value, json};
@@ -551,6 +553,7 @@ mod tests {
     use super::*;
     use crate::jobs::Job;
 
+    #[cfg(unix)]
     #[test]
     fn builds_room_views_in_both_modes() -> Result<()> {
         // Give both modes isolated config and caches without changing this test process's environment.

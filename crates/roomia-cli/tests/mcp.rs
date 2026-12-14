@@ -1,10 +1,12 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 #[path = "mcp/job_channel.rs"]
 mod job_channel;
@@ -13,6 +15,7 @@ use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use roomia_core::{TestStateHome, call_approval, room::Room, test_fixture_dir};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use terminal::terminal_output;
 
 fn request(id: u32, method: &str, params: Value) -> Value {
@@ -102,6 +105,7 @@ fn write_fixture_script(path: &Path, script: &str) -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     written?;
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
@@ -235,6 +239,7 @@ fn answer_call_default_request(
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn leader_model_override_needs_model_reason_and_approval_from_call_defaults() -> Result<()> {
     let dir = fixture_dir()?;
@@ -328,6 +333,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn leader_call_limit_counts_unread_successes_and_failures() -> Result<()> {
     let dir = fixture_dir()?;
@@ -962,6 +968,7 @@ fn scripted_conversation() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn delegates_and_refuses_exhausted_quota() -> Result<()> {
     let dir = fixture_dir()?;
@@ -1281,6 +1288,7 @@ fn a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists() -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn continues_jobs_and_reports_per_call_costs() -> Result<()> {
     let dir = fixture_dir()?;
@@ -1463,6 +1471,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn uses_claude_compaction_when_supported_and_records_fallback() -> Result<()> {
     let dir = fixture_dir()?;
@@ -1529,6 +1538,7 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn route_and_call_agent_accept_a_kind_listed_in_routes() -> Result<()> {
     let dir = fixture_dir()?;
@@ -1592,6 +1602,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     let dir = fixture_dir()?;
@@ -1737,6 +1748,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn routes_and_retries_light_calls_with_scripted_agents() -> Result<()> {
     let dir = fixture_dir()?;
@@ -2516,6 +2528,7 @@ fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let dir = fixture_dir()?;
@@ -3290,6 +3303,7 @@ fn handoff_prompt_refuses_malformed_arguments_and_blank_tasks() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn job_status_and_quota_answer_while_a_sync_call_is_running() -> Result<()> {
     let dir = fixture_dir()?;
@@ -3339,6 +3353,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn auto_does_not_retry_edits_replies_or_successful_processes() -> Result<()> {
     let dir = fixture_dir()?;
@@ -3487,6 +3502,7 @@ impl WorktreeFixture {
         }
         fs::write(fixture.room.path().join("routing.toml"), routing)?;
         trust_fixture(&fixture.room, fixture.root.path())?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/usr/bin/git", fixture.root.path().join("git"))?;
         let script = fixture.root.path().join("codex");
         write_fixture_script(
@@ -4439,6 +4455,7 @@ fn a_room_that_turns_worktrees_off_gets_no_estimate_and_shares_the_checkout() ->
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn call_agent_report_argument_chooses_the_report_or_the_old_footer() -> Result<()> {
     let dir = fixture_dir()?;
@@ -5451,6 +5468,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"workspace-fixture"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
+    #[cfg(unix)]
     fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
     Ok(room)
 }
@@ -5633,6 +5651,7 @@ fn failing_reader_does_not_get_a_writers_changes_or_audit_findings() -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> Result<()> {
     let dir = fixture_dir()?;
@@ -5659,6 +5678,7 @@ fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> R
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn local_intern_waits_for_the_lock_and_reports_its_deliverable() -> Result<()> {
     let dir = fixture_dir()?;
@@ -6012,6 +6032,7 @@ fn quota_reads_the_primary_codex_home_not_the_sessions() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
     let dir = fixture_dir()?;
@@ -6140,6 +6161,7 @@ exit 4
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn isolated_login_and_call_preserve_the_default_home() -> Result<()> {
     let dir = fixture_dir()?;
@@ -6196,6 +6218,7 @@ fi
 "#,
     )?;
     for path in [codex, claude] {
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     for (instance, file) in [("codex2", "config.toml"), ("claude2", "settings.json")] {
@@ -6466,6 +6489,7 @@ fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn untrusted_rooms_ignore_widening_and_ask_before_a_higher_role() -> Result<()> {
     let dir = fixture_dir()?;
@@ -6601,6 +6625,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn elicitation_handles_trust_promotion_and_exact_backlog_approval() -> Result<()> {
     let dir = fixture_dir()?;
@@ -6714,6 +6739,7 @@ fn a_disabled_senior_role_is_refused_without_asking() -> Result<()> {
 /// Comms C12: the role hook guards only the job's own repository. An senior job's test that
 /// runs `git init && git commit` in a temporary folder passes; a commit in the room's
 /// repository is still refused.
+#[cfg(unix)]
 #[test]
 fn an_senior_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<()> {
     use std::os::unix::fs::symlink;
@@ -6794,6 +6820,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"output_tok
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn app_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
     use std::os::unix::fs::symlink;
@@ -6917,6 +6944,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn opencode_free_limit_falls_back_and_learns_from_stats() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7062,6 +7090,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn opencode_limit_error_leads_the_failure_and_a_known_limit_refuses_the_next_call() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7143,6 +7172,7 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn opencode_model_rows_skip_a_provider_without_balance() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7244,6 +7274,7 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn agy_quota_uses_supported_probe_and_routing_uses_the_cache() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7283,6 +7314,7 @@ printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn agy_quota_reads_both_windows_from_usage_and_never_runs_the_model_probe() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7317,6 +7349,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn agy_paid_plan_reads_per_family_windows_forces_refresh_and_routes_by_model() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7391,6 +7424,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 
 /// With the Claude weekly window spent and the Gemini windows free, an agy call is checked
 /// against the window of the model it will use: the given model, else the configured default.
+#[cfg(unix)]
 #[test]
 fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7559,6 +7593,7 @@ limits = { five_hour = 75 }
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn named_and_auto_calls_observe_account_caps_even_in_an_untrusted_room() -> Result<()> {
     let temp = fixture_dir()?;
@@ -7591,6 +7626,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
 "#,
     )?;
     for path in [codex, claude] {
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     let output = cli(&room, home)
@@ -7634,6 +7670,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn senior_token_warning_shows_only_on_failure_and_old_role_tables_are_ignored() -> Result<()> {
     let temp = fixture_dir()?;
@@ -7703,6 +7740,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_job_that_fails_by_token_cap_timeout_or_a_429_names_the_files_it_wrote() -> Result<()> {
     let temp = fixture_dir()?;
@@ -8356,6 +8394,7 @@ fn limits_only_lists_rows_as_active_when_they_match_an_account() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn limits_cli_migrates_legacy_keeps_unknown_keys_and_refuses_bad_ask() -> Result<()> {
     let fixture = fixture_dir()?;
@@ -8576,11 +8615,13 @@ printf '%s\n' '{"type":"result","session_id":"fixture","result":"claude reply"}'
 "#,
     )?;
     for path in [codex, claude] {
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_rough_estimate_near_the_cap_warns_before_work_starts() -> Result<()> {
     let temp = fixture_dir()?;
@@ -8683,6 +8724,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn job_result_and_room_lessons_use_the_agents_cost_history() -> Result<()> {
     let temp = fixture_dir()?;
@@ -9012,6 +9054,7 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn unverified_models_are_warned_on_the_job_start_and_saved_result() -> Result<()> {
     let dir = fixture_dir()?;

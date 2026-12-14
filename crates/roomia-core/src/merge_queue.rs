@@ -1951,7 +1951,7 @@ fn git(path: &Path) -> Command {
     cmd
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::Instant;
 

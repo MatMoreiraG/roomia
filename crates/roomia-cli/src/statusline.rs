@@ -394,6 +394,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn room_name_keeps_the_project_for_symlinked_rooms_and_projects_named_room()
     -> anyhow::Result<()> {

@@ -520,6 +520,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn aliases_enroll_but_copies_and_path_reuse_cannot_claim_the_keys() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -546,6 +547,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_bad_or_symlinked_marker_is_never_overwritten() -> Result<()> {
         let root = tempfile::tempdir()?;

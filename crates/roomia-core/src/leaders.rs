@@ -913,7 +913,7 @@ pub fn fork_choice(record: &Record) -> TakeOver {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::{
         os::unix::process::CommandExt,

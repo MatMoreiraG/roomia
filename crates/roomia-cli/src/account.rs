@@ -613,6 +613,7 @@ mod tests {
         crate::with_test_home(&format!("account::tests::{test}"), run);
     }
 
+    #[cfg(unix)]
     #[test]
     fn add_creates_private_dir_and_runs_login_with_isolated_env() {
         with_home(
@@ -668,6 +669,7 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
         assert!(ask(true, false, ""));
     }
 
+    #[cfg(unix)]
     #[test]
     fn token_account_passes_secret_only_in_env() {
         with_home("token_account_passes_secret_only_in_env", |_| {
@@ -693,6 +695,7 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_loose_or_linked_secret_and_clears_inherited_keys() {
         with_home(
