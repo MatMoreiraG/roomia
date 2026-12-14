@@ -29,6 +29,7 @@ use roomia_core::{
 use roomia_term::element::{CellMetrics, terminal_font};
 
 use super::{
+    project_issues::ProjectIssues,
     project_preview::ProjectPreview,
     widgets::{Icon, button, hsla, icon},
 };
@@ -39,6 +40,7 @@ use crate::{
         open_external::{self, ProcessSpawner, Spawner},
         project::{Action, BlameState, Key, OpenFile, ProjectTab},
         project_file::{self, FileData, GoTo, GoToKey, Limits, Loaded},
+        project_issues::ProjectSub,
         project_tree::{self, Change, PathIndex},
     },
     theme::Theme,
@@ -308,6 +310,9 @@ pub(super) struct ProjectView {
     limits: Limits,
     code: Code,
     pub(super) preview: ProjectPreview,
+    /// The sub-tab shown, kept while the app runs.
+    sub: ProjectSub,
+    pub(super) issues: ProjectIssues,
     /// The open text file's lines; `None` for the listing and for files without text.
     data: Option<FileData>,
     /// The real path of the open image.
@@ -342,6 +347,8 @@ impl ProjectView {
             limits: Limits::from_knobs(2, 20_000),
             code: Code::new(&theme, cx),
             preview: ProjectPreview::default(),
+            sub: ProjectSub::default(),
+            issues: ProjectIssues::new(cx),
             theme,
             data: None,
             image: None,
@@ -408,13 +415,25 @@ impl ProjectView {
                 self.start_blame(cx);
             }
         }
-        if !shown {
+        let root = match &self.source {
+            ProjectSource::Workspace(root) => Some(root.as_path()),
+            _ => None,
+        };
+        self.issues
+            .sync(root, shown && self.sub == ProjectSub::Issues, cx);
+        if !shown || self.sub != ProjectSub::Files {
             // Dropping the task stops its timer and prevents an in-flight read from publishing.
             self.watch = None;
-        } else if self.watch.is_none()
+        } else {
+            self.start_watch(cx);
+        }
+    }
+
+    fn start_watch(&mut self, cx: &mut Context<Self>) {
+        if self.watch.is_none()
             && let ProjectSource::Workspace(root) = &self.source
         {
-            self.watch = Some(Self::watch(root.clone(), file_cap, cx));
+            self.watch = Some(Self::watch(root.clone(), self.file_cap, cx));
         }
     }
 
@@ -690,6 +709,13 @@ impl ProjectView {
     }
 
     fn on_key(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.sub == ProjectSub::Issues {
+            if self.issues.key(&event.keystroke) {
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         let stroke = &event.keystroke;
         if let Some(goto) = &mut self.goto {
             match goto.key(&stroke.key, stroke.key_char.as_deref()) {
@@ -846,6 +872,79 @@ impl ProjectView {
             .spawn(program, args)
         });
         self.notice = result.err();
+    }
+
+    fn set_sub(&mut self, sub: ProjectSub, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+        if self.sub == sub {
+            return;
+        }
+        self.sub = sub;
+        let root = match &self.source {
+            ProjectSource::Workspace(root) => Some(root.as_path()),
+            _ => None,
+        };
+        self.issues.sync(root, sub == ProjectSub::Issues, cx);
+        match sub {
+            ProjectSub::Files => self.start_watch(cx),
+            ProjectSub::Issues => self.watch = None,
+        }
+        cx.notify();
+    }
+
+    /// The Files / Issues switch at the left of the header bar.
+    fn sub_switch(&self, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .flex()
+            .flex_none()
+            .h(px(s.button))
+            .rounded(px(theme.radii.button))
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(c.line))
+            .text_size(px(s.text_small))
+            .children(
+                [(ProjectSub::Files, "Files"), (ProjectSub::Issues, "Issues")].map(
+                    |(sub, label)| {
+                        let active = self.sub == sub;
+                        let second = sub == ProjectSub::Issues;
+                        div()
+                            .id(("project-sub-tab", usize::from(second)))
+                            .flex()
+                            .items_center()
+                            .px(px(s.pad_small))
+                            .cursor_pointer()
+                            .text_color(hsla(if active { c.text } else { c.muted }))
+                            .bg(hsla(if active { c.raised } else { c.bar }))
+                            .when(second, |el| el.border_l_1().border_color(hsla(c.line)))
+                            .hover(|el| el.bg(hsla(c.hover)))
+                            .child(label)
+                            .on_click(
+                                cx.listener(move |view, _, window, cx| {
+                                    view.set_sub(sub, window, cx)
+                                }),
+                            )
+                    },
+                ),
+            )
+    }
+
+    /// The bar over both sub-tabs.
+    fn header_bar(&self) -> Div {
+        let s = &self.theme.sizes;
+        div()
+            .flex_none()
+            .h(px(s.bar_height))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .border_b_1()
+            .border_color(hsla(self.theme.colors.line))
     }
 
     fn breadcrumb(&self, root: &Path, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1557,6 +1656,22 @@ impl Render for ProjectView {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
+        if self.sub == ProjectSub::Issues {
+            let header = self.header_bar().child(self.sub_switch(cx));
+            let issues = self.issues.render(&theme, &self.source, cx);
+            return div()
+                .id("project")
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key))
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .bg(hsla(theme.backdrop(c.base)))
+                .child(header)
+                .child(issues);
+        }
         let file = self.listing.file().cloned();
         if file.is_none() && (self.data.is_some() || self.image.is_some()) {
             self.drop_file();
@@ -1573,17 +1688,16 @@ impl Render for ProjectView {
         let index = self.read.as_ref().and_then(|read| read.as_ref().ok());
         let header = match &self.source {
             ProjectSource::Workspace(root) => Some(
-                div()
-                    .flex_none()
-                    .h(px(s.bar_height))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(s.pad_small))
-                    .px(px(s.pad))
-                    .border_b_1()
-                    .border_color(hsla(c.line))
-                    .child(self.breadcrumb(root, cx))
+                self.header_bar()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s.pad_small))
+                            .min_w_0()
+                            .child(self.sub_switch(cx))
+                            .child(self.breadcrumb(root, cx)),
+                    )
                     .children(index.and_then(|read| read.git_label.as_ref()).map(|label| {
                         div()
                             .min_w_0()
@@ -1853,7 +1967,7 @@ impl ProjectRead {
     }
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(super) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")

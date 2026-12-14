@@ -1,0 +1,998 @@
+//! The Project tab's Issues sub-tab: the filter row, the list and the selected issue. `gh` (with
+//! the user's own login) and git run on background threads, and nothing is written to GitHub.
+
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{ErrorKind, Read, Seek},
+    ops::Range,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    AnyElement, Context, Div, ElementId, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    Keystroke, MouseButton, ParentElement, ScrollHandle, ScrollStrategy, SharedString, Styled,
+    Task, UniformListScrollHandle, deferred, div, prelude::*, px, uniform_list,
+};
+
+use super::{
+    project::{ProjectSource, ProjectView, git},
+    widgets::{button, hsla, menu_card},
+};
+use crate::{
+    state::{
+        dropdown::Dropdown,
+        line_input::{self, LineInput, Outcome},
+        project_issues::{
+            self, Cited, Detail, Filters, Issue, IssueState, LIMIT, Work, categories, day,
+            gh_reason, parse_detail, parse_issues,
+        },
+    },
+    theme::Theme,
+};
+
+/// A `gh` call that takes longer is stopped.
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Where "landed on main" looks, first that exists.
+const MAIN_REFS: [&str; 4] = [
+    "refs/heads/main",
+    "refs/remotes/origin/main",
+    "refs/heads/master",
+    "refs/remotes/origin/master",
+];
+
+/// Runs `command`, a `gh` call. Its output goes to temporary files, so a long list cannot fill a
+/// pipe while the time limit is watched. A failure is the one line to show.
+fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
+    let failed = |error: std::io::Error| format!("Could not run gh: {error}");
+    let mut out = tempfile::tempfile().map_err(failed)?;
+    let mut err = tempfile::tempfile().map_err(failed)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().map_err(failed)?)
+        .stderr(err.try_clone().map_err(failed)?)
+        .spawn()
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound => {
+                "gh is not installed or not on PATH. Install the GitHub CLI to list issues."
+                    .to_owned()
+            }
+            _ => failed(error),
+        })?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < limit => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(
+                    "GitHub did not answer in time. Check the network and press Refresh."
+                        .to_owned(),
+                );
+            }
+        }
+    };
+    let read = |file: &mut File| {
+        let mut bytes = Vec::new();
+        file.rewind()
+            .and_then(|()| file.read_to_end(&mut bytes))
+            .map(|_| bytes)
+    };
+    if status.success() {
+        read(&mut out).map_err(failed)
+    } else {
+        let stderr = read(&mut err).map_err(failed)?;
+        Err(gh_reason(status.code(), &String::from_utf8_lossy(&stderr)))
+    }
+}
+
+fn gh(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut command = Command::new("gh");
+    command
+        .current_dir(root)
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // The room's repository, as plain JSON, whatever the app was started with.
+        .env_remove("GH_REPO")
+        .env_remove("GH_FORCE_TTY")
+        .env_remove("CLICOLOR_FORCE");
+    run(command, GH_TIMEOUT)
+}
+
+/// The issues cited by the current branch, with two log reads however many issues there are.
+fn read_cited(root: &Path) -> Result<Cited, String> {
+    let log = git(
+        root,
+        &[
+            "log",
+            "-z",
+            "--no-show-signature",
+            "--format=%H%x09%B",
+            "HEAD",
+            "--",
+        ],
+    )?;
+    let main = MAIN_REFS
+        .into_iter()
+        .find(|name| git(root, &["rev-parse", "--verify", "--quiet", name]).is_ok());
+    let on_main = match main {
+        Some(name) => git(root, &["rev-list", name, "--"])?,
+        None => Vec::new(),
+    };
+    let on_main = String::from_utf8_lossy(&on_main);
+    let on_main: HashSet<&str> = on_main.lines().collect();
+    Ok(Cited::read(&String::from_utf8_lossy(&log), &on_main))
+}
+
+/// What one refresh read.
+struct Snapshot {
+    issues: Vec<Issue>,
+    cited: Cited,
+    categories: Vec<String>,
+    git_error: Option<String>,
+}
+
+fn fetch(root: &Path) -> Result<Snapshot, String> {
+    let limit = LIMIT.to_string();
+    let json = gh(
+        root,
+        &[
+            "issue",
+            "list",
+            "--state",
+            "all",
+            "--limit",
+            &limit,
+            "--json",
+            "number,title,state,labels,createdAt,closedAt,url",
+        ],
+    )?;
+    let issues = parse_issues(&json)?;
+    let (cited, git_error) = match read_cited(root) {
+        Ok(cited) => (cited, None),
+        Err(error) => (Cited::default(), error.lines().next().map(str::to_owned)),
+    };
+    Ok(Snapshot {
+        categories: categories(&issues),
+        issues,
+        cited,
+        git_error,
+    })
+}
+
+fn fetch_detail(root: &Path, number: u64) -> Result<Detail, String> {
+    let number = number.to_string();
+    parse_detail(&gh(
+        root,
+        &["issue", "view", &number, "--json", "body,comments"],
+    )?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Menu {
+    State,
+    Category,
+    Work,
+}
+
+/// One choice in a filter's list.
+#[derive(Clone)]
+enum Choice {
+    State(Option<IssueState>),
+    Category(Option<String>),
+    Work(Option<Work>),
+}
+
+impl Choice {
+    fn label(&self) -> String {
+        match self {
+            Self::State(state) => state.map_or("all", IssueState::label).to_owned(),
+            Self::Category(label) => label.clone().unwrap_or_else(|| "all".to_owned()),
+            Self::Work(work) => work.map_or("all", Work::choice).to_owned(),
+        }
+    }
+
+    fn chosen(&self, filters: &Filters) -> bool {
+        match self {
+            Self::State(state) => filters.state == *state,
+            Self::Category(label) => filters.category == *label,
+            Self::Work(work) => filters.work == *work,
+        }
+    }
+}
+
+pub(super) struct ProjectIssues {
+    root: Option<PathBuf>,
+    /// The sub-tab is on screen, so the next sync is not an opening.
+    shown: bool,
+    data: Option<Snapshot>,
+    read_at: Option<Instant>,
+    /// A refresh is running. Dropping the task keeps its result from being shown.
+    loading: Option<Task<()>>,
+    error: Option<String>,
+    filters: Filters,
+    input: LineInput,
+    input_focus: FocusHandle,
+    dropdown: Dropdown<Menu>,
+    menu_focus: FocusHandle,
+    /// The positions in the list that pass the filters.
+    visible: Vec<usize>,
+    scroll: UniformListScrollHandle,
+    selected: Option<u64>,
+    detail: Option<Result<Detail, String>>,
+    detail_task: Option<Task<()>>,
+    detail_scroll: ScrollHandle,
+}
+
+impl ProjectIssues {
+    pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
+        Self::empty(None, cx.focus_handle(), cx.focus_handle())
+    }
+
+    fn empty(root: Option<PathBuf>, input_focus: FocusHandle, menu_focus: FocusHandle) -> Self {
+        Self {
+            root,
+            shown: false,
+            data: None,
+            read_at: None,
+            loading: None,
+            error: None,
+            filters: Filters::default(),
+            input: LineInput::default(),
+            input_focus,
+            dropdown: Dropdown::default(),
+            menu_focus,
+            visible: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
+            selected: None,
+            detail: None,
+            detail_task: None,
+            detail_scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// `root` is the room's workspace once known, `shown` whether the sub-tab is on screen.
+    /// Opening it reads again when the data is old; another workspace starts over.
+    pub(super) fn sync(&mut self, root: Option<&Path>, shown: bool, cx: &mut Context<ProjectView>) {
+        let other = root.is_some() && self.root.as_deref() != root;
+        if other {
+            *self = Self::empty(
+                root.map(Path::to_owned),
+                self.input_focus.clone(),
+                self.menu_focus.clone(),
+            );
+        }
+        let on_screen = shown && root.is_some();
+        let opened = on_screen && (other || !self.shown);
+        self.shown = on_screen;
+        if !on_screen {
+            self.dropdown.close();
+        }
+        if opened && project_issues::stale(self.read_at.map(|at| at.elapsed())) {
+            self.refresh(cx);
+        }
+    }
+
+    fn refresh(&mut self, cx: &mut Context<ProjectView>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        if self.loading.is_some() {
+            return;
+        }
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { fetch(&root) }).await;
+            this.update(cx, |view, cx| {
+                view.issues.loaded(result, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// A failed refresh keeps the list it had, under the reason.
+    fn loaded(&mut self, result: Result<Snapshot, String>, cx: &mut Context<ProjectView>) {
+        self.loading = None;
+        match result {
+            Ok(data) => {
+                if self
+                    .filters
+                    .category
+                    .as_ref()
+                    .is_some_and(|label| !data.categories.contains(label))
+                {
+                    self.filters.category = None;
+                }
+                self.selected = self
+                    .selected
+                    .filter(|number| data.issues.iter().any(|issue| issue.number == *number));
+                self.data = Some(data);
+                self.read_at = Some(Instant::now());
+                self.error = None;
+                self.apply();
+                if self.selected.is_some() {
+                    self.load_detail(cx);
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn apply(&mut self) {
+        self.visible = self.data.as_ref().map_or_else(Vec::new, |data| {
+            self.filters.apply(&data.issues, &data.cited)
+        });
+    }
+
+    fn filtered(&mut self) {
+        self.apply();
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+    }
+
+    fn select(&mut self, number: u64, cx: &mut Context<ProjectView>) {
+        if self.selected == Some(number) && !matches!(self.detail, Some(Err(_))) {
+            return;
+        }
+        self.selected = Some(number);
+        self.detail = None;
+        self.detail_scroll = ScrollHandle::new();
+        self.load_detail(cx);
+        cx.notify();
+    }
+
+    fn close_detail(&mut self) {
+        self.selected = None;
+        self.detail = None;
+        self.detail_task = None;
+    }
+
+    fn load_detail(&mut self, cx: &mut Context<ProjectView>) {
+        let (Some(root), Some(number)) = (self.root.clone(), self.selected) else {
+            return;
+        };
+        // Replacing the task drops the read of the row selected before.
+        self.detail_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { fetch_detail(&root, number) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.issues.detail = Some(result);
+                view.issues.detail_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Escape closes the open list, else the open issue.
+    pub(super) fn key(&mut self, stroke: &Keystroke) -> bool {
+        if stroke.key != "escape" || stroke.modifiers.modified() {
+            return false;
+        }
+        if self.dropdown.close() {
+            return true;
+        }
+        let open = self.selected.is_some();
+        self.close_detail();
+        open
+    }
+
+    /// A key in the title box. Returns whether to leave it: Enter keeps the text, Escape
+    /// clears it.
+    fn type_title(&mut self, stroke: &Keystroke, cx: &mut Context<ProjectView>) -> bool {
+        let mods = stroke.modifiers;
+        let typed = line_input::typed(stroke.key_char.as_deref(), mods.control, mods.platform);
+        let leave = match self.input.key(&stroke.key, typed) {
+            Outcome::Edited => false,
+            Outcome::Submit => true,
+            Outcome::Cancel => {
+                self.input = LineInput::default();
+                true
+            }
+        };
+        let text = self.input.text();
+        if self.filters.text != text {
+            self.filters.text = text;
+            self.filtered();
+        }
+        cx.notify();
+        leave
+    }
+
+    // ---- drawing ----
+
+    pub(super) fn render(
+        &self,
+        theme: &Arc<Theme>,
+        source: &ProjectSource,
+        cx: &mut Context<ProjectView>,
+    ) -> Div {
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let message = |text: SharedString| {
+            div()
+                .flex_none()
+                .px(px(s.pad))
+                .py(px(s.pad_small))
+                .text_color(hsla(c.faint))
+                .child(text)
+        };
+        let pane = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col();
+        match source {
+            ProjectSource::NoRoom => {
+                return pane.child(message("Select a room to see its issues.".into()));
+            }
+            ProjectSource::Loading => return pane.child(message("Reading the room…".into())),
+            ProjectSource::Unavailable => {
+                return pane.child(message("Could not read the room's workspace.".into()));
+            }
+            ProjectSource::Workspace(_) => {}
+        }
+        let warning = |text: String| message(text.into()).text_color(hsla(c.warn));
+        let data = self.data.as_ref();
+        let pane = pane
+            .child(self.filter_row(theme, cx))
+            .children(self.error.clone().map(warning))
+            .children(
+                data.and_then(|data| data.git_error.as_ref())
+                    .map(|error| warning(format!("Work state unknown, git failed: {error}"))),
+            )
+            .when(data.is_some_and(|data| data.issues.len() >= LIMIT), |el| {
+                el.child(message(
+                    format!("Showing the newest {LIMIT} issues.").into(),
+                ))
+            });
+        let list = match data {
+            None if self.loading.is_some() => message("Loading issues…".into()).into_any_element(),
+            None => div().into_any_element(),
+            Some(data) if data.issues.is_empty() => {
+                message("This repository has no issues.".into()).into_any_element()
+            }
+            Some(_) if self.visible.is_empty() => {
+                message("No issue matches the filters.".into()).into_any_element()
+            }
+            Some(_) => {
+                let theme = theme.clone();
+                uniform_list(
+                    "project-issues",
+                    self.visible.len(),
+                    cx.processor(move |view, range, _, cx| view.issues.rows(&theme, range, cx)),
+                )
+                .track_scroll(&self.scroll)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px(px(s.pad_small))
+                .py(px(s.tiny))
+                .into_any_element()
+            }
+        };
+        pane.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(list),
+                )
+                .children(self.detail_pane(theme, cx)),
+        )
+        .children(self.backdrop(cx))
+    }
+
+    fn filter_row(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let total = self.data.as_ref().map_or(0, |data| data.issues.len());
+        let (before, after) = self.input.split();
+        let empty = before.is_empty() && after.is_empty();
+        let focus = self.input_focus.clone();
+        let input = div()
+            .id("issues-title-filter")
+            .track_focus(&self.input_focus)
+            .flex_1()
+            .min_w(px(s.project_list_width * 0.5))
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(c.line))
+            .focus(|style| style.border_color(hsla(c.accent)))
+            .cursor_text()
+            .text_size(px(s.text_label))
+            .map(|el| {
+                if empty {
+                    el.text_color(hsla(c.faint)).child("Filter by title")
+                } else {
+                    el.child(before)
+                        .child(div().text_color(hsla(c.accent)).child("▏"))
+                        .child(after)
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, window, cx| {
+                    focus.focus(window, cx);
+                    window.prevent_default();
+                }),
+            )
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let mods = event.keystroke.modifiers;
+                // Shortcuts go on to the app.
+                if mods.control || mods.alt || mods.platform {
+                    return;
+                }
+                if view.issues.type_title(&event.keystroke, cx) {
+                    view.focus(window, cx);
+                }
+                cx.stop_propagation();
+            }));
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line_soft))
+            .child(self.filter(theme, Menu::State, cx))
+            .child(self.filter(theme, Menu::Category, cx))
+            .child(self.filter(theme, Menu::Work, cx))
+            .child(input)
+            .when(self.data.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(format!("{} of {total}", self.visible.len())),
+                )
+            })
+            .child(
+                button(
+                    theme,
+                    "issues-refresh",
+                    if self.loading.is_some() {
+                        "Refreshing…"
+                    } else {
+                        "Refresh"
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.focus(window, cx);
+                    view.issues.refresh(cx);
+                })),
+            )
+    }
+
+    fn choices(&self, menu: Menu) -> Vec<Choice> {
+        match menu {
+            Menu::State => [None, Some(IssueState::Open), Some(IssueState::Closed)]
+                .map(Choice::State)
+                .into(),
+            Menu::Category => std::iter::once(None)
+                .chain(
+                    self.data
+                        .iter()
+                        .flat_map(|data| data.categories.iter().cloned().map(Some)),
+                )
+                .map(Choice::Category)
+                .collect(),
+            Menu::Work => std::iter::once(None)
+                .chain(Work::ALL.map(Some))
+                .map(Choice::Work)
+                .collect(),
+        }
+    }
+
+    /// A filter's button and, while open, its list under it.
+    fn filter(&self, theme: &Theme, menu: Menu, cx: &mut Context<ProjectView>) -> Div {
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let (name, id) = match menu {
+            Menu::State => ("State", "issues-state"),
+            Menu::Category => ("Category", "issues-category"),
+            Menu::Work => ("Work", "issues-work"),
+        };
+        let choices = self.choices(menu);
+        let value = choices
+            .iter()
+            .find(|choice| choice.chosen(&self.filters))
+            .map_or_else(String::new, Choice::label);
+        let open = self.dropdown.open() == Some(menu);
+        let trigger = div()
+            .id(id)
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .whitespace_nowrap()
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(if open { c.accent } else { c.line }))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(c.hover)))
+            .text_size(px(s.text_label))
+            .child(div().text_color(hsla(c.faint)).child(name))
+            .child(value)
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(if open { "▴" } else { "▾" }),
+            )
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.issues.dropdown.toggle(menu, true);
+                if view.issues.dropdown.open().is_some() {
+                    // Escape reaches the list, not the pane under it.
+                    view.issues.menu_focus.focus(window, cx);
+                }
+                cx.notify();
+            }));
+        div()
+            .relative()
+            .flex_none()
+            .child(trigger)
+            .when(open, |el| {
+                let list = menu_card(theme, "issues-menu")
+                    .right_auto()
+                    .min_w_full()
+                    .whitespace_nowrap()
+                    .children(choices.into_iter().enumerate().map(|(index, choice)| {
+                        let chosen = choice.chosen(&self.filters);
+                        div()
+                            .id(ElementId::NamedInteger(id.into(), index as u64))
+                            .flex_none()
+                            .px(px(s.pad))
+                            .py(px(s.tiny))
+                            .text_size(px(s.text_label))
+                            .cursor_pointer()
+                            .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .hover(|style| style.bg(hsla(c.hover)))
+                            .child(choice.label())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.issues.choose(choice.clone());
+                                view.focus(window, cx);
+                                cx.notify();
+                            }))
+                    }));
+                el.child(deferred(list).with_priority(1))
+            })
+    }
+
+    fn choose(&mut self, choice: Choice) {
+        self.dropdown.close();
+        match choice {
+            Choice::State(state) => self.filters.state = state,
+            Choice::Category(label) => self.filters.category = label,
+            Choice::Work(work) => self.filters.work = work,
+        }
+        self.filtered();
+    }
+
+    /// While a list is open: an invisible layer over the pane that closes it on a click outside
+    /// the list or on Escape.
+    fn backdrop(&self, cx: &mut Context<ProjectView>) -> Option<AnyElement> {
+        self.dropdown.open()?;
+        Some(
+            div()
+                .id("issues-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .track_focus(&self.menu_focus)
+                .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && view.issues.dropdown.close() {
+                        view.focus(window, cx);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, window, cx| {
+                        view.issues.dropdown.close();
+                        view.focus(window, cx);
+                        window.prevent_default();
+                        cx.notify();
+                    }),
+                )
+                .occlude()
+                .into_any_element(),
+        )
+    }
+
+    fn rows(
+        &self,
+        theme: &Theme,
+        range: Range<usize>,
+        cx: &mut Context<ProjectView>,
+    ) -> Vec<AnyElement> {
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        range
+            .filter_map(|ix| self.visible.get(ix).map(|at| (ix, &data.issues[*at])))
+            .map(|(ix, issue)| {
+                let number = issue.number;
+                let selected = self.selected == Some(number);
+                let work = Work::of(issue, &data.cited);
+                let (mark, mark_color) = match issue.state {
+                    IssueState::Open => ("●", c.good),
+                    IssueState::Closed => ("✓", c.accent),
+                };
+                let work_color = match work {
+                    Work::Committed => c.warn,
+                    Work::Landed => c.good,
+                    Work::NoCommit | Work::Closed => c.faint,
+                };
+                div()
+                    .id(("project-issue", ix))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .h(px(s.project_row_height))
+                    .px(px(s.pad_small))
+                    .gap(px(s.icon_gap))
+                    .whitespace_nowrap()
+                    .rounded(px(theme.radii.row))
+                    .text_size(px(s.project_list_text))
+                    .when(selected, |el| el.bg(hsla(c.raised)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .child(div().flex_none().text_color(hsla(mark_color)).child(mark))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(c.faint))
+                            .child(format!("#{number}")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(hsla(c.text))
+                            .child(issue.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .gap(px(s.tiny))
+                            .overflow_hidden()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.muted))
+                            .children(issue.labels.iter().map(|label| {
+                                div()
+                                    .flex_none()
+                                    .px(px(s.tiny))
+                                    .rounded(px(theme.radii.row))
+                                    .bg(hsla(c.raised))
+                                    .border_1()
+                                    .border_color(hsla(c.line_soft))
+                                    .child(label.clone())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(work_color))
+                            .child(work.label()),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.focus(window, cx);
+                        view.issues.select(number, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn detail_pane(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Option<Div> {
+        let data = self.data.as_ref()?;
+        let number = self.selected?;
+        let issue = data.issues.iter().find(|issue| issue.number == number)?;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let mut facts = vec![
+            issue.state.label().to_owned(),
+            format!("opened {}", day(&issue.created_at)),
+        ];
+        if let Some(closed) = &issue.closed_at {
+            facts.push(format!("closed {}", day(closed)));
+        }
+        if issue.state == IssueState::Open {
+            facts.push(Work::of(issue, &data.cited).label().to_owned());
+        }
+        if !issue.labels.is_empty() {
+            facts.push(issue.labels.join(", "));
+        }
+        let block = || div().flex_none().w_full();
+        let small = |text: String| {
+            block()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child(text)
+        };
+        let url = issue.url.clone();
+        let body = div()
+            .id("project-issue-detail")
+            .track_scroll(&self.detail_scroll)
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .p(px(s.pad))
+            .text_color(hsla(c.text))
+            .child(
+                block()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(issue.title.clone()),
+            )
+            .child(small(facts.join(" · ")));
+        let body = match &self.detail {
+            None => body.child(small("Reading issue…".to_owned())),
+            Some(Err(error)) => body.child(block().text_color(hsla(c.warn)).child(error.clone())),
+            Some(Ok(detail)) => body
+                .child(if detail.body.is_empty() {
+                    small("No description.".to_owned())
+                } else {
+                    block().child(detail.body.clone())
+                })
+                .children(detail.comments.iter().map(|comment| {
+                    block()
+                        .flex()
+                        .flex_col()
+                        .pt(px(s.pad_small))
+                        .border_t_1()
+                        .border_color(hsla(c.line_soft))
+                        .child(small(format!(
+                            "{} · {}",
+                            comment.author,
+                            day(&comment.created_at)
+                        )))
+                        .child(block().child(comment.body.clone()))
+                })),
+        };
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .border_l_1()
+                .border_color(hsla(c.line))
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(s.bar_height))
+                        .px(px(s.pad))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(s.pad_small))
+                        .border_b_1()
+                        .border_color(hsla(c.line_soft))
+                        .text_size(px(s.text_small))
+                        .child(div().min_w_0().truncate().child(format!("#{number}")))
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .gap(px(s.pad_small))
+                                .child(
+                                    button(theme, "issue-browser", "Open in browser", false)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            if url.starts_with("https://") {
+                                                cx.open_url(&url);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    button(theme, "issue-close-detail", "Close", false).on_click(
+                                        cx.listener(|view, _, window, cx| {
+                                            view.focus(window, cx);
+                                            view.issues.close_detail();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        ),
+                )
+                .child(body),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_gh_says_so() {
+        let command = Command::new("roomia-test-no-such-gh");
+        let error = run(command, GH_TIMEOUT).unwrap_err();
+        assert!(error.starts_with("gh is not installed"), "{error}");
+    }
+
+    #[test]
+    fn work_state_reads_the_branch_and_main_of_a_repository() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let commit = |message: &str| {
+            git(
+                root,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "--no-verify",
+                    "-m",
+                    message,
+                ],
+            )
+            .unwrap();
+        };
+        git(root, &["init", "--initial-branch=main"]).unwrap();
+        commit("Start (#1)");
+        git(root, &["switch", "-c", "work"]).unwrap();
+        commit("More\n\nRefs #2.");
+
+        let issue = |number| Issue {
+            number,
+            title: String::new(),
+            state: IssueState::Open,
+            labels: Vec::new(),
+            created_at: String::new(),
+            closed_at: None,
+            url: String::new(),
+        };
+        let cited = read_cited(root).unwrap();
+        let works = [1, 2, 3].map(|number| Work::of(&issue(number), &cited));
+        assert_eq!(works, [Work::Landed, Work::Committed, Work::NoCommit]);
+    }
+}

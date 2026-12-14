@@ -1,17 +1,16 @@
-//! The Leader tab's dropdowns: which one is open, and the rows each one lists. At most one is
-//! open at a time.
+//! Shared dropdown state and the Leader tab's merge rows. At most one dropdown is open at a time.
 
 use super::merge::{Diff, MergeDiffs, MergeSummary, QueueState};
 use crate::theme::{Color, Theme};
 use roomia_core::models::display_name;
 
-/// A dropdown: one of the Leader tab's cards, the sidebar's Rooms menu (New room, Open room),
-/// or a setting's choices in the Settings view (by its key).
+/// A dropdown in the main window or a setting's choices (by its key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopCard {
     MergeQueue,
     SwitchLeader,
     Rooms,
+    VaultActions,
     Setting(SettingCard),
 }
 
@@ -23,19 +22,26 @@ pub enum SettingCard {
     ModelRow(usize, u8),
 }
 
-#[derive(Debug, Default)]
-pub struct Dropdown {
-    open: Option<TopCard>,
+/// Which list is open; `T` names the lists of one view.
+#[derive(Debug)]
+pub struct Dropdown<T = TopCard> {
+    open: Option<T>,
 }
 
-impl Dropdown {
-    pub fn open(&self) -> Option<TopCard> {
+impl<T> Default for Dropdown<T> {
+    fn default() -> Self {
+        Self { open: None }
+    }
+}
+
+impl<T: Copy + PartialEq> Dropdown<T> {
+    pub fn open(&self) -> Option<T> {
         self.open
     }
 
     /// A click on a card: opens its list (closing the other), or closes it when it is open. A
     /// card with nothing to list does not open.
-    pub fn toggle(&mut self, card: TopCard, has_items: bool) {
+    pub fn toggle(&mut self, card: T, has_items: bool) {
         self.open = if self.open == Some(card) || !has_items {
             None
         } else {
@@ -152,6 +158,19 @@ mod tests {
         dropdown.toggle(TopCard::Rooms, true);
         assert_eq!(dropdown.open(), Some(TopCard::Rooms));
         dropdown.toggle(TopCard::Rooms, true);
+        assert_eq!(dropdown.open(), None);
+    }
+
+    #[test]
+    fn vault_actions_replaces_the_open_menu_and_can_be_dismissed() {
+        let mut dropdown = Dropdown::default();
+        dropdown.toggle(TopCard::Rooms, true);
+        dropdown.toggle(TopCard::VaultActions, true);
+        assert_eq!(dropdown.open(), Some(TopCard::VaultActions));
+        dropdown.toggle(TopCard::VaultActions, true);
+        assert_eq!(dropdown.open(), None);
+        dropdown.toggle(TopCard::VaultActions, true);
+        assert!(dropdown.close());
         assert_eq!(dropdown.open(), None);
     }
 

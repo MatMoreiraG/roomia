@@ -12,10 +12,10 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Bounds, BoxShadow, ClipboardItem, Context, ElementId, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    SharedString, Styled, Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, deferred, div, prelude::*, px, size,
+    AnyElement, Bounds, ClipboardItem, Context, ElementId, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Task,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    deferred, div, prelude::*, px, size,
 };
 use roomia_core::{
     profile::{
@@ -29,7 +29,7 @@ use roomia_core::{
 
 use super::{
     FilePollWake, RoomiaApp, ThemeNote,
-    widgets::{Fonts, Icon, button, hsla, icon, toggle, wrapped_tip},
+    widgets::{Fonts, Icon, button, hsla, icon, menu_card, toggle, wrapped_tip},
 };
 use crate::{
     state::{
@@ -2136,7 +2136,7 @@ impl SettingsWindow {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        self.menu_card("room-profile-menu")
+        menu_card(&self.theme, "room-profile-menu")
             .children(page.profiles.iter().enumerate().map(|(index, profile)| {
                 let chosen = profile.valid && page.profile.as_ref() == Some(&profile.name);
                 let name = if profile.valid {
@@ -2500,91 +2500,94 @@ impl SettingsWindow {
         let s = &theme.sizes;
         let c = &theme.colors;
         let current = menu.current();
-        self.menu_card(SharedString::from(format!("model-menu-{}", row.key)))
-            .children(menu.entries().iter().enumerate().map(|(index, entry)| {
-                let (label, detail) = match entry {
-                    ModelEntry::NoDefault => ("No default".to_owned(), String::new()),
-                    ModelEntry::Model(model) => {
-                        let tier = model.tier.map(|tier| tier.label());
-                        let detail: Vec<&str> = tier.into_iter().chain(model.reason).collect();
-                        (model.label.clone(), detail.join(", "))
+        menu_card(
+            &self.theme,
+            SharedString::from(format!("model-menu-{}", row.key)),
+        )
+        .children(menu.entries().iter().enumerate().map(|(index, entry)| {
+            let (label, detail) = match entry {
+                ModelEntry::NoDefault => ("No default".to_owned(), String::new()),
+                ModelEntry::Model(model) => {
+                    let tier = model.tier.map(|tier| tier.label());
+                    let detail: Vec<&str> = tier.into_iter().chain(model.reason).collect();
+                    (model.label.clone(), detail.join(", "))
+                }
+                ModelEntry::Custom(id) => (id.clone(), String::new()),
+                ModelEntry::Other => ("Other...".to_owned(), "type a model id".to_owned()),
+            };
+            let chosen = index == current && !matches!(entry, ModelEntry::Other);
+            let locked = entry.locked();
+            let pick = menu.pick(index);
+            let key = row.key.clone();
+            let field = row.field;
+            let saved = row.value.clone();
+            // The label is short; the id stays one hover away.
+            let tip = match entry {
+                ModelEntry::Model(model) => Some(wrapped_tip(
+                    model.id.clone().into(),
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                    360.,
+                )),
+                _ => None,
+            };
+            div()
+                .id(ElementId::NamedInteger(
+                    SharedString::from(format!("model-{}", row.key)),
+                    index as u64,
+                ))
+                .px(px(s.pad))
+                .py(px(s.tiny))
+                .flex()
+                .gap(px(s.pad_small))
+                .items_baseline()
+                .text_size(px(s.text_label))
+                .map(|el| {
+                    if locked {
+                        // Grayed, and nothing that invites a click.
+                        el.items_center().text_color(hsla(c.faint)).child(icon(
+                            Icon::Lock,
+                            s.text_small,
+                            c.faint,
+                        ))
+                    } else {
+                        el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
                     }
-                    ModelEntry::Custom(id) => (id.clone(), String::new()),
-                    ModelEntry::Other => ("Other...".to_owned(), "type a model id".to_owned()),
-                };
-                let chosen = index == current && !matches!(entry, ModelEntry::Other);
-                let locked = entry.locked();
-                let pick = menu.pick(index);
-                let key = row.key.clone();
-                let field = row.field;
-                let saved = row.value.clone();
-                // The label is short; the id stays one hover away.
-                let tip = match entry {
-                    ModelEntry::Model(model) => Some(wrapped_tip(
-                        model.id.clone().into(),
-                        theme.clone(),
-                        self.fonts.ui.clone(),
-                        360.,
-                    )),
-                    _ => None,
-                };
-                div()
-                    .id(ElementId::NamedInteger(
-                        SharedString::from(format!("model-{}", row.key)),
-                        index as u64,
-                    ))
-                    .px(px(s.pad))
-                    .py(px(s.tiny))
-                    .flex()
-                    .gap(px(s.pad_small))
-                    .items_baseline()
-                    .text_size(px(s.text_label))
-                    .map(|el| {
-                        if locked {
-                            // Grayed, and nothing that invites a click.
-                            el.items_center().text_color(hsla(c.faint)).child(icon(
-                                Icon::Lock,
-                                s.text_small,
-                                c.faint,
-                            ))
-                        } else {
-                            el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
-                        }
-                    })
-                    .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .when(index == self.model_cursor, |el| el.bg(hsla(c.hover)))
-                    .when_some(tip, |el, tip| el.tooltip(tip))
-                    .child(div().child(label))
-                    .when(!detail.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.faint))
-                                .child(detail),
-                        )
-                    })
-                    .when(entry.unconfirmed(), |el| {
-                        el.child(
-                            div()
-                                .px(px(s.tiny))
-                                .rounded(px(theme.radii.button))
-                                .border_1()
-                                .border_color(hsla(c.line))
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.faint))
-                                .child("unconfirmed"),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let Some(pick) = pick.clone() else { return };
-                        if chosen {
-                            this.close_dropdown(cx);
-                        } else {
-                            this.pick_model(&key, field, pick, &saved, window, cx);
-                        }
-                    }))
-            }))
-            .into_any_element()
+                })
+                .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .when(index == self.model_cursor, |el| el.bg(hsla(c.hover)))
+                .when_some(tip, |el, tip| el.tooltip(tip))
+                .child(div().child(label))
+                .when(!detail.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child(detail),
+                    )
+                })
+                .when(entry.unconfirmed(), |el| {
+                    el.child(
+                        div()
+                            .px(px(s.tiny))
+                            .rounded(px(theme.radii.button))
+                            .border_1()
+                            .border_color(hsla(c.line))
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child("unconfirmed"),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let Some(pick) = pick.clone() else { return };
+                    if chosen {
+                        this.close_dropdown(cx);
+                    } else {
+                        this.pick_model(&key, field, pick, &saved, window, cx);
+                    }
+                }))
+        }))
+        .into_any_element()
     }
 
     /// The Default model list that is open now: its row's key and field, and its menu.
@@ -2691,37 +2694,6 @@ impl SettingsWindow {
             )
     }
 
-    /// The card a dropdown's list is drawn in, under its button.
-    fn menu_card(&self, id: impl Into<ElementId>) -> gpui::Stateful<gpui::Div> {
-        let theme = &self.theme;
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let style = &theme.card;
-        div()
-            .id(id)
-            .absolute()
-            .top(gpui::relative(1.))
-            .left_0()
-            .right_0()
-            .mt(px(s.tiny))
-            .max_h(px(s.top_menu_max_height))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .py(px(s.tiny))
-            .rounded(px(theme.radii.card))
-            .border(px(s.card_border_width))
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(style.shadow_blur)),
-                ])
-            })
-            .occlude()
-    }
-
     fn choice_control<'a>(
         &self,
         target: &ControlKey,
@@ -2768,31 +2740,34 @@ impl SettingsWindow {
         let s = &theme.sizes;
         let c = &theme.colors;
         let key = target.key();
-        self.menu_card(SharedString::from(format!("choice-menu-{key}")))
-            .children(choices.enumerate().map(|(index, (label, value))| {
-                let chosen = value == current;
-                let value = value.to_owned();
-                let target = target.clone();
-                div()
-                    .id(ElementId::NamedInteger(
-                        SharedString::from(format!("choice-{key}")),
-                        index as u64,
-                    ))
-                    .px(px(s.pad))
-                    .py(px(s.tiny))
-                    .text_size(px(s.text_label))
-                    .cursor_pointer()
-                    .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .hover(|style| style.bg(hsla(c.hover)))
-                    .child(label.to_owned())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.close_dropdown(cx);
-                        if !chosen {
-                            this.save_control(&target, Value::Text(value.clone()), cx);
-                        }
-                    }))
-            }))
-            .into_any_element()
+        menu_card(
+            &self.theme,
+            SharedString::from(format!("choice-menu-{key}")),
+        )
+        .children(choices.enumerate().map(|(index, (label, value))| {
+            let chosen = value == current;
+            let value = value.to_owned();
+            let target = target.clone();
+            div()
+                .id(ElementId::NamedInteger(
+                    SharedString::from(format!("choice-{key}")),
+                    index as u64,
+                ))
+                .px(px(s.pad))
+                .py(px(s.tiny))
+                .text_size(px(s.text_label))
+                .cursor_pointer()
+                .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .hover(|style| style.bg(hsla(c.hover)))
+                .child(label.to_owned())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close_dropdown(cx);
+                    if !chosen {
+                        this.save_control(&target, Value::Text(value.clone()), cx);
+                    }
+                }))
+        }))
+        .into_any_element()
     }
 
     fn settings_input_key(

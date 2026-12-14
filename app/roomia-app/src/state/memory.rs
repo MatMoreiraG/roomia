@@ -2444,7 +2444,7 @@ impl PageRebuild {
         }
     }
 
-    /// The line shown next to the button, and whether it is an error.
+    /// The result text and whether it is an error.
     pub fn message(&self) -> Option<(String, bool)> {
         match self {
             Self::Idle | Self::Running => None,
@@ -2724,7 +2724,7 @@ impl NoteRefresh {
         }
     }
 
-    /// The line shown next to the button after a run, and whether it is an error.
+    /// The result text and whether it is an error.
     pub fn message(&self) -> Option<(String, bool)> {
         match self {
             Self::Done { filed, failed } => Some((
@@ -3216,7 +3216,7 @@ impl NoteReview {
         }
     }
 
-    /// The line shown next to the button after a run, and whether it is an error.
+    /// The result text and whether it is an error.
     pub fn message(&self) -> Option<(String, bool)> {
         match self {
             Self::Done { reviewed, failed } => Some((
@@ -3416,6 +3416,20 @@ mod note_review_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultResultKind {
+    Rebuild,
+    Refresh,
+    Review,
+}
+
+#[derive(Debug)]
+pub struct VaultResult {
+    pub kind: VaultResultKind,
+    pub text: String,
+    pub failed: bool,
+}
+
 #[derive(Debug)]
 pub struct MemoryTab {
     room: Option<PathBuf>,
@@ -3461,6 +3475,8 @@ pub struct MemoryTab {
     pub note_refresh: NoteRefresh,
     /// The "Review pending notes" button's card, run and last result. Not persisted.
     pub note_review: NoteReview,
+    /// The latest result for this room, in completion order.
+    pub vault_result: Option<VaultResult>,
     pub error: Option<String>,
     pub graph: GraphState,
     /// The sidebar card's mode. A preference of the app: it survives a change of room.
@@ -3529,6 +3545,7 @@ impl Default for MemoryTab {
             page_rebuild: PageRebuild::Idle,
             note_refresh: NoteRefresh::Idle,
             note_review: NoteReview::Idle,
+            vault_result: None,
             error: None,
             graph: GraphState::default(),
             preview: VaultPreview::default(),
@@ -3542,6 +3559,17 @@ impl Default for MemoryTab {
 }
 
 impl MemoryTab {
+    pub fn record_vault_result(&mut self, kind: VaultResultKind) {
+        let message = match kind {
+            VaultResultKind::Rebuild => self.page_rebuild.message(),
+            VaultResultKind::Refresh => self.note_refresh.message(),
+            VaultResultKind::Review => self.note_review.message(),
+        };
+        if let Some((text, failed)) = message {
+            self.vault_result = Some(VaultResult { kind, text, failed });
+        }
+    }
+
     /// Creates a `MemoryTab` backed by the user's persisted `graph-filters.toml`.
     pub fn with_persisted_filter() -> Self {
         let path = GraphFilter::default_path();
@@ -3605,6 +3633,7 @@ impl MemoryTab {
         self.page_rebuild.clear();
         self.note_refresh.clear();
         self.note_review.clear();
+        self.vault_result = None;
         self.error = None;
         self.graph = GraphState::default();
         self.bodies.get_mut().clear();
@@ -3894,6 +3923,7 @@ impl MemoryTab {
                     self.epoch,
                     snapshot,
                     self.selected.clone(),
+                    self.graph_filter.clone(),
                     std::mem::take(&mut self.displaced),
                 ))
             }
@@ -3909,9 +3939,9 @@ impl MemoryTab {
         self.gate.timer_fired();
     }
 
-    /// Swaps a finished rebuild in: O(1), whatever the vault's size. Returns what was swapped
-    /// out, for the caller to free on another thread, or `None` when the build is for a room
-    /// that is no longer shown.
+    /// Swaps in a finished rebuild and its prepared visibility mask. If the filter changed
+    /// during the job, refreshes the mask against the new snapshot. Returns what was swapped
+    /// out for the caller to free on another thread, or `None` for a room no longer shown.
     pub fn apply_graph(&mut self, built: BuiltGraph) -> Option<Retired> {
         if built.epoch != self.epoch {
             return None;
@@ -3920,6 +3950,8 @@ impl MemoryTab {
         let BuiltGraph {
             snapshot,
             mut graph,
+            filter,
+            visible_mask,
             selected_at_start,
             keep_selected,
             fallback,
@@ -3936,22 +3968,24 @@ impl MemoryTab {
             if !keep_selected {
                 self.selected = fallback;
             }
-        } else if let Some(path) = &self.selected {
-            // The user picked a note while this was being built (rare): check the new notes.
-            let exists = match &*snapshot {
-                Ok(snapshot) => snapshot.notes.iter().any(|note| &note.path == path),
-                Err(_) => false,
-            };
-            if !exists {
-                self.selected = fallback;
-            }
+        } else if self
+            .selected
+            .as_ref()
+            .is_some_and(|path| !graph.by_path.contains_key(path))
+        {
+            // The user picked a note while this was being built: check the new graph's index.
+            self.selected = fallback;
         }
         self.graph_indices = std::mem::take(&mut graph.indices);
         let old_graph = self.graph.apply(graph);
         let old_snapshot = self.snapshot.replace(snapshot);
         self.generation += 1;
         self.check_bodies();
-        self.recompute_visible_mask();
+        if self.graph_filter == filter {
+            self.graph.set_visible_mask(visible_mask);
+        } else {
+            self.recompute_visible_mask();
+        }
         Some(Retired {
             _snapshot: old_snapshot,
             _graph: old_graph,
@@ -4758,6 +4792,49 @@ pub(crate) mod tests {
             note: Note::parse(&format!("---\n{front}\n---\n{body}")),
             state: Staleness::Fresh,
         }
+    }
+
+    #[test]
+    fn vault_result_follows_completion_order_and_clears_on_room_change() {
+        let mut tab = MemoryTab::default();
+        tab.show_room(Path::new("/room-a"));
+        assert!(tab.vault_result.is_none());
+
+        tab.note_review.open();
+        tab.note_review.planned(Err("Review plan failed".into()));
+        tab.record_vault_result(VaultResultKind::Review);
+        let result = tab.vault_result.as_ref().unwrap();
+        assert_eq!(result.kind, VaultResultKind::Review);
+        assert_eq!(result.text, "Review plan failed");
+        assert!(result.failed);
+
+        tab.page_rebuild.start();
+        tab.page_rebuild
+            .finish(Ok(roomia_core::vault::RebuildReport {
+                days: 2,
+                agents: 1,
+                committed: true,
+            }));
+        tab.record_vault_result(VaultResultKind::Rebuild);
+        let result = tab.vault_result.as_ref().unwrap();
+        assert_eq!(result.kind, VaultResultKind::Rebuild);
+        assert_eq!(result.text, "Rebuilt 2 day pages and 1 agent pages");
+        assert!(!result.failed);
+
+        tab.note_refresh.open();
+        tab.record_vault_result(VaultResultKind::Refresh);
+        assert_eq!(
+            tab.vault_result.as_ref().unwrap().kind,
+            VaultResultKind::Rebuild
+        );
+        tab.note_refresh.planned(Err("Refresh plan failed".into()));
+        tab.record_vault_result(VaultResultKind::Refresh);
+        assert_eq!(
+            tab.vault_result.as_ref().unwrap().kind,
+            VaultResultKind::Refresh
+        );
+        tab.show_room(Path::new("/room-b"));
+        assert!(tab.vault_result.is_none());
     }
 
     #[test]
@@ -5847,6 +5924,21 @@ pub(crate) mod tests {
         assert!(tab.show_logs);
         assert_eq!(tab.graph_notes().len(), 2);
         assert_eq!(tab.bulletin_entries().len(), 1);
+    }
+
+    #[test]
+    fn applying_a_graph_respects_filter_changes_during_the_build() {
+        let mut tab = MemoryTab::default();
+        let room = Path::new("/tmp/room");
+        tab.show_room(room);
+        let notes = vec![note("sessions/job.md", "Done", "type: session")];
+        assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
+        let GraphStep::Start(job) = tab.next_graph_step(Instant::now()) else {
+            panic!("a rebuild should start");
+        };
+        tab.set_session_age(SessionAge::All);
+        assert!(tab.apply_graph(job.run()).is_some());
+        assert_eq!(tab.graph_notes()[0].path, "sessions/job.md");
     }
 
     #[test]

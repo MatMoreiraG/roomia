@@ -1,6 +1,7 @@
 //! Read and validate a plugin manifest before its package is installed or loaded.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     fmt,
     fs::{self, File},
@@ -35,11 +36,14 @@ pub(crate) const COMMON: &[&str] = &[
 pub(crate) const DANGEROUS: &[&str] = &["net", "notes", "jobs", "files"];
 const NEVER: &[&str] = &["logins", "renderer", "process", "room-config"];
 pub(crate) const DEFAULT_LEASE_DAYS: u64 = 3;
+pub(crate) const LEGACY_ORIGIN: &str = "legacy";
 
 #[derive(Debug)]
 pub struct Manifest {
     pub schema: u64,
     pub id: String,
+    // Only the installer and the installed pin can set this identity.
+    pub(crate) origin: String,
     pub name: String,
     pub version: String,
     pub kind: String,
@@ -175,6 +179,19 @@ impl fmt::Display for Problem {
 }
 
 impl Manifest {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub(crate) fn state_key(&self) -> Cow<'_, str> {
+        if self.origin == LEGACY_ORIGIN {
+            // Legacy installs own their old state in place, including keyring entries.
+            Cow::Borrowed(&self.id)
+        } else {
+            Cow::Owned(format!("{}.{}", self.id, self.origin))
+        }
+    }
+
     /// Read a local manifest, limiting the read before TOML parsing.
     pub fn read(path: &Path) -> Result<Self, Vec<Problem>> {
         let mut bytes = Vec::new();
@@ -324,6 +341,7 @@ impl Manifest {
         Self {
             schema: root.number("schema", true, 1, 1).unwrap_or_default(),
             id: root.string("id", true, valid_id).unwrap_or_default(),
+            origin: LEGACY_ORIGIN.into(),
             name: root.string("name", true, nonempty).unwrap_or_default(),
             version: root.string("version", true, semver).unwrap_or_default(),
             kind: kind.unwrap_or_default(),
@@ -616,6 +634,17 @@ pub(crate) fn valid_id(id: &str) -> Rule {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
         "Start with a lowercase ASCII letter and use at most 40 lowercase letters, digits or hyphens.",
     )
+}
+
+pub(crate) fn valid_origin(origin: &str) -> bool {
+    origin == LEGACY_ORIGIN
+        || origin.split_once('-').is_some_and(|(source, digest)| {
+            matches!(source, "url" | "folder" | "archive")
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
 }
 
 fn is_hex(value: &str, length: usize) -> bool {
