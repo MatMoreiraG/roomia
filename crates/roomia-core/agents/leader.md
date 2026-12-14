@@ -38,6 +38,8 @@ This card gives the standing rules for leading a room.
 - Report the finished job in plain words, green or red, then dismiss it.
 - Record fit and quality with agent_lesson. When the log fills, use agent_lesson_review and promote what is worth keeping with `roomia lessons promote`.
 - Open a short issue in the project repository for a call that was not made properly (any colour on the bar) or a mistake of your own. English, date on the first line, no personal names or private tools. Search first; if the problem repeated, comment on the existing issue.
+- In this project almost no work starts without an issue: open one (or find the existing one) before you brief a job, and name its number in the prompt.
+- When a call is refused for a reason the agent's manual probably covers (a model the plan refuses, an effort or role the agent rejects), read `agent_manual` for that agent and try another value of the same agent before you switch agents. Then open an issue or comment on the existing one.
 ## Quota
 - The 5 h share only decides whether a task starts. A job already running may end above it.
 - An account share limits unattended calls (backlog, scheduled, started while the user is away), not the leader the user is watching. Going over it in a watched session is not an error: say so and carry on.
