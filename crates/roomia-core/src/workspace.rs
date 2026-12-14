@@ -446,6 +446,33 @@ fn shared_git(project: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((shared_git_dir, shared_objects))
 }
 
+/// Roomia never runs `git init`: a room needs its workspace to be a git repository, because every
+/// chair works in its own git worktree. Fails with the message for the user when `folder` (or the
+/// nearest existing folder above it) is not inside a repository, before any room file is made.
+pub fn require_git_repository(folder: &Path) -> Result<()> {
+    let start = folder
+        .ancestors()
+        .find(|dir| dir.is_dir())
+        .unwrap_or(folder);
+    let start = if start.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        start
+    };
+    let output = git_command(start)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .context("git is not installed or not on PATH; roomia needs git to give each chair its own worktree")?;
+    ensure!(
+        output.status.success(),
+        "{} is not a git repository. roomia gives each chair its own git worktree, so the \
+         project folder must be a git repository. roomia does not run `git init` for you. \
+         Run this in the folder, then try again:\n\n  git init && git add -A && git commit -m \"first commit\"",
+        folder.display()
+    );
+    Ok(())
+}
+
 fn ensure_checkout_root(project: &Path) -> Result<()> {
     ensure!(
         Path::new(&git_text(project, &["rev-parse", "--show-toplevel"])?).canonicalize()?

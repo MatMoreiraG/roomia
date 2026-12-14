@@ -43,6 +43,10 @@ Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The 
   scrolling of long chair lines (`chair_marquee`).
 - graph: the Memory tab's graph. `lens` is the fisheye strength from 0 to 1 (0 turns it off).
   `density` is `light`, `medium`, `high`, `max` or `auto`.
+  `land_border` is the width in pixels of a continent border on the Map level (default 5.6, from
+  0.5 to 24). `region_name_size` scales the region names on the Map level as a multiplier
+  (default 1.25, from 0.5 to 4). `region_name_halo` is the alpha of the dark backing behind a
+  region name (default 0.85, from 0 to 1).
 - debug: switches, all off by default. A bad value reads as off, so a typo never rejects the
   theme. The only key is `fps_overlay`.
 - terminal: the leader terminal. It has its own colours; see the next section.

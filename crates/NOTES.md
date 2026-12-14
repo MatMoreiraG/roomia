@@ -473,6 +473,8 @@ jobs then share the workspace under the locks below, as before. MCP `call_agent 
 directory tracked in Git, submodules or Git LFS) the job uses the shared checkout and lock. The
 reply only warns about this when the room or the call asked for worktrees explicitly.
 
+roomia never runs `git init`. `roomia init` and the app's New room refuse a workspace that is not inside a Git repository (`workspace::require_git_repository`) before writing any room file. Windows port: git for Windows is required too, since every chair works in its own worktree.
+
 Before the room's first job checkout, the call shows a disk estimate once: the tracked files at
 HEAD and the ignored build directories (`target`, `node_modules`, `.venv`, `venv`, `build`,
 `dist`) in the workspace. The CLI prints it before a blocking call starts. MCP runs that call in
