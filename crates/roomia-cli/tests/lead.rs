@@ -1,6 +1,9 @@
 //! `roomia lead NAME` for each leader CLI, against fake executables that record their arguments
 //! and environment.
 
+// The fake leaders are shell scripts, so these tests run on Unix only.
+#![cfg(unix)]
+
 use std::{fs, path::Path, process::Command};
 
 #[cfg(unix)]
