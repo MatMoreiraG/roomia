@@ -357,7 +357,9 @@ impl RoomiaApp {
         if dialog.busy != Busy::No {
             return;
         }
-        if dialog.step == Step::Profile && let Some(input) = &mut dialog.naming {
+        if dialog.step == Step::Profile
+            && let Some(input) = &mut dialog.naming
+        {
             let typed = line_input::typed(
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers.control,
@@ -664,7 +666,10 @@ mod tests {
     fn the_trust_step_goes_back_on_escape_and_does_not_trust_on_enter() {
         assert_eq!(transition(Step::Trust, "escape"), Transition::Back);
         // Enter means "Don't trust": trust is only ever recorded by the button.
-        assert_eq!(transition(Step::Trust, "enter"), Transition::Create { trust: false });
+        assert_eq!(
+            transition(Step::Trust, "enter"),
+            Transition::Create { trust: false }
+        );
         assert_eq!(transition(Step::Trust, "x"), Transition::None);
     }
 }

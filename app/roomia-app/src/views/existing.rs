@@ -497,9 +497,14 @@ impl RoomiaApp {
                                         .text_color(hsla(c.faint))
                                         .child("jobs running in this room (left alone):"),
                                 )
-                                .children(leftovers.jobs.iter().map(|process| {
-                                    div().child(format!("{} (PID {})", process.name, process.pid))
-                                }))
+                                .children(
+                                    leftovers.jobs.iter().map(|process| {
+                                        div().child(format!(
+                                            "{} (PID {})",
+                                            process.name, process.pid
+                                        ))
+                                    }),
+                                )
                             }),
                     )
                     .when(!leftovers.replaced.is_empty(), |el| {
