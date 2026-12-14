@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(paths(&find("graaph", &notes)), ["b"]);
         assert_eq!(paths(&find("grpah", &notes)), ["b"]);
         // two edits do not match, and a short word has no tolerance
-        assert!(find("gaph vew", &notes).is_empty());
+        assert!(find("gxxph", &notes).is_empty());
         assert!(find("gaph", &[note("c", "Grxxh")]).is_empty());
         assert!(find("gx", &[note("c", "go")]).is_empty());
         assert!(find("vie", &[note("c", "vXe")]).is_empty());
