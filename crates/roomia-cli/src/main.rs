@@ -1540,407 +1540,51 @@ fn run(
     explicit_room: Option<&Path>,
 ) -> Result<()> {
     match command {
-        Action::Status { json, all } => {
-            let room = Room::open(room_path)?;
-            let view = RoomView::build(
-                &room,
-                &ViewOptions {
-                    mode: ViewMode::ReadOnly,
-                    now: Utc::now(),
-                    progress_bytes: if json { 65_536 } else { 0 },
-                },
-            )?;
-            if json {
-                // The same discovery as `rooms prune` and the app: moved rooms show where they are.
-                let rooms = RoomsIndex::read_located(all, &RoomPaths::read())?;
-                println!("{}", serde_json::json!({ "room": view, "rooms": rooms }));
-            } else {
-                println!(
-                    "{} ({}/{} chairs busy)",
-                    view.project, view.chairs.busy, view.chairs.total
-                );
-                for (id, reason) in view.outside_plan_reasons {
-                    println!("Job {id} is outside a plan. {reason}");
-                }
-            }
-        }
+        Action::Status { json, all } => status_command(json, all, room_path)?,
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         Action::Rooms {
             action: RoomsAction::Rename { name },
-        } => {
-            human_command()?;
-            rename_room(&Room::open(room_path)?, &name)?;
-        }
+        } => rooms_rename(name, room_path)?,
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         Action::Rooms {
             action: RoomsAction::RecoverRename { operation },
-        } => {
-            human_command()?;
-            let outcome = roomia_core::room_locator::recover_rename_with(
-                &operation,
-                Some(&providers::claude_code::job_channel::ClaudeChannelRename),
-            )?;
-            println!(
-                "Recovered workspace rename to {}",
-                outcome.workspace.display()
-            );
-            println!(
-                "Retained worktree records repaired: {}",
-                outcome.repaired_worktrees
-            );
-            // The interrupted process may have died before moving the saved leader sessions.
-            let room = [".roomia", "room"]
-                .into_iter()
-                .map(|name| outcome.workspace.join(name))
-                .chain([outcome.workspace.clone()])
-                .find_map(|path| Room::open(path).ok());
-            if let Some(room) = room {
-                println!(
-                    "Saved leader sessions moved: {}",
-                    repair_leader_history(&room)?
-                );
-            }
-        }
+        } => rooms_recover_rename(operation)?,
         Action::Rooms {
             action: RoomsAction::Relink { workspace },
-        } => {
-            human_command()?;
-            relink_room(&Room::open(room_path)?, workspace.as_deref())?;
-        }
+        } => rooms_relink(workspace, room_path)?,
         Action::Rooms {
             action: RoomsAction::Prune { confirm },
-        } => {
-            if confirm {
-                human_command()?;
-            }
-            let pruned = roomia_core::registry::prune_missing(confirm)?;
-            if pruned.missing.is_empty() {
-                println!("No registry entries with missing room folders.");
-            }
-            for room in &pruned.missing {
-                let action = if confirm {
-                    "Removed registry entry for"
-                } else {
-                    "Would remove registry entry for"
-                };
-                println!("{action} {}", room.display());
-            }
-            for (recorded, current) in &pruned.moved {
-                println!(
-                    "Kept {}: the room is now at {}",
-                    recorded.display(),
-                    current.display()
-                );
-            }
-            for room in &pruned.pending {
-                println!(
-                    "Kept {}: an interrupted rename fences it; `roomia status` in the room names the operation to recover",
-                    room.display()
-                );
-            }
-            if !confirm && !pruned.missing.is_empty() {
-                println!("Run `roomia rooms prune --confirm` to remove these entries.");
-            }
-        }
+        } => rooms_prune(confirm)?,
         Action::Handoff {
             command: HandoffAction::Gemini { task },
-        } => {
-            can_delegate()?;
-            println!("{}", handoff::gemini(&Room::open(room_path)?, &task)?);
-        }
-        Action::LeaderSwitch { action } => {
-            let room = Room::open(room_path)?;
-            match action {
-                LeaderSwitchAction::Request { account } => {
-                    human_command()?;
-                    println!("{}", leader_switch::request(&room, &account)?);
-                }
-                LeaderSwitchAction::Status => {
-                    let status = leader_switch::pending(&room).map(|request| {
-                        serde_json::json!({
-                            "id": request.id,
-                            "to": request.to,
-                            "requested_at": request.requested_at,
-                            "ready": leader_switch::ready(&room, &request.id),
-                        })
-                    });
-                    println!("{}", serde_json::to_string(&status)?);
-                }
-                LeaderSwitchAction::Cancel => {
-                    human_command()?;
-                    leader_switch::cancel(&room)?;
-                }
-            }
-        }
+        } => handoff_gemini(task, room_path)?,
+        Action::LeaderSwitch { action } => leader_switch_command(action, room_path)?,
         Action::Statusline {
             standalone,
             no_color,
-        } => {
-            if standalone {
-                statusline::standalone(Room::open(room_path)?.path(), no_color)?;
-            } else {
-                providers::claude_code::statusline::run(explicit_room, no_color);
-            }
-        }
-        Action::Profile { action } => match action {
-            ProfileAction::List => profiles::list()?,
-            ProfileAction::Show { name } => profiles::show(name.as_deref())?,
-            ProfileAction::Check { name } => profiles::check(&name, &cwd)?,
-            ProfileAction::Diff => profiles::diff(&Room::open(room_path)?)?,
-            ProfileAction::Reset => {
-                human_command()?;
-                profiles::reset(&Room::open(room_path)?)?;
-            }
-            ProfileAction::Set {
-                setting,
-                value,
-                reason,
-                by,
-            } => {
-                anyhow::ensure!(
-                    env::var_os("ROOMIA_ROLE").is_none(),
-                    "only the room's leader may change a room setting"
-                );
-                profiles::set(&Room::open(room_path)?, &setting, &value, &reason, &by)?;
-            }
-        },
-        Action::Settings { action } => match action {
-            SettingsAction::List { all } => {
-                print_settings(&mut io::stdout().lock(), all)?;
-            }
-        },
+        } => statusline_command(standalone, no_color, room_path, explicit_room)?,
+        Action::Profile { action } => profile_command(action, &cwd, room_path)?,
+        Action::Settings { action } => settings_command(action)?,
         Action::Setup {
             name,
             yes,
             ask,
             no_default,
-        } => {
-            human_command()?;
-            let interactive = ask || (!yes && io::stdin().is_terminal());
-            let options = profiles::SetupOptions {
-                name,
-                make_default: if no_default {
-                    Some(false)
-                } else if interactive {
-                    None
-                } else {
-                    Some(true)
-                },
-            };
-            profiles::setup(
-                &options,
-                &mut io::stdin().lock(),
-                &mut io::stdout(),
-                interactive,
-                &cwd,
-            )?;
-        }
+        } => setup_command(name, yes, ask, no_default, &cwd)?,
         Action::Init {
             workspace,
             profile,
             temporary,
-        } => {
-            human_command()?;
-            let existing = room_path.join("sessions.json").try_exists()?;
-            let configured = existing
-                || room_path.join("room.toml").try_exists()?
-                || room_path.join("routing.toml").try_exists()?;
-            // A new `.roomia` room works on the project folder that holds it, not on itself.
-            let workspace = workspace.or_else(|| {
-                (room_path.file_name().is_some_and(|name| name == ".roomia")
-                    && !room_path.join("room.toml").try_exists().unwrap_or(true))
-                .then(|| room_path.parent().map(Path::to_owned))
-                .flatten()
-                .map(|dir| {
-                    if dir.as_os_str().is_empty() {
-                        cwd.clone()
-                    } else {
-                        dir
-                    }
-                })
-            });
-            // roomia never runs `git init`; stop before any room file is written.
-            roomia_core::workspace::require_git_repository(
-                &cwd.join(workspace.as_deref().unwrap_or(room_path)),
-            )?;
-            let room = if configured {
-                // An existing room keeps its files; only missing ones are added, as before.
-                if let Some(name) = &profile {
-                    anyhow::bail!(
-                        "{} already holds a room configuration; `roomia init {name}` only \
-                         creates a new room",
-                        room_path.display()
-                    );
-                }
-                Room::init_with_workspace(room_path, workspace.as_deref())?
-            } else {
-                let first_run = profile.is_none()
-                    && env::var_os("ROOMIA_ROLE").is_none()
-                    && io::stdin().is_terminal()
-                    && roomia_core::profile::setup::first_run()?;
-                let name = if first_run {
-                    // The first room on this machine: answer the install questions first.
-                    profiles::setup(
-                        &profiles::SetupOptions {
-                            name: None,
-                            make_default: None,
-                        },
-                        &mut io::stdin().lock(),
-                        &mut io::stdout(),
-                        true,
-                        &cwd,
-                    )?
-                } else {
-                    profile.map_or_else(roomia_core::profile::default_name, Ok)?
-                };
-                let path = cwd.join(room_path);
-                let agents_from = workspace.as_ref().map_or(&path, |dir| dir);
-                let rendered = profiles::render_for_init(&name, &path, &cwd.join(agents_from))?;
-                let room = Room::init_from_profile(room_path, workspace.as_deref(), &rendered)?;
-                println!(
-                    "created a room at {} with profile {name}",
-                    room.path().display()
-                );
-                room
-            };
-            // The vault needs git; a room without it still works, so a failure is only reported.
-            if let Err(error) = roomia_core::vault::Vault::init(room.path(), &room.workspace()) {
-                eprintln!(
-                    "could not create the room vault: {error:#}; run `roomia vault init` later"
-                );
-            }
-            if temporary {
-                roomia_core::registry::mark_temporary(&room)?;
-            }
-            let _ = roomia_core::registry::register_room(room.path(), Utc::now());
-            if !trust::is_trusted(&room)? {
-                if !existing && env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {
-                    use io::Write;
-                    eprint!("{} [y/N] ", trust::question(&room.workspace()));
-                    io::stderr().flush()?;
-                    let mut answer = String::new();
-                    io::stdin().read_line(&mut answer)?;
-                    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                        trust::set(&room.workspace(), true)?;
-                    }
-                }
-                if !trust::is_trusted(&room)? {
-                    eprintln!("{}", trust::notice(&room));
-                }
-            }
-        }
-        Action::Account { action } => {
-            human_command()?;
-            match action {
-                AccountAction::Add {
-                    service,
-                    name,
-                    label,
-                    method,
-                    yes,
-                    no_login,
-                } => {
-                    let room = room_path
-                        .join("sessions.json")
-                        .is_file()
-                        .then(|| Room::open(room_path))
-                        .transpose()?;
-                    let name = account::add(
-                        &service,
-                        name.as_deref(),
-                        method.as_deref(),
-                        yes,
-                        no_login,
-                        room.as_ref().map(|room| (room, label.as_deref())),
-                    )?;
-                    println!(
-                        "done. Use it with: roomia call {name} \"task\" --plan none --reason \"standalone: Standalone task\""
-                    );
-                }
-                AccountAction::List { json } => account::list(json)?,
-                AccountAction::Login { name } => account::login(&name)?,
-                AccountAction::Remove { name } => {
-                    let registered = account::find(&name)?
-                        .with_context(|| format!("no account named {name}"))?;
-                    // `name` may be the name the user chose; the room and the registry use the id.
-                    let id = registered.name.as_str();
-                    if room_path.join("sessions.json").is_file() {
-                        let room = Room::open(room_path)?;
-                        if unlink_instance(&room, id)? {
-                            println!("unlinked {name} from this room");
-                        } else if !registered.scoped {
-                            account::remove(id)?;
-                        } else {
-                            anyhow::bail!("account {name} is not linked to this room");
-                        }
-                    } else if registered.scoped {
-                        anyhow::bail!("open the room to remove its link to {name}");
-                    } else {
-                        account::remove(id)?;
-                    }
-                }
-                AccountAction::Link {
-                    name,
-                    service,
-                    dir,
-                    yes,
-                } => {
-                    if let (Some(service), Some(dir)) = (&service, dir) {
-                        account::link(&name, service, &dir, yes)?;
-                        if room_path.join("sessions.json").is_file() {
-                            link_account(&Room::open(room_path)?, &name, None)?;
-                            account::scope(&name)?;
-                        }
-                    } else {
-                        link_account(&Room::open(room_path)?, &name, None)?;
-                    }
-                }
-                AccountAction::Alias { name, dir, remove } => {
-                    account::alias(&name, &dir, remove)?;
-                }
-                AccountAction::Order { names } => {
-                    account::order(&names)?;
-                    account::list(false)?;
-                }
-                AccountAction::Rename { name, new } => account::rename(&name, &new)?,
-            }
-        }
+        } => init_command(workspace, temporary, profile, cwd, room_path)?,
+        Action::Account { action } => account_command(action, room_path)?,
         Action::Lead {
             account,
             no_job_notifications,
             resume,
             fork,
             args,
-        } => {
-            user_terminal()?;
-            let room = Room::open(room_path)?;
-            profiles::ensure_room_valid(&room)?;
-            let resume = resume.map(|session| lead::Resume {
-                session: Some(session).filter(|session| !session.is_empty()),
-                fork,
-            });
-            lead::run(
-                &room,
-                &account,
-                &args,
-                no_job_notifications,
-                resume.as_ref(),
-            )?;
-        }
-        Action::Login { agent, yes } => {
-            human_command()?;
-            if account::find(&agent)?.is_some() {
-                account::login(&agent)?;
-            } else {
-                let room = Room::open(room_path)?;
-                let instance = core_instances::Instance::resolve(
-                    &room,
-                    &Settings::load(room.path())?,
-                    &agent,
-                )?;
-                InstanceLogin::login(&instance, yes)?;
-            }
-        }
+        } => lead_command(account, no_job_notifications, resume, fork, args, room_path)?,
+        Action::Login { agent, yes } => login_command(agent, yes, room_path)?,
         Action::Agents { manual: Some(name) } => println!(
             "{}",
             serde_json::to_string_pretty(&manual::read(
@@ -1948,49 +1592,15 @@ fn run(
                 (!name.is_empty()).then_some(name.as_str())
             )?)?
         ),
-        Action::Lessons { action } => {
-            let room = Room::open(room_path)?;
-            match action {
-                LessonAction::Add { agent, text, job } => {
-                    let result = lesson_log::add(&room, &agent, &text, job.as_deref())?;
-                    println!("{}", serde_json::to_string_pretty(&result)?);
-                }
-                LessonAction::Review { agent } => {
-                    print!("{}", lesson_log::review(&room, &agent)?.display());
-                }
-                LessonAction::Promote { agent, text, user } => {
-                    let result = lesson_log::promote(&room, &agent, &text, user)?;
-                    println!("{}", serde_json::to_string_pretty(&result)?);
-                }
-            }
-        }
-        Action::Lesson { agent, lesson } => {
-            let result = lesson_log::add(&Room::open(room_path)?, &agent, &lesson, None)?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
-        }
+        Action::Lessons { action } => lessons_command(action, room_path)?,
+        Action::Lesson { agent, lesson } => lesson_command(agent, lesson, room_path)?,
         Action::Agents { manual: None } => println!(
             "{}",
             serde_json::to_string_pretty(&agent_roles(&Room::open(room_path)?)?)?
         ),
-        Action::Trust { path, list: false } => {
-            human_command()?;
-            println!(
-                "trusted {}",
-                trust::set(&trust_path(path, explicit_room)?, true)?.display()
-            );
-        }
-        Action::Trust { list: true, .. } => {
-            for path in trust::entries()? {
-                println!("{}", path.display());
-            }
-        }
-        Action::Untrust { path } => {
-            human_command()?;
-            println!(
-                "untrusted {}",
-                trust::set(&trust_path(path, explicit_room)?, false)?.display()
-            );
-        }
+        Action::Trust { path, list: false } => trust_command(path, explicit_room)?,
+        Action::Trust { list: true, .. } => trust_list()?,
+        Action::Untrust { path } => untrust_command(path, explicit_room)?,
         Action::Limits {
             action:
                 Some(LimitsAction::Set {
@@ -2002,32 +1612,20 @@ fn run(
                     room,
                     until,
                 }),
-        } => {
-            user_terminal()?;
-            if five_hour_ask.is_some() || weekly_ask.is_some() {
-                set_with_asks(&account, (five_hour_ask, five_hour), (weekly_ask, weekly))?;
-            } else {
-                let scope = room.then(|| Room::open(room_path)).transpose()?;
-                Budgets::set(
-                    &account,
-                    five_hour,
-                    weekly,
-                    scope.as_ref().map(|room| (room.path(), until.as_deref())),
-                )?;
-            }
-        }
+        } => limits_set(
+            account,
+            five_hour,
+            weekly,
+            five_hour_ask,
+            weekly_ask,
+            room,
+            until,
+            room_path,
+        )?,
         Action::Limits {
             action: Some(LimitsAction::Clear { account, room: _ }),
-        } => {
-            user_terminal()?;
-            Budgets::clear_room(Room::open(room_path)?.path(), &account)?;
-        }
-        Action::Limits { action: None } => {
-            let scope = (explicit_room.is_some() || room_path.join("sessions.json").is_file())
-                .then(|| Room::open(room_path))
-                .transpose()?;
-            print_limits(scope.as_ref())?;
-        }
+        } => limits_clear(account, room_path)?,
+        Action::Limits { action: None } => limits_show(room_path, explicit_room)?,
         Action::Call {
             agent,
             task,
@@ -2051,141 +1649,41 @@ fn run(
             plan,
             reason,
             dry_run,
-        } => {
-            can_delegate()?;
-            let plan = calls::PlanMembership::from_cli(plan.as_deref(), reason.as_deref())?;
-            let room = Room::open(room_path)?;
-            let permissions = agent_roles(&room)?;
-            if let Some(notice) = permissions["trust_notice"].as_str() {
-                eprintln!(
-                    "{notice}; ignored settings: {}",
-                    permissions["ignored_settings"]
-                );
-            }
-            let reason = reason
-                .as_deref()
-                .and_then(|reason| reason.lines().next())
-                .map(|line| line.trim().chars().take(300).collect::<String>())
-                .filter(|line| !line.is_empty());
-            // The leader's windows before the call, kept with its reason and guess.
-            let decision = (reason.is_some() || session_hours.is_some()).then(|| {
-                let leader = providers::claude_code::running_leader();
-                let setup = briefing::estimate_inputs(&room, leader)
-                    .ok()
-                    .map(|(setup, _)| setup);
-                let ask = roomia_core::action_cost::Ask {
-                    session_hours,
-                    reasoned: reason.is_some(),
-                };
-                briefing::decision(setup.as_ref(), ask, reason.as_deref())
-            });
-            let result = calls::call(
-                &room,
-                &agent,
-                &task,
-                calls::Options {
-                    model,
-                    model_reason,
-                    allow_unknown_model,
-                    role,
-                    effort,
-                    preset,
-                    estimate: estimate.map(calls::validate_estimate).transpose()?,
-                    override_quota_prediction,
-                    read_only,
-                    worktree,
-                    no_report,
-                    timeout,
-                    paths,
-                    background: background.then_some(true),
-                    continuation,
-                    from_saved,
-                    plan: Some(plan),
-                    decision,
-                    interactive: true,
-                    dry_run,
-                    ..Default::default()
-                },
-            )?;
-            if dry_run {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else if let Some(text) = result["text"].as_str() {
-                if let Some(role) = result["role"].as_str() {
-                    eprintln!("Role: {role}");
-                }
-                if let Some(warning) = result["warning"].as_str() {
-                    eprintln!("Warning: {warning}");
-                }
-                if let Some(warnings) = result["warnings"].as_array() {
-                    for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
-                        if !result["warning"]
-                            .as_str()
-                            .is_some_and(|existing| existing.contains(warning))
-                        {
-                            eprintln!("Warning: {warning}");
-                        }
-                    }
-                }
-                println!("{text}");
-            } else {
-                println!("{result}");
-            }
-        }
-        Action::Estimates { action: None } => {
-            print!(
-                "{}",
-                roomia_core::estimates::table(Room::open(room_path)?.path())
-            );
-        }
+        } => call_command(
+            agent,
+            task,
+            model,
+            model_reason,
+            allow_unknown_model,
+            role,
+            effort,
+            preset,
+            estimate,
+            override_quota_prediction,
+            read_only,
+            worktree,
+            no_report,
+            timeout,
+            paths,
+            background,
+            continuation,
+            from_saved,
+            session_hours,
+            plan,
+            reason,
+            dry_run,
+            room_path,
+        )?,
+        Action::Estimates { action: None } => estimates_table(room_path)?,
         Action::Estimates {
             action: Some(EstimatesAction::Backtest),
-        } => {
-            print!(
-                "{}",
-                roomia_core::estimates_backtest::run(Room::open(room_path)?.path())
-            );
-        }
-        Action::Cost { since, by } => {
-            print!("{}", cost::table(&Room::open(room_path)?, since, by)?);
-        }
+        } => estimates_backtest(room_path)?,
+        Action::Cost { since, by } => cost_command(since, by, room_path)?,
         Action::Jobs {
             json,
             wait_finish,
             timeout,
-        } => {
-            let room = Room::open(room_path)?;
-            let jobs = Jobs::new(&room);
-            if let Some(id) = wait_finish {
-                println!("{}", jobs.wait_finish(&id, timeout)?);
-            } else if json {
-                let mut status = jobs.status(None)?;
-                if let Some(owed) = jobs.owed() {
-                    status["owed"] = owed.into();
-                }
-                println!("{status}");
-            } else {
-                for job in jobs.overview()? {
-                    println!(
-                        "{}  {}  {}{}",
-                        job["label"].as_str().unwrap_or_default(),
-                        job["agent"].as_str().unwrap_or_default(),
-                        job["task"].as_str().unwrap_or_default(),
-                        job["phase"]
-                            .as_str()
-                            .map_or_else(String::new, |phase| format!(" · {phase}"))
-                    );
-                    // C13: the full ask of a job stopped at a limit, indented under its line.
-                    if let Some(message) = job["message"].as_str() {
-                        for line in message.lines() {
-                            println!("    {line}");
-                        }
-                    }
-                }
-                if let Some(owed) = jobs.owed() {
-                    println!("owed: {owed}");
-                }
-            }
-        }
+        } => jobs_command(json, wait_finish, timeout, room_path)?,
         Action::Job {
             id,
             target,
@@ -2193,62 +1691,7 @@ fn run(
             timeout,
             until,
             recover,
-        } => {
-            let room = Room::open(room_path)?;
-            let jobs = Jobs::new(&room);
-            if recover {
-                anyhow::ensure!(
-                    !matches!(id.as_str(), "cancel" | "wait" | "dismiss"),
-                    "--recover takes a job id: roomia job ID --recover"
-                );
-                let id = jobs.resolve_job_id(&id)?;
-                let steps = roomia_core::workspace::recovery_for(&room, &id)
-                    .with_context(|| format!("job {id} has no kept checkout to recover"))?;
-                println!("{steps}");
-                return Ok(());
-            }
-            anyhow::ensure!(
-                timeout.is_none() || id == "wait",
-                "--timeout requires job wait"
-            );
-            anyhow::ensure!(
-                (until.is_none() && more.is_empty()) || id == "wait",
-                "several job ids and --until require job wait"
-            );
-            match id.as_str() {
-                "cancel" => println!(
-                    "{}",
-                    jobs.cancel(target.as_deref().context("missing job id to cancel")?)?
-                ),
-                "dismiss" => {
-                    human_command()?;
-                    let id = target.as_deref().context("missing job id to dismiss")?;
-                    println!("{}", jobs.dismiss_as(id, Dismissal::Chair)?);
-                }
-                "wait" => {
-                    let first = target.as_deref().context("missing job id to wait for")?;
-                    if more.is_empty() {
-                        // One id keeps the plain result output.
-                        println!("{}", jobs.wait(first, timeout)?);
-                    } else {
-                        let ids: Vec<&str> = std::iter::once(first)
-                            .chain(more.iter().map(String::as_str))
-                            .collect();
-                        let all = until == Some(WaitUntil::All);
-                        println!("{}", jobs.wait_many(&ids, all, timeout)?);
-                    }
-                }
-                _ => {
-                    anyhow::ensure!(target.is_none(), "unexpected second job id");
-                    let mut status = jobs.status(Some(&id))?;
-                    if status["status"] == "done" {
-                        let id = status["id"].as_str().context("missing job id")?;
-                        status["result"] = jobs.result(&format!("id {id}"))?;
-                    }
-                    println!("{status}");
-                }
-            }
-        }
+        } => job_command(id, target, more, timeout, until, recover, room_path)?,
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
         Action::Tests {
             action: TestsAction::Detect { write },
@@ -2256,52 +1699,10 @@ fn run(
             "{}",
             roomia_core::test_runner::detect_config(&Room::open(room_path)?, write)?
         ),
-        Action::Languages { action } => {
-            // Listing and scanning read `<room>/languages` from any existing folder.
-            let room_dir = room_path.is_dir().then_some(room_path);
-            let text = match action.unwrap_or(LanguagesAction::List) {
-                LanguagesAction::List => languages::list(room_dir)?,
-                LanguagesAction::Approve { id } => {
-                    languages::approve(&Room::open(room_path)?, &id)?
-                }
-                LanguagesAction::Scan { files } => languages::scan(room_dir, &files)?,
-            };
-            print!("{text}");
-        }
+        Action::Languages { action } => languages_command(action, room_path)?,
         Action::Plugin { action } => plugin::run(action, room_path),
-        Action::Check { dir, base } => {
-            let room = Room::open(room_path)?;
-            let (text, code) = check_text(roomia_core::check::run_in(
-                &room,
-                dir.as_deref(),
-                base.as_deref(),
-            )?);
-            println!("{text}");
-            if code != 0 {
-                std::process::exit(code);
-            }
-        }
-        Action::Inbox { clear } => {
-            let room = Room::open(room_path)?;
-            if clear {
-                let dropped = roomia_core::events::mark_all_delivered(room.path())?;
-                println!("dropped {dropped} events");
-            } else {
-                let unread = roomia_core::events::unread(room.path());
-                println!("{} unread", unread.len());
-                for event in unread.iter().take(20) {
-                    println!(
-                        "{}  {}  {}",
-                        event.seq,
-                        event.kind.name(),
-                        roomia_core::events::first_line(&event.line, 160)
-                    );
-                }
-                if unread.len() > 20 {
-                    println!("... {} more", unread.len() - 20);
-                }
-            }
-        }
+        Action::Check { dir, base } => check_command(dir, base, room_path)?,
+        Action::Inbox { clear } => inbox_command(clear, room_path)?,
         Action::Worktrees {
             action: Some(WorktreesAction::Remove { id, yes }),
             ..
@@ -2321,207 +1722,10 @@ fn run(
             tier,
             kind,
             session_hours,
-        } => {
-            let room = Room::open(room_path)?;
-            let decision = route_task(
-                &room,
-                &task,
-                tier,
-                kind.as_deref(),
-                &Settings::load(room.path())?,
-            )?;
-            let picks: Vec<_> = decision
-                .ranked
-                .iter()
-                .take(2)
-                .map(|candidate| candidate.agent.clone())
-                .collect();
-            let decision = decision.shown(&roomia_core::names::Names::load());
-            println!("{}", decision.reason);
-            for candidate in decision.ranked {
-                println!(
-                    "{} (model {}, weight {}, {})",
-                    candidate.agent,
-                    candidate.model.as_deref().unwrap_or("CLI default"),
-                    candidate.weight,
-                    candidate.headroom_description()
-                );
-            }
-            let leader = providers::claude_code::running_leader();
-            let picks: Vec<_> = picks.iter().map(String::as_str).collect();
-            let ask = roomia_core::action_cost::Ask {
-                session_hours,
-                reasoned: false,
-            };
-            if let Ok(estimate) = briefing::estimate(&room, leader, &picks, &task, ask) {
-                println!("{estimate}");
-            }
-        }
-        Action::Plan { action } => {
-            let room = Room::open(room_path)?;
-            match action {
-                PlanAction::Propose {
-                    goal,
-                    paths,
-                    tier,
-                    kind,
-                    max_tasks,
-                } => {
-                    let leader = providers::claude_code::running_leader();
-                    let proposal = plan::propose(
-                        &room,
-                        plan::Request {
-                            goal: &goal,
-                            paths: &paths,
-                            tier,
-                            kind,
-                            max_tasks,
-                            client: leader,
-                        },
-                    )?;
-                    let names = roomia_core::names::Names::load();
-                    println!("{}", proposal.text(|agent| names.show(agent).to_owned()));
-                    println!(
-                        "Prompts: {}. Dispatch: roomia plan dispatch {}",
-                        roomia_core::plan::Plan::path(room.path(), &proposal.id)?.display(),
-                        proposal.id
-                    );
-                }
-                PlanAction::Dispatch { id, tasks, agents } => {
-                    can_delegate()?;
-                    let reply = plan::dispatch(
-                        &room,
-                        &id,
-                        plan::Dispatch {
-                            tasks: (!tasks.is_empty()).then_some(tasks),
-                            agents: agents.into_iter().collect(),
-                            mcp: false,
-                            unattended: false,
-                        },
-                    )?;
-                    plan::print_status(&reply);
-                }
-                PlanAction::Status { id } => {
-                    let proposal = roomia_core::plan::Plan::load(room.path(), &id)?;
-                    plan::print_status(&plan::status(&room, &proposal)?);
-                }
-            }
-        }
-        Action::Vault { action } => {
-            let room = Room::open(room_path)?;
-            match action {
-                VaultAction::Init { no_instructions } => {
-                    print!("{}", vault::init(&room, !no_instructions)?);
-                }
-                VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
-                VaultAction::Stats => print!("{}", vault::stats(&room)?),
-                VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
-                VaultAction::Scaffold { apply } => print!("{}", vault::scaffold(&room, apply)?),
-                VaultAction::Migrate { apply } => print!("{}", vault::migrate(&room, apply)?),
-                VaultAction::Rebuild => print!("{}", vault::rebuild(&room)?),
-                VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
-                VaultAction::Find { term } => print!("{}", vault::find(&room, &term.join(" "))?),
-                VaultAction::Garden {
-                    plan: _,
-                    apply,
-                    only,
-                    packet,
-                    count,
-                } => print!(
-                    "{}",
-                    vault::garden(&room, &cwd, apply, only.as_deref(), packet, count)?
-                ),
-                VaultAction::Review {
-                    apply,
-                    count,
-                    agent,
-                    model,
-                } => print!(
-                    "{}",
-                    vault::review(&room, apply, count, agent.as_deref(), model.as_deref())?
-                ),
-                VaultAction::Log {
-                    agent,
-                    about,
-                    outcome,
-                    since,
-                } => print!(
-                    "{}",
-                    vault::log(
-                        &room,
-                        &roomia_core::vault::retrieve::LogFilter {
-                            agent: agent.as_deref(),
-                            about: about.as_deref(),
-                            outcome: outcome.as_deref(),
-                            since: since.as_deref(),
-                        },
-                    )?
-                ),
-                VaultAction::Coverage { only, strict } => {
-                    let (text, failed) = vault::coverage(&room, only.as_deref())?;
-                    print!("{text}");
-                    if strict && failed {
-                        std::process::exit(1);
-                    }
-                }
-                VaultAction::Lint { strict, json } => {
-                    let (text, failed) = vault::lint(&room, json)?;
-                    print!("{text}");
-                    if strict && failed {
-                        std::process::exit(1);
-                    }
-                }
-            }
-        }
-        Action::Note { action } => {
-            use roomia_core::vault::NoteChange;
-
-            let room = Room::open(room_path)?;
-            match action {
-                NoteAction::New {
-                    kind,
-                    summary,
-                    paths,
-                    scope,
-                    title,
-                    aliases,
-                } => {
-                    if let Some(path) = vault::new_note(
-                        &room,
-                        &cwd,
-                        &kind,
-                        &summary,
-                        paths,
-                        scope.as_deref(),
-                        title.as_deref(),
-                        aliases,
-                    )? {
-                        println!("{}", path.display());
-                    }
-                }
-                NoteAction::Comment { slug, text } => {
-                    vault::change_note(&room, &slug, NoteChange::Comment(text))?;
-                }
-                NoteAction::Ok { slug } => vault::change_note(&room, &slug, NoteChange::Ok)?,
-                NoteAction::Mark {
-                    slug,
-                    status,
-                    reason,
-                } => {
-                    vault::change_note(&room, &slug, NoteChange::Mark { status, reason })?;
-                }
-                NoteAction::List { status } => {
-                    print!("{}", vault::list_notes(&room, status.as_deref())?);
-                }
-                NoteAction::Status { mut args } => {
-                    let status = args.pop().context("a status is required")?;
-                    for slug in &args {
-                        vault::change_note(&room, slug, NoteChange::Status(status.clone()))
-                            .with_context(|| format!("note {slug} (set {status})"))?;
-                    }
-                }
-            }
-        }
+        } => route_command(task, tier, kind, session_hours, room_path)?,
+        Action::Plan { action } => plan_command(action, room_path)?,
+        Action::Vault { action } => vault_command(action, &cwd, room_path)?,
+        Action::Note { action } => note_command(action, &cwd, room_path)?,
         Action::Session {
             action:
                 SessionAction::Note {
@@ -2532,89 +1736,9 @@ fn run(
                     decisions,
                     left,
                 },
-        } => {
-            human_command()?;
-            let room = Room::open(room_path)?;
-            let sections = roomia_core::vault::LeaderSections {
-                asked,
-                done,
-                went_wrong,
-                learned,
-                decisions,
-                left,
-            };
-            println!("{}", lead::session_note(&room, sections)?);
-        }
+        } => session_note(asked, done, went_wrong, learned, decisions, left, room_path)?,
         #[cfg(target_os = "linux")]
-        Action::Worker { once, max_hours } => {
-            human_command()?;
-            let room = Room::open(room_path)?;
-            profiles::ensure_room_valid(&room)?;
-            let max_duration = max_hours
-                .map(|hours| Duration::try_from_secs_f64(hours * 3600.0))
-                .transpose()
-                .context("--max-hours must be finite and nonnegative")?;
-            use roomia_core::platform::linux::{install_worker_shutdown, worker_stop_requested};
-            install_worker_shutdown()?;
-            worker::run(
-                &room,
-                once,
-                max_duration,
-                worker_stop_requested,
-                |agent, prompt| {
-                    let policy = RoomPolicy::load(room.path())?;
-                    // C11: through the one door, the worker gets the same job record, lock
-                    // and quota check as the leader's calls.
-                    if policy.runner()? == roomia_core::call_policy::Runner::Detached {
-                        return calls::worker_call(&room, agent, prompt);
-                    }
-                    let settings = Settings::load(room.path())?;
-                    let names = if agent == "auto" {
-                        route_task(&room, prompt, None, None, &settings)?
-                            .ranked
-                            .into_iter()
-                            .map(|candidate| candidate.agent)
-                            .collect()
-                    } else {
-                        vec![agent.to_owned()]
-                    };
-                    let call_defaults = roomia_core::settings::SettingsFile::load_default()
-                        .map(|file| file.settings().call_defaults.clone())
-                        .unwrap_or_default();
-                    let mut names = names.into_iter().peekable();
-                    while let Some(name) = names.next() {
-                        let instance = core_instances::Instance::resolve(&room, &settings, &name)?;
-                        let (mut config, _) = calls::config(
-                            &name,
-                            instance.account_name(),
-                            &Default::default(),
-                            &settings,
-                            &policy,
-                            &call_defaults,
-                        );
-                        instance.configure(&mut config);
-                        calls::choose_model_row(
-                            &mut config,
-                            &instance,
-                            None,
-                            agent == "auto",
-                            &call_defaults,
-                        );
-                        instance.bind_login(&mut config)?;
-                        let adapter = instance.adapter().adapter(config);
-                        let result = adapter.call(&room, prompt);
-                        if names.peek().is_none()
-                            || !result
-                                .as_ref()
-                                .is_err_and(|error| error.is::<roomia_core::quota::LimitReached>())
-                        {
-                            return Ok((adapter.name().to_owned(), result));
-                        }
-                    }
-                    anyhow::bail!("no agent to call")
-                },
-            )?;
-        }
+        Action::Worker { once, max_hours } => worker_command(once, max_hours, room_path)?,
         Action::Backlog {
             command:
                 BacklogAction::Add {
@@ -2623,206 +1747,1356 @@ fn run(
                     verify,
                     repeat,
                 },
-        } => {
-            human_command()?;
-            let room = Room::open(room_path)?;
-            if let Some(agent) = agent.as_deref().filter(|agent| *agent != "auto") {
-                core_instances::Instance::resolve(&room, &Settings::load(room.path())?, agent)?;
-            }
-            let path = worker::add(&room, &task, agent.as_deref(), verify.as_deref(), repeat)?;
-            println!("{}", path.display());
-        }
+        } => backlog_add(task, agent, verify, repeat, room_path)?,
         Action::Backlog {
             command: BacklogAction::AddDoc { modules },
-        } => {
-            // The prompt and verify command are fixed; only a checked module path varies.
-            let room = Room::open(room_path)?;
-            for module in &modules {
-                println!("{}", worker::add_doc(&room, module)?.display());
-            }
-        }
+        } => backlog_add_doc(modules, room_path)?,
         Action::Backlog {
             command: BacklogAction::List,
-        } => {
-            let room = Room::open(room_path)?;
-            for (path, approved) in worker::list(&room)? {
-                let mut status = if approved {
-                    "approved".to_owned()
-                } else {
-                    "pending approval".to_owned()
-                };
-                if let Some(waiting) = worker::waiting(&room, &path)? {
-                    status.push_str(&format!(" — {waiting}"));
-                }
-                println!(
-                    "{} — {status}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                );
-            }
-        }
+        } => backlog_list(room_path)?,
         Action::Local {
             command: LocalAction::Busy,
-        } => {
-            let busy = roomia_core::adapters::local::busy(&Room::open(room_path)?)?;
-            if busy.is_busy() {
-                println!("busy: {busy}");
-            } else {
-                println!("idle: {busy}");
-                std::process::exit(1);
-            }
-        }
-        Action::Mail { command } => {
-            let room = Room::open(room_path)?;
-            match command {
-                MailAction::Await => {
-                    match roomia_core::leader_mail::listen(
-                        room.path(),
-                        roomia_core::leader_mail::POLL,
-                    )? {
-                        roomia_core::leader_mail::Listen::Mail(number) => {
-                            println!("mail {number}");
-                        }
-                        roomia_core::leader_mail::Listen::Busy => {
-                            eprintln!("another roomia mail await is already listening");
-                            std::process::exit(2);
-                        }
-                    }
-                }
-                MailAction::Read => {
-                    human_command()?;
-                    println!("{}", roomia_core::leader_mail::read_text(room.path())?);
-                }
-            }
-        }
+        } => local_busy(room_path)?,
+        Action::Mail { command } => mail_command(command, room_path)?,
         Action::Backlog {
             command: BacklogAction::Approve { file },
-        } => {
-            human_command()?;
-            worker::approve(&Room::open(room_path)?, &file, io::stdout().lock())?;
-        }
+        } => backlog_approve(file, room_path)?,
         Action::Quota {
             agent,
             refresh,
             force,
+        } => quota_command(agent, refresh, force, room_path)?,
+        Action::Briefing { leader } => briefing_command(leader, room_path)?,
+        Action::Open { agent, run } => open_command_run(agent, run, room_path)?,
+        Action::Mcp {
+            channel,
+            print_instructions,
+        } => mcp_command(channel, print_instructions, room_path)?,
+    }
+    Ok(())
+}
+
+fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    let view = RoomView::build(
+        &room,
+        &ViewOptions {
+            mode: ViewMode::ReadOnly,
+            now: Utc::now(),
+            progress_bytes: if json { 65_536 } else { 0 },
+        },
+    )?;
+    if json {
+        // The same discovery as `rooms prune` and the app: moved rooms show where they are.
+        let rooms = RoomsIndex::read_located(all, &RoomPaths::read())?;
+        println!("{}", serde_json::json!({ "room": view, "rooms": rooms }));
+    } else {
+        println!(
+            "{} ({}/{} chairs busy)",
+            view.project, view.chairs.busy, view.chairs.total
+        );
+        for (id, reason) in view.outside_plan_reasons {
+            println!("Job {id} is outside a plan. {reason}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rooms_rename(name: String, room_path: &Path) -> Result<()> {
+    human_command()?;
+    rename_room(&Room::open(room_path)?, &name)?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rooms_recover_rename(operation: String) -> Result<()> {
+    human_command()?;
+    let outcome = roomia_core::room_locator::recover_rename_with(
+        &operation,
+        Some(&providers::claude_code::job_channel::ClaudeChannelRename),
+    )?;
+    println!(
+        "Recovered workspace rename to {}",
+        outcome.workspace.display()
+    );
+    println!(
+        "Retained worktree records repaired: {}",
+        outcome.repaired_worktrees
+    );
+    // The interrupted process may have died before moving the saved leader sessions.
+    let room = [".roomia", "room"]
+        .into_iter()
+        .map(|name| outcome.workspace.join(name))
+        .chain([outcome.workspace.clone()])
+        .find_map(|path| Room::open(path).ok());
+    if let Some(room) = room {
+        println!(
+            "Saved leader sessions moved: {}",
+            repair_leader_history(&room)?
+        );
+    }
+    Ok(())
+}
+
+fn rooms_relink(workspace: Option<PathBuf>, room_path: &Path) -> Result<()> {
+    human_command()?;
+    relink_room(&Room::open(room_path)?, workspace.as_deref())?;
+    Ok(())
+}
+
+fn rooms_prune(confirm: bool) -> Result<()> {
+    if confirm {
+        human_command()?;
+    }
+    let pruned = roomia_core::registry::prune_missing(confirm)?;
+    if pruned.missing.is_empty() {
+        println!("No registry entries with missing room folders.");
+    }
+    for room in &pruned.missing {
+        let action = if confirm {
+            "Removed registry entry for"
+        } else {
+            "Would remove registry entry for"
+        };
+        println!("{action} {}", room.display());
+    }
+    for (recorded, current) in &pruned.moved {
+        println!(
+            "Kept {}: the room is now at {}",
+            recorded.display(),
+            current.display()
+        );
+    }
+    for room in &pruned.pending {
+        println!(
+            "Kept {}: an interrupted rename fences it; `roomia status` in the room names the operation to recover",
+            room.display()
+        );
+    }
+    if !confirm && !pruned.missing.is_empty() {
+        println!("Run `roomia rooms prune --confirm` to remove these entries.");
+    }
+    Ok(())
+}
+
+fn handoff_gemini(task: String, room_path: &Path) -> Result<()> {
+    can_delegate()?;
+    println!("{}", handoff::gemini(&Room::open(room_path)?, &task)?);
+    Ok(())
+}
+
+fn leader_switch_command(action: LeaderSwitchAction, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    match action {
+        LeaderSwitchAction::Request { account } => {
+            human_command()?;
+            println!("{}", leader_switch::request(&room, &account)?);
+        }
+        LeaderSwitchAction::Status => {
+            let status = leader_switch::pending(&room).map(|request| {
+                serde_json::json!({
+                    "id": request.id,
+                    "to": request.to,
+                    "requested_at": request.requested_at,
+                    "ready": leader_switch::ready(&room, &request.id),
+                })
+            });
+            println!("{}", serde_json::to_string(&status)?);
+        }
+        LeaderSwitchAction::Cancel => {
+            human_command()?;
+            leader_switch::cancel(&room)?;
+        }
+    }
+    Ok(())
+}
+
+fn statusline_command(
+    standalone: bool,
+    no_color: bool,
+    room_path: &Path,
+    explicit_room: Option<&Path>,
+) -> Result<()> {
+    if standalone {
+        statusline::standalone(Room::open(room_path)?.path(), no_color)?;
+    } else {
+        providers::claude_code::statusline::run(explicit_room, no_color);
+    }
+    Ok(())
+}
+
+fn setup_command(
+    name: Option<String>,
+    yes: bool,
+    ask: bool,
+    no_default: bool,
+    cwd: &Path,
+) -> Result<()> {
+    human_command()?;
+    let interactive = ask || (!yes && io::stdin().is_terminal());
+    let options = profiles::SetupOptions {
+        name,
+        make_default: if no_default {
+            Some(false)
+        } else if interactive {
+            None
+        } else {
+            Some(true)
+        },
+    };
+    profiles::setup(
+        &options,
+        &mut io::stdin().lock(),
+        &mut io::stdout(),
+        interactive,
+        cwd,
+    )?;
+    Ok(())
+}
+
+fn init_command(
+    workspace: Option<PathBuf>,
+    temporary: bool,
+    profile: Option<String>,
+    cwd: PathBuf,
+    room_path: &Path,
+) -> Result<()> {
+    human_command()?;
+    let existing = room_path.join("sessions.json").try_exists()?;
+    let configured = existing
+        || room_path.join("room.toml").try_exists()?
+        || room_path.join("routing.toml").try_exists()?;
+    // A new `.roomia` room works on the project folder that holds it, not on itself.
+    let workspace = workspace.or_else(|| {
+        (room_path.file_name().is_some_and(|name| name == ".roomia")
+            && !room_path.join("room.toml").try_exists().unwrap_or(true))
+        .then(|| room_path.parent().map(Path::to_owned))
+        .flatten()
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                cwd.clone()
+            } else {
+                dir
+            }
+        })
+    });
+    // roomia never runs `git init`; stop before any room file is written.
+    roomia_core::workspace::require_git_repository(
+        &cwd.join(workspace.as_deref().unwrap_or(room_path)),
+    )?;
+    let room = if configured {
+        // An existing room keeps its files; only missing ones are added, as before.
+        if let Some(name) = &profile {
+            anyhow::bail!(
+                "{} already holds a room configuration; `roomia init {name}` only \
+                 creates a new room",
+                room_path.display()
+            );
+        }
+        Room::init_with_workspace(room_path, workspace.as_deref())?
+    } else {
+        let first_run = profile.is_none()
+            && env::var_os("ROOMIA_ROLE").is_none()
+            && io::stdin().is_terminal()
+            && roomia_core::profile::setup::first_run()?;
+        let name = if first_run {
+            // The first room on this machine: answer the install questions first.
+            profiles::setup(
+                &profiles::SetupOptions {
+                    name: None,
+                    make_default: None,
+                },
+                &mut io::stdin().lock(),
+                &mut io::stdout(),
+                true,
+                &cwd,
+            )?
+        } else {
+            profile.map_or_else(roomia_core::profile::default_name, Ok)?
+        };
+        let path = cwd.join(room_path);
+        let agents_from = workspace.as_ref().map_or(&path, |dir| dir);
+        let rendered = profiles::render_for_init(&name, &path, &cwd.join(agents_from))?;
+        let room = Room::init_from_profile(room_path, workspace.as_deref(), &rendered)?;
+        println!(
+            "created a room at {} with profile {name}",
+            room.path().display()
+        );
+        room
+    };
+    // The vault needs git; a room without it still works, so a failure is only reported.
+    if let Err(error) = roomia_core::vault::Vault::init(room.path(), &room.workspace()) {
+        eprintln!("could not create the room vault: {error:#}; run `roomia vault init` later");
+    }
+    if temporary {
+        roomia_core::registry::mark_temporary(&room)?;
+    }
+    let _ = roomia_core::registry::register_room(room.path(), Utc::now());
+    if !trust::is_trusted(&room)? {
+        if !existing && env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {
+            use io::Write;
+            eprint!("{} [y/N] ", trust::question(&room.workspace()));
+            io::stderr().flush()?;
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer)?;
+            if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                trust::set(&room.workspace(), true)?;
+            }
+        }
+        if !trust::is_trusted(&room)? {
+            eprintln!("{}", trust::notice(&room));
+        }
+    }
+    Ok(())
+}
+
+fn account_command(action: AccountAction, room_path: &Path) -> Result<()> {
+    human_command()?;
+    match action {
+        AccountAction::Add {
+            service,
+            name,
+            label,
+            method,
+            yes,
+            no_login,
         } => {
             let room = room_path
                 .join("sessions.json")
                 .is_file()
                 .then(|| Room::open(room_path))
                 .transpose()?;
-            let path = room.as_ref().map_or(room_path, Room::path);
-            let settings = Settings::load(path)?;
-            let selected = core_instances::quota_instances(path, &settings, agent.as_deref())?;
-            let workspace = room
-                .as_ref()
-                .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
-            instances::refresh_quotas(path, &workspace, &settings, &selected)?;
-            core_instances::learn_opencode_providers(&selected);
-            if refresh {
-                for line in instances::refresh_accounts(
-                    path,
-                    &workspace,
-                    &settings,
-                    &selected,
-                    agent.is_some(),
-                    force,
-                ) {
-                    println!("{line}");
-                }
-            }
-            let quotas = core_instances::quotas(path, &settings, &selected)?;
-            let now = Utc::now();
-            println!("{:<16} Quota", "Account");
-            let names = roomia_core::names::Names::load();
-            for core_instances::AccountQuota {
-                quota,
-                agents,
-                providers,
-                ..
-            } in quotas
-            {
-                let aliases = agents
-                    .iter()
-                    .filter(|name| **name != quota.agent)
-                    .map(|name| names.show(name))
-                    .collect::<Vec<_>>();
-                let shown = names.show(&quota.agent);
-                let name = if aliases.is_empty() {
-                    shown.to_owned()
-                } else {
-                    format!("{shown} ({})", aliases.join(", "))
-                };
-                let mut details = quota
-                    .windows
-                    .iter()
-                    .map(|window| {
-                        let mut display = quota.display(window, now);
-                        if quota.limit_for(window).is_none() {
-                            display = format!("{} {display}", window.name);
-                        }
-                        if let Some(age) = window.short_age(now) {
-                            let stale = if window.display_stale(now) {
-                                ", stale"
-                            } else {
-                                ""
-                            };
-                            display.push_str(&format!(" ({age}{stale})"));
-                        }
-                        if let Some(note) = window.note(&quota.agent, now) {
-                            display.push_str(&format!(" ({note})"));
-                        }
-                        display
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(error) = &quota.error {
-                    details.push(error.clone());
-                }
-                println!("{name:<16} {}", details.join(" · "));
-                for provider in &providers {
-                    println!("  {:<14} {}", provider.name, provider_line(provider, now));
-                }
-            }
-        }
-        Action::Briefing { leader } => {
-            let room = Room::open(room_path)?;
-            let leader =
-                leader.or_else(|| providers::claude_code::running_leader().map(Into::into));
-            println!("{}", briefing::brief(&room, leader.as_deref())?.1);
-        }
-        Action::Open { agent, run } => {
-            let room = Room::open(room_path)?;
-            if run {
-                user_terminal()?;
-                let (instance, mut config) = interactive_instance(&agent, &room)?;
-                instance.bind_login(&mut config)?;
-                let mut command = interactive_command(&instance, &config, &room)?;
-                config.env_args(&mut command, instance.adapter().name());
-                command.env(core_instances::LEADER_VAR, instance.account_name());
-                return Err(roomia_core::platform::exec(command).into());
-            }
-            let command = open_command(&agent, &room)?;
-            eprintln!("Interactive sessions do not take workspace locks.");
-            println!("{command}");
-        }
-        Action::Mcp {
-            channel,
-            print_instructions,
-        } => {
-            let room = Room::open(room_path)?;
-            if print_instructions {
-                human_command()?;
-                println!("{}", mcp::startup_sections(&room).concat());
-                return Ok(());
-            }
-            profiles::ensure_room_valid(&room)?;
-            mcp::serve(
-                &room,
-                io::stdin().lock(),
-                io::stdout(),
-                channel.claude_channel,
+            let name = account::add(
+                &service,
+                name.as_deref(),
+                method.as_deref(),
+                yes,
+                no_login,
+                room.as_ref().map(|room| (room, label.as_deref())),
             )?;
+            println!(
+                "done. Use it with: roomia call {name} \"task\" --plan none --reason \"standalone: Standalone task\""
+            );
+        }
+        AccountAction::List { json } => account::list(json)?,
+        AccountAction::Login { name } => account::login(&name)?,
+        AccountAction::Remove { name } => {
+            let registered =
+                account::find(&name)?.with_context(|| format!("no account named {name}"))?;
+            // `name` may be the name the user chose; the room and the registry use the id.
+            let id = registered.name.as_str();
+            if room_path.join("sessions.json").is_file() {
+                let room = Room::open(room_path)?;
+                if unlink_instance(&room, id)? {
+                    println!("unlinked {name} from this room");
+                } else if !registered.scoped {
+                    account::remove(id)?;
+                } else {
+                    anyhow::bail!("account {name} is not linked to this room");
+                }
+            } else if registered.scoped {
+                anyhow::bail!("open the room to remove its link to {name}");
+            } else {
+                account::remove(id)?;
+            }
+        }
+        AccountAction::Link {
+            name,
+            service,
+            dir,
+            yes,
+        } => {
+            if let (Some(service), Some(dir)) = (&service, dir) {
+                account::link(&name, service, &dir, yes)?;
+                if room_path.join("sessions.json").is_file() {
+                    link_account(&Room::open(room_path)?, &name, None)?;
+                    account::scope(&name)?;
+                }
+            } else {
+                link_account(&Room::open(room_path)?, &name, None)?;
+            }
+        }
+        AccountAction::Alias { name, dir, remove } => {
+            account::alias(&name, &dir, remove)?;
+        }
+        AccountAction::Order { names } => {
+            account::order(&names)?;
+            account::list(false)?;
+        }
+        AccountAction::Rename { name, new } => account::rename(&name, &new)?,
+    }
+    Ok(())
+}
+
+fn lead_command(
+    account: String,
+    no_job_notifications: bool,
+    resume: Option<String>,
+    fork: bool,
+    args: Vec<String>,
+    room_path: &Path,
+) -> Result<()> {
+    user_terminal()?;
+    let room = Room::open(room_path)?;
+    profiles::ensure_room_valid(&room)?;
+    let resume = resume.map(|session| lead::Resume {
+        session: Some(session).filter(|session| !session.is_empty()),
+        fork,
+    });
+    lead::run(
+        &room,
+        &account,
+        &args,
+        no_job_notifications,
+        resume.as_ref(),
+    )?;
+    Ok(())
+}
+
+fn login_command(agent: String, yes: bool, room_path: &Path) -> Result<()> {
+    human_command()?;
+    if account::find(&agent)?.is_some() {
+        account::login(&agent)?;
+    } else {
+        let room = Room::open(room_path)?;
+        let instance =
+            core_instances::Instance::resolve(&room, &Settings::load(room.path())?, &agent)?;
+        InstanceLogin::login(&instance, yes)?;
+    }
+    Ok(())
+}
+
+fn lessons_command(action: LessonAction, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    match action {
+        LessonAction::Add { agent, text, job } => {
+            let result = lesson_log::add(&room, &agent, &text, job.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        LessonAction::Review { agent } => {
+            print!("{}", lesson_log::review(&room, &agent)?.display());
+        }
+        LessonAction::Promote { agent, text, user } => {
+            let result = lesson_log::promote(&room, &agent, &text, user)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }
+    Ok(())
+}
+
+fn lesson_command(agent: String, lesson: String, room_path: &Path) -> Result<()> {
+    let result = lesson_log::add(&Room::open(room_path)?, &agent, &lesson, None)?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+fn trust_command(path: Option<PathBuf>, explicit_room: Option<&Path>) -> Result<()> {
+    human_command()?;
+    println!(
+        "trusted {}",
+        trust::set(&trust_path(path, explicit_room)?, true)?.display()
+    );
+    Ok(())
+}
+
+fn trust_list() -> Result<()> {
+    for path in trust::entries()? {
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
+fn untrust_command(path: Option<PathBuf>, explicit_room: Option<&Path>) -> Result<()> {
+    human_command()?;
+    println!(
+        "untrusted {}",
+        trust::set(&trust_path(path, explicit_room)?, false)?.display()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn limits_set(
+    account: String,
+    five_hour: u8,
+    weekly: u8,
+    five_hour_ask: Option<u8>,
+    weekly_ask: Option<u8>,
+    room: bool,
+    until: Option<String>,
+    room_path: &Path,
+) -> Result<()> {
+    user_terminal()?;
+    if five_hour_ask.is_some() || weekly_ask.is_some() {
+        set_with_asks(&account, (five_hour_ask, five_hour), (weekly_ask, weekly))?;
+    } else {
+        let scope = room.then(|| Room::open(room_path)).transpose()?;
+        Budgets::set(
+            &account,
+            five_hour,
+            weekly,
+            scope.as_ref().map(|room| (room.path(), until.as_deref())),
+        )?;
+    }
+    Ok(())
+}
+
+fn limits_clear(account: String, room_path: &Path) -> Result<()> {
+    user_terminal()?;
+    Budgets::clear_room(Room::open(room_path)?.path(), &account)?;
+    Ok(())
+}
+
+fn limits_show(room_path: &Path, explicit_room: Option<&Path>) -> Result<()> {
+    let scope = (explicit_room.is_some() || room_path.join("sessions.json").is_file())
+        .then(|| Room::open(room_path))
+        .transpose()?;
+    print_limits(scope.as_ref())?;
+    Ok(())
+}
+
+fn estimates_table(room_path: &Path) -> Result<()> {
+    print!(
+        "{}",
+        roomia_core::estimates::table(Room::open(room_path)?.path())
+    );
+    Ok(())
+}
+
+fn estimates_backtest(room_path: &Path) -> Result<()> {
+    print!(
+        "{}",
+        roomia_core::estimates_backtest::run(Room::open(room_path)?.path())
+    );
+    Ok(())
+}
+
+fn cost_command(since: Option<Duration>, by: cost::By, room_path: &Path) -> Result<()> {
+    print!("{}", cost::table(&Room::open(room_path)?, since, by)?);
+    Ok(())
+}
+
+fn jobs_command(
+    json: bool,
+    wait_finish: Option<String>,
+    timeout: Option<Duration>,
+    room_path: &Path,
+) -> Result<()> {
+    let room = Room::open(room_path)?;
+    let jobs = Jobs::new(&room);
+    if let Some(id) = wait_finish {
+        println!("{}", jobs.wait_finish(&id, timeout)?);
+    } else if json {
+        let mut status = jobs.status(None)?;
+        if let Some(owed) = jobs.owed() {
+            status["owed"] = owed.into();
+        }
+        println!("{status}");
+    } else {
+        for job in jobs.overview()? {
+            println!(
+                "{}  {}  {}{}",
+                job["label"].as_str().unwrap_or_default(),
+                job["agent"].as_str().unwrap_or_default(),
+                job["task"].as_str().unwrap_or_default(),
+                job["phase"]
+                    .as_str()
+                    .map_or_else(String::new, |phase| format!(" · {phase}"))
+            );
+            // C13: the full ask of a job stopped at a limit, indented under its line.
+            if let Some(message) = job["message"].as_str() {
+                for line in message.lines() {
+                    println!("    {line}");
+                }
+            }
+        }
+        if let Some(owed) = jobs.owed() {
+            println!("owed: {owed}");
+        }
+    }
+    Ok(())
+}
+
+fn job_command(
+    id: String,
+    target: Option<String>,
+    more: Vec<String>,
+    timeout: Option<Duration>,
+    until: Option<WaitUntil>,
+    recover: bool,
+    room_path: &Path,
+) -> Result<()> {
+    let room = Room::open(room_path)?;
+    let jobs = Jobs::new(&room);
+    if recover {
+        anyhow::ensure!(
+            !matches!(id.as_str(), "cancel" | "wait" | "dismiss"),
+            "--recover takes a job id: roomia job ID --recover"
+        );
+        let id = jobs.resolve_job_id(&id)?;
+        let steps = roomia_core::workspace::recovery_for(&room, &id)
+            .with_context(|| format!("job {id} has no kept checkout to recover"))?;
+        println!("{steps}");
+        return Ok(());
+    }
+    anyhow::ensure!(
+        timeout.is_none() || id == "wait",
+        "--timeout requires job wait"
+    );
+    anyhow::ensure!(
+        (until.is_none() && more.is_empty()) || id == "wait",
+        "several job ids and --until require job wait"
+    );
+    match id.as_str() {
+        "cancel" => println!(
+            "{}",
+            jobs.cancel(target.as_deref().context("missing job id to cancel")?)?
+        ),
+        "dismiss" => {
+            human_command()?;
+            let id = target.as_deref().context("missing job id to dismiss")?;
+            println!("{}", jobs.dismiss_as(id, Dismissal::Chair)?);
+        }
+        "wait" => {
+            let first = target.as_deref().context("missing job id to wait for")?;
+            if more.is_empty() {
+                // One id keeps the plain result output.
+                println!("{}", jobs.wait(first, timeout)?);
+            } else {
+                let ids: Vec<&str> = std::iter::once(first)
+                    .chain(more.iter().map(String::as_str))
+                    .collect();
+                let all = until == Some(WaitUntil::All);
+                println!("{}", jobs.wait_many(&ids, all, timeout)?);
+            }
+        }
+        _ => {
+            anyhow::ensure!(target.is_none(), "unexpected second job id");
+            let mut status = jobs.status(Some(&id))?;
+            if status["status"] == "done" {
+                let id = status["id"].as_str().context("missing job id")?;
+                status["result"] = jobs.result(&format!("id {id}"))?;
+            }
+            println!("{status}");
+        }
+    }
+    Ok(())
+}
+
+fn languages_command(action: Option<LanguagesAction>, room_path: &Path) -> Result<()> {
+    // Listing and scanning read `<room>/languages` from any existing folder.
+    let room_dir = room_path.is_dir().then_some(room_path);
+    let text = match action.unwrap_or(LanguagesAction::List) {
+        LanguagesAction::List => languages::list(room_dir)?,
+        LanguagesAction::Approve { id } => languages::approve(&Room::open(room_path)?, &id)?,
+        LanguagesAction::Scan { files } => languages::scan(room_dir, &files)?,
+    };
+    print!("{text}");
+    Ok(())
+}
+
+fn check_command(dir: Option<PathBuf>, base: Option<String>, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    let (text, code) = check_text(roomia_core::check::run_in(
+        &room,
+        dir.as_deref(),
+        base.as_deref(),
+    )?);
+    println!("{text}");
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+fn inbox_command(clear: bool, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    if clear {
+        let dropped = roomia_core::events::mark_all_delivered(room.path())?;
+        println!("dropped {dropped} events");
+    } else {
+        let unread = roomia_core::events::unread(room.path());
+        println!("{} unread", unread.len());
+        for event in unread.iter().take(20) {
+            println!(
+                "{}  {}  {}",
+                event.seq,
+                event.kind.name(),
+                roomia_core::events::first_line(&event.line, 160)
+            );
+        }
+        if unread.len() > 20 {
+            println!("... {} more", unread.len() - 20);
+        }
+    }
+    Ok(())
+}
+
+fn route_command(
+    task: String,
+    tier: Option<Tier>,
+    kind: Option<String>,
+    session_hours: Option<f64>,
+    room_path: &Path,
+) -> Result<()> {
+    let room = Room::open(room_path)?;
+    let decision = route_task(
+        &room,
+        &task,
+        tier,
+        kind.as_deref(),
+        &Settings::load(room.path())?,
+    )?;
+    let picks: Vec<_> = decision
+        .ranked
+        .iter()
+        .take(2)
+        .map(|candidate| candidate.agent.clone())
+        .collect();
+    let decision = decision.shown(&roomia_core::names::Names::load());
+    println!("{}", decision.reason);
+    for candidate in decision.ranked {
+        println!(
+            "{} (model {}, weight {}, {})",
+            candidate.agent,
+            candidate.model.as_deref().unwrap_or("CLI default"),
+            candidate.weight,
+            candidate.headroom_description()
+        );
+    }
+    let leader = providers::claude_code::running_leader();
+    let picks: Vec<_> = picks.iter().map(String::as_str).collect();
+    let ask = roomia_core::action_cost::Ask {
+        session_hours,
+        reasoned: false,
+    };
+    if let Ok(estimate) = briefing::estimate(&room, leader, &picks, &task, ask) {
+        println!("{estimate}");
+    }
+    Ok(())
+}
+
+fn plan_command(action: PlanAction, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    match action {
+        PlanAction::Propose {
+            goal,
+            paths,
+            tier,
+            kind,
+            max_tasks,
+        } => {
+            let leader = providers::claude_code::running_leader();
+            let proposal = plan::propose(
+                &room,
+                plan::Request {
+                    goal: &goal,
+                    paths: &paths,
+                    tier,
+                    kind,
+                    max_tasks,
+                    client: leader,
+                },
+            )?;
+            let names = roomia_core::names::Names::load();
+            println!("{}", proposal.text(|agent| names.show(agent).to_owned()));
+            println!(
+                "Prompts: {}. Dispatch: roomia plan dispatch {}",
+                roomia_core::plan::Plan::path(room.path(), &proposal.id)?.display(),
+                proposal.id
+            );
+        }
+        PlanAction::Dispatch { id, tasks, agents } => {
+            can_delegate()?;
+            let reply = plan::dispatch(
+                &room,
+                &id,
+                plan::Dispatch {
+                    tasks: (!tasks.is_empty()).then_some(tasks),
+                    agents: agents.into_iter().collect(),
+                    mcp: false,
+                    unattended: false,
+                },
+            )?;
+            plan::print_status(&reply);
+        }
+        PlanAction::Status { id } => {
+            let proposal = roomia_core::plan::Plan::load(room.path(), &id)?;
+            plan::print_status(&plan::status(&room, &proposal)?);
+        }
+    }
+    Ok(())
+}
+
+fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    match action {
+        VaultAction::Init { no_instructions } => {
+            print!("{}", vault::init(&room, !no_instructions)?);
+        }
+        VaultAction::Notes { path } => print!("{}", vault::notes(&room, cwd, &path)?),
+        VaultAction::Stats => print!("{}", vault::stats(&room)?),
+        VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
+        VaultAction::Scaffold { apply } => print!("{}", vault::scaffold(&room, apply)?),
+        VaultAction::Migrate { apply } => print!("{}", vault::migrate(&room, apply)?),
+        VaultAction::Rebuild => print!("{}", vault::rebuild(&room)?),
+        VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
+        VaultAction::Find { term } => print!("{}", vault::find(&room, &term.join(" "))?),
+        VaultAction::Garden {
+            plan: _,
+            apply,
+            only,
+            packet,
+            count,
+        } => print!(
+            "{}",
+            vault::garden(&room, cwd, apply, only.as_deref(), packet, count)?
+        ),
+        VaultAction::Review {
+            apply,
+            count,
+            agent,
+            model,
+        } => print!(
+            "{}",
+            vault::review(&room, apply, count, agent.as_deref(), model.as_deref())?
+        ),
+        VaultAction::Log {
+            agent,
+            about,
+            outcome,
+            since,
+        } => print!(
+            "{}",
+            vault::log(
+                &room,
+                &roomia_core::vault::retrieve::LogFilter {
+                    agent: agent.as_deref(),
+                    about: about.as_deref(),
+                    outcome: outcome.as_deref(),
+                    since: since.as_deref(),
+                },
+            )?
+        ),
+        VaultAction::Coverage { only, strict } => {
+            let (text, failed) = vault::coverage(&room, only.as_deref())?;
+            print!("{text}");
+            if strict && failed {
+                std::process::exit(1);
+            }
+        }
+        VaultAction::Lint { strict, json } => {
+            let (text, failed) = vault::lint(&room, json)?;
+            print!("{text}");
+            if strict && failed {
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn note_command(action: NoteAction, cwd: &Path, room_path: &Path) -> Result<()> {
+    use roomia_core::vault::NoteChange;
+
+    let room = Room::open(room_path)?;
+    match action {
+        NoteAction::New {
+            kind,
+            summary,
+            paths,
+            scope,
+            title,
+            aliases,
+        } => {
+            if let Some(path) = vault::new_note(
+                &room,
+                cwd,
+                &kind,
+                &summary,
+                paths,
+                scope.as_deref(),
+                title.as_deref(),
+                aliases,
+            )? {
+                println!("{}", path.display());
+            }
+        }
+        NoteAction::Comment { slug, text } => {
+            vault::change_note(&room, &slug, NoteChange::Comment(text))?;
+        }
+        NoteAction::Ok { slug } => vault::change_note(&room, &slug, NoteChange::Ok)?,
+        NoteAction::Mark {
+            slug,
+            status,
+            reason,
+        } => {
+            vault::change_note(&room, &slug, NoteChange::Mark { status, reason })?;
+        }
+        NoteAction::List { status } => {
+            print!("{}", vault::list_notes(&room, status.as_deref())?);
+        }
+        NoteAction::Status { mut args } => {
+            let status = args.pop().context("a status is required")?;
+            for slug in &args {
+                vault::change_note(&room, slug, NoteChange::Status(status.clone()))
+                    .with_context(|| format!("note {slug} (set {status})"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn session_note(
+    asked: Option<String>,
+    done: Option<String>,
+    went_wrong: Option<String>,
+    learned: Option<String>,
+    decisions: Option<String>,
+    left: Option<String>,
+    room_path: &Path,
+) -> Result<()> {
+    human_command()?;
+    let room = Room::open(room_path)?;
+    let sections = roomia_core::vault::LeaderSections {
+        asked,
+        done,
+        went_wrong,
+        learned,
+        decisions,
+        left,
+    };
+    println!("{}", lead::session_note(&room, sections)?);
+    Ok(())
+}
+
+fn profile_command(action: ProfileAction, cwd: &Path, room_path: &Path) -> Result<()> {
+    match action {
+        ProfileAction::List => profiles::list()?,
+        ProfileAction::Show { name } => profiles::show(name.as_deref())?,
+        ProfileAction::Check { name } => profiles::check(&name, cwd)?,
+        ProfileAction::Diff => profiles::diff(&Room::open(room_path)?)?,
+        ProfileAction::Reset => {
+            human_command()?;
+            profiles::reset(&Room::open(room_path)?)?;
+        }
+        ProfileAction::Set {
+            setting,
+            value,
+            reason,
+            by,
+        } => {
+            anyhow::ensure!(
+                env::var_os("ROOMIA_ROLE").is_none(),
+                "only the room's leader may change a room setting"
+            );
+            profiles::set(&Room::open(room_path)?, &setting, &value, &reason, &by)?;
+        }
+    }
+    Ok(())
+}
+
+fn settings_command(action: SettingsAction) -> Result<()> {
+    match action {
+        SettingsAction::List { all } => {
+            print_settings(&mut io::stdout().lock(), all)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_command(
+    agent: String,
+    task: String,
+    model: Option<String>,
+    model_reason: Option<String>,
+    allow_unknown_model: bool,
+    role: Option<String>,
+    effort: Option<String>,
+    preset: Option<roomia_core::call_policy::CallPreset>,
+    estimate: Option<f64>,
+    override_quota_prediction: bool,
+    read_only: bool,
+    worktree: Option<bool>,
+    no_report: bool,
+    timeout: Option<Duration>,
+    paths: Vec<String>,
+    background: bool,
+    continuation: Option<Continue>,
+    from_saved: Option<String>,
+    session_hours: Option<f64>,
+    plan: Option<String>,
+    reason: Option<String>,
+    dry_run: bool,
+    room_path: &Path,
+) -> Result<()> {
+    can_delegate()?;
+    let plan = calls::PlanMembership::from_cli(plan.as_deref(), reason.as_deref())?;
+    let room = Room::open(room_path)?;
+    let permissions = agent_roles(&room)?;
+    if let Some(notice) = permissions["trust_notice"].as_str() {
+        eprintln!(
+            "{notice}; ignored settings: {}",
+            permissions["ignored_settings"]
+        );
+    }
+    let reason = reason
+        .as_deref()
+        .and_then(|reason| reason.lines().next())
+        .map(|line| line.trim().chars().take(300).collect::<String>())
+        .filter(|line| !line.is_empty());
+    // The leader's windows before the call, kept with its reason and guess.
+    let decision = (reason.is_some() || session_hours.is_some()).then(|| {
+        let leader = providers::claude_code::running_leader();
+        let setup = briefing::estimate_inputs(&room, leader)
+            .ok()
+            .map(|(setup, _)| setup);
+        let ask = roomia_core::action_cost::Ask {
+            session_hours,
+            reasoned: reason.is_some(),
+        };
+        briefing::decision(setup.as_ref(), ask, reason.as_deref())
+    });
+    let result = calls::call(
+        &room,
+        &agent,
+        &task,
+        calls::Options {
+            model,
+            model_reason,
+            allow_unknown_model,
+            role,
+            effort,
+            preset,
+            estimate: estimate.map(calls::validate_estimate).transpose()?,
+            override_quota_prediction,
+            read_only,
+            worktree,
+            no_report,
+            timeout,
+            paths,
+            background: background.then_some(true),
+            continuation,
+            from_saved,
+            plan: Some(plan),
+            decision,
+            interactive: true,
+            dry_run,
+            ..Default::default()
+        },
+    )?;
+    if dry_run {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else if let Some(text) = result["text"].as_str() {
+        if let Some(role) = result["role"].as_str() {
+            eprintln!("Role: {role}");
+        }
+        if let Some(warning) = result["warning"].as_str() {
+            eprintln!("Warning: {warning}");
+        }
+        if let Some(warnings) = result["warnings"].as_array() {
+            for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                if !result["warning"]
+                    .as_str()
+                    .is_some_and(|existing| existing.contains(warning))
+                {
+                    eprintln!("Warning: {warning}");
+                }
+            }
+        }
+        println!("{text}");
+    } else {
+        println!("{result}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Result<()> {
+    human_command()?;
+    let room = Room::open(room_path)?;
+    profiles::ensure_room_valid(&room)?;
+    let max_duration = max_hours
+        .map(|hours| Duration::try_from_secs_f64(hours * 3600.0))
+        .transpose()
+        .context("--max-hours must be finite and nonnegative")?;
+    use roomia_core::platform::linux::{install_worker_shutdown, worker_stop_requested};
+    install_worker_shutdown()?;
+    worker::run(
+        &room,
+        once,
+        max_duration,
+        worker_stop_requested,
+        |agent, prompt| {
+            let policy = RoomPolicy::load(room.path())?;
+            // C11: through the one door, the worker gets the same job record, lock
+            // and quota check as the leader's calls.
+            if policy.runner()? == roomia_core::call_policy::Runner::Detached {
+                return calls::worker_call(&room, agent, prompt);
+            }
+            let settings = Settings::load(room.path())?;
+            let names = if agent == "auto" {
+                route_task(&room, prompt, None, None, &settings)?
+                    .ranked
+                    .into_iter()
+                    .map(|candidate| candidate.agent)
+                    .collect()
+            } else {
+                vec![agent.to_owned()]
+            };
+            let call_defaults = roomia_core::settings::SettingsFile::load_default()
+                .map(|file| file.settings().call_defaults.clone())
+                .unwrap_or_default();
+            let mut names = names.into_iter().peekable();
+            while let Some(name) = names.next() {
+                let instance = core_instances::Instance::resolve(&room, &settings, &name)?;
+                let (mut config, _) = calls::config(
+                    &name,
+                    instance.account_name(),
+                    &Default::default(),
+                    &settings,
+                    &policy,
+                    &call_defaults,
+                );
+                instance.configure(&mut config);
+                calls::choose_model_row(
+                    &mut config,
+                    &instance,
+                    None,
+                    agent == "auto",
+                    &call_defaults,
+                );
+                instance.bind_login(&mut config)?;
+                let adapter = instance.adapter().adapter(config);
+                let result = adapter.call(&room, prompt);
+                if names.peek().is_none()
+                    || !result
+                        .as_ref()
+                        .is_err_and(|error| error.is::<roomia_core::quota::LimitReached>())
+                {
+                    return Ok((adapter.name().to_owned(), result));
+                }
+            }
+            anyhow::bail!("no agent to call")
+        },
+    )?;
+    Ok(())
+}
+
+fn backlog_add(
+    task: String,
+    agent: Option<String>,
+    verify: Option<String>,
+    repeat: bool,
+    room_path: &Path,
+) -> Result<()> {
+    human_command()?;
+    let room = Room::open(room_path)?;
+    if let Some(agent) = agent.as_deref().filter(|agent| *agent != "auto") {
+        core_instances::Instance::resolve(&room, &Settings::load(room.path())?, agent)?;
+    }
+    let path = worker::add(&room, &task, agent.as_deref(), verify.as_deref(), repeat)?;
+    println!("{}", path.display());
+    Ok(())
+}
+
+fn backlog_add_doc(modules: Vec<String>, room_path: &Path) -> Result<()> {
+    // The prompt and verify command are fixed; only a checked module path varies.
+    let room = Room::open(room_path)?;
+    for module in &modules {
+        println!("{}", worker::add_doc(&room, module)?.display());
+    }
+    Ok(())
+}
+
+fn backlog_list(room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    for (path, approved) in worker::list(&room)? {
+        let mut status = if approved {
+            "approved".to_owned()
+        } else {
+            "pending approval".to_owned()
+        };
+        if let Some(waiting) = worker::waiting(&room, &path)? {
+            status.push_str(&format!(" — {waiting}"));
+        }
+        println!(
+            "{} — {status}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    Ok(())
+}
+
+fn local_busy(room_path: &Path) -> Result<()> {
+    let busy = roomia_core::adapters::local::busy(&Room::open(room_path)?)?;
+    if busy.is_busy() {
+        println!("busy: {busy}");
+    } else {
+        println!("idle: {busy}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn mail_command(command: MailAction, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    match command {
+        MailAction::Await => {
+            match roomia_core::leader_mail::listen(room.path(), roomia_core::leader_mail::POLL)? {
+                roomia_core::leader_mail::Listen::Mail(number) => {
+                    println!("mail {number}");
+                }
+                roomia_core::leader_mail::Listen::Busy => {
+                    eprintln!("another roomia mail await is already listening");
+                    std::process::exit(2);
+                }
+            }
+        }
+        MailAction::Read => {
+            human_command()?;
+            println!("{}", roomia_core::leader_mail::read_text(room.path())?);
+        }
+    }
+    Ok(())
+}
+
+fn backlog_approve(file: String, room_path: &Path) -> Result<()> {
+    human_command()?;
+    worker::approve(&Room::open(room_path)?, &file, io::stdout().lock())?;
+    Ok(())
+}
+
+fn quota_command(
+    agent: Option<String>,
+    refresh: bool,
+    force: bool,
+    room_path: &Path,
+) -> Result<()> {
+    let room = room_path
+        .join("sessions.json")
+        .is_file()
+        .then(|| Room::open(room_path))
+        .transpose()?;
+    let path = room.as_ref().map_or(room_path, Room::path);
+    let settings = Settings::load(path)?;
+    let selected = core_instances::quota_instances(path, &settings, agent.as_deref())?;
+    let workspace = room
+        .as_ref()
+        .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
+    instances::refresh_quotas(path, &workspace, &settings, &selected)?;
+    core_instances::learn_opencode_providers(&selected);
+    if refresh {
+        for line in instances::refresh_accounts(
+            path,
+            &workspace,
+            &settings,
+            &selected,
+            agent.is_some(),
+            force,
+        ) {
+            println!("{line}");
+        }
+    }
+    let quotas = core_instances::quotas(path, &settings, &selected)?;
+    let now = Utc::now();
+    println!("{:<16} Quota", "Account");
+    let names = roomia_core::names::Names::load();
+    for core_instances::AccountQuota {
+        quota,
+        agents,
+        providers,
+        ..
+    } in quotas
+    {
+        let aliases = agents
+            .iter()
+            .filter(|name| **name != quota.agent)
+            .map(|name| names.show(name))
+            .collect::<Vec<_>>();
+        let shown = names.show(&quota.agent);
+        let name = if aliases.is_empty() {
+            shown.to_owned()
+        } else {
+            format!("{shown} ({})", aliases.join(", "))
+        };
+        let mut details = quota
+            .windows
+            .iter()
+            .map(|window| {
+                let mut display = quota.display(window, now);
+                if quota.limit_for(window).is_none() {
+                    display = format!("{} {display}", window.name);
+                }
+                if let Some(age) = window.short_age(now) {
+                    let stale = if window.display_stale(now) {
+                        ", stale"
+                    } else {
+                        ""
+                    };
+                    display.push_str(&format!(" ({age}{stale})"));
+                }
+                if let Some(note) = window.note(&quota.agent, now) {
+                    display.push_str(&format!(" ({note})"));
+                }
+                display
+            })
+            .collect::<Vec<_>>();
+        if let Some(error) = &quota.error {
+            details.push(error.clone());
+        }
+        println!("{name:<16} {}", details.join(" · "));
+        for provider in &providers {
+            println!("  {:<14} {}", provider.name, provider_line(provider, now));
+        }
+    }
+    Ok(())
+}
+
+fn briefing_command(leader: Option<String>, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    let leader = leader.or_else(|| providers::claude_code::running_leader().map(Into::into));
+    println!("{}", briefing::brief(&room, leader.as_deref())?.1);
+    Ok(())
+}
+
+fn open_command_run(agent: String, run: bool, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    if run {
+        user_terminal()?;
+        let (instance, mut config) = interactive_instance(&agent, &room)?;
+        instance.bind_login(&mut config)?;
+        let mut command = interactive_command(&instance, &config, &room)?;
+        config.env_args(&mut command, instance.adapter().name());
+        command.env(core_instances::LEADER_VAR, instance.account_name());
+        return Err(roomia_core::platform::exec(command).into());
+    }
+    let command = open_command(&agent, &room)?;
+    eprintln!("Interactive sessions do not take workspace locks.");
+    println!("{command}");
+    Ok(())
+}
+
+fn mcp_command(
+    channel: providers::claude_code::job_channel::Flags,
+    print_instructions: bool,
+    room_path: &Path,
+) -> Result<()> {
+    let room = Room::open(room_path)?;
+    if print_instructions {
+        human_command()?;
+        println!("{}", mcp::startup_sections(&room).concat());
+        return Ok(());
+    }
+    profiles::ensure_room_valid(&room)?;
+    mcp::serve(
+        &room,
+        io::stdin().lock(),
+        io::stdout(),
+        channel.claude_channel,
+    )?;
     Ok(())
 }
 
