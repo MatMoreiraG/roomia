@@ -834,6 +834,11 @@ fn map_edges(
         link_lit_alpha,
         ..
     } = &theme.graph;
+    // The Map level keeps its own look (cables and region links); the three theme alphas move it
+    // in proportion to their change from the old note-level defaults (0.32, 0.08 and 0.9).
+    let rest_scale = link_rest_alpha / 0.32;
+    let dim_scale = link_dim_alpha / 0.08;
+    let lit_scale = link_lit_alpha / 0.9;
     let mut singles = Vec::new();
     let mut single_count = 0;
     let mut pairs: BTreeMap<(u8, u8), Vec<MapLink>> = BTreeMap::new();
@@ -873,11 +878,13 @@ fn map_edges(
     for [a, b] in singles.into_iter().take(single_budget) {
         let (ra, rb) = (a.region, b.region);
         let touches_hover = hover.is_some_and(|h| h == ra || h == rb);
-        let color = if ra == rb { region_color(ra) } else { muted };
-        let alpha = match hover {
-            Some(_) if touches_hover => link_lit_alpha,
-            Some(_) => link_dim_alpha,
-            None => link_rest_alpha,
+        let (color, alpha) = match (ra == rb, touches_hover, hover.is_some()) {
+            (true, true, _) => (region_color(ra), 0.42 * lit_scale),
+            (true, false, true) => (region_color(ra), 0.06 * dim_scale),
+            (true, false, false) => (region_color(ra), 0.22 * rest_scale),
+            (false, true, _) => (muted, 0.28 * lit_scale),
+            (false, false, true) => (muted, 0.03 * dim_scale),
+            (false, false, false) => (muted, 0.11 * rest_scale),
         };
         push_edge(
             &mut edges,
@@ -894,11 +901,11 @@ fn map_edges(
     for ((ra, rb), group) in groups {
         let mut color = blend_region_colors(hsla(region_color(ra)), hsla(region_color(rb)));
         let alpha = match hover {
-            Some(h) if h == ra || h == rb => link_lit_alpha,
-            Some(_) => link_dim_alpha,
-            None => link_rest_alpha,
+            Some(h) if h == ra || h == rb => 0.88 * lit_scale,
+            Some(_) => 0.35 * dim_scale,
+            None => 0.66 * rest_scale,
         };
-        color.a = alpha * bundle_alpha;
+        color.a = alpha.min(1.0) * bundle_alpha;
         let mut from = [0.0; 2];
         let mut to = [0.0; 2];
         for [a, b] in group {
@@ -2259,7 +2266,8 @@ mod tests {
         assert_eq!(cables[0].tie, [125.0, 14.5]);
         assert_eq!(cables[0].fan.len(), 40);
         assert!(cables[0].width() > cables[12].width());
-        assert_eq!(cables[0].color.a, theme.graph.link_rest_alpha);
+        let expected = 0.66 * theme.graph.link_rest_alpha / 0.32;
+        assert!((cables[0].color.a - expected).abs() < 1e-5);
         assert!(cables[0].color.s > 0.0);
         assert!(cable_path(&cables[0], Point::default()).is_some());
 
