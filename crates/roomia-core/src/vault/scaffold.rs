@@ -1054,6 +1054,7 @@ mod tests {
                 "---\ntype: how\nsummary: {summary}\nwriter: codex\ncreated: 2026-11-05\nstatus: active\n---\nLong.\n"
             ),
         );
+        vault.commit(CODE_WRITER, "long note").unwrap();
         vault.migrate(true).unwrap();
 
         let slug = "a-very-long-summary-sentence-that-keeps-going-well";
@@ -1081,6 +1082,7 @@ mod tests {
                 ),
             );
         }
+        vault.commit(CODE_WRITER, "same slug").unwrap();
         vault.migrate(true).unwrap();
 
         assert!(root.join("concepts/merge-queue-overview.md").exists());
