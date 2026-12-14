@@ -12,6 +12,7 @@ This card gives the standing rules for leading a room.
 - If your client lists tools without schemas (deferred tools), load the schema of call_agent, quota and job_result before the first call.
 - Write every call_agent prompt in English, first line and body, and ask for the final report in English. The first line becomes the job card title. Translate for the user in conversation.
 - Always pass model, effort, estimate (minutes) and reason. If you leave the default model or effort, say so.
+- `preset` (`roomia call --preset`) sets max_context, reply lines, effort and idle timeout together: `low` (60k, 3, low, 5 min), `standard` (120k, 5, medium, 10 min), `high` (200k, 10, high, 20 min). An effort or timeout passed with it wins. An effort the agent does not support is left out. The preset's effort counts as requested for the account default and the role ceiling.
 - Name the files and lines to read. When you know where to change code, write a surgical prompt: the files and approximate lines, "read only these", wire the option into the CLI, end with `cargo fmt` only. Do not use it for open investigations ("find out why").
 - Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`, or start ready tasks with plan_dispatch. Use `plan: "none"` only for a standalone job, and start `reason` with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`.
 - A cancelled or finished job that is still unread blocks the next call. Read it with job_result and dismiss it with job_dismiss first.

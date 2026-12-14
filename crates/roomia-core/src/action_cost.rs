@@ -962,6 +962,41 @@ mod tests {
         assert!(text.len() / 4 + 30 < 150, "{} chars: {text}", text.len());
     }
 
+    /// The estimate tells presets apart by effort only, from the points measured at each one.
+    #[test]
+    fn the_low_preset_costs_less_than_standard_and_high() {
+        let mut setup = leader_setup(vec![account("codex", Some(10.0), false)]);
+        let attempts = crate::call_policy::CALL_PRESETS
+            .iter()
+            .zip([2.0, 6.0, 12.0])
+            .zip([10, 20, 30])
+            .flat_map(|((preset, points), ago)| {
+                (0..3).map(move |n| QuotaAttempt {
+                    effort: Some(preset.effort),
+                    ..attempt("codex", "codex", ago + 2 * n, points)
+                })
+            })
+            .collect();
+        setup.quota_history = QuotaHistory::new(attempts);
+        let costs = vec![entry("codex", "a", 100_000, 60.0, 10)];
+        let cost = |name: &str| {
+            let preset: crate::call_policy::CallPreset = name.parse().unwrap();
+            let delegate = Delegate {
+                model: Some("sonnet"),
+                effort: preset.effort_for("codex", Some("sonnet")),
+                ..delegate("codex")
+            };
+            let ask = Ask::default();
+            let text = estimate(&setup, &costs, [delegate], "task", ask, now());
+            let (_, delegated) = text.split_once("Delegate:").unwrap();
+            let (range, _) = delegated.split_once(" points of 5h").unwrap();
+            let (_, high) = range.rsplit_once('–').unwrap();
+            high.parse::<f64>().unwrap()
+        };
+        assert!(cost("low") < cost("standard"));
+        assert!(cost("low") < cost("high"));
+    }
+
     #[test]
     fn shows_when_the_cap_comes_before_the_reset_and_drops_the_request_once_reasoned() {
         let mut setup = leader_setup(vec![]);
