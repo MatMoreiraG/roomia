@@ -105,3 +105,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --workspace --all-targets
+      - name: Run the tests and keep the log
+        shell: bash
+        run: cargo test --workspace --no-fail-fast 2>&1 | tee windows-test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-test-log
+          path: windows-test.log
