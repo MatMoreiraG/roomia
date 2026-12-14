@@ -2,9 +2,14 @@
 //! It appears once at start after a run that did not exit cleanly, in plain words, with a button
 //! for the report folder and a Dismiss button. A clean start draws nothing.
 
-use gpui::{AnyElement, BoxShadow, Context, FontWeight, ParentElement, Styled, div, prelude::*, px};
+use gpui::{
+    AnyElement, BoxShadow, Context, FontWeight, ParentElement, Styled, div, prelude::*, px,
+};
 
-use super::{RoomiaApp, widgets::{button, hsla}};
+use super::{
+    RoomiaApp,
+    widgets::{button, hsla},
+};
 use crate::crash;
 
 impl RoomiaApp {

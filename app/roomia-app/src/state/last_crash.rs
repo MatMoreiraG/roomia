@@ -2,7 +2,10 @@
 //! (`docs/crash-report.md`). The app shows this on its first screen after a run that did not exit
 //! cleanly. Everything here is pure: it only reads the folder, so it is easy to test.
 
-use std::{path::{Path, PathBuf}, time::SystemTime};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
@@ -395,10 +398,17 @@ mod tests {
         );
         let crash = dead(dir.path()).unwrap();
         assert_eq!(crash.kind, Kind::Panic);
-        assert!(crash.cause.contains("index out of bounds"), "{}", crash.cause);
+        assert!(
+            crash.cause.contains("index out of bounds"),
+            "{}",
+            crash.cause
+        );
         assert!(!crash.cause.contains('/'), "{}", crash.cause);
         assert!(!crash.cause.contains("home"), "{}", crash.cause);
-        assert_eq!(crash.events, ["room reload", "window created", "job finished"]);
+        assert_eq!(
+            crash.events,
+            ["room reload", "window created", "job finished"]
+        );
         assert_eq!(crash.when, parse_time("2026-12-13T10:00:00+00:00"));
     }
 

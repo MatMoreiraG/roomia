@@ -514,7 +514,10 @@ fn a_blocked_draft_waits_and_uses_the_base_commit_on_dismissal() -> Result<()> {
     jobs.dismiss(&format!("id {id}"))?;
     assert!(!draft.exists());
     let note = Note::parse(&fs::read_to_string(&filed)?);
-    assert_eq!(note.summary(), Some("Not landed: Keep alpha in its function"));
+    assert_eq!(
+        note.summary(),
+        Some("Not landed: Keep alpha in its function")
+    );
     assert!(note.list("tags").contains(&"not-landed"));
     assert_eq!(note.checked(), Some(project.head.as_str()));
     assert!(

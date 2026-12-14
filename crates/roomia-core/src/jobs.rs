@@ -2166,10 +2166,7 @@ impl Jobs {
             reply: &reply,
             changes: active_changes,
             checked,
-            ingest: !run.checkout
-                || landed.is_some()
-                || job.dismissed.is_some()
-                || not_landed,
+            ingest: !run.checkout || landed.is_some() || job.dismissed.is_some() || not_landed,
             task: &job.task,
             error: job.error.as_deref(),
             violation: job.violation.as_deref(),
@@ -6050,7 +6047,10 @@ mod tests {
             landed: false,
         });
         jobs.save(&job)?;
-        fs::write(jobs.path(&job.id, "md")?, "Done: tried.\nWent wrong: it failed.\n")?;
+        fs::write(
+            jobs.path(&job.id, "md")?,
+            "Done: tried.\nWent wrong: it failed.\n",
+        )?;
         vault.prepare_draft(&job.id)?;
         fs::write(
             vault.root().join(format!(".drafts/{}/note.md", job.id)),
@@ -6072,7 +6072,12 @@ mod tests {
             "{:?}",
             saved.warnings
         );
-        assert!(!vault.root().join(format!(".drafts/{}/note.md", job.id)).exists());
+        assert!(
+            !vault
+                .root()
+                .join(format!(".drafts/{}/note.md", job.id))
+                .exists()
+        );
         Ok(())
     }
 

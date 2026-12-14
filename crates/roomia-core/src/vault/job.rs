@@ -259,6 +259,7 @@ impl Vault {
     /// Records the job in the vault: its session note (`sessions/`), its day page
     /// (`bulletin/`) and its agent page (`agents/`), in one commit. Nothing is written in the
     /// legacy `log/` folder.
+    #[cfg(test)]
     pub(crate) fn record_job(&self, job: &JobNote<'_>) -> Result<()> {
         self.record_job_filed(job).map(|_| ())
     }
@@ -480,15 +481,8 @@ impl Vault {
                 .chars()
                 .take(super::SUMMARY_CHARS - NOT_LANDED_PREFIX.len())
                 .collect();
-            front.set(
-                "summary",
-                Value::Text(format!("{NOT_LANDED_PREFIX}{kept}")),
-            );
-            let mut tags: Vec<String> = front
-                .list("tags")
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            front.set("summary", Value::Text(format!("{NOT_LANDED_PREFIX}{kept}")));
+            let mut tags: Vec<String> = front.list("tags").into_iter().map(str::to_owned).collect();
             if !tags.iter().any(|tag| tag == NOT_LANDED_TAG) {
                 tags.push(NOT_LANDED_TAG.to_owned());
             }
