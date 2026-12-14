@@ -634,6 +634,12 @@ fn garden_attempt(
     attempt: u32,
     budget: &mut Budget,
 ) -> Result<Option<GardenRun>> {
+    if batch.items.len() == 1 && batch.items[0].refresh {
+        let chunks = vault.refresh_chunks(&batch.items[0])?;
+        if chunks.len() > 1 {
+            return refresh_attempt(room, vault, found, batch, agent, attempt, budget);
+        }
+    }
     let packet = vault.garden_packet(batch, found)?;
     let estimate = garden::estimate_tokens(&packet, batch.items.len());
     if !budget.allows(estimate) {
@@ -685,6 +691,115 @@ fn garden_attempt(
     }
     run.at = chrono::Local::now().to_rfc3339();
     budget.spent = budget.spent.saturating_add(run.tokens);
+    garden::record_run(room.path(), &run)?;
+    Ok(Some(run))
+}
+
+/// Splits every batch that holds a refresh whose diff is over the cap into one batch per item,
+/// so the chunked refresh is asked for on its own. A refresh within the cap, and every note
+/// that is not a refresh, yields at most one chunk and the batch is left alone.
+fn split_chunked(vault: &Vault, batches: Vec<Batch>) -> Result<Vec<Batch>> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let mut chunked = false;
+        for item in &batch.items {
+            if item.refresh && vault.refresh_chunks(item)?.len() > 1 {
+                chunked = true;
+                break;
+            }
+        }
+        if !chunked {
+            out.push(batch);
+            continue;
+        }
+        let count = batch.items.len();
+        for (index, item) in batch.items.into_iter().enumerate() {
+            let id = if count == 1 {
+                batch.id.clone()
+            } else {
+                format!("{} #{}", batch.id, index + 1)
+            };
+            out.push(Batch {
+                id,
+                group: batch.group.clone(),
+                items: vec![item],
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Sends a refresh whose diff is larger than the cap in one call per chunk, applied in order
+/// and committed once. `garden_attempt` calls it only for such a batch; it returns `None` when
+/// the day's budget is spent before the first call.
+fn refresh_attempt(
+    room: &Room,
+    vault: &Vault,
+    found: &inventory::Inventory,
+    batch: &Batch,
+    agent: &str,
+    attempt: u32,
+    budget: &mut Budget,
+) -> Result<Option<GardenRun>> {
+    let notes: Vec<String> = batch.items.iter().map(|item| item.note.clone()).collect();
+    let mut run = GardenRun {
+        date: budget.date.clone(),
+        batch: batch.id.clone(),
+        attempt,
+        notes: notes.clone(),
+        ..GardenRun::default()
+    };
+    let mut over_budget = false;
+    let done = vault.garden_refresh(batch, found, &mut |packet| {
+        let estimate = garden::estimate_tokens(packet, 1);
+        if !budget.allows(estimate) {
+            over_budget = true;
+            return Err(anyhow::anyhow!("the daily budget is spent"));
+        }
+        match call_gardener(room, agent, packet, batch) {
+            Ok(call) => {
+                run.agent = call.agent.clone();
+                run.account = call.account.clone();
+                run.model = call.model.clone();
+                run.job = call.job.clone();
+                let tokens = if call.tokens == 0 {
+                    estimate
+                } else {
+                    call.tokens
+                };
+                run.tokens = run.tokens.saturating_add(tokens);
+                budget.spent = budget.spent.saturating_add(tokens);
+                Ok(garden::GardenReply {
+                    text: call.text,
+                    account: call.account,
+                    job: call.job,
+                })
+            }
+            Err(error) => {
+                run.agent = agent.to_owned();
+                run.error = Some(format!("{error:#}"));
+                Err(error)
+            }
+        }
+    });
+    run.at = chrono::Local::now().to_rfc3339();
+    match done {
+        Ok(done) => {
+            for warning in &done.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            run.filed = done.filed;
+            run.rejected = done.rejected;
+        }
+        Err(_) if over_budget => {
+            if run.tokens == 0 {
+                return Ok(None);
+            }
+        }
+        Err(_) => {
+            run.rejected = every_note(&notes, "the call failed");
+        }
+    }
     garden::record_run(room.path(), &run)?;
     Ok(Some(run))
 }
@@ -758,6 +873,7 @@ pub fn garden(
         let ages = vault.plan_ages(&batches);
         batches = garden::take_notes(&batches, &ages, count);
     }
+    batches = split_chunked(&vault, batches)?;
     if let Some(number) = packet {
         let batch = number
             .checked_sub(1)

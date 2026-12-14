@@ -655,6 +655,32 @@ impl Fixture {
             .expect("git log");
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
+
+    fn commit_workspace(&self, message: &str) {
+        let config = [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+        ];
+        let run = |args: &[&str]| {
+            let mut all = config.to_vec();
+            all.extend_from_slice(args);
+            let out = crate::test_git(&self.workspace)
+                .args(all)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["add", "--all"]);
+        run(&["commit", "--quiet", "-m", message]);
+    }
 }
 
 #[test]
@@ -1303,5 +1329,119 @@ fn costs_estimate_what_the_packet_of_the_first_notes_would() -> Result<()> {
         assert_eq!(costs[0].estimate(notes), estimate_tokens(&packet, notes));
     }
     assert_eq!(costs[0].estimate(0), 0);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Refresh in chunks
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_diff_over_the_cap_is_cut_into_chunks_that_cover_it() {
+    let mut diff = String::from("diff --git a/src/x.rs b/src/x.rs\n");
+    for hunk in 0..5 {
+        diff.push_str(&format!("@@ -{hunk} +{hunk} @@\n"));
+        for line in 0..140 {
+            diff.push_str(&format!("+line {hunk} {line}\n"));
+        }
+    }
+    let chunks = diff_chunks(&diff);
+    assert!(chunks.len() > 1, "{chunks:?}");
+    assert!(
+        chunks.iter().all(|chunk| chunk.lines().count() <= DIFF_LINES),
+        "{chunks:?}"
+    );
+    assert_eq!(chunks.join("\n"), diff.trim_end_matches('\n'));
+    // A diff within the cap is one chunk, byte for byte.
+    let small = "diff --git a/x b/x\n@@ -1 +1 @@\n-a\n+b\n";
+    assert_eq!(diff_chunks(small), vec![small.to_owned()]);
+    assert!(diff_chunks("").is_empty());
+}
+
+/// A written file note anchored at `src/merge_queue.rs`, checked at the workspace's first
+/// commit, plus a change of `lines` added source lines.
+fn refresh_fixture(lines: usize) -> Result<Fixture> {
+    let fixture = Fixture::new();
+    let checked = fixture.vault.project_head().expect("a project head");
+    let note = format!(
+        "---\ntype: file\nsummary: \"merge_queue.rs: lands each job one at a time.\"\nstatus: written\nwriter: roomia\nauthors: [roomia]\npath: src/merge_queue.rs\nchecked: {checked}\n---\nOld merge_queue note.\n\n## Where it lives\n\nIn `src/merge_queue.rs`.\n\n## What it does\n\nIt merges.\n\n## How it works\n\nIt runs.\n"
+    );
+    fixture.put("files/merge_queue.rs.md", &note);
+    fixture.vault.commit(CODE_WRITER, "Note")?;
+    let source: String = (0..lines).map(|n| format!("pub fn f{n}() {{}}\n")).collect();
+    fs::write(fixture.workspace.join("src/merge_queue.rs"), source)?;
+    fixture.commit_workspace("Source change");
+    Ok(fixture)
+}
+
+#[test]
+fn a_large_refresh_is_applied_in_chunks_and_committed_once() -> Result<()> {
+    let fixture = refresh_fixture(400)?;
+    let mut item = merge_item();
+    item.refresh = true;
+    let batch = batch(vec![item]);
+    let expected = fixture.vault.refresh_chunks(&batch.items[0])?;
+    assert!(expected.len() > 1, "several chunks, got {expected:?}");
+
+    let mut calls = 0;
+    let mut packets: Vec<String> = Vec::new();
+    let done = fixture
+        .vault
+        .garden_refresh(&batch, &inventory(), &mut |packet| {
+            calls += 1;
+            packets.push(packet.to_owned());
+            let text = GOOD.replace(
+                "Lands each finished job's checkout one at a time: merge, tests, then fast-forward.",
+                &format!("Lands each finished job one at a time, chunk {calls}."),
+            );
+            Ok(GardenReply {
+                text,
+                account: "opencode".into(),
+                job: Some("j1".into()),
+            })
+        })?;
+
+    assert_eq!(calls, expected.len());
+    assert_eq!(done.filed, ["files/merge_queue.rs.md"]);
+    for (index, packet) in packets.iter().enumerate() {
+        assert!(
+            packet.contains(&format!("(part {} of {})", index + 1, expected.len())),
+            "{packet}"
+        );
+        if index > 0 {
+            assert!(
+                packet.contains(&format!("chunk {index}.")),
+                "packet {index} does not show the previous chunk:\n{packet}"
+            );
+        }
+    }
+    let text = fixture.read("files/merge_queue.rs.md");
+    let note = Note::parse(&text);
+    assert_eq!(note.status(), Some("written"));
+    assert_eq!(note.checked(), fixture.vault.project_head().as_deref());
+    assert!(text.contains(&format!("chunk {calls}.")));
+    let author = fixture.last_author();
+    assert!(
+        author.starts_with("opencode Garden src (job j1)") || author.starts_with("roomia Link"),
+        "{author}"
+    );
+    assert!(read_queue(&fixture.room)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_refresh_within_the_cap_stays_one_chunk() -> Result<()> {
+    let fixture = refresh_fixture(2)?;
+    let mut item = merge_item();
+    item.refresh = true;
+    let chunks = fixture.vault.refresh_chunks(&item)?;
+    assert_eq!(chunks.len(), 1);
+    let batch = batch(vec![item]);
+    let packet = fixture.vault.garden_packet(&batch, &inventory())?;
+    assert!(
+        packet.contains("Changes to `src/merge_queue.rs` since the note was checked:"),
+        "{packet}"
+    );
+    assert!(!packet.contains("(part 1 of 1)"), "{packet}");
     Ok(())
 }
