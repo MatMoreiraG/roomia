@@ -23,6 +23,7 @@
 - [Cursor](#cursor)
 - [Devin](#devin)
 - [Local and backlog](#local-and-backlog)
+- [Translations](#translations)
 
 Run from the repo root. Set `CARGO_TARGET_DIR=crates/roomia-core/target` to keep build output there.
 
@@ -1251,3 +1252,7 @@ only after the job has landed. Approved verification commands run in the workspa
 Empty queues and local power waits recheck every 60 s. `--once` runs at most one task, exits when no approved tasks are queued and waits if the next task needs local power. `--max-hours` limits new starts. On Linux, SIGINT and SIGTERM let the current task finish and record its outcome before exit. Agent and verification timeouts kill the process group.
 
 A job whose final reply declares the work unfinished (a `Left:` section naming remaining work other than "nothing" or "none", or a line starting with `Blocked:` or `Could not`) is not queued for landing. `vault::session::declared_unfinished` reads the reply, `merge_queue::park_unfinished` records a parked outcome "unfinished: <Left text>" and the job ends blocked with its checkout kept; `roomia merge retry` lands it after review. A reply with no recognizable shape counts as finished.
+
+## Translations
+
+`crates/roomia-i18n` keeps roomia's interface text in English where it is shown: `t(key, english)` returns `english` unless a language was selected for the process and its file has `key`. A language is one flat TOML file of `"key" = "text"` pairs under `lang/`, embedded with `include_str!`; adding one is a new file plus one line in `LANGUAGES`. `select(code)` sets the language once per process and falls back to English for an unknown code. `key_report(code, used)` lists the keys a language file is missing and the extra keys it carries. Sample Settings labels live in `lang/pt-BR.toml`.

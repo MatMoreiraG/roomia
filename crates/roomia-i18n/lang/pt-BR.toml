@@ -1,0 +1,10 @@
+# Sample Settings labels for pt-BR.
+# One flat key per string; the key is the string the program passes to `t`.
+
+"settings.title" = "Configurações"
+"settings.language" = "Idioma"
+"settings.theme" = "Tema"
+"settings.appearance" = "Aparência"
+"settings.notifications" = "Notificações"
+"settings.save" = "Salvar"
+"settings.cancel" = "Cancelar"
