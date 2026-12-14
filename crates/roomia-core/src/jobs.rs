@@ -1178,6 +1178,18 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
     jobs
 }
 
+/// The runner process id of every live job of `room`: a job seated (running or waiting) or in
+/// the merge queue, as its record names it. A runner whose process is gone is left out:
+/// [`statusline_jobs`] already projects such a record to `Failed` or `Blocked`, so it never
+/// reaches here.
+pub fn running_runners(room: &Path) -> Vec<u32> {
+    statusline_jobs(room)
+        .into_iter()
+        .filter(|job| job.status.seated() || job.status == Status::Merging)
+        .filter_map(|job| job.pid)
+        .collect()
+}
+
 /// The file a brief asks the agent to write, such as `docs/review.md` in
 /// "write to docs/review.md". Only a word that looks like a path counts.
 pub fn brief_output_path(task: &str) -> Option<&str> {

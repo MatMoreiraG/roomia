@@ -132,13 +132,17 @@ pub fn activity(record: &Record, sample: Duration) -> Activity {
 pub struct Leftovers {
     /// The old leader's processes that still run; these need a decision.
     pub remaining: Vec<LeftoverProcess>,
+    /// The runner of a job of this room and what it started (the merge gate, a called agent);
+    /// grouped apart, never blocking, since the job keeps its own lifecycle.
+    pub jobs: Vec<LeftoverProcess>,
     /// Older roomia processes whose binary an install replaced (`... (deleted)`); mentioned in one
     /// short line, never blocking.
     pub replaced: Vec<LeftoverProcess>,
 }
 
 impl Leftovers {
-    /// `Ready` once nothing remains that needs a decision.
+    /// `Ready` once nothing remains that needs a decision: jobs of this room and replaced
+    /// binaries are shown but never block.
     fn into_resume(self) -> Resume {
         if self.remaining.is_empty() {
             Resume::Ready
@@ -158,7 +162,7 @@ pub enum Resume {
 pub fn end_for_resume(record: &Record, grace: Grace) -> Result<Resume, String> {
     match leaders::end(record, grace) {
         Ok(Ended::Gone { .. }) => Ok(Resume::Ready),
-        Ok(Ended::LeftOver { processes, .. }) => Ok(resolve(processes)),
+        Ok(Ended::LeftOver { processes, .. }) => Ok(resolve(&record.room, processes)),
         Err(error) => Err(format!(
             "could not end the other leader: {error:#}. Nothing was resumed."
         )),
@@ -167,34 +171,43 @@ pub fn end_for_resume(record: &Record, grace: Grace) -> Result<Resume, String> {
 
 /// Retry after the leader's exit was confirmed. Only check the remaining processes.
 pub fn check_leftovers(record: &Record, wait: Duration) -> Resume {
-    resolve(leaders::wait_for_leftovers(&record.run, wait))
+    resolve(&record.room, leaders::wait_for_leftovers(&record.run, wait))
 }
 
-/// Split what `wait_for_leftovers` found from the processes that are not the old leader's.
-fn resolve(leftovers: Vec<LeftoverProcess>) -> Resume {
+/// Split what `wait_for_leftovers` found from the processes that are not the old leader's. The
+/// runners of this room's live jobs are read here, so the pure split below can be tested with
+/// made-up process trees.
+fn resolve(room: &Path, leftovers: Vec<LeftoverProcess>) -> Resume {
     let processes = roomia_term::reap::processes();
-    filter_leftovers(std::process::id(), &processes, leftovers).into_resume()
+    let runners = roomia_core::jobs::running_runners(room);
+    filter_leftovers(std::process::id(), &runners, &processes, leftovers).into_resume()
 }
 
-/// The leftovers that are the old leader's, split from the app's own processes and the older
-/// roomia processes an install replaced. Pure: the process list is passed in.
+/// The leftovers that are the old leader's, split from the app's own processes, the jobs running
+/// in this room and the older roomia processes an install replaced. Pure: the process list and the
+/// job runner pids are passed in.
 ///
 /// The app's own process and every descendant of it (its terminals, the leader's CLI and the new
 /// session's MCP server) inherited the run id but are not the old leader's, so they are dropped. A
-/// process whose executable an install replaced (`... (deleted)`) is kept apart instead of
-/// blocking.
+/// process that is a runner of a running or merging job of this room, or a descendant of one, is
+/// kept apart: the job owns it and keeps running. A process whose executable an install replaced
+/// (`... (deleted)`) is kept apart too. Neither of the last two blocks the resume.
 pub fn filter_leftovers(
     own: u32,
+    runners: &[u32],
     processes: &[roomia_term::reap::Process],
     leftovers: Vec<LeftoverProcess>,
 ) -> Leftovers {
-    let own_tree = own_tree(processes, own);
+    let own_tree = tree(processes, [own]);
+    let job_tree = tree(processes, runners.iter().copied());
     let mut split = Leftovers::default();
     for leftover in leftovers {
         if own_tree.contains(&leftover.pid) {
             continue;
         }
-        if leftover.name.ends_with(" (deleted)") {
+        if job_tree.contains(&leftover.pid) {
+            split.jobs.push(leftover);
+        } else if leftover.name.ends_with(" (deleted)") {
             split.replaced.push(leftover);
         } else {
             split.remaining.push(leftover);
@@ -203,9 +216,12 @@ pub fn filter_leftovers(
     split
 }
 
-/// `own` and every descendant of it in `processes`.
-fn own_tree(processes: &[roomia_term::reap::Process], own: u32) -> BTreeSet<u32> {
-    let mut found = BTreeSet::from([own]);
+/// `roots` and every descendant of them in `processes`.
+fn tree(
+    processes: &[roomia_term::reap::Process],
+    roots: impl IntoIterator<Item = u32>,
+) -> BTreeSet<u32> {
+    let mut found: BTreeSet<u32> = roots.into_iter().collect();
     loop {
         let before = found.len();
         let children: Vec<u32> = processes
@@ -406,6 +422,7 @@ mod tests {
         ];
         let split = filter_leftovers(
             100,
+            &[],
             &processes,
             vec![
                 leftover(100, "roomia-app"),
@@ -415,6 +432,7 @@ mod tests {
             ],
         );
         assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
+        assert!(split.jobs.is_empty());
         assert!(split.replaced.is_empty());
     }
 
@@ -423,6 +441,7 @@ mod tests {
         let processes = [fake_process(100, 1)];
         let split = filter_leftovers(
             100,
+            &[],
             &processes,
             vec![leftover(300, "roomia (deleted)"), leftover(301, "claude")],
         );
@@ -434,12 +453,111 @@ mod tests {
     fn a_replaced_binary_alone_does_not_block() {
         let split = filter_leftovers(
             100,
+            &[],
             &[fake_process(100, 1)],
             vec![leftover(300, "roomia (deleted)")],
         );
         assert!(split.remaining.is_empty());
         assert_eq!(split.replaced, vec![leftover(300, "roomia (deleted)")]);
         assert_eq!(split.into_resume(), Resume::Ready);
+    }
+
+    #[test]
+    fn filter_leftovers_groups_a_job_runner_and_its_descendants() {
+        // A job runner (400) with the merge gate's test processes under it, plus an unrelated
+        // process (200) the old leader started.
+        let processes = [
+            fake_process(100, 1),   // the app
+            fake_process(400, 1),   // the job runner (`roomia job-run`)
+            fake_process(401, 400), // cargo
+            fake_process(402, 401), // rustc
+            fake_process(403, 400), // bwrap
+            fake_process(404, 403), // opencode
+            fake_process(200, 1),   // the old leader's process
+        ];
+        let split = filter_leftovers(
+            100,
+            &[400],
+            &processes,
+            vec![
+                leftover(400, "roomia"),
+                leftover(401, "cargo"),
+                leftover(402, "rustc"),
+                leftover(403, "bwrap"),
+                leftover(404, "opencode"),
+                leftover(200, "sleep"),
+            ],
+        );
+        assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
+        assert_eq!(
+            split.jobs,
+            vec![
+                leftover(400, "roomia"),
+                leftover(401, "cargo"),
+                leftover(402, "rustc"),
+                leftover(403, "bwrap"),
+                leftover(404, "opencode"),
+            ]
+        );
+        assert!(split.replaced.is_empty());
+    }
+
+    #[test]
+    fn a_job_runner_tree_alone_does_not_block() {
+        let processes = [
+            fake_process(100, 1),
+            fake_process(400, 1),
+            fake_process(401, 400),
+        ];
+        let split = filter_leftovers(
+            100,
+            &[400],
+            &processes,
+            vec![leftover(400, "roomia"), leftover(401, "cargo")],
+        );
+        assert!(split.remaining.is_empty());
+        assert_eq!(split.jobs.len(), 2);
+        assert_eq!(split.into_resume(), Resume::Ready);
+    }
+
+    /// A process is a job's only while it is under the runner; an unrelated process, or one
+    /// under a runner that is not a live job, still needs a decision.
+    #[test]
+    fn a_process_outside_every_live_runner_still_remains() {
+        let processes = [
+            fake_process(100, 1),
+            fake_process(400, 1),   // a live job runner
+            fake_process(401, 400), // its child
+            fake_process(500, 1),   // a runner of a finished job, not passed in
+            fake_process(501, 500),
+        ];
+        let split = filter_leftovers(
+            100,
+            &[400],
+            &processes,
+            vec![
+                leftover(401, "cargo"),
+                leftover(500, "roomia"),
+                leftover(501, "cargo"),
+            ],
+        );
+        assert_eq!(
+            split.remaining,
+            vec![leftover(500, "roomia"), leftover(501, "cargo")]
+        );
+        assert_eq!(split.jobs, vec![leftover(401, "cargo")]);
+    }
+
+    /// A process under the app is dropped even when its pid is also named as a job runner.
+    #[test]
+    fn own_processes_win_over_job_grouping() {
+        let processes = [
+            fake_process(100, 1),
+            fake_process(400, 100),
+            fake_process(401, 400),
+        ];
+        let split = filter_leftovers(100, &[400], &processes, vec![leftover(401, "cargo")]);
+        assert_eq!(split, Leftovers::default());
     }
 
     /// The whole "resume here and end the other" path with stand-ins: the other leader (started
