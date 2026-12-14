@@ -109,17 +109,21 @@ impl Hit {
     }
 }
 
-/// The small tag at the right edge of a row: the strongest reason, and for a text match where it
-/// is and how many times (`text · line 42 · 7x`). To hide the line and count, return
-/// `reason.label()` for every reason.
-pub fn tag_label(hit: &Hit) -> Option<String> {
-    let reason = hit.strongest()?;
-    Some(match (reason, hit.text) {
+/// The labels for a result row, strongest first.
+pub fn reason_labels(hit: &Hit) -> impl Iterator<Item = String> + '_ {
+    hit.reasons
+        .iter()
+        .map(move |&reason| reason_label(reason, hit.text))
+}
+
+/// The text reason includes where it first matched and how many times it matched.
+fn reason_label(reason: Reason, text: Option<TextMatch>) -> String {
+    match (reason, text) {
         (Reason::Text, Some(found)) => {
             format!("text · line {} · {}x", found.line, found.count)
         }
         _ => reason.label().to_owned(),
-    })
+    }
 }
 
 /// Notes opened lately, newest first.
@@ -616,14 +620,29 @@ mod tests {
                 Reason::Text
             ]
         );
-        let author_only = Candidate {
+        assert_eq!(
+            reason_labels(&hits[0]).collect::<Vec<_>>(),
+            [
+                "title",
+                "alias",
+                "author",
+                "tag",
+                "heading",
+                "link",
+                "text · line 1 · 2x"
+            ]
+        );
+        let author_and_text = Candidate {
             author: Some("Ana"),
             body: "ana wrote this",
             ..note("m", "Zed")
         };
-        let hits = find("ana", &[author_only]);
+        let hits = find("ana", &[author_and_text]);
         assert_eq!(hits[0].reasons, [Reason::Author, Reason::Text]);
-        assert_eq!(tag_label(&hits[0]).unwrap(), "author");
+        assert_eq!(
+            reason_labels(&hits[0]).collect::<Vec<_>>(),
+            ["author", "text · line 1 · 1x"]
+        );
     }
 
     #[test]
@@ -638,10 +657,13 @@ mod tests {
         );
         assert_eq!(hits[0].reasons, [Reason::Text]);
         assert_eq!(hits[0].text, Some(TextMatch { line: 3, count: 4 }));
-        assert_eq!(tag_label(&hits[0]).unwrap(), "text · line 3 · 4x");
+        assert_eq!(
+            reason_labels(&hits[0]).collect::<Vec<_>>(),
+            ["text · line 3 · 4x"]
+        );
         let title = find("other", &[note("b", "Other")]);
         assert_eq!(title[0].text, None);
-        assert_eq!(tag_label(&title[0]).unwrap(), "title");
+        assert_eq!(reason_labels(&title[0]).collect::<Vec<_>>(), ["title"]);
     }
 
     #[test]
@@ -794,7 +816,7 @@ mod tests {
         let hits = search("  ", &notes, &recents, 10);
         assert_eq!(paths(&hits), ["c", "a"]);
         assert!(hits.iter().all(|hit| hit.reasons.is_empty()));
-        assert_eq!(tag_label(&hits[0]), None);
+        assert!(reason_labels(&hits[0]).next().is_none());
         assert!(search("", &notes, &Recents::default(), 10).is_empty());
     }
 
