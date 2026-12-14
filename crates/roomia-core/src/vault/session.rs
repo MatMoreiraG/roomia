@@ -273,6 +273,27 @@ pub(crate) fn parse_report(reply: &str) -> Report {
     report
 }
 
+/// What the agent says is still undone, when its reply declares the work unfinished: the text
+/// of the `Left:` section unless it says "nothing" or "none", or else the first line that starts
+/// with `Blocked:` or `Could not`. A reply without a recognizable shape counts as finished.
+pub(crate) fn declared_unfinished(reply: &str) -> Option<String> {
+    if let Some(left) = parse_report(reply).left {
+        let lower = left.trim().to_lowercase();
+        let lower = lower.trim_matches(|c: char| !c.is_alphanumeric());
+        let none = ["nothing", "none", "n/a", "no"]
+            .iter()
+            .any(|word| lower == *word || lower.starts_with(&format!("{word} ")));
+        if !none {
+            return Some(left.lines().collect::<Vec<_>>().join(" "));
+        }
+    }
+    reply
+        .lines()
+        .map(|line| strip_bullet(line.trim()).trim())
+        .find(|line| line.starts_with("Blocked:") || line.starts_with("Could not"))
+        .map(str::to_owned)
+}
+
 fn missing(reply: &str) -> Report {
     Report {
         state: ReportState::Missing,
@@ -1305,6 +1326,22 @@ impl Vault {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn declared_unfinished_reads_left_and_blocked_lines() {
+        use super::declared_unfinished as unfinished;
+        assert_eq!(unfinished("Done: all of it.\nLeft: nothing"), None);
+        assert_eq!(unfinished("Done: x.\nLeft: None."), None);
+        assert_eq!(unfinished("Fixed the parser, tests pass."), None);
+        assert_eq!(
+            unfinished("Done: half.\nLeft: the retry path is not written"),
+            Some("the retry path is not written".into())
+        );
+        assert_eq!(
+            unfinished("Blocked: the API key is missing\nDone: nothing"),
+            Some("Blocked: the API key is missing".into())
+        );
+    }
+
     use std::path::Path;
 
     use anyhow::Result;
