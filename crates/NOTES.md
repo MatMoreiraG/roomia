@@ -606,7 +606,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   commands by top-level subcommand (small ones packed together), MCP tools together, settings by
   file, concepts 10 at a time; queued batches first. Without `--apply` it lists the batches and
   the day's budget; `--packet N` prints batch N's prompt. `--apply` runs one read-only call per
-  batch, in order, with `kind = "vault"` (only agents listing `routes = ["vault"]` in
+  batch, with `kind = "vault"` (only agents listing `routes = ["vault"]` in
   routing.toml, refused at their ask level since no one waits), `--no-report`, plan `standalone:
   vault garden batch ID`. The reply is `=== note: TITLE ===` blocks (`summary:` line, `## `
   sections) or, for concepts, `=== verdict: TITLE | not a concept ===` / `alias-of: X`. A note is
@@ -624,8 +624,10 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   `[vault] garden_daily_tokens` (default 300,000; 0 turns gardening off). A refresh sends
   `git diff checked..HEAD` instead of the source; a diff over 300 lines is sent in chunks of at
   most 300 lines, one call each, applied in order and committed once (`garden::diff_chunks`,
-  `Vault::garden_refresh`). Left open: calls run one at a time, not in parallel up to the free
-  chairs; nothing starts a batch by itself when 8 notes of one folder are queued.
+  `Vault::garden_refresh`). The batches run side by side on `garden.max_parallel` workers
+  (settings.json, default 2, 1-8), never more than the room's free chairs (`Jobs::free_chairs`,
+  the `occupies_chair` count of `schedule_with`); a batch that fails does not stop the others.
+  Left open: nothing starts a batch by itself when 8 notes of one folder are queued.
   `--count N` keeps the first N notes in `garden::order_notes` order (`garden::take_notes`; each
   batch keeps its id, `Batch::only` when partly taken). The order, shared with reviews: group 1
   (anchored source committed after the note's last write or review, or under `[vault]

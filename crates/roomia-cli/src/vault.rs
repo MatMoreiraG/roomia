@@ -4,6 +4,10 @@ use std::{
     env,
     fmt::Write as _,
     path::{Component, Path, PathBuf},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -632,7 +636,7 @@ fn garden_attempt(
     batch: &Batch,
     agent: &str,
     attempt: u32,
-    budget: &mut Budget,
+    budget: &Mutex<Budget>,
 ) -> Result<Option<GardenRun>> {
     if batch.items.len() == 1 && batch.items[0].refresh {
         let chunks = vault.refresh_chunks(&batch.items[0])?;
@@ -642,12 +646,19 @@ fn garden_attempt(
     }
     let packet = vault.garden_packet(batch, found)?;
     let estimate = garden::estimate_tokens(&packet, batch.items.len());
-    if !budget.allows(estimate) {
-        return Ok(None);
-    }
+    let date = {
+        let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
+        if !budget.allows(estimate) {
+            return Ok(None);
+        }
+        // Reserve the estimate so batches running side by side cannot overspend together;
+        // the run's real tokens replace it below.
+        budget.spent = budget.spent.saturating_add(estimate);
+        budget.date.clone()
+    };
     let notes: Vec<String> = batch.items.iter().map(|item| item.note.clone()).collect();
     let mut run = GardenRun {
-        date: budget.date.clone(),
+        date,
         batch: batch.id.clone(),
         attempt,
         notes: notes.clone(),
@@ -690,7 +701,13 @@ fn garden_attempt(
         }
     }
     run.at = chrono::Local::now().to_rfc3339();
-    budget.spent = budget.spent.saturating_add(run.tokens);
+    {
+        let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
+        budget.spent = budget
+            .spent
+            .saturating_sub(estimate)
+            .saturating_add(run.tokens);
+    }
     garden::record_run(room.path(), &run)?;
     Ok(Some(run))
 }
@@ -739,11 +756,15 @@ fn refresh_attempt(
     batch: &Batch,
     agent: &str,
     attempt: u32,
-    budget: &mut Budget,
+    budget: &Mutex<Budget>,
 ) -> Result<Option<GardenRun>> {
     let notes: Vec<String> = batch.items.iter().map(|item| item.note.clone()).collect();
     let mut run = GardenRun {
-        date: budget.date.clone(),
+        date: budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .date
+            .clone(),
         batch: batch.id.clone(),
         attempt,
         notes: notes.clone(),
@@ -752,9 +773,13 @@ fn refresh_attempt(
     let mut over_budget = false;
     let done = vault.garden_refresh(batch, found, &mut |packet| {
         let estimate = garden::estimate_tokens(packet, 1);
-        if !budget.allows(estimate) {
-            over_budget = true;
-            return Err(anyhow::anyhow!("the daily budget is spent"));
+        {
+            let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
+            if !budget.allows(estimate) {
+                over_budget = true;
+                return Err(anyhow::anyhow!("the daily budget is spent"));
+            }
+            budget.spent = budget.spent.saturating_add(estimate);
         }
         match call_gardener(room, agent, packet, batch) {
             Ok(call) => {
@@ -768,7 +793,11 @@ fn refresh_attempt(
                     call.tokens
                 };
                 run.tokens = run.tokens.saturating_add(tokens);
-                budget.spent = budget.spent.saturating_add(tokens);
+                let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
+                budget.spent = budget
+                    .spent
+                    .saturating_sub(estimate)
+                    .saturating_add(tokens);
                 Ok(garden::GardenReply {
                     text: call.text,
                     account: call.account,
@@ -776,6 +805,8 @@ fn refresh_attempt(
                 })
             }
             Err(error) => {
+                let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
+                budget.spent = budget.spent.saturating_sub(estimate);
                 run.agent = agent.to_owned();
                 run.error = Some(format!("{error:#}"));
                 Err(error)
@@ -802,6 +833,92 @@ fn refresh_attempt(
     }
     garden::record_run(room.path(), &run)?;
     Ok(Some(run))
+}
+
+/// Why the garden stops pulling new batches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Halt {
+    /// `[vault] garden_daily_tokens` is spent.
+    Budget,
+    /// A routing error no other batch would get past.
+    Run,
+}
+
+/// One batch's share of the `--apply` output, its counts and why the run halts.
+struct BatchReport {
+    text: String,
+    filed: usize,
+    failed: usize,
+    halt: Option<Halt>,
+    /// The first attempt found the budget spent: the run prints its "Stopped at" line once.
+    stop_line: bool,
+}
+
+/// Runs `batch` (attempt 1, its reviews, then the failed notes once more on another gardener)
+/// and collects what it printed, what it filed and whether the run should halt.
+fn garden_batch(
+    room: &Room,
+    vault: &Vault,
+    found: &inventory::Inventory,
+    batch: &Batch,
+    gardeners: &[String],
+    budget: &Mutex<Budget>,
+) -> Result<BatchReport> {
+    let mut report = BatchReport {
+        text: String::new(),
+        filed: 0,
+        failed: 0,
+        halt: None,
+        stop_line: false,
+    };
+    eprintln!("Garden: {} ({} notes)...", batch.id, batch.items.len());
+    let Some(first) = garden_attempt(room, vault, found, batch, "auto", 1, budget)? else {
+        report.halt = Some(Halt::Budget);
+        report.stop_line = true;
+        return Ok(report);
+    };
+    run_line(&mut report.text, &first);
+    review_run(room, vault, &first, &mut report.text);
+    report.filed += first.filed.len();
+    if first.error.as_deref().is_some_and(stops_the_run) {
+        report.failed += first.rejected.len();
+        report.halt = Some(Halt::Run);
+        return Ok(report);
+    }
+    let retry: Vec<String> = first.rejected.iter().map(|r| r.note.clone()).collect();
+    if retry.is_empty() {
+        return Ok(report);
+    }
+    let other = gardeners
+        .iter()
+        .find(|agent| **agent != first.agent && **agent != first.account);
+    let Some(other) = other else {
+        let _ = writeln!(
+            report.text,
+            "  no other gardener for the retry; the notes stay as they are"
+        );
+        report.failed += retry.len();
+        return Ok(report);
+    };
+    let again = batch.only(&retry);
+    match garden_attempt(room, vault, found, &again, other, 2, budget)? {
+        Some(second) => {
+            run_line(&mut report.text, &second);
+            review_run(room, vault, &second, &mut report.text);
+            report.filed += second.filed.len();
+            report.failed += second.rejected.len();
+        }
+        None => {
+            report.failed += retry.len();
+            report.halt = Some(Halt::Budget);
+            let _ = writeln!(
+                report.text,
+                "Stopped before the retry of {}: the daily budget is spent.",
+                batch.id
+            );
+        }
+    }
+    Ok(report)
 }
 
 fn every_note(notes: &[String], reason: &str) -> Vec<garden::Rejection> {
@@ -850,8 +967,9 @@ fn run_line(out: &mut String, run: &GardenRun) {
 
 /// `roomia vault garden [--apply] [--only PATH] [--packet N]`: without `--apply`, the batches
 /// the stubs and queue make and the day's budget (or batch N's prompt); with it, one read-only `kind = "vault"` job per batch, in
-/// order, each reply validated and filed, failed notes retried once on another agent listing
-/// `routes = ["vault"]`, until the batches or `[vault] garden_daily_tokens` run out.
+/// parallel up to the free chairs and `garden.max_parallel`, each reply validated and filed,
+/// failed notes retried once on another agent listing `routes = ["vault"]`,
+/// until the batches or `[vault] garden_daily_tokens` run out.
 pub fn garden(
     room: &Room,
     cwd: &Path,
@@ -882,7 +1000,7 @@ pub fn garden(
         return vault.garden_packet(batch, &found);
     }
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let mut budget = Budget {
+    let budget = Budget {
         spent: garden::spent_on(room.path(), &date),
         date,
         limit: vault.garden_daily_tokens(),
@@ -944,64 +1062,96 @@ pub fn garden(
         budget.limit > 0,
         "[vault] garden_daily_tokens is 0 in room.toml: gardening is off"
     );
+    // Batches run side by side on up to `garden.max_parallel` workers, never more than the
+    // room's free chairs; each call still takes a chair through the job queue like any call.
+    let parallel = roomia_core::settings::SettingsFile::load_default()
+        .context("reading settings.json")?
+        .settings()
+        .garden
+        .max_parallel;
+    let workers = parallel
+        .min(Jobs::new(room).free_chairs()?.max(1))
+        .min(batches.len())
+        .max(1);
+    let budget = Mutex::new(budget);
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let mut done: Vec<(usize, Result<BatchReport>)> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(batch) = batches.get(index) else {
+                            break;
+                        };
+                        let report =
+                            garden_batch(room, &vault, &found, batch, &gardeners, &budget);
+                        if report.is_err()
+                            || report.as_ref().is_ok_and(|report| report.halt.is_some())
+                        {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        done.push((index, report));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(batch) => done.extend(batch),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    });
+    done.sort_by_key(|(index, _)| *index);
+    let mut attempted = vec![false; batches.len()];
+    for (index, _) in &done {
+        attempted[*index] = true;
+    }
+    let budget_halted = done.iter().any(|(_, report)| {
+        report
+            .as_ref()
+            .is_ok_and(|report| report.halt == Some(Halt::Budget))
+    });
     let (mut filed, mut failed) = (0, 0);
-    for batch in &batches {
-        eprintln!("Garden: {} ({} notes)...", batch.id, batch.items.len());
-        let Some(first) = garden_attempt(room, &vault, &found, batch, "auto", 1, &mut budget)?
-        else {
+    let mut stopped = false;
+    for (index, report) in done {
+        let report = report?;
+        if report.stop_line && !stopped {
+            stopped = true;
             let _ = writeln!(
                 out,
                 "Stopped at {}: the daily budget is spent; run --apply again tomorrow.",
-                batch.id
+                batches[index].id
             );
-            break;
-        };
-        run_line(&mut out, &first);
-        review_run(room, &vault, &first, &mut out);
-        filed += first.filed.len();
-        if first.error.as_deref().is_some_and(stops_the_run) {
-            failed += first.rejected.len();
-            break;
         }
-        let retry: Vec<String> = first.rejected.iter().map(|r| r.note.clone()).collect();
-        if retry.is_empty() {
-            continue;
-        }
-        let other = gardeners
-            .iter()
-            .find(|agent| **agent != first.agent && **agent != first.account);
-        let Some(other) = other else {
-            let _ = writeln!(
-                out,
-                "  no other gardener for the retry; the notes stay as they are"
-            );
-            failed += retry.len();
-            continue;
-        };
-        let again = batch.only(&retry);
-        match garden_attempt(room, &vault, &found, &again, other, 2, &mut budget)? {
-            Some(second) => {
-                run_line(&mut out, &second);
-                review_run(room, &vault, &second, &mut out);
-                filed += second.filed.len();
-                failed += second.rejected.len();
-            }
-            None => {
-                failed += retry.len();
-                let _ = writeln!(
-                    out,
-                    "Stopped before the retry of {}: the daily budget is spent.",
-                    batch.id
-                );
-                break;
-            }
-        }
+        out.push_str(&report.text);
+        filed += report.filed;
+        failed += report.failed;
     }
+    // A retry that found the budget spent stops the run before any later batch prints its own
+    // "Stopped at" line; name the first batch that never ran, as the sequential loop did.
+    if !stopped && budget_halted && let Some(index) = attempted.iter().position(|ran| !*ran) {
+        let _ = writeln!(
+            out,
+            "Stopped at {}: the daily budget is spent; run --apply again tomorrow.",
+            batches[index].id
+        );
+    }
+    let (spent, limit) = {
+        let budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
+        (budget.spent, budget.limit)
+    };
     let _ = writeln!(
         out,
-        "Garden done: {filed} filed, {failed} left as they were; today {} of {} tokens spent. Log: {}",
-        budget.spent,
-        budget.limit,
+        "Garden done: {filed} filed, {failed} left as they were; today {spent} of {limit} tokens spent. Log: {}",
         room.path().join(garden::LOG_FILE).display()
     );
     Ok(out)

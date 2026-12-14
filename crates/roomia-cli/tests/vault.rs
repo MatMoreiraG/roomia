@@ -862,6 +862,298 @@ exit 1
     Ok(())
 }
 
+/// The fixture of `vault_garden_dispatches_in_background_and_waits_by_id`: a scaffolded vault,
+/// one `gardener` agent on the fake `codex`, the room.toml `room_toml` gives and the fake
+/// script `fake` at `home/codex`. `settings` goes to `settings.json` when given. Two stubbed
+/// files in different folders give the garden at least two batches.
+#[cfg(target_os = "linux")]
+fn garden_fixture(project: &Project, room_toml: &str, settings: Option<&str>, fake: &str) -> Result<()> {
+    // Scaffold files this size as stubs so the garden picks one up.
+    fs::write(
+        project.path().join("src/lib.rs"),
+        "// Fixture source.\n".repeat(roomia_core::scaffold::BRIEF_MAX_LINES),
+    )?;
+    fs::create_dir_all(project.path().join("tests"))?;
+    fs::write(
+        project.path().join("tests/basic.rs"),
+        "// Fixture test.\n".repeat(roomia_core::scaffold::BRIEF_MAX_LINES),
+    )?;
+    project.git(&["init", "--quiet"])?;
+    project.git(&["add", "--all"])?;
+    let room = project.path().join(".roomia");
+    Room::init(&room)?;
+    project.stdout(".", &["trust"])?;
+    project.stdout(".", &["vault", "init"])?;
+    project.stdout(".", &["vault", "inventory"])?;
+    project.stdout(".", &["vault", "scaffold", "--apply"])?;
+    fs::write(room.join("room.toml"), room_toml)?;
+    fs::write(
+        room.join("routing.toml"),
+        "[gardener]\nadapter = 'codex'\nconfig_dir = '~/gardener'\nrole = 'intern'\n\
+         routes = ['vault']\n",
+    )?;
+    let home = project.dir.path().join("home");
+    fs::create_dir_all(home.join("gardener"))?;
+    let fake_bin = home.join("codex");
+    fs::write(&fake_bin, fake)?;
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o700))?;
+    if let Some(settings) = settings {
+        let config = home.join("config/roomia");
+        fs::create_dir_all(&config)?;
+        fs::write(config.join("settings.json"), settings)?;
+    }
+    // Do not let the fixture fall back to an installed agent.
+    std::os::unix::fs::symlink("/usr/bin/git", home.join("git"))?;
+    Ok(())
+}
+
+/// The fake `codex` of the garden fixture that sleeps before it answers, so calls that run
+/// side by side overlap in their job records' `started`/`finished` spans.
+#[cfg(target_os = "linux")]
+const GARDEN_FAKE_SLOW: &str = r#"#!/bin/sh
+set -eu
+job="$ROOMIA_JOB_ROOM/jobs/$ROOMIA_JOB"
+/usr/bin/sleep 0.5
+for i in $(/usr/bin/seq 1 100); do
+    if [ -f "$job.wait" ]; then
+        printf '%s\n' '{"type":"thread.started","thread_id":"fixture-garden"}'
+        printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture garden reply"}}'
+        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":2}}'
+        exit 0
+    fi
+    /usr/bin/sleep 0.05
+done
+exit 1
+"#;
+
+/// The (started, finished) span of each garden job, read from the job records. `started` is
+/// set when the job takes its chair, so the span is the call itself, not its wait in the queue.
+#[cfg(target_os = "linux")]
+fn garden_spans(
+    room: &Path,
+) -> Result<Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>> {
+    let mut spans = Vec::new();
+    for run in garden::runs(room) {
+        let Some(id) = run.job.as_deref() else {
+            continue;
+        };
+        let record: Value =
+            serde_json::from_slice(&fs::read(room.join("jobs").join(format!("{id}.json")))?)?;
+        let start = chrono::DateTime::parse_from_rfc3339(
+            record["started"].as_str().context("job has no started")?,
+        )?;
+        let end = chrono::DateTime::parse_from_rfc3339(
+            record["finished"]
+                .as_str()
+                .context("job has no finished")?,
+        )?;
+        spans.push((start.with_timezone(&chrono::Utc), end.with_timezone(&chrono::Utc)));
+    }
+    Ok(spans)
+}
+
+/// The most garden job spans covering one instant.
+#[cfg(target_os = "linux")]
+fn peak_overlap(
+    spans: &[(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)],
+) -> usize {
+    spans
+        .iter()
+        .map(|(start, end)| {
+            spans
+                .iter()
+                .filter(|(other_start, other_end)| other_start < end && start < other_end)
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_garden_runs_two_batches_at_once_when_two_chairs_are_free() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    garden_fixture(
+        &project,
+        &format!(
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            project.path().display().to_string()
+        ),
+        None,
+        GARDEN_FAKE_SLOW,
+    )?;
+    let output = project.roomia_env(
+        ".",
+        &[("PATH", project.dir.path().join("home").to_str().context("fixture path is not UTF-8")?)],
+        &["vault", "garden", "--apply"],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(garden::runs(&room).len() > 1);
+    let spans = garden_spans(&room)?;
+    assert!(spans.len() > 1);
+    assert_eq!(peak_overlap(&spans), 2);
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_garden_runs_one_batch_at_a_time_when_one_chair_is_free() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    garden_fixture(
+        &project,
+        &format!(
+            "workspace = {:?}\n[room]\nchairs = 1\n[calls]\nhard_timeout = '10s'\n",
+            project.path().display().to_string()
+        ),
+        None,
+        GARDEN_FAKE_SLOW,
+    )?;
+    let output = project.roomia_env(
+        ".",
+        &[("PATH", project.dir.path().join("home").to_str().context("fixture path is not UTF-8")?)],
+        &["vault", "garden", "--apply"],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(garden::runs(&room).len() > 1);
+    let spans = garden_spans(&room)?;
+    assert!(spans.len() > 1);
+    assert_eq!(peak_overlap(&spans), 1);
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_garden_max_parallel_1_restores_the_sequential_order() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    garden_fixture(
+        &project,
+        &format!(
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            project.path().display().to_string()
+        ),
+        Some(r#"{"garden": {"max_parallel": 1}}"#),
+        GARDEN_FAKE_SLOW,
+    )?;
+    let plan = project.stdout(".", &["vault", "garden"])?;
+    let ids: Vec<String> = plan
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .filter_map(|line| line.split_once(": ").map(|(id, _)| id.to_owned()))
+        .collect();
+    assert!(ids.len() > 1, "{plan}");
+    let output = project.roomia_env(
+        ".",
+        &[("PATH", project.dir.path().join("home").to_str().context("fixture path is not UTF-8")?)],
+        &["vault", "garden", "--apply"],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ran: Vec<String> = garden::runs(&room)
+        .iter()
+        .map(|run| run.batch.clone())
+        .collect();
+    assert_eq!(ran, ids);
+    let spans = garden_spans(&room)?;
+    assert!(spans.len() > 1);
+    assert_eq!(peak_overlap(&spans), 1);
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_garden_a_failing_batch_does_not_stop_its_neighbour() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    garden_fixture(
+        &project,
+        &format!(
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            project.path().display().to_string()
+        ),
+        None,
+        r#"#!/bin/sh
+set -eu
+for arg do prompt=$arg; done
+case "$prompt" in
+    *ZZFAILMARKER*) exit 1 ;;
+esac
+job="$ROOMIA_JOB_ROOM/jobs/$ROOMIA_JOB"
+for i in $(/usr/bin/seq 1 100); do
+    if [ -f "$job.wait" ]; then
+        printf '%s\n' '{"type":"thread.started","thread_id":"fixture-garden"}'
+        printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture garden reply"}}'
+        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":2}}'
+        exit 0
+    fi
+    /usr/bin/sleep 0.05
+done
+exit 1
+"#,
+    )?;
+    // The marker sits in the source the failing batch's packet quotes.
+    fs::write(
+        project.path().join("src/lib.rs"),
+        format!(
+            "// ZZFAILMARKER fixture source.\n{}",
+            "// Fixture source.\n".repeat(roomia_core::scaffold::BRIEF_MAX_LINES)
+        ),
+    )?;
+    project.git(&["add", "src/lib.rs"])?;
+    project.git(&["commit", "--quiet", "-m", "Mark the failing batch"])?;
+    let output = project.roomia_env(
+        ".",
+        &[("PATH", project.dir.path().join("home").to_str().context("fixture path is not UTF-8")?)],
+        &["vault", "garden", "--apply"],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The batch quoting the marker failed; every other batch's job finished.
+    let runs = garden::runs(&room);
+    assert!(runs.len() > 1);
+    let mut failed = Vec::new();
+    for run in &runs {
+        let id = run.job.as_deref().context("missing garden job ID")?;
+        let record: Value = serde_json::from_slice(
+            &fs::read(room.join("jobs").join(format!("{id}.json")))?,
+        )?;
+        if record["status"] == "failed" {
+            failed.push(run.batch.as_str());
+        }
+    }
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].contains("src"), "{failed:?}");
+    Ok(())
+}
+
 #[test]
 fn vault_coverage_reports_and_strict_fails_below_the_minimum() -> Result<()> {
     let project = Project::new()?;

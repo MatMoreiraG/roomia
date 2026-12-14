@@ -3897,6 +3897,21 @@ impl Jobs {
         jobs
     }
 
+    /// Free chairs of the room: its capacity minus the jobs that occupy a chair, counted
+    /// as [`Jobs::schedule_with`] counts them.
+    pub fn free_chairs(&self) -> Result<usize> {
+        let _lock = self.lock()?;
+        let room = self.0.parent().context("missing room")?;
+        let capacity = RoomPolicy::load(room)?.chairs;
+        let mut jobs = self.records()?;
+        let mut busy = 0;
+        for job in &mut jobs {
+            self.refresh(job)?;
+            busy += usize::from(job.occupies_chair());
+        }
+        Ok(capacity.saturating_sub(busy))
+    }
+
     /// Labels of the jobs that hold a chair on `agent` now, other than the calling job.
     pub fn seated_for(&self, agent: &str) -> Result<Vec<String>> {
         let _lock = self.lock()?;
