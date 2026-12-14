@@ -1373,14 +1373,17 @@ fn rename_room(room: &Room, name: &str) -> Result<()> {
 }
 
 /// `roomia rooms relink`: verify the room at its current folder by its marker and directory
-/// identity, then move saved leader sessions still kept under an earlier name. Core cannot yet
-/// adopt a move made outside Roomia, so a moved room is reported with the way back.
+/// identity, adopt a move made outside Roomia when it can be verified, then move saved leader
+/// sessions still kept under an earlier name.
 fn relink_room(room: &Room, workspace: Option<&Path>) -> Result<()> {
     use roomia_core::room_locator;
 
     let id = room
         .id()?
         .context("this room has no identity marker, so there is nothing to relink")?;
+    // Enrolling adopts a room whose recorded folder is gone when discovery verifies the move;
+    // otherwise it refuses, keeping a copy or a room with a live job untouched.
+    room.enroll()?;
     let location = room_locator::locate(
         &id,
         room_locator::Candidates {
@@ -1390,9 +1393,9 @@ fn relink_room(room: &Room, workspace: Option<&Path>) -> Result<()> {
     )?;
     anyhow::ensure!(
         !location.moved(),
-        "room {id} was moved outside Roomia: recorded at {} (project {}), found at {} (project {}). \
-         Roomia cannot adopt a move it did not make yet. Move the folders back, then use \
-         `roomia rooms rename NAME`, which renames the project inside the same parent folder",
+        "room {id} was moved outside Roomia: recorded at {} (project {}), found at {} (project {}), \
+         but the move could not be verified. Move the folders back, then use `roomia rooms rename \
+         NAME`, which renames the project inside the same parent folder",
         location.recorded_room.display(),
         location.recorded_workspace.display(),
         location.room.display(),
