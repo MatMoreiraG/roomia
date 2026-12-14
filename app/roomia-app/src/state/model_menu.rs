@@ -5,7 +5,10 @@
 //! shown but cannot be picked. When the list is empty (unknown agent) there is no menu and the row
 //! keeps its text field.
 
-use roomia_core::models::{Catalog, ModelChoice, ModelState, fit_effort};
+use roomia_core::{
+    adapters::opencode::ListedModel,
+    models::{Catalog, ModelChoice, ModelState, fit_effort},
+};
 
 /// One line of the menu.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +23,24 @@ pub enum ModelEntry {
 }
 
 impl ModelEntry {
+    pub fn opencode(model: &ListedModel) -> Self {
+        let (state, reason) = if model.enabled {
+            (ModelState::Available, None)
+        } else {
+            (ModelState::Locked, Some("not enabled for this account"))
+        };
+        Self::Model(ModelChoice {
+            id: format!("{}/{}", model.provider, model.model),
+            label: model.model.clone(),
+            free: Some(model.free),
+            tier: None,
+            state,
+            reason,
+            effort_in_id: false,
+            variants: Vec::new(),
+        })
+    }
+
     pub fn locked(&self) -> bool {
         matches!(self, Self::Model(model) if model.state == ModelState::Locked)
     }
@@ -320,6 +341,33 @@ mod tests {
             menu.pick(hydrogen),
             Some(ModelPick::Save("gemini-4-hydrogen-high".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_disabled_opencode_model_stays_visible_with_its_lock_reason() {
+        let mut listed = ListedModel {
+            provider: "paid".into(),
+            model: "off".into(),
+            variants: Vec::new(),
+            enabled: false,
+            free: false,
+        };
+        let entry = ModelEntry::opencode(&listed);
+        assert!(entry.locked());
+        let ModelEntry::Model(choice) = entry else {
+            panic!("expected an OpenCode model");
+        };
+        assert_eq!(choice.label, "off");
+        assert_eq!(choice.reason, Some("not enabled for this account"));
+        listed.model = "on".into();
+        listed.enabled = true;
+        let ModelEntry::Model(enabled) = ModelEntry::opencode(&listed) else {
+            panic!("expected an OpenCode model");
+        };
+        let menu = ModelMenu::new(&[choice, enabled], "paid/off").unwrap();
+        assert_eq!(menu.pick(menu.current()), None);
+        assert_eq!(menu.step(0, true), 2);
+        assert_eq!(menu.pick(2), Some(ModelPick::Save("paid/on".into())));
     }
 
     #[test]

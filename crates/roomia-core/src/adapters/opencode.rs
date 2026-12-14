@@ -423,6 +423,8 @@ pub(crate) struct Models {
     #[serde(default)]
     pub(crate) models: Vec<String>,
     #[serde(default)]
+    disabled: Vec<String>,
+    #[serde(default)]
     pub(crate) zero_cost: Vec<String>,
     #[serde(default)]
     pub(crate) has_catalog_costs: bool,
@@ -437,8 +439,13 @@ impl Models {
     fn set_costs(&mut self, costs: Costs, now: DateTime<Utc>) {
         self.read_at = Some(now);
         self.models = costs.models;
+        self.disabled = costs.disabled;
         self.zero_cost = costs.zero_cost;
         self.has_catalog_costs = true;
+    }
+
+    fn has_models(&self) -> bool {
+        !self.models.is_empty() || !self.disabled.is_empty()
     }
 
     pub(crate) fn class(&self, overrides: &ProviderOverrides, model: &str) -> ProviderClass {
@@ -482,60 +489,78 @@ pub(crate) fn account_default_model(config: &Config, name: &str) -> Option<Strin
     Some(rows[row.row - 1].clone())
 }
 
-/// The row of `models` (preferred first) a call that names no model takes: the first whose
-/// provider is available, else the first one, marked `all_unavailable`. Zen models have no
-/// provider record; they are unavailable during the free usage limit. `None` for no rows.
+/// The first enabled row with an available provider, or the first enabled row marked
+/// `all_unavailable`. Zen models are unavailable during the free usage limit.
 pub fn preferred_row(config: &Config, models: &[String], now: DateTime<Utc>) -> Option<ModelRow> {
-    first_available(models, |model| {
-        match ProviderStatus::for_model(config, model, now) {
+    let catalog = cached_catalog(config);
+    first_available(
+        models,
+        &catalog.disabled,
+        |model| match ProviderStatus::for_model(config, model, now) {
             Some(state) => state == ProviderState::Available,
             None => matches!(opencode_limited(config, now), Ok(None)),
-        }
-    })
+        },
+    )
 }
 
-fn first_available(models: &[String], available: impl Fn(&str) -> bool) -> Option<ModelRow> {
-    if models.is_empty() {
-        return None;
-    }
-    let found = models.iter().position(|model| available(model));
+fn first_available(
+    models: &[String],
+    disabled: &[String],
+    available: impl Fn(&str) -> bool,
+) -> Option<ModelRow> {
+    let mut eligible = models.iter().enumerate().filter(|(_, model)| {
+        let id = model.split_once('#').map_or(model.as_str(), |(id, _)| id);
+        !disabled.iter().any(|disabled| disabled == id)
+    });
+    let (first, model) = eligible.next()?;
+    let found = std::iter::once((first, model))
+        .chain(eligible)
+        .find(|(_, model)| available(model));
     Some(ModelRow {
-        row: found.map_or(1, |index| index + 1),
+        row: found.map_or(first, |(index, _)| index) + 1,
         rows: models.len(),
         all_unavailable: found.is_none(),
     })
 }
 
-/// One enabled model of `/api/model`, for the Settings rows.
+/// One model of `/api/model`, for the Settings rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedModel {
     pub provider: String,
     /// The model id inside its provider; it may hold `/`.
     pub model: String,
     pub variants: Vec<String>,
+    pub enabled: bool,
     /// Zero input and output price.
     pub free: bool,
 }
 
-/// The enabled models of this account with their variants and prices, from the cached catalog
+/// The models of this account with their variants and prices, from the cached catalog
 /// (refreshed when stale). Empty when it cannot be read. Runs `opencode`: not for the UI thread.
 pub fn listed_models(config: &Config) -> Vec<ListedModel> {
     let Some(models) = refresh_catalog(config) else {
         return Vec::new();
     };
-    listed(&models, &picker_catalog(config, false).unwrap_or_default())
+    listed(&models)
 }
 
-fn listed(models: &Models, picker: &Catalog) -> Vec<ListedModel> {
+fn listed(models: &Models) -> Vec<ListedModel> {
+    let picker = models.picker.current();
     models
         .models
         .iter()
-        .filter_map(|id| {
+        .map(|id| (id, true))
+        .chain(models.disabled.iter().map(|id| (id, false)))
+        .filter_map(|(id, enabled)| {
             let (provider, model) = id.split_once('/')?;
             Some(ListedModel {
                 provider: provider.to_owned(),
                 model: model.to_owned(),
-                variants: picker.reported_efforts(id).unwrap_or_default().to_vec(),
+                variants: picker
+                    .and_then(|picker| picker.reported_efforts(id))
+                    .unwrap_or_default()
+                    .to_vec(),
+                enabled,
                 free: models.has_catalog_costs && models.zero_cost.contains(id),
             })
         })
@@ -572,7 +597,9 @@ fn read_models(home: &Path, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Vec<
         home: home.to_owned(),
         ..Config::default()
     };
-    read_catalog(&config, ttl).map(|catalog| catalog.models)
+    read_catalog(&config, ttl)
+        .filter(|catalog| !catalog.models.is_empty())
+        .map(|catalog| catalog.models)
 }
 
 fn catalog_path(config: &Config) -> PathBuf {
@@ -580,27 +607,30 @@ fn catalog_path(config: &Config) -> PathBuf {
 }
 
 pub(crate) fn picker_catalog(config: &Config, refresh: bool) -> Option<Catalog> {
-    let path = catalog_path(config);
-    let cache: Models = if refresh {
-        models::update_cache(&path, |cache: &mut Models| {
-            let now = Utc::now();
-            let mut costs = None;
-            let mut changed = cache.picker.refresh(now, || {
-                let api = fetch_api(config)?;
-                costs = api.costs;
-                api.picker
-            });
-            // The same answer carries the prices, so the model list need not ask for them again.
-            if let Some(costs) = costs {
-                cache.set_costs(costs, now);
-                changed = true;
-            }
-            changed
-        })
+    let cache = if refresh {
+        refresh_picker(config)
     } else {
-        read_catalog_file(&path)
+        cached_catalog(config)
     };
     cache.picker.current().cloned()
+}
+
+fn refresh_picker(config: &Config) -> Models {
+    models::update_cache(&catalog_path(config), |cache: &mut Models| {
+        let now = Utc::now();
+        let mut costs = None;
+        let mut changed = cache.picker.refresh(now, || {
+            let api = fetch_api(config)?;
+            costs = api.costs;
+            api.picker
+        });
+        // The same answer carries the prices, so the model list need not ask for them again.
+        if let Some(costs) = costs {
+            cache.set_costs(costs, now);
+            changed = true;
+        }
+        changed
+    })
 }
 
 /// What one `opencode api GET /api/model` answer gives: the picker's models and efforts, and the
@@ -612,6 +642,7 @@ struct ApiData {
 
 struct Costs {
     models: Vec<String>,
+    disabled: Vec<String>,
     zero_cost: Vec<String>,
 }
 
@@ -629,7 +660,7 @@ fn parse_api(text: &str) -> Option<ApiData> {
     (api.picker.is_some() || api.costs.is_some()).then_some(api)
 }
 
-/// The `provider/model` ids of the enabled models, and those whose `cost` has an entry with
+/// The `provider/model` ids grouped by availability, and the enabled models whose `cost` has an entry with
 /// input and output both 0. A model with `cost: []` has no price information: it is not free.
 /// The `local` provider (the llama.cpp model) stays in the list, which the local agent's setup
 /// check reads, but is never zero cost: it is not an OpenCode provider with a quota.
@@ -637,6 +668,7 @@ fn parse_api_costs(text: &str) -> Option<Costs> {
     let response: Value = serde_json::from_str(text).ok()?;
     let mut costs = Costs {
         models: Vec::new(),
+        disabled: Vec::new(),
         zero_cost: Vec::new(),
     };
     for entry in response.get("data")?.as_array()? {
@@ -650,9 +682,13 @@ fn parse_api_costs(text: &str) -> Option<Costs> {
         if provider.is_empty()
             || provider.contains('/')
             || !catalog_id(&id)
-            || entry.get("enabled").and_then(Value::as_bool) == Some(false)
             || costs.models.contains(&id)
+            || costs.disabled.contains(&id)
         {
+            continue;
+        }
+        if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+            costs.disabled.push(id);
             continue;
         }
         let prices = match &entry["cost"] {
@@ -669,7 +705,7 @@ fn parse_api_costs(text: &str) -> Option<Costs> {
         }
         costs.models.push(id);
     }
-    (!costs.models.is_empty()).then_some(costs)
+    (!costs.models.is_empty() || !costs.disabled.is_empty()).then_some(costs)
 }
 
 fn catalog_id(id: &str) -> bool {
@@ -691,6 +727,7 @@ fn parse_api_models(text: &str) -> Option<Catalog> {
         provider_id: String,
         #[serde(rename = "modelID")]
         model_id: String,
+        enabled: Option<bool>,
         variants: Option<Vec<Variant>>,
     }
 
@@ -725,6 +762,7 @@ fn parse_api_models(text: &str) -> Option<Catalog> {
             id,
             efforts,
             variants,
+            hidden: entry.enabled == Some(false),
             ..CatalogModel::default()
         });
     }
@@ -738,9 +776,9 @@ pub(crate) fn cached_catalog(config: &Config) -> Models {
 pub(crate) fn refresh_catalog(config: &Config) -> Option<Models> {
     // The model list asks `/api/model` when it is stale or lacks prices, and keeps the picker
     // from the same answer; the picker only asks when it is stale on its own.
-    let catalog = read_catalog(config, |_| MODELS_TTL);
-    let _ = picker_catalog(config, true);
-    catalog
+    let _ = read_catalog(config, |_| MODELS_TTL);
+    let catalog = refresh_picker(config);
+    catalog.has_models().then_some(catalog)
 }
 
 fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Models> {
@@ -793,7 +831,7 @@ fn catalog_with(
         let fresh = cached
             .read_at
             .is_some_and(|at| at <= now && now - at < ttl(&cached.models));
-        if fresh && cached.has_catalog_costs && !cached.models.is_empty() {
+        if fresh && cached.has_catalog_costs && cached.has_models() {
             return false;
         }
         let Some(mut entry) = fetch() else {
@@ -801,7 +839,7 @@ fn catalog_with(
         };
         // A list without prices (the API and `--verbose` both failed) must not replace one that
         // has them: the old prices stay until a read gives new ones.
-        if !entry.has_catalog_costs && cached.has_catalog_costs && !cached.models.is_empty() {
+        if !entry.has_catalog_costs && cached.has_catalog_costs && cached.has_models() {
             return false;
         }
         entry.read_at = Some(now);
@@ -811,7 +849,7 @@ fn catalog_with(
         *cached = entry;
         true
     });
-    (!cached.models.is_empty()).then_some(cached)
+    cached.has_models().then_some(cached)
 }
 
 /// Verbose output prints each model id followed by its catalog entry.
@@ -1077,7 +1115,7 @@ mod tests {
     fn the_first_row_with_an_available_provider_is_taken() {
         let models = ["kenari/glm", "cheapllm/big#high", "opencode/big-pickle"].map(str::to_owned);
         let pick = |down: &[&str]| {
-            first_available(&models, |model| {
+            first_available(&models, &[], |model| {
                 !down.iter().any(|name| model.starts_with(name))
             })
             .map(|row| (row.row, row.rows, row.all_unavailable))
@@ -1089,7 +1127,21 @@ mod tests {
             pick(&["kenari", "cheapllm", "opencode"]),
             Some((1, 3, true))
         );
-        assert_eq!(first_available(&[], |_| true), None);
+        assert_eq!(first_available(&[], &[], |_| true), None);
+    }
+
+    #[test]
+    fn default_rows_skip_disabled_models_even_when_all_providers_are_unavailable() {
+        let models = ["paid/off#high", "paid/on"].map(str::to_owned);
+        let disabled = ["paid/off".to_owned()];
+        let row = first_available(&models, &disabled, |_| true).unwrap();
+        assert_eq!((row.row, row.rows, row.all_unavailable), (2, 2, false));
+        let fallback = first_available(&models, &disabled, |_| false).unwrap();
+        assert_eq!(
+            (fallback.row, fallback.rows, fallback.all_unavailable),
+            (2, 2, true)
+        );
+        assert_eq!(first_available(&models[..1], &disabled, |_| true), None);
     }
 
     #[test]
@@ -1101,24 +1153,36 @@ mod tests {
           {"providerID": "paid", "modelID": "odd id", "enabled": true, "cost": []},
           {"providerID": "free", "modelID": "small", "enabled": true,
            "cost": [{"input": 0, "output": 0}]},
-          {"providerID": "free", "modelID": "off", "enabled": false, "cost": []}
+          {"providerID": "free", "modelID": "off", "enabled": false,
+           "variants": [{"id": "high"}], "cost": []}
         ]}"#,
         )
         .unwrap();
         let mut models = Models::default();
-        models.set_costs(api.costs.unwrap(), Utc::now());
-        let listed = listed(&models, &api.picker.unwrap());
-        let row = |provider: &str, model: &str, variants: &[&str], free| ListedModel {
+        let now = Utc::now();
+        models.set_costs(api.costs.unwrap(), now);
+        let picker = api.picker.unwrap();
+        assert!(
+            picker
+                .choices("opencode", "Pro")
+                .iter()
+                .all(|model| model.id != "free/off")
+        );
+        models.picker = CatalogCache::fetched(now, picker);
+        let listed = listed(&models);
+        let row = |provider: &str, model: &str, variants: &[&str], free, enabled| ListedModel {
             provider: provider.into(),
             model: model.into(),
             variants: variants.iter().map(|&variant| variant.into()).collect(),
+            enabled,
             free,
         };
         assert_eq!(
             listed,
             [
-                row("paid", "vendor/big", &["low"], false),
-                row("free", "small", &[], true),
+                row("paid", "vendor/big", &["low"], false, true),
+                row("free", "small", &[], true, true),
+                row("free", "off", &["high"], false, false),
             ]
         );
     }
@@ -1217,11 +1281,27 @@ mod tests {
                 "inferall/nvidia/nemotron-3.5-lightning-30b-a3b",
             ]
         );
+        assert_eq!(costs.disabled, ["paid/off"]);
         assert!(parse_api_costs(r#"{"data": []}"#).is_none());
         assert!(parse_api_costs("not json").is_none());
         // One answer feeds both halves.
         let api = parse_api(API_SAMPLE).unwrap();
         assert!(api.costs.is_some() && api.picker.is_some());
+    }
+
+    #[test]
+    fn a_catalog_with_only_disabled_models_still_lists_them() {
+        let costs =
+            parse_api_costs(r#"{"data":[{"providerID":"paid","modelID":"off","enabled":false}]}"#)
+                .unwrap();
+        let mut models = Models::default();
+        models.set_costs(costs, Utc::now());
+        assert!(models.has_models());
+        assert!(models.models.is_empty() && models.zero_cost.is_empty());
+        let listed = listed(&models);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].model, "off");
+        assert!(!listed[0].enabled);
     }
 
     #[test]

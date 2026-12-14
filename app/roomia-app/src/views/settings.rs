@@ -1252,7 +1252,7 @@ impl SettingsWindow {
         let lines: Vec<AnyElement> = (0..editor.rows().len())
             .map(|line| self.model_line(line, editor, editable, cx))
             .collect();
-        let add = (editable && !editor.offline()).then(|| {
+        let add = (editable && editor.can_add()).then(|| {
             div().flex().child(
                 button(&theme, "model-row-add", "Add row", false)
                     .on_click(cx.listener(|this, _, _, cx| this.edit_model_rows(RowEdit::Add, cx))),
@@ -1315,15 +1315,25 @@ impl SettingsWindow {
                 .into_iter()
                 .map(|name| {
                     let edit = RowEdit::Provider(line, name.to_owned());
-                    (name.to_owned(), edit, false)
+                    (name.to_owned(), edit, false, None)
                 })
                 .collect();
             let models = editor
                 .models(line)
                 .into_iter()
-                .map(|(name, free)| {
-                    let edit = RowEdit::Model(line, name.to_owned());
-                    (name.to_owned(), edit, free)
+                .filter_map(|entry| {
+                    let locked = entry.locked();
+                    let (label, free, lock_reason) = match entry {
+                        ModelEntry::Model(model) => (
+                            model.label,
+                            model.free.unwrap_or(false),
+                            model.reason.filter(|_| locked),
+                        ),
+                        ModelEntry::Custom(id) => (id, false, None),
+                        ModelEntry::NoDefault | ModelEntry::Other => return None,
+                    };
+                    let edit = RowEdit::Model(line, label.clone());
+                    Some((label, edit, free, lock_reason))
                 })
                 .collect();
             el = el
@@ -1346,7 +1356,7 @@ impl SettingsWindow {
                     .map(|name| {
                         let label = if name.is_empty() { "default" } else { name };
                         let edit = RowEdit::Variant(line, name.to_owned());
-                        (label.to_owned(), edit, false)
+                        (label.to_owned(), edit, false, None)
                     })
                     .collect();
                 let shown = if variant.is_empty() {
@@ -1393,13 +1403,12 @@ impl SettingsWindow {
         el.into_any_element()
     }
 
-    /// One dropdown of a model line. Each option is its label, the edit it makes and whether it
-    /// is a free model.
+    /// One dropdown of a model line, with a lock reason for options that cannot be picked.
     fn line_menu(
         &self,
         (line, column): (usize, u8),
         shown: &str,
-        options: Vec<(String, RowEdit, bool)>,
+        options: Vec<(String, RowEdit, bool, Option<&'static str>)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme.clone();
@@ -1419,7 +1428,7 @@ impl SettingsWindow {
                 options
                     .into_iter()
                     .enumerate()
-                    .map(|(index, (label, edit, free))| {
+                    .map(|(index, (label, edit, free, lock_reason))| {
                         let chosen = label == shown;
                         div()
                             .id(ElementId::NamedInteger(id.clone(), index as u64))
@@ -1429,9 +1438,26 @@ impl SettingsWindow {
                             .gap(px(s.pad_small))
                             .items_baseline()
                             .text_size(px(s.text_label))
-                            .cursor_pointer()
                             .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .hover(|style| style.bg(hsla(c.hover)))
+                            .when_some(lock_reason, |el, reason| {
+                                el.items_center()
+                                    .text_color(hsla(c.faint))
+                                    .child(icon(Icon::Lock, s.text_small, c.faint))
+                                    .tooltip(wrapped_tip(
+                                        reason.into(),
+                                        theme.clone(),
+                                        self.fonts.ui.clone(),
+                                        360.,
+                                    ))
+                            })
+                            .when(lock_reason.is_none(), |el| {
+                                el.cursor_pointer()
+                                    .hover(|style| style.bg(hsla(c.hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.close_dropdown(cx);
+                                        this.edit_model_rows(edit.clone(), cx);
+                                    }))
+                            })
                             .child(div().child(label))
                             .when(free, |el| {
                                 el.child(
@@ -1441,10 +1467,6 @@ impl SettingsWindow {
                                         .child("free"),
                                 )
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_dropdown(cx);
-                                this.edit_model_rows(edit.clone(), cx);
-                            }))
                     }),
             );
             control = control.child(deferred(menu).with_priority(1));

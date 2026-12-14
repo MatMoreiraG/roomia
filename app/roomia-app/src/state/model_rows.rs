@@ -6,6 +6,8 @@
 
 use roomia_core::adapters::opencode::ListedModel;
 
+use super::model_menu::ModelEntry;
+
 /// One change to the rows. Rows are counted from 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowEdit {
@@ -76,6 +78,7 @@ impl ModelRows {
         let mut providers: Vec<&str> = self
             .catalog
             .iter()
+            .filter(|listed| listed.enabled)
             .map(|listed| listed.provider.as_str())
             .collect();
         providers.dedup();
@@ -87,20 +90,19 @@ impl ModelRows {
         providers
     }
 
-    /// The models of the row's provider with their free marker; a saved one the catalog lacks
-    /// stays in the list.
-    pub fn models(&self, row: usize) -> Vec<(&str, bool)> {
+    /// The models of the row's provider. A saved one the catalog lacks stays in the list.
+    pub fn models(&self, row: usize) -> Vec<ModelEntry> {
         let Some((provider, saved, _)) = self.rows.get(row).map(|row| parts(row)) else {
             return Vec::new();
         };
-        let mut models: Vec<(&str, bool)> = self
+        let mut models: Vec<ModelEntry> = self
             .catalog
             .iter()
             .filter(|listed| listed.provider == provider)
-            .map(|listed| (listed.model.as_str(), listed.free))
+            .map(ModelEntry::opencode)
             .collect();
         if self.found(provider, saved).is_none() {
-            models.insert(0, (saved, false));
+            models.insert(0, ModelEntry::Custom(saved.to_owned()));
         }
         models
     }
@@ -123,16 +125,20 @@ impl ModelRows {
         self.listed(row).is_some_and(|listed| listed.free)
     }
 
+    pub fn can_add(&self) -> bool {
+        self.catalog.iter().any(|listed| listed.enabled)
+    }
+
     /// The model a new row starts with: of a provider no row uses yet, when there is one.
     fn unused(&self) -> Option<&ListedModel> {
-        self.catalog
-            .iter()
+        let enabled = || self.catalog.iter().filter(|listed| listed.enabled);
+        enabled()
             .find(|listed| {
                 self.rows
                     .iter()
                     .all(|row| parts(row).0 != listed.provider.as_str())
             })
-            .or_else(|| self.catalog.first())
+            .or_else(|| enabled().next())
     }
 
     /// The rows after `edit`, or `None` when it changes nothing.
@@ -164,13 +170,15 @@ impl ModelRows {
                 let first = self
                     .catalog
                     .iter()
-                    .find(|listed| listed.provider == *provider)?;
+                    .find(|listed| listed.enabled && listed.provider == *provider)?;
                 *slot = entry(provider, &first.model, "");
             }
             RowEdit::Model(row, model) => {
                 let slot = rows.get_mut(*row)?;
                 let (provider, _, variant) = parts(slot);
-                let listed = self.found(provider, model)?;
+                let listed = self
+                    .found(provider, model)
+                    .filter(|listed| listed.enabled)?;
                 let variant = if listed.variants.iter().any(|known| known == variant) {
                     variant
                 } else {
@@ -179,6 +187,9 @@ impl ModelRows {
                 *slot = entry(provider, model, variant);
             }
             RowEdit::Variant(row, variant) => {
+                if self.listed(*row).is_some_and(|listed| !listed.enabled) {
+                    return None;
+                }
                 if !variant.is_empty() && !self.variants(*row).contains(&variant.as_str()) {
                     return None;
                 }
@@ -200,6 +211,7 @@ mod tests {
             provider: provider.into(),
             model: model.into(),
             variants: variants.iter().map(|&variant| variant.into()).collect(),
+            enabled: true,
             free,
         }
     }
@@ -260,14 +272,47 @@ mod tests {
     fn the_dropdowns_list_the_providers_models_and_variants() {
         let two = rows(&["cheap/vendor/small", "gone/old#high"]);
         assert_eq!(two.providers(0), ["cheap", "kenari"]);
-        assert_eq!(two.models(0), [("big", false), ("vendor/small", true)]);
+        assert_eq!(
+            two.models(0),
+            [
+                ModelEntry::opencode(&listed("cheap", "big", &[], false)),
+                ModelEntry::opencode(&listed("cheap", "vendor/small", &[], true)),
+            ]
+        );
         assert!(two.variants(0).is_empty());
         assert!(two.free(0));
         // A saved model the catalog lacks is kept.
         assert_eq!(two.providers(1), ["gone", "cheap", "kenari"]);
-        assert_eq!(two.models(1), [("old", false)]);
+        assert_eq!(two.models(1), [ModelEntry::Custom("old".into())]);
         assert_eq!(two.variants(1), ["high"]);
         assert!(!two.free(1));
+    }
+
+    #[test]
+    fn disabled_models_are_listed_but_cannot_be_saved_by_row_edits() {
+        let mut disabled = listed("kenari", "aaa", &["high"], false);
+        disabled.enabled = false;
+        let mut models = catalog();
+        models.push(disabled.clone());
+        let editor = ModelRows::new(&["kenari/glm".into()], models.clone());
+        assert_eq!(editor.models(0)[0], ModelEntry::opencode(&disabled));
+        assert!(editor.models(0)[0].locked());
+        assert_eq!(editor.apply(&RowEdit::Model(0, "aaa".into())), None);
+
+        let editor = ModelRows::new(&["cheap/big".into()], models);
+        let expected = ["cheap/big", "kenari/air"];
+        assert_eq!(editor.apply(&RowEdit::Add).unwrap(), expected);
+        assert_eq!(
+            editor
+                .apply(&RowEdit::Provider(0, "kenari".into()))
+                .unwrap(),
+            ["kenari/air"]
+        );
+
+        let editor = ModelRows::new(&["kenari/aaa".into()], vec![disabled]);
+        assert!(!editor.can_add());
+        assert_eq!(editor.apply(&RowEdit::Add), None);
+        assert_eq!(editor.apply(&RowEdit::Variant(0, "high".into())), None);
     }
 
     #[test]
