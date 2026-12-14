@@ -961,16 +961,15 @@ fn garden_spans(
 /// The most garden job spans covering one instant.
 #[cfg(target_os = "linux")]
 fn peak_overlap(spans: &[(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)]) -> usize {
+    // The count only rises when a span starts, so looking at each start finds the peak. A
+    // hand-over between two batches may overlap by a few milliseconds.
+    let slack = chrono::Duration::milliseconds(100);
     spans
         .iter()
-        .map(|(start, end)| {
+        .map(|(instant, _)| {
             spans
                 .iter()
-                .filter(|(other_start, other_end)| {
-                    // A hand-over between two batches may overlap by a few milliseconds.
-                    let slack = chrono::Duration::milliseconds(100);
-                    *other_start + slack < *end && *start + slack < *other_end
-                })
+                .filter(|(start, end)| start <= instant && *instant + slack < *end)
                 .count()
         })
         .max()
