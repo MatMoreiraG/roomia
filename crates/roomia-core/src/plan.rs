@@ -207,17 +207,25 @@ pub struct Ranked {
     /// Set when the ranking marks the agent as limited or out of its share, with what is
     /// wrong ("5-hour window full"). Such an agent only gets a task when no other agent can.
     pub quota_note: Option<String>,
+    /// The agent's role ceiling is intern: it can read and write deliverables only, with no
+    /// shell and no edits to the workspace (agy, local).
+    pub intern_only: bool,
 }
 
 /// For each group, the index in `ranked` of its agent: within a stage, the ranked agent with the
 /// fewest tasks so far, agents at their chairs cap last, agents the ranking marks as limited
-/// or out of share after those, then by rank.
-pub fn assign(groups: &[Group], ranked: &[Ranked]) -> Vec<Option<usize>> {
+/// or out of share after those, then by rank. A task that needs edits or a shell (`writes[i]`)
+/// never goes to an agent whose role ceiling is intern; a read-only task may.
+pub fn assign(groups: &[Group], ranked: &[Ranked], writes: &[bool]) -> Vec<Option<usize>> {
     let mut counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     groups
         .iter()
-        .map(|group| {
-            let pick = (0..ranked.len()).min_by_key(|&rank| {
+        .enumerate()
+        .map(|(index, group)| {
+            let writes = writes.get(index).copied().unwrap_or(true);
+            let pick = (0..ranked.len())
+                .filter(|&rank| !(writes && ranked[rank].intern_only))
+                .min_by_key(|&rank| {
                 let count = counts.get(&(group.stage, rank)).copied().unwrap_or(0);
                 let full = ranked[rank].chairs.is_some_and(|chairs| count >= chairs);
                 (ranked[rank].quota_note.is_some(), full, count, rank)
@@ -226,6 +234,136 @@ pub fn assign(groups: &[Group], ranked: &[Ranked]) -> Vec<Option<usize>> {
             Some(pick)
         })
         .collect()
+}
+
+/// Words that mark work that only reads.
+const READ_WORDS: [&str; 8] = [
+    "read-only",
+    "read only",
+    "review",
+    "audit",
+    "explain",
+    "summarize",
+    "summarise",
+    "investigate",
+];
+/// Words that mark work that edits files or runs a shell; they win over `READ_WORDS`.
+const WRITE_WORDS: [&str; 17] = [
+    "add ",
+    "change",
+    "create",
+    "delete",
+    "edit",
+    "fix",
+    "implement",
+    "move",
+    "refactor",
+    "remove",
+    "rename",
+    "rewrite",
+    "update",
+    "cargo",
+    "shell",
+    "run ",
+    "install",
+];
+/// Words in the goal or a path that make a task disruptive to the others.
+const ORDERED_WORDS: [&str; 12] = [
+    "rewrite history",
+    "rewrite the history",
+    "rebase",
+    "filter-branch",
+    "force push",
+    "rename",
+    "move file",
+    "move the file",
+    "git mv",
+    "shared module",
+    "shared crate",
+    "shared code",
+];
+/// Folder names that mean a module other parts depend on.
+const SHARED_FOLDERS: [&str; 2] = ["shared", "common"];
+
+/// True when the task needs edits or a shell. Only text that reads as review, audit or
+/// explanation, with no word that edits or runs anything, is read-only; `kind` review or
+/// explain counts the same. When unsure the task is a writing one, the safe answer.
+pub fn needs_write(text: &str, kind: Option<&str>) -> bool {
+    let text = text.to_lowercase();
+    // An explicit "read-only" or a review kind beats a stray word like "fix".
+    if matches!(kind, Some("review" | "explain"))
+        || text.contains("read-only")
+        || text.contains("read only")
+    {
+        return false;
+    }
+    if WRITE_WORDS.iter().any(|word| text.contains(word)) {
+        return true;
+    }
+    !READ_WORDS.iter().any(|word| text.contains(word))
+}
+
+/// Why a task must wait for the others in its plan, if it does: its goal text rewrites history,
+/// renames or moves files, or changes a shared module, or one of its paths is inside a folder
+/// named `shared` or `common`.
+pub fn ordered_reason(goal: &str, areas: &[Area]) -> Option<&'static str> {
+    let goal = goal.to_lowercase();
+    if let Some(word) = ORDERED_WORDS.iter().find(|word| goal.contains(**word)) {
+        return Some(word);
+    }
+    areas
+        .iter()
+        .any(|area| {
+            area.parts()
+                .iter()
+                .any(|part| SHARED_FOLDERS.contains(&part.to_lowercase().as_str()))
+        })
+        .then_some("shared module path")
+}
+
+/// Order the tasks flagged in `ordered` after every other task in the plan. The flagged groups
+/// move to the end (keeping their order) so each only waits on lower numbers, and each lists
+/// all the unflagged ones in `after`. If every task is flagged nothing is reordered: there is
+/// no one to wait for. Returns the flag for each group in the new order.
+pub fn order_last(groups: Vec<Group>, ordered: &[bool]) -> (Vec<Group>, Vec<bool>) {
+    if ordered.iter().all(|&flag| flag) || ordered.iter().all(|&flag| !flag) {
+        let flags = ordered.to_vec();
+        return (groups, flags);
+    }
+    let mut items: Vec<(Group, bool)> = groups.into_iter().zip(ordered.iter().copied()).collect();
+    items.sort_by_key(|(_, flag)| *flag);
+    let first_flagged = items.iter().take_while(|(_, flag)| !flag).count();
+    let mut groups: Vec<Group> = items.iter().map(|(group, _)| group.clone()).collect();
+    let flags: Vec<bool> = items.iter().map(|(_, flag)| *flag).collect();
+    // The tasks moved, so numbers in `after` are rebuilt from the paths, then the rule is added.
+    for index in 0..groups.len() {
+        let (earlier, rest) = groups.split_at_mut(index);
+        let group = &mut rest[0];
+        let mut after: BTreeSet<usize> = earlier
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| other.overlaps(group))
+            .map(|(number, _)| number + 1)
+            .collect();
+        if flags[index] {
+            after.extend(1..=first_flagged);
+        }
+        group.after = after.into_iter().collect();
+        group.stage = group
+            .after
+            .iter()
+            .map(|&number| earlier[number - 1].stage + 1)
+            .max()
+            .unwrap_or(1);
+    }
+    (groups, flags)
+}
+
+/// Minutes a task is expected to take, from the number of paths it names and the length of its
+/// prompt: 2 minutes, 1.5 per path and 1 per 400 characters, never under 3 or over 90. It does
+/// not look at the agent's earlier jobs, so a one-line change is a few minutes whoever takes it.
+pub fn estimate_minutes(paths: usize, prompt_chars: usize) -> f64 {
+    (2.0 + 1.5 * paths as f64 + prompt_chars as f64 / 400.0).clamp(3.0, 90.0)
 }
 
 /// What a task is likely to take: the size of its paths and its agent's recent jobs here.
@@ -374,6 +512,8 @@ pub struct Inputs<'a> {
     pub route_error: Option<String>,
     /// Agents of the leader's own account; ranked after the others.
     pub avoid: Vec<String>,
+    /// Agents the route left out right now, each with why ("weekly share used").
+    pub skipped: Vec<(String, String)>,
     pub history: &'a [JobSummary],
     pub costs: &'a [CostEntry],
     pub now: DateTime<Utc>,
@@ -393,6 +533,9 @@ pub struct Task {
     pub model: Option<String>,
     pub reason: String,
     pub estimate: Estimate,
+    /// The task only reads, so an agent with an intern ceiling may take it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
@@ -461,6 +604,11 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
     ensure!(!areas.is_empty(), "no usable path: {}", warnings.join("; "));
     let pieces = areas.len();
     let groups = split(areas, inputs.max_tasks);
+    let ordered: Vec<bool> = groups
+        .iter()
+        .map(|group| ordered_reason(goal, &group.areas).is_some())
+        .collect();
+    let (groups, ordered) = order_last(groups, &ordered);
     if groups.len() < pieces {
         warnings.push(format!(
             "{pieces} paths grouped into {} tasks by folder (max_tasks {})",
@@ -471,6 +619,16 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
     if groups.iter().any(|group| group.stage > 1) {
         warnings.push("overlapping paths: later tasks wait until the earlier ones land".into());
     }
+    let late: Vec<String> = (1..=groups.len())
+        .filter(|&n| ordered[n - 1] && ordered.iter().any(|&flag| !flag))
+        .map(|n| n.to_string())
+        .collect();
+    if !late.is_empty() {
+        warnings.push(format!(
+            "task {} rewrites history, renames or moves files, or changes a shared module: it waits for the other tasks",
+            late.join(", ")
+        ));
+    }
     if let Some(error) = &inputs.route_error {
         warnings.push(format!(
             "routing found no agent ({error}); tasks dispatch with auto routing or the agents you name"
@@ -479,9 +637,15 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
     // The leader's own account goes last: its quota is the one the plan should spare.
     let mut ranked = inputs.ranked;
     ranked.sort_by_key(|candidate| inputs.avoid.contains(&candidate.agent));
-    let picks = assign(&groups, &ranked);
+    let writes: Vec<bool> = groups
+        .iter()
+        .map(|group| {
+            let paths: Vec<String> = group.areas.iter().map(Area::shown).collect();
+            needs_write(&format!("{goal} {}", paths.join(" ")), inputs.kind.as_deref())
+        })
+        .collect();
+    let picks = assign(&groups, &ranked, &writes);
     let mut budget = SIZE_BUDGET;
-    let room_tokens = crate::action_cost::median_job_tokens(inputs.costs, None);
     for (index, pick) in picks.iter().enumerate() {
         if let Some(candidate) = pick.map(|rank| &ranked[rank])
             && let Some(note) = &candidate.quota_note
@@ -507,17 +671,14 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
             let (files, bytes, partial) = size(inputs.workspace, &group.areas, &mut budget);
             let candidate = pick.map(|rank| (rank, &ranked[rank]));
             let agent = candidate.map(|(_, candidate)| candidate.agent.as_str());
-            let minutes = agent.and_then(|agent| median_minutes(inputs.history, agent));
-            let tokens = agent
-                .and_then(|agent| crate::action_cost::median_job_tokens(inputs.costs, Some(agent)));
-            let basis = match (agent, minutes.or(tokens.map(|(t, n)| (t as f64, n)))) {
-                (Some(agent), Some((_, count))) => {
-                    format!("{agent} median of {count} jobs here")
-                }
-                (_, _) if room_tokens.is_some() => "room median, no jobs of this agent".into(),
-                _ => "no finished jobs here to size it".into(),
-            };
-            let reason = match candidate {
+            let prompt = prompt(goal, &group.areas, &others, &group.after);
+            let minutes = estimate_minutes(group.areas.len(), prompt.chars().count());
+            let basis = format!(
+                "{} paths, {} prompt characters",
+                group.areas.len(),
+                prompt.chars().count()
+            );
+            let mut reason = match candidate {
                 Some((rank, candidate)) => {
                     let mut reason = format!("pick {} of {}", rank + 1, ranked.len());
                     if inputs.avoid.contains(&candidate.agent) {
@@ -532,6 +693,20 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
                 }
                 None => "no eligible agent; auto routing at dispatch".into(),
             };
+            for (name, why) in &inputs.skipped {
+                reason.push_str(&format!(", {name} skipped: {why}"));
+            }
+            if writes[index] {
+                for rejected in ranked.iter().filter(|candidate| candidate.intern_only) {
+                    reason.push_str(&format!(
+                        ", {} skipped: role ceiling is intern, the task needs edits or a shell",
+                        rejected.agent
+                    ));
+                }
+            }
+            if ordered[index] && ordered.iter().any(|&flag| !flag) {
+                reason.push_str(", ordered after the other tasks");
+            }
             Task {
                 n: index + 1,
                 paths: group.areas.iter().map(Area::shown).collect(),
@@ -544,11 +719,12 @@ pub fn propose(inputs: Inputs) -> Result<Plan> {
                     files,
                     bytes,
                     partial,
-                    minutes: minutes.map(|(minutes, _)| minutes),
-                    tokens: tokens.or(room_tokens).map(|(tokens, _)| tokens),
+                    minutes: Some(minutes),
+                    tokens: None,
                     basis,
                 },
-                prompt: prompt(goal, &group.areas, &others, &group.after),
+                read_only: !writes[index],
+                prompt,
                 job: None,
                 dispatched_agent: None,
                 error: None,
@@ -826,6 +1002,7 @@ mod tests {
                 model: None,
                 chairs: None,
                 quota_note: None,
+                intern_only: false,
             })
             .collect()
     }
@@ -911,21 +1088,21 @@ mod tests {
     #[test]
     fn agents_spread_within_a_stage_and_respect_chairs() {
         let groups = split(areas(&["a", "b", "c", "a/x"]), 8);
-        let picks = assign(&groups, &ranked(&["opencode", "codex", "agy"]));
+        let picks = assign(&groups, &ranked(&["opencode", "codex", "agy"]), &[true; 4]);
         // Three disjoint tasks on three agents; the later stage starts over at the best.
         assert_eq!(picks, [Some(0), Some(1), Some(2), Some(0)]);
         let mut capped = ranked(&["opencode", "codex"]);
         capped[1].chairs = Some(1);
-        let picks = assign(&split(areas(&["a", "b", "c", "d"]), 8), &capped);
+        let picks = assign(&split(areas(&["a", "b", "c", "d"]), 8), &capped, &[true; 4]);
         assert_eq!(picks, [Some(0), Some(1), Some(0), Some(0)]);
-        assert_eq!(assign(&groups, &[]), [None, None, None, None]);
+        assert_eq!(assign(&groups, &[], &[true; 4]), [None, None, None, None]);
     }
 
     #[test]
     fn limited_agents_get_no_task_while_another_agent_is_free() {
         let mut list = ranked(&["codex", "opencode"]);
         list[0].quota_note = Some("5-hour window full".into());
-        let picks = assign(&split(areas(&["a", "b", "c"]), 8), &list);
+        let picks = assign(&split(areas(&["a", "b", "c"]), 8), &list, &[true; 3]);
         assert_eq!(picks, [Some(1), Some(1), Some(1)]);
 
         let dir = tempfile::tempdir().unwrap();
@@ -988,6 +1165,7 @@ mod tests {
             ranked,
             route_error: None,
             avoid: Vec::new(),
+            skipped: Vec::new(),
             history: &[],
             costs: &[],
             now: now(),
@@ -1142,6 +1320,99 @@ mod tests {
         let found = Plan::holding(room.path(), "j3").context("plan of j3")?;
         assert_eq!(found.id, plan.id);
         assert!(Plan::holding(room.path(), "other").is_none());
+        Ok(())
+    }
+    #[test]
+    fn skipped_agents_are_named_in_each_task() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths: Vec<String> = ["a", "b"].map(str::to_owned).into();
+        let mut input = inputs(dir.path(), &paths, ranked(&["codex"]));
+        input.skipped = vec![("claude2".into(), "weekly share used".into())];
+        let plan = propose(input)?;
+        for task in &plan.tasks {
+            assert_eq!(task.agent.as_deref(), Some("codex"));
+            assert!(
+                task.reason.contains("claude2 skipped: weekly share used"),
+                "{}",
+                task.reason
+            );
+        }
+        let text = plan.text(str::to_owned);
+        assert!(text.contains("claude2 skipped: weekly share used"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn intern_agents_only_take_read_only_tasks() -> Result<()> {
+        let mut list = ranked(&["agy", "codex"]);
+        list[0].intern_only = true;
+        let groups = split(areas(&["a", "b"]), 8);
+        assert_eq!(assign(&groups, &list, &[true, true]), [Some(1), Some(1)]);
+        assert_eq!(assign(&groups, &list, &[false, true]), [Some(0), Some(1)]);
+        // Only an intern agent exists: an editing task gets none, a review gets it.
+        let only = vec![list[0].clone()];
+        assert_eq!(assign(&groups, &only, &[true, false]), [None, Some(0)]);
+
+        assert!(needs_write("Rename the setting", None));
+        assert!(!needs_write("Run cargo test and fix it", Some("review")));
+        assert!(!needs_write("Review the module and report", None));
+        assert!(needs_write("Review it and fix the bugs", None));
+        assert!(needs_write("Do the thing", None));
+
+        let dir = tempfile::tempdir()?;
+        let paths = vec!["a".to_owned()];
+        let mut input = inputs(dir.path(), &paths, list.clone());
+        input.kind = Some("review".into());
+        let plan = propose(input)?;
+        assert!(plan.tasks[0].read_only);
+        assert_eq!(plan.tasks[0].agent.as_deref(), Some("agy"));
+        let plan = propose(inputs(dir.path(), &paths, list))?;
+        assert!(!plan.tasks[0].read_only);
+        assert_eq!(plan.tasks[0].agent.as_deref(), Some("codex"));
+        assert!(
+            plan.tasks[0].reason.contains("agy skipped: role ceiling is intern"),
+            "{}",
+            plan.tasks[0].reason
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_module_tasks_wait_for_the_others() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths: Vec<String> = ["shared/util.rs", "a", "b"].map(str::to_owned).into();
+        let plan = propose(inputs(dir.path(), &paths, ranked(&["codex"])))?;
+        let order: Vec<&str> = plan.tasks.iter().map(|t| t.paths[0].as_str()).collect();
+        assert_eq!(order, ["a", "b", "shared/util.rs"]);
+        assert!(plan.tasks[0].after.is_empty() && plan.tasks[1].after.is_empty());
+        assert_eq!(plan.tasks[2].after, [1, 2]);
+        assert_eq!(plan.tasks[2].stage, 2);
+        let states = super::states(&plan, |_| State::Landed);
+        assert_eq!(states[2], State::Waiting(vec![1, 2]));
+
+        let mut input = inputs(dir.path(), &paths, ranked(&["codex"]));
+        input.goal = "Rename the setting and move the files";
+        let plan = propose(input)?;
+        assert!(plan.tasks.iter().all(|task| task.after.is_empty()));
+
+        assert!(ordered_reason("Rewrite history of the branch", &[]).is_some());
+        assert!(ordered_reason("Add logging", &areas(&["src"])).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn estimates_follow_the_task_size() -> Result<()> {
+        assert_eq!(estimate_minutes(1, 40), 3.6);
+        assert_eq!(estimate_minutes(0, 0), 3.0);
+        assert_eq!(estimate_minutes(500, 1_000_000), 90.0);
+        assert!(estimate_minutes(10, 2_000) > estimate_minutes(1, 100));
+        let dir = tempfile::tempdir()?;
+        let paths = vec!["a.rs".to_owned()];
+        let plan = propose(inputs(dir.path(), &paths, ranked(&["codex"])))?;
+        let estimate = &plan.tasks[0].estimate;
+        assert!(estimate.minutes.is_some_and(|m| (3.0..=10.0).contains(&m)));
+        assert_eq!(estimate.tokens, None);
+        assert!(plan.text(str::to_owned).contains("min"));
         Ok(())
     }
 }
