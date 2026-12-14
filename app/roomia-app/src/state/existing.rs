@@ -208,12 +208,12 @@ fn own_tree(processes: &[roomia_term::reap::Process], own: u32) -> BTreeSet<u32>
     let mut found = BTreeSet::from([own]);
     loop {
         let before = found.len();
-        found.extend(
-            processes
-                .iter()
-                .filter(|process| found.contains(&process.parent))
-                .map(|process| process.pid),
-        );
+        let children: Vec<u32> = processes
+            .iter()
+            .filter(|process| found.contains(&process.parent))
+            .map(|process| process.pid)
+            .collect();
+        found.extend(children);
         if found.len() == before {
             break;
         }
