@@ -30,6 +30,7 @@ mod highlight_tests;
 pub mod icon_style;
 pub mod job_read;
 pub mod jobs;
+pub mod last_crash;
 pub mod leader;
 pub mod leader_status;
 pub mod line_input;

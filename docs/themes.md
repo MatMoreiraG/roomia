@@ -24,14 +24,17 @@ Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The 
 `name` is a label for the theme.
 
 - colors: the palette. Besides `base`, `text`, `accent` and `line` it has `sidebar`, `raised`,
-  `hover`, `muted`, `good`, `bad` and `warn`. `colors.folders` gives one colour per vault
+  `hover`, `muted`, `good`, `bad`, `warn` and `crash` (the first-screen notice about the previous
+  run's crash). `colors.folders` gives one colour per vault
   folder in the Memory graph.
 - fonts: `ui` and `mono` are lists of families. The first installed one wins, and each list
   needs at least one entry.
 - sizes: text sizes, widths and heights. `top_bar_height` is the window's top bar (the sidebar
   header and the tab bar beside it). `pane_head_height` is the header of each pane.
   `sidebar_logo` is the side of the logo in the sidebar header and `sidebar_title` is the text
-  size of the title next to it. Most sizes must be positive numbers.
+  size of the title next to it. `crash_notice_width` is the width of the first-screen notice
+  about the previous run's crash and `crash_event_height` is the height of one event line in it.
+  Most sizes must be positive numbers.
 - radii: corner radius of each surface: `card`, `pane`, `region`, `row`, `button`, `pill`,
   `chair` and `logo`.
 - card: the tinted look of cards: a three-stop `wash`, `wash_middle`, `border` and `glow`. Keys

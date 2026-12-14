@@ -273,6 +273,8 @@ pub struct Colors {
     pub good: Color,
     pub bad: Color,
     pub warn: Color,
+    /// The crash notice on the first screen (its border and title accent).
+    pub crash: Color,
     /// Quota bars: yellow from 50%, orange from 80%, red from 95%.
     pub quota_yellow: Color,
     pub quota_orange: Color,
@@ -550,6 +552,10 @@ pub struct Sizes {
     pub dialog_width: f32,
     /// Initial height of the Delete dialog window.
     pub dialog_height: f32,
+    /// Width of the first-screen notice about the previous run's crash.
+    pub crash_notice_width: f32,
+    /// Height of one event line in the crash notice.
+    pub crash_event_height: f32,
     pub plugins_window_width: f32,
     pub plugins_window_height: f32,
     pub plugins_window_min_width: f32,
@@ -930,6 +936,7 @@ impl Default for Colors {
             good: Color::rgb(0x9ece6a),
             bad: Color::rgb(0xf7768e),
             warn: Color::rgb(0xe0af68),
+            crash: Color::rgb(0xf7768e),
             quota_yellow: Color::rgb(0xe0af68),
             quota_orange: Color::rgb(0xff9e64),
             quota_red: Color::rgb(0xf7768e),
@@ -1028,6 +1035,8 @@ impl Default for Sizes {
             room_menu_width: 128.0,
             dialog_width: 460.0,
             dialog_height: 620.0,
+            crash_notice_width: 560.0,
+            crash_event_height: 18.0,
             plugins_window_width: 760.0,
             plugins_window_height: 620.0,
             plugins_window_min_width: 520.0,
@@ -1315,6 +1324,8 @@ impl Theme {
             ("room_menu_width", s.room_menu_width),
             ("dialog_width", s.dialog_width),
             ("dialog_height", s.dialog_height),
+            ("crash_notice_width", s.crash_notice_width),
+            ("crash_event_height", s.crash_event_height),
         ] {
             if !(value.is_finite() && value > 0.0) {
                 return Err(format!("sizes.{name} must be a positive number"));

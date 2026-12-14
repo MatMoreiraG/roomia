@@ -3,6 +3,7 @@
 mod approvals;
 mod center;
 mod close_jobs;
+mod crash_notice;
 mod existing;
 mod fps_overlay;
 mod globe;
@@ -54,6 +55,7 @@ use crate::{
         hardware::{HardwareConfig, HardwareSource},
         job_read,
         jobs::JobsTab,
+        last_crash::LastCrash,
         leader::{self, SwitchEvent, SwitchPhase, Switching},
         memory::{GraphStep, MemoryTab, MemoryView, VaultPreview},
         merge::MergeDiffs,
@@ -344,6 +346,8 @@ pub struct RoomiaApp {
     takeover: Option<existing::Takeover>,
     /// Call approval requests that leaders' calls wait on (`views::approvals`).
     approvals: crate::state::approvals::Approvals,
+    /// The previous run's crash to show on the first screen (`views::crash_notice`), if any.
+    crash_notice: Option<LastCrash>,
     /// Move keyboard focus on the next frame, after a tab or room change.
     focus_pending: bool,
     /// The debug FPS overlay's numbers while it is on (`fps_overlay`); `None` costs nothing.
@@ -462,6 +466,8 @@ impl RoomiaApp {
             options.room.is_none() && settings.startup.room == "last",
             cx,
         );
+        // The previous run's crash, read once by `crash::init` before it replaced the marker.
+        let crash_notice = crate::crash::last_crash();
         Self {
             theme,
             theme_note,
@@ -536,6 +542,7 @@ impl RoomiaApp {
             login: None,
             takeover: None,
             approvals: Default::default(),
+            crash_notice,
             focus_pending: false,
             fps: fps_on.then(Default::default),
             fps_epoch: Instant::now(),
@@ -1775,6 +1782,7 @@ impl Render for RoomiaApp {
                     .flatten(),
             )
             .children(self.login_overlay(cx))
+            .children(self.crash_notice_overlay(cx))
             .children(self.approval_overlay(cx))
             .children(self.takeover_overlay(cx))
             .children(self.new_room_overlay(cx))

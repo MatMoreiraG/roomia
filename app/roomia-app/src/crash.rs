@@ -24,6 +24,8 @@ use gpui::{Context, DisplayEvent, Window};
 use roomia_platform::crash as platform_crash;
 use serde_json::Value;
 
+use crate::state::last_crash::{self, LastCrash};
+
 const RING_EVENTS: usize = 40;
 const KEEP_CRASHES: usize = 20;
 const LOG_LIMIT: u64 = 5 * 1024 * 1024;
@@ -712,6 +714,8 @@ static GLOBAL: OnceLock<Global> = OnceLock::new();
 static EXIT_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Set by [`finish`]; the exit hook stays quiet then.
 static CLEAN: AtomicBool = AtomicBool::new(false);
+/// The previous run's crash, read once at [`init`] before the run marker is replaced.
+static LAST_CRASH: OnceLock<Option<LastCrash>> = OnceLock::new();
 /// Unix milliseconds of the last UI render and the last UI poll tick; 0 for none yet.
 static LAST_FRAME_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_TICK_MS: AtomicI64 = AtomicI64::new(0);
@@ -988,6 +992,8 @@ pub fn init() {
             .name("crash-journal".into())
             .spawn(move || append_journal(&stale, Utc::now()));
     }
+    // Read the previous run's crash now, while the marker still belongs to it.
+    let _ = LAST_CRASH.set(last_crash::read(&dir));
     let signal_file = crashes.join(format!("{}-signal.md", stamp(now)));
     let exit_file = crashes.join(format!("{}-exit.md", stamp(now)));
     let _ = fs::write(
@@ -1049,6 +1055,16 @@ pub fn finish() {
     if let Some(global) = GLOBAL.get() {
         let _ = fs::remove_file(global.dir.join("app-run.json"));
     }
+}
+
+/// The previous run's crash, for the first screen. `None` after a clean exit.
+pub fn last_crash() -> Option<LastCrash> {
+    LAST_CRASH.get().cloned().flatten()
+}
+
+/// The folder holding the crash reports, for the "open the report folder" button.
+pub fn reports_dir() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join("crashes"))
 }
 
 /// Runs inside `exit()`. Without [`finish`] first, something ended the process early; the
