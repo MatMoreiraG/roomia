@@ -23,11 +23,13 @@ pub(crate) const ID: &str = "roomia@roomia-local";
 const LEGACY_ID: &str = "roomia-channel@roomia-local";
 const MARKETPLACE: &str = "roomia-local";
 const PLUGIN_MANIFEST: &str = ".claude-plugin/plugin.json";
+const SKILL_PATH: &str = "skills/lead/SKILL.md";
 
 const MARKETPLACE_JSON: &str =
     include_str!("../../../../../channel-plugin/.claude-plugin/marketplace.json");
 const PLUGIN_JSON: &str =
     include_str!("../../../../../channel-plugin/roomia/.claude-plugin/plugin.json");
+const SKILL_MD: &str = include_str!("../../../../../channel-plugin/roomia/skills/lead/SKILL.md");
 
 /// The variables the plugin's server reads (`plugin.json`); `roomia lead` sets them on Claude Code.
 pub(crate) const ROOM_VAR: &str = "ROOMIA_CHANNEL_ROOM";
@@ -46,6 +48,7 @@ pub(crate) fn directory(home: &Path) -> PathBuf {
 /// Writes the marketplace files into `dir`, leaving files that are already current alone.
 fn materialize(dir: &Path) -> Result<(), String> {
     sync_file(&dir.join("roomia").join(PLUGIN_MANIFEST), PLUGIN_JSON)?;
+    sync_file(&dir.join("roomia").join(SKILL_PATH), SKILL_MD)?;
     sync_file(
         &dir.join(".claude-plugin/marketplace.json"),
         MARKETPLACE_JSON,
@@ -74,6 +77,7 @@ fn refresh_installed<'a>(local: impl Iterator<Item = &'a Value>) -> Result<(), S
         .filter(|path| path.is_absolute())
     {
         sync_file(&dir.join(PLUGIN_MANIFEST), PLUGIN_JSON)?;
+        sync_file(&dir.join(SKILL_PATH), SKILL_MD)?;
     }
     Ok(())
 }
@@ -502,6 +506,20 @@ mod tests {
         assert!(server["args"].to_string().contains(ROOM_VAR));
         assert!(server["env"].to_string().contains(APP_RECORD_VAR));
         assert_eq!(server["args"][3], super::super::job_channel::FLAG);
+    }
+
+    #[test]
+    fn the_lead_skill_body_is_the_lead_prompt_text() {
+        let body = SKILL_MD
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .map(|(front, body)| {
+                assert!(front.contains("name: lead\n"));
+                assert!(front.contains("\ndescription: "));
+                body
+            })
+            .expect("SKILL.md has frontmatter");
+        assert_eq!(body.trim(), crate::mcp::INSTRUCTIONS);
     }
 
     #[test]
