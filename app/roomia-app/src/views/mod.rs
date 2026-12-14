@@ -296,6 +296,7 @@ pub struct RoomiaApp {
     memory_read_revision: u64,
     memory_read: Option<Task<()>>,
     memory_search_focus: gpui::FocusHandle,
+    memory_finder_focus: gpui::FocusHandle,
     /// Takes the keys of the sidebar's rooms filter.
     sidebar_filter_focus: gpui::FocusHandle,
     memory_editor_focus: gpui::FocusHandle,
@@ -361,6 +362,7 @@ pub struct RoomiaApp {
 enum MemoryInput {
     None,
     Search,
+    Finder,
     Editor,
 }
 
@@ -506,6 +508,7 @@ impl RoomiaApp {
             memory_read_revision: 0,
             memory_read: None,
             memory_search_focus: cx.focus_handle(),
+            memory_finder_focus: cx.focus_handle(),
             sidebar_filter_focus: cx.focus_handle(),
             memory_editor_focus: cx.focus_handle(),
             memory_editor_focus_pending: false,

@@ -10,6 +10,7 @@ pub mod closing;
 pub mod dropdown;
 pub mod editor;
 pub mod existing;
+pub mod finder;
 pub mod frame_stats;
 pub mod free_tokens;
 pub mod graph_density;

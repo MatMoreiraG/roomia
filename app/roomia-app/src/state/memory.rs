@@ -25,6 +25,7 @@ use roomia_core::vault::{
 
 use gpui::SharedString;
 
+use super::finder::{self, Candidate, Hit, Recents};
 use super::graph_density::{AutoDensity, Budget, Density, budget};
 use super::graph_filter::{GraphFilter, SessionAge};
 use super::graph_importance::{Importance, WORLD_RADIUS, world_radius};
@@ -3452,6 +3453,10 @@ pub struct MemoryTab {
     epoch: u64,
     selected: Option<String>,
     pub search: String,
+    /// The Finder box text, the row the arrows are on, and the notes opened lately. Not persisted.
+    pub finder_query: String,
+    pub finder_row: usize,
+    pub recents: Recents,
     pub view: MemoryView,
     /// Read sessions, bulletin and logs by default; `views::mod` passes this to `memory_read`.
     pub show_logs: bool,
@@ -3502,6 +3507,9 @@ pub struct BodyRequest {
     epoch: u64,
 }
 
+/// Rows the Finder lists at most.
+pub const FINDER_ROWS: usize = 12;
+
 /// How often the full read that computes staleness runs while a room stays open. The refresh
 /// between two passes reads only the notes the stat walk or `git diff` names; a new note shows
 /// `Unknown` until the next pass. TODO(H13): no hardware knob sets this yet.
@@ -3531,6 +3539,9 @@ impl Default for MemoryTab {
             epoch: 0,
             selected: None,
             search: String::new(),
+            finder_query: String::new(),
+            finder_row: 0,
+            recents: Recents::default(),
             view: MemoryView::Notes,
             show_logs: true,
             graph_filter: GraphFilter::default(),
@@ -4042,6 +4053,7 @@ impl MemoryTab {
     pub fn select(&mut self, path: &str) {
         if self.notes().iter().any(|note| note.path == path) {
             self.selected = Some(path.to_owned());
+            self.recents.touch(path);
             self.update_temp_revealed_for(path);
             self.editor = None;
             self.error = None;
@@ -4069,6 +4081,7 @@ impl MemoryTab {
         {
             self.history.push(target);
         }
+        self.recents.touch(path);
         self.selected = Some(path.to_owned());
         self.update_temp_revealed_for(path);
         self.editor = None;
@@ -4110,6 +4123,31 @@ impl MemoryTab {
     }
 
     #[cfg(test)]
+    /// The Finder rows for the box text: the best notes, or the recent ones when it is empty.
+    pub fn finder_hits(&self) -> Vec<Hit> {
+        let aliases: Vec<Vec<&str>> = self
+            .notes()
+            .iter()
+            .map(|note| note.note.aliases())
+            .collect();
+        let titles: Vec<String> = self.notes().iter().map(note_title).collect();
+        let candidates: Vec<Candidate> = self
+            .notes()
+            .iter()
+            .zip(&aliases)
+            .zip(&titles)
+            .map(|((note, aliases), title)| Candidate {
+                path: &note.path,
+                title,
+                aliases,
+                link_target: md_stem(&note.path),
+                summary: note.note.summary(),
+                body: &note.note.body,
+            })
+            .collect();
+        finder::search(&self.finder_query, &candidates, &self.recents, FINDER_ROWS)
+    }
+
     pub fn visible_indices(&self) -> Vec<usize> {
         self.visible_cached().as_ref().clone()
     }
