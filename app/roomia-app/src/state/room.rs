@@ -436,10 +436,18 @@ fn short_tokens(tokens: u64) -> String {
     tokens.to_string()
 }
 
-/// Raw `tomada=off tampa=closed gpu=91°C` words that stop the local agent, as short reasons.
-/// The English `on battery`, `lid closed` and `too hot` count too when one stands alone between
-/// `,` `;` `:` or a line break. A stopped server is not one of them: it starts on demand. The
-/// temperature limit is the helper's default.
+/// Words in the local helper's status text that stop the local agent, as short reasons.
+///
+/// The contract is English: `socket=on|off`, `lid=open|closed`, `server=running|stopped` and
+/// `gpu=NN°C`. `socket=off` means on battery, `lid=closed` means the lid is shut, and a `gpu`
+/// reading at or above the limit means too hot. `server=stopped` names no reason: the server
+/// starts on demand. The English phrases `on battery`, `lid closed` and `too hot` count too when
+/// one stands alone between `,` `;` `:` or a line break. The temperature limit is the helper's
+/// default.
+///
+/// Legacy, kept until the helper script is migrated: the Portuguese words `tomada=off`,
+/// `tampa=closed|fechada|fechado` and `servidor=parado|rodando` mean the same as their English
+/// counterparts above.
 pub fn local_reasons(raw: &str) -> Vec<&'static str> {
     const TOO_HOT_C: u32 = 87;
     const ENGLISH: [&str; 3] = ["on battery", "lid closed", "too hot"];
@@ -447,8 +455,14 @@ pub fn local_reasons(raw: &str) -> Vec<&'static str> {
     for word in raw.split_whitespace() {
         let word = word.trim_matches(|ch| ch == '(' || ch == ')');
         match word.split_once('=') {
-            Some(("tomada", "off")) => reasons.push("on battery"),
-            Some(("tampa", "closed" | "fechada" | "fechado")) => reasons.push("lid closed"),
+            // English `socket=off`; legacy `tomada=off`.
+            Some(("socket" | "tomada", "off")) => reasons.push("on battery"),
+            // English `lid=closed`; legacy `tampa=closed|fechada|fechado`.
+            Some(("lid" | "tampa", "closed" | "fechada" | "fechado")) => reasons.push("lid closed"),
+            // English `server=running|stopped`; legacy `servidor=rodando|parado`. Neither names a
+            // reason: a stopped server starts on demand.
+            Some(("server" | "servidor", "running" | "stopped" | "rodando" | "parado")) => {}
+            // English and legacy `gpu=NN°C`.
             Some(("gpu", value))
                 if value
                     .trim_end_matches("°C")
@@ -1619,6 +1633,12 @@ mod tests {
             ["lid closed", "too hot"]
         );
         assert_eq!(local_reasons("tomada=off; on battery"), ["on battery"]);
+        // One English line and one legacy Portuguese line name the same reasons.
+        let english = local_reasons("server=stopped socket=off lid=closed gpu=0°C");
+        let portuguese = local_reasons("servidor=parado tomada=off tampa=closed gpu=0°C");
+        assert_eq!(english, ["on battery", "lid closed"]);
+        assert_eq!(portuguese, ["on battery", "lid closed"]);
+        assert_eq!(english, portuguese);
         assert!(local_reasons("no local server found (tried LM Studio on :1234)").is_empty());
     }
 
