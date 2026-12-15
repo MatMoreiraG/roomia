@@ -120,6 +120,8 @@ fn parse(text: &str) -> Vec<Event> {
 
 /// Open the log for appending and hold its lock: appends and cursor moves are serialized.
 fn locked(room: &Path, fence: &RoomFence) -> Result<(File, UnlockOnDrop)> {
+    // Before the open, which creates the log; again under the lock.
+    fence.check(room)?;
     let path = log_path(room);
     let open = || {
         OpenOptions::new()
