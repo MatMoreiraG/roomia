@@ -242,6 +242,7 @@ struct Strength {
     sandbox: Option<SandboxMode>,
 }
 
+#[derive(Clone)]
 pub struct Settings(BTreeMap<String, Strength>);
 
 impl Default for Settings {
