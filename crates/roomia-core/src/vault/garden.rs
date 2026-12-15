@@ -47,6 +47,7 @@ use std::{
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, Local};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{
     CODE_WRITER, Vault, atomic_write,
@@ -3102,10 +3103,27 @@ fn review_source(kind: Kind, note: &Note) -> Option<String> {
     }
 }
 
+/// One written note in this many is reviewed besides the decisions.
+const REVIEW_SAMPLE_RATE: u64 = 10;
+
+/// Whether the review samples the note at `rel`: every decision, and about one of
+/// [`REVIEW_SAMPLE_RATE`] of the others, picked by a stable hash of the path so a rerun
+/// picks the same notes.
+pub fn in_review_sample(kind: Kind, rel: &str) -> bool {
+    if kind == Kind::Decision {
+        return true;
+    }
+    let digest = Sha256::digest(rel.as_bytes());
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head) % REVIEW_SAMPLE_RATE == 0
+}
+
 impl Vault {
-    /// The review plan: every gardened, `written` note outside `user/` with its
-    /// [`ReviewState`], the pending ones in [`order_notes`] order with their estimate, and
-    /// today's spending (garden and reviews) and limit. `agents` is left empty. Calls no agent.
+    /// The review plan: every gardened, `written` note outside `user/` that
+    /// [`in_review_sample`] takes, with its [`ReviewState`] (the counts cover the sample only),
+    /// the pending ones in [`order_notes`] order with their estimate, and today's spending
+    /// (garden and reviews) and limit. `agents` is left empty. Calls no agent.
     pub fn review_plan(&self) -> Result<ReviewPlan> {
         struct Written {
             note: String,
@@ -3125,6 +3143,9 @@ impl Vault {
                 || !rel.starts_with(&format!("{}/", kind.folder()))
                 || note.status() != Some("written")
             {
+                continue;
+            }
+            if !in_review_sample(kind, &rel) {
                 continue;
             }
             let author = note

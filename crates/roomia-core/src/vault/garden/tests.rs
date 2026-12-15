@@ -1292,13 +1292,14 @@ fn last_commits_take_the_newest_sighting() {
 fn the_review_plan_lists_written_notes_never_reviewed_and_changed() -> Result<()> {
     let fixture = Fixture::new();
     let written = "---\ntype: file\nstatus: written\nwriter: roomia\nauthors: [opencode]\npath: src/merge_queue.rs\n---\nBody\n";
-    fixture.put("files/merge_queue.rs.md", written);
+    // `files/review.rs.md` is one of the sampled notes (see `in_review_sample`).
+    fixture.put("files/review.rs.md", written);
     fixture.put("files/stub.rs.md", STUB);
     fixture.vault.commit(CODE_WRITER, "Notes")?;
     let plan = fixture.vault.review_plan()?;
     assert_eq!((plan.never, plan.changed, plan.current), (1, 0, 0));
     assert_eq!(plan.pending.len(), 1);
-    assert_eq!(plan.pending[0].note, "files/merge_queue.rs.md");
+    assert_eq!(plan.pending[0].note, "files/review.rs.md");
     assert_eq!(plan.pending[0].author, "opencode");
     assert!(plan.pending[0].tokens > REVIEW_OUTPUT_TOKENS);
 
@@ -1312,7 +1313,7 @@ fn the_review_plan_lists_written_notes_never_reviewed_and_changed() -> Result<()
     let good = "correct: 8\nclear: 8\ncomplete: 8\nsentence: Good.";
     fixture
         .vault
-        .garden_review("files/merge_queue.rs.md", good, &by)?
+        .garden_review("files/review.rs.md", good, &by)?
         .expect("a review");
     let plan = fixture.vault.review_plan()?;
     assert_eq!(
@@ -1321,6 +1322,43 @@ fn the_review_plan_lists_written_notes_never_reviewed_and_changed() -> Result<()
         "its own verified_by commit does not make it changed"
     );
     assert!(plan.spent >= 1_234, "review tokens count against today");
+    Ok(())
+}
+
+#[test]
+fn the_review_sample_keeps_every_decision_and_about_one_in_ten() {
+    for rel in ["decisions/a.md", "decisions/b.md", "decisions/c.md"] {
+        assert!(in_review_sample(Kind::Decision, rel), "{rel}");
+    }
+    let paths: Vec<String> = (0..2_000).map(|i| format!("files/n{i}.rs.md")).collect();
+    let pick = |paths: &[String]| -> Vec<bool> {
+        paths
+            .iter()
+            .map(|rel| in_review_sample(Kind::File, rel))
+            .collect()
+    };
+    let first = pick(&paths);
+    assert_eq!(first, pick(&paths), "a rerun picks the same notes");
+    let count = first.iter().filter(|taken| **taken).count();
+    assert!(
+        (140..=260).contains(&count),
+        "{count} of 2000 is not about one in ten"
+    );
+}
+
+#[test]
+fn the_review_plan_leaves_out_notes_outside_the_sample() -> Result<()> {
+    let fixture = Fixture::new();
+    let written = "---\ntype: file\nstatus: written\nwriter: roomia\nauthors: [opencode]\npath: src/a.rs\n---\nBody\n";
+    assert!(in_review_sample(Kind::File, "files/review.rs.md"));
+    assert!(!in_review_sample(Kind::File, "files/merge_queue.rs.md"));
+    fixture.put("files/review.rs.md", written);
+    fixture.put("files/merge_queue.rs.md", written);
+    fixture.vault.commit(CODE_WRITER, "Notes")?;
+    let plan = fixture.vault.review_plan()?;
+    assert_eq!(plan.never, 1, "the counts cover the sample only");
+    assert_eq!(plan.pending.len(), 1);
+    assert_eq!(plan.pending[0].note, "files/review.rs.md");
     Ok(())
 }
 
