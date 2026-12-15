@@ -365,15 +365,7 @@ impl Manifest {
             }),
             source: root.string("source", marketplace, |value| {
                 rule(
-                    value.starts_with("https://")
-                        && parse_url(value).is_some_and(|url| {
-                            url.host().is_some()
-                                && !url.path().trim_matches('/').is_empty()
-                                && url.username().is_empty()
-                                && url.password().is_none()
-                                && url.query().is_none()
-                                && url.fragment().is_none()
-                        }),
+                    valid_source(value),
                     "Use an HTTPS Git repository URL without credentials, a query or a fragment.",
                 )
             }),
@@ -647,8 +639,20 @@ pub(crate) fn valid_origin(origin: &str) -> bool {
         })
 }
 
-fn is_hex(value: &str, length: usize) -> bool {
+pub(crate) fn is_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn valid_source(value: &str) -> bool {
+    value.starts_with("https://")
+        && parse_url(value).is_some_and(|url| {
+            url.host().is_some()
+                && !url.path().trim_matches('/').is_empty()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
 }
 
 fn parse_url(value: &str) -> Option<Url> {

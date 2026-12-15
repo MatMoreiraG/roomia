@@ -345,10 +345,16 @@ impl Grants {
     }
 
     pub fn is_granted(&self, manifest: &Manifest, permission: &str, now: DateTime<Utc>) -> bool {
+        !self.lease_expired(manifest, now) && self.has_consent(manifest, permission)
+    }
+
+    // Boot prompts need to identify matching grants even after their leases expire.
+    // This alone must never authorize a broker call.
+    pub(crate) fn has_consent(&self, manifest: &Manifest, permission: &str) -> bool {
         let Some(plugin) = self.0.get(manifest.state_key().as_ref()) else {
             return false;
         };
-        if !declared(manifest, permission) || self.lease_expired(manifest, now) {
+        if !declared(manifest, permission) {
             return false;
         }
         plugin.grants.get(permission).is_some_and(|grant| {
