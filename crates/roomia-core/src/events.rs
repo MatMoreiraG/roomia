@@ -24,7 +24,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    room::{atomic_write, writes},
+    room::{RoomFence, atomic_write, writes},
     state::UnlockOnDrop,
 };
 
@@ -119,7 +119,7 @@ fn parse(text: &str) -> Vec<Event> {
 }
 
 /// Open the log for appending and hold its lock: appends and cursor moves are serialized.
-fn locked(room: &Path) -> Result<(File, UnlockOnDrop)> {
+fn locked(room: &Path, fence: &RoomFence) -> Result<(File, UnlockOnDrop)> {
     let path = log_path(room);
     let open = || {
         OpenOptions::new()
@@ -134,17 +134,29 @@ fn locked(room: &Path) -> Result<(File, UnlockOnDrop)> {
         writes::append(&path, &[], || Ok(open()?))?
     };
     lock.lock()?;
+    // Checked under the lock; the append itself still goes by path.
+    fence.check(room)?;
     Ok((open()?, UnlockOnDrop(lock)))
 }
 
 /// Append the events whose `key` is not logged yet, numbering them after the last `seq`.
 /// Returns the events it added.
 pub fn append(room: &Path, events: impl IntoIterator<Item = Event>) -> Result<Vec<Event>> {
+    append_fenced(room, &RoomFence::default(), events)
+}
+
+/// Like [`append`], for a writer that opened the room earlier: refuses with `RoomMoved` when
+/// `room` no longer names the fenced room.
+pub(crate) fn append_fenced(
+    room: &Path,
+    fence: &RoomFence,
+    events: impl IntoIterator<Item = Event>,
+) -> Result<Vec<Event>> {
     let mut events = events.into_iter().peekable();
     if events.peek().is_none() || !room.is_dir() {
         return Ok(Vec::new());
     }
-    let (mut file, _lock) = locked(room)?;
+    let (mut file, _lock) = locked(room, fence)?;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let mut log = parse(&text);
@@ -202,7 +214,7 @@ fn advance_for(room: &Path, seq: u64, leader: bool) -> Result<()> {
     if !leader || !room.is_dir() {
         return Ok(());
     }
-    let _lock = locked(room)?;
+    let _lock = locked(room, &RoomFence::default())?;
     if seq <= cursor(room) {
         return Ok(());
     }
@@ -229,7 +241,7 @@ pub fn mark_all_delivered(room: &Path) -> Result<usize> {
     if !room.is_dir() || !log_path(room).try_exists()? {
         return Ok(0);
     }
-    let _lock = locked(room)?;
+    let _lock = locked(room, &RoomFence::default())?;
     let cursor_seq = cursor(room);
     let events = load(room);
     let Some(last) = events.iter().map(|event| event.seq).max() else {

@@ -65,7 +65,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::{room::atomic_write, state::UnlockOnDrop};
+use crate::{
+    room::{RoomFence, atomic_write},
+    state::UnlockOnDrop,
+};
 use index::{Anchor, Entry, VaultIndex};
 use note::{MAX_KEYS, Note, NoteType, SUMMARY_CHARS, Value};
 use stale::{Project, Renames, Staleness};
@@ -126,6 +129,8 @@ pub struct Vault {
     root: PathBuf,
     index_path: PathBuf,
     workspace: PathBuf,
+    /// The room this handle was opened for; checked under the vault lock before a write.
+    fence: RoomFence,
 }
 
 /// The fields code stamps on a note it files.
@@ -257,7 +262,15 @@ impl Vault {
             root: room.join("vault"),
             index_path: room.join("vault-index.json"),
             workspace: workspace.to_owned(),
+            fence: RoomFence::default(),
         }
+    }
+
+    /// Fence this handle to the room it was opened for: taking the vault lock then refuses with
+    /// `RoomMoved` when the room path names another directory or room UUID.
+    pub(crate) fn fenced(mut self, fence: RoomFence) -> Self {
+        self.fence = fence;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -328,8 +341,17 @@ impl Vault {
     }
 
     fn lock(&self) -> Result<UnlockOnDrop> {
+        // The vault lives in the room. Checked before the open and again once the lock is held;
+        // writes under the lock still go by path.
+        let room = self.root.parent();
+        if let Some(room) = room {
+            self.fence.check(room)?;
+        }
         let file = File::open(&self.root)?;
         file.lock().context("could not lock the vault")?;
+        if let Some(room) = room {
+            self.fence.check(room)?;
+        }
         Ok(UnlockOnDrop(file))
     }
 

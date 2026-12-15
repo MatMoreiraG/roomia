@@ -1448,7 +1448,7 @@ impl Jobs {
         let mut found: Vec<_> = jobs.iter().filter_map(Job::event).collect();
         // Older finishes first, so `seq` follows finish order.
         found.sort_by(|a, b| a.finished.cmp(&b.finished).then_with(|| a.job.cmp(&b.job)));
-        events::append(room, found)?;
+        events::append_fenced(room, &self.1, found)?;
         Ok(Some(jobs))
     }
 
@@ -1655,7 +1655,7 @@ impl Jobs {
             let _ = registry::record(room, &[job.registry_event()], Utc::now());
             // Best effort too: `sync_events` logs a finish this misses.
             if let Some(event) = job.event() {
-                let _ = events::append(room, [event]);
+                let _ = events::append_fenced(room, &self.1, [event]);
             }
         }
         Ok(())
@@ -2134,7 +2134,7 @@ impl Jobs {
         };
         let room = Room::open(self.0.parent().context("missing room")?)?;
         let workspace = room.workspace();
-        let vault = Vault::at(room.path(), &workspace);
+        let vault = Vault::at(room.path(), &workspace).fenced(self.1.clone());
         if !vault.exists() {
             return Ok(());
         }
@@ -8938,6 +8938,23 @@ mod tests {
         assert!(error.is::<RoomMoved>(), "{error:#}");
         let error = runner_room.append_minutes("runner", "late").unwrap_err();
         assert!(error.is::<RoomMoved>(), "{error:#}");
+
+        // Event appends and vault writes are refused the same way.
+        let event = |key: &str| -> Result<crate::events::Event> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "at": Utc::now(),
+                "kind": "finished",
+                "key": key,
+                "line": "late",
+            }))?)
+        };
+        let error =
+            crate::events::append_fenced(&old, &runner.1, [event("job:race1")?]).unwrap_err();
+        assert!(error.is::<RoomMoved>(), "{error:#}");
+        let vault = Vault::at(&old, &old).fenced(runner.1.clone());
+        let error = vault.audit_before_job("race1").unwrap_err();
+        assert!(error.is::<RoomMoved>(), "{error:#}");
+        assert!(!old.join("events.jsonl").exists());
 
         // Nothing reached the room that reused the path.
         assert!(!old.join("jobs").exists());
