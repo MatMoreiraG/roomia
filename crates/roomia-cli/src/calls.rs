@@ -930,10 +930,9 @@ fn plan_attempts(
     };
     let measured = |instance: &Instance| matches!(instance.adapter(), Agent::Claude | Agent::Codex);
     let read_ahead = |instance: &Instance| reads_quota_ahead(instance.adapter());
-    let requested_model = options.model.as_deref();
-    let primary_quota = (checked || read_ahead(&agents[0])).then(|| {
-        agents[0].quota_for_call(room.path(), settings, budgets, quota_mode, requested_model)
-    });
+    // Read after `choose_model_row` resolves the attempt's model: a call naming another
+    // provider's model must not be held by OpenCode's own free window.
+    let mut primary_quota: Option<Quota> = None;
     let quota_history = agents
         .iter()
         .any(measured)
@@ -971,6 +970,17 @@ fn plan_attempts(
             options.effort.as_deref(),
         );
         let preset_effort = apply_preset(&mut config, instance, settings, options);
+        if index == 0 {
+            primary_quota = (checked || read_ahead(instance)).then(|| {
+                instance.quota_for_call(
+                    room.path(),
+                    settings,
+                    budgets,
+                    quota_mode,
+                    config.model.as_deref(),
+                )
+            });
+        }
         // Only `model_reason` satisfies the per-account `call_defaults` check; `reason` does not.
         let call_default_diff = match roomia_core::call_policy::check_call_default(
             instance.account_name(),
@@ -1003,7 +1013,13 @@ fn plan_attempts(
             continue;
         };
         let fallback_quota = (index != 0 && read_ahead(instance)).then(|| {
-            instance.quota_for_call(room.path(), settings, budgets, quota_mode, requested_model)
+            instance.quota_for_call(
+                room.path(),
+                settings,
+                budgets,
+                quota_mode,
+                config.model.as_deref(),
+            )
         });
         let quota = if index == 0 {
             primary_quota.as_ref()
