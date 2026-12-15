@@ -7,9 +7,9 @@ use std::{
 use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
-    adapter::Effort,
-    instances::{self, Instance},
-    quota::{Budgets, Quota},
+    adapter::{Config, Effort},
+    instances::{self, Agent, Instance},
+    quota::{self, Budgets, Quota},
     roles,
     room::Room,
     route::{Settings, valid_agent_name},
@@ -225,14 +225,45 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
     let model = settings.default_model(agent.account_name(), &call_defaults);
-    Ok(json!({
+    let providers = (agent.adapter() == Agent::Opencode).then(|| {
+        let mut config = Config::default();
+        agent.configure(&mut config);
+        providers_json(&config, room.path(), Utc::now())
+    });
+    let mut manual = json!({
         "agent": name, "label": settings.label(name), "card": card,
         "quota": quota_state(&quota),
         "quota_policy": "At an ask level the call waits up to 60 s for the user's approval in the Roomia app; if the user denies it or nobody answers, it is refused: do not repeat it, choose another agent or account. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels.",
         "model": model, "models": choices.models(),
         "efforts": choices.efforts(model, max).into_iter().map(|effort| effort.name()).collect::<Vec<_>>(),
         "roles": rules,
-    }))
+    });
+    if let Some(providers) = providers {
+        manual["providers"] = providers;
+    }
+    Ok(manual)
+}
+
+/// One entry per OpenCode provider from the cached catalog; no network call.
+fn providers_json(config: &Config, room: &Path, now: chrono::DateTime<Utc>) -> Value {
+    Value::Array(
+        quota::opencode_providers(config, room, now)
+            .iter()
+            .map(|provider| {
+                let (available, text) = provider.availability(now);
+                // Same wording as `roomia quota`, without the capacity estimate.
+                let state = text.split(" · ").next().unwrap_or_default();
+                let state = if available { "Available" } else { state };
+                json!({
+                    "name": provider.name,
+                    "class": provider.class.label(),
+                    "state": state,
+                    "available": available,
+                    "free_models": provider.zero_cost_models.iter().take(3).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -243,6 +274,17 @@ mod tests {
     fn write_notes(dir: &Path, name: &str, text: &str) {
         fs::create_dir_all(dir.join("agents")).unwrap();
         fs::write(dir.join("agents").join(format!("{name}.md")), text).unwrap();
+    }
+
+    #[test]
+    fn providers_json_is_an_empty_list_without_a_cached_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Config {
+            home: home.path().to_owned(),
+            ..Config::default()
+        };
+        let providers = providers_json(&config, home.path(), Utc::now());
+        assert_eq!(providers, json!([]));
     }
 
     #[test]
