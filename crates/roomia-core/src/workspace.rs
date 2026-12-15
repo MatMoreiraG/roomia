@@ -2361,6 +2361,22 @@ pub fn job_checkout_dirs(room: &Room) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// The working folders of this room's jobs and merge gate, for identifying their processes.
+pub fn process_worktree_dirs(room: &Room) -> Result<Vec<PathBuf>> {
+    let mut found = job_checkout_dirs(room)?
+        .into_iter()
+        .map(|directory| directory.join("checkout"))
+        .collect::<Vec<_>>();
+    let directory = state::directory("worktrees")?;
+    let key = storage_key(room, &room.workspace().canonicalize()?)?;
+    let integration = integration_root(&directory, &key).join("checkout");
+    if integration.is_dir() {
+        found.push(integration);
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// Build output directories at the workspace root that a job checkout does not get. A job
 /// that builds in its checkout fills its own copy from cold.
 const BUILD_DIRS: [&str; 6] = ["target", "node_modules", ".venv", "venv", "build", "dist"];

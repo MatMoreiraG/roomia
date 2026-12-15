@@ -21,6 +21,7 @@ const GUARDED_MODULES: &[&str] = &[
 const LINUX_ITEMS: &[&str] = &[
     "app/roomia-app/src/state/leader.rs", // Linux process start-time lookup.
     "app/roomia-app/src/state/sysload.rs", // Linux system load sampling.
+    "app/roomia-app/src/state/existing.rs", // Linux process working-directory lookup.
     "crates/roomia-core/src/adapter.rs",  // Linux command and signal handling.
     "crates/roomia-core/src/blame.rs",    // Linux process lookup in tests.
     "crates/roomia-core/src/jobs.rs",     // Linux job runner and lock handling.
