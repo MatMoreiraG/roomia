@@ -175,7 +175,7 @@ pub fn check_leftovers(record: &Record, wait: Duration) -> Resume {
     let runners = roomia_core::jobs::running_runners(&record.room);
     let processes = roomia_term::reap::processes();
     let job_processes = process_details(&processes);
-    let worktrees = worktrees_directory();
+    let worktrees = job_worktree_dirs(&record.room);
     let leftovers = leaders::wait_for_leftovers_filtered(&record.run, wait, |leftovers| {
         let processes = roomia_term::reap::processes();
         !filter_leftovers_with_job_processes(
@@ -199,7 +199,7 @@ fn resolve(room: &Path, leftovers: Vec<LeftoverProcess>) -> Resume {
     let processes = roomia_term::reap::processes();
     let runners = roomia_core::jobs::running_runners(room);
     let job_processes = process_details(&processes);
-    let worktrees = worktrees_directory();
+    let worktrees = job_worktree_dirs(room);
     filter_leftovers_with_job_processes(
         std::process::id(),
         &runners,
@@ -288,11 +288,11 @@ fn process_details(_processes: &[roomia_term::reap::Process]) -> Vec<ProcessDeta
     Vec::new()
 }
 
-fn worktrees_directory() -> Vec<PathBuf> {
+fn job_worktree_dirs(room: &Path) -> Vec<PathBuf> {
     // If state paths cannot be read, leave these processes in `remaining` rather than exempting
     // them from the user's decision.
-    roomia_core::workspace::worktrees_directory()
-        .map(|directory| vec![directory])
+    roomia_core::room::Room::open(room)
+        .and_then(|room| roomia_core::workspace::process_worktree_dirs(&room))
         .unwrap_or_default()
 }
 
@@ -662,9 +662,9 @@ mod tests {
 
     #[test]
     fn groups_worktree_processes_and_descendants_but_keeps_unrelated_processes() {
-        let worktrees = PathBuf::from("/home/user/.local/state/roomia/worktrees");
-        let checkout = worktrees.join("room-a1b2c/checkout");
-        let integration = worktrees.join("workspace-key.integration");
+        let directory = PathBuf::from("/home/user/.local/state/roomia/worktrees");
+        let checkout = directory.join("room-a1b2c/checkout");
+        let integration = directory.join("workspace-key.integration/checkout");
         let processes = [
             fake_process(100, 1),
             fake_process(400, 1),   // an agent in this job's checkout
@@ -691,7 +691,7 @@ mod tests {
             &[],
             &processes,
             &job_processes,
-            &[worktrees.clone()],
+            &[checkout.clone(), integration.clone()],
             vec![
                 leftover(400, "opencode"),
                 leftover(401, "rustc"),
@@ -716,7 +716,7 @@ mod tests {
             &[],
             &processes,
             &job_processes,
-            &[worktrees],
+            &[checkout, integration],
             vec![
                 leftover(400, "opencode"),
                 leftover(401, "rustc"),
