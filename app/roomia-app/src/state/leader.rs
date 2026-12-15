@@ -449,6 +449,32 @@ mod tests {
 
     use super::*;
 
+    /// The resume launch script (issue 221, part 2) passes the room, account and `--resume ID`
+    /// through as arguments, also when the paths hold spaces or quotes.
+    #[cfg(unix)]
+    #[test]
+    fn resume_launch_script_passes_arguments_through() {
+        let launch = Launch {
+            roomia: "/bin/echo".into(),
+            room: "/tmp/a room's \"folder\"".into(),
+            workspace: "/tmp".into(),
+            account: "claude2".into(),
+            args: vec!["--resume".into(), "abc 123".into()],
+        };
+        let Program::Exec { program, args } = launch.program() else {
+            panic!("expected Program::Exec");
+        };
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "--room /tmp/a room's \"folder\" lead claude2 --resume abc 123\n"
+        );
+    }
+
     #[test]
     fn takeover_prompt_points_to_the_room_handoff() {
         for program in ["claude", "codex", "opencode", "copilot", "agy"] {
