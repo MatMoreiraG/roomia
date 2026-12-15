@@ -484,6 +484,7 @@ impl ProviderStatus {
         model: &str,
         now: DateTime<Utc>,
     ) -> Option<Quota> {
+        let provider = model_provider(model)?;
         let state = Self::for_model(config, model, now)?;
         let class =
             opencode::cached_catalog(config).class(&ProviderOverrides::load(&config.home), model);
@@ -499,7 +500,8 @@ impl ProviderStatus {
         Some(quota(
             "opencode",
             vec![Window {
-                name: class.label().into(),
+                // The provider is part of the name so a refusal names what is limited.
+                name: format!("{} ({provider})", class.label()),
                 used,
                 resets_at,
                 read_at: None,
@@ -1087,6 +1089,20 @@ mod tests {
             let status = provider_status(&config, &catalog, &overrides, name.to_owned(), now);
             assert_eq!(status.class, class, "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_provider_quota_names_the_provider() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Config {
+            home: dir.path().to_owned(),
+            ..Config::default()
+        };
+        let now = at("2026-12-13T10:00:00Z");
+        let quota = ProviderStatus::quota_for_model(&config, "nvidia/moonshotai/kimi-k3.1-pro", now)
+            .expect("a provider model has its own quota");
+        assert!(quota.windows[0].name.contains("nvidia"), "{:?}", quota.windows[0]);
         Ok(())
     }
 

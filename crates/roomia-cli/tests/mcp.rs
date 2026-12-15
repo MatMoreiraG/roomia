@@ -7338,6 +7338,92 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
 
 #[cfg(unix)]
 #[test]
+fn opencode_free_window_does_not_block_another_providers_model() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
+    // The account's own free window is spent; the call's model row names another provider.
+    fs::create_dir_all(home.join("cache/roomia"))?;
+    fs::write(
+        home.join("cache/roomia/opencode-quota.json"),
+        json!({
+            "hit_at": Utc::now(),
+            "limited_until": Utc::now() + Duration::hours(2)
+        })
+        .to_string(),
+    )?;
+    write_call_defaults(
+        home,
+        json!({"opencode": {"models": ["nvidia/moonshotai/kimi-k3.1-pro"]}}),
+    )?;
+    let opencode = home.join("opencode");
+    fs::write(
+        &opencode,
+        r#"#!/bin/sh
+test "$1" = run || exit 1
+model=
+while test "$#" -gt 0; do
+    test "$1" = --model && model=$2
+    shift
+done
+printf '%s\n' "$model" >> "$HOME/opencode-called"
+printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+
+    let reply = transcript(
+        &room,
+        home,
+        &[tool(
+            1,
+            "call_agent",
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files"}),
+        )],
+        false,
+    )?;
+    let reply = data(&reply[0]);
+    assert_eq!(reply["model"], "nvidia/moonshotai/kimi-k3.1-pro", "{reply}");
+    assert_eq!(
+        fs::read_to_string(home.join("opencode-called"))?,
+        "nvidia/moonshotai/kimi-k3.1-pro\n"
+    );
+
+    // The provider's own limit still refuses the call, and the refusal names it.
+    fs::write(
+        home.join("cache/roomia/opencode-provider-nvidia.json"),
+        json!({
+            "limited_at": Utc::now(),
+            "until": Utc::now() + Duration::hours(2)
+        })
+        .to_string(),
+    )?;
+    let refused = transcript(
+        &room,
+        home,
+        &[tool(
+            2,
+            "call_agent",
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","model":"nvidia/moonshotai/kimi-k3.1-pro","task":"Format files"}),
+        )],
+        false,
+    )?;
+    let text = content(&refused[0]);
+    assert_eq!(refused[0]["result"]["isError"], true, "{text}");
+    assert!(
+        text.contains("nvidia") && text.contains("quota is limited until"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn opencode_model_rows_skip_a_provider_without_balance() -> Result<()> {
     let dir = fixture_dir()?;
     let home = dir.path();
