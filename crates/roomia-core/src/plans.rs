@@ -1,24 +1,31 @@
 //! Subscription plan labels and free/paid models per account, from the room's provider research
 //! (`deliverables/provider-tiers.md`). The labels are what the app shows after an account name.
-//! `claude2` and `claude3` are only suspected to be Pro; they show Pro anyway.
+//! Accounts of the `claude` program are only suspected to be Pro; they show Pro anyway.
 //!
 //! A label can be overridden in `settings.json` with `plan_labels.<account>` (see
 //! [`plan_label_in`]); the file is read as plain JSON, so no settings schema entry is needed.
 
 use crate::settings::SettingsFile;
 
+/// Whether `name` is `claude` or `claude` followed only by digits (`claude2`, `claude7`).
+fn is_claude_name(name: &str) -> bool {
+    name.strip_prefix("claude")
+        .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// The plan label for an account, `None` for an account the table does not know. A registered
 /// account such as `claude4` takes the label of its program when `program` is given.
 pub fn plan_label(account: &str, program: Option<&str>) -> Option<String> {
     let label = |name: &str| match name {
-        "claude" | "claude2" | "claude3" => Some("Pro"),
+        name if is_claude_name(name) => Some("Pro"),
         "codex" => Some("Plus"),
         "agy" => Some("AI Pro"),
         "opencode" | "copilot" | "cursor" | "devin" | "local" => Some("Free"),
         _ => None,
     };
-    label(account)
-        .or_else(|| program.and_then(label))
+    program
+        .and_then(label)
+        .or_else(|| label(account))
         .map(str::to_owned)
 }
 
@@ -74,7 +81,7 @@ pub fn model_is_free(agent: &str, model: &str) -> Option<bool> {
     let model = model.trim();
     let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| model.starts_with(prefix));
     match agent {
-        "claude" | "claude2" | "claude3" => {
+        name if is_claude_name(name) => {
             let name = model.strip_prefix("claude-").unwrap_or(model);
             if name.starts_with("fable") {
                 Some(false)
@@ -160,6 +167,7 @@ mod tests {
             ("claude", "Pro"),
             ("claude2", "Pro"),
             ("claude3", "Pro"),
+            ("claude7", "Pro"),
             ("codex", "Plus"),
             ("agy", "AI Pro"),
             ("opencode", "Free"),
@@ -172,6 +180,7 @@ mod tests {
             assert_eq!(plan_label(account, None).as_deref(), Some(label));
         }
         assert_eq!(plan_label("mystery", None), None);
+        assert_eq!(plan_label("work", Some("claude")).as_deref(), Some("Pro"));
         assert_eq!(
             plan_label("claude4", Some("codex")).as_deref(),
             Some("Plus")
@@ -199,6 +208,9 @@ mod tests {
     #[test]
     fn model_tables() {
         assert_eq!(model_is_free("claude2", "claude-opus-5-5"), Some(true));
+        assert_eq!(model_is_free("claude7", "claude-opus-5-5"), Some(true));
+        assert_eq!(model_is_free("claude7", "claude-fable-5-2"), Some(false));
+        assert_eq!(model_is_free("claudex", "claude-opus-5-5"), None);
         assert_eq!(model_is_free("claude", "claude-fable-5-2"), Some(false));
         assert_eq!(model_is_free("claude", "gpt-6"), None);
         assert_eq!(model_is_free("codex", "gpt-6-luna"), Some(true));
