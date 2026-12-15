@@ -123,6 +123,9 @@ impl std::fmt::Display for TurnReport {
 }
 
 pub(crate) fn merge_warning(outcome: &MergeOutcome) -> Option<String> {
+    if outcome.state == merge_queue::MergeState::WaitingForReview {
+        return outcome.reason.clone();
+    }
     if outcome.state.landed() {
         return outcome.warning.clone();
     }
@@ -820,18 +823,49 @@ pub(crate) fn call(
             None => merge_queue::process(room, &jobs, &id, pending),
         };
         let landed = outcome.state.landed();
-        turn.worktree_merge_blocked = !landed;
+        let waiting_for_review = outcome.state == merge_queue::MergeState::WaitingForReview;
+        turn.worktree_merge_blocked = !landed && !waiting_for_review;
         turn.warning = Some(TurnReport {
             warning: merge_warning(&outcome),
             merge: Some(outcome.to_value()),
         });
-        jobs.finish_merge(&id, landed, outcome.reason)?;
+        if !waiting_for_review {
+            jobs.finish_merge(&id, landed, outcome.reason)?;
+        }
     }
     Ok(turn)
 }
 
 thread_local! {
     static CONFLICT_CHECKOUT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static REVIEW_REVISION: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub fn send_back_for_review(room: &Room, selector: &str, note: &str) -> Result<Value> {
+    if RoomPolicy::load(room.path())?.check.enabled
+        && let Some(request) = crate::prompt_checks::asks_to_run_tests(note)
+    {
+        bail!(
+            "The send-back note asks the agent to run tests ({request}). The check gate runs them."
+        );
+    }
+    let jobs = Jobs::new(room);
+    jobs.run_review_revision(selector, note, |job| {
+        let (agent, config) = jobs.conflict_author(job)?;
+        let (instance, config) = checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+        let adapter = instance.adapter().name();
+        let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
+        anyhow::ensure!(config.matches_account(adapter, &previous), "the original account for job {job} changed");
+        let prompt = format!("The leader sent your work back for revision. Continue in this checkout and address their note.\n\n{}", note.trim());
+        let previous = REVIEW_REVISION.replace(Some(job.into()));
+        let result = instance.adapter().adapter(config.clone()).call(room, &prompt);
+        REVIEW_REVISION.replace(previous);
+        result.map(|turn| {
+            let mut result = turn.result(adapter, &config);
+            result["id"] = job.into();
+            result
+        })
+    })
 }
 
 pub(crate) fn resolve_merge_conflict(
@@ -853,13 +887,42 @@ pub(crate) fn resolve_merge_conflict_with(
     run: impl FnOnce(&Instance, Config, &str) -> Result<Turn>,
 ) -> Result<()> {
     let jobs = Jobs::new(room);
-    let (agent, mut config) = match policy.on_conflict {
+    let (agent, config) = match policy.on_conflict {
         OnConflict::SameAgent => jobs.conflict_author(job)?,
         OnConflict::Resolver => (policy.resolver_agent.trim().to_owned(), Config::default()),
         OnConflict::AskLeader => bail!("no conflict resolution agent requested"),
     };
+    let continuation = match policy.on_conflict {
+        OnConflict::SameAgent => Continue::Job(job.to_owned()),
+        _ => Continue::Latest(false),
+    };
+    let (instance, config) = checkout_call_config(room, &agent, config, continuation)?;
+    let adapter = instance.adapter().name();
+    CONFLICT_CHECKOUT.with(|checkout| {
+        let previous = checkout.replace(Some(job.to_owned()));
+        // The resolver works for this job, in the chair it still holds.
+        let result = jobs.run_in_chair_of(
+            job,
+            adapter,
+            &config,
+            prompt,
+            |_| run(&instance, config.clone(), prompt),
+            |turn| turn.result(adapter, &config),
+        );
+        checkout.replace(previous);
+        result.with_context(|| format!("conflict resolution call to {agent} failed"))?;
+        Ok(())
+    })
+}
+
+fn checkout_call_config(
+    room: &Room,
+    agent: &str,
+    mut config: Config,
+    continuation: Continue,
+) -> Result<(Instance, Config)> {
     let settings = Settings::load(room.path())?;
-    let instance = Instance::resolve(room, &settings, &agent)?;
+    let instance = Instance::resolve(room, &settings, agent)?;
     let adapter = instance.adapter().name();
     let room_policy = RoomPolicy::load(room.path())?;
     (config.timeout, config.hard_timeout, _) = settings.call_limits(instance.name(), &room_policy);
@@ -879,10 +942,7 @@ pub(crate) fn resolve_merge_conflict_with(
             .and_then(|effort| effort.parse().ok())
             .or_else(|| settings.effort(instance.name()))
     });
-    config.sessions.continuation = match policy.on_conflict {
-        OnConflict::SameAgent => Continue::Job(job.to_owned()),
-        _ => Continue::Latest(false),
-    };
+    config.sessions.continuation = continuation;
     // This round must use the exact requested session even when it is over the context limit
     // that would normally make an adapter start fresh with a summary.
     config.sessions.max_context = 0;
@@ -927,21 +987,7 @@ pub(crate) fn resolve_merge_conflict_with(
         .iter()
         .flat_map(crate::accounts::Account::session_dirs)
         .collect();
-    CONFLICT_CHECKOUT.with(|checkout| {
-        let previous = checkout.replace(Some(job.to_owned()));
-        // The resolver works for this job, in the chair it still holds.
-        let result = jobs.run_in_chair_of(
-            job,
-            adapter,
-            &config,
-            prompt,
-            |_| run(&instance, config.clone(), prompt),
-            |turn| turn.result(adapter, &config),
-        );
-        checkout.replace(previous);
-        result.with_context(|| format!("conflict resolution call to {agent} failed"))?;
-        Ok(())
-    })
+    Ok((instance, config))
 }
 
 /// A call past an ask level starts only after the user approved it in the app; the leader's call
@@ -1013,6 +1059,10 @@ fn run_call(
             .map(|turn| (turn, None));
     };
     jobs.attempt(&job, adapter, &config)?;
+    let revising = REVIEW_REVISION.with_borrow(|current| current.as_deref() == Some(&job));
+    if revising {
+        *worktree = Some(Worktree::load(room, &job)?);
+    }
     let conflict_checkout = CONFLICT_CHECKOUT
         .with_borrow(Clone::clone)
         .map(|id| Worktree::load(room, &id))
@@ -1070,6 +1120,7 @@ fn run_call(
     // detached HEAD...) is only reported when the call or room.toml asked for a worktree.
     let requested = config.worktree.or(policy.worktrees);
     if !resolving
+        && !revising
         && scope != roles::EditScope::Deliverables
         && writes_workspace
         && requested.unwrap_or(policy.worktrees())
@@ -1220,12 +1271,19 @@ fn run_call(
         .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
     if resolving {
         note = Some("merge conflict resolution".into());
+    } else if revising {
+        note = Some("leader review revision".into());
     }
     let mut session = SessionRun::default();
-    if resolving
+    let resume_adapter = if revising && adapter == "local" {
+        "opencode"
+    } else {
+        adapter
+    };
+    if (resolving || revising)
         && let Some(session) = &resume
         && let Some(reason) =
-            crate::check::cannot_resume(adapter, session, capabilities.session_continue)
+            crate::check::cannot_resume(resume_adapter, session, capabilities.session_continue)
     {
         bail!("{reason}");
     }
@@ -1463,6 +1521,10 @@ fn run_call(
         report
     });
     if let Ok(turn) = &mut result {
+        anyhow::ensure!(
+            !revising || resume.as_deref() == Some(turn.session_id.as_str()),
+            "the agent did not resume the original job session"
+        );
         jobs.save_reply(&job, &turn.text)?;
         if let Ok(report) = &report {
             turn.warning = report.warning.clone().map(|warning| TurnReport {

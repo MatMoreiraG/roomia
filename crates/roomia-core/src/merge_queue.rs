@@ -34,7 +34,7 @@ use serde_json::json;
 
 use crate::{
     adapter,
-    call_policy::{LandWhenDirty, MergePolicy, OnConflict, RoomPolicy},
+    call_policy::{LandWhenDirty, MergePolicy, OnConflict, ReviewMode, RoomPolicy},
     check::PassedCheck,
     jobs::{self, Jobs},
     landed_outside::{self, OutsideLanding},
@@ -96,6 +96,7 @@ impl PendingMerge {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeState {
+    WaitingForReview,
     /// Tests passed (or nothing had to move) and the room branch holds the job's work.
     Accepted,
     /// Landed without running tests, with the reason recorded in the outcome.
@@ -131,6 +132,7 @@ impl MergeState {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::WaitingForReview => "waiting_for_review",
             Self::Accepted => "accepted",
             Self::AcceptedUnverified => "accepted_unverified",
             Self::Conflict => "conflict",
@@ -497,6 +499,26 @@ pub fn process(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> Mer
     process_with(room, jobs, id, pending, &adapter::resolve_merge_conflict)
 }
 
+pub fn approve_review(room: &Room, selector: &str, receipt: &str, reason: &str) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let (id, pending, diff) = jobs.approve_review(room, selector, receipt, reason)?;
+    let commit = pending.head.clone();
+    let outcome = process(room, &jobs, &id, pending);
+    if outcome.state != MergeState::WaitingForReview {
+        jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
+    }
+    Ok(serde_json::json!({"id": id, "approved_commit": commit, "diff": diff, "merge": outcome}))
+}
+
+fn review_outcome(pending: &PendingMerge) -> MergeOutcome {
+    let mut outcome = MergeOutcome::new(
+        MergeState::WaitingForReview,
+        format!("Waiting for leader review. {}", jobs::REVIEW_HINT),
+    );
+    outcome.head = Some(pending.head.clone());
+    outcome
+}
+
 /// Parks the job of an agent that declared its work unfinished: nothing is queued or landed,
 /// the checkout stays for the leader (`roomia merge retry` lands it after review).
 pub fn park_unfinished(
@@ -551,6 +573,13 @@ fn queue_and_run(
     resolve: &ResolveConflict<'_>,
 ) -> Result<MergeOutcome> {
     ensure!(valid_id(id), "invalid job id {id:?}");
+    if (jobs.has_review(id)
+        || (RoomPolicy::load(room.path())?.merge.review == ReviewMode::Leader
+            && !pending.worktree.sealed_paths(&pending.head)?.is_empty()))
+        && jobs.request_merge_review(id, pending, None)?
+    {
+        return Ok(review_outcome(pending));
+    }
     let queue = Queue::open(room)?;
     let pid = process::id();
     let entry = Entry {
@@ -558,6 +587,7 @@ fn queue_and_run(
         id: id.into(),
         pid,
         birth: jobs::process_birth(pid),
+        approved_at: jobs.review_approved_at(id),
         state: EntryState::Queued,
         candidate: None,
         tested_parent: None,
@@ -626,6 +656,9 @@ fn finish(
             MergeOutcome::new(MergeState::Blocked, format!("{error:#}"))
         }
     });
+    if outcome.state == MergeState::WaitingForReview {
+        return outcome;
+    }
     outcome.head = Some(pending.head.clone());
     outcome.source = Some(pending.worktree.merge_source());
     outcome.log = Some(log.path.clone());
@@ -747,6 +780,15 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
     let id = entry.id.clone();
     let log = MergeLog::new(&room, &id);
     let jobs = Jobs::new(&room);
+    // A previous queue entry may survive a crash between requesting another review and
+    // removing the entry. Its recovery must not take over a later approval.
+    if jobs.waiting_for_review(&id)
+        || entry
+            .approved_at
+            .is_some_and(|at| jobs.review_approved_at(&id) != Some(at))
+    {
+        return Ok(());
+    }
     log.line(format!(
         "the queue process {} died with this entry in state {}; recovering",
         entry.pid,
@@ -931,6 +973,17 @@ enum Tested {
 }
 
 impl Step<'_> {
+    fn refresh_review(&mut self, jobs: &Jobs, paths: &[String]) -> Result<Option<MergeOutcome>> {
+        let head = self.pending.worktree.seal(&self.entry.id, paths)?;
+        if head != self.pending.head {
+            self.pending.head = head;
+            self.pending.checked = None;
+        }
+        Ok(jobs
+            .request_merge_review(&self.entry.id, self.pending, None)?
+            .then(|| review_outcome(self.pending)))
+    }
+
     fn resolve_conflict(
         &mut self,
         policy: &RoomPolicy,
@@ -1240,10 +1293,14 @@ fn previous_outcome(jobs: &Jobs, id: &str, state: &str) -> Value {
 
 fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
     step.phase("merging");
-    let worktree = &step.pending.worktree;
     let jobs = Jobs::new(step.room);
     let previous = previous_outcome(&jobs, &step.entry.id, step.entry.state.as_str());
     let paths = jobs.declared_paths(&step.entry.id);
+    let reviewed = jobs.has_review(&step.entry.id);
+    if reviewed && let Some(review) = step.refresh_review(&jobs, &paths)? {
+        return Ok(review);
+    }
+    let worktree = &step.pending.worktree;
     if let Some(landing) = step.outside(&previous) {
         let deliverables = worktree.deliverable_paths(&paths)?;
         worktree.ensure_no_untracked_files(&deliverables)?;
@@ -1289,7 +1346,19 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         }
         let worktree = &step.pending.worktree;
         let parent = project_head(step.room)?;
-        let candidate = worktree.candidate(&parent)?;
+        let candidate = if reviewed {
+            match worktree.candidate_for(&parent, Some(&step.pending.head)) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    if let Some(review) = step.refresh_review(&jobs, &paths)? {
+                        return Ok(review);
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            worktree.candidate(&parent)?
+        };
         let mut deliverables = if candidate == Candidate::UpToDate {
             worktree.deliverable_paths(&paths)?
         } else {
@@ -1320,7 +1389,18 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                 ),
                 OnConflict::SameAgent | OnConflict::Resolver => {
                     match step.resolve_conflict(&policy, &parent, conflicts, &paths) {
-                        Ok(()) => continue,
+                        Ok(()) => {
+                            if reviewed
+                                && jobs.request_merge_review(
+                                    &step.entry.id,
+                                    step.pending,
+                                    Some(&parent),
+                                )?
+                            {
+                                return Ok(review_outcome(step.pending));
+                            }
+                            continue;
+                        }
                         Err(error) => format!(
                             "could not resolve the merge conflict in {}: {error:#}; nothing landed",
                             conflicts.join(", ")
@@ -1426,6 +1506,10 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             outcome.retests = retests;
             return Ok(outcome);
         }
+        if reviewed && let Some(review) = step.refresh_review(&jobs, &paths)? {
+            return Ok(review);
+        }
+        let worktree = &step.pending.worktree;
         if let Tested::Ran { run, .. } = &tested
             && !run.is_passed()
         {
@@ -1842,6 +1926,8 @@ struct Entry {
     id: String,
     pid: u32,
     birth: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_at: Option<chrono::DateTime<chrono::Utc>>,
     state: EntryState,
     #[serde(default)]
     candidate: Option<Candidate>,
@@ -2355,6 +2441,7 @@ mod tests {
                 // No such process: the holder is dead.
                 pid: u32::MAX - 1,
                 birth: Some(1),
+                approved_at: None,
                 state,
                 candidate: None,
                 tested_parent: None,
@@ -2726,6 +2813,65 @@ mod tests {
         assert!(Worktree::load(&fx.room, "b").is_ok());
 
         assert!(fx.queue()?.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_conflict_resolution_returns_the_changed_commit_to_leader_review() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[room]\nchairs = 1\n[merge]\nreview = 'leader'\non_conflict = 'same_agent'\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit seed",
+            |id| {
+                let pending = fx.pending(id, "seed", "job change\n")?;
+                jobs.enter_merge(id)?;
+                assert_eq!(fx.process(id, pending).state, MergeState::WaitingForReview);
+                Ok(id.to_owned())
+            },
+            |_| serde_json::json!({"text": "agent reply"}),
+        )?;
+        let first = jobs.review_diff(&fx.room, &id)?;
+        let parent = commit(&fx.project, "seed", "leader change\n")?;
+        let receipt = first["receipt"].as_str().unwrap();
+        let (_, pending, _) = jobs.approve_review(&fx.room, &id, receipt, "Looks good")?;
+        let checkout = pending.worktree.path.clone();
+        let outcome = process_with(&fx.room, &jobs, &id, pending, &|_, _, _, _| {
+            fs::write(checkout.join("seed"), "resolved change\n")?;
+            Ok(())
+        });
+        assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+        assert_eq!(fx.head()?, parent);
+        assert!(fx.queue()?.entries()?.is_empty());
+        let second = jobs.review_diff(&fx.room, &id)?;
+        assert_ne!(first["commit"], second["commit"]);
+        assert_eq!(second["base"], parent.as_str());
+        assert!(
+            second["diff"]
+                .as_str()
+                .unwrap()
+                .contains("+resolved change")
+        );
+        assert!(
+            jobs.approve_review(&fx.room, &id, receipt, "Stale")
+                .is_err()
+        );
+        let approved = approve_review(
+            &fx.room,
+            &id,
+            second["receipt"].as_str().unwrap(),
+            "Resolution checked",
+        )?;
+        assert_eq!(
+            approved["merge"]["state"], "accepted_unverified",
+            "{approved}"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.project.join("seed"))?,
+            "resolved change\n"
+        );
         Ok(())
     }
 

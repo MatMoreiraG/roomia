@@ -912,6 +912,28 @@ enum WorktreesAction {
 
 #[derive(Subcommand)]
 enum MergeAction {
+    /// Read the diff and approval receipt for a job waiting for leader review.
+    Review { id: String },
+    /// Approve the commit shown by merge review.
+    Approve {
+        id: String,
+        #[arg(long)]
+        receipt: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Resume the job in the same chair, checkout and session with a review note.
+    SendBack {
+        id: String,
+        #[arg(long)]
+        note: String,
+    },
+    /// Free the chair and preserve the changes as saved work.
+    Reject {
+        id: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Re-queue a parked or blocked merge.
     Retry {
         /// Job id whose merge to retry.
@@ -1714,6 +1736,58 @@ fn run(
             clean,
             action: None,
         } => calls::worktrees(&Room::open(room_path)?, clean)?,
+        Action::Merge {
+            action: MergeAction::Review { id },
+        } => {
+            use std::io::Write;
+
+            human_command()?;
+            let room = Room::open(room_path)?;
+            let review = Jobs::new(&room).review_diff(&room, &id)?;
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "Commit {}\n",
+                review["commit"].as_str().unwrap_or_default()
+            )?;
+            writeln!(out, "{}", review["diff"].as_str().unwrap_or_default())?;
+            writeln!(
+                out,
+                "Approval receipt {}",
+                review["receipt"].as_str().unwrap_or_default()
+            )?;
+            out.flush()?;
+        }
+        Action::Merge {
+            action:
+                MergeAction::Approve {
+                    id,
+                    receipt,
+                    reason,
+                },
+        } => {
+            human_command()?;
+            println!(
+                "{}",
+                calls::approve_review(&Room::open(room_path)?, &id, &receipt, &reason)?
+            );
+        }
+        Action::Merge {
+            action: MergeAction::SendBack { id, note },
+        } => {
+            human_command()?;
+            println!(
+                "{}",
+                calls::send_back_review(&Room::open(room_path)?, &id, &note)?
+            );
+        }
+        Action::Merge {
+            action: MergeAction::Reject { id, reason },
+        } => {
+            human_command()?;
+            let room = Room::open(room_path)?;
+            println!("{}", Jobs::new(&room).reject_review(&room, &id, &reason)?);
+        }
         Action::Merge {
             action: MergeAction::Retry { id },
         } => println!("{}", calls::retry_merge(&Room::open(room_path)?, &id)?),

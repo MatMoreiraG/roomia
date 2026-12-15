@@ -125,6 +125,7 @@ pub fn result_label(status: Status) -> &'static str {
         Status::Waiting => "waiting",
         Status::Queued => "queued",
         Status::Handoff => "handoff",
+        Status::Review => roomia_core::jobs::REVIEW_PHASE,
         Status::Merging => "merging",
     }
 }
@@ -170,7 +171,7 @@ pub fn state_colors(theme: &Theme, state: JobState) -> (Color, Color) {
         JobState::Working => (c.accent_2, c.accent.alpha(theme.opacity.pill)),
         JobState::Waiting | JobState::Handoff => (c.warn, c.warn.alpha(theme.opacity.pill_soft)),
         JobState::Queued => (c.muted, c.hover),
-        JobState::Merging => (c.accent_3, c.accent.alpha(theme.opacity.pill)),
+        JobState::Review | JobState::Merging => (c.accent_3, c.accent.alpha(theme.opacity.pill)),
         // A result left in its chair takes its history dot colour.
         JobState::Finished(status) => {
             let colour = Dot::of(status).color(theme);

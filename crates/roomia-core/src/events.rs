@@ -34,6 +34,7 @@ pub const CURSOR: &str = "leader-inbox.json";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    Review,
     Finished,
     Blocked,
     Failed,
@@ -49,6 +50,7 @@ pub enum Kind {
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Review => "review",
             Self::Finished => "finished",
             Self::Blocked => "blocked",
             Self::Failed => "failed",

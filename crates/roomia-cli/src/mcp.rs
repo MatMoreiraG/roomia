@@ -831,8 +831,32 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             &["id"],
         ),
         tool(
+            "job_review_diff",
+            "Leader only. Read the full diff of the commit waiting for your review. The response contains the receipt required by job_review_approve.",
+            json!({"id": job}),
+            &["id"],
+        ),
+        tool(
+            "job_review_approve",
+            "Leader only. Approve the commit from job_review_diff with its receipt and your reason. The approved job enters the merge queue.",
+            json!({"id": job, "receipt": string, "reason": string}),
+            &["id", "receipt", "reason"],
+        ),
+        tool(
+            "job_review_send_back",
+            "Leader only. Resume a job waiting for review in the same chair, checkout and session with your note.",
+            json!({"id": job, "note": string}),
+            &["id", "note"],
+        ),
+        tool(
+            "job_review_reject",
+            "Leader only. Reject the changes with a reason, free the chair and leave saved work.",
+            json!({"id": job, "reason": string}),
+            &["id", "reason"],
+        ),
+        tool(
             "job_wait",
-            "Wait in this request for a new result from the selected jobs. Read all ready results together. Already-read jobs are listed by ID only and do not end a wait on pending jobs. Repeat only with pending IDs. Use job_result to reread a job.",
+            "Wait in this request for a new result or leader review request from the selected jobs. Read all ready results together. Already-read jobs are listed by ID only and do not end a wait on pending jobs. Repeat only with pending IDs. Use job_result to reread a job.",
             json!({"ids": {"type": "array", "items": job, "minItems": 1, "maxItems": MAX_WAIT_JOBS}, "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS, "default": DEFAULT_WAIT_SECONDS}}),
             &["ids"],
         ),
@@ -1121,6 +1145,27 @@ fn call_tool(
             job_reply(result, full)
         }
         "job_wait" => tool_job_wait(cx, active_wait),
+        "job_review_diff" => {
+            human_command()?;
+            Jobs::new(room).review_diff(room, &cx.job()?)
+        }
+        "job_review_approve" => {
+            human_command()?;
+            calls::approve_review(
+                room,
+                &cx.job()?,
+                cx.string("receipt")?,
+                cx.string("reason")?,
+            )
+        }
+        "job_review_send_back" => {
+            human_command()?;
+            calls::send_back_review(room, &cx.job()?, cx.string("note")?)
+        }
+        "job_review_reject" => {
+            human_command()?;
+            Jobs::new(room).reject_review(room, &cx.job()?, cx.string("reason")?)
+        }
         "job_cancel" => Jobs::new(room).cancel(&cx.job()?),
         "job_salvage" => {
             human_command()?;
@@ -1503,7 +1548,12 @@ fn tool_job_wait(
     let ready = jobs.wait_for_any(wait, Duration::from_secs(seconds), cancelled)?;
     ensure!(!cancelled(), "wait cancelled");
     let mut has_unread = false;
+    let mut review = Vec::new();
     for (id, status, seen) in ready {
+        if status == roomia_core::jobs::Status::Review {
+            review.push(id);
+            continue;
+        }
         if status.pending() {
             // Keep the explicit selector even for an ID made entirely of digits.
             pending.push(format!("id {id}"));
@@ -1513,8 +1563,11 @@ fn tool_job_wait(
         has_unread |= !seen;
         finished.push(json!({"id": id, "status": status}));
     }
-    let timed_out = !has_unread && !pending.is_empty() && seconds > 0;
+    let timed_out = review.is_empty() && !has_unread && !pending.is_empty() && seconds > 0;
     let mut result = json!({"finished": finished, "pending": pending});
+    if !review.is_empty() {
+        result["waiting_for_review"] = json!(review);
+    }
     if timed_out {
         result["timed_out"] = true.into();
         result["waited_seconds"] = started.elapsed().as_secs_f64().into();

@@ -502,8 +502,30 @@ impl FromStr for LandWhenDirty {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    #[default]
+    None,
+    Leader,
+}
+
+impl FromStr for ReviewMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "none" => Ok(Self::None),
+            "leader" => Ok(Self::Leader),
+            _ => bail!("review must be none or leader"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePolicy {
+    #[serde(default)]
+    pub review: ReviewMode,
     pub on_conflict: OnConflict,
     pub resolver_agent: String,
     pub test_timeout: Duration,
@@ -517,6 +539,7 @@ pub struct MergePolicy {
 impl Default for MergePolicy {
     fn default() -> Self {
         Self {
+            review: ReviewMode::None,
             on_conflict: OnConflict::AskLeader,
             resolver_agent: String::new(),
             test_timeout: Duration::from_secs(600),
@@ -532,6 +555,7 @@ impl Default for MergePolicy {
 impl MergePolicy {
     fn take(table: &mut toml::Table) -> Result<Self> {
         let mut policy = Self::default();
+        policy.review = parsed(table, "review")?.unwrap_or_default();
         policy.on_conflict = parsed(table, "on_conflict")?.unwrap_or(policy.on_conflict);
         policy.resolver_agent = field(table, "resolver_agent")?.unwrap_or(policy.resolver_agent);
         policy.test_timeout = duration(table, "test_timeout")?.unwrap_or(policy.test_timeout);
@@ -1286,6 +1310,7 @@ hide = [
         let policy = RoomPolicy::parse("")?;
         assert_eq!(policy.report_after_minutes, 10);
         assert_eq!(policy.merge, MergePolicy::default());
+        assert_eq!(policy.merge.review, ReviewMode::None);
         assert_eq!(policy.tests, TestPolicy::default());
         assert_eq!(policy.merge.on_conflict, OnConflict::AskLeader);
         assert_eq!(policy.merge.resolver_agent, "");
@@ -1366,6 +1391,13 @@ hide = [
 
     #[test]
     fn parses_merge_enums_and_dirty_rule() -> Result<()> {
+        assert_eq!(
+            RoomPolicy::parse("[merge]\nreview = 'leader'")?
+                .merge
+                .review,
+            ReviewMode::Leader
+        );
+        assert!(error("[merge]\nreview = 'owner'").contains("review must be none or leader"));
         for (value, expected) in [
             ("ask_leader", OnConflict::AskLeader),
             ("same_agent", OnConflict::SameAgent),

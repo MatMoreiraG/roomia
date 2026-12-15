@@ -83,13 +83,26 @@ fn pane_close_warning(busy: usize) -> Option<String> {
 }
 
 /// The Chairs card title. Every held chair counts as working, and those in the check gate are
-/// named: `sala · 4 chairs · 2 working (1 testing)`.
-fn chairs_meta(name: &str, chairs_total: usize, chairs_busy: usize, testing: usize) -> String {
+/// named: `sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)`.
+fn chairs_meta(
+    name: &str,
+    chairs_total: usize,
+    chairs_busy: usize,
+    testing: usize,
+    review: usize,
+) -> String {
     let meta = format!("{name} · {chairs_total} chairs · {chairs_busy} working");
-    if testing == 0 {
+    let mut phases = Vec::new();
+    if review > 0 {
+        phases.push(format!("{review} waiting for leader review"));
+    }
+    if testing > 0 {
+        phases.push(format!("{testing} testing"));
+    }
+    if phases.is_empty() {
         return meta;
     }
-    format!("{meta} ({testing} testing)")
+    format!("{meta} ({})", phases.join(", "))
 }
 
 #[derive(Default)]
@@ -2272,11 +2285,22 @@ impl RoomiaApp {
                     .iter()
                     .filter(|chair| chair.job.as_ref().is_some_and(JobLine::testing))
                     .count();
+                let review = details
+                    .chairs
+                    .iter()
+                    .filter(|chair| {
+                        chair
+                            .job
+                            .as_ref()
+                            .is_some_and(|job| job.state == JobState::Review)
+                    })
+                    .count();
                 let mut meta = chairs_meta(
                     &details.name,
                     details.chairs_total,
                     details.chairs_busy,
                     testing,
+                    review,
                 );
                 if details.unread > 0 {
                     meta.push_str(&format!(" · {} unread", details.unread));
@@ -2475,7 +2499,7 @@ impl RoomiaApp {
         // duration replace the clock, and nothing on the tile moves.
         let finished = matches!(job.state, JobState::Finished(_));
         // The estimate is for the agent's work; a merge past it keeps the merging colour.
-        let merging = job.state == JobState::Merging;
+        let merging = matches!(job.state, JobState::Review | JobState::Merging);
         let over = !finished
             && !merging
             && job
@@ -2610,7 +2634,7 @@ impl RoomiaApp {
                                     .items_center()
                                     .text_color(hsla(if over {
                                         c.warn
-                                    } else if job.testing() {
+                                    } else if job.testing() || job.state == JobState::Review {
                                         c.muted
                                     } else {
                                         fg
@@ -2851,11 +2875,21 @@ mod pane_tests {
     #[test]
     fn chairs_title_names_how_many_chairs_are_testing() {
         // Without a gate job the text is what it always was.
-        assert_eq!(chairs_meta("sala", 4, 0, 0), "sala · 4 chairs · 0 working");
-        assert_eq!(chairs_meta("sala", 4, 2, 0), "sala · 4 chairs · 2 working");
         assert_eq!(
-            chairs_meta("sala", 4, 2, 1),
+            chairs_meta("sala", 4, 0, 0, 0),
+            "sala · 4 chairs · 0 working"
+        );
+        assert_eq!(
+            chairs_meta("sala", 4, 2, 0, 0),
+            "sala · 4 chairs · 2 working"
+        );
+        assert_eq!(
+            chairs_meta("sala", 4, 2, 1, 0),
             "sala · 4 chairs · 2 working (1 testing)"
+        );
+        assert_eq!(
+            chairs_meta("sala", 4, 2, 1, 1),
+            "sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)"
         );
     }
 
