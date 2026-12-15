@@ -125,6 +125,9 @@ pub struct Setup {
     /// Earlier readings of the leader's own windows, for its burn rate (`crate::burn`).
     pub leader_readings: Vec<crate::burn::Sample>,
     pub quota_history: crate::action_cost::QuotaHistory,
+    /// The OpenCode providers of each OpenCode account (by `quota.agent`). An account with
+    /// providers is avoided only when its Free window and every provider are limited.
+    pub providers: std::collections::BTreeMap<String, Vec<crate::quota::ProviderStatus>>,
 }
 
 impl Setup {
@@ -415,31 +418,56 @@ fn spare(account: &Account, rules: &Rules, now: DateTime<Utc>) -> Option<String>
 }
 
 fn full(account: &Account, rules: &Rules, now: DateTime<Utc>) -> Option<String> {
-    account.quota.windows.iter().find_map(|window| {
-        let load = load(&account.quota, window, now)?;
-        let limit = account.quota.limit_for(window);
-        let reached = limit.is_some_and(|limit| limit.reached(window.used));
-        let threshold = if window.is_five_hour() {
-            rules.avoid_used
-        } else {
-            rules.avoid_used.max(95.0)
-        };
-        (reached || load.used >= threshold).then(|| {
-            let what = if reached || window.used == Reading::Limited {
-                if account.free && window.used == Reading::Limited {
-                    "free allowance limit".to_owned()
-                } else {
-                    format!("{} limit", short(window))
-                }
+    full_in(account, rules, now, |_| true)
+}
+
+/// `full`, looking only at the windows `only` accepts.
+fn full_in(
+    account: &Account,
+    rules: &Rules,
+    now: DateTime<Utc>,
+    only: impl Fn(&Window) -> bool,
+) -> Option<String> {
+    account
+        .quota
+        .windows
+        .iter()
+        .filter(|w| only(w))
+        .find_map(|window| {
+            let load = load(&account.quota, window, now)?;
+            let limit = account.quota.limit_for(window);
+            let reached = limit.is_some_and(|limit| limit.reached(window.used));
+            let threshold = if window.is_five_hour() {
+                rules.avoid_used
             } else {
-                format!("{} {:.0}%", short(window), load.used)
+                rules.avoid_used.max(95.0)
             };
-            match load.until_reset {
-                Some(until) => format!("{what}, resets in {}", duration(until)),
-                None => what,
-            }
+            (reached || load.used >= threshold).then(|| {
+                let what = if reached || window.used == Reading::Limited {
+                    if account.free && window.used == Reading::Limited {
+                        "free allowance limit".to_owned()
+                    } else {
+                        format!("{} limit", short(window))
+                    }
+                } else {
+                    format!("{} {:.0}%", short(window), load.used)
+                };
+                match load.until_reset {
+                    Some(until) => format!("{what}, resets in {}", duration(until)),
+                    None => what,
+                }
+            })
         })
-    })
+}
+
+/// One limited provider with when it returns, for the briefing.
+fn provider_limit(provider: &crate::quota::ProviderStatus, now: DateTime<Utc>) -> String {
+    match provider.state {
+        crate::quota::ProviderState::Until(until) if until > now => {
+            format!("{} (resets in {})", provider.name, duration(until - now))
+        }
+        _ => format!("{} (limit)", provider.name),
+    }
 }
 
 /// The leader's mode and why, from its own windows.
@@ -541,6 +569,35 @@ pub fn assess(setup: &Setup, rules: &Rules, now: DateTime<Utc>) -> Posture {
                 .as_ref()
                 .is_some_and(|status| !status.ready)
         {
+            continue;
+        }
+        let providers = setup
+            .providers
+            .get(&account.quota.agent)
+            .map_or(&[][..], Vec::as_slice);
+        if !providers.is_empty() {
+            // OpenCode is available while one provider is: a limit marks that provider only.
+            let limited: Vec<_> = providers
+                .iter()
+                .filter(|provider| !provider.availability(now).0)
+                .map(|provider| provider_limit(provider, now))
+                .collect();
+            let zen = full_in(account, rules, now, |window| window.name == "Free");
+            if let Some(zen) = zen
+                && limited.len() == providers.len()
+            {
+                avoid.push(format!(
+                    "{name} (every provider limited: {}; {zen})",
+                    limited.join(", ")
+                ));
+                continue;
+            }
+            if !limited.is_empty() {
+                avoid.push(format!("{name} providers limited: {}", limited.join(", ")));
+            }
+            if account.free {
+                use_first.push(format!("{name} (free)"));
+            }
             continue;
         }
         if let Some(full) = full(account, rules, now) {
@@ -1167,6 +1224,52 @@ mod tests {
         let posture = assess(&setup(vec![lead, agent]), &Rules::default(), now());
         assert_eq!(posture.mode, Mode::Conserve);
         assert_eq!(posture.avoid, ["claude2 (5h limit)"]);
+    }
+
+    #[test]
+    fn one_limited_opencode_provider_is_named_not_the_whole_agent() {
+        use crate::quota::{ProviderState, ProviderStatus};
+        let free_limited = || {
+            let mut agent = account(
+                "opencode",
+                vec![Window {
+                    name: "Free".into(),
+                    used: Reading::Limited,
+                    resets_at: Some(now() + TimeDelta::minutes(30)),
+                    read_at: Some(now()),
+                    credits: None,
+                }],
+                false,
+            );
+            agent.free = true;
+            agent
+        };
+        let status = |name: &str, state| ProviderStatus::for_test(name, state);
+        let mut setup = setup(vec![free_limited()]);
+        setup.providers.insert(
+            "opencode".into(),
+            vec![
+                status(
+                    "nvidia",
+                    ProviderState::Until(now() + TimeDelta::minutes(40)),
+                ),
+                status("groq", ProviderState::Available),
+            ],
+        );
+        let posture = assess(&setup, &Rules::default(), now());
+        assert_eq!(
+            posture.avoid,
+            ["opencode providers limited: nvidia (resets in 40 min)"]
+        );
+        assert_eq!(posture.use_first, ["opencode (free)"]);
+        setup.providers.insert(
+            "opencode".into(),
+            vec![status("nvidia", ProviderState::Unavailable)],
+        );
+        let posture = assess(&setup, &Rules::default(), now());
+        assert_eq!(posture.avoid.len(), 1);
+        assert!(posture.avoid[0].starts_with("opencode (every provider limited: nvidia (limit);"));
+        assert!(posture.use_first.is_empty());
     }
 
     #[test]

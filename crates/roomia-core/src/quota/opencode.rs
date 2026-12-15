@@ -355,6 +355,20 @@ pub struct ProviderStatus {
 }
 
 impl ProviderStatus {
+    #[cfg(test)]
+    pub(crate) fn for_test(name: &str, state: ProviderState) -> Self {
+        Self {
+            name: name.into(),
+            state,
+            class: ProviderClass::Free,
+            tokens: 0,
+            capacity: None,
+            samples: 0,
+            zero_cost_models: Vec::new(),
+            handled: None,
+        }
+    }
+
     /// Class and room usage for quota displays.
     pub fn tokens_text(&self) -> String {
         format!("{} · {} tokens today", self.class.label(), self.tokens)
