@@ -2313,14 +2313,15 @@ mod tests {
             role: roles::Role::Operator,
             above: Some(roles::Role::Viewer),
         };
-        let error = refuse_locked_role("agy", &above).unwrap_err().to_string();
-        assert!(error.contains("denies every tool") && error.contains("agent_manual for agy"));
+        let error = refuse_locked_role("local", &above).unwrap_err().to_string();
+        assert!(error.contains("no tools") && error.contains("agent_manual for local"));
         assert!(refuse_locked_role("codex", &above).is_ok());
+        assert!(refuse_locked_role("agy", &above).is_ok());
         let inside = roles::Grant {
             role: roles::Role::Viewer,
             above: None,
         };
-        assert!(refuse_locked_role("agy", &inside).is_ok());
+        assert!(refuse_locked_role("local", &inside).is_ok());
     }
     use roomia_core::call_policy::{
         Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,

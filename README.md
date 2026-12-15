@@ -75,7 +75,7 @@ Each agent has one setting, its highest role (`role` in `routing.toml`). The def
 | Cursor, Devin | `senior`, because their CLIs cannot turn the shell off in a headless call |
 | OpenCode, Copilot | `junior` |
 | Local model | `intern` |
-| agy | `intern`, because a headless agy call denies every tool, so a higher role changes nothing |
+| agy | `intern`; `senior` runs tools headless with `--dangerously-skip-permissions`, only inside the sandbox, and `junior` is refused |
 
 A call can ask for a role above the agent's highest one. That call waits for your approval in the app, the same dialog and the same 60 seconds as the quota ask level. roomia never quietly picks a lower role or another agent instead.
 

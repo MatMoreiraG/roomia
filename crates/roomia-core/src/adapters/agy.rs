@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::{
     adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn, tokens, turn},
+    platform::{SandboxHome, SandboxMode},
     quota::{Quota, read_agy, record_agy},
     room::Room,
 };
@@ -58,6 +59,10 @@ impl Agy {
             self.0.effort_arg(&mut cmd);
         }
         if let Some(role) = role {
+            // The call refuses a tool role outside the sandbox, so the flag only ever runs inside it.
+            if role.role > crate::roles::Role::Viewer {
+                cmd.arg("--dangerously-skip-permissions");
+            }
             let mut denied = Vec::new();
             if role.capabilities.shell != ["*"] {
                 denied.push("command(*)");
@@ -75,6 +80,31 @@ impl Agy {
     }
 }
 
+/// A role above intern runs agy with `--dangerously-skip-permissions`, which makes its deny
+/// rules unreliable. So it only runs inside the sandbox, and never as junior (no shell is
+/// promised there, and only the deny list would enforce it).
+fn check_tool_role(
+    role: crate::roles::Role,
+    sandbox: SandboxMode,
+    home: SandboxHome,
+) -> Result<()> {
+    use crate::roles::Role;
+    ensure!(
+        role != Role::Contributor,
+        "agy cannot run as junior: junior has no shell, and agy needs --dangerously-skip-permissions \
+         to use tools headless, which does not guarantee its deny rules; use intern or senior"
+    );
+    ensure!(
+        role == Role::Viewer
+            || (sandbox == SandboxMode::Required
+                && matches!(home, SandboxHome::HideSecrets | SandboxHome::Private)),
+        "agy as {} skips its permission prompts, so it needs the sandbox on and the sandbox home \
+         set to hide-secrets or private; this call is refused",
+        role.name()
+    );
+    Ok(())
+}
+
 impl Adapter for Agy {
     fn name(&self) -> &str {
         "agy"
@@ -89,6 +119,13 @@ impl Adapter for Agy {
             &self.0,
             prompt,
             |room, config, role, session, prompt| {
+                let settings = crate::route::Settings::load(room.path())?;
+                let sandbox = settings.sandbox_mode(config.agent(self.name()), role.trusted);
+                let (mut home, _) = crate::call_policy::sandbox_home(room.path())?;
+                if !role.trusted {
+                    home = SandboxHome::HideSecrets;
+                }
+                check_tool_role(role.role, sandbox, home)?;
                 let cmd = Self(config.clone()).headless_cmd(
                     room,
                     session.resume.as_deref(),
@@ -331,6 +368,73 @@ mod tests {
         ];
         assert_eq!(&args[args.len() - expected.len()..], expected);
         Ok(())
+    }
+
+    fn resolved(role: crate::roles::Role, room: &Room) -> Result<crate::roles::Resolved> {
+        let capabilities = role.capabilities();
+        Ok(crate::roles::Resolved {
+            name: role.name().into(),
+            role,
+            trusted: true,
+            protection: crate::roles::Protection::new(room, &[], &capabilities)?,
+            capabilities,
+        })
+    }
+
+    #[test]
+    fn skip_permissions_only_for_roles_above_intern() -> Result<()> {
+        use crate::roles::Role;
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let flag = std::ffi::OsStr::new("--dangerously-skip-permissions");
+        let has = |role: Option<Role>| -> Result<bool> {
+            let resolved = role.map(|role| resolved(role, &room)).transpose()?;
+            let cmd = Agy::default().headless_cmd(&room, None, "prompt", resolved.as_ref());
+            Ok(cmd.get_args().any(|arg| arg == flag))
+        };
+        assert!(has(Some(Role::Operator))?);
+        assert!(!has(Some(Role::Viewer))?);
+        assert!(!has(None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_role_needs_the_sandbox_and_a_hidden_home() {
+        use crate::roles::Role;
+        let ok = check_tool_role;
+        assert!(
+            ok(
+                Role::Operator,
+                SandboxMode::Required,
+                SandboxHome::HideSecrets
+            )
+            .is_ok()
+        );
+        assert!(ok(Role::Operator, SandboxMode::Required, SandboxHome::Private).is_ok());
+        assert!(ok(Role::Operator, SandboxMode::Off, SandboxHome::HideSecrets).is_err());
+        assert!(
+            ok(
+                Role::Operator,
+                SandboxMode::BestEffort,
+                SandboxHome::Private
+            )
+            .is_err()
+        );
+        assert!(ok(Role::Operator, SandboxMode::Required, SandboxHome::Real).is_err());
+        assert!(ok(Role::Viewer, SandboxMode::Off, SandboxHome::Real).is_ok());
+    }
+
+    #[test]
+    fn junior_is_refused_because_it_has_no_shell_to_guarantee() {
+        use crate::roles::Role;
+        let error = check_tool_role(
+            Role::Contributor,
+            SandboxMode::Required,
+            SandboxHome::Private,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("junior has no shell"));
     }
 
     #[test]

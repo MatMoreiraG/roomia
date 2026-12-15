@@ -43,8 +43,8 @@ pub const LIMITS: &[Limit] = &[
     Limit {
         agent: "agy",
         kind: Kind::Role,
-        locked: Locked::Roles(&[Role::Contributor, Role::Operator]),
-        reason: "A headless agy call denies every tool, so a role above intern changes nothing.",
+        locked: Locked::Roles(&[Role::Contributor]),
+        reason: "Headless agy needs skipped permissions to use tools, so no role can promise it has no shell.",
     },
     Limit {
         agent: "agy",
@@ -154,9 +154,9 @@ mod tests {
     }
 
     #[test]
-    fn agy_locks_roles_above_intern_and_any_effort() {
-        assert_eq!(locked("agy"), ["junior", "senior"]);
-        assert!(role_lock("agy", Role::Viewer).is_none());
+    fn agy_locks_junior_and_any_effort() {
+        assert_eq!(locked("agy"), ["junior"]);
+        assert!(role_lock("agy", Role::Operator).is_none());
         assert!(effort_lock("agy", None, Some("gemini-4-hydrogen-high")).is_some());
     }
 
