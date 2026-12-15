@@ -10,6 +10,7 @@
 "ui.github" = "GitHub"
 "hero.tagline" = "Put all your AI coding agents in one room."
 "hero.sub" = "Claude, Codex, Copilot, OpenCode and a model on your own machine share one project. One of them leads, and the others take the jobs."
+"hero.free_tokens" = "Up to 1.5B free tokens a month, from the free AIs you connect."
 "ui.install" = "Install"
 "leader.headline" = "Multiple AIs, one CLI"
 "leader.line" = "You talk to one leader, it hands work to the plans you already pay for, and you can swap the leader mid-project without losing the thread."
