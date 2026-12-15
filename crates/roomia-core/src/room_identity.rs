@@ -264,6 +264,9 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
         }
     }
     keep_out_of_git(&room)?;
+    if let Err(error) = keep_work_files_out_of_git(&room) {
+        eprintln!("roomia: could not update Git exclude for work files: {error:#}");
+    }
 
     let id = if let Some(binding) = reserved {
         binding.id
@@ -495,9 +498,116 @@ fn keep_out_of_git(room: &Path) -> Result<()> {
     Ok(())
 }
 
+const WORK_FILE_RULES: [&str; 2] = ["deliverables/", ".roomia/"];
+
+/// Adds roomia's own work folders to the repository's `info/exclude` (never `.gitignore`).
+fn keep_work_files_out_of_git(room: &Path) -> Result<()> {
+    if !room.ancestors().any(|dir| dir.join(".git").exists()) {
+        return Ok(());
+    }
+    let output = git_command(room)
+        .args([
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ])
+        .env("LC_ALL", "C")
+        .output()?;
+    if !output.status.success() {
+        return Ok(());
+    }
+    let mut lines = output.stdout.split(|byte| *byte == b'\n');
+    if lines.next() != Some(b"true") {
+        return Ok(());
+    }
+    let exclude = roomia_platform::fs::path_from_bytes(lines.next().unwrap_or_default());
+    ensure!(exclude.is_absolute(), "Git reported no exclude file");
+    add_exclude_lines(&exclude, &WORK_FILE_RULES)
+}
+
+fn add_exclude_lines(exclude: &Path, rules: &[&str]) -> Result<()> {
+    fs::create_dir_all(exclude.parent().context("Git exclude file has no parent")?)?;
+    match fs::symlink_metadata(exclude) {
+        Ok(metadata) => ensure!(metadata.is_file(), "Git exclude must be a regular file"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(exclude)?;
+    file.lock()?;
+    let mut file = UnlockOnDrop(file);
+    let mut existing = Vec::new();
+    file.0.read_to_end(&mut existing)?;
+    let mut addition = Vec::new();
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
+        addition.push(b'\n');
+    }
+    let mut changed = false;
+    for rule in rules {
+        if !existing
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == rule.as_bytes())
+        {
+            addition.extend_from_slice(rule.as_bytes());
+            addition.push(b'\n');
+            changed = true;
+        }
+    }
+    if changed {
+        file.0.write_all(&addition)?;
+        file.0.sync_all()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exclude_lines(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn work_file_rules_are_added_to_a_missing_exclude() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exclude = dir.path().join("info/exclude");
+        add_exclude_lines(&exclude, &WORK_FILE_RULES)?;
+        assert_eq!(exclude_lines(&exclude), ["deliverables/", ".roomia/"]);
+        Ok(())
+    }
+
+    #[test]
+    fn work_file_rules_are_not_duplicated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exclude = dir.path().join("info/exclude");
+        add_exclude_lines(&exclude, &WORK_FILE_RULES)?;
+        add_exclude_lines(&exclude, &WORK_FILE_RULES)?;
+        assert_eq!(exclude_lines(&exclude), ["deliverables/", ".roomia/"]);
+        Ok(())
+    }
+
+    #[test]
+    fn work_file_rules_keep_existing_lines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exclude = dir.path().join("exclude");
+        fs::write(&exclude, "# mine\n*.log\n.roomia/")?;
+        add_exclude_lines(&exclude, &WORK_FILE_RULES)?;
+        assert_eq!(
+            exclude_lines(&exclude),
+            ["# mine", "*.log", ".roomia/", "deliverables/"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn json_room_ids_must_be_valid_uuids() {
