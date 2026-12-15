@@ -494,6 +494,21 @@ removed; `roomia worktrees --clean` removes merged leftovers. `roomia worktrees 
 deletes one job's retained checkout, private repository and starting ref after confirmation
 (`--yes` skips it), lists commits that never landed, and refuses a running or queued job.
 
+Build caches (#232, `roomia-core/src/workspace/build_cache.rs`): a kept checkout keeps its build
+folders only while the job may return to its session there (queued, running, merging, blocked,
+failed and waiting for a retry). `build_cache::release` deletes them once `Job::session_ended`
+holds: the merge landed, the job is done, it was cancelled with no session, or its finished
+result was dismissed (`job_dismiss`). Hooks: the merge queue's `finish` and `recover`, `cancel`
+and `dismiss_as` in `jobs.rs`. A build folder is a real folder named `target` holding
+`CACHEDIR.TAG`, `.rustc_info.json` or a `debug`/`release` folder, with no file Git tracks;
+symlinks are never followed, `.git`, `node_modules` and the outbox are not searched, and nothing
+is deleted while a process's current folder is in the checkout (Linux `/proc`) or a Cargo
+`.cargo-lock` is held. The folders move under the jobs lock to `<job dir>/build-trash` and are
+deleted after it; the result goes to `jobs/ID.merge.log` (`build cache: ...`), a failure also to
+stderr, and never fails the caller. `roomia worktrees --clean` first runs `build_cache::sweep`
+over the room's job checkouts (for checkouts left by earlier versions). The integration
+checkout's build is kept. Sources, commits, saved work and the job record stay.
+
 Check gate (#88, `roomia-core/src/check.rs`, `adapter.rs` `check_gate` and `fix_round`). With
 `[check] enabled = true`, a job in its own checkout does not go to the merge queue straight
 away. Roomia seals the checkout, then runs the `[tests]` plan for `base..head` there with

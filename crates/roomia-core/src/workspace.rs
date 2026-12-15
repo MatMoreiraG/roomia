@@ -23,6 +23,7 @@ use crate::{
     workspace_diff::{self, Paths, WorkspaceDiff},
 };
 
+pub mod build_cache;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) mod rename;
 
