@@ -1296,7 +1296,19 @@ impl Worktree {
     /// both sides changed, writes an unreferenced merge commit with `project_head` as first
     /// parent.
     pub(crate) fn candidate(&self, project_head: &str) -> Result<Candidate> {
+        self.candidate_for(project_head, None)
+    }
+
+    pub(crate) fn candidate_for(
+        &self,
+        project_head: &str,
+        expected: Option<&str>,
+    ) -> Result<Candidate> {
         let head = self.sealed_head()?;
+        ensure!(
+            expected.is_none_or(|expected| expected == head),
+            "the reviewed job commit changed during the merge"
+        );
         let project = &self.project;
         let current = git_text(
             project,
@@ -1411,6 +1423,79 @@ impl Worktree {
             ],
         )?;
         Ok(nul_paths(&output.stdout))
+    }
+
+    pub(crate) fn review_base(&self) -> &str {
+        &self.base
+    }
+
+    pub(crate) fn review_diff(&self, base: &str, head: &str) -> Result<String> {
+        let output = self.review_patch(base, head)?;
+        let mut diff = String::new();
+        for chunk in output.utf8_chunks() {
+            diff.push_str(chunk.valid());
+            for byte in chunk.invalid() {
+                diff.extend(std::ascii::escape_default(*byte).map(char::from));
+            }
+        }
+        Ok(diff)
+    }
+
+    fn review_patch(&self, base: &str, head: &str) -> Result<Vec<u8>> {
+        Ok(worktree_git(
+            &self.path,
+            [
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                base,
+                head,
+                "--",
+            ],
+        )?
+        .stdout)
+    }
+
+    /// Keep the sealed changes on the usual saved-work branch and leave the checkout intact.
+    pub(crate) fn save_review(&self, room: &Room, base: &str, head: &str) -> Result<SavedWork> {
+        let output = worktree_git(
+            &self.path,
+            [
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                base,
+                head,
+                "--",
+            ],
+        )?;
+        let stats = parse_numstat(&output.stdout);
+        let patch = self.review_patch(base, head)?;
+        let path = saved_patch_path(room, &self.id)?;
+        atomic_write(&path, &patch)?;
+        self.import_head(head)?;
+        let branch = saved_branch(&self.id);
+        worktree_git(
+            &self.project,
+            ["update-ref", &format!("refs/heads/{branch}"), head],
+        )?;
+        Ok(SavedWork {
+            branch: Some(branch),
+            commit: Some(head.into()),
+            base: base.into(),
+            patch: Some(path),
+            worktree: self.path.clone(),
+            files: stats.iter().map(|file| file.path.clone()).collect(),
+            diff_stat: diff_stat(&stats),
+            ..SavedWork::default()
+        })
     }
 
     /// Untracked regular files, including ignored ones, in `deliverables/` or the call's

@@ -73,6 +73,7 @@ pub enum JobState {
     Waiting,
     Queued,
     Handoff,
+    Review,
     Merging,
     /// A finished job still shown in its chair: done, failed, timeout, limit hit or blocked.
     Finished(Status),
@@ -85,6 +86,7 @@ impl JobState {
             Status::Waiting => Self::Waiting,
             Status::Queued => Self::Queued,
             Status::Handoff => Self::Handoff,
+            Status::Review => Self::Review,
             Status::Merging => Self::Merging,
             _ => return None,
         })
@@ -97,6 +99,7 @@ impl JobState {
             Self::Waiting => Status::Waiting,
             Self::Queued => Status::Queued,
             Self::Handoff => Status::Handoff,
+            Self::Review => Status::Review,
             Self::Merging => Status::Merging,
             Self::Finished(status) => status,
         }
@@ -108,6 +111,7 @@ impl JobState {
             Self::Waiting => "waiting",
             Self::Queued => "queued",
             Self::Handoff => "handoff",
+            Self::Review => roomia_core::jobs::REVIEW_PHASE,
             Self::Merging => "merging",
             Self::Finished(status) => super::jobs::result_label(status),
         }
@@ -122,7 +126,7 @@ impl JobState {
     /// `holds_merge_chair`, a merging record without phase text is an older one whose chair
     /// was already released.
     pub fn holds_chair(self, phase: Option<&str>) -> bool {
-        self.seated() || (self == Self::Merging && phase.is_some())
+        self.seated() || self == Self::Review || (self == Self::Merging && phase.is_some())
     }
 }
 
@@ -1191,6 +1195,7 @@ mod tests {
             Status::Waiting,
             Status::Queued,
             Status::Handoff,
+            Status::Review,
             Status::Merging,
         ] {
             assert_eq!(JobState::of(status).unwrap().status(), status);
@@ -1199,11 +1204,12 @@ mod tests {
     }
 
     #[test]
-    fn busy_chairs_count_only_running_and_waiting_jobs() {
+    fn busy_chairs_count_jobs_waiting_for_leader_review() {
         let now = Utc::now();
         let jobs = [
             job("run", Status::Running, Some(1), 2, now),
             job("wait", Status::Waiting, Some(2), 2, now),
+            job("review", Status::Review, Some(5), 2, now),
         ];
         let results = [
             finished("done", Status::Done, 3, 4, now),
@@ -1228,10 +1234,14 @@ mod tests {
                 (2, Some("wait")),
                 (3, Some("done")),
                 (4, Some("blocked")),
-                (5, None)
+                (5, Some("review"))
             ]
         );
-        assert_eq!(room.chairs_busy, 2);
+        assert_eq!(room.chairs_busy, 3);
+        assert_eq!(
+            room.chairs[4].job.as_ref().unwrap().state_text(),
+            "waiting for leader review"
+        );
     }
 
     #[test]

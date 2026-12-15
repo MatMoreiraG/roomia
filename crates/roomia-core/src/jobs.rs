@@ -78,6 +78,7 @@ pub enum Status {
     Running,
     Waiting,
     Handoff,
+    Review,
     /// The agent finished and the work is in the merge queue.
     Merging,
     Done,
@@ -94,11 +95,18 @@ pub enum Status {
 
 impl Status {
     pub fn pending(self) -> bool {
-        matches!(self, Self::Queued | Self::Handoff | Self::Merging) || self.seated()
+        matches!(
+            self,
+            Self::Queued | Self::Handoff | Self::Review | Self::Merging
+        ) || self.seated()
     }
 
     pub(crate) fn seated(self) -> bool {
         matches!(self, Self::Running | Self::Waiting)
+    }
+
+    fn result_ready(self) -> bool {
+        self == Self::Review || !self.pending()
     }
 
     pub fn label(self, chair: Option<usize>) -> String {
@@ -108,6 +116,7 @@ impl Status {
             (Self::Waiting, Some(chair)) => format!("chair {chair} (waiting)"),
             (Self::Waiting, None) => "waiting".into(),
             (Self::Merging, _) => "merging".into(),
+            (Self::Review, _) => REVIEW_PHASE.into(),
             (Self::Blocked, Some(chair)) => format!("chair {chair} (blocked)"),
             (Self::Blocked, None) => "blocked".into(),
             (Self::Done, Some(chair)) => format!("chair {chair} (done)"),
@@ -123,7 +132,7 @@ impl Status {
 
     fn display_order(self) -> u8 {
         match self {
-            Self::Running | Self::Waiting | Self::Handoff | Self::Merging => 0,
+            Self::Running | Self::Waiting | Self::Handoff | Self::Review | Self::Merging => 0,
             Self::Queued => 1,
             _ => 2,
         }
@@ -132,11 +141,39 @@ impl Status {
     fn marker(self, chair: usize) -> String {
         match self {
             Self::Running | Self::Waiting => chair.to_string(),
-            Self::Merging => format!("{chair}M"),
+            Self::Review | Self::Merging => format!("{chair}M"),
             Self::Done => format!("{chair}F"),
             _ => format!("{chair}X"),
         }
     }
+}
+
+pub const REVIEW_PHASE: &str = "waiting for leader review";
+pub(crate) const REVIEW_HINT: &str = "Read the diff with job_review_diff or roomia merge review.";
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ReviewRequest {
+    base: String,
+    commit: String,
+    requested: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<String>,
+    verdict: Option<ReviewVerdict>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ReviewVerdict {
+    action: ReviewAction,
+    reason: String,
+    at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReviewAction {
+    Approved,
+    SentBack,
+    Rejected,
 }
 
 /// What dismissing a finished job clears, see [`Jobs::dismiss_as`].
@@ -279,6 +316,8 @@ pub(crate) struct Job {
     /// The call resumes a stored session (`continue`), so it waits for its agent's other jobs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     continues: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reviews: Vec<ReviewRequest>,
     /// The merge queue's serialized outcome (see `Jobs::record_merge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge: Option<Value>,
@@ -634,6 +673,13 @@ impl Job {
         })
     }
 
+    fn review_rejected(&self) -> bool {
+        self.reviews
+            .last()
+            .and_then(|review| review.verdict.as_ref())
+            .is_some_and(|verdict| verdict.action == ReviewAction::Rejected)
+    }
+
     fn running(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
         Self {
             id,
@@ -686,6 +732,7 @@ impl Job {
             decision: None,
             quota_attempts: Vec::new(),
             continues: config.sessions.continuation != Continue::Latest(false),
+            reviews: Vec::new(),
             merge: None,
             merge_started: None,
             merge_seconds: None,
@@ -709,7 +756,9 @@ impl Job {
 
     fn holds_merge_chair(&self) -> bool {
         // Older merging records could still name a chair that had already been released.
-        self.status == Status::Merging && self.chair.is_some() && self.phase.is_some()
+        matches!(self.status, Status::Review | Status::Merging)
+            && self.chair.is_some()
+            && self.phase.is_some()
     }
 
     pub(crate) fn has_seat(&self) -> bool {
@@ -733,6 +782,25 @@ impl Job {
     /// The event log entry for this job's end: an unread finish (the same rule as the unread
     /// list) or the leader's own cancel, which confirmed itself. `None` while it runs.
     fn event(&self) -> Option<events::Event> {
+        if self.status == Status::Review {
+            let review = self.reviews.last()?;
+            return Some(events::Event {
+                seq: 0,
+                at: review.requested,
+                kind: events::Kind::Review,
+                key: format!("review:{}@{}", self.id, review.requested.to_rfc3339()),
+                job: Some(self.id.clone()),
+                finished: None,
+                agent: Some(self.agent.clone()),
+                chair: self.chair,
+                status: Some(REVIEW_PHASE.into()),
+                line: format!(
+                    "{} ({}) is {REVIEW_PHASE}. {REVIEW_HINT}",
+                    self.id, self.agent
+                ),
+                text: None,
+            });
+        }
         let finished = self.finished?;
         let cancelled = self.error.as_deref() == Some(CANCELLED_ERROR);
         let logged = self.unread_at(finished)
@@ -992,7 +1060,7 @@ fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
 }
 
 fn active_phase(status: Status, phase: Option<&str>) -> Option<&str> {
-    phase.filter(|_| matches!(status, Status::Running | Status::Merging))
+    phase.filter(|_| matches!(status, Status::Running | Status::Review | Status::Merging))
 }
 
 impl JobSummary {
@@ -1074,7 +1142,7 @@ impl<'a> ChairAssignments<'a> {
 
     fn shows(&self, id: &str, chair: Option<usize>, status: Status, handoff: bool) -> bool {
         // Keep older merging records visible even if their chair was already reused.
-        if status == Status::Merging {
+        if matches!(status, Status::Review | Status::Merging) {
             return true;
         }
         match chair {
@@ -1435,6 +1503,18 @@ impl Jobs {
                 continue;
             }
             inbox.last_seq = inbox.last_seq.max(event.seq);
+            if event.kind == events::Kind::Review {
+                if event
+                    .job
+                    .as_deref()
+                    .and_then(|id| self.read(id).ok())
+                    .and_then(|job| job.event())
+                    .is_some_and(|current| current.key == event.key)
+                {
+                    inbox.unread.push(event);
+                }
+                continue;
+            }
             match &event.job {
                 Some(id) if unread.get(id.as_str()) != Some(&event.finished) => {
                     if !inbox.already_delivered.contains(id) {
@@ -1594,7 +1674,9 @@ impl Jobs {
             .filter(|job| {
                 job.status.seated()
                     || job.status == Status::Queued
-                    || (job.status == Status::Merging && job.chair.is_some() && job.phase.is_some())
+                    || (matches!(job.status, Status::Review | Status::Merging)
+                        && job.chair.is_some()
+                        && job.phase.is_some())
             })
             .peekable();
         if pending.peek().is_none() {
@@ -2065,7 +2147,7 @@ impl Jobs {
         let not_landed = job.vault.as_ref().is_some_and(|run| run.checkout)
             && landed.is_none()
             && !job.status.pending()
-            && (job.dismissed.is_some() || job.status != Status::Blocked);
+            && (job.dismissed.is_some() || job.status != Status::Blocked || job.review_rejected());
         let changes = landed
             .and_then(|merge| Some((merge["from"].as_str()?, merge["to"].as_str()?)))
             .filter(|(base, end)| base != end)
@@ -2671,6 +2753,7 @@ impl Jobs {
             decision: None,
             quota_attempts: Vec::new(),
             continues: false,
+            reviews: Vec::new(),
             merge: None,
             merge_started: None,
             merge_seconds: None,
@@ -3043,10 +3126,19 @@ impl Jobs {
     }
 
     fn finish(&self, id: &str, run: Result<Value, &anyhow::Error>) -> Result<()> {
+        self.finish_run(id, run, false)
+    }
+
+    fn finish_run(
+        &self,
+        id: &str,
+        run: Result<Value, &anyhow::Error>,
+        revision: bool,
+    ) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         // A retry can start while the original runner is saving its final result.
-        if job.merge_retried {
+        if !revision && (job.merge_retried || !job.reviews.is_empty()) {
             return Ok(());
         }
         if job.stopping {
@@ -4227,11 +4319,11 @@ impl Jobs {
             timeout,
             Duration::from_millis(50),
             || false,
-            |jobs| jobs.iter().any(|job| !job.status.pending()),
+            |jobs| jobs.iter().any(|job| job.status.result_ready()),
         )?;
         let job = jobs.pop().context("missing job")?;
         ensure!(
-            !job.status.pending(),
+            job.status.result_ready(),
             "timed out waiting for {} after {:.3}s (job is still pending)",
             job.label(),
             started.elapsed().as_secs_f64()
@@ -4239,7 +4331,7 @@ impl Jobs {
         self.result(&format!("id {}", job.id))
     }
 
-    /// Wait for one job to reach a terminal state without marking its result read,
+    /// Wait for one job's result or review request without marking its result read,
     /// so the leader still receives it through `job_result`. Returns a compact status.
     pub fn wait_finish(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
         let started = Instant::now();
@@ -4249,11 +4341,11 @@ impl Jobs {
             timeout,
             Duration::from_millis(50),
             || false,
-            |jobs| jobs.iter().any(|job| !job.status.pending()),
+            |jobs| jobs.iter().any(|job| job.status.result_ready()),
         )?;
         let job = jobs.pop().context("missing job")?;
         ensure!(
-            !job.status.pending(),
+            job.status.result_ready(),
             "timed out waiting for {} after {:.3}s (job is still pending)",
             job.label(),
             started.elapsed().as_secs_f64()
@@ -4287,7 +4379,7 @@ impl Jobs {
             Duration::from_millis(50),
             || false,
             |jobs| {
-                let mut finished = jobs.iter().map(|job| !job.status.pending());
+                let mut finished = jobs.iter().map(|job| job.status.result_ready());
                 if all {
                     finished.all(|done| done)
                 } else {
@@ -4296,7 +4388,7 @@ impl Jobs {
             },
         )?;
         let (pending, done): (Vec<_>, Vec<_>) =
-            jobs.into_iter().partition(|job| job.status.pending());
+            jobs.into_iter().partition(|job| !job.status.result_ready());
         ensure!(
             pending.is_empty() || (!all && !done.is_empty()),
             "timed out waiting for {} after {:.3}s (still pending)",
@@ -4341,10 +4433,11 @@ impl Jobs {
                 Duration::from_millis(250),
                 cancelled,
                 |jobs| {
-                    jobs.iter().all(|job| !job.status.pending())
-                        || jobs
-                            .iter()
-                            .any(|job| !job.status.pending() && job.seen_at.is_none())
+                    jobs.iter().all(|job| job.status.result_ready())
+                        || jobs.iter().any(|job| {
+                            job.status == Status::Review
+                                || (job.status.result_ready() && job.seen_at.is_none())
+                        })
                 },
             )?
             .into_iter()
@@ -4487,7 +4580,7 @@ impl Jobs {
                 "text": read_handoff_reply(&handoff_result(&self.0, id))?,
                 "seconds": (job.finished.unwrap_or(job.started) - job.started).num_seconds(),
             })),
-            Status::Done | Status::Blocked if job.result.is_some() => {
+            Status::Done | Status::Blocked | Status::Review if job.result.is_some() => {
                 let mut result = job.result.clone().context("missing job result")?;
                 let path = self.path(id, "md")?;
                 let text = fs::read_to_string(&path)
@@ -4496,11 +4589,19 @@ impl Jobs {
                     result["tests"] = tests.into();
                 }
                 result["text"] = text.into();
-                if job.status == Status::Blocked {
+                if matches!(job.status, Status::Blocked | Status::Review) {
                     result["status"] = json!(job.status);
                     result["error"] = json!(job.error);
                     if !job.warnings.is_empty() {
                         result["warnings"] = json!(job.warnings);
+                    }
+                }
+                if job.status == Status::Review {
+                    let review = job.reviews.last().context("missing review request")?;
+                    result["merge"] = json!({"state": "waiting_for_review", "head": review.commit});
+                    result["warning"] = format!("Waiting for leader review. {REVIEW_HINT}").into();
+                    if let Some(result) = result.as_object_mut() {
+                        result.remove("worktree_merge_blocked");
                     }
                 }
                 Ok(result)
@@ -4609,6 +4710,10 @@ impl Jobs {
             bail!("{} already merged", job.label());
         }
         ensure!(job.status.pending(), "{} is no longer running", job.label());
+        ensure!(
+            job.status != Status::Review,
+            "use job_review_reject or roomia merge reject"
+        );
         if job.status.seated() {
             ensure!(job.plan.is_some(), "only background jobs can be cancelled");
             interrupt(&job)?;
@@ -4669,6 +4774,207 @@ impl Jobs {
         self.save(&job)
     }
 
+    pub(crate) fn has_review(&self, id: &str) -> bool {
+        self.read(id).is_ok_and(|job| !job.reviews.is_empty())
+    }
+
+    pub(crate) fn waiting_for_review(&self, id: &str) -> bool {
+        self.read(id).is_ok_and(|job| job.status == Status::Review)
+    }
+
+    pub(crate) fn review_approved_at(&self, id: &str) -> Option<DateTime<Utc>> {
+        let job = self.read(id).ok()?;
+        let verdict = job.reviews.last()?.verdict.as_ref()?;
+        (verdict.action == ReviewAction::Approved).then_some(verdict.at)
+    }
+
+    /// Yield the queue turn whenever the sealed commit still needs a verdict.
+    pub(crate) fn request_merge_review(
+        &self,
+        id: &str,
+        pending: &PendingMerge,
+        base: Option<&str>,
+    ) -> Result<bool> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.reviews.last().is_some_and(|review| {
+            review.commit == pending.head
+                && review
+                    .verdict
+                    .as_ref()
+                    .is_some_and(|verdict| verdict.action == ReviewAction::Approved)
+        }) {
+            return Ok(false);
+        }
+        ensure!(
+            matches!(job.status, Status::Merging | Status::Review)
+                || (job.status == Status::Blocked
+                    && job.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR)),
+            "{} cannot go to leader review",
+            job.label()
+        );
+        if job.status != Status::Review {
+            self.open_review(&mut job, pending, base)?;
+        }
+        Ok(true)
+    }
+
+    fn open_review(&self, job: &mut Job, pending: &PendingMerge, base: Option<&str>) -> Result<()> {
+        let now = Utc::now();
+        if job.merge_started.is_some() || job.finished.is_none() {
+            finish_merge_timing_at(job, now);
+        }
+        let base = base
+            .or_else(|| job.reviews.last().map(|review| review.base.as_str()))
+            .unwrap_or_else(|| pending.worktree.review_base())
+            .to_owned();
+        job.reviews.push(ReviewRequest {
+            base,
+            commit: pending.head.clone(),
+            requested: now,
+            receipt: None,
+            verdict: None,
+        });
+        job.status = Status::Review;
+        job.phase = Some(REVIEW_PHASE.into());
+        job.merge = None;
+        job.error = None;
+        job.seen_at = None;
+        self.save(job)
+    }
+
+    /// Caller holds the jobs lock. Resealing catches edits made since the review was requested.
+    fn review_checkout(&self, room: &Room, job: &mut Job) -> Result<(PendingMerge, bool)> {
+        let pending = PendingMerge::load(room, &job.id)?;
+        let changed = job.reviews.last().context("missing review request")?.commit != pending.head;
+        if changed {
+            self.open_review(job, &pending, None)?;
+        }
+        Ok((pending, changed))
+    }
+
+    fn review_job(&self, selector: &str) -> Result<Job> {
+        let job = self.read(&self.resolve(selector)?)?;
+        ensure!(
+            job.status == Status::Review,
+            "{} is not {REVIEW_PHASE}",
+            job.id
+        );
+        Ok(job)
+    }
+
+    /// Only the diff response exposes the receipt for this request.
+    pub fn review_diff(&self, room: &Room, selector: &str) -> Result<Value> {
+        let _lock = self.lock()?;
+        let mut job = self.review_job(selector)?;
+        let (pending, _) = self.review_checkout(room, &mut job)?;
+        let review = job.reviews.last_mut().context("missing review request")?;
+        let diff = pending.worktree.review_diff(&review.base, &review.commit)?;
+        let receipt = review
+            .receipt
+            .get_or_insert_with(crate::leaders::new_run_id);
+        let result = json!({"id": job.id, "commit": review.commit, "base": review.base,
+                            "diff": diff, "receipt": receipt});
+        self.save(&job)?;
+        Ok(result)
+    }
+
+    pub(crate) fn approve_review(
+        &self,
+        room: &Room,
+        selector: &str,
+        receipt: &str,
+        reason: &str,
+    ) -> Result<(String, PendingMerge, String)> {
+        let verdict = review_verdict(ReviewAction::Approved, reason)?;
+        let _lock = self.lock()?;
+        let mut job = self.review_job(selector)?;
+        let (pending, changed) = self.review_checkout(room, &mut job)?;
+        ensure!(!changed, "job commit changed. {REVIEW_HINT}");
+        let review = job.reviews.last_mut().context("missing review request")?;
+        ensure!(
+            review.receipt.as_deref() == Some(receipt),
+            "supply the receipt from the current diff. {REVIEW_HINT}"
+        );
+        let diff = pending.worktree.review_diff(&review.base, &review.commit)?;
+        review.receipt = None;
+        review.verdict = Some(verdict);
+        let now = Utc::now();
+        if let Some(finished) = job.finished.take() {
+            job.started += (now - finished).max(chrono::Duration::zero());
+        }
+        job.merge_started = Some(now);
+        job.status = Status::Merging;
+        job.phase = Some("queued".into());
+        job.pid = process::id();
+        job.birth = process_birth(job.pid);
+        job.seen_at = None;
+        self.save(&job)?;
+        Ok((job.id, pending, diff))
+    }
+
+    pub fn reject_review(&self, room: &Room, selector: &str, reason: &str) -> Result<Value> {
+        let verdict = review_verdict(ReviewAction::Rejected, reason)?;
+        let _lock = self.lock()?;
+        let mut job = self.review_job(selector)?;
+        let pending = PendingMerge::load(room, &job.id)?;
+        let review = job.reviews.last_mut().context("missing review request")?;
+        let work = pending
+            .worktree
+            .save_review(room, &review.base, &pending.head)?;
+        review.commit = pending.head;
+        review.receipt = None;
+        job.error = Some(format!("Leader rejected the changes: {}", verdict.reason));
+        review.verdict = Some(verdict);
+        job.status = Status::Blocked;
+        job.phase = None;
+        job.plan = None;
+        job.seen_at = Some(Utc::now());
+        if let Some(chair) = job.chair.take() {
+            job.vacated_chairs.insert(chair, job.started);
+        }
+        job.work = Some(work);
+        self.save(&job)?;
+        self.note_vault_completion(&mut job);
+        Ok(json!({"id": job.id, "verdict": "rejected", "work": job.work}))
+    }
+
+    pub(crate) fn run_review_revision(
+        &self,
+        selector: &str,
+        note: &str,
+        run: impl FnOnce(&str) -> Result<Value>,
+    ) -> Result<Value> {
+        let verdict = review_verdict(ReviewAction::SentBack, note)?;
+        let (id, log) = {
+            let _lock = self.lock()?;
+            let mut job = self.review_job(selector)?;
+            ensure!(job.chair.is_some(), "job {} has no chair to resume", job.id);
+            ensure!(
+                job.session.is_some(),
+                "job {} has no session to resume",
+                job.id
+            );
+            let log = OpenOptions::new()
+                .append(true)
+                .open(self.path(&job.id, "log")?)?;
+            let review = job.reviews.last_mut().context("missing review request")?;
+            review.receipt = None;
+            review.verdict = Some(verdict);
+            job.status = Status::Running;
+            job.finished = None;
+            job.plan = None;
+            job.phase = None;
+            job.pid = process::id();
+            job.birth = process_birth(job.pid);
+            self.save(&job)?;
+            (job.id, log)
+        };
+        let result = with_output(&id, log, false, || run(&id));
+        self.finish_run(&id, result.as_ref().map(Value::clone), true)?;
+        result
+    }
+
     /// Reopens a blocked merge after reattaching to its worktree. Only one retry can claim it.
     pub fn begin_merge_retry(&self, room: &Room, id: &str) -> Result<(String, PendingMerge)> {
         self.reopen_merge(
@@ -4678,6 +4984,11 @@ impl Jobs {
                 ensure!(
                     job.status == Status::Blocked && !job.merge_landed(),
                     "job {} has no parked or blocked merge",
+                    job.id
+                );
+                ensure!(
+                    !job.review_rejected(),
+                    "job {} was rejected. Use from_saved to start from its saved work",
                     job.id
                 );
                 Ok(())
@@ -5009,6 +5320,9 @@ impl Jobs {
         if let Some(phase) = job.phase() {
             view["phase"] = phase.into();
         }
+        if let Some(review) = job.reviews.last() {
+            view["review"] = json!({"commit": review.commit, "verdict": review.verdict});
+        }
         if !job.warnings.is_empty() {
             view["warnings"] = json!(job.warnings);
         }
@@ -5021,6 +5335,16 @@ impl Jobs {
         add_stop_facts(&mut view, job);
         Ok(view)
     }
+}
+
+fn review_verdict(action: ReviewAction, reason: &str) -> Result<ReviewVerdict> {
+    let reason = reason.trim();
+    ensure!(!reason.is_empty(), "give a reason for the review decision");
+    Ok(ReviewVerdict {
+        action,
+        reason: reason.into(),
+        at: Utc::now(),
+    })
 }
 
 /// The C13 fields of a job view or result: `stop`, `work`, the ask in `message`, and where a

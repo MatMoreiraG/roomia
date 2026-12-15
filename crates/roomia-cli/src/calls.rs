@@ -1639,7 +1639,10 @@ fn wait_submitted(jobs: &Jobs, started: &Value, shown: &[String]) -> Result<Valu
     let id = started["id"].as_str().context("submitted job has no ID")?;
     let selector = format!("id {id}");
     let finished = jobs.wait_finish(&selector, None)?;
-    if matches!(finished["status"].as_str(), Some("done" | "blocked")) {
+    if matches!(
+        finished["status"].as_str(),
+        Some("done" | "blocked" | "review")
+    ) {
         return jobs.result(&selector);
     }
     let failure = jobs.peek_result_with_note(&selector, None)?;
@@ -1974,9 +1977,27 @@ pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
     let jobs = Jobs::new(room);
     let (id, pending) = jobs.begin_merge_retry(room, id)?;
     let outcome = merge_queue::process(room, &jobs, &id, pending);
-    jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
+    if outcome.state != merge_queue::MergeState::WaitingForReview {
+        jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
+    }
     crate::plan::advance(room, &id);
     Ok(json!({"id": id, "merge": outcome}))
+}
+
+pub fn approve_review(room: &Room, id: &str, receipt: &str, reason: &str) -> Result<Value> {
+    let result = merge_queue::approve_review(room, id, receipt, reason)?;
+    if let Some(id) = result["id"].as_str() {
+        crate::plan::advance(room, id);
+    }
+    Ok(result)
+}
+
+pub fn send_back_review(room: &Room, id: &str, note: &str) -> Result<Value> {
+    let result = roomia_core::adapter::send_back_for_review(room, id, note)?;
+    if let Some(id) = result["id"].as_str() {
+        crate::plan::advance(room, id);
+    }
+    Ok(result)
 }
 
 /// `job_salvage` / `roomia merge salvage` (comms C12): land what a job that died mid-work left
@@ -1986,7 +2007,9 @@ pub fn salvage(room: &Room, id: &str) -> Result<Value> {
     let jobs = Jobs::new(room);
     let (id, pending) = jobs.begin_salvage(room, id)?;
     let outcome = merge_queue::process(room, &jobs, &id, pending);
-    jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
+    if outcome.state != merge_queue::MergeState::WaitingForReview {
+        jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
+    }
     crate::plan::advance(room, &id);
     Ok(json!({"id": id, "salvaged": true, "merge": outcome}))
 }

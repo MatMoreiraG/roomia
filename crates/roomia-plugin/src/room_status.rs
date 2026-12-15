@@ -72,6 +72,7 @@ fn job(job: JobView) -> Job {
         Status::Running => "running",
         Status::Waiting => "waiting",
         Status::Handoff => "handoff",
+        Status::Review => "review",
         Status::Merging => "merging",
         Status::Done => "done",
         Status::Failed => "failed",

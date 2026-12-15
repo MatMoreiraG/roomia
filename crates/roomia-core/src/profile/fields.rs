@@ -246,6 +246,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Characters of agent progress returned by job_status.",
     },
     RoomField {
+        key: "merge.review",
+        section: "merge",
+        label: "Job review",
+        kind: FieldKind::Choice(&["none", "leader"]),
+        applies: Applies::Live,
+        default: DefaultValue::Text("none"),
+        help: "Require the leader to review a job checkout's changes before they enter the merge queue.",
+    },
+    RoomField {
         key: "merge.on_conflict",
         section: "merge",
         label: "On merge conflict",

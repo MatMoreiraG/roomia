@@ -302,7 +302,7 @@ fn render(
         let settings = room.settings.as_ref().unwrap_or(settings);
         entries.extend(room.jobs.iter().map(|job| {
             let color = match job.status {
-                Status::Queued | Status::Waiting => 243,
+                Status::Queued | Status::Waiting | Status::Review => 243,
                 Status::Running | Status::Handoff | Status::Merging => {
                     if overdue(job, durations.limit_for(job, &estimates), now) {
                         214
