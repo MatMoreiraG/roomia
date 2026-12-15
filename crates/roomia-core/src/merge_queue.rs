@@ -683,6 +683,8 @@ fn finish(
             "could not record the outcome on the job: {error:#}"
         ));
     }
+    // #232: a job that can no longer return to its checkout drops its build output.
+    crate::workspace::build_cache::release_at(cancel.room, cancel.id);
     outcome
 }
 
@@ -810,6 +812,7 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
                 "could not record the outcome on the job: {error:#}"
             ));
         }
+        crate::workspace::build_cache::release(&room, &id);
     };
 
     if entry.state == EntryState::Resolving {

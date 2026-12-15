@@ -680,6 +680,20 @@ impl Job {
             .is_some_and(|verdict| verdict.action == ReviewAction::Rejected)
     }
 
+    /// The job can no longer return to its session in its checkout (#232): it landed, it is
+    /// done, the leader rejected it, it was cancelled with no session to resume, or its
+    /// finished result was dismissed. Anything else (queued, running, merging, blocked, failed
+    /// and waiting for a retry) may still go back to the same checkout.
+    fn session_ended(&self) -> bool {
+        self.merge_landed()
+            || self.status == Status::Done
+            || self.review_rejected()
+            || (self.status == Status::Failed
+                && self.error.as_deref() == Some(CANCELLED_ERROR)
+                && self.session.is_none())
+            || (self.dismissed.is_some() && !self.status.pending())
+    }
+
     fn running(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
         Self {
             id,
@@ -4177,6 +4191,31 @@ impl Jobs {
         act()
     }
 
+    /// Runs `act` under the jobs lock when job `id` can no longer return to its session
+    /// ([`Job::session_ended`]; a job with no record has none). Otherwise returns why not.
+    pub(crate) fn when_session_ended<T>(
+        &self,
+        id: &str,
+        act: impl FnOnce() -> Result<T>,
+    ) -> Result<Result<T, String>> {
+        let _lock = self.lock()?;
+        match self.read(id) {
+            Ok(job) if !job.session_ended() => {
+                return Ok(Err(format!(
+                    "job {id} is {} and may still return to its checkout",
+                    format!("{:?}", job.status).to_lowercase()
+                )));
+            }
+            Ok(_) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        act().map(Ok)
+    }
+
     pub(crate) fn can_clean_worktree(&self, id: &str) -> Result<bool> {
         match self.read(id) {
             Ok(job) => Ok(job.status == Status::Done && job.merge_landed()),
@@ -4736,6 +4775,7 @@ impl Jobs {
             self.note_vault_completion(&mut job);
         }
         drop(lock);
+        crate::workspace::build_cache::release_at(self.0.parent().unwrap_or(&self.0), &job.id);
         Ok(json!({
             "id": job.id,
             "chair": job.chair,
@@ -4915,7 +4955,7 @@ impl Jobs {
 
     pub fn reject_review(&self, room: &Room, selector: &str, reason: &str) -> Result<Value> {
         let verdict = review_verdict(ReviewAction::Rejected, reason)?;
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         let mut job = self.review_job(selector)?;
         let pending = PendingMerge::load(room, &job.id)?;
         let review = job.reviews.last_mut().context("missing review request")?;
@@ -4936,6 +4976,9 @@ impl Jobs {
         job.work = Some(work);
         self.save(&job)?;
         self.note_vault_completion(&mut job);
+        drop(lock);
+        // The work is saved as commits; the job will not return to build in its checkout.
+        crate::workspace::build_cache::release_at(self.0.parent().unwrap_or(&self.0), &job.id);
         Ok(json!({"id": job.id, "verdict": "rejected", "work": job.work}))
     }
 
@@ -5269,6 +5312,7 @@ impl Jobs {
             }
         }
         drop(lock);
+        crate::workspace::build_cache::release_at(self.0.parent().unwrap_or(&self.0), &job.id);
         Ok(json!({"ok": true}))
     }
 

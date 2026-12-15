@@ -1884,6 +1884,22 @@ fn append_warning(result: &mut Value, warning: String) {
 }
 
 pub fn worktrees(room: &Room, clean: bool) -> Result<()> {
+    if clean {
+        // #232: build output of jobs that can no longer return, left by earlier versions.
+        for release in workspace::build_cache::sweep(room)? {
+            for (folder, bytes) in &release.deleted {
+                let size = workspace::human_bytes(*bytes);
+                println!(
+                    "deleted build output  {}  {} ({size})",
+                    release.id,
+                    folder.display()
+                );
+            }
+            if let Some(error) = &release.error {
+                println!("could not delete build output  {}  {error}", release.id);
+            }
+        }
+    }
     let leftovers = workspace::list_leftovers(room)?;
     if !RoomPolicy::load(room.path())?.worktrees() {
         println!("Worktrees are off for this room ([workspace] worktrees = false).");

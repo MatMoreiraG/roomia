@@ -212,7 +212,8 @@ fn resolve(room: &Path, leftovers: Vec<LeftoverProcess>) -> Resume {
 }
 
 /// Split leftovers using the app's process tree and the known live job runner pids.
-pub fn filter_leftovers(
+#[cfg(test)]
+fn filter_leftovers(
     own: u32,
     runners: &[u32],
     processes: &[roomia_term::reap::Process],
@@ -242,10 +243,11 @@ fn filter_leftovers_with_job_processes(
         .copied()
         .chain(job_processes.iter().filter_map(|process| {
             (is_job_runner(&process.command_line)
-                || process.cwd.as_deref().is_some_and(|cwd| {
-                    worktrees.iter().any(|worktree| cwd.starts_with(worktree))
-                }))
-                .then_some(process.pid)
+                || process
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| worktrees.iter().any(|worktree| cwd.starts_with(worktree))))
+            .then_some(process.pid)
         }));
     let job_tree = tree(processes, job_roots);
     let mut split = Leftovers::default();

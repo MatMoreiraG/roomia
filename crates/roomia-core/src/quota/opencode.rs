@@ -1100,9 +1100,14 @@ mod tests {
             ..Config::default()
         };
         let now = at("2026-12-13T10:00:00Z");
-        let quota = ProviderStatus::quota_for_model(&config, "nvidia/moonshotai/kimi-k3.1-pro", now)
-            .expect("a provider model has its own quota");
-        assert!(quota.windows[0].name.contains("nvidia"), "{:?}", quota.windows[0]);
+        let quota =
+            ProviderStatus::quota_for_model(&config, "nvidia/moonshotai/kimi-k3.1-pro", now)
+                .expect("a provider model has its own quota");
+        assert!(
+            quota.windows[0].name.contains("nvidia"),
+            "{:?}",
+            quota.windows[0]
+        );
         Ok(())
     }
 
