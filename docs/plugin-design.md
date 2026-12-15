@@ -652,14 +652,14 @@ key held in the keyring would raise the bar a little; it is left out of step 0.
 
 ## 8. Marketplace
 
-Two indexes, both static files served from `roomia.dev`:
+Three indexes, all static files served from the plugin index location (a fixed base URL compiled into roomia):
 
-- `https://roomia.dev/plugins/verified.toml` and `verified.toml.sig`
-- `https://roomia.dev/plugins/community.toml` and `community.toml.sig`
-- `https://roomia.dev/plugins/revoked.toml` and `revoked.toml.sig`
+- `<base>/plugins/verified.toml` and `verified.toml.sig`
+- `<base>/plugins/community.toml` and `community.toml.sig`
+- `<base>/plugins/revoked.toml` and `revoked.toml.sig`
 
-Each is signed with ed25519. The public key is compiled into roomia. The private key stays
-offline (open question 5). The client fetches them on app start and every 6 hours, keeps the last
+Each is signed with ed25519. The public key is compiled into roomia. The signing key is kept
+outside the build service (open question 5). The client fetches them on app start and every 6 hours, keeps the last
 good copy in the cache folder, and refuses an index whose signature fails or whose `generated`
 time is older than the copy it has (rollback guard).
 
@@ -904,7 +904,7 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
     downloads the module, runs `roomia plugin check` (nothing is executed), and on a pass adds the
     entry in a commit that names the issue, then comments the result; on a fail it comments the
     reason. The robot's token can write only to that repository. We host no plugin files, only the
-    list; the VPS fetches the approved list, signs it and serves the static file. Revocation applies
+    list; the signing step fetches the approved list, signs it and the result is served as a static file. Revocation applies
     to community entries too. Pull requests may be accepted later with the same robot. Done: a test
     issue goes to a signed `community.toml` without a person in the loop.
 
@@ -922,9 +922,9 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 4. Windows and macOS have the process split but no OS sandbox around the runtime. Recommended:
    ship step 0 that way, say so in the install dialog on those systems, and look at AppContainer
    and `sandbox-exec` after step 1.
-5. Who holds the index signing key, and where does the build service run? Recommended: the key
-   offline on the owner's machine, signing with a `roomia plugin market sign` command; the build
-   service on the Contabo VPS, publishing static files to `roomia.dev/plugins/`.
+5. How is the index signing key separated from the build service? Recommended: the signing key is
+   kept outside the build service and signs with a `roomia plugin market sign` command; the build
+   service only publishes static files and never holds the key.
 6. What happens when the revocation list cannot be fetched for a long time? Recommended: verified
    plugins keep running; unverified ones fall back to ask-each-time for every dangerous call after
    7 days without a fresh list.
@@ -955,7 +955,7 @@ Answers to section 12 and changes that follow from them.
 - Q2: only `net` is live in step 0. `notes`, `jobs` and `files` answer `unavailable` until each passes its own review.
 - Q3: one record per surface per second with the frame count and a digest. Every other call is one record.
 - Q4: the manifest gets a compatibility tag, `platforms = ["linux", "windows", "macos"]`. A universal plugin lists all three. A plugin that works on one system lists only that one, and the app neither offers nor loads it elsewhere. Where there is no OS sandbox around the runtime, the install dialog says so.
-- Q5: the signing key and the build service both run on the VPS. Recorded risk: whoever takes the VPS can sign. A later hardening step moves the key to a separate unprivileged user.
+- Q5: the signing key is kept outside the build service. The build service publishes static files and never holds the key.
 - Q6: grants for dangerous permissions are leases. At boot the app fetches the revocation list. With a fresh list, a plugin that is not on it has its lease renewed without a prompt. Without internet the app counts from the date of the last good check. When `lease_days` (default 3, the user can lower it) have passed, a window opens at boot: it says the user is at their own risk, names the plugins with dangerous permissions and what they touch (network, and later notes, jobs, files), and says how many days have passed since the last check. If the user authorizes, everything runs as normal until the next check. Nothing pauses on its own. The same test runs while the app stays open, when a lease runs out. Verified and unverified plugins follow the same rule. Common permissions are not affected.
 - Q7: confirmed. Plugins are a product front: versions p4.x.y. The `roomia:plugin` API version stays separate.
 - Q8: secrets stay common. The install dialog shows which secrets a plugin with `net` could send out.
