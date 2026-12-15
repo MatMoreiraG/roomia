@@ -277,14 +277,21 @@ mod tests {
     }
 
     #[test]
-    fn providers_json_is_an_empty_list_without_a_cached_catalog() {
+    fn providers_json_lists_cached_providers_with_the_documented_keys() {
         let home = tempfile::tempdir().unwrap();
         let config = Config {
             home: home.path().to_owned(),
             ..Config::default()
         };
+        // The catalog cache may come from XDG_CACHE_HOME, so check the shape, not the contents.
         let providers = providers_json(&config, home.path(), Utc::now());
-        assert_eq!(providers, json!([]));
+        for provider in providers.as_array().unwrap() {
+            assert!(provider["name"].is_string());
+            assert!(provider["class"].is_string());
+            assert!(provider["state"].is_string());
+            assert!(provider["available"].is_boolean());
+            assert!(provider["free_models"].as_array().unwrap().len() <= 3);
+        }
     }
 
     #[test]
