@@ -537,10 +537,8 @@ the checkout stays and `roomia merge retry ID` still lands it through the queue,
 On a pass, the queue skips its tests when the candidate is a fast-forward to the checked head
 (`PendingMerge::checked`); a merge commit is tested as before. `roomia check [--dir DIR]
 [--base REV]` runs the plan for the paths changed in DIR (default the workspace) and exits 0
-passed, 1 failed, 2 did not run. Left open: fix rounds run without the quota share watch of the
-first round (they are bounded by `max_resumes`, the fix allowance and the role token cap), shared
-checkout jobs (`worktrees = false`) are not gated, and nothing reports progress while the check
-runs.
+passed, 1 failed, 2 did not run. Fix rounds run under the same quota share watch as the first round (`GateCall::watch`). Left open: shared
+checkout jobs (`worktrees = false`) are not gated. Progress shows as the job's phase (`testing ...`, `fixing round N`).
 
 ## Goal plans
 

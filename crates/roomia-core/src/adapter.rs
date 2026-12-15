@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1457,17 +1457,18 @@ fn run_call(
         run_room.workspace(),
         role.protection.delivery_dirs(),
     );
-    let started = Instant::now();
-    let started_at = SystemTime::now();
-    session.save_to = Some((Jobs::new(room), job.clone()));
-    let mut result = {
-        let _watch = writes_workspace.then(|| activity::watch_room(run_room));
-        // Claude and Codex update during calls. Agy can only use externally refreshed readings.
-        let _share = (measured || adapter == "agy").then(|| {
+    // Claude and Codex update during calls. Agy can only use externally refreshed readings.
+    // The check gate's fix rounds start the same watch (`GateCall::watch`).
+    let start_watch = |baseline: Option<&Quota>,
+                       checked_at: DateTime<Utc>,
+                       now: Instant|
+     -> Option<crate::share_watch::Guard> {
+        (measured || adapter == "agy").then(|| {
             let read = read_quota.clone();
             let path = room.path().to_owned();
             let dir = config.config_dir.clone();
             let adapter = adapter.to_owned();
+            let settings = settings.clone();
             crate::share_watch::start(
                 Box::new(move |now| {
                     let quota = read(now);
@@ -1480,12 +1481,19 @@ fn run_call(
                     );
                     quota.with_limits(limits)
                 }),
-                limits,
-                quota.as_ref(),
-                quota_checked_at,
-                Instant::now() + crate::share_watch::INTERVAL,
+                limits.clone(),
+                baseline,
+                checked_at,
+                now + crate::share_watch::INTERVAL,
             )
-        });
+        })
+    };
+    let started = Instant::now();
+    let started_at = SystemTime::now();
+    session.save_to = Some((Jobs::new(room), job.clone()));
+    let mut result = {
+        let _watch = writes_workspace.then(|| activity::watch_room(run_room));
+        let _share = start_watch(quota.as_ref(), quota_checked_at, Instant::now());
         run(run_room, &config, &role, &mut session, &prompt)
     };
     let seconds = started.elapsed().as_secs_f64();
@@ -1747,6 +1755,7 @@ fn run_call(
                 started,
                 vault: &vault,
                 marker: &marker,
+                watch: &|| start_watch(None, Utc::now(), Instant::now()),
             };
             (turn, head) = check_gate(&gate, &mut run, turn, head).map_err(|error| {
                 // A fix round past the hard token cap stops the job like the first round.
@@ -1885,6 +1894,8 @@ struct GateCall<'a> {
     started: &'a crate::workspace_diff::WorkspaceDiff,
     vault: &'a Vault,
     marker: &'a Path,
+    /// Starts the quota share watch for one fix round, as for the first round.
+    watch: &'a dyn Fn() -> Option<crate::share_watch::Guard>,
 }
 
 /// Runs the room's check on the sealed head and, while it fails and the limits allow, resumes
@@ -2036,6 +2047,7 @@ fn fix_round(
     let started = Instant::now();
     let mut result = {
         let _watch = activity::watch_room(call.run_room);
+        let _share = (call.watch)();
         run(call.run_room, call.config, role, &mut session, prompt)
     };
     let seconds = started.elapsed().as_secs_f64();
@@ -3488,6 +3500,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn fix_round_starts_the_quota_share_watch_before_the_agent_runs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        init_git_repo(temp.path())?;
+        let room = Room::init(temp.path())?;
+        let config = Config::default();
+        let policy = RoomPolicy::load(room.path())?;
+        let role_policy = crate::roles::Policy::load(&room)?;
+        let role =
+            role_policy.resolve(&room, "codex", "codex", &Default::default(), None, false)?;
+        let jobs = Jobs::new(&room);
+        let job_record = jobs.start(&room, "codex", &config, "fix", serde_json::json!({}))?;
+        let job_id = job_record["id"].as_str().expect("job id");
+        let worktree = Worktree::create(&room, job_id)?;
+        let run_room = room.in_worktree(&worktree.path);
+        let started = worktree.snapshot()?;
+        let vault = Vault::at(room.path(), &room.workspace());
+        let marker = room.path().join(".codex.interrupted");
+        let watches = std::cell::Cell::new(0);
+        let gate = GateCall {
+            adapter: "codex",
+            agent: "codex",
+            room: &room,
+            run_room: &run_room,
+            config: &config,
+            role: &role,
+            policy: &policy,
+            jobs: &jobs,
+            job: job_id,
+            worktree: &worktree,
+            started: &started,
+            vault: &vault,
+            marker: &marker,
+            watch: &|| {
+                watches.set(watches.get() + 1);
+                None
+            },
+        };
+        let mut watched_when_run = 0;
+        let _ = fix_round(
+            &gate,
+            &mut |_room, _config, _role, _session, _prompt| {
+                watched_when_run = watches.get();
+                bail!("stop here");
+            },
+            "sess-fix-2",
+            None,
+            "fix it",
+        );
+        assert_eq!(
+            watched_when_run, 1,
+            "the watch starts before the round runs"
+        );
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn fix_round_marks_session_interrupted_when_cancelled_mid_round() -> Result<()> {
@@ -3539,6 +3607,7 @@ mod tests {
             started: &started,
             vault: &vault,
             marker: &marker,
+            watch: &|| None,
         };
         let log_file = fs::File::create(temp.path().join("fix.log"))?;
         let outcome = jobs::with_test_output(job_id, log_file, true, || {
