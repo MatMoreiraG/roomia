@@ -109,6 +109,22 @@ fn setup(
     } else {
         view::runtime(room, &instances, Mode::Refresh)
     };
+    let now = Utc::now();
+    let mut providers = std::collections::BTreeMap::new();
+    for account in &accounts {
+        let Some(instance) = instances.iter().find(|instance| {
+            instance.adapter().name() == "opencode"
+                && account.agents.first().map(String::as_str) == Some(instance.name())
+        }) else {
+            continue;
+        };
+        let mut config = roomia_core::adapter::Config::default();
+        instance.configure(&mut config);
+        let found = quota::opencode_providers(&config, room.path(), now);
+        if !found.is_empty() {
+            providers.insert(account.quota.agent.clone(), found);
+        }
+    }
     let history = home
         .as_deref()
         .zip(leader_key.as_ref())
@@ -145,6 +161,7 @@ fn setup(
         local_status,
         worker_status,
         leader_readings,
+        providers,
         ..Setup::default()
     };
     Ok((setup, watched))

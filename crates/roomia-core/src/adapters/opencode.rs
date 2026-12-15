@@ -108,7 +108,11 @@ pub(super) fn call(
                 if let Some(until) = blocked
                     && !config.model_row.is_some_and(|row| row.all_unavailable)
                 {
-                    return Err(FreeLimit::new(provider, until, true).into());
+                    let mut limit = FreeLimit::new(provider, until, true);
+                    if limit.provider.is_none() {
+                        limit.notes.extend(provider_note(config, room.path(), now));
+                    }
+                    return Err(limit.into());
                 }
             }
             let began = Instant::now();
@@ -938,6 +942,39 @@ pub(crate) fn fresh_quota() -> Quota {
         limits: Default::default(),
         plan: Some("free".into()),
         error: Some("No learned OpenCode free allowance".into()),
+    }
+}
+
+/// What a refusal on the Free window says about the providers: which are limited, which are not.
+fn provider_note(config: &Config, room: &std::path::Path, now: DateTime<Utc>) -> Option<String> {
+    let providers = crate::quota::opencode_providers(config, room, now);
+    let (limited, open): (Vec<_>, Vec<_>) = providers
+        .iter()
+        .partition(|provider| !provider.availability(now).0);
+    let names = |list: &[&crate::quota::ProviderStatus]| {
+        list.iter()
+            .map(|provider| provider.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (limited.is_empty(), open.is_empty()) {
+        (true, true) => None,
+        (false, _) => Some(format!(
+            "Providers limited: {}. {}",
+            names(&limited),
+            if open.is_empty() {
+                "No provider is available.".to_owned()
+            } else {
+                format!(
+                    "Available: {}; name one of their models to use it.",
+                    names(&open)
+                )
+            }
+        )),
+        (true, false) => Some(format!(
+            "Providers available: {}; name one of their models to use it.",
+            names(&open)
+        )),
     }
 }
 
