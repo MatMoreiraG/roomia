@@ -80,6 +80,22 @@ impl Agy {
     }
 }
 
+/// The role alone decides the permission flag and the deny rules, so configured args may set neither.
+fn check_args(args: &[String]) -> Result<()> {
+    for arg in args {
+        let flag = arg
+            .trim_start_matches('-')
+            .split('=')
+            .next()
+            .unwrap_or_default();
+        ensure!(
+            !arg.starts_with('-') || !matches!(flag, "dangerously-skip-permissions" | "settings"),
+            "agy args cannot set {arg}: roomia sets permissions from the role"
+        );
+    }
+    Ok(())
+}
+
 /// A role above intern runs agy with `--dangerously-skip-permissions`, which makes its deny
 /// rules unreliable. So it only runs inside the sandbox, and never as junior (no shell is
 /// promised there, and only the deny list would enforce it).
@@ -126,6 +142,7 @@ impl Adapter for Agy {
                     home = SandboxHome::HideSecrets;
                 }
                 check_tool_role(role.role, sandbox, home)?;
+                check_args(&config.args)?;
                 let cmd = Self(config.clone()).headless_cmd(
                     room,
                     session.resume.as_deref(),
@@ -435,6 +452,20 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("junior has no shell"));
+    }
+
+    #[test]
+    fn configured_args_cannot_set_permissions() {
+        let check = |arg: &str| check_args(&[arg.to_string()]);
+        for bad in [
+            "--dangerously-skip-permissions",
+            "-settings={}",
+            "--settings",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+        assert!(check("--sandbox").is_ok());
+        assert!(check("settings").is_ok());
     }
 
     #[test]
