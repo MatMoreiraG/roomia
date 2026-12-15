@@ -1297,7 +1297,7 @@ fn run_call(
     let task = prompt;
     let run_room = isolated_room.as_ref().unwrap_or(room);
     let project = room.workspace();
-    let vault = Vault::at(room.path(), &project);
+    let vault = Vault::at(room.path(), &project).fenced(room.fence());
     let report = (!resolving)
         .then(|| report_form(&config, &policy, &vault))
         .flatten();
