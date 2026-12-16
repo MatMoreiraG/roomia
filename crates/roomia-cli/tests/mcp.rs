@@ -7930,8 +7930,10 @@ printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
     assert!(!home.join("agy-probes").exists());
     for _ in 0..2 {
         let output = cli(&room, home).args(["quota", "agy"]).output()?;
-        assert!(output.status.success());
-        assert!(String::from_utf8(output.stdout)?.contains("6% (read "));
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("6% (read "), "{stdout}{stderr}");
     }
     assert!(route()?.status.success());
     assert_eq!(fs::read_to_string(home.join("agy-probes"))?, "probe\n");
@@ -10162,7 +10164,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
     for (line, agent) in started.iter().zip(agents) {
         let status = jobs.status(Some(&format!("id {}", line["job"].as_str().unwrap())))?;
-        assert_eq!(status["status"], "running");
+        assert_eq!(status["status"], "running", "{status:#}");
         assert_eq!(status["agent"], agent);
     }
     for agent in agents {
@@ -10840,10 +10842,7 @@ fn devin_is_routed_only_while_logged_in() -> Result<()> {
 fn vault_tools_are_listed_and_round_trip() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
-    write_fixture_script(
-        &dir.path().join("git"),
-        "#!/bin/sh\nexec /usr/bin/git \"$@\"\n",
-    )?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     assert!(
         cli(&room, dir.path())
             .args(["vault", "init"])
