@@ -189,17 +189,29 @@ pub fn prompt_tokens(prompt: &str) -> u64 {
 
 /// The refusal of a role without a shell for an agent whose CLI cannot turn its shell off; the
 /// reason is the `agent_limits` one.
-pub(crate) fn shell_refusal(adapter: &str, role_name: &str, review_hint: bool) -> String {
+pub(crate) fn shell_refusal(adapter: &str, role_name: &str) -> String {
     let reason = crate::agent_limits::role_lock(adapter, crate::roles::Role::Viewer)
         .map_or("", |limit| limit.reason);
-    let hint = if review_hint {
-        ". For review work, call it as senior with read_only: true"
-    } else {
-        ""
-    };
     format!(
-        "{adapter}: the {role_name} role has no shell. {reason} Only the senior role can run it{hint}"
+        "{adapter}: the {role_name} role has no shell. {reason} For reviews, call it as senior with read_only: true if shell access is allowed. Otherwise choose a different agent."
     )
+}
+
+/// Role locks still apply when routing raises the ceiling or the call has approval.
+pub fn role_refusal(adapter: &str, role: Role) -> Option<String> {
+    let limit = crate::agent_limits::role_lock(adapter, role)?;
+    let retry = match adapter {
+        "cursor" | "devin" => return Some(shell_refusal(adapter, role.name())),
+        "agy" => {
+            "Use role: intern with all input inline, or role: senior inside the required sandbox for tools."
+        }
+        "local" => "Use role: intern and omit continue. Read agent_manual for local.",
+        _ => "Check agent_manual for a supported role.",
+    };
+    Some(format!(
+        "{adapter} cannot run as {role}. {} {retry}",
+        limit.reason
+    ))
 }
 
 impl Contract {
@@ -208,7 +220,11 @@ impl Contract {
     pub fn refusals(&self, role_name: &str, role: &Capabilities, prompt: &str) -> Vec<String> {
         let mut refusals = Vec::new();
         if !self.shell_off && !role.unrestricted_shell() {
-            refusals.push(shell_refusal(self.adapter, role_name, true));
+            refusals.push(shell_refusal(self.adapter, role_name));
+        } else if let Ok(name) = role_name.parse()
+            && let Some(reason) = role_refusal(self.adapter, name)
+        {
+            refusals.push(reason);
         }
         if let Some(overhead) = self.fixed_overhead_tokens {
             let predicted = overhead + prompt_tokens(prompt);
@@ -244,12 +260,12 @@ mod tests {
         let cases = [
             (Agent::Codex, true, true, true),
             (Agent::Claude, true, true, true),
-            (Agent::Agy, true, true, true),
+            (Agent::Agy, true, false, true),
             (Agent::Opencode, true, true, true),
             (Agent::Copilot, true, true, true),
             (Agent::Cursor, false, false, true),
             (Agent::Devin, false, false, true),
-            (Agent::Local, true, true, true),
+            (Agent::Local, true, false, false),
         ];
         assert_eq!(cases.len(), Agent::ALL.len(), "a new adapter needs a row");
         for (agent, intern, junior, senior) in cases {
@@ -264,9 +280,11 @@ mod tests {
                     agent.name(),
                     role.name()
                 );
-                if !expected {
+                if !expected && !contract.shell_off {
                     assert!(refusals[0].contains("cannot turn its shell off"));
                     assert!(role < contract.min_role);
+                } else if !expected {
+                    assert!(refusals[0].contains("role: intern"));
                 }
             }
             assert!(contract.min_role <= contract.max_role, "{}", agent.name());

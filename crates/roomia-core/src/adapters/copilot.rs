@@ -12,7 +12,7 @@ use crate::{
         self, Adapter, Config, Effort, Turn, Usage, command, json_lines, spawn_checked, turn,
     },
     quota::{
-        LimitReached, Quota,
+        Quota,
         copilot::{self as ledger, CopilotSettings},
     },
     room::Room,
@@ -20,6 +20,23 @@ use crate::{
 };
 
 const ERROR_PREFIX: &str = "Copilot reported an error";
+
+// A provider refusal can arrive after edits. LimitReached is reserved for
+// Roomia's own pre-call checks, which are always safe to retry.
+#[derive(Debug)]
+pub(crate) struct QuotaRefused(pub(crate) String);
+
+impl std::fmt::Display for QuotaRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "copilot: AI credits are spent ({}). Check quota for the monthly reset or choose another agent.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for QuotaRefused {}
 
 #[derive(Default)]
 pub struct Copilot(pub Config);
@@ -73,18 +90,38 @@ impl Adapter for Copilot {
                     || Ok(()),
                 )?;
                 let mut parsed = parse(&output.stdout);
-                if let Ok(reply) = &mut parsed {
-                    let id = if reply.session_id.is_empty() {
-                        session.observed.clone().unwrap_or_default()
+                if let Some(id) = parsed
+                    .as_ref()
+                    .ok()
+                    .map(|reply| reply.session_id.as_str())
+                    .or(session.observed.as_deref())
+                {
+                    let offset = if session.resume.as_deref() == Some(id) {
+                        from
                     } else {
-                        reply.session_id.clone()
+                        0
                     };
-                    reply.usage = session_usage(&config.home, &id, from);
+                    let usage = session_usage(&config.home, id, offset);
+                    if let Ok(reply) = &mut parsed {
+                        reply.usage = usage;
+                    }
+                    if usage != Usage::default() {
+                        session.measured = Some(adapter::MeasuredUsage {
+                            usage,
+                            metrics: Default::default(),
+                            totals: None,
+                        });
+                    }
                 }
                 // The result event only says "CLI exited with code N"; the reason is on stderr.
                 let stderr_line = stderr_error(&output.stderr);
-                if let (Err(error), Some(line)) = (&parsed, &stderr_line)
-                    && error.to_string().contains("CLI exited with code")
+                if let Some(line) = &stderr_line
+                    && (!output.status.success() || parsed.is_err())
+                    && !parsed.as_ref().is_err_and(|error| {
+                        let message = error.to_string();
+                        message.starts_with(ERROR_PREFIX)
+                            && !message.contains("CLI exited with code")
+                    })
                 {
                     parsed = Err(anyhow!("{ERROR_PREFIX}: {line}"));
                 }
@@ -105,16 +142,9 @@ impl Adapter for Copilot {
                     let reason = stderr_line
                         .or_else(|| parsed.as_ref().err().map(ToString::to_string))
                         .unwrap_or_else(|| "limit error".into());
-                    return Err(LimitReached(format!(
-                        "copilot: AI credits are spent ({reason}). Auto routing skips copilot until the monthly reset."
-                    ))
-                    .into());
+                    return Err(QuotaRefused(reason).into());
                 }
-                if let Err(error) = &parsed
-                    && !error.to_string().starts_with(ERROR_PREFIX)
-                {
-                    output.ensure_success("copilot")?;
-                }
+                output.check_exit("copilot", &parsed, ERROR_PREFIX)?;
                 parsed
             },
         )
@@ -517,6 +547,16 @@ mod tests {
         );
         assert_eq!(stderr_error(b"just logs\n"), None);
         assert_eq!(stderr_error(b"Error:   \n"), None);
+    }
+
+    #[test]
+    fn monthly_credits_are_a_provider_refusal_even_under_context() {
+        let error =
+            anyhow::Error::new(QuotaRefused("monthly allowance".into())).context("work retained");
+        assert!(adapter::provider_refusal(&error).is_some());
+        assert!(!error.is::<crate::quota::LimitReached>());
+        assert!(crate::jobs::is_limit(&error));
+        assert!(format!("{error:#}").contains("monthly reset"));
     }
 
     #[test]

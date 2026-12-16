@@ -67,7 +67,7 @@
         {
           "adapter": "cursor",
           "agent": "cursor",
-          "allowed_roles": ["intern", "junior", "senior"],
+          "allowed_roles": ["senior"],
           "approval_roles": [],
           "can": ["edit"],
           "default_role": "senior",
@@ -77,7 +77,7 @@
         {
           "adapter": "devin",
           "agent": "devin",
-          "allowed_roles": ["intern", "junior", "senior"],
+          "allowed_roles": ["senior"],
           "approval_roles": [],
           "can": ["edit"],
           "default_role": "senior",
@@ -314,7 +314,7 @@
         {
           "adapter": "cursor",
           "agent": "cursor",
-          "allowed_roles": ["intern", "junior", "senior"],
+          "allowed_roles": ["senior"],
           "approval_roles": [],
           "can": ["edit"],
           "default_role": "senior",
@@ -324,7 +324,7 @@
         {
           "adapter": "devin",
           "agent": "devin",
-          "allowed_roles": ["intern", "junior", "senior"],
+          "allowed_roles": ["senior"],
           "approval_roles": [],
           "can": ["edit"],
           "default_role": "senior",

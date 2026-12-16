@@ -3761,7 +3761,10 @@ if [ "$3" = read-only ]; then
     test "$cwd/.roomia" = "$ROOMIA_JOB_ROOM"
     test "$GIT_OPTIONAL_LOCKS" = 0
     test "$GIT_CONFIG_GLOBAL" = /dev/null
-    case "$*" in *features.shell_tool=true*) ;; *) exit 8 ;; esac
+    case "$ROOMIA_ROLE:$*" in
+        senior:*features.shell_tool=true*|junior:*features.shell_tool=false*|intern:*features.shell_tool=false*) ;;
+        *) exit 8 ;;
+    esac
 fi
 if [ -f .git ]; then
     test ! -e .roomia
@@ -10552,14 +10555,15 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     ])?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(cursor_calls(root.path())?[2].contains("--model\nnope\n"));
-    // No effort setting.
+    // A separate effort has no effect on the chosen model.
     let effort = call(&["cursor", "Write", "--effort", "high"])?;
-    assert!(!effort.status.success());
+    assert!(effort.status.success(), "{}", stderr(&effort));
     assert!(
-        stderr(&effort).contains("none; omit effort"),
+        stderr(&effort).contains("ignored effort high"),
         "{}",
         stderr(&effort)
     );
+    assert!(!cursor_calls(root.path())?[3].contains("--effort"));
 
     // An error result fails the call with the CLI's message.
     let failed = call(&["cursor", "fail-please"])?;
@@ -10808,14 +10812,15 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     ])?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(devin_calls(root.path())?[2].contains("--model\nnope\n"));
-    // No effort setting.
+    // A separate effort has no effect on the chosen model.
     let effort = call(&["devin", "Write", "--effort", "high"])?;
-    assert!(!effort.status.success());
+    assert!(effort.status.success(), "{}", stderr(&effort));
     assert!(
-        stderr(&effort).contains("none; omit effort"),
+        stderr(&effort).contains("ignored effort high"),
         "{}",
         stderr(&effort)
     );
+    assert!(!devin_calls(root.path())?[3].contains("--effort"));
 
     // A quota refusal fails the call as a limit, not a generic CLI failure.
     let failed = call(&["devin", "fail-please"])?;

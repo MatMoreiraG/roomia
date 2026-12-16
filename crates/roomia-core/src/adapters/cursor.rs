@@ -96,19 +96,11 @@ fn finish_call(
     parsed: Result<Turn>,
     record_limit: impl FnOnce() -> Result<()>,
 ) -> Result<Turn> {
-    if parsed.is_err() {
-        // A usage-limit refusal is not a generic CLI failure: the router skips the agent.
-        if quota_refusal(&output.stdout, &output.stderr) {
-            let _ = record_limit();
-            return Err(QuotaRefused.into());
-        }
-        // The result's own message is the most precise; otherwise use the CLI's stderr.
-        if let Err(error) = &parsed
-            && !error.to_string().starts_with(ERROR_PREFIX)
-        {
-            output.ensure_success("cursor")?;
-        }
+    if parsed.is_err() && quota_refusal(&output.stdout, &output.stderr) {
+        let _ = record_limit();
+        return Err(QuotaRefused.into());
     }
+    output.check_exit("cursor", &parsed, ERROR_PREFIX)?;
     parsed
 }
 
@@ -143,7 +135,7 @@ fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
         "{}",
-        crate::contract::shell_refusal("cursor", &role.name, false)
+        crate::contract::shell_refusal("cursor", &role.name)
     );
     Ok(())
 }
@@ -462,6 +454,7 @@ mod tests {
                 error.contains(&format!("{name} role has no shell")),
                 "{error}"
             );
+            assert!(error.contains("senior with read_only: true"));
         }
         Ok(())
     }
@@ -636,7 +629,12 @@ mod tests {
         let now = Utc::now();
         let record = || -> Result<()> { panic!("only a usage limit is recorded") };
         let result = r#"{"type":"result","subtype":"error","is_error":true,"result":"Model not available: nope"}"#;
-        for output in [failed(result, ""), failed("", "Error: not logged in")] {
+        let partial = r#"{"type":"result","session_id":"s","result":"partial"}"#;
+        for output in [
+            failed(result, ""),
+            failed("", "Error: not logged in"),
+            failed(partial, "fatal error"),
+        ] {
             let error = finish_call(&output, parse(&output.stdout), record).unwrap_err();
             assert!(!error.is::<QuotaRefused>(), "{error:#}");
         }

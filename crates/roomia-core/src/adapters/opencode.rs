@@ -196,10 +196,7 @@ pub(super) fn call(
             let output = output?;
             let parsed = parse(&output.stdout);
             // An error event is the most precise message; otherwise fall back to the CLI's stderr.
-            if let Err(error) = &parsed
-                && !error.to_string().starts_with(ERROR_PREFIX)
-                && let Err(error) = output.ensure_success("opencode")
-            {
+            if let Err(error) = output.check_exit(agent, &parsed, ERROR_PREFIX) {
                 let text = format!("{error:#}");
                 if provider.is_some() && ProviderStatus::limit_error(&text) {
                     no_balance = out_of_balance(&text);
@@ -1561,12 +1558,12 @@ custom/unknown
     }
 
     #[test]
-    fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {
+    fn explicit_effort_never_overwrites_the_selected_variant() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let config = Config {
             args: vec!["--agent".into(), "fixture".into()],
-            model: Some("provider/model".into()),
+            model: Some("provider/model#low".into()),
             effort: Some(crate::adapter::Effort::Xhigh),
             ..Config::default()
         };
@@ -1576,7 +1573,7 @@ custom/unknown
             "--agent",
             "fixture",
             "--model",
-            "provider/model#xhigh",
+            "provider/model#low",
             "--",
             "prompt",
         ];

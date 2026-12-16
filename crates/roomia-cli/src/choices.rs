@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use roomia_core::{
     adapter::{Config, Effort},
-    adapters::{codex, cursor, devin, opencode::DEFAULT_FREE_MODEL},
+    adapters::{codex, cursor, devin},
     models::Catalog,
     route::Settings,
 };
@@ -115,20 +115,8 @@ impl<'a> Choices<'a> {
         );
     }
 
-    fn model_base<'m>(&self, model: &'m str) -> &'m str {
-        if matches!(self.adapter, Agent::Opencode | Agent::Local) {
-            return model.split_once('#').map_or(model, |(base, _)| base);
-        }
-        model
-    }
-
     pub fn efforts(&self, model: Option<&str>, max: Effort) -> Vec<Effort> {
-        let model = model.map(|model| self.model_base(model));
-        // Cursor and Devin (v1) pick a model id only; neither has an effort setting.
-        if matches!(self.adapter, Agent::Cursor | Agent::Devin)
-            || (self.adapter == Agent::Copilot && matches!(model, None | Some("auto")))
-            || (self.adapter == Agent::Opencode && matches!(model, None | Some(DEFAULT_FREE_MODEL)))
-        {
+        if !Config::takes_effort(self.adapter.name(), model) {
             return Vec::new();
         }
         let levels = model.and_then(|slug| {
@@ -190,6 +178,24 @@ impl<'a> Choices<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_omits_efforts_the_call_would_drop() {
+        for (adapter, model) in [
+            (Agent::Opencode, "vendor/model#low"),
+            (Agent::Agy, "gemini-4-carbon-medium"),
+            (Agent::Copilot, "auto"),
+            (Agent::Local, "local/local"),
+        ] {
+            let choices = Choices {
+                adapter,
+                configured: None,
+                catalog: None,
+                reported: Catalog::default(),
+            };
+            assert!(choices.efforts(Some(model), Effort::Max).is_empty());
+        }
+    }
 
     #[test]
     fn efforts_intersect_the_model_catalog_and_role_ceiling() {
