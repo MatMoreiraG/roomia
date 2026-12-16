@@ -99,6 +99,11 @@ pub(crate) fn parse_debug_models(text: &str) -> Option<crate::models::Catalog> {
 }
 
 impl Codex {
+    /// Whether the headless command explicitly disables the Codex shell tool.
+    pub fn shell_enforced_off(capabilities: &crate::roles::Capabilities) -> bool {
+        !capabilities.unrestricted_shell()
+    }
+
     pub(crate) fn private_review(role: &crate::roles::Resolved) -> bool {
         cfg!(target_os = "linux")
             && role.senior_enabled
@@ -171,7 +176,7 @@ impl Codex {
         }
         if let Some(role) = role {
             // Private scratch changes the mounts, never the role's tools.
-            if !role.capabilities.unrestricted_shell() {
+            if Self::shell_enforced_off(&role.capabilities) {
                 cmd.args(["-c", "features.shell_tool=false"]);
             } else if Self::private_review(role) {
                 cmd.args(["-c", "features.shell_tool=true"]);

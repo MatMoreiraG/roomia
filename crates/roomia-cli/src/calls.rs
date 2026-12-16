@@ -227,6 +227,8 @@ pub struct Options {
 /// every approval the real call would wait for.
 #[derive(Default)]
 struct DryRun {
+    role: Option<Role>,
+    role_refusal: Option<String>,
     refusals: Vec<String>,
     asks: Vec<String>,
 }
@@ -236,6 +238,18 @@ impl DryRun {
         let text = format!("{error:#}");
         if !self.refusals.contains(&text) {
             self.refusals.push(text);
+        }
+    }
+
+    // Only the primary preview collects failures. Dispatch and fallbacks still
+    // stop at the first failure, without turning an invalid attempt into a grant.
+    fn check<T>(preview: Option<&mut Self>, result: Result<T>) -> Result<Option<T>> {
+        match (preview, result) {
+            (Some(dry), Err(error)) => {
+                dry.refuse(&error);
+                Ok(None)
+            }
+            (_, result) => result.map(Some),
         }
     }
 
@@ -249,6 +263,7 @@ impl DryRun {
     ) -> Value {
         json!({
             "dry_run": true,
+            "role_check": self.role_refusal.as_deref().unwrap_or("accepted"),
             "agent": attempts.first().map(Attempt::instance_name),
             "would_start": self.refusals.is_empty() && !attempts.is_empty(),
             "refusals": self.refusals,
@@ -638,7 +653,18 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let names = roomia_core::names::Names::load();
     let name = instances::id(&settings, &names, name);
     let cx = CallContext::load(room, settings, name, task, &options)?;
-    let agents = choose_agents(&cx, name, &mut options)?;
+    let mut dry = options.dry_run.then(DryRun::default);
+    // An invalid continuation still leaves a named target whose policy we can preview.
+    let agents = match choose_agents(&cx, name, &mut options) {
+        Err(error) if name != "auto" && matches!(options.continuation, Some(Continue::Job(_))) => {
+            let Some(dry) = dry.as_mut() else {
+                return Err(error);
+            };
+            dry.refuse(&error);
+            vec![Instance::resolve(room, &cx.settings, name)?]
+        }
+        result => result?,
+    };
     check_card_reads(&cx, &agents, &options)?;
     let budgets = Budgets::load(Some(room.path()));
     // A dry run reads only cached quota: a refresh may run a provider CLI.
@@ -647,7 +673,6 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     } else {
         roomia_core::view::Mode::Refresh
     };
-    let mut dry = options.dry_run.then(DryRun::default);
     resolve_from_saved(&cx, &mut options, &mut dry)?;
     let planned = plan_attempts(&cx, &agents, &options, &budgets, quota_mode, &mut dry)?;
     let (preflight, primary_worktree) = run_preflight(&cx, &agents, &planned, &options, &mut dry)?;
@@ -658,8 +683,14 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         total,
         primary_quota: _,
     } = planned;
+    if let Some(dry) = &mut dry
+        && (options.mcp || (cx.detached && options.interactive))
+        && let Err(error) = cx.jobs.check_unread_lock(Some(cx.policy.leader.max_unread))
+    {
+        dry.refuse(&error);
+    }
     if let Some(dry) = dry.take_if(|_| attempts.is_empty()) {
-        return Ok(dry.result(&attempts, preflight, None, false, Vec::new()));
+        return Ok(dry.result(&attempts, preflight, None, false, quota_warnings));
     }
     let first = attempts.first().context("no agent to call")?;
     // Jobs record the instance (`claude2`), not the adapter.
@@ -678,13 +709,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         total,
         quota_warnings,
     );
-    if let Some(mut dry) = dry {
-        // The unread lock the submission would meet (see `leader_lock` below).
-        if (options.mcp || (cx.detached && options.interactive))
-            && let Err(error) = cx.jobs.check_unread_lock(Some(cx.policy.leader.max_unread))
-        {
-            dry.refuse(&error);
-        }
+    if let Some(dry) = dry {
         let contract = Instance::resolve(room, &cx.settings, &first_name)
             .ok()
             .map(|instance| {
@@ -1032,7 +1057,7 @@ fn plan_attempts(
             }
             add_quota_warnings(&mut quota_warnings, index, &quota, forecast, now, options);
         }
-        // Only a dry run reaches here without a grant: the primary's role check failed.
+        // Only the primary preview continues to quota after a failed check.
         let Some(grant) = grant else {
             continue;
         };
@@ -1103,27 +1128,44 @@ fn authorize_attempt(
         ..
     } = *cx;
     let mut prepare = || -> Result<_> {
-        refuse_model_above_plan(instance, config.model.as_deref())?;
+        let mut preview = dry.as_mut().filter(|_| index == 0);
+        let adapter = instance.adapter().name();
+        let plan = DryRun::check(
+            preview.as_deref_mut(),
+            refuse_model_above_plan(instance, config.model.as_deref()),
+        )?;
         let choices = Choices::load(instance, settings);
-        let mut model_warning = choices.model_warning(
-            instance.name(),
-            config.model.as_deref(),
-            options.allow_unknown_model,
+        let model = DryRun::check(
+            preview.as_deref_mut(),
+            choices.model_warning(
+                instance.name(),
+                config.model.as_deref(),
+                options.allow_unknown_model,
+            ),
         )?;
-        let grant = settings.authorize_role(
-            roles,
-            instance.name(),
-            instance.adapter().name(),
-            options.role.as_deref(),
-        )?;
-        refuse_locked_role(instance.adapter().name(), &grant)?;
-        config.check_sandbox_settings(
-            instance.adapter().name(),
-            cx.room,
-            settings,
-            roles,
-            grant.role,
-        )?;
+        let mut valid = plan.is_some() && model.is_some();
+        let mut model_warning = model.flatten();
+        let grant = settings
+            .authorize_role(roles, instance.name(), adapter, options.role.as_deref())
+            .inspect_err(|error| {
+                if let Some(dry) = preview.as_deref_mut() {
+                    dry.role_refusal = Some(format!("{error:#}"));
+                }
+            })?;
+        if let Some(dry) = preview.as_deref_mut() {
+            // Contract preflight reports locks even if some other check removes
+            // the attempt. A locked role must never generate an approval request.
+            dry.role = Some(grant.role);
+            dry.role_refusal = roomia_core::contract::role_refusal(adapter, grant.role);
+            valid &= dry.role_refusal.is_none() || grant.above.is_none();
+        } else {
+            refuse_locked_role(adapter, &grant)?;
+        }
+        valid &= DryRun::check(
+            preview.as_deref_mut(),
+            config.check_sandbox_settings(adapter, cx.room, settings, roles, grant.role),
+        )?
+        .is_some();
         // A fallback must already qualify for the requested role. Ask only for the primary.
         ensure!(
             index == 0 || grant.above.is_none(),
@@ -1152,20 +1194,24 @@ fn authorize_attempt(
                     None => note,
                 });
             } else {
-                config.effort = Some(choices.effort(
-                    instance.name(),
-                    config.model.as_deref(),
-                    role,
-                    cap.max_effort,
-                    requested,
-                )?);
+                config.effort = DryRun::check(
+                    preview,
+                    choices.effort(
+                        instance.name(),
+                        config.model.as_deref(),
+                        role,
+                        cap.max_effort,
+                        requested,
+                    ),
+                )?;
+                valid &= config.effort.is_some();
             }
         }
-        config.apply_role(instance.adapter().name(), role, cap)?;
-        Ok((model_warning, grant))
+        config.apply_role(adapter, role, cap)?;
+        Ok((model_warning, valid.then_some(grant)))
     };
     let (model_warning, grant) = match prepare() {
-        Ok((model_warning, grant)) => (model_warning, Some(grant)),
+        Ok(result) => result,
         Err(error) if index == 0 => {
             let note = options
                 .role
@@ -1197,7 +1243,9 @@ fn authorize_attempt(
     if let Some(line) = test_request
         && grant
             .as_ref()
-            .is_some_and(|grant| matches!(grant.role, Role::Operator | Role::Contributor))
+            .map(|grant| grant.role)
+            .or_else(|| dry.as_ref().filter(|_| index == 0).and_then(|dry| dry.role))
+            .is_some_and(|role| matches!(role, Role::Operator | Role::Contributor))
     {
         // A routed fallback must also be allowed to take this prompt in its own role.
         if index != 0 {
@@ -1227,22 +1275,20 @@ fn check_primary_quota(
     now: DateTime<Utc>,
     dry: &mut Option<DryRun>,
 ) -> Result<()> {
-    let strict = cx.strict;
-    let preflight = || -> Result<()> {
-        quota.check_caps(forecast.for_dispatch(config.override_quota_prediction), now)?;
-        quota.check_limited()?;
-        if strict {
-            check_quota(quota)?;
-        }
-        Ok(())
+    let caps = quota.check_caps(forecast.for_dispatch(config.override_quota_prediction), now);
+    let limits = if cx.strict {
+        check_quota(quota)
+    } else {
+        quota.check_limited()
     };
-    let preflight = providers::agy::quota_refusal(preflight(), instance.adapter());
     if let Some(warning) = quota.limits.warning() {
         eprintln!("Warning: {warning}");
     }
-    match (preflight, dry.as_mut()) {
-        (Err(error), Some(dry)) => dry.refuse(&error),
-        (preflight, _) => preflight?,
+    for check in [caps, limits] {
+        DryRun::check(
+            dry.as_mut(),
+            providers::agy::quota_refusal(check, instance.adapter()),
+        )?;
     }
     Ok(())
 }
@@ -1329,15 +1375,18 @@ fn run_preflight(
         primary_worktree && options.dry_run,
     );
     // The adapter's contract binds routed calls too: the adapter would fail the job anyway.
-    if let Some(first) = attempts.first() {
+    let primary = match dry.as_ref() {
+        Some(dry) => dry
+            .role
+            .map(|role| (agents[0].adapter(), Some(role.name()))),
+        None => attempts
+            .first()
+            .map(|first| (first.agent, first.config.role.as_deref())),
+    };
+    if let Some((agent, role)) = primary {
         preflight.insert(
             0,
-            crate::preflight::contract_check(
-                first.agent,
-                first.config.role.as_deref(),
-                roles,
-                task,
-            ),
+            crate::preflight::contract_check(agent, role, roles, task),
         );
     }
     // A local call the machine cannot run now (battery, lid, heat) is refused before a job record
@@ -1438,14 +1487,19 @@ fn collect_notices(
         .chain(
             (background || dry_run)
                 .then(|| {
-                    attempts.iter().enumerate().filter_map(|(index, attempt)| {
-                        attempt.model_warning.as_ref().map(|warning| {
-                            if index == 0 {
-                                warning.clone()
-                            } else {
-                                format!("If used as a fallback, {warning}")
-                            }
-                        })
+                    attempts.iter().enumerate().flat_map(|(index, attempt)| {
+                        attempt
+                            .model_warning
+                            .as_deref()
+                            .into_iter()
+                            .flat_map(str::lines)
+                            .map(move |warning| {
+                                if index == 0 {
+                                    warning.to_owned()
+                                } else {
+                                    format!("If used as a fallback, {warning}")
+                                }
+                            })
                     })
                 })
                 .into_iter()

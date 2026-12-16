@@ -205,7 +205,7 @@ pub fn contract(
     let max_effort = capabilities
         .as_ref()
         .map_or(Effort::Max, |caps| caps.max_effort);
-    json!({
+    let mut contract = json!({
         "agent": instance.name(),
         "adapter": instance.adapter().name(),
         "role": role,
@@ -228,5 +228,12 @@ pub fn contract(
         "idle_timeout_secs": config.timeout.as_secs(),
         "hard_timeout_secs": config.hard_timeout.as_secs(),
         "adapter_contract": roomia_core::contract::of(instance.adapter()),
-    })
+    });
+    if instance.adapter() == Agent::Codex
+        && let Some(caps) = capabilities
+    {
+        contract["shell_enforced_off"] =
+            roomia_core::adapters::Codex::shell_enforced_off(caps).into();
+    }
+    contract
 }

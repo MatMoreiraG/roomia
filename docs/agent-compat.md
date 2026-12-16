@@ -27,7 +27,7 @@ I, J and S mean intern, junior and senior. Parentheses give the default ceiling 
 
 ### Codex review shell and #181
 
-The role wins. `crates/roomia-core/src/adapters/codex.rs:174-177` sets `features.shell_tool=false` for intern and junior before considering private review. This supersedes the part of #181 that gave those roles a shell. Senior keeps the bounded shell. The isolation work still applies to all three roles when Linux, senior enabled, read-only scope and no write actions select private review (`adapters/codex.rs:102-107`). `platform/linux.rs:482-502` builds and probes the wrapper with the private mounts from `platform/linux.rs:678`. Its launcher runs independently of the agent's shell tool. See the tests at `adapters/codex.rs:1104` and `platform/linux.rs:1638`, relative to `crates/roomia-core/src/`.
+The role wins. `crates/roomia-core/src/adapters/codex.rs:179-182` sets `features.shell_tool=false` for intern and junior before considering private review. This supersedes the part of #181 that gave those roles a shell. Senior keeps the bounded shell. The isolation work still applies to all three roles when Linux, senior enabled, read-only scope and no write actions select private review (`adapters/codex.rs:107-112`). `platform/linux.rs:482-502` builds and probes the wrapper with the private mounts from `platform/linux.rs:678`. Its launcher runs independently of the agent's shell tool. See the tests at `adapters/codex.rs:1109` and `platform/linux.rs:1638`, relative to `crates/roomia-core/src/`.
 
 ## 3. What stays different
 
@@ -69,106 +69,103 @@ Line numbers refer to `crates/roomia-core/agents/` before edits.
 - `leader.md` replace 21 with “- Explain a change from account defaults in `model_reason`. Keep the task reason separate.”
 - `leader.md` add after 23 “- Check `agent_manual` for allowed roles. Read-only keeps the role's shell permissions. Never raise the role just to bypass a refusal.”
 
-## Leader test list
+## 4. Reading a dry run
 
-Each middle field is a complete `call_agent` argument object. Omit keys that are absent. In fixture settings, put each TOML table header on a line of its own. Use a trusted Linux test room with senior enabled, default ceilings, required sandbox, hidden secrets, no account overrides and the named models available. Keep the normal cards and approval rules. Read `agent_manual` before a live call. Use a test account alias in place of the agent name if needed.
+`roomia call --dry-run` and `call_agent` with `dry_run: true` return `role_check` for the primary agent. It reads `accepted` when the room enables the role and the adapter supports it. Otherwise it gives the refusal text. An accepted role can still require approval above the account ceiling. Check `asks` and `refusals` separately. A weekly cap or stale reading leaves the role verdict visible.
 
-For previews check `attempts[0]`, `contract`, `asks`, `warnings` and `refusals`. Acceptance means the role check passes. An unrelated installation, catalog, unread-job, local power or quota refusal can still prevent dispatch. Each preview should leave jobs, approval cards and `costs.log` unchanged. For accepted read-only calls expect `contract.edits = "read_only"`. Expect `contract.shell = false` below senior and `true` for senior. A dropped explicit level gives null effort and the warning `AGENT: ignored effort LEVEL. This model has no separate effort setting.`
+`contract.shell` reports the role permission. Codex alone adds `contract.shell_enforced_off`. The preview and command builder share `Codex::shell_enforced_off` at `crates/roomia-core/src/adapters/codex.rs:103-105`. True means the adapter passes `features.shell_tool=false`, including in private reviews. False means the adapter does not force the tool off. A preview cannot confirm which tools a running CLI exposes.
+
+For OpenCode with explicit low effort, the complete warning occupies one entry in `warnings`, even when the model also has a catalog warning.
+
+```text
+opencode: ignored effort low. This model has no separate effort setting.
+```
+
+## 5. Merge gate coverage
+
+Rows use their original order within each section. Tests are in `crates/roomia-cli/tests/mcp.rs` unless a core adapter file is named. The Linux fixtures use temporary homes and fake executables. Failure cases run as jobs so tests can inspect their status, saved work and costs.
 
 ### Roles and separate effort
 
-- codex | `{"agent":"codex","role":"intern","model":"gpt-6-astra","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept low on a catalog that lists it. No shell even in private review.
-- codex | `{"agent":"codex","role":"junior","model":"gpt-6-astra","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept with no shell and continuation available.
-- codex | `{"agent":"codex","role":"senior","model":"gpt-6-astra","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept with shell and read-only mounts.
-- claude | `{"agent":"claude","role":"intern","model":"haiku","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept low. Bash and Monitor denied.
-- claude | `{"agent":"claude","role":"junior","model":"haiku","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept with edit tools denied for this review.
-- claude | `{"agent":"claude","role":"senior","model":"haiku","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept with Bash available and edit tools denied.
-- agy | `{"agent":"agy","role":"intern","model":"gemini-4-hydrogen-low","effort":"medium","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept inline input. Keep `-low` and warn `ignored effort medium`.
-- agy | `{"agent":"agy","role":"junior","model":"gemini-4-hydrogen-low","effort":"medium","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Refuse with `agy cannot run as junior` and no approval.
-- agy | `{"agent":"agy","role":"senior","model":"gemini-4-hydrogen-low","effort":"medium","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Ask above intern. Accept only with required sandbox and hidden or private home. Keep `-low` and warn.
-- opencode | `{"agent":"opencode","role":"intern","model":"opencode/deepseek-v4.1-flash-free","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept. Drop low with the warning. No automatic variant.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept. Drop low with the warning. Allow session continuation.
-- opencode | `{"agent":"opencode","role":"senior","model":"opencode/deepseek-v4.1-flash-free","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Ask above junior. Drop low with the warning.
-- copilot | `{"agent":"copilot","role":"intern","model":"auto","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept Free auto. Drop low with the warning.
-- copilot | `{"agent":"copilot","role":"junior","model":"auto","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept. Drop low with the warning. Deny shell and writes.
-- copilot | `{"agent":"copilot","role":"senior","model":"auto","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Ask above junior. Drop low with the warning. Deny writes.
-- cursor | `{"agent":"cursor","role":"intern","model":"composer-2.5","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Refuse with `cursor: the intern role has no shell.`
-- cursor | `{"agent":"cursor","role":"junior","model":"composer-2.5","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Refuse with `cursor: the junior role has no shell.`
-- cursor | `{"agent":"cursor","role":"senior","model":"composer-2.5","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept. Drop low with the warning. Read-only uses ask mode.
-- devin | `{"agent":"devin","role":"intern","model":"swe-2-flash","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Refuse with `devin: the intern role has no shell.`
-- devin | `{"agent":"devin","role":"junior","model":"swe-2-flash","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Refuse with `devin: the junior role has no shell.`
-- devin | `{"agent":"devin","role":"senior","model":"swe-2-flash","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept. Drop low with the warning. Read-only uses normal mode.
-- local | `{"agent":"local","role":"intern","model":"local/local","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept on a ready machine. Drop low with the warning. No provider quota.
-- local | `{"agent":"local","role":"junior","model":"local/local","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Refuse with `local cannot run as junior.` No approval.
-- local | `{"agent":"local","role":"senior","model":"local/local","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Refuse with `local cannot run as senior.` No approval.
+`compatibility::preview_roles_and_effort` covers all 24 rows. Each range is intern, junior, senior in order. All calls request read-only access. The fixture uses the default ceilings. `compatibility::preview_role_with_quota` also checks Claude at 96% with a 90% weekly cap, a stale reading, and a disabled role alongside model, installation and quota refusals.
+
+| Rows | Agent | Accepted roles | Refused roles | Separate effort |
+| --- | --- | --- | --- | --- |
+| 1–3 | codex | I J S | — | Keep low, force shell off for I J |
+| 4–6 | claude | I J S | — | Keep low |
+| 7–9 | agy | I S | J | Keep hydrogen-low, warn on medium |
+| 10–12 | opencode | I J S | — | Warn on low, keep the model unchanged |
+| 13–15 | copilot | I J S | — | Warn on low for auto |
+| 16–18 | cursor | S | I J | Warn on low for S |
+| 19–21 | devin | S | I J | Warn on low for S |
+| 22–24 | local | I | J S | Warn on low for I |
 
 ### Defaults, limits and isolation
 
-Use the stated plan labels in isolated fixtures. The defaults for Codex, Claude and agy are Plus, Pro and AI Pro. A Free-only check on those defaults cannot reproduce a Free refusal. For a refusal match the quoted part of the diagnostic.
-
-- codex | `{"agent":"codex","role":"intern","model":"gpt-6-astra","effort":"high","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Refuse `unsupported effort` above medium, even with a model reason.
-- codex | `{"agent":"codex","role":"junior","read_only":false,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1}` | With no model or effort defaults, both fields stay null. The CLI chooses.
-- codex | `{"agent":"codex","role":"junior","model":"gpt-6-astra","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1}` | With a different account default, refuse and request `model_reason`.
-- codex | `{"agent":"codex","role":"senior","model":"gpt-6-ultrafast","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | On Free refuse `model gpt-6-ultrafast is not available on its Free plan.`
-- claude | `{"agent":"claude","role":"junior","model":"claude-fable-5-2","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | On Free refuse `model claude-fable-5-2 is not available on its Free plan.`
-- claude | `{"agent":"claude","role":"junior","model":"haiku","effort":"low","read_only":false,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","kind":"review"}` | Review kind forces read-only even when the input says false.
-- agy | `{"agent":"agy","role":"intern","model":"gemini-4-neon-low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | On Free refuse `model gemini-4-neon-low is not available on its Free plan.`
-- agy | `{"agent":"agy","role":"senior","model":"gemini-4-hydrogen-low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | With `[sandbox] home = "real"` refuse before approval. Expect `hide-secrets or private`.
-- opencode | `{"agent":"opencode","role":"junior","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"preset":"low"}` | With two enabled defaults and the first provider limited, select row two. Drop preset effort silently.
-- opencode | `{"agent":"opencode","role":"junior","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1}` | With all enabled rows unavailable, show the first eligible row and `no default model has an available provider`.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free#low","effort":"high","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | With this exact variant listed, Free accepts the base. Keep `#low` and warn `ignored effort high`.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/kimi-k3.1-pro#low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | On Free refuse `model opencode/kimi-k3.1-pro#low is not available on its Free plan.`
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","effort":"typo","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Refuse `unsupported effort` even though this adapter drops valid levels.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/big-pickle","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","allow_unknown_model":true}` | With the room list restricted to the flash model, refuse `unsupported model` despite the cache override.
-- copilot | `{"agent":"copilot","role":"junior","model":"gpt-5","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | On Free refuse and suggest `Retry with model: auto and omit effort.`
-- copilot | `{"agent":"copilot","role":"junior","model":"gpt-5","effort":"max","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | On a paid label accept max. Preview keeps `max`, the command maps it to `xhigh`.
-- copilot | `{"agent":"copilot","role":"junior","model":"auto","read_only":false,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | With `sandbox = "best-effort"` refuse `--allow-all-tools needs an enforced sandbox`.
-- cursor | `{"agent":"cursor","role":"senior","model":"auto","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | On Free refuse `model auto is not available on its Free plan.`
-- cursor | `{"agent":"cursor","role":"senior","model":"composer-2.5","read_only":false,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | With `sandbox = "off"` refuse `--trust needs an enforced sandbox`.
-- devin | `{"agent":"devin","role":"senior","model":"swe-2-flash-medium","read_only":false,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Accept the second Free model. With required isolation a write would use dangerous mode.
-- devin | `{"agent":"devin","role":"senior","model":"swe-2-flash-high","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | On Free refuse with `Accepted on the Free plan: swe-2-flash, swe-2-flash-medium. Retry with model: swe-2-flash.`
-- local | `{"agent":"local","role":"intern","model":"local/local","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","continue":true}` | Refuse `intern role does not allow session continuation`.
-- local | `{"agent":"local","role":"intern","model":"local/local","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Without a helper, with an unavailable server or power restriction expect `local model unavailable now` and no job.
-- agy | `{"agent":"agy","role":"intern","model":"gemini-4-hydrogen-low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Default idle limit 600 s and elapsed cap 900 s. Check `idle_timeout_secs` and `hard_timeout_secs`.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","timeout":"2s"}` | Idle becomes 2 s. Default elapsed cap stays 3600 s.
-- agy | `{"agent":"agy","role":"junior","model":"gemini-4-hydrogen-low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | Even when routing raises the ceiling to senior, junior remains locked. Expect `agy cannot run as junior`.
-- agy | `{"agent":"agy","role":"intern","model":"gemini-pro-orchestrator","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | On a paid account, drop low with the warning. This model has no separate effort setting.
-- agy | `{"agent":"agy","role":"intern","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | With no account model, preview accepts low as a separate flag. The preview cannot confirm provider support.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | With a configured default effort, keep the model and omit the effort silently.
-- copilot | `{"agent":"copilot","role":"junior","model":"auto","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1}` | With a different default effort on the same model, warn `ignored effort low` and ask for no model override.
-- codex | `{"agent":"codex","role":"junior","model":"gpt-6-astra","effort":"low","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling"}` | With a current account window at the room cap, expect a quota refusal before dispatch. Check window and reset in the cached quota reading.
-- codex | `{"agent":"codex","role":"junior","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1}` | With `[codex] args = ["--enable", "shell_tool"]` refuse `remove --enable shell_tool from routing args` even for a private review.
-- codex | `{"agent":"codex","role":"senior","read_only":false,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1}` | With `[codex] sandbox = "off"` and `args = ["-a", "never"]` refuse `approval policy override needs an enforced sandbox`.
+| Row | Behavior | Test |
+| --- | --- | --- |
+| 1 | Codex intern effort above medium and exhausted quota | `a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal` |
+| 2 | Codex junior leaves model and effort unset | `compatibility::preview_defaults` |
+| 3 | Overriding a Codex account default requires model_reason | `leader_model_override_needs_model_reason_and_approval_from_call_defaults` |
+| 4 | Codex Free refuses ultrafast | `compatibility::preview_plan_limits` |
+| 5 | Claude Free refuses Fable | `compatibility::preview_plan_limits` |
+| 6 | Review kind forces read-only | `compatibility::preview_defaults` |
+| 7 | agy Free refuses neon | `compatibility::preview_plan_limits` |
+| 8 | agy senior refuses a real home before approval | `compatibility::preview_isolation` |
+| 9 | OpenCode skips a limited provider and silently drops preset effort | `opencode_model_rows_skip_a_provider_without_balance` |
+| 10 | All rows unavailable selects the first and warns | `opencode_model_rows_skip_a_provider_without_balance` |
+| 11 | Free variant preserved with an effort warning | `compatibility::preview_plan_limits` |
+| 12 | Paid base refused even with a variant | `compatibility::preview_plan_limits` |
+| 13 | Invalid effort refused on OpenCode | `compatibility::preview_plan_limits` |
+| 14 | Room model list outranks allow_unknown_model | `compatibility::preview_plan_limits` |
+| 15 | Copilot Free suggests auto | `compatibility::preview_plan_limits` |
+| 16 | Paid Copilot previews max and sends xhigh | `compatibility::preview_plan_limits`, `copilot.rs::builds_headless_args_session_model_and_effort` |
+| 17 | Copilot write refuses best-effort isolation | `dry_run_checks_sandbox_settings_before_approval_and_reports_dropped_effort` |
+| 18 | Cursor Free refuses auto | `compatibility::preview_plan_limits` |
+| 19 | Cursor write refuses sandbox off | `dry_run_checks_sandbox_settings_before_approval_and_reports_dropped_effort` |
+| 20 | Devin Free accepts flash-medium and isolated writes use dangerous mode | `a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists`, `devin.rs::a_sandboxed_writing_command_passes_dangerous_and_in_process` |
+| 21 | Devin Free refuses flash-high and lists both alternatives | `a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists` |
+| 22 | Local intern cannot continue | `compatibility::preview_isolation` |
+| 23 | Local unavailable with no helper or a closed power gate | `compatibility::preview_isolation`, `a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job` |
+| 24 | Intern idle and elapsed limits of 600 s and 900 s | `compatibility::preview_defaults` |
+| 25 | Junior idle override of 2 s keeps the 3600 s elapsed cap | `compatibility::preview_defaults` |
+| 26 | agy junior stays locked under a senior ceiling | `compatibility::preview_isolation` |
+| 27 | Paid agy orchestrator drops low and warns | `compatibility::preview_defaults` |
+| 28 | agy without an account model accepts low | `compatibility::preview_defaults` |
+| 29 | OpenCode drops default effort silently | `compatibility::preview_defaults` |
+| 30 | Copilot auto drops explicit effort without asking for a model override | `compatibility::preview_defaults` |
+| 31 | Codex quota cap, cached window and reset | `compatibility::preview_role_with_quota`, `delegates_and_refuses_exhausted_quota` |
+| 32 | Codex routing cannot enable the shell in a junior review | `compatibility::preview_isolation` |
+| 33 | Codex approval override requires isolation | `compatibility::preview_isolation` |
 
 ### Resume and accounting
 
-Use an available free OpenCode row with no paid fallback or replay the two calls with an OpenCode fixture. Run them consecutively on one account in a fresh room. If using a fixture, have it emit these two lines per call and require `--session ses_1` on the second. The example gives 13 input tokens including 3 cached, and 3 output tokens including 1 reasoning token.
-
-```jsonl
-{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"ok"}}
-{"type":"step_finish","sessionID":"ses_1","part":{"tokens":{"input":10,"output":2,"reasoning":1,"cache":{"read":3,"write":0}}}}
-```
-
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","continue":false,"report":false,"background":false}` | Expect `ok`, a session ID and one new `.roomia/costs.log` entry for this job. Compare input, cache and output against the result. Keep the job ID.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","continue":true,"report":false,"background":false}` | Expect the same session ID, a new job and one additional cost entry containing only this turn. With the fixture the second entry also reads 13, 3, 3.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","read_only":true,"dry_run":true,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","continue":"JOB"}` | Replace `JOB` with the first job ID. Same account resolves that job. With the same instance rebound to a different account in a test room, expect `belongs to a different account` before dispatch.
+| Row | OpenCode behavior | Test |
+| --- | --- | --- |
+| 1 | Fresh call returns ok and a session ID. The job logs 13 input, 3 cached and 3 output tokens once. | `compatibility::opencode_resume` |
+| 2 | Continue latest passes `--session ses_1` and records the same counts once for the new job. | `compatibility::opencode_resume` |
+| 3 | Continue by job accepts the same account and refuses a rebound account directory. | `compatibility::opencode_resume` |
 
 ### Failure and timing fixtures only
 
-A prompt alone cannot reliably force a provider refusal, silence or progress. Use isolated test rooms with temporary HOME, empty account state and fixture executables only, as in `crates/roomia-cli/tests/mcp.rs`. Keep the sandbox required. Do not run these rows against live providers. Use a fresh fixture per scenario to avoid cached limits. Each row describes what the fake executable emits on the delegated invocation. Use newline-terminated events. Exit zero unless specified. Check the job and cost log after the call. A preview cannot check emitted CLI flags, actual mounts or successful provider login. For the two OpenCode timing rows use `[calls]` with `hard_timeout = "5s"` in the fixture's `room.toml`. Leave model discovery and quota probes separate from the delegated invocation.
+| Row | Behavior | Test |
+| --- | --- | --- |
+| 1 | Three consecutive confirmation refusals stop Devin | `compatibility::devin_confirmations` |
+| 2 | Progress resets the refusal count | `compatibility::devin_confirmations` |
+| 3 | Devin quota error after a reply on exit zero yields limit_hit | `compatibility::devin_confirmations` |
+| 4 | Silent OpenCode hits idle timeout | `compatibility::opencode_timeouts` |
+| 5 | Periodic stderr resets idle until the elapsed cap | `compatibility::opencode_timeouts` |
+| 6 | OpenCode nonzero exit fails after partial text and counts the step once | `compatibility::opencode_partial_failure` |
+| 7 | agy init saves the ID before exit and the final reply reuses it | `compatibility::agy_early_session` |
+| 8 | Blank agy reply fails and logs 9 input tokens once | `compatibility::agy_failures` |
+| 9 | Embedded agy 429 yields limit_hit on exit zero | `compatibility::agy_failures` |
+| 10 | Cursor usage limit after a partial result yields limit_hit | `compatibility::cursor_partial_limit` |
+| 11 | Copilot reports the last stderr error | `compatibility::copilot_errors` |
+| 12 | Copilot monthly exhaustion before work yields limit_hit and a reset hint | `compatibility::copilot_errors` |
+| 13 | Copilot monthly exhaustion after edits saves the patch and stops at the limit | `compatibility::copilot_saved_work` |
+| 14 | Interrupted Copilot logs 7 input tokens once | `compatibility::copilot_timeout` |
+| 15 | Claude keeps the final result when the process lingers. The existing fake job uses a shortened grace period. | `claude.rs::a_result_ends_the_job_even_when_the_cli_lingers` |
 
-- devin | `{"agent":"devin","role":"senior","model":"swe-2-flash","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","timeout":"10s","report":false,"background":false}` | Write `rejected a tool call that requires confirmation` on three consecutive stderr lines and wait. Stop on the third with `Devin requires tool approval in non-interactive mode.`
-- devin | `{"agent":"devin","role":"senior","model":"swe-2-flash","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","report":false,"background":false}` | Write two refusals, `progress`, then two refusals on stderr. Print `ok` and write `{"session_id":"d1"}` to the `--export` path. Expect success because progress reset the count.
-- devin | `{"agent":"devin","role":"senior","model":"swe-2-flash","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","report":false,"background":false}` | Write the same export and reply, then stderr `Error: Agent error: Your daily usage quota has been exhausted.` and exit zero. Expect `limit_hit`.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","timeout":"2s","report":false,"background":false}` | Stay silent for 8 s with no watched changes. Expect `opencode stalled with no output or watched file changes` at about 2 s.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","timeout":"2s","report":false,"background":false}` | Emit a dot on stderr every second for 8 s. Expect `opencode reached the wall time limit` near 5 s. Progress resets only the idle timer.
-- opencode | `{"agent":"opencode","role":"junior","model":"opencode/deepseek-v4.1-flash-free","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","report":false,"background":false}` | Emit the two success lines above then exit 1 with stderr `fatal error`. Expect failure despite partial text. Keep the measured turn once.
-- agy | `{"agent":"agy","role":"intern","model":"gemini-4-hydrogen-low","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","report":false,"background":false}` | Emit `{"event":"init","conversation_id":"a"}` then `{"event":"result","result":{"response":"ok"}}`. Expect ID `a` on the job before exit, then `ok`.
-- agy | `{"agent":"agy","role":"intern","model":"gemini-4-hydrogen-low","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","report":false,"background":false}` | Emit `{"event":"result","result":{"conversation_id":"b","response":" ","usage":{"input_tokens":9}}}`. Expect `agy returned an empty reply` and 9 input tokens logged once.
-- agy | `{"agent":"agy","role":"intern","model":"gemini-4-hydrogen-low","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","report":false,"background":false}` | Emit `{"event":"result","result":{"conversation_id":"c","response":"partial","error":{"code":429}}}`. Expect `limit_hit` even on exit zero.
-- cursor | `{"agent":"cursor","role":"senior","model":"composer-2.5","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","report":false,"background":false}` | Emit `{"type":"result","session_id":"c","result":"partial"}`, stderr `You've hit your usage limit` and exit 1. Expect `limit_hit`.
-- copilot | `{"agent":"copilot","role":"junior","model":"auto","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","report":false,"background":false}` | Exit 1 with stderr lines `Error: first` and `Error: model unavailable`. Expect `Copilot reported an error: model unavailable`.
-- copilot | `{"agent":"copilot","role":"junior","model":"auto","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","report":false,"background":false}` | Exit 1 with `Error: monthly limit exceeded` on stderr before work. Expect `limit_hit` with the monthly reset hint.
-- copilot | `{"agent":"copilot","role":"junior","model":"auto","read_only":false,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","paths":["probe.txt"],"worktree":true,"report":false,"background":false}` | In a disposable job checkout write a tracked change to `probe.txt`, then emit the same monthly error and exit 1. Expect `stopped_at_limit`, saved work and no fallback.
-- copilot | `{"agent":"copilot","role":"junior","model":"auto","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","timeout":"2s","report":false,"background":false}` | Emit `{"type":"session.start","data":{"sessionId":"s1"}}`, append `{"type":"session.usage_record","data":{"usage":{"inputTokens":7}}}` to the fixture's `.copilot/session-state/s1/events.jsonl`, then stay silent. Expect idle timeout and 7 input tokens logged once.
-- claude | `{"agent":"claude","role":"junior","model":"haiku","read_only":true,"dry_run":false,"task":"reply ok","plan":"none","reason":"standalone: adapter check","estimate":1,"model_reason":"Check model and effort handling","timeout":"10s","report":false,"background":false}` | Emit `{"type":"result","session_id":"h","result":"ok","is_error":false}` then linger for 35 s. Expect `ok` after the 30 s grace period. Use the default elapsed cap for this row.
+## Leader test list
+
+No rows require a live agent. All 75 checks use local policy, cached readings or fixture executables.
