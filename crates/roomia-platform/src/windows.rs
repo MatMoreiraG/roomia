@@ -196,7 +196,32 @@ pub(crate) fn prepare_group(cmd: &mut Command) {
 /// does not end it and its console children open no window.
 pub(crate) fn detach(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
+    keep_std_handles_from_children();
     cmd.creation_flags(win32::CREATE_NEW_PROCESS_GROUP | win32::CREATE_NO_WINDOW);
+}
+
+/// Stop this process's own standard handles from leaking into every child it starts.
+///
+/// `CreateProcess` hands a child every inheritable handle of its parent, not only the stdio it
+/// asked for, and handles a process inherited stay inheritable. So a detached runner started
+/// by a process whose output is a pipe would hold that pipe open for its whole life, and
+/// whoever reads the pipe to its end would wait for the runner as well. Children that ask for
+/// inherited stdio still get it: std duplicates the handle for them.
+fn keep_std_handles_from_children() {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain calls on this process's own standard handles; a null or invalid
+        // handle only makes SetHandleInformation fail, which is ignored.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle != win32::INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
 
 /// `std` cannot replace the process: run the command and exit with its code.
