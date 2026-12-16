@@ -724,7 +724,13 @@ fn codex_review_mounts(
         binary.to_owned(),
         room.join("routing.toml"),
     ]);
-    mounts.extend(role.protection.mounts(false)?);
+    let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[])?;
+    // A hidden path needs no read-only bind. Keep checking account overlaps.
+    for path in role.protection.mounts(false)? {
+        if overlaps(&path, &account) || !hidden.keys().any(|mask| path.starts_with(mask)) {
+            mounts.insert(path);
+        }
+    }
     if let Some(git) = &role.protection.isolated {
         ensure!(
             !overlaps(&account, &git.project),
@@ -736,7 +742,6 @@ fn codex_review_mounts(
             git.common_git.clone(),
         ]);
     }
-    let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[])?;
     if account.try_exists()? {
         ensure!(account.is_dir(), "invalid Codex account folder");
         if !hidden.keys().any(|mask| account.starts_with(mask)) {
@@ -1646,7 +1651,8 @@ mod tests {
         let hooks = base.join("hooks");
         let account = base.join("selected");
         let sibling = base.join("other");
-        let secret = workspace.join("hidden");
+        // The default protect glob also matches this hidden file.
+        let secret = workspace.join(".env");
         fs::write(&secret, "")?;
         let binary = home.join("codex");
         for path in [&git, &hooks, &account, &sibling] {
@@ -1697,6 +1703,12 @@ mod tests {
             assert!(cmd.get_args().any(|a| a == "read-only"));
             let wrapper = private(&role, &account)?;
             let args: Vec<_> = wrapper.get_args().collect();
+            assert!(!args.windows(3).any(|a| a
+                == [
+                    OsStr::new("--ro-bind"),
+                    secret.as_os_str(),
+                    secret.as_os_str()
+                ]));
             for flag in [
                 "--bind",
                 "--bind-try",

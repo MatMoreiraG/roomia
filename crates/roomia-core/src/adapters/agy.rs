@@ -393,6 +393,7 @@ mod tests {
             name: role.name().into(),
             role,
             trusted: true,
+            senior_enabled: true,
             protection: crate::roles::Protection::new(room, &[], &capabilities)?,
             capabilities,
         })

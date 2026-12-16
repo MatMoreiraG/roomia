@@ -272,7 +272,14 @@ impl Instance {
 
     /// Resolves an agent name for the given room and routing settings.
     pub fn resolve(room: &Room, settings: &Settings, name: &str) -> Result<Self> {
-        Self::resolve_at(room.path(), settings, name)
+        let instance = Self::resolve_at(room.path(), settings, name)?;
+        // Reject an untrusted directory before even running a CLI status probe.
+        if let Some(dir) = instance.dir()
+            && !crate::trust::is_trusted(room)?
+        {
+            require_account_dir(instance.adapter.name(), instance.account_name(), dir)?;
+        }
+        Ok(instance)
     }
 
     /// Like [`Self::resolve`], but reads relative account paths from `path`.
@@ -589,6 +596,20 @@ impl Instance {
             cli_login: account.auth == "login",
         })
     }
+}
+
+/// An interactive alias or a conventional login path can identify an account for quota
+/// purposes. Only its registered job directory authorizes a call from an untrusted room.
+pub(crate) fn require_account_dir(adapter: &str, account: &str, dir: &Path) -> Result<()> {
+    ensure!(
+        accounts::find(account)?.is_some_and(|entry| {
+            entry.service == adapter
+                && entry.dir.is_absolute()
+                && roomia_platform::fs::canonicalize(&entry.dir).is_ok_and(|path| path == dir)
+        }),
+        "untrusted room: routing.toml config_dir must match a linked Roomia {adapter} account"
+    );
+    Ok(())
 }
 
 /// The registered account a config directory signs in to: its own directory, an alias or the

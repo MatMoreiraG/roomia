@@ -6718,6 +6718,42 @@ exit 4
     Ok(())
 }
 
+#[test]
+fn untrusted_codex_review_refuses_an_unregistered_config_dir() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    fs::create_dir(home.join("other"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[reviewer]\nadapter = 'codex'\nconfig_dir = '~/other'\n",
+    )?;
+    let review = || {
+        cli(&room, home)
+            .args(OUTSIDE_CALL)
+            .args(["reviewer", "Review the code", "--read-only", "--dry-run"])
+            .output()
+    };
+    let output = review()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("config_dir must match a linked Roomia codex account"),
+        "{error}"
+    );
+
+    let registry = home.join(".config/roomia");
+    fs::create_dir_all(&registry)?;
+    fs::write(
+        registry.join("accounts.json"),
+        json!({"reviewer": {"service": "codex", "dir": home.join("other"), "scoped": true}})
+            .to_string(),
+    )?;
+    let linked = review()?;
+    assert!(linked.status.success(), "{linked:?}");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn isolated_login_and_call_preserve_the_default_home() -> Result<()> {

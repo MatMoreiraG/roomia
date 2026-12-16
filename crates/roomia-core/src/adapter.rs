@@ -1128,6 +1128,10 @@ fn run_call(
     )?;
     let mut config = config.clone();
     if !role_policy.trusted {
+        // A queued call may have been configured before trust or account state changed.
+        if let Some(dir) = &config.config_dir {
+            crate::instances::require_account_dir(adapter, config.account_name(adapter), dir)?;
+        }
         config.args.clear();
     }
     if config.read_only {

@@ -101,6 +101,7 @@ pub(crate) fn parse_debug_models(text: &str) -> Option<crate::models::Catalog> {
 impl Codex {
     pub(crate) fn private_review(role: &crate::roles::Resolved) -> bool {
         cfg!(target_os = "linux")
+            && role.senior_enabled
             && role.capabilities.scope() == crate::roles::EditScope::ReadOnly
             && role.capabilities.can.is_empty()
     }
@@ -1095,6 +1096,31 @@ mod tests {
             Some(r#"{"code":1}"#)
         );
         assert_eq!(error_text(&Value::Null), None);
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_senior_keeps_read_only_reviews_shell_free() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        fs::write(room.path().join("room.toml"), "[roles]\nsenior = false\n")?;
+        let policy = crate::roles::Policy::load(&room)?;
+        let settings = crate::route::Settings::default();
+        for name in ["intern", "junior"] {
+            let mut role = settings.resolve_adapter_role(
+                &room,
+                &policy,
+                "codex",
+                "codex",
+                Some(name),
+                false,
+            )?;
+            role.capabilities.restrict_to_read_only();
+            assert!(!Codex::private_review(&role));
+            let cmd =
+                Codex::default().headless_cmd(&room, &SessionRun::default(), "review", Some(&role));
+            assert!(cmd.get_args().any(|arg| arg == "features.shell_tool=false"));
+        }
         Ok(())
     }
 

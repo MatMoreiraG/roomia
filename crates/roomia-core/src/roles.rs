@@ -445,6 +445,7 @@ pub(crate) struct Resolved {
     pub name: String,
     pub role: Role,
     pub trusted: bool,
+    pub senior_enabled: bool,
     pub capabilities: Capabilities,
     pub protection: Protection,
 }
@@ -756,6 +757,7 @@ impl Policy {
             name: grant.role.name().into(),
             role: grant.role,
             trusted: self.trusted,
+            senior_enabled: self.enabled(Role::Operator),
             capabilities,
             protection,
         })
