@@ -968,6 +968,8 @@ enum Tested {
     Nothing,
     /// Tests were not run; the reason says why.
     Unverified(String),
+    /// The test sandbox could not start, so nothing ran: the merge is parked, never landed.
+    SandboxUnavailable(String),
     /// The candidate is the job head the check gate already passed on; nothing ran again.
     Checked(PassedCheck),
     Ran {
@@ -1171,9 +1173,12 @@ impl Step<'_> {
             match platform::test_sandbox(self.room, checkout.path()) {
                 Ok(sandbox) => Some(sandbox),
                 Err(error) => {
-                    let reason = format!("Test sandbox unavailable ({error:#}). Tests skipped.");
+                    let reason = format!(
+                        "Test sandbox unavailable ({error:#}). Tests skipped; the merge is \
+                         parked and nothing landed. Fix the sandbox and run `roomia merge retry`"
+                    );
                     self.log.line(&reason);
-                    return Ok(Tested::Unverified(reason));
+                    return Ok(Tested::SandboxUnavailable(reason));
                 }
             }
         } else {
@@ -1280,7 +1285,10 @@ impl Step<'_> {
                 .iter()
                 .map(|command| command.counts.map(|counts| counts.passed + counts.failed))
                 .sum();
-        } else if matches!(tested, Tested::Unverified(_)) {
+        } else if matches!(
+            tested,
+            Tested::Unverified(_) | Tested::SandboxUnavailable(_)
+        ) {
             outcome.tests_run = Some(0);
         }
         if outcome.tests_run == Some(0) {
@@ -1514,6 +1522,12 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             return Ok(review);
         }
         let worktree = &step.pending.worktree;
+        if let Tested::SandboxUnavailable(reason) = &tested {
+            let mut outcome = step.tested(MergeState::Parked, reason.clone(), &tested, &policy);
+            outcome.tested = commit;
+            outcome.retests = retests;
+            return Ok(outcome);
+        }
         if let Tested::Ran { run, .. } = &tested
             && !run.is_passed()
         {
@@ -1589,7 +1603,10 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         MergeState::Accepted,
                         "the room branch already holds the job's work".to_owned(),
                     ),
-                    Tested::Unverified(reason) => (MergeState::AcceptedUnverified, reason.clone()),
+                    // A sandbox failure was parked above and never reaches the landing.
+                    Tested::Unverified(reason) | Tested::SandboxUnavailable(reason) => {
+                        (MergeState::AcceptedUnverified, reason.clone())
+                    }
                     Tested::Checked(_) => (
                         MergeState::Accepted,
                         "the check gate passed on this commit; landed without running the \
@@ -3802,7 +3819,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_test_sandbox_lands_unverified_and_skips_the_command() -> Result<()> {
+    fn unavailable_test_sandbox_parks_the_merge_and_skips_the_command() -> Result<()> {
         let fx = Fixture::new()?;
         let checkout = workspace::integration_checkout(&fx.room)?;
         let marker = checkout.path().join("ran");
@@ -3813,18 +3830,18 @@ mod tests {
         ))?;
         drop(checkout);
         let pending = fx.pending("a", "a", "a\n")?;
-        let head = pending.head.clone();
+        let before = fx.head()?;
 
         let outcome = fx.process("a", pending);
 
-        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+        assert_eq!(outcome.state, MergeState::Parked, "{outcome:?}");
         assert_eq!(outcome.to_value()["sandboxed"], false);
         assert!(outcome.tests.is_empty());
         assert!(!marker.exists());
-        assert_eq!(fx.head()?, head);
+        assert_eq!(fx.head()?, before);
         let reason = outcome.reason.as_deref().unwrap();
         assert!(reason.contains("Test sandbox unavailable"), "{reason}");
-        assert!(reason.contains("Tests skipped"), "{reason}");
+        assert!(reason.contains("nothing landed"), "{reason}");
         assert!(fx.log("a")?.contains(reason));
         Ok(())
     }
@@ -3868,7 +3885,7 @@ echo built > build-output
 
         let outcome = fx.process("a", PendingMerge::new(worktree, head));
 
-        if outcome.state == MergeState::AcceptedUnverified {
+        if outcome.state == MergeState::Parked {
             let reason = outcome.reason.as_deref().unwrap();
             assert!(reason.contains("Test sandbox unavailable"), "{reason}");
             assert!(!outcome.sandboxed);

@@ -198,7 +198,7 @@ pub(crate) fn open_child_directory(parent: &File, name: &std::ffi::OsStr) -> Res
     };
     let directory = match open() {
         Err(Errno::ENOENT) => {
-            match mkdirat(parent, name, Mode::from_bits_truncate(0o777)) {
+            match mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
                 Ok(()) | Err(Errno::EEXIST) => {}
                 Err(error) => {
                     return Err(error)

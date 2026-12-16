@@ -423,6 +423,95 @@ fn primary_env(cmd: &mut Command, adapter: &str, session: Option<PathBuf>) {
     }
 }
 
+/// Variables every spawned process may inherit: lookup paths, locale, terminal, proxy and CA.
+const BASE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "SYSTEMROOT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "COMSPEC",
+];
+
+/// Prefixes of the variables an adapter's own CLI reads (its provider settings and login).
+fn adapter_env_prefixes(adapter: &str) -> Vec<String> {
+    let mut prefixes = vec!["ROOMIA_".to_owned()];
+    let extra: &[&str] = match adapter {
+        "claude" => &["CLAUDE_", "ANTHROPIC_"],
+        "codex" => &["CODEX_", "OPENAI_"],
+        "gemini" | "antigravity" => &["GEMINI_", "GOOGLE_"],
+        "copilot" => &["COPILOT_", "GH_", "GITHUB_"],
+        "opencode" | "local" => &["OPENCODE_", "OPENAI_", "ANTHROPIC_", "LOCAL_"],
+        "cursor" => &["CURSOR_"],
+        "devin" => &["DEVIN_", "WINDSURF_"],
+        _ => &[],
+    };
+    prefixes.extend(extra.iter().map(|prefix| (*prefix).to_owned()));
+    prefixes
+}
+
+/// Replace the inherited environment of `cmd` with `BASE_ENV` and the variables starting with
+/// one of `prefixes`. Variables already set (or removed) on `cmd` stay as they are.
+pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[String]) {
+    let explicit: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = cmd
+        .get_envs()
+        .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
+        .collect();
+    cmd.env_clear();
+    for (key, value) in env::vars_os() {
+        let allowed = BASE_ENV.iter().any(|name| key == *name)
+            || key.to_str().is_some_and(|key| {
+                prefixes
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix.as_str()))
+            });
+        if allowed {
+            cmd.env(key, value);
+        }
+    }
+    for (key, value) in explicit {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+}
+
 impl Config {
     pub fn agent<'a>(&'a self, adapter: &'a str) -> &'a str {
         self.instance.as_deref().unwrap_or(adapter)
@@ -547,6 +636,8 @@ impl Config {
     }
 
     pub fn env_args(&self, cmd: &mut Command, adapter: &str) {
+        // Agents get an allow list, never the caller's whole environment (credentials).
+        restrict_env(cmd, &adapter_env_prefixes(adapter));
         for key in &self.env_remove {
             cmd.env_remove(key);
         }
@@ -2908,6 +2999,24 @@ fn terminate(child: &mut Child) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restrict_env_keeps_only_the_allow_list_and_explicit_values() {
+        let mut cmd = Command::new("true");
+        cmd.env("ROOMIA_TEST_EXPLICIT", "yes");
+        restrict_env(&mut cmd, &["ROOMIA_TEST_PREFIX_".to_owned()]);
+        let envs: std::collections::BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))
+            .collect();
+        assert_eq!(envs.get("ROOMIA_TEST_EXPLICIT"), Some(&true));
+        assert!(
+            envs.keys()
+                .all(|key| { BASE_ENV.contains(&key.as_str()) || key.starts_with("ROOMIA_TEST_") }),
+            "{envs:?}"
+        );
+        assert!(!envs.contains_key("CARGO_REGISTRY_TOKEN"));
+    }
 
     fn intern_effort(
         adapter: &str,

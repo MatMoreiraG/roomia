@@ -1608,7 +1608,8 @@ impl Jobs {
         {
             return crate::room::open_child_directory(&handle, name);
         }
-        fs::create_dir_all(&self.0)?;
+        // The job logs hold raw provider output: the folder is private to the user.
+        roomia_platform::fs::create_private_dir(&self.0)?;
         Ok(roomia_platform::fs::open_dir_lock(&self.0)?)
     }
 
@@ -2686,10 +2687,10 @@ impl Jobs {
             if self.path(&id, "json")?.try_exists()? {
                 continue;
             }
-            match OpenOptions::new()
-                .append(true)
-                .create_new(true)
-                .open(self.path(&id, "log")?)
+            match roomia_platform::fs::create_private(
+                OpenOptions::new().append(true).create_new(true),
+            )
+            .open(self.path(&id, "log")?)
             {
                 Ok(log) => return Ok((id, log)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -5975,11 +5976,47 @@ pub(crate) fn output(bytes: &[u8]) {
     OUTPUT.with_borrow_mut(|output| {
         if let Some(output) = output
             && output.log_error.is_none()
-            && let Err(error) = output.log.write_all(bytes)
+            && let Err(error) = output.log.write_all(&redact_secrets(bytes))
         {
             output.log_error = Some(error);
         }
     });
+}
+
+/// Hides obvious credentials (Authorization headers, bearer tokens, `sk-` keys) before provider
+/// output reaches a job log.
+pub(crate) fn redact_secrets(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use regex::bytes::Regex;
+    static PATTERNS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+        [
+            (
+                Regex::new(
+                    r#"(?i)(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token)\s+)?[^\s"',;]+"#,
+                )
+                .expect("valid pattern"),
+                "${1}[redacted]",
+            ),
+            (
+                Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}").expect("valid pattern"),
+                "Bearer [redacted]",
+            ),
+            (
+                Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}").expect("valid pattern"),
+                "sk-[redacted]",
+            ),
+        ]
+    });
+    let mut text = std::borrow::Cow::Borrowed(bytes);
+    for (pattern, replacement) in PATTERNS.iter() {
+        let changed = match pattern.replace_all(&text, replacement.as_bytes()) {
+            std::borrow::Cow::Owned(changed) => Some(changed),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        if let Some(changed) = changed {
+            text = std::borrow::Cow::Owned(changed);
+        }
+    }
+    text
 }
 
 pub fn check_cancelled() -> Result<()> {
@@ -6300,6 +6337,21 @@ fn interrupt(job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_logs_hide_credentials() {
+        let text =
+            b"Authorization: Bearer abcdef123456\nkey sk-abcdefghijklmnopqrstuv end\nplain line\n";
+        let clean = redact_secrets(text);
+        let clean = String::from_utf8_lossy(&clean);
+        assert!(!clean.contains("abcdef123456"));
+        assert!(!clean.contains("abcdefghijklmnopqrstuv"));
+        assert!(clean.contains("plain line"));
+        assert!(matches!(
+            redact_secrets(b"nothing here"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn a_snapshot_reads_again_only_what_changed() -> Result<()> {

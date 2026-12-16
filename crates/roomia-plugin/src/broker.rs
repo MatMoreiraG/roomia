@@ -2,6 +2,7 @@
 
 use roomia_core::platform::os::fs::FileLock as _;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -230,6 +231,8 @@ pub struct CommonCapabilities {
     settings: Settings,
     storage: PathBuf,
     room: Option<Room>,
+    /// Greatest clock reading this broker has seen, for the lease clock-regression check.
+    latest_seen: Cell<Option<chrono::DateTime<Utc>>>,
     #[cfg(test)]
     test_secret: Option<fn() -> secrets::Secret>,
 }
@@ -255,6 +258,7 @@ impl CommonCapabilities {
             settings,
             storage: paths.storage.clone(),
             room,
+            latest_seen: Cell::new(None),
             #[cfg(test)]
             test_secret: None,
         })
@@ -265,9 +269,27 @@ impl CommonCapabilities {
     }
 
     fn has_grant(&self, permission: &str) -> bool {
+        let now = Utc::now();
+        let latest_seen = self.latest_seen.get().unwrap_or(now);
+        self.latest_seen.set(Some(latest_seen.max(now)));
+        // A dangerous permission needs a valid lease and a clock that did not go back. Fail
+        // closed: an expired lease or a regression denies it.
+        if crate::manifest::DANGEROUS.contains(&permission)
+            && matches!(
+                crate::lease::check(
+                    std::slice::from_ref(&self.manifest),
+                    &self.grants.grants,
+                    now,
+                    latest_seen,
+                ),
+                crate::lease::Outcome::Expired { .. }
+            )
+        {
+            return false;
+        }
         self.grants
             .grants
-            .is_granted(&self.manifest, permission, Utc::now())
+            .is_granted(&self.manifest, permission, now)
     }
 
     pub fn import(&mut self, call: CommonCall) -> std::result::Result<CommonValue, CommonError> {
@@ -966,6 +988,7 @@ mod tests {
                 ),
                 storage: dir.join("plugin-data"),
                 room: None,
+                latest_seen: Cell::new(None),
                 test_secret: None,
             },
             approvals: Approvals::new(true, None),
