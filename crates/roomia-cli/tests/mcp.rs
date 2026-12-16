@@ -10169,13 +10169,17 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         "waiting for task 1 to land"
     );
     // The three disjoint parts run at the same time, one per agent, each in its own checkout.
+    let clock = std::time::Instant::now();
+    let mut steps = Vec::new();
     for agent in agents {
         wait_for_file(&fixture.root.path().join(agent).join("holding"))?;
+        steps.push(format!("{agent} holding at {:?}", clock.elapsed()));
     }
     let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
     for (line, agent) in started.iter().zip(agents) {
         let status = jobs.status(Some(&format!("id {}", line["job"].as_str().unwrap())))?;
-        assert_eq!(status["status"], "running", "{status:#}");
+        steps.push(format!("{agent} status read at {:?}", clock.elapsed()));
+        assert_eq!(status["status"], "running", "{steps:?}\n{status:#}");
         assert_eq!(status["agent"], agent);
     }
     for agent in agents {
