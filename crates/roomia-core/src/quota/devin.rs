@@ -400,6 +400,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "pseudo-terminals need ConPTY, not ported to Windows yet"
+    )]
     fn the_terminal_session_types_the_command_reads_the_screen_and_stops_the_child() {
         let dir = tempfile::tempdir().unwrap();
         let started = Instant::now();
@@ -418,6 +422,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "pseudo-terminals need ConPTY, not ported to Windows yet"
+    )]
     fn a_silent_process_times_out_and_is_killed() {
         let mut cmd = Command::new("sleep");
         cmd.arg("60");
@@ -430,6 +438,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "pseudo-terminals need ConPTY, not ported to Windows yet"
+    )]
     fn a_missing_program_is_an_error() {
         let cmd = Command::new("roomia-no-such-devin");
         let error = read_screen(cmd, "/usage", Duration::from_secs(1), |_| false)

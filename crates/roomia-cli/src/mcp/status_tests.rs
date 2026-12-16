@@ -1,3 +1,4 @@
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{fs, path::Path};
 
 #[cfg(unix)]
@@ -37,7 +38,7 @@ fn room_status_includes_active_phase_text() {
             )
             .unwrap();
             let lock = fs::File::create(jobs.join("working.run")).unwrap();
-            lock.lock().unwrap();
+            lock.lock_file().unwrap();
             for compact in [true, false] {
                 let status = room_status(&room, compact, 1).unwrap();
                 assert_eq!(status["jobs"][0]["label"], "chair 1");
@@ -122,7 +123,7 @@ fn compare_status(home: &Path) -> Result<()> {
         }
         if ["running", "queued", "merging"].contains(&id) {
             let lock = fs::File::create(jobs.join(format!("{id}.run")))?;
-            lock.lock()?;
+            lock.lock_file()?;
             locks.push(lock);
         }
         if id == "parked" {

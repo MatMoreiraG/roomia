@@ -1020,7 +1020,7 @@ mod tests {
             .to_string(),
         );
         let runner = fs::File::create(inside.join("jobs/run1.run")).unwrap();
-        runner.lock().unwrap();
+        roomia_platform::fs::FileLock::lock_file(&runner).unwrap();
         let all = Choice::preset(Preset::RemoveAll);
         let error = delete(&inside, &all, 0).unwrap_err();
         drop(runner);

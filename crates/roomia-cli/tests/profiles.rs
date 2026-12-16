@@ -8,9 +8,6 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 use anyhow::{Context, Result};
 use roomia_core::{room::Room, route::Settings};
 
@@ -33,8 +30,7 @@ impl Fixture {
                 .status()?
                 .success()
         );
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(real_git()?, dir.path().join("bin/git"))?;
+        roomia_core::link_test_program(&dir.path().join("bin"), "git", &real_git()?)?;
         Ok(Self { dir })
     }
 
@@ -64,8 +60,7 @@ impl Fixture {
     fn install(&self, name: &str) -> Result<()> {
         let path = self.home().join("bin").join(name);
         fs::write(&path, "#!/bin/sh\nexit 0\n")?;
-        #[cfg(unix)]
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        roomia_core::make_test_program(&path)?;
         Ok(())
     }
 
@@ -88,7 +83,14 @@ impl Fixture {
             .env("XDG_STATE_HOME", home.join("state"))
             .env("PATH", home.join("bin"))
             .envs(env.iter().copied())
-            .current_dir(self.project())
+            .current_dir(self.project());
+        // Windows programs need the system folder, and temp files go to TEMP and TMP.
+        #[cfg(windows)]
+        command
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+            .env("TEMP", home)
+            .env("TMP", home);
+        command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .args(args);
@@ -110,12 +112,10 @@ impl Fixture {
 }
 
 /// The git on the test runner's own PATH.
-#[cfg(unix)]
 fn real_git() -> Result<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
-        .map(|dir| dir.join("git"))
-        .find(|git| git.is_file())
+        .find_map(|dir| roomia_core::platform::os::fs::program_in(&dir, "git".as_ref()))
         .context("git is not on PATH")
 }
 
@@ -253,7 +253,7 @@ fn init_without_a_name_uses_standard_and_matches_a_room_made_before_profiles() -
     );
     assert_eq!(
         Room::open(&room)?.workspace(),
-        fixture.project().canonicalize()?
+        roomia_core::platform::os::fs::canonicalize(fixture.project())?
     );
     // Running init again keeps the room as it is.
     fs::write(room.join("board.md"), "kept")?;
@@ -427,10 +427,19 @@ fn room_refuses_to_start_and_lists_every_problem() -> Result<()> {
 
     // The agent disappears from the machine and room.toml gets a typo.
     fs::remove_file(fixture.home().join("bin/codex"))?;
+    // On Windows the fake agent runs through its launcher, `codex.exe`.
+    #[cfg(windows)]
+    fs::remove_file(fixture.home().join("bin/codex.exe"))?;
     let path = fixture.room().join("room.toml");
     let config = fs::read_to_string(&path)?;
     fs::write(&path, format!("{config}\n[calls]\ntimeot = \"5m\"\n"))?;
-    for command in [&["mcp"][..], &["worker", "--once"]] {
+    // `roomia worker` exists only on Linux.
+    let commands: &[&[&str]] = if cfg!(target_os = "linux") {
+        &[&["mcp"], &["worker", "--once"]]
+    } else {
+        &[&["mcp"]]
+    };
+    for &command in commands {
         let output = fixture.roomia(command)?;
         assert!(!output.status.success(), "{command:?} started");
         let error = stderr(&output);
@@ -964,7 +973,6 @@ fn profile_check_reports_a_bad_file_with_its_line_and_does_not_check_readiness()
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn profile_check_probes_a_login_without_writing_the_status_cache() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -972,7 +980,7 @@ fn profile_check_probes_a_login_without_writing_the_status_cache() -> Result<()>
     let bin = fixture.home().join("bin/agent");
     // `agent status` exits 1: installed but logged out.
     fs::write(&bin, "#!/bin/sh\nexit 1\n")?;
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    roomia_core::make_test_program(&bin)?;
     let before = tree(fixture.home())?;
     let output = fixture.roomia(&["profile", "check", "cursor-room"])?;
     assert!(!output.status.success());

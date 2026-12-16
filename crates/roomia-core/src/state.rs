@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,7 +12,7 @@ pub(crate) struct UnlockOnDrop(pub(crate) fs::File);
 impl Drop for UnlockOnDrop {
     fn drop(&mut self) {
         // A concurrently forked child may still hold a copy of the descriptor.
-        let _ = self.0.unlock();
+        let _ = self.0.unlock_file();
     }
 }
 
@@ -47,13 +48,13 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 pub(crate) fn directory(name: &str) -> Result<PathBuf> {
     let path = base()?.join(name);
     fs::create_dir_all(&path)?;
-    Ok(path.canonicalize()?)
+    Ok(roomia_platform::fs::canonicalize(&path)?)
 }
 
 pub(crate) fn base() -> Result<PathBuf> {
     let path = base_path()?;
     fs::create_dir_all(&path)?;
-    Ok(path.canonicalize()?)
+    Ok(roomia_platform::fs::canonicalize(&path)?)
 }
 
 pub(crate) fn base_path() -> Result<PathBuf> {
@@ -61,7 +62,7 @@ pub(crate) fn base_path() -> Result<PathBuf> {
     if let Some(home) = test_state::home() {
         return Ok(home.join("roomia"));
     }
-    Ok(root()?.join("roomia"))
+    root()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -101,7 +102,8 @@ pub(crate) mod test_state {
 
 pub(crate) fn external(path: &Path, room: &crate::room::Room) -> Result<()> {
     anyhow::ensure!(
-        !path.starts_with(room.path()) && !path.starts_with(room.workspace().canonicalize()?),
+        !path.starts_with(room.path())
+            && !path.starts_with(roomia_platform::fs::canonicalize(room.workspace())?),
         "roomia approval and trust state must be outside the room and workspace"
     );
     Ok(())
@@ -116,8 +118,8 @@ pub(crate) fn edit_json<T: serde::Serialize + serde::de::DeserializeOwned + Defa
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let lock = fs::File::open(parent)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(parent)?;
+    lock.lock_file()?;
     let _guard = UnlockOnDrop(lock);
     let mut value = read_json(path)?;
     let result = edit(&mut value)?;
@@ -141,13 +143,10 @@ pub(crate) fn path_digest(path: &Path) -> String {
 fn root() -> Result<PathBuf> {
     use anyhow::Context;
 
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .context("no user state directory")
+    roomia_platform::dirs::state_root().context("no user state directory")
 }
 
+/// The state folder, ending in `roomia`.
 #[cfg(test)]
 fn root() -> Result<PathBuf> {
     thread_local! {
@@ -157,7 +156,7 @@ fn root() -> Result<PathBuf> {
         if root.is_none() {
             *root = Some(tempfile::tempdir()?);
         }
-        Ok(root.as_ref().unwrap().path().to_owned())
+        Ok(root.as_ref().unwrap().path().join("roomia"))
     })
 }
 
@@ -206,16 +205,16 @@ mod tests {
     #[test]
     fn explicit_unlock_releases_the_lock_with_an_inherited_descriptor() -> Result<()> {
         let cache = tempfile::tempdir()?;
-        let lock = fs::File::open(cache.path())?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(cache.path())?;
+        lock.lock_file()?;
         let inherited = lock.try_clone()?;
-        let contender = fs::File::open(cache.path())?;
+        let contender = roomia_platform::fs::open_dir_lock(cache.path())?;
         assert!(matches!(
-            contender.try_lock(),
+            contender.try_lock_file(),
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(UnlockOnDrop(lock));
-        contender.try_lock()?;
+        contender.try_lock_file()?;
         drop(inherited);
         Ok(())
     }

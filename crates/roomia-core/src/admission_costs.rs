@@ -10,6 +10,7 @@
 //! keeps the maximum; [`record`] stores it when the command ends. [`cost_for`] turns the history
 //! into the [`Cost`] that `admission::acquire` reserves.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
     fs,
@@ -146,7 +147,7 @@ pub fn record(room_state: &Path, key: &str, peak_mb: u64) -> Result<()> {
         .write(true)
         .open(room_state.join(LOCK))
         .context("could not open the admission costs lock")?;
-    lock.lock()?;
+    lock.lock_file()?;
     let _lock = UnlockOnDrop(lock);
 
     let path = room_state.join(FILE);

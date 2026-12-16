@@ -152,7 +152,7 @@ impl Connection {
         }
         if !*asked {
             *asked = true;
-            let workspace = room.workspace().canonicalize()?;
+            let workspace = roomia_core::platform::os::fs::canonicalize(room.workspace())?;
             if self.ask(&trust::question(&workspace), write) == Some(true) {
                 trust::set(&workspace, true)?;
                 return trust::is_trusted(room);

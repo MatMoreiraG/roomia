@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs::{self, File, TryLockError},
     io,
@@ -31,15 +32,16 @@ pub fn handoff_instruction(to: &str) -> String {
 pub fn hold_channel(status_record: &Path) -> io::Result<File> {
     let file = File::options()
         .create(true)
+        .read(true)
         .append(true)
         .open(status_record.with_file_name(CHANNEL))?;
-    file.lock_shared()?;
+    file.lock_file_shared()?;
     Ok(file)
 }
 
 pub fn channel_active(status_record: &Path) -> bool {
     File::open(status_record.with_file_name(CHANNEL))
-        .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+        .is_ok_and(|file| matches!(file.try_lock_file(), Err(TryLockError::WouldBlock)))
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -109,8 +111,8 @@ fn cancel_matching(room: &Room, id: Option<&str>) -> Result<()> {
 }
 
 fn lock(room: &Room) -> Result<UnlockOnDrop> {
-    let directory = fs::File::open(room.path())?;
-    directory.lock()?;
+    let directory = roomia_platform::fs::open_dir_lock(room.path())?;
+    directory.lock_file()?;
     Ok(UnlockOnDrop(directory))
 }
 

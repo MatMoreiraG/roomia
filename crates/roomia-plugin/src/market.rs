@@ -5,6 +5,7 @@
 //! with `id`, `version`, `source`, `commit` and `module_sha256`. Use `entries = []`
 //! for an empty index. Only the counter determines ordering.
 
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions},
@@ -202,7 +203,7 @@ impl State<'_> {
             Self::Initialize(path) => options.create_new(true).open(path)?,
             Self::Existing(path) => options.open(path)?,
         };
-        file.lock()?;
+        file.lock_file()?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(Error::State);

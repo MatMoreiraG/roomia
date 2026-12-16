@@ -11,12 +11,15 @@ pub use roomia_platform as os;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-#[cfg(target_os = "linux")]
-pub use linux::user_terminal;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod terminal;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use terminal::user_terminal;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn user_terminal() -> Result<std::fs::File> {
-    anyhow::bail!("verifying an interactive terminal requires Linux")
+    anyhow::bail!("verifying an interactive terminal requires Linux or macOS")
 }
 
 pub(crate) const SECRET_PATHS: &[&str] = &[
@@ -209,7 +212,7 @@ pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
     };
     paths
         .into_iter()
-        .filter_map(|path| match path.canonicalize() {
+        .filter_map(|path| match roomia_platform::fs::canonicalize(&path) {
             Ok(path) => Some(Ok(path)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => Some(Err(error.into())),

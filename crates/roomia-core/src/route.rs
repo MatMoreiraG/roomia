@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
     env, fs, io,
@@ -766,7 +767,7 @@ pub fn valid_agent_name(name: &str) -> bool {
 pub fn resolve_config_dir(room: &Path, dir: &Path) -> Result<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let path = config_dir_path(room, dir, home.as_deref())?;
-    let path = path.canonicalize().with_context(|| {
+    let path = roomia_platform::fs::canonicalize(&path).with_context(|| {
         format!(
             "config_dir must be an existing directory: {}",
             path.display()
@@ -780,7 +781,7 @@ pub fn resolve_config_dir(room: &Path, dir: &Path) -> Result<PathBuf> {
     if let Some(home) = home {
         for name in crate::platform::SECRET_PATHS {
             let default = home.join(name);
-            let default = default.canonicalize().unwrap_or(default);
+            let default = roomia_platform::fs::canonicalize(&default).unwrap_or(default);
             if *name == ".config/roomia/accounts" && path != default && path.starts_with(&default) {
                 continue;
             }
@@ -940,8 +941,8 @@ fn edit_routing(
     edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<bool>,
 ) -> Result<bool> {
     let path = room.ensure_routing_config()?;
-    let lock = fs::File::open(room.path())?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(room.path())?;
+    lock.lock_file()?;
     let _lock = crate::state::UnlockOnDrop(lock);
     // The profile writers (leader changes, the Settings window, reset) hold this lock while
     // they edit room.toml and routing.toml; take it too so no update is lost.

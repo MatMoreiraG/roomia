@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -638,8 +639,8 @@ fn read_interrupted(marker: &Path) -> Result<BTreeSet<String>> {
 /// finish concurrently, so the update re-reads the marker under the room lock (the one
 /// `Room::set_session` uses) instead of writing back what the call read when it started.
 fn mark_interrupted(room: &Room, marker: &Path, id: &str, interrupted: bool) -> Result<()> {
-    let lock = fs::File::open(room.path())?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(room.path())?;
+    lock.lock_file()?;
     let mut sessions = read_interrupted(marker)?;
     let changed = if interrupted {
         sessions.insert(id.to_owned())
@@ -655,7 +656,7 @@ fn mark_interrupted(room: &Room, marker: &Path, id: &str, interrupted: bool) -> 
 /// Checks the input checkout before creating a private clone. Setup errors after these
 /// checks still fail the call, since they are not a reason to switch to the shared checkout.
 fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
-    let project = room.workspace().canonicalize()?;
+    let project = roomia_platform::fs::canonicalize(room.workspace())?;
     let git = |args: &[&str]| -> Result<_> {
         #[cfg(test)]
         let mut command = crate::test_git(&project);
@@ -708,7 +709,10 @@ fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
         return Ok(Some("workspace is not a Git checkout root"));
     }
     let root = checked(root, "rev-parse --show-toplevel")?;
-    if Path::new(std::str::from_utf8(&root)?.trim_end_matches('\n')).canonicalize()? != project {
+    if roomia_platform::fs::canonicalize(Path::new(
+        std::str::from_utf8(&root)?.trim_end_matches('\n'),
+    ))? != project
+    {
         return Ok(Some("workspace is not a Git checkout root"));
     }
     let branch = git(&["symbolic-ref", "--quiet", "HEAD"])?;
@@ -2212,7 +2216,7 @@ pub(crate) fn role_command_with(
     additional_writable: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
     let routing = room.path().join("routing.toml");
-    let workspace = room.workspace().canonicalize()?;
+    let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
     let settings = Settings::load(room.path())?;
     let sandbox = settings.sandbox_mode(config.agent(agent), role.trusted);
     let (mut mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
@@ -3149,7 +3153,7 @@ mod tests {
 
     #[test]
     fn prompt_appends_the_selected_notes_and_reply_budget() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::canonical_tempdir()?;
         let room_path = dir.path().join("room");
         let room = Room::init_with_workspace(&room_path, Some(dir.path()))?;
         room.write_board(
@@ -3219,7 +3223,7 @@ mod tests {
         reply: &str,
     ) -> Result<(String, Option<String>)> {
         // No workspace repository: the shared checkout needs none and the call stays simple.
-        let temp = tempfile::tempdir()?;
+        let temp = crate::canonical_tempdir()?;
         let room = Room::init(temp.path().join(".roomia"))?;
         fs::write(room.path().join("room.toml"), room_toml)?;
         let workspace = room.workspace();
@@ -3256,10 +3260,11 @@ mod tests {
     }
 
     /// Everything the prompt adds after the task and the notes line.
-    fn ending(prompt: &str) -> &str {
+    /// The prompt after its file pointers, with `/` for the separators of the paths in it.
+    fn ending(prompt: &str) -> String {
         let notes = prompt.find(" for minutes. Put deliverables in ").unwrap();
         let rest = &prompt[notes..];
-        &rest[rest.find("\n\n").map_or(rest.len(), |end| end + 2)..]
+        rest[rest.find("\n\n").map_or(rest.len(), |end| end + 2)..].replace('\\', "/")
     }
 
     const FULL_REPORT: &str = "Done: changed `a.rs` to fix the parser.\nLeft: nothing\n";
@@ -3382,7 +3387,7 @@ mod tests {
             idle: Some(idle),
             ..hard.into()
         };
-        let mut silent = Command::new("/bin/sh");
+        let mut silent = roomia_platform::shell::posix();
         silent.args(["-c", "/bin/sleep 5"]);
         let error = spawn(silent, limits, |_| Ok(())).err().unwrap();
         assert!(
@@ -3390,7 +3395,7 @@ mod tests {
         );
 
         for output in ["printf x", "printf x >&2"] {
-            let mut active = Command::new("/bin/sh");
+            let mut active = roomia_platform::shell::posix();
             active.args([
                 "-c",
                 &format!("while :; do {output}; /bin/sleep 0.05; done"),
@@ -3400,7 +3405,7 @@ mod tests {
                 matches!(error.downcast_ref::<CallTimeout>(), Some(CallTimeout::Hard(limit)) if *limit == hard)
             );
         }
-        let mut succeeds = Command::new("/bin/sh");
+        let mut succeeds = roomia_platform::shell::posix();
         succeeds.args([
             "-c",
             "for n in 1 2 3 4 5; do printf x; /bin/sleep 0.08; done",
@@ -3433,7 +3438,7 @@ mod tests {
             dir.path().display()
         );
         let run = || {
-            let mut cmd = Command::new("/bin/sh");
+            let mut cmd = roomia_platform::shell::posix();
             cmd.args(["-c", &script]);
             spawn(cmd, limits, |_| Ok(()))
         };
@@ -3458,7 +3463,7 @@ mod tests {
             vec![dir.path().to_owned()],
             Duration::from_millis(50),
         );
-        let mut silent = Command::new("/bin/sh");
+        let mut silent = roomia_platform::shell::posix();
         silent.args(["-c", "/bin/sleep 5"]);
         let error = spawn(silent, limits, |_| Ok(())).err().unwrap();
         assert!(matches!(
@@ -3677,7 +3682,7 @@ mod tests {
     /// A Git project with one commit and its room, for calls that run in a job checkout.
     fn git_room() -> Result<(tempfile::TempDir, Room, PathBuf)> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?.join("project");
+        let project = roomia_platform::fs::canonicalize(temp.path())?.join("project");
         fs::create_dir(&project)?;
         fs::write(project.join("seed"), "seed\n")?;
         for args in [
@@ -3841,7 +3846,10 @@ mod tests {
             "Review the project and write a report",
             |_, _, _, _, _| {
                 fs::write(&report, "Study results\n")?;
-                fs::File::open(&report)?
+                // Windows needs write access to change a file's times.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&report)?
                     .set_modified(SystemTime::now() - Duration::from_secs(60))?;
                 turn(
                     Some("sess-cap"),
@@ -4157,7 +4165,7 @@ mod tests {
         assert!(
             job["violation"]
                 .as_str()
-                .is_some_and(|text| text.contains(".roomia/minutes.md")),
+                .is_some_and(|text| text.replace('\\', "/").contains(".roomia/minutes.md")),
             "{job:#}"
         );
         Ok(())

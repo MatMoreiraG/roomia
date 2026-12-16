@@ -781,7 +781,7 @@ mod tests {
         fs::create_dir_all(&other)?;
         let profile = Profile::load(crate::profile::STANDARD)?;
         let rendered = profile.render(&room_dir, no_accounts)?;
-        let project_abs = project.canonicalize()?;
+        let project_abs = roomia_platform::fs::canonicalize(&project)?;
 
         // Legacy top-level `workspace = "/abs/project"`.
         fs::write(
@@ -802,7 +802,10 @@ mod tests {
         assert!(!difference.is_custom(), "{difference:?}");
 
         // A workspace elsewhere is the room's own: not custom, and reset leaves it.
-        let other_line = format!("workspace = {:?}\n", other.canonicalize()?);
+        let other_line = format!(
+            "workspace = {:?}\n",
+            roomia_platform::fs::canonicalize(&other)?
+        );
         fs::write(
             room_dir.join("room.toml"),
             format!("{other_line}{}", rendered.room),

@@ -95,7 +95,8 @@ pub(crate) fn print(
     let config = Config::load(home, room);
     let own = statusline_jobs(room);
     let unread = own.iter().filter(|job| job.unread_finish()).count();
-    let canonical = room.canonicalize().unwrap_or_else(|_| room.to_owned());
+    let canonical =
+        roomia_core::platform::os::fs::canonicalize(room).unwrap_or_else(|_| room.to_owned());
     register_pending(&canonical, &own, now);
     let mut rooms = vec![Room {
         path: room.to_owned(),
@@ -238,7 +239,10 @@ fn room_name(room: &Path) -> String {
     let workspace = roomia_core::room::Room::open(room)
         .ok()
         .map(|room| room.workspace())
-        .filter(|workspace| workspace.canonicalize().ok() != room.canonicalize().ok());
+        .filter(|workspace| {
+            roomia_core::platform::os::fs::canonicalize(workspace).ok()
+                != roomia_core::platform::os::fs::canonicalize(room).ok()
+        });
     let folder = match &workspace {
         Some(workspace) => workspace.as_path(),
         None if room

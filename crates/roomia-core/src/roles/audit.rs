@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -49,7 +50,7 @@ pub(crate) struct Protection {
 
 impl Protection {
     pub(crate) fn new(room: &Room, globs: &[String], capabilities: &Capabilities) -> Result<Self> {
-        let workspace = room.workspace().canonicalize()?;
+        let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
         let mut fixed = CONFIG_FILES
             .iter()
             .map(|file| room.path().join(file))
@@ -106,11 +107,10 @@ impl Protection {
 
     fn matches(&self, path: &Path) -> bool {
         let relative = path.strip_prefix(&self.workspace).expect("workspace entry");
+        // Patterns are written with `/`, also on Windows.
+        let relative = roomia_platform::fs::git_path_bytes(relative);
         self.patterns.iter().any(|pattern| {
-            pattern.matches(
-                relative.as_os_str().as_encoded_bytes().as_bstr(),
-                wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
-            )
+            pattern.matches(relative.as_bstr(), wildmatch::Mode::NO_MATCH_SLASH_LITERAL)
         })
     }
 
@@ -405,7 +405,7 @@ impl Audit {
             let blamed_write = hashes_changed
                 && !roomia_write(path)
                 && relative.map_or(!report.overlapped, |relative| {
-                    let bytes = roomia_platform::fs::os_str_to_bytes(relative.as_os_str());
+                    let bytes = roomia_platform::fs::git_path_bytes(relative);
                     report
                         .blame
                         .as_ref()
@@ -451,7 +451,7 @@ impl Audit {
                         && !explained
                         && !report
                             .committed
-                            .contains(&*roomia_platform::fs::os_str_to_bytes(relative.as_os_str())))
+                            .contains(&*roomia_platform::fs::git_path_bytes(relative)))
                     .then_some(path)
                 }));
             }
@@ -513,8 +513,8 @@ exit 1
 pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) -> Result<PathBuf> {
     let directory = state::directory(&format!("hooks/{}", state::digest(HOOK.as_bytes())))?;
     state::external(&directory, room)?;
-    let lock = File::open(&directory)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(&directory)?;
+    lock.lock_file()?;
     let _guard = state::UnlockOnDrop(lock);
     for hook in ["pre-commit", "pre-push", "pre-rebase"] {
         let path = directory.join(hook);
@@ -774,7 +774,7 @@ mod tests {
             assert!(
                 blamed.lines().any(|line| {
                     line.starts_with("write outside the role's edit scope")
-                        && line.ends_with("/lib.rs")
+                        && line.replace('\\', "/").ends_with("/lib.rs")
                 }),
                 "{blamed}"
             );
@@ -881,7 +881,7 @@ mod tests {
         let checkout = tempfile::tempdir()?;
         let mut intern = role(&room, 0)?;
         // A job checkout: the room is the real one, outside the workspace the job sees.
-        intern.protection.workspace = checkout.path().canonicalize()?;
+        intern.protection.workspace = roomia_platform::fs::canonicalize(checkout.path())?;
         let report = || {
             let mut report = crate::workspace::Report::read_only();
             report.overlapped = false;

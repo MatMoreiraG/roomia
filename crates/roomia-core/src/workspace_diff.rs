@@ -233,7 +233,7 @@ fn walk(
             walk(workspace, &path, state, files)?;
         } else {
             files.push((
-                roomia_platform::fs::os_str_to_bytes(relative.as_os_str()).into_owned(),
+                roomia_platform::fs::git_path_bytes(relative).into_owned(),
                 Change::new(*b"??", &path),
             ));
         }
@@ -491,7 +491,13 @@ mod tests {
         fs::write(root.join("sub/target/plain.txt"), "x")?;
         let mut seen = Vec::new();
         scan(root, root, |path, _| {
-            seen.push(path.strip_prefix(root).unwrap().display().to_string());
+            seen.push(
+                path.strip_prefix(root)
+                    .unwrap()
+                    .display()
+                    .to_string()
+                    .replace('\\', "/"),
+            );
         });
         seen.sort();
         assert_eq!(seen, ["Cargo.toml", "sub/target/plain.txt", "target"]);

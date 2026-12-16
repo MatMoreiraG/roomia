@@ -4,6 +4,7 @@
 //! Settings refreshes the CLI catalogs at most once a day. Picker lookups use the resulting
 //! snapshot or the static tables when data is unavailable.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -750,7 +751,7 @@ pub(crate) fn update_cache<T: Default + DeserializeOwned + Serialize>(
             .write(true)
             .open(lock)
             .ok()?;
-        file.lock().ok()?;
+        file.lock_file().ok()?;
         Some(file)
     });
     let mut cache = read_cache(path);

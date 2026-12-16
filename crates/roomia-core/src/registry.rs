@@ -4,6 +4,7 @@
 //! room path, the time of its last job event and the processes of its running and queued jobs.
 //! Job saves write it, and only when it changes. The status line reads it on every refresh.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
     fs,
@@ -171,7 +172,7 @@ impl RoomPaths {
 
     /// Locates the room at a current path. A marker is only accepted at the verified directory.
     pub fn current(&self, path: &Path) -> Option<RoomLocation> {
-        let path = path.canonicalize().ok()?;
+        let path = roomia_platform::fs::canonicalize(path).ok()?;
         let id = crate::room_identity::read_marker(&path).ok()??;
         let location = self.locate(&id).ok()?;
         (location.room == path).then_some(location)
@@ -249,15 +250,14 @@ pub(crate) fn storage_key(dir: &Path, room: &Room) -> Result<String> {
         if key_owner(dir, &legacy)?.is_some() {
             // Legacy enrollment looks up the key this spelling used before the rename.
             // An unbound replacement uses its own directory identity for these stores.
-            let directory = DirectoryId::of(&fs::metadata(room.path())?)?;
+            let directory = DirectoryId::of_path(room.path())?;
             return unbound_room_key(&legacy, &directory);
         }
         return Ok(legacy);
     };
     let binding = Binding::read(&dir.join("by-id"), &id)?.context("room binding is missing")?;
     ensure!(
-        binding.room == room.path()
-            && DirectoryId::of(&fs::metadata(room.path())?)? == binding.room_directory,
+        binding.room == room.path() && DirectoryId::of_path(room.path())? == binding.room_directory,
         "room binding path changed"
     );
     let key = binding_key(dir, &binding.room_key, &id)?;
@@ -332,7 +332,7 @@ fn lock_updates(dir: &Path) -> Result<fs::File> {
         .create(true)
         .truncate(false)
         .open(update_lock_path(dir))?;
-    file.lock()?;
+    file.lock_file()?;
     Ok(file)
 }
 
@@ -412,7 +412,7 @@ const TEMPORARY_MARKER: &str = ".temporary";
 
 pub(crate) fn is_temporary(dir: &Path, room: &Path) -> bool {
     let worktrees = dir.with_file_name("worktrees");
-    let worktrees = worktrees.canonicalize().unwrap_or(worktrees);
+    let worktrees = roomia_platform::fs::canonicalize(&worktrees).unwrap_or(worktrees);
     room.starts_with(worktrees) || room.join(TEMPORARY_MARKER).is_file()
 }
 
@@ -513,13 +513,13 @@ pub fn prune_missing(confirm: bool) -> Result<Pruned> {
 }
 
 fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Pruned> {
-    let folder = match fs::File::open(dir) {
+    let folder = match roomia_platform::fs::open_dir_lock(dir) {
         Ok(folder) => folder,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Pruned::default()),
         Err(error) => return Err(error).with_context(|| format!("open {}", dir.display())),
     };
     let _guard = if confirm {
-        folder.lock()?;
+        folder.lock_file()?;
         Some(state::UnlockOnDrop(folder))
     } else {
         None
@@ -590,7 +590,7 @@ pub fn forget_room(room: &Room) -> Result<bool> {
     if !dir.is_dir() {
         return Ok(false);
     }
-    let dir = dir.canonicalize()?;
+    let dir = roomia_platform::fs::canonicalize(&dir)?;
     state::external(&dir, room)?;
     let _lock = lock_updates(&dir)?;
     let path = keyed_entry(&dir, &key_for_path(&dir, room.path())?);
@@ -680,7 +680,7 @@ pub(crate) fn seated_elsewhere(own: &Path, agent: &str) -> usize {
 }
 
 fn seated_in(dir: &Path, own: &Path, agent: &str) -> usize {
-    let own = own.canonicalize().unwrap_or_else(|_| own.to_owned());
+    let own = roomia_platform::fs::canonicalize(own).unwrap_or_else(|_| own.to_owned());
     entries(dir)
         .filter(|entry| entry.room != own)
         .map(|entry| {
@@ -707,9 +707,10 @@ pub(crate) fn lock_chairs() -> Result<fs::File> {
     fs::create_dir_all(&dir)?;
     let file = fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(dir.join(".chairs.lock"))?;
-    file.lock()?;
+    file.lock_file()?;
     Ok(file)
 }
 
@@ -773,7 +774,7 @@ fn other_rooms_in(
     now: DateTime<Utc>,
     recent: impl Fn(&Path) -> TimeDelta,
 ) -> Vec<PathBuf> {
-    let own = own.canonicalize().unwrap_or_else(|_| own.to_owned());
+    let own = roomia_platform::fs::canonicalize(own).unwrap_or_else(|_| own.to_owned());
     let mut rooms = entries(dir)
         .filter(|entry| {
             entry.room.is_absolute()
@@ -809,7 +810,7 @@ mod tests {
     fn room(dir: &Path, name: &str) -> Result<PathBuf> {
         let room = dir.join(name).join(".roomia");
         fs::create_dir_all(room.join("jobs"))?;
-        Ok(room.canonicalize()?)
+        Ok(roomia_platform::fs::canonicalize(&room)?)
     }
 
     fn me() -> Process {
@@ -908,7 +909,7 @@ mod tests {
 
         let moved_project = root.path().join("moved");
         fs::rename(&project, &moved_project)?;
-        let moved = moved_project.join(".roomia").canonicalize()?;
+        let moved = roomia_platform::fs::canonicalize(moved_project.join(".roomia"))?;
         register_room(&moved, now() + TimeDelta::seconds(1))?;
 
         assert_eq!(read_entry(&old_path).unwrap().room, moved);
@@ -942,7 +943,7 @@ mod tests {
         fs::create_dir_all(copy.join("jobs"))?;
         fs::write(copy.join("sessions.json"), "{}\n")?;
         fs::copy(room.path().join("room-id"), copy.join("room-id"))?;
-        let copy = copy.canonicalize()?;
+        let copy = roomia_platform::fs::canonicalize(&copy)?;
         assert!(register_room(&copy, now()).is_err());
         assert_eq!(read_entry(&recorded).unwrap().room, room.path());
         assert!(!entry_path(&dir, &copy).exists());
@@ -968,7 +969,7 @@ mod tests {
 
         let moved_project = root.path().join("moved");
         fs::rename(&project, &moved_project)?;
-        let moved = moved_project.join(".roomia").canonicalize()?;
+        let moved = roomia_platform::fs::canonicalize(moved_project.join(".roomia"))?;
         assert!(register_room(&moved, now() + TimeDelta::seconds(1)).is_err());
         assert_eq!(read_entry(&recorded).unwrap().room, room.path());
         assert!(!entry_path(&dir, &moved).exists());
@@ -1246,7 +1247,7 @@ mod tests {
             view::{RoomEntry, RoomsIndex},
         };
 
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let registry = root.path().join("rooms");
         assert!(
             RoomsIndex::read_in(&registry, &root.path().join("leaders"))?

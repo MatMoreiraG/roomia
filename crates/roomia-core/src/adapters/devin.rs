@@ -197,9 +197,7 @@ fn headless_cmd(
 /// Writable state for the sandboxed CLI: `~/.local/share/devin` (credentials and sessions,
 /// created when missing) and, when it exists, `~/.config/devin`.
 fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
-    let home = home
-        .canonicalize()
-        .context("could not resolve Devin home")?;
+    let home = roomia_platform::fs::canonicalize(home).context("could not resolve Devin home")?;
     let mut dirs = Vec::new();
     for (relative, create) in [(".local/share/devin", true), (".config/devin", false)] {
         let path = home.join(relative);
@@ -217,7 +215,7 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
             }
             Err(error) => return Err(error.into()),
         }
-        let resolved = path.canonicalize()?;
+        let resolved = roomia_platform::fs::canonicalize(&path)?;
         ensure!(resolved == path, "Devin sandbox path changed");
         dirs.push(resolved);
     }
@@ -666,7 +664,7 @@ mod tests {
     fn state_dirs_create_the_devin_data_dir_and_keep_an_existing_config() -> Result<()> {
         let home = tempfile::tempdir()?;
         let dirs = state_dirs(home.path())?;
-        let base = home.path().canonicalize()?;
+        let base = roomia_platform::fs::canonicalize(home.path())?;
         assert_eq!(dirs, [base.join(".local/share/devin")]);
         fs::create_dir_all(home.path().join(".config/devin"))?;
         assert_eq!(

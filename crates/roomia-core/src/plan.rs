@@ -15,6 +15,7 @@
 //! fewest tasks of that stage so far (agents at their `chairs` cap last, then rank), so disjoint
 //! tasks spread over the available accounts.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -55,8 +56,8 @@ impl Area {
         ensure!(!raw.is_empty(), "empty path");
         ensure!(!raw.contains('\0'), "path contains a NUL byte");
         let path = Path::new(raw);
-        let relative = if path.is_absolute() {
-            let canonical = workspace.canonicalize().ok();
+        let relative = if path.has_root() {
+            let canonical = roomia_platform::fs::canonicalize(workspace).ok();
             path.strip_prefix(workspace)
                 .ok()
                 .or_else(|| path.strip_prefix(canonical.as_deref()?).ok())
@@ -788,7 +789,7 @@ impl Plan {
             .truncate(false)
             .write(true)
             .open(room.join(DIR).join(".lock"))?;
-        file.lock()?;
+        file.lock_file()?;
         Ok(file)
     }
 

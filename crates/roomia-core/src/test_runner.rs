@@ -3,10 +3,10 @@
 //! Selection and execution take paths and commands. [`detect_config`] turns detected commands
 //! into room configuration.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::{self, File},
-    io,
+    fs, io,
     path::{Component, Path, PathBuf},
     process::Command,
     time::Duration,
@@ -289,7 +289,8 @@ impl CrateClosure {
         let list = |folders: &BTreeSet<PathBuf>| {
             folders
                 .iter()
-                .map(|folder| folder.display().to_string())
+                // Workspace-relative folders, with `/` on every platform.
+                .map(|folder| folder.display().to_string().replace('\\', "/"))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -681,8 +682,8 @@ pub fn detect_config(room: &Room, write: bool) -> Result<String> {
         languages::propose(room.path(), &stored)?;
     }
     if write && !detected.is_empty() {
-        let lock = File::open(room.path())?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(room.path())?;
+        lock.lock_file()?;
         let path = room.path().join("room.toml");
         let original = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -1117,7 +1118,7 @@ fn execute(
     cancelled: &impl Fn() -> bool,
     learn: Option<admission_costs::Learn<'_>>,
 ) -> Execution {
-    let mut command = Command::new("/bin/sh");
+    let mut command = roomia_platform::shell::posix();
     // Merge streams before executing so the output tail keeps its original order.
     command
         .arg("-c")
@@ -1894,6 +1895,7 @@ mod tests {
     /// Comms C12: a gate command the kernel kills (SIGKILL, as the OOM killer does) is told
     /// apart from a failing test.
     #[test]
+    #[cfg_attr(not(unix), ignore = "POSIX signals; Windows has no kill -9")]
     fn a_sigkilled_command_reads_as_out_of_memory() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let outcome = run(
@@ -1920,6 +1922,7 @@ mod tests {
 
     /// A gate command killed once by a signal runs again without counting as a retry.
     #[test]
+    #[cfg_attr(not(unix), ignore = "POSIX signals; Windows has no kill -9")]
     fn a_command_killed_once_passes_on_the_rerun_without_a_retry() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let script = "if [ -f marker ]; then echo ok; else touch marker; kill -9 $$; fi";
@@ -1952,6 +1955,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "POSIX signals; Windows has no kill -9")]
     fn a_command_killed_every_time_stays_killed() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let outcome = run(
@@ -1993,6 +1997,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "POSIX signals; Windows has no kill -9")]
     fn a_command_cut_short_by_a_signal_records_nothing() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let room = tempfile::tempdir()?;

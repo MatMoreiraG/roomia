@@ -941,7 +941,7 @@ weight = 3
         assert_eq!(settings.ranking("claude2").map(|(_, _, w)| w), Some(3));
         assert_eq!(
             settings.config_dir("claude2"),
-            Some(login.canonicalize()?.as_path())
+            Some(roomia_platform::fs::canonicalize(&login)?.as_path())
         );
         let routing: toml::Table = toml::from_str(&rendered.routing)?;
         for agent in ["codex", "agy", "copilot", "cursor", "devin", "local"] {

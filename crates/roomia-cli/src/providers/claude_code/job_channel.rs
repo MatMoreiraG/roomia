@@ -397,7 +397,8 @@ mod rename {
     }
 
     fn same_path(a: &Path, b: &Path) -> bool {
-        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        a == b
+            || matches!((roomia_core::platform::os::fs::canonicalize(a), roomia_core::platform::os::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
     }
 
     fn current_exe_text() -> String {
@@ -494,7 +495,7 @@ mod rename {
             if saved.program != "claude" {
                 continue;
             }
-            let Ok(old_cwd) = saved.workspace.canonicalize() else {
+            let Ok(old_cwd) = roomia_core::platform::os::fs::canonicalize(&saved.workspace) else {
                 continue;
             };
             if !seen.insert((saved.account.clone(), old_cwd.clone())) {
@@ -514,7 +515,7 @@ mod rename {
                 .ok_or("HOME is not set")?;
             let config_dir = config_dir.map(|dir| {
                 let dir = old_cwd.join(dir);
-                dir.canonicalize().unwrap_or(dir)
+                roomia_core::platform::os::fs::canonicalize(&dir).unwrap_or(dir)
             });
             let plugin_dir = config_dir.clone().unwrap_or_else(|| home.join(".claude"));
             if !exists(&plugin_dir)?
@@ -774,7 +775,7 @@ mod tests {
         assert!(jobs.poll_inbox(&mut poll)?.is_some());
         assert!(jobs.poll_inbox(&mut poll)?.is_none());
 
-        fs::File::open(directory)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        roomia_core::platform::os::fs::set_dir_modified(&directory, SystemTime::UNIX_EPOCH)?;
         assert!(jobs.poll_inbox(&mut poll)?.is_some());
         assert!(jobs.poll_inbox(&mut poll)?.is_none());
 

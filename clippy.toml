@@ -1,0 +1,9 @@
+# std's file locks cover every byte on Windows, which makes them mandatory there: reads and
+# writes through any other handle fail. roomia_platform::fs::FileLock locks advisorily.
+disallowed-methods = [
+    { path = "std::fs::File::lock", reason = "use roomia_platform::fs::FileLock::lock_file" },
+    { path = "std::fs::File::lock_shared", reason = "use roomia_platform::fs::FileLock::lock_file_shared" },
+    { path = "std::fs::File::try_lock", reason = "use roomia_platform::fs::FileLock::try_lock_file" },
+    { path = "std::fs::File::try_lock_shared", reason = "use roomia_platform::fs::FileLock::try_lock_file_shared" },
+    { path = "std::fs::File::unlock", reason = "use roomia_platform::fs::FileLock::unlock_file" },
+]

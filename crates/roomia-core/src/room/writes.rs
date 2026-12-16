@@ -1,4 +1,5 @@
 //! Provenance for room bookkeeping that can run concurrently with a read-only call.
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
@@ -108,13 +109,13 @@ type Journal = BTreeMap<String, Entry>;
 
 fn lock(room: &Path) -> Result<(PathBuf, UnlockOnDrop)> {
     let directory = state::directory(&format!("room-writes/{}", state::path_digest(room)))?;
-    let lock = File::open(&directory)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(&directory)?;
+    lock.lock_file()?;
     Ok((directory.join("writes.json"), UnlockOnDrop(lock)))
 }
 
 fn writer_state(path: &Path) -> Result<(PathBuf, UnlockOnDrop, Journal)> {
-    let room = path.parent().unwrap().canonicalize()?;
+    let room = roomia_platform::fs::canonicalize(path.parent().unwrap())?;
     let (journal_path, lock) = lock(&room)?;
     let journal = state::read_json(&journal_path)?;
     Ok((journal_path, lock, journal))

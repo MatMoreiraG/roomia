@@ -50,11 +50,12 @@ pub(crate) use session::declared_unfinished;
 pub use session::{LeaderJob, LeaderNote, LeaderSections, NO_SUMMARY};
 pub use write::{NoteActor, NoteChange};
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
     fmt::Write as _,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -347,8 +348,8 @@ impl Vault {
         if let Some(room) = room {
             self.fence.check(room)?;
         }
-        let file = File::open(&self.root)?;
-        file.lock().context("could not lock the vault")?;
+        let file = roomia_platform::fs::open_dir_lock(&self.root)?;
+        file.lock_file().context("could not lock the vault")?;
         if let Some(room) = room {
             self.fence.check(room)?;
         }
@@ -357,8 +358,9 @@ impl Vault {
 
     /// A lock that other readers share and that waits for (and is waited for by) a writer.
     fn lock_shared(&self) -> Result<UnlockOnDrop> {
-        let file = File::open(&self.root)?;
-        file.lock_shared().context("could not lock the vault")?;
+        let file = roomia_platform::fs::open_dir_lock(&self.root)?;
+        file.lock_file_shared()
+            .context("could not lock the vault")?;
         Ok(UnlockOnDrop(file))
     }
 
@@ -951,7 +953,7 @@ impl Vault {
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .arg("--literal-pathspecs")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", roomia_platform::dirs::null_device())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_AUTHOR_NAME", CODE_WRITER)
@@ -1443,7 +1445,8 @@ mod scan_cache_tests {
         /// A vault with `count` notes in `knowledge/`, all stamped an hour ago (settled).
         fn with_notes(count: usize) -> Self {
             let dir = tempfile::tempdir().expect("temporary folder");
-            let workspace = dir.path().canonicalize().expect("canonical folder");
+            let workspace =
+                roomia_platform::fs::canonicalize(dir.path()).expect("canonical folder");
             let room = workspace.join(".roomia");
             fs::create_dir_all(&room).expect("room folder");
             let vault = Vault::init(&room, &workspace).expect("vault init");
@@ -1476,7 +1479,7 @@ mod scan_cache_tests {
         }
 
         fn stamp(&self, name: &str, at: SystemTime) {
-            File::options()
+            fs::File::options()
                 .write(true)
                 .open(self.path(name))
                 .and_then(|file| file.set_modified(at))

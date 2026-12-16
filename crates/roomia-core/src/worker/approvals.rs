@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
@@ -50,13 +51,13 @@ pub(super) fn read(path: &Path) -> Result<HashSet<Approval>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
         Err(error) => return Err(error.into()),
     };
-    file.lock_shared()?;
+    file.lock_file_shared()?;
     entries(path, &file)
 }
 
 pub(super) fn record(path: &Path, approvals: impl IntoIterator<Item = Approval>) -> Result<bool> {
     let mut file = open(path, true)?;
-    file.lock()?;
+    file.lock_file()?;
     let mut existing = entries(path, &file)?;
     let mut data = Vec::new();
     for approval in approvals {

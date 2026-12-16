@@ -1396,10 +1396,9 @@ pub fn notes(room: &Room, cwd: &Path, path: &Path) -> Result<String> {
 /// must be inside the workspace; a relative one is read from `cwd` when `cwd` is inside the
 /// workspace, else from the workspace (an agent's own checkout mirrors it).
 fn workspace_relative(workspace: &Path, cwd: &Path, path: &Path) -> Result<String> {
-    let workspace = workspace
-        .canonicalize()
+    let workspace = roomia_core::platform::os::fs::canonicalize(workspace)
         .unwrap_or_else(|_| workspace.to_owned());
-    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let cwd = roomia_core::platform::os::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
     let full = if path.is_absolute() {
         path.to_owned()
     } else if cwd.starts_with(&workspace) {
@@ -1407,7 +1406,7 @@ fn workspace_relative(workspace: &Path, cwd: &Path, path: &Path) -> Result<Strin
     } else {
         workspace.join(path)
     };
-    let full = full.canonicalize().unwrap_or_else(|_| clean(&full));
+    let full = roomia_core::platform::os::fs::canonicalize(&full).unwrap_or_else(|_| clean(&full));
     let Ok(relative) = full.strip_prefix(&workspace) else {
         bail!(
             "{} is outside the workspace {}",

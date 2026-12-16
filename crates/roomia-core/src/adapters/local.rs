@@ -377,8 +377,7 @@ impl Local {
             return is_executable(ctl).then(|| ctl.clone());
         }
         env::split_paths(&env::var_os("PATH")?)
-            .map(|dir| dir.join(ctl))
-            .find(|path| is_executable(path))
+            .find_map(|dir| roomia_platform::fs::program_in(&dir, ctl.as_os_str()))
     }
 
     fn control(
@@ -673,6 +672,11 @@ mod tests {
 
     use super::*;
 
+    /// The POSIX shell, run as the helper: `/bin/sh`, or Git's `sh.exe` on Windows.
+    fn sh() -> PathBuf {
+        PathBuf::from(roomia_platform::shell::posix().get_program())
+    }
+
     #[test]
     fn checks_control_command_and_reports_unavailable_power() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -683,7 +687,7 @@ mod tests {
         let available = workspace.join("available");
         fs::write(&available, "")?;
         let local = Local(Config {
-            local_ctl: "/bin/sh".into(),
+            local_ctl: sh(),
             ..Config::default()
         });
         assert!(local.available(&room));
@@ -747,7 +751,7 @@ mod tests {
         fs::write(workspace.join("stop"), ": > stopped\n")?;
         let stopped = workspace.join("stopped");
         let local = Local(Config {
-            local_ctl: "/bin/sh".into(),
+            local_ctl: sh(),
             ..Config::default()
         });
         let held = Busy {
@@ -780,7 +784,7 @@ mod tests {
         // `/bin/sh start` fails with exit 1.
         fs::write(workspace.join("start"), "exit 1\n")?;
         let local = Local(Config {
-            local_ctl: "/bin/sh".into(),
+            local_ctl: sh(),
             ..Config::default()
         });
         let log_path = dir.path().join("job.log");
@@ -993,7 +997,7 @@ mod tests {
         // `/bin/sh ok` runs the `ok` script in the workspace.
         fs::write(workspace.join("ok"), "exit 1\n")?;
         let local = Local(Config {
-            local_ctl: "/bin/sh".into(),
+            local_ctl: sh(),
             ..Config::default()
         });
         assert!(local.helper().is_some());

@@ -688,7 +688,11 @@ impl AdmissionPolicy {
 fn relative_folder(value: &str, key: &str) -> Result<PathBuf> {
     let path = Path::new(value);
     ensure!(!value.trim().is_empty(), "{key} must not be empty");
-    ensure!(!path.is_absolute(), "{key} must be relative: {value}");
+    // `has_root` also catches `\x` on Windows, which is absolute on the current drive.
+    ensure!(
+        !path.is_absolute() && !path.has_root(),
+        "{key} must be relative: {value}"
+    );
     ensure!(
         !path
             .components()
@@ -867,7 +871,7 @@ impl RoomPolicy {
         policy.notes_path = field(&mut calls, "notes_path")?;
         if let Some(path) = &policy.notes_path {
             ensure!(
-                !path.as_os_str().is_empty() && !path.is_absolute(),
+                !path.as_os_str().is_empty() && !path.is_absolute() && !path.has_root(),
                 "notes_path must be relative to the workspace"
             );
         }

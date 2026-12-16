@@ -5,6 +5,7 @@
 //! [`rollback_history_move`]; after an external move, readers find them through the room
 //! registry and [`repair_history_located`] moves them once no leader runs.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -297,7 +298,7 @@ fn lock_in(history: &Path, account_name: &str) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(history.join(format!("{account_name}.lock")))?;
-    lock.lock()?;
+    lock.lock_file()?;
     Ok(lock)
 }
 
@@ -685,14 +686,14 @@ pub fn forget_history_located(
     let mut removed = 0;
     for key in located_keys(path, room_id, paths) {
         let history = history_at(dir, &key);
-        let history = match history.canonicalize() {
+        let history = match roomia_platform::fs::canonicalize(&history) {
             Ok(history) => history,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
         crate::state::external(&history, room)?;
         ensure!(
-            history == history_at(&dir.canonicalize()?, &key),
+            history == history_at(&roomia_platform::fs::canonicalize(dir)?, &key),
             "leader history directory crosses a symbolic link"
         );
         for entry in fs::read_dir(&history)? {
@@ -746,13 +747,13 @@ mod tests {
     #[test]
     fn history_run_and_session_ids_survive_managed_and_external_moves() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().canonicalize()?;
+        let root = roomia_platform::fs::canonicalize(dir.path())?;
         let records = root.join("leaders");
         let old_project = root.join("old-project");
         let old_room = old_project.join(".roomia");
         fs::create_dir_all(&old_room)?;
-        let old_room = old_room.canonicalize()?;
-        let old_project = old_project.canonicalize()?;
+        let old_room = roomia_platform::fs::canonicalize(&old_room)?;
+        let old_project = roomia_platform::fs::canonicalize(&old_project)?;
         let home_store =
             PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/home/u".into()))
                 .join(".claude/projects/x");
@@ -794,7 +795,7 @@ mod tests {
                 ("claude-run".to_owned(), Some("claude-session".to_owned())),
             ])
         );
-        let new_project = new_project.canonicalize()?;
+        let new_project = roomia_platform::fs::canonicalize(&new_project)?;
         for saved in &moved {
             assert_eq!(saved.workspace, new_project);
             assert_eq!(saved.room_id.as_deref(), Some("room-1"));

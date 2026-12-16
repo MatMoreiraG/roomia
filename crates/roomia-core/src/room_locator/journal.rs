@@ -1,8 +1,9 @@
 //! Journaled moves of a workspace and its enrolled rooms.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Component, Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -194,7 +195,8 @@ impl FileEdit {
     pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
         let parent = path.parent().context("repair file has no parent")?;
         ensure!(
-            parent.canonicalize()? == parent && fs::symlink_metadata(path)?.is_file(),
+            roomia_platform::fs::canonicalize(parent)? == parent
+                && fs::symlink_metadata(path)?.is_file(),
             "rename repair requires a regular file at {}",
             path.display()
         );
@@ -436,15 +438,15 @@ impl Store {
         let dir = self.registry();
         let updates = open_lock_file(&registry::update_lock_path(dir))?;
         updates
-            .try_lock()
+            .try_lock_file()
             .context("rename registry updates are busy")?;
         let updates = UnlockOnDrop(updates);
         let prune = open_directory(dir)?;
-        prune.try_lock().context("rename registry is busy")?;
+        prune.try_lock_file().context("rename registry is busy")?;
         let prune = UnlockOnDrop(prune);
         let identities = open_directory(&self.identities)?;
         identities
-            .try_lock()
+            .try_lock_file()
             .context("room identity registry is busy")?;
         Ok((updates, prune, UnlockOnDrop(identities)))
     }
@@ -478,7 +480,7 @@ impl Store {
         create_directory(&directory)?;
         let path = directory.join(format!("{key}.lock"));
         let file = open_lock_file(&path)?;
-        match file.try_lock() {
+        match file.try_lock_file() {
             Ok(()) => Ok(UnlockOnDrop(file)),
             Err(TryLockError::WouldBlock) => {
                 // A job writer leaves a label with its chair. A shared-checkout writer that left
@@ -759,7 +761,7 @@ fn start(
         .context("workspace has no parent")?;
     let target = parent_path.join(name);
     let parent = open_directory(parent_path)?;
-    let parent_id = DirectoryId::of(&parent.metadata()?)?;
+    let parent_id = DirectoryId::of_file(&parent)?;
     check_workspace_pending(&store.root, &before.workspace)?;
     check_workspace_pending(&store.root, &target)?;
     let workspace_key =
@@ -799,10 +801,7 @@ fn start(
     let empty = worktree_rename::Repair::default();
     let members = journal.members(&empty)?;
     ensure!(
-        !store
-            .root
-            .canonicalize()?
-            .starts_with(&location.recorded_workspace),
+        !roomia_platform::fs::canonicalize(&store.root)?.starts_with(&location.recorded_workspace),
         "workspace contains its rename state directory"
     );
     let _queue = merge_queue::guard_rename(&store.root, &location.workspace_key)?;
@@ -868,7 +867,7 @@ fn start(
         create_directory(marker.parent().context("operation marker has no parent")?)?;
     }
     let mut nonce = [0_u8; 16];
-    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    roomia_platform::random::fill(&mut nonce)?;
     journal.operation = format!("{:032x}", u128::from_ne_bytes(nonce));
     let probe = store
         .identities
@@ -936,7 +935,7 @@ fn recover(
         .context("workspace has no parent")?;
     let parent = open_directory(parent_path)?;
     ensure!(
-        DirectoryId::of(&parent.metadata()?)? == journal.parent,
+        DirectoryId::of_file(&parent)? == journal.parent,
         "rename parent identity changed"
     );
     let before_move = !matches_workspace(&location.workspace, &journal)?;
@@ -1233,7 +1232,7 @@ fn replay_steps(
         )? {
             write_synced(&path, &bytes)?;
         } else {
-            File::open(store.registry())?.sync_all()?;
+            roomia_platform::fs::sync_dir(store.registry())?;
         }
         if member.before.id != journal.before.id {
             checkpoint(Checkpoint::PeerRegistryPublished(index));
@@ -1475,7 +1474,7 @@ fn guard_jobs(room: &Path) -> Result<UnlockOnDrop> {
     let path = room.join("jobs");
     create_directory(&path)?;
     let jobs = open_directory(&path)?;
-    jobs.try_lock().with_context(|| {
+    jobs.try_lock_file().with_context(|| {
         format!(
             "rename jobs directory is busy at {}{}",
             path.display(),
@@ -1500,10 +1499,10 @@ fn matches_workspace(path: &Path, journal: &Journal) -> Result<bool> {
 fn guard_room(binding: &Binding, path: &Path) -> Result<UnlockOnDrop> {
     let room = open_directory(path)?;
     ensure!(
-        DirectoryId::of(&room.metadata()?)? == binding.room_directory,
+        DirectoryId::of_file(&room)? == binding.room_directory,
         "rename room identity changed"
     );
-    room.try_lock().with_context(|| {
+    room.try_lock_file().with_context(|| {
         format!(
             "rename room is busy at {}{}",
             path.display(),
@@ -1576,7 +1575,7 @@ fn create_directory(path: &Path) -> Result<()> {
 
 fn sync_parent(path: &Path) -> Result<()> {
     let parent = path.parent().context("path has no parent to sync")?;
-    File::open(parent)?.sync_all()?;
+    roomia_platform::fs::sync_dir(parent)?;
     Ok(())
 }
 
@@ -1587,7 +1586,7 @@ fn lock_briefly(file: &File) -> Result<(), TryLockError> {
     const GRACE: Duration = Duration::from_millis(500);
     let deadline = Instant::now() + GRACE;
     loop {
-        match file.try_lock() {
+        match file.try_lock_file() {
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -1884,7 +1883,7 @@ mod tests {
         let holder = holders.join(format!("{}-job", binding.room_key));
         fs::write(&holder, "chair 1 in the shared checkout")?;
         let held = File::open(&holder)?;
-        held.try_lock()?;
+        held.try_lock_file()?;
 
         let first = Workspace::lock(&room, Access::Shared)?;
         let second = Workspace::lock(&peer, Access::Shared)?;
@@ -1892,14 +1891,14 @@ mod tests {
         let _call = first.start(&room, "job")?;
         let while_held = File::open(&lock)?;
         assert!(matches!(
-            while_held.try_lock(),
+            while_held.try_lock_file(),
             Err(TryLockError::WouldBlock)
         ));
         let error = start(&store, &id, room.path(), "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("chair 1 in the shared checkout"));
         drop(second);
         assert!(matches!(
-            while_held.try_lock(),
+            while_held.try_lock_file(),
             Err(TryLockError::WouldBlock)
         ));
         assert_eq!(
@@ -1912,7 +1911,7 @@ mod tests {
         let error = start(&store, &id, room.path(), "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("chair 1 in the shared checkout"));
         assert!(matches!(
-            while_held.try_lock_shared(),
+            while_held.try_lock_file_shared(),
             Err(TryLockError::WouldBlock)
         ));
         drop(writer);
@@ -1956,7 +1955,7 @@ mod tests {
         assert_eq!(fs::read(&ledger)?, ledger_bytes);
         assert_eq!(fs::read(&approvals)?, approval_bytes);
         assert!(matches!(
-            File::open(&holder)?.try_lock_shared(),
+            File::open(&holder)?.try_lock_file_shared(),
             Err(TryLockError::WouldBlock)
         ));
         assert!(trust::is_trusted(&moved)? && trust::is_trusted(&moved_peer)?);
@@ -1969,7 +1968,7 @@ mod tests {
         for room in [&moved, &moved_peer] {
             let reader = Workspace::lock(room, Access::Shared)?;
             assert!(matches!(
-                while_held.try_lock(),
+                while_held.try_lock_file(),
                 Err(TryLockError::WouldBlock)
             ));
             drop(reader);
@@ -1988,7 +1987,7 @@ mod tests {
         let late = Room::open(late.path())?;
         let late = Workspace::lock(&late, Access::Exclusive)?;
         assert!(matches!(
-            while_held.try_lock_shared(),
+            while_held.try_lock_file_shared(),
             Err(TryLockError::WouldBlock)
         ));
         drop(late);
@@ -2018,8 +2017,8 @@ mod tests {
         fs::write(&copied_task, task_bytes)?;
         assert_eq!(worker::list(&replacement)?, vec![(copied_task, false)]);
         let replacement_lease = Workspace::lock(&replacement, Access::Exclusive)?;
-        while_held.try_lock()?;
-        while_held.unlock()?;
+        while_held.try_lock_file()?;
+        while_held.unlock_file()?;
         drop(replacement_lease);
         Ok(())
     }
@@ -2643,7 +2642,7 @@ mod tests {
 
         let runner_path = room.path().join("jobs").join(format!("{id}.run"));
         let runner = File::create(&runner_path)?;
-        runner.lock()?;
+        runner.lock_file()?;
         let error = rename(&room, "new").unwrap_err();
         assert!(format!("{error:#}").contains(&format!("{id}.run is still live")));
         drop(runner);
@@ -2895,7 +2894,7 @@ mod tests {
         );
         drop(lease);
         let guard = open_directory(&room)?;
-        guard.try_lock()?;
+        guard.try_lock_file()?;
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename room is busy"));
         assert!(
@@ -2925,7 +2924,7 @@ mod tests {
         // A legacy runner: an empty lock file under a BSD flock.
         let runner_path = room.join("jobs/job.run");
         let runner = File::create(&runner_path)?;
-        runner.lock()?;
+        runner.lock_file()?;
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("is still live"));
         assert!(
@@ -2978,7 +2977,7 @@ mod tests {
         );
         let peer = root.path().join("side-room");
         let guard = open_directory(&peer)?;
-        guard.try_lock()?;
+        guard.try_lock_file()?;
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(
             format!("{error:#}").contains(&format!("rename room is busy at {}", peer.display()))
@@ -2987,7 +2986,7 @@ mod tests {
         fs::create_dir_all(peer.join("jobs"))?;
         let runner_path = peer.join("jobs/side-job.run");
         let runner = File::create(&runner_path)?;
-        runner.lock()?;
+        runner.lock_file()?;
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("side-job.run"));
         assert!(old.exists());

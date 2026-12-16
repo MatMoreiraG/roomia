@@ -101,7 +101,7 @@ impl Repair {
                 ..Self::default()
             });
         }
-        let directory = directory.canonicalize()?;
+        let directory = roomia_platform::fs::canonicalize(&directory)?;
         ensure!(
             !directory.starts_with(project) && !directory.starts_with(&location.workspace),
             "worktree state must be outside the workspace"
@@ -194,7 +194,7 @@ impl Repair {
         if self.records.is_empty() {
             return Ok(());
         }
-        let directory = root.join("worktrees").canonicalize()?;
+        let directory = roomia_platform::fs::canonicalize(root.join("worktrees"))?;
         for id in &self.records {
             let layout = Layout::for_key(room_key, id, project.to_owned(), &directory);
             Worktree::load_at(&layout, id)
@@ -290,8 +290,10 @@ fn valid_id(id: &str) -> bool {
 
 fn prepare_linked_project(location: &RoomLocation, gitfile: &Path) -> Result<FileEdit> {
     let project = &location.recorded_workspace;
-    let admin =
-        PathBuf::from(git_text(project, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?;
+    let admin = roomia_platform::fs::canonicalize(PathBuf::from(git_text(
+        project,
+        &["rev-parse", "--absolute-git-dir"],
+    )?))?;
     let (common, _) = shared_git(project)?;
     ensure!(
         admin.parent() == Some(&common.join("worktrees"))
@@ -303,7 +305,7 @@ fn prepare_linked_project(location: &RoomLocation, gitfile: &Path) -> Result<Fil
     let before = FileEdit::read(&back)?;
     let target = Path::new(std::str::from_utf8(&before)?.trim_end_matches('\n'));
     ensure!(
-        admin.join(target).canonicalize()? == gitfile,
+        roomia_platform::fs::canonicalize(admin.join(target))? == gitfile,
         "linked project Git back-pointer changed"
     );
     let new_gitfile = location.workspace.join(".git");
@@ -344,7 +346,7 @@ fn prepare_record(
     );
     for dir in [&worktree.path, &worktree.git_dir] {
         ensure!(
-            dir.canonicalize()? == *dir,
+            roomia_platform::fs::canonicalize(dir)? == *dir,
             "unexpected checkout or Git admin directory"
         );
     }
@@ -377,7 +379,7 @@ fn prepare_record(
         old_alternates == worktree.alternates
             && Path::new(old_objects).is_absolute()
             && !old_objects.contains('\n')
-            && Path::new(old_objects).canonicalize()? == objects,
+            && roomia_platform::fs::canonicalize(Path::new(old_objects))? == objects,
         "the job changed its Git object alternates"
     );
     let new_git_dir = location.remap_path(git_dir);

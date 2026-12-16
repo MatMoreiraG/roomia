@@ -28,7 +28,12 @@ pub(crate) fn birth(pid: u32) -> Option<u64> {
     crate::linux::birth(pid)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn birth(pid: u32) -> Option<u64> {
+    crate::macos::birth(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn birth(_pid: u32) -> Option<u64> {
     None
 }
@@ -44,7 +49,11 @@ pub(crate) fn is_running(pid: u32, birth_time: Option<u64>) -> bool {
     {
         crate::linux::alive(pid)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::alive(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Command::new("ps")
             .args(["-p", &pid.to_string()])
@@ -60,9 +69,44 @@ pub(crate) fn command_line(pid: u32) -> Option<Vec<OsString>> {
     crate::linux::command_line(pid)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn command_line(pid: u32) -> Option<Vec<OsString>> {
+    crate::macos::command_line(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn command_line(_pid: u32) -> Option<Vec<OsString>> {
     None
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn environment(pid: u32) -> io::Result<Vec<OsString>> {
+    crate::linux::environment(pid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn environment(pid: u32) -> io::Result<Vec<OsString>> {
+    crate::macos::environment(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn environment(_pid: u32) -> io::Result<Vec<OsString>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn terminal(pid: u32) -> io::Result<crate::process::Terminal> {
+    crate::linux::terminal(pid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn terminal(pid: u32) -> io::Result<crate::process::Terminal> {
+    crate::macos::terminal(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn terminal(_pid: u32) -> io::Result<crate::process::Terminal> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(target_os = "linux")]
@@ -70,7 +114,12 @@ pub(crate) fn list() -> Vec<ProcInfo> {
     crate::linux::list()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn list() -> Vec<ProcInfo> {
+    crate::macos::list()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn list() -> Vec<ProcInfo> {
     Vec::new()
 }
@@ -282,7 +331,6 @@ pub(crate) fn take_terminal(cmd: &mut Command) {
 
 // ---- pty ----
 
-#[cfg(target_os = "linux")]
 pub(crate) fn open_pty(rows: u16, cols: u16) -> io::Result<crate::pty::Pty> {
     let size = nix::pty::Winsize {
         ws_row: rows,
@@ -295,14 +343,6 @@ pub(crate) fn open_pty(rows: u16, cols: u16) -> io::Result<crate::pty::Pty> {
         master: File::from(pty.master),
         slave: File::from(pty.slave),
     })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn open_pty(_rows: u16, _cols: u16) -> io::Result<crate::pty::Pty> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "pseudo-terminals are implemented only on Linux",
-    ))
 }
 
 // ---- crash ----
@@ -446,6 +486,25 @@ pub(crate) fn file_key(meta: &Metadata) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+pub(crate) fn random_fill(bytes: &mut [u8]) -> io::Result<()> {
+    use std::io::Read;
+    File::open("/dev/urandom")?.read_exact(bytes)
+}
+
+pub(crate) fn handle_key(file: &File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+pub(crate) fn path_key(path: &Path, follow: bool) -> io::Result<(u64, u64)> {
+    let meta = if follow {
+        fs::metadata(path)?
+    } else {
+        fs::symlink_metadata(path)?
+    };
+    Ok((meta.dev(), meta.ino()))
+}
+
 pub(crate) fn link_count(meta: &Metadata) -> u64 {
     meta.nlink()
 }
@@ -460,6 +519,10 @@ pub(crate) fn open_lock_target(dir: &Path) -> io::Result<File> {
 
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+pub(crate) fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> io::Result<()> {
+    File::open(dir)?.set_modified(time)
 }
 
 pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
@@ -824,6 +887,7 @@ mod tests {
         process::forward_stop_to(0).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn freeze_and_thaw_stop_and_resume_a_group() {
         assert!(process::freeze(0).is_err());
@@ -844,6 +908,7 @@ mod tests {
         child.child().wait().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_helpers_read_proc() {
         let me = std::process::id();
@@ -858,6 +923,7 @@ mod tests {
         assert!(process::environ_has(me, b"ROOMIA_PLATFORM_NEVER_SET=1").is_ok());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn signal_checked_signals_only_a_verified_process() {
         let mut cmd = Command::new("sleep");
@@ -959,25 +1025,27 @@ mod tests {
 
     #[test]
     fn lock_dir_excludes_other_holders_until_dropped() {
+        use crate::fs::FileLock as _;
         let temp = tempfile::tempdir().unwrap();
         let held = pfs::lock_dir(temp.path()).unwrap();
         let contender = File::open(temp.path()).unwrap();
         assert!(matches!(
-            contender.try_lock(),
+            contender.try_lock_file(),
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        contender.try_lock().unwrap();
+        contender.try_lock_file().unwrap();
     }
 
     #[test]
     fn lock_dir_releases_with_an_inherited_descriptor() {
+        use crate::fs::FileLock as _;
         let temp = tempfile::tempdir().unwrap();
         let held = pfs::lock_dir(temp.path()).unwrap();
         let inherited = held.0.try_clone().unwrap();
         let contender = File::open(temp.path()).unwrap();
         drop(held);
-        contender.try_lock().unwrap();
+        contender.try_lock_file().unwrap();
         drop(inherited);
     }
 
@@ -1002,9 +1070,9 @@ mod tests {
         symlink(&real, &link).unwrap();
         assert_eq!(
             pfs::canonicalize(&link).unwrap(),
-            real.canonicalize().unwrap()
+            fs::canonicalize(&real).unwrap()
         );
-        assert!(pfs::canonicalize(&temp.path().join("missing")).is_err());
+        assert!(pfs::canonicalize(temp.path().join("missing")).is_err());
     }
 
     #[test]
@@ -1034,6 +1102,7 @@ mod tests {
 
     #[test]
     fn hold_file_takes_the_std_and_the_ofd_lock() {
+        use crate::fs::FileLock as _;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("worker");
         let file = OpenOptions::new()
@@ -1045,7 +1114,7 @@ mod tests {
         assert!(lock::is_held(&path));
         let second = File::open(&path).unwrap();
         assert!(matches!(
-            second.try_lock(),
+            second.try_lock_file(),
             Err(fs::TryLockError::WouldBlock)
         ));
         let again = OpenOptions::new().append(true).open(&path).unwrap();
@@ -1059,12 +1128,13 @@ mod tests {
 
     #[test]
     fn is_held_sees_a_legacy_flock_on_an_empty_file() {
+        use crate::fs::FileLock as _;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("legacy");
         let file = File::create(&path).unwrap();
-        file.lock().unwrap();
+        file.lock_file().unwrap();
         assert!(lock::is_held(&path));
-        file.unlock().unwrap();
+        file.unlock_file().unwrap();
         assert!(!lock::is_held(&path));
     }
 

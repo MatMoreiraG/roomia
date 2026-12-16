@@ -13,6 +13,7 @@
 //! arguments and the merge rules that land commits), `[tests]`, the workspace path and the leader
 //! itself never are, and a profile that marks one is refused.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -238,10 +239,11 @@ fn json(value: &toml::Value) -> Option<serde_json::Value> {
 pub(crate) fn lock_log(room: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(room.join(LOG))
         .with_context(|| format!("opening {}", room.join(LOG).display()))?;
-    file.lock()?;
+    file.lock_file()?;
     Ok(file)
 }
 

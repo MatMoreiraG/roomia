@@ -45,7 +45,7 @@ fn run_statusline(mut command: Command, args: &[&str], input: &[u8]) -> Result<O
 
 #[test]
 fn app_statusline_records_raw_input_and_saves_the_leaders_reading() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
     let room = home.join(".roomia");
     fs::create_dir_all(room.join("jobs"))?;
@@ -113,8 +113,8 @@ fn app_statusline_records_raw_input_and_saves_the_leaders_reading() -> Result<()
 fn app_statusline_still_updates_the_leaders_session() -> Result<()> {
     use roomia_core::leaders::{self, Record};
 
-    let root = tempfile::tempdir()?;
-    let home = root.path().canonicalize()?;
+    let root = roomia_core::canonical_tempdir()?;
+    let home = roomia_core::platform::os::fs::canonicalize(root.path())?;
     let room = home.join(".roomia");
     let leaders_dir = home.join(".local/state/roomia/leaders");
     let status_path = home.join("app-status.json");
@@ -172,7 +172,7 @@ fn app_statusline_still_updates_the_leaders_session() -> Result<()> {
 
 #[test]
 fn discovers_rooms_and_stays_silent_on_garbage_or_missing_room() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
     let room = home.join("project/.roomia");
     let other = home.join("elsewhere");
@@ -219,7 +219,7 @@ fn discovers_rooms_and_stays_silent_on_garbage_or_missing_room() -> Result<()> {
 
 #[test]
 fn standalone_shows_jobs_and_codex_quota_without_ingesting_stdin() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
     let room = roomia_core::room::Room::init(home.join(".roomia"))?;
     let sessions = home.join("leader/sessions");
@@ -289,7 +289,7 @@ fn standalone_shows_jobs_and_codex_quota_without_ingesting_stdin() -> Result<()>
 
 #[test]
 fn standalone_keeps_an_unlinked_opencode_directory_separate_from_primary() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
     roomia_core::room::Room::init(home.join(".roomia"))?;
     let now = Utc::now();
@@ -324,7 +324,7 @@ fn standalone_keeps_an_unlinked_opencode_directory_separate_from_primary() -> Re
 
 #[test]
 fn saves_the_leaders_quota_even_when_there_are_no_jobs() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
     let room = home.join(".roomia");
     fs::create_dir(&room)?;
@@ -376,7 +376,7 @@ fn saves_the_leaders_quota_even_when_there_are_no_jobs() -> Result<()> {
 
 #[test]
 fn saves_the_leaders_quota_from_a_folder_without_a_room() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
     let elsewhere = home.join("notes");
     fs::create_dir(&elsewhere)?;
@@ -398,7 +398,7 @@ fn saves_the_leaders_quota_from_a_folder_without_a_room() -> Result<()> {
 
 #[test]
 fn caches_claude_statusline_readings_per_account() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
     let room = roomia_core::room::Room::init(home.join(".roomia"))?;
     let second = home.join("second");
@@ -448,10 +448,9 @@ fn caches_claude_statusline_readings_per_account() -> Result<()> {
 /// A leader session running from `~/.claude-claude2` (the owner's interactive launcher) is the
 /// registered account claude2, not an unknown account or the primary: its status line reading
 /// lands on claude2, the briefing names it as the leader and lists the primary as an agent.
-#[cfg(unix)]
 #[test]
 fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
     let room = roomia_core::room::Room::init(home.join("project/.roomia"))?;
     let jobs_dir = home.join(".config/roomia/accounts/claude2");
@@ -465,10 +464,7 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
     let bin = home.join("bin");
     fs::create_dir(&bin)?;
     fs::write(bin.join("claude"), "#!/bin/sh\nexit 0\n")?;
-    fs::set_permissions(
-        bin.join("claude"),
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )?;
+    roomia_core::make_test_program(bin.join("claude"))?;
     let reset = (Utc::now() + TimeDelta::hours(4)).timestamp();
     let reading = |used| {
         serde_json::to_vec(&json!({

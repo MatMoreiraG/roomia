@@ -16,6 +16,7 @@
 //! never inside it) and deleted after the lock is released. A failure is logged in the job's
 //! merge log and on stderr, and never fails the caller.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions, TryLockError},
@@ -124,7 +125,7 @@ fn release_into(room: &Room, id: &str, release: &mut Release) -> Result<()> {
     let moved = match fs::symlink_metadata(&checkout) {
         Ok(meta) if meta.is_dir() => {
             ensure!(
-                checkout.canonicalize()? == checkout,
+                roomia_platform::fs::canonicalize(&checkout)? == checkout,
                 "the job checkout path {} was redirected",
                 checkout.display()
             );
@@ -226,7 +227,9 @@ fn move_out(
             ],
         )?;
         if !files.stdout.is_empty() {
-            tracked.push(folder.display().to_string());
+            tracked.push(
+                String::from_utf8_lossy(&roomia_platform::fs::git_path_bytes(&folder)).into_owned(),
+            );
             continue;
         }
         let name = folder.to_string_lossy().replace(['/', '\\'], "%");
@@ -334,7 +337,7 @@ fn build_lock_held(target: &Path) -> bool {
     let held = |lock: PathBuf| {
         fs::symlink_metadata(&lock).is_ok_and(|meta| meta.is_file())
             && File::open(&lock)
-                .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+                .is_ok_and(|file| matches!(file.try_lock_file(), Err(TryLockError::WouldBlock)))
     };
     let Ok(entries) = fs::read_dir(target) else {
         return false;
@@ -402,7 +405,7 @@ mod tests {
 
     fn project() -> Result<(tempfile::TempDir, Room)> {
         let dir = tempfile::tempdir()?;
-        let project = dir.path().canonicalize()?.join("project");
+        let project = roomia_platform::fs::canonicalize(dir.path())?.join("project");
         fs::create_dir(&project)?;
         worktree_git(&project, ["init", "-q", "-b", "main"])?;
         fs::write(project.join(".gitignore"), "target/\n")?;
@@ -453,7 +456,7 @@ mod tests {
         release
             .deleted
             .iter()
-            .map(|(folder, _)| folder.display().to_string())
+            .map(|(folder, _)| folder.display().to_string().replace('\\', "/"))
             .collect()
     }
 
@@ -610,7 +613,7 @@ mod tests {
 
         // A build lock held by a process working elsewhere also keeps it.
         let lock = File::create(target.join("debug/.cargo-lock"))?;
-        lock.lock()?;
+        lock.lock_file()?;
         let kept = release(&room, job.id());
         assert!(
             kept.kept

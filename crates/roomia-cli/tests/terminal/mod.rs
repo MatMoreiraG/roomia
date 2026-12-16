@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn terminal_output(command: &mut Command) -> Result<std::process::Output> {
     use std::{
         io,
@@ -27,13 +27,8 @@ pub fn terminal_output(command: &mut Command) -> Result<std::process::Output> {
         "cannot unlock PTY: {}",
         io::Error::last_os_error()
     );
-    let slave = unsafe { libc::ioctl(fd, libc::TIOCGPTPEER, flags) };
-    anyhow::ensure!(
-        slave >= 0,
-        "cannot open PTY slave: {}",
-        io::Error::last_os_error()
-    );
-    let slave = unsafe { fs::File::from_raw_fd(slave) };
+    let slave = open_slave(fd, flags)
+        .with_context(|| format!("cannot open PTY slave: {}", io::Error::last_os_error()))?;
     let dir = command
         .get_current_dir()
         .context("missing fixture directory")?;
@@ -74,7 +69,7 @@ printf '%s\n' "$?" > "$status"
                 0 => {}
                 _ => libc::_exit(0),
             }
-            if libc::setsid() < 0 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -105,4 +100,37 @@ printf '%s\n' "$?" > "$status"
         })?;
     output.status = std::process::ExitStatus::from_raw(code << 8);
     Ok(output)
+}
+
+#[cfg(target_os = "linux")]
+fn open_slave(master: libc::c_int, flags: libc::c_int) -> std::io::Result<fs::File> {
+    use std::os::fd::FromRawFd;
+
+    let slave = unsafe { libc::ioctl(master, libc::TIOCGPTPEER, flags) };
+    if slave < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_fd(slave) })
+}
+
+/// macOS has no `TIOCGPTPEER`: ask the master for the slave's name and open it.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_slave(master: libc::c_int, flags: libc::c_int) -> std::io::Result<fs::File> {
+    use std::{
+        ffi::CStr,
+        os::{fd::FromRawFd, unix::ffi::OsStrExt},
+    };
+
+    let mut name = [0 as libc::c_char; 128];
+    if unsafe { libc::ioctl(master, libc::TIOCPTYGNAME as _, name.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let path = unsafe { CStr::from_ptr(name.as_ptr()) };
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let slave = unsafe { libc::open(path.as_ptr(), flags) };
+    if slave < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_fd(slave) })
 }

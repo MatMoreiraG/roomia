@@ -1,5 +1,6 @@
 //! Consent and lease data stored in grants.toml.
 
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
@@ -256,7 +257,7 @@ impl Grants {
             .read(true)
             .write(true)
             .open(path.with_extension("lock"))?;
-        lock.lock()?;
+        lock.lock_file()?;
         let mut grants = Self::read(path)?;
         let result = change(&mut grants)?;
         grants.write(path)?;

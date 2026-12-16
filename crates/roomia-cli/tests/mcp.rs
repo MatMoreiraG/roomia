@@ -1,12 +1,10 @@
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 #[path = "mcp/job_channel.rs"]
 mod job_channel;
@@ -69,7 +67,7 @@ impl FixtureDir {
 #[test]
 fn sandbox_fixtures_avoid_the_directories_the_sandbox_masks() -> Result<()> {
     let dir = fixture_dir()?;
-    let base = dir.path().canonicalize()?;
+    let base = roomia_core::platform::os::fs::canonicalize(dir.path())?;
     assert!(!base.starts_with("/tmp") && !base.starts_with("/var/tmp"));
     Ok(())
 }
@@ -90,10 +88,19 @@ fn fixture_command(program: &str, fixture: &Path) -> Command {
         // The suite runs both ways: `ROOMIA_CALLS_RUNNER=detached cargo test` (comms C11).
         .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
         .stdin(Stdio::null())
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            roomia_core::platform::os::dirs::null_device(),
+        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CEILING_DIRECTORIES", fixture.parent().unwrap())
         .current_dir(fixture);
+    // Windows programs need the system folder, and temp files go to TEMP and TMP.
+    #[cfg(windows)]
+    command
+        .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+        .env("TEMP", fixture)
+        .env("TMP", fixture);
     command
 }
 
@@ -102,26 +109,30 @@ fn roomia_command(fixture: &Path) -> Command {
 }
 
 fn write_fixture_script(path: &Path, script: &str) -> Result<()> {
-    // The writer alone opens the executable for writing. Parallel test threads can fork
-    // without inheriting that descriptor and causing an exec to fail with ETXTBSY.
-    let mut writer = Command::new("/usr/bin/tee")
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let written = writer.stdin.take().unwrap().write_all(script.as_bytes());
-    let output = writer.wait_with_output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "could not write {} ({}): {}",
-        path.display(),
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    written?;
     #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    {
+        // The writer alone opens the executable for writing. Parallel test threads can fork
+        // without inheriting that descriptor and causing an exec to fail with ETXTBSY.
+        let mut writer = Command::new("/usr/bin/tee")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let written = writer.stdin.take().unwrap().write_all(script.as_bytes());
+        let output = writer.wait_with_output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "could not write {} ({}): {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        written?;
+    }
+    #[cfg(not(unix))]
+    fs::write(path, script)?;
+    roomia_core::make_test_program(path)?;
     Ok(())
 }
 
@@ -141,11 +152,14 @@ fn cli(room: &Room, fixture: &Path) -> Command {
 }
 
 fn fixture_git(workspace: &Path) -> Command {
-    let mut command = Command::new("/usr/bin/git");
+    let mut command = Command::new(roomia_core::test_git_program());
     command
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            roomia_core::platform::os::dirs::null_device(),
+        )
         .current_dir(workspace);
     command
 }
@@ -316,7 +330,6 @@ fn answer_call_default_request(
     })
 }
 
-#[cfg(unix)]
 #[test]
 fn leader_model_override_needs_model_reason_and_approval_from_call_defaults() -> Result<()> {
     let dir = fixture_dir()?;
@@ -338,7 +351,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."
 echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -412,6 +425,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn leader_call_limit_counts_unread_successes_and_failures() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -436,7 +453,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."
 echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -528,6 +545,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 /// job, and the CLI meets the leader's unread lock like MCP. Inline (the default) keeps the old
 /// path: an in-process sync job and no lock for the CLI.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn detached_runner_sends_cli_calls_through_the_one_door() -> Result<()> {
     for detached in [false, true] {
         let dir = fixture_dir()?;
@@ -610,6 +631,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_finish_survives_a_server_restart_and_reaches_the_inbox_once() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -730,7 +755,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let tool_data = |name, args| -> Result<Value> {
         Ok(data(
             &transcript(&room, fixture, &[tool(1, name, args)], false)?[0],
@@ -896,7 +921,10 @@ fn init_without_a_room_creates_dot_roomia_working_on_the_project() -> Result<()>
     assert!(init()?.status.success());
     assert!(!dir.path().join("room").exists());
     let room = Room::open(dir.path().join(".roomia"))?;
-    assert_eq!(room.workspace(), dir.path().canonicalize()?);
+    assert_eq!(
+        room.workspace(),
+        roomia_core::platform::os::fs::canonicalize(dir.path())?
+    );
     // An existing `./room` is re-initialized instead.
     let legacy = Room::init(dir.path().join("room"))?;
     fs::remove_file(legacy.path().join("minutes.md"))?;
@@ -921,7 +949,10 @@ fn init_records_canonical_workspace_and_status_reports_it() -> Result<()> {
     );
 
     let room = Room::open(dir.path().join("room"))?;
-    assert_eq!(room.workspace(), workspace.canonicalize()?);
+    assert_eq!(
+        room.workspace(),
+        roomia_core::platform::os::fs::canonicalize(&workspace)?
+    );
     assert!(room.path().join("room.toml").is_file());
     let response = transcript(
         &room,
@@ -1071,6 +1102,10 @@ fn scripted_conversation() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn delegates_and_refuses_exhausted_quota() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -1087,7 +1122,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
 "#
         ),
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
 
     let call = tool(
         1,
@@ -1184,6 +1219,10 @@ fn job_records(room: &Room) -> Result<usize> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -1251,6 +1290,10 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -1391,11 +1434,15 @@ fn a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists() -> Result<(
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn continues_jobs_and_reports_per_call_costs() -> Result<()> {
     let dir = fixture_dir()?;
     let workspace = dir.path().join("workspace");
     fs::create_dir(&workspace)?;
-    std::os::unix::fs::symlink("/usr/bin/git", dir.path().join("git"))?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     let run_git = |args: &[&str]| -> Result<()> {
         let output = fixture_git(&workspace).args(args).output()?;
         assert!(
@@ -1454,7 +1501,7 @@ printf '{"type":"item.completed","item":{"type":"agent_message","text":"Reply fr
 printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens":%s,"output_tokens":%s},"context_start":100,"context_end":150,"steps":2}\n' "$((count * 250))" "$((count * 30))" "$((count * 7))"
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let mcp = |name: &str, args: Value| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -1574,6 +1621,10 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn uses_claude_compaction_when_supported_and_records_fallback() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -1603,7 +1654,7 @@ echo '{"type":"assistant","message":{"id":"msg","usage":{"input_tokens":120001,"
 echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"output_tokens":2}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let call = |args: Value| -> Result<Value> {
         Ok(data(
             &transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?[0],
@@ -1641,6 +1692,10 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn route_and_call_agent_accept_a_kind_listed_in_routes() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -1666,7 +1721,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
     ] {
         let path = dir.path().join(name);
         fs::write(&path, script)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(path)?;
     }
     let response = transcript(
         &room,
@@ -1703,7 +1758,6 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     let dir = fixture_dir()?;
@@ -1714,7 +1768,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     )?;
     let path = dir.path().join("codex");
     fs::write(&path, "#!/bin/sh\nexit 0\n")?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(path)?;
     let log: String = [("a", 100_000), ("b", 300_000)]
         .into_iter()
         .map(|(job, tokens)| {
@@ -1786,7 +1840,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         &opencode,
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"s\",\"part\":{\"text\":\"done\"}}'\n",
     )?;
-    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&opencode)?;
     let configured_reply = transcript(
         &room,
         dir.path(),
@@ -1851,6 +1905,10 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn routes_and_retries_light_calls_with_scripted_agents() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -2044,7 +2102,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
     let dir = fixture_dir()?;
@@ -2060,7 +2117,7 @@ fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
         &codex,
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"cap-warning\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}'\n",
     )?;
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&codex)?;
 
     let long_task = "review ".repeat(220);
     let replies = transcript(
@@ -2146,7 +2203,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Job reply"
 echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":4,"output_tokens":3}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let mcp = |name: &str, args: Value| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -2445,7 +2502,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert!(status(cancel_id)?["seen_at"].is_null());
     let child_lock = fs::File::open(room.path().join("cancel-child.lock"))?;
     assert!(matches!(
-        child_lock.try_lock(),
+        child_lock.try_lock_file(),
         Err(fs::TryLockError::WouldBlock)
     ));
     // Fresh calls of one agent run side by side; a continuing one waits for the running call.
@@ -2481,7 +2538,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert_eq!(status(cancel_id)?["error"], "cancelled");
     let deadline = Instant::now() + Wait::from_secs(30);
     loop {
-        match child_lock.try_lock() {
+        match child_lock.try_lock_file() {
             Ok(()) => break,
             Err(fs::TryLockError::WouldBlock) => {
                 anyhow::ensure!(
@@ -2575,7 +2632,6 @@ fn agent_manual_leader_returns_the_leader_card() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn call_agent_is_refused_until_a_stale_agent_card_is_read_again() -> Result<()> {
     let dir = fixture_dir()?;
@@ -2689,7 +2745,6 @@ fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let dir = fixture_dir()?;
@@ -2700,7 +2755,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
         &copier,
         format!("#!/bin/sh\n/bin/cat > '{}'\n", clipboard.display()),
     )?;
-    fs::set_permissions(&copier, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&copier)?;
 
     let versions = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
     let mut requests: Vec<_> = versions
@@ -2764,10 +2819,11 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let id = jobs[0]["id"].as_str().unwrap();
     assert_eq!(jobs[0]["agent"], "agy");
     assert_eq!(jobs[0]["status"], "handoff");
-    let files = room.path().join("deliverables/handoff");
+    let files = room.path().join("deliverables").join("handoff");
     let task = files.join(format!("{id}.md"));
     let result = files.join(format!("{id}.result.md"));
-    assert!(paste.contains(task.to_str().unwrap()));
+    // The instruction names the task file as a JSON string.
+    assert!(paste.contains(serde_json::to_string(&task)?.trim_matches('"')));
     let written = fs::read_to_string(task)?;
     assert!(written.contains("Review this plan.\nUse three bullets."));
     assert!(written.contains(result.to_str().unwrap()));
@@ -3468,6 +3524,10 @@ fn handoff_prompt_refuses_malformed_arguments_and_blank_tasks() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn job_status_and_quota_answer_while_a_sync_call_is_running() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -3481,7 +3541,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"slow"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let mut child = mcp(&room, dir.path())?;
     let mut input = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -3518,6 +3578,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn auto_does_not_retry_edits_replies_or_successful_processes() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -3536,9 +3600,9 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"fallback reply"}}'
 "#,
     )?;
-    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fallback)?;
     fs::write(&fake, "#!/nonexistent-roomia-fixture\n")?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let call = || -> Result<Value> {
         Ok(transcript(
             &room,
@@ -3665,23 +3729,31 @@ impl WorktreeFixture {
         }
         fs::write(fixture.room.path().join("routing.toml"), routing)?;
         trust_fixture(&fixture.room, fixture.root.path())?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("/usr/bin/git", fixture.root.path().join("git"))?;
+        roomia_core::link_test_program(
+            fixture.root.path(),
+            "git",
+            &roomia_core::test_git_program(),
+        )?;
         let script = fixture.root.path().join("codex");
         write_fixture_script(
             &script,
             r#"#!/bin/sh
 set -eu
 name=${CODEX_HOME##*/}
-printf '%s' "$PWD" > "$CODEX_HOME/cwd"
+name=${name##*\\}
+# Git for Windows' sh keeps $PWD in POSIX form; roomia sees the Windows path.
+if cwd=$(pwd -W 2>/dev/null); then cwd=$(printf '%s' "$cwd" | /usr/bin/tr / '\\'); else cwd=$PWD; fi
+printf '%s' "$cwd" > "$CODEX_HOME/cwd"
 if [ -f .git ]; then
     test ! -e .roomia
     git branch --show-current > "$CODEX_HOME/branch"
 fi
 hold() {
-    for attempt in $(/usr/bin/seq 1 1200); do
+    attempt=0
+    while [ "$attempt" -lt 6000 ]; do
         [ -e "$CODEX_HOME/release" ] && return
         /bin/sleep 0.05
+        attempt=$((attempt + 1))
     done
     return 1
 }
@@ -3857,7 +3929,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         let testing = self.root.path().join("testing");
         let release = self.root.path().join("release-tests");
         self.set_tests(&format!(
-            ": > '{}'; for attempt in $(/usr/bin/seq 1 1200); do [ -e '{}' ] && exit 0; /bin/sleep 0.05; done; exit 1",
+            ": > '{}'; attempt=0; while [ \"$attempt\" -lt 6000 ]; do [ -e '{}' ] && exit 0; /bin/sleep 0.05; attempt=$((attempt + 1)); done; exit 1",
             testing.display(),
             release.display()
         ))?;
@@ -3881,6 +3953,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn isolated_chairs_run_together_and_merge_distinct_files() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
@@ -3942,6 +4018,10 @@ fn isolated_chairs_run_together_and_merge_distinct_files() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_retesting()
 -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
@@ -3950,7 +4030,7 @@ fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_r
     // Fails while `fixed` is missing, printing a long output of which only a digest may travel.
     fixture.set_tests(&format!(
         "echo ran >> '{}'; if [ -f fixed ]; then exit 0; fi; \
-         for n in $(/usr/bin/seq 1 300); do echo \"noise line $n\"; done; \
+         n=1; while [ \"$n\" -le 300 ]; do echo \"noise line $n\"; n=$((n + 1)); done; \
          echo 'error: fixed is missing'; echo ' --> src/lib.rs:1:1'; exit 1",
         runs.display()
     ))?;
@@ -3996,9 +4076,9 @@ fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_r
 #[test]
 fn rooms_rename_replays_claude_local_channel_and_restores_it_on_failure() -> Result<()> {
     let fixture = WorktreeFixture::new(false, "required")?;
-    let root = fixture.root.path().canonicalize()?;
-    let project = fixture.room.workspace().canonicalize()?;
-    let room = fixture.room.path().canonicalize()?;
+    let root = roomia_core::platform::os::fs::canonicalize(fixture.root.path())?;
+    let project = roomia_core::platform::os::fs::canonicalize(fixture.room.workspace())?;
+    let room = roomia_core::platform::os::fs::canonicalize(fixture.room.path())?;
     let leader = project.join("leader folder");
     fs::create_dir(&leader)?;
     let room_id = fixture.room.enroll()?.to_string();
@@ -4164,9 +4244,9 @@ esac
 #[test]
 fn rooms_rename_keeps_the_worktree_queue_leader_history_and_trust() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
-    let root = fixture.root.path().canonicalize()?;
-    let project = fixture.room.workspace().canonicalize()?;
-    let room = fixture.room.path().canonicalize()?;
+    let root = roomia_core::platform::os::fs::canonicalize(fixture.root.path())?;
+    let project = roomia_core::platform::os::fs::canonicalize(fixture.room.workspace())?;
+    let room = roomia_core::platform::os::fs::canonicalize(fixture.room.path())?;
     let pass = root.join("tests-pass");
     fixture.set_tests(&format!("test -e '{}'", pass.display()))?;
     let job = fixture.call(&["chair-a", "dirty", "--background"])?;
@@ -4235,7 +4315,10 @@ fn rooms_rename_keeps_the_worktree_queue_leader_history_and_trust() -> Result<()
     );
     assert!(!project.exists());
     let moved = Room::open(renamed.join(".roomia"))?;
-    assert_eq!(moved.workspace().canonicalize()?, renamed);
+    assert_eq!(
+        roomia_core::platform::os::fs::canonicalize(moved.workspace())?,
+        renamed
+    );
 
     // Worktree: the retained checkout is found from the new room.
     let leftovers = roomia_core::workspace::list_leftovers(&moved)?;
@@ -4329,6 +4412,10 @@ fn rooms_rename_keeps_the_worktree_queue_leader_history_and_trust() -> Result<()
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_the_digest()
 -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
@@ -4364,6 +4451,10 @@ fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_th
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn isolated_merge_conflict_keeps_the_losing_branch_and_both_versions() -> Result<()> {
     let fixture = WorktreeFixture::new(false, "required")?;
     let project = fixture.room.workspace();
@@ -4417,6 +4508,10 @@ fn isolated_merge_conflict_keeps_the_losing_branch_and_both_versions() -> Result
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn isolated_merge_leaves_the_dirty_main_index_and_working_files_intact() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
@@ -4464,6 +4559,10 @@ fn isolated_merge_leaves_the_dirty_main_index_and_working_files_intact() -> Resu
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     fixture.unset_worktrees()?;
@@ -4528,6 +4627,10 @@ fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Res
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn the_first_mcp_writing_call_returns_the_disk_estimate_before_its_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     fixture.unset_worktrees()?;
@@ -4597,6 +4700,10 @@ fn the_default_falls_back_quietly_outside_git() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_room_that_turns_worktrees_off_gets_no_estimate_and_shares_the_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(false, "required")?;
     let project = fixture.room.workspace();
@@ -4622,7 +4729,6 @@ fn a_room_that_turns_worktrees_off_gets_no_estimate_and_shares_the_checkout() ->
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn call_agent_report_argument_chooses_the_report_or_the_old_footer() -> Result<()> {
     let dir = fixture_dir()?;
@@ -4630,7 +4736,7 @@ fn call_agent_report_argument_chooses_the_report_or_the_old_footer() -> Result<(
     trust_fixture(&room, dir.path())?;
     roomia_core::vault::Vault::init(room.path(), &room.workspace())?;
     // The vault keeps its own Git repository; the fixture PATH has only the fake tools.
-    std::os::unix::fs::symlink("/usr/bin/git", dir.path().join("git"))?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     fs::write(
         room.path().join("routing.toml"),
         "[codex]\nsandbox = 'off'\n",
@@ -4650,7 +4756,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
             last_prompt.display()
         ),
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let replies = transcript(
         &room,
         dir.path(),
@@ -4702,6 +4808,10 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
     for enabled in [false, true] {
         let fixture = WorktreeFixture::new(enabled, "required")?;
@@ -4740,6 +4850,10 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let project = fixture.room.workspace();
@@ -4802,6 +4916,10 @@ fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Resul
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_non_git_writer_waits_for_the_shared_checkout_while_a_reader_runs() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let project = fixture.room.workspace();
@@ -4909,6 +5027,10 @@ fn unsupported_git_checkouts_fall_back_to_the_workspace_lock() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_deliverables_only_role_keeps_the_shared_checkout_path() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let result = fixture.call(&["chair-a", "deliverable", "--role", "intern"])?;
@@ -4926,6 +5048,10 @@ fn a_deliverables_only_role_keeps_the_shared_checkout_path() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn an_agent_or_seal_failure_keeps_the_worktree_and_skips_the_queue() -> Result<()> {
     for task in ["fail-agent", "seal-error write to requested.md"] {
         let fixture = WorktreeFixture::new(true, "off")?;
@@ -4964,6 +5090,10 @@ fn an_agent_or_seal_failure_keeps_the_worktree_and_skips_the_queue() -> Result<(
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_failed_job_offers_salvage_and_salvage_lands_its_kept_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let job = fixture.call(&["chair-a", "fail-agent", "--role", "senior", "--background"])?;
@@ -5010,6 +5140,10 @@ fn a_failed_job_offers_salvage_and_salvage_lands_its_kept_checkout() -> Result<(
 /// Comms C12: `job_continue` resumes the session of a job that died mid-work, through
 /// call_agent, with a note saying where it was cut off.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn job_continue_resumes_a_failed_jobs_session_with_a_cut_off_note() -> Result<()> {
     let fixture = WorktreeFixture::new(false, "off")?;
     let job = fixture.call(&["chair-a", "fail-late", "--role", "senior", "--background"])?;
@@ -5133,6 +5267,10 @@ fn job_ids(room: &Room) -> Result<Vec<String>> {
 /// so in the prompt and records the chain. Run in the background, so the start point survives
 /// the job file the runner reads.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn from_saved_starts_at_saved_commit_and_records_the_chain() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     save_stopped_job(&fixture, "parent1")?;
@@ -5169,6 +5307,10 @@ fn from_saved_starts_at_saved_commit_and_records_the_chain() -> Result<()> {
 /// C13: without saved work (no record, no `work`, or its branch gone) a `from_saved` call is
 /// refused before any job, approval card or agent run, and never falls back to a clean checkout.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn from_saved_without_work_refuses() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     stopped_record(&fixture, "nowork", Value::Null)?;
@@ -5251,6 +5393,10 @@ fn from_saved_without_work_refuses() -> Result<()> {
 /// C13: the leader's answer can combine `continue` (same session) with `from_saved` (saved
 /// work); `job_continue` passes `from_saved` through to call_agent.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn job_continue_with_from_saved_resumes_the_session_on_the_saved_work() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let job = fixture.call(&["chair-a", "fail-late", "--role", "senior", "--background"])?;
@@ -5288,6 +5434,10 @@ fn job_continue_with_from_saved_resumes_the_session_on_the_saved_work() -> Resul
 /// C13: `roomia job ID --recover` prints the Git steps for a kept checkout, for people; a job
 /// without one says so.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn job_recover_prints_the_git_steps_for_a_kept_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let job = fixture.call(&["chair-a", "fail-agent", "--role", "senior", "--background"])?;
@@ -5690,6 +5840,10 @@ fn cancelling_during_queue_tests_keeps_the_worktree_and_cancelling_after_landing
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn isolated_merge_refuses_to_overwrite_a_main_file_git_ignores() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
@@ -5725,8 +5879,8 @@ fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()>
     let path = fixture.cwd("chair-a")?;
     assert!(
         error.contains(&format!(
-            "protected path changed: {}/protected",
-            path.display()
+            "protected path changed: {}",
+            path.join("protected").display()
         )),
         "{error}"
     );
@@ -5739,6 +5893,10 @@ fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()>
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn isolated_merge_cleans_job_files_and_preserves_main_ignored_files() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
@@ -5821,12 +5979,15 @@ printf '%s\n' '{"type":"thread.started","thread_id":"workspace-fixture"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    #[cfg(unix)]
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     Ok(room)
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn read_only_jobs_run_while_a_writer_holds_the_workspace() -> Result<()> {
     let dir = fixture_dir()?;
     let room = workspace_lock_fixture(dir.path())?;
@@ -5919,6 +6080,10 @@ fn start_job(room: &Room, root: &Path, agent: &str, task: &str, read_only: bool)
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn workspace_waiter_lists_live_shared_holders_after_a_runner_crashes() -> Result<()> {
     let dir = fixture_dir()?;
     let root = dir.path();
@@ -5970,6 +6135,10 @@ fn workspace_waiter_lists_live_shared_holders_after_a_runner_crashes() -> Result
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn failing_reader_does_not_get_a_writers_changes_or_audit_findings() -> Result<()> {
     let dir = fixture_dir()?;
     let root = dir.path();
@@ -6004,7 +6173,6 @@ fn failing_reader_does_not_get_a_writers_changes_or_audit_findings() -> Result<(
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> Result<()> {
     let dir = fixture_dir()?;
@@ -6012,7 +6180,7 @@ fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> R
     let room = Room::init(root)?;
     let control = root.join("llm-local");
     fs::write(&control, "#!/bin/sh\nexit 1\n")?;
-    fs::set_permissions(&control, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&control)?;
     for background in [false, true] {
         let mut call = cli(&room, root);
         call.args(OUTSIDE_CALL).args(["local", "summarise"]);
@@ -6033,6 +6201,10 @@ fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> R
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn local_intern_waits_for_the_lock_and_reports_its_deliverable() -> Result<()> {
     let dir = fixture_dir()?;
     let root = dir.path();
@@ -6047,7 +6219,7 @@ printf 'local result\n' > deliverables/local.md || exit 3
 printf '%s\n' '{"type":"text","sessionID":"local-intern","part":{"text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
     let control = root.join("llm-local");
     fs::write(
         &control,
@@ -6059,7 +6231,7 @@ case "$1" in
 esac
 "#,
     )?;
-    fs::set_permissions(control, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(control)?;
     let writer = start_workspace_job(&room, root, "codex", "hold-workspace")?;
     wait_for_file(&room.path().join("writer-started"))?;
 
@@ -6101,6 +6273,10 @@ esac
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_second_workspace_writer_waits_and_is_audited() -> Result<()> {
     let dir = fixture_dir()?;
     let root = dir.path();
@@ -6138,6 +6314,10 @@ fn a_second_workspace_writer_waits_and_is_audited() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> Result<()> {
     let dir = fixture_dir()?;
     let room = workspace_lock_fixture(dir.path())?;
@@ -6228,15 +6408,13 @@ fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> R
 #[cfg(target_os = "linux")]
 #[test]
 fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
-    use std::os::unix::fs::symlink;
-
     let dir = fixture_dir()?;
     let work = dir.path().join("project");
     fs::create_dir(&work)?;
     let a = Room::init_with_workspace(dir.path().join("a"), Some(&work))?;
     let b = Room::init(dir.path().join("b"))?;
     let alias = dir.path().join("alias");
-    symlink(&work, &alias)?;
+    std::os::unix::fs::symlink(&work, &alias)?;
     fs::write(
         b.path().join("room.toml"),
         format!(
@@ -6267,7 +6445,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"shared"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let opencode = dir.path().join("opencode");
     fs::write(
         &opencode,
@@ -6276,7 +6454,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
     let mut first = mcp(&a, dir.path())?;
     let mut first_input = first.stdin.take().unwrap();
     let mut first_output = BufReader::new(first.stdout.take().unwrap());
@@ -6387,6 +6565,10 @@ fn quota_reads_the_primary_codex_home_not_the_sessions() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
     let dir = fixture_dir()?;
     let home = dir.path();
@@ -6436,7 +6618,7 @@ done
 exit 4
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let start = cli(&room, home)
         .args(OUTSIDE_CALL)
         .args(["codex2", "second", "--background"])
@@ -6571,8 +6753,7 @@ fi
 "#,
     )?;
     for path in [codex, claude] {
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(path)?;
     }
     for (instance, file) in [("codex2", "config.toml"), ("claude2", "settings.json")] {
         let command = || {
@@ -6655,7 +6836,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"primary"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"primary reply"}}'
 "#,
     )?;
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&codex)?;
     fs::create_dir(room.path().join("agents"))?;
     fs::write(
         room.path().join("agents/codex2.md"),
@@ -6845,6 +7026,10 @@ fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()>
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn untrusted_rooms_ignore_widening_and_ask_before_a_higher_role() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -6865,7 +7050,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"trust-test"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let user = answer_role_request(room.path(), call_approval::Answer::Deny);
     let replies = transcript(
         &room,
@@ -6979,7 +7164,6 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn elicitation_handles_trust_promotion_and_exact_backlog_approval() -> Result<()> {
     let dir = fixture_dir()?;
@@ -6996,7 +7180,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"elicitation-test"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let task = room.path().join("backlog/task.md");
     fs::create_dir_all(task.parent().unwrap())?;
     fs::write(&task, "agent: codex\nverify: echo before\n\nA task\n")?;
@@ -7095,9 +7279,11 @@ fn a_disabled_senior_role_is_refused_without_asking() -> Result<()> {
 /// repository is still refused.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn an_senior_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<()> {
-    use std::os::unix::fs::symlink;
-
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -7109,7 +7295,7 @@ fn an_senior_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<
         room.path().join("room.toml"),
         "[workspace]\nworktrees = false\n",
     )?;
-    symlink("/usr/bin/git", dir.path().join("git"))?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     let git = |args: &[&str]| -> Result<String> {
         let output = fixture_git(room.path()).args(args).output()?;
         anyhow::ensure!(
@@ -7144,7 +7330,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"output_tok
             scratch = scratch.display()
         ),
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let replies = transcript(
         &room,
         dir.path(),
@@ -7176,9 +7362,11 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"output_tok
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn app_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
-    use std::os::unix::fs::symlink;
-
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -7193,7 +7381,7 @@ fn app_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
     )?;
     fs::create_dir(room.path().join("deploy"))?;
     fs::write(room.path().join("deploy/settings.txt"), "before")?;
-    symlink("/usr/bin/git", dir.path().join("git"))?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     let git = |args: &[&str]| -> Result<String> {
         let output = fixture_git(room.path()).args(args).output()?;
         anyhow::ensure!(
@@ -7224,7 +7412,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_tokens":8}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let request = |role| {
         tool(
             1,
@@ -7300,6 +7488,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn opencode_free_limit_falls_back_and_learns_from_stats() -> Result<()> {
     let dir = fixture_dir()?;
     let home = dir.path();
@@ -7325,7 +7517,7 @@ esac
 printf '%s\n' '{"type":"error","sessionID":"open","error":{"type":"provider.free-limit","status":429,"retryAfterMs":13250000}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
     let codex = home.join("codex");
     fs::write(
         &codex,
@@ -7334,7 +7526,7 @@ printf 'run\n' >> "$HOME/codex-runs"
 printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.completed","item":{"type":"agent_message","text":"fallback completed"}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let stats = |input| {
         fs::write(
             home.join("stats.json"),
@@ -7444,7 +7636,6 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn opencode_limit_error_leads_the_failure_and_a_known_limit_refuses_the_next_call() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7467,7 +7658,7 @@ printf 'run\n' >> "$HOME/opencode-runs"
 printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}' '{"type":"step_finish","sessionID":"open","part":{"tokens":{"input":400000,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}' '{"type":"error","sessionID":"open","error":{"type":"provider.free-limit","status":429,"retryAfterMs":13250000}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
 
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
@@ -7526,7 +7717,6 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn opencode_free_window_does_not_block_another_providers_model() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7565,7 +7755,7 @@ printf '%s\n' "$model" >> "$HOME/opencode-called"
 printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&opencode)?;
 
     let reply = transcript(
         &room,
@@ -7612,7 +7802,6 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn opencode_model_rows_skip_a_provider_without_balance() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7647,7 +7836,7 @@ esac
 printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
     let call = |id: u32| {
         transcript(
             &room,
@@ -7714,7 +7903,6 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn agy_quota_uses_supported_probe_and_routing_uses_the_cache() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7726,6 +7914,7 @@ fn agy_quota_uses_supported_probe_and_routing_uses_the_cache() -> Result<()> {
     fs::write(
         &agy,
         r#"#!/bin/sh
+printf '%s\n' "$#" "$@" > "$HOME/agy-args"
 test "$#" -eq 4 && test "$1" = -p && test "$3" = --effort && test "$4" = low || exit 11
 case "$2" in
     *'swarm tool with action "models"'*) ;;
@@ -7736,7 +7925,7 @@ IFS= read -r reset < "$HOME/agy-reset" || exit 13
 printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}\n' "$reset"
 "#,
     )?;
-    fs::set_permissions(agy, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(agy)?;
     let route = || {
         cli(&room, home)
             .args(["route", "--tier", "heavy", "review this"])
@@ -7746,15 +7935,20 @@ printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
     assert!(!home.join("agy-probes").exists());
     for _ in 0..2 {
         let output = cli(&room, home).args(["quota", "agy"]).output()?;
-        assert!(output.status.success());
-        assert!(String::from_utf8(output.stdout)?.contains("6% (read "));
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let args = fs::read_to_string(home.join("agy-args")).unwrap_or_default();
+        assert!(output.status.success(), "{stdout}{stderr}{args}");
+        assert!(
+            stdout.contains("6% (read "),
+            "{stdout}{stderr}\nargs: {args}"
+        );
     }
     assert!(route()?.status.success());
     assert_eq!(fs::read_to_string(home.join("agy-probes"))?, "probe\n");
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn agy_quota_reads_both_windows_from_usage_and_never_runs_the_model_probe() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7777,7 +7971,7 @@ printf 'usage\n' >> "$HOME/agy-calls"
 while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 "#,
     )?;
-    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&agy)?;
 
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
     assert!(output.status.success());
@@ -7789,7 +7983,6 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn agy_paid_plan_reads_per_family_windows_forces_refresh_and_routes_by_model() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7814,7 +8007,7 @@ printf 'usage\n' >> "$HOME/agy-probes"
 while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 "#,
     )?;
-    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&agy)?;
 
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
     assert!(output.status.success());
@@ -7837,7 +8030,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
     );
 
     fs::write(home.join("codex"), "#!/bin/sh\nexit 0\n")?;
-    fs::set_permissions(home.join("codex"), fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(home.join("codex"))?;
 
     // With weekly cap = 5 on agy, Claude (10% used) is refused while Gemini (3% used) is eligible.
     fs::write(
@@ -7864,7 +8057,6 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 
 /// With the Claude weekly window spent and the Gemini windows free, an agy call is checked
 /// against the window of the model it will use: the given model, else the configured default.
-#[cfg(unix)]
 #[test]
 fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7883,7 +8075,7 @@ fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<(
         &agy,
         "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$HOME/agy-usage\"\n",
     )?;
-    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&agy)?;
     fs::write(room.path().join("routing.toml"), "[agy]\nweight = 1\n")?;
     // Read the windows once so the cache holds them.
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
@@ -8035,6 +8227,10 @@ limits = { five_hour = 75 }
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn named_and_auto_calls_observe_account_caps_even_in_an_untrusted_room() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();
@@ -8066,8 +8262,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
 "#,
     )?;
     for path in [codex, claude] {
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(path)?;
     }
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
@@ -8112,6 +8307,10 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn senior_token_warning_shows_only_on_failure_and_old_role_tables_are_ignored() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();
@@ -8134,7 +8333,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_tokens":1000}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let call = tool(
         1,
         "call_agent",
@@ -8182,6 +8381,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_job_that_fails_by_token_cap_timeout_or_a_429_names_the_files_it_wrote() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();
@@ -8200,7 +8403,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":3100000,"output_tokens":1000}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
         .args(["codex", "big job"])
@@ -8367,7 +8570,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
   '{"type":"result","result":"Done","usage":{"input_tokens":1000,"output_tokens":10}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let next_reading = |used| {
         fs::write(
             room.path().join("reading"),
@@ -8935,6 +9138,10 @@ fn limits_cli_migrates_legacy_keeps_unknown_keys_and_refuses_bad_ask() -> Result
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn native_workspace_role_cannot_write_roomia_config() -> Result<()> {
     let fixture = fixture_dir()?;
     let home = fixture.path();
@@ -9055,14 +9262,17 @@ printf '%s\n' '{"type":"result","session_id":"fixture","result":"claude reply"}'
 "#,
     )?;
     for path in [codex, claude] {
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(path)?;
     }
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_rough_estimate_near_the_cap_warns_before_work_starts() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();
@@ -9091,7 +9301,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":1}}'
 "#,
     )?;
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&codex)?;
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
         .args(["codex", "small fix", "--estimate", "30"])
@@ -9135,7 +9345,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     // A healthy primary can still fall back to an account with little quota.
     let opencode = home.join("opencode");
     fs::write(&opencode, "#!/bin/sh\nexit 1\n")?;
-    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&opencode)?;
     fs::write(
         room.path().join("routing.toml"),
         "[opencode]\nweight = 9\n[codex]\nlimits = { five_hour = 80 }\n",
@@ -9166,6 +9376,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn job_result_and_room_lessons_use_the_agents_cost_history() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();
@@ -9189,7 +9403,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens":75000,"output_tokens":1000}}\n' "$tokens"
 "#,
     )?;
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&codex)?;
     let call = |id: u32, task: &str| {
         tool(
             id,
@@ -9496,6 +9710,10 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn unverified_models_are_warned_on_the_job_start_and_saved_result() -> Result<()> {
     let dir = fixture_dir()?;
     let home = dir.path();
@@ -9508,7 +9726,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"t"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let call = |id, override_cache| {
         tool(
             id,
@@ -9661,7 +9879,7 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
         assert_eq!(result["changes"], "M src/lib.rs");
         assert_eq!(
             result["partial_reply"],
-            json!(room.path().join(format!("jobs/{failed}.md")))
+            json!(room.path().join("jobs").join(format!("{failed}.md")))
         );
         assert_eq!(
             result["inbox"],
@@ -9886,9 +10104,11 @@ case "$*" in
     *) exit 3 ;;
 esac
 : > "$CODEX_HOME/holding"
-for attempt in $(/usr/bin/seq 1 1200); do
+attempt=0
+while [ "$attempt" -lt 6000 ]; do
     [ -e "$CODEX_HOME/release" ] && break
     /bin/sleep 0.05
+    attempt=$((attempt + 1))
 done
 printf '%s\n' '{"type":"thread.started","thread_id":"plan-thread"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
@@ -9955,7 +10175,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
     for (line, agent) in started.iter().zip(agents) {
         let status = jobs.status(Some(&format!("id {}", line["job"].as_str().unwrap())))?;
-        assert_eq!(status["status"], "running");
+        assert_eq!(status["status"], "running", "{status:#}");
         assert_eq!(status["agent"], agent);
     }
     for agent in agents {
@@ -10170,6 +10390,10 @@ fn cursor_calls(home: &Path) -> Result<Vec<String>> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -> Result<()> {
     let root = fixture_dir()?;
     let project = root.path().join("project");
@@ -10302,6 +10526,10 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_writing_cursor_call_works_in_the_job_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
@@ -10413,6 +10641,10 @@ fn devin_calls(home: &Path) -> Result<Vec<String>> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart() -> Result<()> {
     let root = fixture_dir()?;
     let project = root.path().join("project");
@@ -10549,6 +10781,10 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_writing_devin_call_works_in_the_job_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
@@ -10617,10 +10853,7 @@ fn devin_is_routed_only_while_logged_in() -> Result<()> {
 fn vault_tools_are_listed_and_round_trip() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
-    write_fixture_script(
-        &dir.path().join("git"),
-        "#!/bin/sh\nexec /usr/bin/git \"$@\"\n",
-    )?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     assert!(
         cli(&room, dir.path())
             .args(["vault", "init"])

@@ -138,17 +138,14 @@ impl RoomLocation {
     pub(crate) fn resolve_proposed(&self, path: &Path, before_move: bool) -> io::Result<PathBuf> {
         if before_move {
             if let Ok(relative) = path.strip_prefix(&self.workspace) {
-                return self
-                    .recorded_workspace
-                    .join(relative)
-                    .canonicalize()
+                return roomia_platform::fs::canonicalize(self.recorded_workspace.join(relative))
                     .map(|canonical| self.remap_path(&canonical));
             }
             if path.starts_with(&self.recorded_workspace) {
                 return Err(io::ErrorKind::NotFound.into());
             }
         }
-        path.canonicalize()
+        roomia_platform::fs::canonicalize(path)
     }
 
     pub(crate) fn proposed_entry(&self, path: &Path, before_move: bool) -> PathBuf {
@@ -170,7 +167,7 @@ pub fn locate(id: &RoomId, candidates: Candidates<'_>) -> Result<RoomLocation> {
 /// Resolve the published project backing a job checkout. Legacy rooms still use their configured
 /// workspace. An enrolled checkout must use the verified binding and respect its journal fence.
 pub(crate) fn checkout_project(room: &Room) -> Result<PathBuf> {
-    let workspace = room.workspace().canonicalize()?;
+    let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
     let Some(id) = room.id()? else {
         return Ok(workspace);
     };
@@ -371,7 +368,10 @@ pub(crate) fn directory_at(
         return Ok(None);
     }
     match fs::symlink_metadata(&canonical) {
-        Ok(metadata) if metadata.is_dir() => Ok(Some((canonical, DirectoryId::of(&metadata)?))),
+        Ok(metadata) if metadata.is_dir() => Ok(Some((
+            canonical.clone(),
+            DirectoryId::of_link_path(&canonical)?,
+        ))),
         Ok(_) => Ok(None),
         Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
@@ -379,7 +379,7 @@ pub(crate) fn directory_at(
 }
 
 fn canonical_path(path: &Path) -> Result<Option<PathBuf>> {
-    match path.canonicalize() {
+    match roomia_platform::fs::canonicalize(path) {
         Ok(path) => Ok(Some(path)),
         Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(error).with_context(|| format!("resolve {}", path.display())),
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn discovers_nested_and_standalone_moves_without_changing_bindings() -> Result<()> {
         for (subpath, separate_workspace) in [(".roomia", true), ("room", true), ("", false)] {
-            let root = tempfile::tempdir()?;
+            let root = crate::canonical_tempdir()?;
             let project = root.path().join("project");
             fs::create_dir(&project)?;
             let old_room = project.join(subpath);
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn detached_workspace_and_room_can_move_independently() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let project = root.path().join("project");
         fs::create_dir(&project)?;
         let room = Room::init_with_workspace(root.path().join("room"), Some(&project))?;
@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn distinguishes_old_name_reuse_from_a_duplicate_marker() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let project = root.path().join("project");
         fs::create_dir(&project)?;
         let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
@@ -488,7 +488,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn supplied_alias_relinks_a_cross_parent_move() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let project = root.path().join("project");
         fs::create_dir(&project)?;
         let room = Room::init_with_workspace(project.join("nested/.roomia"), Some(&project))?;
@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn search_above_the_bound_requires_a_candidate_even_if_a_match_exists() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let room = Room::init(root.path().join("room"))?;
         let id = room.enroll()?;
         for n in 0..MAX_SIBLINGS {

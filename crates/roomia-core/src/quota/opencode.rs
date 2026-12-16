@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     env,
     path::{Path, PathBuf},
@@ -914,8 +915,8 @@ impl ProviderStatus {
         }
         let directory = room.join("agents");
         std::fs::create_dir_all(&directory)?;
-        let lock = std::fs::File::open(&directory)?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(&directory)?;
+        lock.lock_file()?;
         let path = directory.join("opencode.md");
         let old = match std::fs::read_to_string(&path) {
             Ok(text) => text,

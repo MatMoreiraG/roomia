@@ -1,6 +1,7 @@
 //! `roomia worktrees remove JOB_ID` against a temp room with a retained job checkout.
 #![cfg(unix)]
 
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     fs,
     io::Write,
@@ -14,7 +15,10 @@ use roomia_core::{TestStateHome, room::Room, workspace};
 fn git(dir: &Path, args: &[&str]) -> Result<()> {
     let status = Command::new("git")
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            roomia_core::platform::os::dirs::null_device(),
+        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["-c", "user.name=Test", "-c", "user.email=test@localhost"])
         .args(args)
@@ -47,7 +51,8 @@ fn roomia(root: &Path, room: &Room, args: &[&str], answer: &str) -> Result<Outpu
 #[test]
 fn remove_deletes_a_retained_checkout_only_after_confirmation() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let _state = TestStateHome::set(root.path().canonicalize()?.join("state"));
+    let _state =
+        TestStateHome::set(roomia_core::platform::os::fs::canonicalize(root.path())?.join("state"));
     let project = root.path().join("project");
     fs::create_dir(&project)?;
     git(&project, &["init", "-q", "-b", "main"])?;
@@ -75,7 +80,7 @@ fn remove_deletes_a_retained_checkout_only_after_confirmation() -> Result<()> {
     fs::create_dir_all(record.parent().unwrap())?;
     // A held runner lock is what marks the job's runner as alive.
     let runner = fs::File::create(record.with_extension("run"))?;
-    runner.lock()?;
+    runner.lock_file()?;
     fs::write(
         &record,
         serde_json::to_vec(&serde_json::json!({

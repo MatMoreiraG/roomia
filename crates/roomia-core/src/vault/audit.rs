@@ -265,7 +265,7 @@ mod tests {
                 .prefix("roomia-audit-")
                 .tempdir_in(base)
                 .or_else(|_| tempfile::Builder::new().prefix("roomia-audit-").tempdir())?;
-            let workspace = dir.path().canonicalize()?;
+            let workspace = roomia_platform::fs::canonicalize(dir.path())?;
             let room = workspace.join(".roomia");
             fs::create_dir_all(&room)?;
             let vault = Vault::init(&room, &workspace)?;

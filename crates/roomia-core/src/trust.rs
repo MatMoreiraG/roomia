@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions},
@@ -33,7 +34,7 @@ pub(crate) fn rename_marker(base: &Path, workspace: &Path) -> PathBuf {
 
 fn lock_updates(base: &Path) -> Result<state::UnlockOnDrop> {
     let lock = open_update_lock(base)?;
-    lock.lock()?;
+    lock.lock_file()?;
     Ok(state::UnlockOnDrop(lock))
 }
 
@@ -50,7 +51,7 @@ pub(crate) fn try_lock_updates(base: &Path) -> Result<state::UnlockOnDrop> {
     use anyhow::Context;
 
     let lock = open_update_lock(base)?;
-    lock.try_lock()
+    lock.try_lock_file()
         .context("workspace trust updates are busy")?;
     Ok(state::UnlockOnDrop(lock))
 }
@@ -75,7 +76,7 @@ pub(crate) fn repair_rename(
     } else if !before_move && transfer && !new {
         update_locked(base, target, true)?;
     }
-    File::open(base)?.sync_all()?;
+    roomia_platform::fs::sync_dir(base)?;
     Ok(())
 }
 
@@ -88,19 +89,19 @@ fn update_locked(base: &Path, path: &Path, trusted: bool) -> Result<()> {
         }
         Ok(())
     })?;
-    File::open(base)?.sync_all()?;
+    roomia_platform::fs::sync_dir(base)?;
     Ok(())
 }
 
 pub fn is_trusted(room: &Room) -> Result<bool> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     room.verify_directory()?;
-    let base = match state::base_path()?.canonicalize() {
+    let base = match roomia_platform::fs::canonicalize(&state::base_path()?) {
         Ok(base) => base,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    let workspace = room.workspace().canonicalize()?;
+    let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
     if base.starts_with(&workspace) || base.starts_with(room.path()) {
         return Ok(false);
     }
@@ -121,7 +122,7 @@ pub fn is_trusted(room: &Room) -> Result<bool> {
 pub fn set(path: &Path, trusted: bool) -> Result<PathBuf> {
     let base = state::base()?;
     let _lock = lock_updates(&base)?;
-    let path = path.canonicalize()?;
+    let path = roomia_platform::fs::canonicalize(path)?;
     ensure!(path.is_dir(), "trust path must be a directory");
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     check_rename(&base, &path)?;

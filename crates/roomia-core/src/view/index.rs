@@ -98,7 +98,8 @@ impl RoomsIndex {
             None => leaders::running_in(leaders_dir),
         };
         let mut leaders_of = |room: &Path| -> Vec<RunningLeader> {
-            let canonical = room.canonicalize().unwrap_or_else(|_| room.to_owned());
+            let canonical =
+                roomia_platform::fs::canonicalize(room).unwrap_or_else(|_| room.to_owned());
             running
                 .remove(&canonical)
                 .or_else(|| running.remove(room))

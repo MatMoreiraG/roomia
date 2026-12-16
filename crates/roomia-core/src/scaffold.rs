@@ -1632,7 +1632,7 @@ fn vault_git(root: &Path) -> std::process::Command {
     command
         .current_dir(root)
         .stdin(std::process::Stdio::null())
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", roomia_platform::dirs::null_device())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_AUTHOR_NAME", CODE_WRITER)

@@ -3394,7 +3394,7 @@ fn with_test_home(test: &str, run: impl FnOnce(&std::path::Path)) {
         return;
     }
 
-    let home = tempfile::tempdir().unwrap();
+    let home = roomia_core::canonical_tempdir().unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env_clear()

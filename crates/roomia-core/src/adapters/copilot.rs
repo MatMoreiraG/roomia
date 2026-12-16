@@ -217,9 +217,7 @@ fn session_usage(home: &Path, id: &str, from: u64) -> Usage {
 }
 
 fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
-    let home = home
-        .canonicalize()
-        .context("could not resolve Copilot home")?;
+    let home = roomia_platform::fs::canonicalize(home).context("could not resolve Copilot home")?;
     let path = home.join(".copilot");
     match fs::symlink_metadata(&path) {
         Ok(metadata) => ensure!(
@@ -232,7 +230,7 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
         }
         Err(error) => return Err(error.into()),
     }
-    Ok(vec![path.canonicalize()?])
+    Ok(vec![roomia_platform::fs::canonicalize(&path)?])
 }
 
 pub fn quota(room: &Room) -> Quota {

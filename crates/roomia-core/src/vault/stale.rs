@@ -652,7 +652,8 @@ mod landing_tests {
                 .prefix("roomia-landing-")
                 .tempdir()
                 .expect("temporary folder");
-            let workspace = dir.path().canonicalize().expect("canonical folder");
+            let workspace =
+                roomia_platform::fs::canonicalize(dir.path()).expect("canonical folder");
             let room = workspace.join(".roomia");
             let fixture = Self {
                 vault: Vault::at(&room, &workspace),

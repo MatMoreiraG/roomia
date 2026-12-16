@@ -25,37 +25,204 @@ fn unsupported<T>(what: &str) -> io::Result<T> {
 
 // ---- process ----
 
-pub(crate) fn birth(_pid: u32) -> Option<u64> {
-    None
+mod win32 {
+    pub(super) use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+        System::{
+            Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{
+                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetProcessTimes, OpenProcess,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                TerminateProcess, WaitForSingleObject,
+            },
+        },
+    };
 }
 
-pub(crate) fn is_running(_pid: u32, _birth: Option<u64>) -> bool {
-    false
+/// An open process handle, closed when dropped.
+struct ProcessHandle(win32::HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from OpenProcess and is closed once.
+        unsafe { win32::CloseHandle(self.0) };
+    }
+}
+
+fn open_process(pid: u32, access: u32) -> Option<ProcessHandle> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: plain call; a null handle means failure.
+    let handle = unsafe { win32::OpenProcess(access, 0, pid) };
+    (!handle.is_null()).then_some(ProcessHandle(handle))
+}
+
+/// The creation time (FILETIME ticks) of a live `pid`. Exited processes whose handles are
+/// still open elsewhere are not live.
+pub(crate) fn birth(pid: u32) -> Option<u64> {
+    let process = open_process(
+        pid,
+        win32::PROCESS_QUERY_LIMITED_INFORMATION | win32::PROCESS_SYNCHRONIZE,
+    )?;
+    // SAFETY: the handle is open; a zero wait only polls whether the process has exited.
+    if unsafe { win32::WaitForSingleObject(process.0, 0) } != win32::WAIT_TIMEOUT {
+        return None;
+    }
+    let zero = win32::FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the handle is open and every out pointer is a live FILETIME.
+    let ok = unsafe {
+        win32::GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user)
+    };
+    (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+pub(crate) fn is_running(pid: u32, birth_time: Option<u64>) -> bool {
+    birth(pid).is_some_and(|current| birth_time.is_none_or(|birth| birth == current))
 }
 
 pub(crate) fn command_line(_pid: u32) -> Option<Vec<OsString>> {
     None
 }
 
+pub(crate) fn environment(_pid: u32) -> io::Result<Vec<OsString>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(crate) fn terminal(_pid: u32) -> io::Result<crate::process::Terminal> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub(crate) fn list() -> Vec<ProcInfo> {
-    Vec::new()
+    // SAFETY: plain call; INVALID_HANDLE_VALUE means failure.
+    let snapshot = unsafe { win32::CreateToolhelp32Snapshot(win32::TH32CS_SNAPPROCESS, 0) };
+    if snapshot == win32::INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let snapshot = ProcessHandle(snapshot);
+    // SAFETY: an all-zero PROCESSENTRY32W is valid plain data; dwSize is set before use.
+    let mut entry: win32::PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<win32::PROCESSENTRY32W>() as u32;
+    let mut found = Vec::new();
+    // SAFETY: the snapshot is open and `entry` is a live, sized PROCESSENTRY32W.
+    let mut more = unsafe { win32::Process32FirstW(snapshot.0, &mut entry) } != 0;
+    while more {
+        found.push(ProcInfo {
+            pid: entry.th32ProcessID,
+            parent: entry.th32ParentProcessID,
+            group: None,
+            exited: false,
+        });
+        // SAFETY: as above.
+        more = unsafe { win32::Process32NextW(snapshot.0, &mut entry) } != 0;
+    }
+    found
 }
 
-pub(crate) fn kill_group(_pid: u32, _stop: Stop) -> io::Result<()> {
-    unsupported("stopping a process group")
+/// `pid` and the processes started under it. A parent id can outlive its process and be
+/// reused, so a child counts only when it started after the parent it names.
+fn tree(pid: u32) -> Vec<u32> {
+    let processes = list();
+    let mut tree = vec![pid];
+    let mut index = 0;
+    while let Some(&parent) = tree.get(index) {
+        let parent_birth = birth(parent);
+        for process in &processes {
+            if process.parent == parent
+                && process.pid != parent
+                && !tree.contains(&process.pid)
+                && birth(process.pid)
+                    .zip(parent_birth)
+                    .is_some_and(|(child, parent)| child >= parent)
+            {
+                tree.push(process.pid);
+            }
+        }
+        index += 1;
+    }
+    tree
 }
 
-pub(crate) fn stop_process(_pid: u32, _stop: Stop) -> bool {
-    false
+fn terminate(pid: u32) -> bool {
+    let Some(process) = open_process(pid, win32::PROCESS_TERMINATE) else {
+        return false;
+    };
+    // SAFETY: the handle is open with PROCESS_TERMINATE. 1 is the exit code it gets.
+    unsafe { win32::TerminateProcess(process.0, 1) != 0 }
 }
 
-pub(crate) fn pid_is_running(_pid: u32) -> bool {
-    false
+/// Windows has no signals: every kind of stop terminates the process and all it started.
+pub(crate) fn kill_group(pid: u32, _stop: Stop) -> io::Result<()> {
+    if birth(pid).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no such process group",
+        ));
+    }
+    let tree = tree(pid);
+    let mut stopped = false;
+    for member in tree {
+        stopped |= terminate(member);
+    }
+    if stopped {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
-pub(crate) fn prepare_group(_cmd: &mut Command) {}
+pub(crate) fn stop_process(pid: u32, _stop: Stop) -> bool {
+    terminate(pid)
+}
 
-pub(crate) fn detach(_cmd: &mut Command) {}
+pub(crate) fn pid_is_running(pid: u32) -> bool {
+    birth(pid).is_some()
+}
+
+pub(crate) fn prepare_group(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(win32::CREATE_NEW_PROCESS_GROUP);
+}
+
+/// A new process group with its own hidden console, so closing the caller's console window
+/// does not end it and its console children open no window.
+pub(crate) fn detach(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    keep_std_handles_from_children();
+    cmd.creation_flags(win32::CREATE_NEW_PROCESS_GROUP | win32::CREATE_NO_WINDOW);
+}
+
+/// Stop this process's own standard handles from leaking into every child it starts.
+///
+/// `CreateProcess` hands a child every inheritable handle of its parent, not only the stdio it
+/// asked for, and handles a process inherited stay inheritable. So a detached runner started
+/// by a process whose output is a pipe would hold that pipe open for its whole life, and
+/// whoever reads the pipe to its end would wait for the runner as well. Children that ask for
+/// inherited stdio still get it: std duplicates the handle for them.
+fn keep_std_handles_from_children() {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain calls on this process's own standard handles; a null or invalid
+        // handle only makes SetHandleInformation fail, which is ignored.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle != win32::INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
 
 /// `std` cannot replace the process: run the command and exit with its code.
 pub(crate) fn exec_replace(mut cmd: Command) -> io::Error {
@@ -65,16 +232,46 @@ pub(crate) fn exec_replace(mut cmd: Command) -> io::Error {
     }
 }
 
-pub(crate) fn on_shutdown(_handler: fn()) -> io::Result<()> {
-    unsupported("shutdown handlers")
+static SHUTDOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "system" fn console_stop(kind: u32) -> windows_sys::core::BOOL {
+    let handler = SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed);
+    if handler != 0 {
+        // SAFETY: only `on_shutdown` stores here, and it stores a valid `fn()`.
+        let handler: fn() = unsafe { std::mem::transmute(handler) };
+        handler();
+    }
+    // Ctrl+C and Ctrl+Break are handled; closing the console still ends the process.
+    i32::from(kind == win32::CTRL_C_EVENT || kind == win32::CTRL_BREAK_EVENT)
 }
 
+/// Ctrl+C and Ctrl+Break (and closing the console) stand in for SIGINT and SIGTERM.
+pub(crate) fn on_shutdown(handler: fn()) -> io::Result<()> {
+    SHUTDOWN.store(handler as usize, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the routine is a static function that stays valid for the whole process.
+    if unsafe { win32::SetConsoleCtrlHandler(Some(console_stop), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn ignore_interrupt(kind: u32) -> windows_sys::core::BOOL {
+    i32::from(kind == win32::CTRL_C_EVENT || kind == win32::CTRL_BREAK_EVENT)
+}
+
+/// Ctrl+C reaches every process on the console, the child included, so the caller only has
+/// to stay alive: it ignores Ctrl+C and Ctrl+Break, as Unix ignores SIGINT and SIGQUIT.
 pub(crate) fn install_forwarding() -> io::Result<()> {
-    unsupported("signal forwarding")
+    // SAFETY: the routine is a static function that stays valid for the whole process.
+    if unsafe { win32::SetConsoleCtrlHandler(Some(ignore_interrupt), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
+/// The child shares the console and gets its events directly: nothing to forward.
 pub(crate) fn forward_stop_to(_child: u32) -> io::Result<()> {
-    unsupported("signal forwarding")
+    Ok(())
 }
 
 pub(crate) fn freeze(_pid: u32) -> io::Result<()> {
@@ -248,6 +445,59 @@ pub(crate) fn file_key(_meta: &Metadata) -> Option<(u64, u64)> {
     None
 }
 
+pub(crate) fn random_fill(bytes: &mut [u8]) -> io::Result<()> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+
+    for chunk in bytes.chunks_mut(u32::MAX as usize) {
+        // SAFETY: the buffer and its length come from one live slice.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::other(format!(
+                "BCryptGenRandom failed with status {status:#x}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn handle_key(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    // SAFETY: the handle is open for the life of `file`; the call only fills `info`.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+
+pub(crate) fn path_key(path: &Path, follow: bool) -> io::Result<(u64, u64)> {
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(flags)
+        .open(path)?;
+    handle_key(&file)
+}
+
 pub(crate) fn link_count(_meta: &Metadata) -> u64 {
     1
 }
@@ -256,15 +506,43 @@ pub(crate) fn allocated_bytes(meta: &Metadata) -> u64 {
     meta.file_size()
 }
 
-/// Windows cannot open a directory like a file with `std`, so lock a file in it.
+/// Windows cannot lock a directory, so lock a named stream of it, which listings (and git)
+/// never show. File systems without named streams (FAT, some network shares) get a
+/// `.roomia.lock` file in the directory instead.
 pub(crate) fn open_lock_target(dir: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(".roomia.lock"))
+    let open = |path: &Path| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    };
+    if !fs::metadata(dir)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "not a directory",
+        ));
+    }
+    let mut stream = dir.as_os_str().to_owned();
+    stream.push(":roomia.lock");
+    match open(Path::new(&stream)) {
+        Ok(file) => Ok(file),
+        Err(_) => open(&dir.join(".roomia.lock")),
+    }
 }
 
 /// `std` cannot open a directory to flush it on Windows, and NTFS commits renames itself.
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+
+pub(crate) fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> io::Result<()> {
+    OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?
+        .set_modified(time)
+}
+
 pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
@@ -323,6 +601,21 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
     if let Some(sh) = crate::find_in_paths("sh.exe", &paths) {
         return Ok(Command::new(sh));
     }
+    // A `git.exe` that is a shim (Scoop, a wrapper) has no shell beside it: ask Git where it
+    // lives, `<root>\mingw64\libexec\git-core`, and look above that.
+    if let Some(git) = crate::find_in_paths("git.exe", &paths)
+        && let Ok(output) = Command::new(git).arg("--exec-path").output()
+        && output.status.success()
+    {
+        let exec = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        if let Some(sh) = exec
+            .ancestors()
+            .map(|dir| dir.join("usr/bin/sh.exe"))
+            .find(|sh| sh.is_file())
+        {
+            return Ok(Command::new(sh));
+        }
+    }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         "no POSIX shell found (install Git for Windows)",
@@ -340,4 +633,73 @@ pub(crate) fn copy_text(text: &str) -> bool {
 
 pub(crate) fn open(_target: &OsStr) -> io::Result<()> {
     unsupported("opening a target (needs ShellExecuteW)")
+}
+
+// ---- advisory locks ----
+
+/// The byte that stands for the whole file. Windows locks are mandatory for the bytes they
+/// cover, so the lock sits far past any data a file will hold.
+const LOCK_OFFSET: u64 = 1 << 62;
+
+fn lock_overlapped() -> windows_sys::Win32::System::IO::OVERLAPPED {
+    // SAFETY: an all-zero OVERLAPPED is valid; the offset is set below.
+    let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = LOCK_OFFSET as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (LOCK_OFFSET >> 32) as u32;
+    overlapped
+}
+
+pub(crate) fn lock_byte(
+    file: &File,
+    exclusive: bool,
+    wait: bool,
+) -> Result<(), std::fs::TryLockError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_IO_PENDING, ERROR_LOCK_VIOLATION},
+        Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx},
+    };
+    // `flock` keeps one lock per open file: locking again replaces the lock the handle holds.
+    // Windows stacks locks per handle instead, so a second lock would outlive one unlock (and
+    // turning a shared lock exclusive would wait for itself). Drop the handle's lock first,
+    // which is what `flock` does when it converts one.
+    let _ = unlock_byte(file);
+    let mut flags = 0;
+    if exclusive {
+        flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    }
+    if !wait {
+        flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    }
+    let mut overlapped = lock_overlapped();
+    // SAFETY: the handle is open for the life of `file`, which is synchronous, so the call
+    // completes before `overlapped` goes out of scope.
+    let ok = unsafe { LockFileEx(file.as_raw_handle() as _, flags, 0, 1, 0, &mut overlapped) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code == ERROR_LOCK_VIOLATION as i32 || code == ERROR_IO_PENDING as i32 => {
+            Err(std::fs::TryLockError::WouldBlock)
+        }
+        _ => Err(std::fs::TryLockError::Error(error)),
+    }
+}
+
+pub(crate) fn unlock_byte(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::ERROR_NOT_LOCKED, Storage::FileSystem::UnlockFileEx};
+    let mut overlapped = lock_overlapped();
+    // SAFETY: as in `lock_byte`.
+    if unsafe { UnlockFileEx(file.as_raw_handle() as _, 0, 1, 0, &mut overlapped) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // Unlocking an unlocked file is not an error on Unix either.
+    if error.raw_os_error() == Some(ERROR_NOT_LOCKED as i32) {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }

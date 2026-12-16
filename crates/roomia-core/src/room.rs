@@ -1,5 +1,6 @@
 //! Rooms on disk: creating and opening a room, its workspace path, and the board, minutes, cost,
 //! session and atomic file helpers the commands share.
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -132,7 +133,7 @@ impl RoomFence {
                 return Err(error).with_context(|| format!("opening room {}", path.display()));
             }
         };
-        if crate::room_identity::DirectoryId::of(&handle.metadata()?)? != *directory {
+        if crate::room_identity::DirectoryId::of_file(&handle)? != *directory {
             return Err(moved("now names another directory"));
         }
         if let Some(id) = &self.id
@@ -256,15 +257,15 @@ impl Room {
     ) -> Result<Self> {
         let resolved_workspace = workspace
             .map(|dir| -> Result<PathBuf> {
-                let dir = dir.canonicalize().context("could not resolve workspace")?;
+                let dir = roomia_platform::fs::canonicalize(dir)
+                    .context("could not resolve workspace")?;
                 anyhow::ensure!(dir.is_dir(), "workspace path is not a directory");
                 Ok(dir)
             })
             .transpose()?;
         fs::create_dir_all(path.join("deliverables"))?;
-        let room_canon = path
-            .canonicalize()
-            .context("could not resolve room directory")?;
+        let room_canon =
+            roomia_platform::fs::canonicalize(path).context("could not resolve room directory")?;
         let setting = resolved_workspace
             .map(|dir| -> Result<String> {
                 let stored = relative_workspace(&room_canon, &dir);
@@ -274,8 +275,8 @@ impl Room {
                     .to_owned())
             })
             .transpose()?;
-        let lock = File::open(path)?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(path)?;
+        lock.lock_file()?;
         for (name, contents) in [
             ("minutes.md", ""),
             ("board.md", ""),
@@ -345,13 +346,11 @@ impl Room {
 
     /// Opens an existing room, resolving the workspace from its room.toml.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path
-            .as_ref()
-            .canonicalize()
-            .context("could not open room")?;
+        let path =
+            roomia_platform::fs::canonicalize(path.as_ref()).context("could not open room")?;
         anyhow::ensure!(path.is_dir(), "room path is not a directory");
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        let directory = crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&path)?)?;
+        let directory = crate::room_identity::DirectoryId::of_link_path(&path)?;
         anyhow::ensure!(Self::is_initialized(&path), "room is not initialized");
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let room_id = crate::room_identity::read_marker(&path).ok().flatten();
@@ -380,8 +379,7 @@ impl Room {
         };
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         anyhow::ensure!(
-            crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&room.path)?)?
-                == room.directory,
+            crate::room_identity::DirectoryId::of_link_path(&room.path)? == room.directory,
             "room directory changed while opening {}",
             room.path.display()
         );
@@ -411,8 +409,8 @@ impl Room {
     }
 
     pub(crate) fn ensure_routing_config(&self) -> Result<PathBuf> {
-        let lock = File::open(&self.path)?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(&self.path)?;
+        lock.lock_file()?;
         let _guard = crate::state::UnlockOnDrop(lock);
         let routing = default_routing();
         for (name, default) in [
@@ -476,8 +474,10 @@ impl Room {
             .with_context(|| format!("opening {}", self.path.join(name).display()))?
             .into());
         }
+        // Windows locks a file only through a handle that may read or write it, and an
+        // append-only handle may do neither.
         Ok(OpenOptions::new()
-            .read(read)
+            .read(read || cfg!(windows))
             .append(true)
             .open(self.path.join(name))?)
     }
@@ -485,8 +485,7 @@ impl Room {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(crate) fn verify_directory(&self) -> Result<()> {
         anyhow::ensure!(
-            crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&self.path)?)?
-                == self.directory,
+            crate::room_identity::DirectoryId::of_link_path(&self.path)? == self.directory,
             "room directory changed at {}",
             self.path.display()
         );
@@ -501,7 +500,7 @@ impl Room {
         &self,
         canonical: &Path,
     ) -> Result<crate::room_identity::DirectoryId> {
-        let current = crate::room_identity::DirectoryId::of(&fs::symlink_metadata(canonical)?)?;
+        let current = crate::room_identity::DirectoryId::of_link_path(canonical)?;
         anyhow::ensure!(
             self.workspace_directory
                 .as_ref()
@@ -565,7 +564,7 @@ impl Room {
         }
 
         let mut file = File::open(self.path.join("minutes.md"))?;
-        file.lock_shared()?;
+        file.lock_file_shared()?;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
 
@@ -600,7 +599,7 @@ impl Room {
         let line = serde_json::to_string(&entry)?;
         let path = self.path.join("costs.log");
         let mut file = self.open_for_append("costs.log", true)?;
-        file.lock()?;
+        file.lock_file()?;
         let mut record = String::new();
         if file.metadata()?.len() > 0 {
             file.seek(SeekFrom::End(-1))?;
@@ -620,7 +619,7 @@ impl Room {
     pub(crate) fn costs(&self) -> Result<Vec<CostEntry>> {
         let path = self.path.join("costs.log");
         let file = File::open(&path)?;
-        file.lock_shared()?;
+        file.lock_file_shared()?;
         let mut costs = Vec::new();
         for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
             let line = line?;
@@ -665,8 +664,8 @@ impl Room {
 
     /// Saves `id` as the session for `agent`.
     pub fn set_session(&self, agent: &str, id: &str) -> Result<()> {
-        let lock = File::open(&self.path)?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(&self.path)?;
+        lock.lock_file()?;
         let mut sessions = self.sessions()?;
         sessions.insert(agent.to_owned(), id.to_owned());
         atomic_write(
@@ -684,7 +683,7 @@ impl Room {
     pub(crate) fn append(&self, name: &str, text: &str) -> Result<()> {
         let path = self.path.join(name);
         let mut file = self.open_for_append(name, false)?;
-        file.lock()?;
+        file.lock_file()?;
         writes::append(&path, text.as_bytes(), || {
             Ok(file.write_all(text.as_bytes())?)
         })
@@ -709,7 +708,7 @@ pub fn workspace_base(room: &Path) -> PathBuf {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn workspace_directory(path: &Path) -> Option<crate::room_identity::DirectoryId> {
-    crate::room_identity::DirectoryId::of(&fs::metadata(path).ok()?).ok()
+    crate::room_identity::DirectoryId::of_path(path).ok()
 }
 
 /// Resolves a `workspace.path` value (relative or absolute) for `room`.
@@ -743,17 +742,21 @@ pub(crate) fn relative_path(base: &Path, target: &Path) -> PathBuf {
     {
         return target.to_path_buf();
     }
-    let mut result = PathBuf::new();
-    for _ in common..from.len() {
-        result.push("..");
+    // Joined with `/` on every platform, so a room's settings read the same when it moves
+    // between systems; Windows accepts `/` in a path too.
+    let mut result = std::ffi::OsString::new();
+    let parts = std::iter::repeat_n(std::ffi::OsStr::new(".."), from.len() - common)
+        .chain(to[common..].iter().map(|component| component.as_os_str()));
+    for (index, part) in parts.enumerate() {
+        if index > 0 {
+            result.push("/");
+        }
+        result.push(part);
     }
-    for component in &to[common..] {
-        result.push(component.as_os_str());
-    }
-    if result.as_os_str().is_empty() {
+    if result.is_empty() {
         PathBuf::from(".")
     } else {
-        result
+        PathBuf::from(result)
     }
 }
 
@@ -903,22 +906,22 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 mod tests {
     #[test]
     fn locate_accepts_project_dir_and_walks_up() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let project = dir.path().join("proj");
+        let temp = tempfile::tempdir()?;
+        // Rooms are canonical; the temp folder is a symlink on macOS (`/var` to `/private/var`).
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        let dir = dir.as_path();
+        let project = dir.join("proj");
         let room = Room::init(project.join(".roomia"))?;
         let deep = project.join("a/b");
         fs::create_dir_all(&deep)?;
+        assert_eq!(Room::locate(Some(&project), dir), project.join(".roomia"));
         assert_eq!(
-            Room::locate(Some(&project), dir.path()),
-            project.join(".roomia")
-        );
-        assert_eq!(
-            Room::locate(Some(&project.join(".roomia")), dir.path()),
+            Room::locate(Some(&project.join(".roomia")), dir),
             project.join(".roomia")
         );
         assert_eq!(Room::locate(None, &deep), project.join(".roomia"));
-        let legacy = Room::init(dir.path().join("room"))?;
-        assert_eq!(Room::locate(None, dir.path()), legacy.path());
+        let legacy = Room::init(dir.join("room"))?;
+        assert_eq!(Room::locate(None, dir), legacy.path());
         assert!(Room::open(Room::locate(None, &deep)).is_ok());
         drop(room);
         Ok(())
@@ -980,7 +983,10 @@ mod tests {
         existing.push_str("[calls]\ntimeout = '30m'\n");
         fs::write(&config, existing)?;
         let room = Room::init_with_workspace(room.path(), Some(dir.path()))?;
-        assert_eq!(room.workspace(), dir.path().canonicalize()?);
+        assert_eq!(
+            room.workspace(),
+            roomia_platform::fs::canonicalize(dir.path())?
+        );
         assert_eq!(
             crate::call_policy::RoomPolicy::load(room.path())?.timeout,
             std::time::Duration::from_secs(1800)
@@ -1001,7 +1007,10 @@ mod tests {
             "# keep this\n[workspace]\ndefault_junior = 'shared'\n",
         )?;
         let room = Room::init_with_workspace(&room_dir, Some(&project))?;
-        assert_eq!(room.workspace(), project.canonicalize()?);
+        assert_eq!(
+            room.workspace(),
+            roomia_platform::fs::canonicalize(&project)?
+        );
         let text = fs::read_to_string(&path)?;
         assert!(text.starts_with("# keep this\n"));
         assert!(text.contains("path = \"../project\""), "{text}");
@@ -1022,23 +1031,32 @@ mod tests {
         let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
         let text = fs::read_to_string(room.path().join("room.toml"))?;
         assert!(text.contains("[workspace]\npath = \".\""), "{text}");
-        assert_eq!(room.workspace(), project.canonicalize()?);
+        assert_eq!(
+            room.workspace(),
+            roomia_platform::fs::canonicalize(&project)?
+        );
 
         // Relative sub-folder under the project resolves against the folder holding .roomia.
         fs::write(
             room.path().join("room.toml"),
             "[workspace]\npath = \"sub\"\n",
         )?;
-        assert_eq!(Room::open(room.path())?.workspace(), sub.canonicalize()?);
+        assert_eq!(
+            Room::open(room.path())?.workspace(),
+            roomia_platform::fs::canonicalize(&sub)?
+        );
 
         // Existing room.toml with an absolute path still works.
         fs::write(
             room.path().join("room.toml"),
-            format!("workspace = {:?}\n", project.canonicalize()?),
+            format!(
+                "workspace = {:?}\n",
+                roomia_platform::fs::canonicalize(&project)?
+            ),
         )?;
         assert_eq!(
             Room::open(room.path())?.workspace(),
-            project.canonicalize()?
+            roomia_platform::fs::canonicalize(&project)?
         );
 
         // Empty workspace path is rejected.

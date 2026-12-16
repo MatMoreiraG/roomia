@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
     env,
@@ -860,8 +861,8 @@ fn read(path: &Path) -> Result<String> {
 }
 
 fn directory_lock(path: &Path) -> Result<File> {
-    let lock = File::open(path)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(path)?;
+    lock.lock_file()?;
     Ok(lock)
 }
 

@@ -5,6 +5,7 @@
 //! JSON line per window, under `$XDG_CACHE_HOME/roomia/readings/`. The rate of a window is the rise
 //! of its percent over the last [`LOOKBACK`] of the current period, per hour.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -64,7 +65,11 @@ pub(crate) fn sample(window: &Window) -> Option<Sample> {
 pub fn path(home: &Path, adapter: &str, dir: Option<&Path>) -> PathBuf {
     let key = dir.map_or_else(
         || "default".to_owned(),
-        |dir| crate::state::path_digest(&dir.canonicalize().unwrap_or_else(|_| dir.to_owned())),
+        |dir| {
+            crate::state::path_digest(
+                &roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()),
+            )
+        },
     );
     cache_dir(home)
         .join("readings")
@@ -91,8 +96,8 @@ pub fn record(path: &Path, quota: &Quota) -> anyhow::Result<()> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let lock = fs::File::open(parent)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(parent)?;
+    lock.lock_file()?;
     let _guard = crate::state::UnlockOnDrop(lock);
     let old = load(path);
     let new: Vec<_> = quota

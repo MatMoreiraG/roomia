@@ -15,6 +15,7 @@
 //!   Its state is rewritten atomically before each step, so a later process can tell how far a
 //!   dead holder got.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions, TryLockError},
@@ -2012,9 +2013,7 @@ impl Queue {
     }
 
     fn at(room: &Room, directory: &Path) -> Result<Self> {
-        let project = room
-            .workspace()
-            .canonicalize()
+        let project = roomia_platform::fs::canonicalize(room.workspace())
             .context("could not resolve workspace")?;
         let key = workspace::storage_key(room, &project)?;
         Ok(Self::with_key(directory, &key))
@@ -2037,7 +2036,7 @@ impl Queue {
 
     fn lock(&self) -> Result<UnlockOnDrop> {
         let file = open_lock(&self.dir.join("queue.lock"))?;
-        file.lock()?;
+        file.lock_file()?;
         Ok(UnlockOnDrop(file))
     }
 
@@ -2056,7 +2055,7 @@ impl Queue {
 
     fn try_lock_turn(&self) -> Result<Option<UnlockOnDrop>> {
         let file = open_lock(&self.dir.join("turn.lock"))?;
-        match file.try_lock() {
+        match file.try_lock_file() {
             Ok(()) => Ok(Some(UnlockOnDrop(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error.into()),
@@ -2123,15 +2122,15 @@ impl Queue {
 pub(crate) fn guard_rename(base: &Path, key: &str) -> Result<(UnlockOnDrop, UnlockOnDrop)> {
     let directory = base.join("workspaces");
     fs::create_dir_all(&directory)?;
-    let queue = Queue::with_key(&directory.canonicalize()?, key);
+    let queue = Queue::with_key(&roomia_platform::fs::canonicalize(&directory)?, key);
     fs::create_dir_all(&queue.dir)?;
     ensure!(
-        queue.dir.canonicalize()? == queue.dir,
+        roomia_platform::fs::canonicalize(&queue.dir)? == queue.dir,
         "invalid merge queue directory {}",
         queue.dir.display()
     );
     let gate = open_lock(&queue.dir.join("queue.lock"))?;
-    gate.try_lock()
+    gate.try_lock_file()
         .context("the merge queue is updating its FIFO")?;
     let gate = UnlockOnDrop(gate);
     if let Some(turn) = queue.try_lock_turn()? {
@@ -2168,7 +2167,7 @@ pub(crate) fn prepare_rename<'a>(
     let locations: std::collections::BTreeMap<_, _> = locations
         .map(|location| (location.recorded_room.as_path(), location))
         .collect();
-    let directory = base.join("workspaces").canonicalize()?;
+    let directory = roomia_platform::fs::canonicalize(base.join("workspaces"))?;
     let queue = Queue::with_key(&directory, workspace_key);
     let mut edits = Vec::new();
     for path in queue.entries()? {
@@ -2205,22 +2204,17 @@ impl Drop for EntryGuard<'_> {
 fn open_lock(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    options.open(path)
+    roomia_platform::fs::open_nofollow(path, &mut options)
 }
 
 fn project_head(room: &Room) -> Result<String> {
-    let project = room.workspace().canonicalize()?;
+    let project = roomia_platform::fs::canonicalize(room.workspace())?;
     git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])
 }
 
 /// The job head is on the room branch (an ancestor of the room checkout's HEAD).
 fn on_branch(room: &Room, head: &str) -> Result<bool> {
-    let project = room.workspace().canonicalize()?;
+    let project = roomia_platform::fs::canonicalize(room.workspace())?;
     // A head that was never imported into the project cannot be on its branch.
     if !git(&project)
         .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
@@ -2381,7 +2375,7 @@ mod tests {
     impl Fixture {
         fn new() -> Result<Self> {
             let temp = tempfile::tempdir()?;
-            let dir = temp.path().canonicalize()?;
+            let dir = roomia_platform::fs::canonicalize(temp.path())?;
             let project = dir.join("project");
             fs::create_dir(&project)?;
             git(&project, &["init", "-q", "-b", "main"])?;

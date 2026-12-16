@@ -373,7 +373,7 @@ mod tests {
         assert!(!sign_in_seen());
         mark_sign_in_seen()?;
         assert!(sign_in_seen());
-        let state = dir.path().join("state").canonicalize()?;
+        let state = roomia_platform::fs::canonicalize(dir.path().join("state"))?;
         assert!(state.join("roomia").join(SIGN_IN_SEEN).is_file());
         Ok(())
     }

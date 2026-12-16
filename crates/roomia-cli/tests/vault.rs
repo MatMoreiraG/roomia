@@ -4,9 +4,6 @@ use std::{
     process::{Command, Output},
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 use anyhow::{Context, Result, ensure};
 use roomia_core::{
     TestStateHome,
@@ -27,7 +24,11 @@ impl Project {
         let project = Self::without_git(
             tempfile::Builder::new()
                 .prefix("roomia-vault-cli-")
-                .tempdir_in("/var/tmp")?,
+                .tempdir_in(if cfg!(unix) {
+                    std::path::PathBuf::from("/var/tmp")
+                } else {
+                    std::env::temp_dir()
+                })?,
         )?;
         project.git(&["init", "--quiet", "--initial-branch=main"])?;
         project.git(&["add", "--all"])?;
@@ -55,9 +56,7 @@ impl Project {
     }
 
     fn path(&self) -> PathBuf {
-        self.dir
-            .path()
-            .canonicalize()
+        roomia_core::platform::os::fs::canonicalize(self.dir.path())
             .expect("canonical folder")
             .join("project")
     }
@@ -65,7 +64,10 @@ impl Project {
     fn git(&self, args: &[&str]) -> Result<String> {
         let out = Command::new("git")
             .current_dir(self.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                roomia_core::platform::os::dirs::null_device(),
+            )
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
                 "-c",
@@ -92,17 +94,35 @@ impl Project {
         let path = self.path();
         let home = self.dir.path().join("home");
         fs::create_dir_all(&home)?;
-        Ok(Command::new(env!("CARGO_BIN_EXE_roomia"))
-            .current_dir(path.join(cwd))
-            .env_clear()
+        // The home folder first, then where git lives: /usr/bin and /bin, or on Windows the
+        // folder of Git for Windows.
+        let system: Vec<PathBuf> = if cfg!(unix) {
+            vec!["/usr/bin".into(), "/bin".into()]
+        } else {
+            let git = roomia_core::test_git_program();
+            git.parent().map(Path::to_path_buf).into_iter().collect()
+        };
+        let search = std::env::join_paths(std::iter::once(home.clone()).chain(system))?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
+        command.current_dir(path.join(cwd)).env_clear();
+        // Windows programs need the system folder, and a temporary folder of their own.
+        #[cfg(windows)]
+        command
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+            .env("TEMP", self.dir.path())
+            .env("TMP", self.dir.path());
+        Ok(command
             .envs(
                 std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)),
             )
             .env("HOME", &home)
-            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .env("PATH", search)
             .env("TMPDIR", self.dir.path())
             .env("TZ", "UTC")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                roomia_core::platform::os::dirs::null_device(),
+            )
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("TEST_ROOMIA", env!("CARGO_BIN_EXE_roomia"))
             .env("XDG_STATE_HOME", home.join("state"))
@@ -188,8 +208,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fixture-session"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"First reply line.\nSecond reply line."}}'
 "#,
         )?;
-        #[cfg(unix)]
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(&fake)?;
         self.stdout(".", &["trust"])?;
         let mut args = vec!["call", "vault-chair", draft, "--effort", "high"];
         if !options.contains(&"--plan") {
@@ -835,10 +854,10 @@ done
 exit 1
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
 
     // Do not let the fixture fall back to an installed agent.
-    std::os::unix::fs::symlink("/usr/bin/git", home.join("git"))?;
+    roomia_core::link_test_program(&home, "git", &roomia_core::test_git_program())?;
     let output = project.roomia_env(
         ".",
         &[("PATH", home.to_str().context("fixture path is not UTF-8")?)],
@@ -901,14 +920,14 @@ fn garden_fixture(
     fs::create_dir_all(home.join("gardener"))?;
     let fake_bin = home.join("codex");
     fs::write(&fake_bin, fake)?;
-    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake_bin)?;
     if let Some(settings) = settings {
         let config = home.join("config/roomia");
         fs::create_dir_all(&config)?;
         fs::write(config.join("settings.json"), settings)?;
     }
     // Do not let the fixture fall back to an installed agent.
-    std::os::unix::fs::symlink("/usr/bin/git", home.join("git"))?;
+    roomia_core::link_test_program(&home, "git", &roomia_core::test_git_program())?;
     Ok(())
 }
 

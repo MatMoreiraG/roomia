@@ -501,7 +501,8 @@ A job that holds the lock for a long test run delays every job behind it.
                 .prefix("roomia-outbox-")
                 .tempdir()
                 .expect("temporary folder");
-            let workspace = dir.path().canonicalize().expect("canonical folder");
+            let workspace =
+                roomia_platform::fs::canonicalize(dir.path()).expect("canonical folder");
             let room = workspace.join(".roomia");
             fs::create_dir_all(&room).expect("room");
             fs::create_dir_all(workspace.join("src")).expect("src");

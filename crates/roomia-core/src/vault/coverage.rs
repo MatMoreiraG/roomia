@@ -155,24 +155,26 @@ fn prefixed_run(line: &str, prefix: &str, min: usize) -> bool {
 /// A run of at least [`LONG_TOKEN`] hex or base64 characters that mixes letters and digits
 /// (so prose words and plain numbers do not count).
 fn has_long_token(line: &str) -> bool {
-    line.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-')))
-        .any(|run| {
-            run.len() >= LONG_TOKEN
-                && !looks_like_path(run)
-                && run.bytes().any(|b| b.is_ascii_digit())
-                && run.bytes().any(|b| b.is_ascii_alphabetic())
-                && run
-                    .bytes()
-                    .filter(|b| matches!(b, b'/' | b'-' | b'_'))
-                    .count()
-                    * 4
-                    < run.len()
-        })
+    line.split(|c: char| {
+        !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '\\' | '=' | '_' | '-'))
+    })
+    .any(|run| {
+        run.len() >= LONG_TOKEN
+            && !looks_like_path(run)
+            && run.bytes().any(|b| b.is_ascii_digit())
+            && run.bytes().any(|b| b.is_ascii_alphabetic())
+            && run
+                .bytes()
+                .filter(|b| matches!(b, b'/' | b'\\' | b'-' | b'_'))
+                .count()
+                * 4
+                < run.len()
+    })
 }
 
-/// Two or more digit-free segments between slashes: a file path, not base64.
+/// Two or more digit-free segments between slashes (either kind): a file path, not base64.
 fn looks_like_path(run: &str) -> bool {
-    run.split('/')
+    run.split(['/', '\\'])
         .filter(|part| part.len() >= 2 && !part.bytes().any(|b| b.is_ascii_digit()))
         .count()
         >= 2

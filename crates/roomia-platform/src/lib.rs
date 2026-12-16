@@ -11,6 +11,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -84,15 +86,24 @@ pub mod dirs {
     }
 
     /// The Windows rules (always compiled): config in `%APPDATA%\roomia`, state in
-    /// `%LOCALAPPDATA%\roomia\state`, cache in `%LOCALAPPDATA%\roomia\cache`.
+    /// `%LOCALAPPDATA%\roomia\state`, cache in `%LOCALAPPDATA%\roomia\cache`. A set `HOME`
+    /// wins over `USERPROFILE`, as in Git for Windows, and an absolute `XDG_CONFIG_HOME`,
+    /// `XDG_STATE_HOME` or `XDG_CACHE_HOME` wins over the Known Folders, as on Unix.
     pub fn resolve_windows(env: Env<'_>) -> Dirs {
         let var = |name: &str| env(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
-        let home = var("USERPROFILE").or_else(|| var("HOME"));
-        let local = var("LOCALAPPDATA");
+        let xdg = |name: &str| {
+            var(name)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join("roomia"))
+        };
+        let home = var("HOME").or_else(|| var("USERPROFILE"));
+        let local = var("LOCALAPPDATA").map(|dir| dir.join("roomia"));
         Dirs {
-            config_root: var("APPDATA").map(|dir| dir.join("roomia")),
-            state_root: local.as_ref().map(|dir| dir.join("roomia").join("state")),
-            cache_root: local.map(|dir| dir.join("roomia").join("cache")),
+            config_root: xdg("XDG_CONFIG_HOME")
+                .or_else(|| var("APPDATA").map(|dir| dir.join("roomia"))),
+            state_root: xdg("XDG_STATE_HOME")
+                .or_else(|| local.as_ref().map(|dir| dir.join("state"))),
+            cache_root: xdg("XDG_CACHE_HOME").or_else(|| local.map(|dir| dir.join("cache"))),
             home,
         }
     }
@@ -214,6 +225,29 @@ pub mod process {
     /// Every process the platform lists (empty where it cannot list them).
     pub fn list() -> Vec<ProcInfo> {
         imp::list()
+    }
+
+    /// Where a process sits among sessions and terminals, as `/proc/<pid>/stat` reports it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Terminal {
+        pub parent: u32,
+        pub group: i32,
+        pub session: i32,
+        /// The controlling terminal's device, 0 for none.
+        pub tty: i32,
+        /// The terminal's foreground process group, -1 for none.
+        pub foreground: i32,
+    }
+
+    /// The session and terminal of `pid` (Linux and macOS; `Unsupported` elsewhere).
+    pub fn terminal(pid: u32) -> io::Result<Terminal> {
+        imp::terminal(pid)
+    }
+
+    /// The environment of `pid`, as `NAME=value` entries (Linux and macOS; `Unsupported`
+    /// elsewhere). `PermissionDenied` for another user's process.
+    pub fn environment(pid: u32) -> io::Result<Vec<OsString>> {
+        imp::environment(pid)
     }
 
     /// A child that leads its own process group, so the whole tree can be stopped.
@@ -541,6 +575,22 @@ pub mod fs {
         imp::os_str_to_bytes(text)
     }
 
+    /// A relative path as git writes it: its bytes, with `/` between the components on every
+    /// platform, so it compares equal to the paths git prints.
+    pub fn git_path_bytes(relative: &Path) -> Cow<'_, [u8]> {
+        let bytes = os_str_to_bytes(relative.as_os_str());
+        if cfg!(windows) && bytes.contains(&b'\\') {
+            Cow::Owned(
+                bytes
+                    .iter()
+                    .map(|byte| if *byte == b'\\' { b'/' } else { *byte })
+                    .collect(),
+            )
+        } else {
+            bytes
+        }
+    }
+
     /// Identifies a file across hard links.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct FileKey(u64, u64);
@@ -562,14 +612,123 @@ pub mod fs {
         imp::file_key(meta).map(|(dev, ino)| FileKey(dev, ino))
     }
 
+    /// The key of an open file or directory: device and inode on Unix, volume serial number
+    /// and file index on Windows (where [`file_key`] has none).
+    pub fn handle_key(file: &File) -> io::Result<FileKey> {
+        imp::handle_key(file).map(|(dev, ino)| FileKey(dev, ino))
+    }
+
+    /// The key of `path`, following a final symlink only when `follow` is set.
+    pub fn path_key(path: &Path, follow: bool) -> io::Result<FileKey> {
+        imp::path_key(path, follow).map(|(dev, ino)| FileKey(dev, ino))
+    }
+
+    /// Open the file that stands for the directory `dir` when locking it, which must exist.
+    /// Unix opens the directory itself. Windows cannot lock a directory, so it opens a named
+    /// stream of the directory (`dir:roomia.lock`), which no listing shows, and falls back to
+    /// a `.roomia.lock` file in `dir` where the file system has no named streams.
+    pub fn open_dir_lock(dir: &Path) -> io::Result<File> {
+        imp::open_lock_target(dir)
+    }
+
     /// The number of hard links to a file.
     pub fn link_count(meta: &Metadata) -> u64 {
         imp::link_count(meta)
     }
 
+    /// The executable `name` in `dir`, as a shell searching `PATH` would find it: the file
+    /// itself on Unix; on Windows, a name without an extension also tries each `PATHEXT`
+    /// extension (`claude` finds `claude.exe` or `claude.cmd`).
+    pub fn program_in(dir: &Path, name: &OsStr) -> Option<PathBuf> {
+        let executable =
+            |path: &Path| std::fs::metadata(path).is_ok_and(|meta| is_executable(path, &meta));
+        let path = dir.join(name);
+        if executable(&path) {
+            return Some(path);
+        }
+        if cfg!(windows) && Path::new(name).extension().is_none() {
+            let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+            for extension in pathext.split(';').filter(|extension| !extension.is_empty()) {
+                let mut file = name.to_owned();
+                file.push(extension.to_ascii_lowercase());
+                let path = dir.join(file);
+                if executable(&path) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
     /// Bytes allocated on disk (`blocks * 512` on Unix, else the length).
     pub fn allocated_bytes(meta: &Metadata) -> u64 {
         imp::allocated_bytes(meta)
+    }
+
+    /// Advisory whole-file locks with the semantics of `flock`. Use these instead of std's
+    /// `File::lock` family: on Windows std locks every byte of the file, which makes the lock
+    /// mandatory and fails reads and writes through any other handle, while these lock one
+    /// byte far past any data, so other handles can still read and write the file.
+    pub trait FileLock {
+        /// Wait for and take an exclusive lock.
+        fn lock_file(&self) -> io::Result<()>;
+        /// Wait for and take a shared lock.
+        fn lock_file_shared(&self) -> io::Result<()>;
+        /// Take an exclusive lock or return `WouldBlock`.
+        fn try_lock_file(&self) -> Result<(), std::fs::TryLockError>;
+        /// Take a shared lock or return `WouldBlock`.
+        fn try_lock_file_shared(&self) -> Result<(), std::fs::TryLockError>;
+        /// Release the lock this handle holds.
+        fn unlock_file(&self) -> io::Result<()>;
+    }
+
+    #[cfg(unix)]
+    impl FileLock for File {
+        fn lock_file(&self) -> io::Result<()> {
+            #[allow(clippy::disallowed_methods)]
+            self.lock()
+        }
+        fn lock_file_shared(&self) -> io::Result<()> {
+            #[allow(clippy::disallowed_methods)]
+            self.lock_shared()
+        }
+        fn try_lock_file(&self) -> Result<(), std::fs::TryLockError> {
+            #[allow(clippy::disallowed_methods)]
+            self.try_lock()
+        }
+        fn try_lock_file_shared(&self) -> Result<(), std::fs::TryLockError> {
+            #[allow(clippy::disallowed_methods)]
+            self.try_lock_shared()
+        }
+        fn unlock_file(&self) -> io::Result<()> {
+            #[allow(clippy::disallowed_methods)]
+            self.unlock()
+        }
+    }
+
+    #[cfg(windows)]
+    impl FileLock for File {
+        fn lock_file(&self) -> io::Result<()> {
+            imp::lock_byte(self, true, true).map_err(|error| match error {
+                std::fs::TryLockError::Error(error) => error,
+                std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
+            })
+        }
+        fn lock_file_shared(&self) -> io::Result<()> {
+            imp::lock_byte(self, false, true).map_err(|error| match error {
+                std::fs::TryLockError::Error(error) => error,
+                std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
+            })
+        }
+        fn try_lock_file(&self) -> Result<(), std::fs::TryLockError> {
+            imp::lock_byte(self, true, false)
+        }
+        fn try_lock_file_shared(&self) -> Result<(), std::fs::TryLockError> {
+            imp::lock_byte(self, false, false)
+        }
+        fn unlock_file(&self) -> io::Result<()> {
+            imp::unlock_byte(self)
+        }
     }
 
     /// An exclusive lock on a directory, released when dropped.
@@ -578,15 +737,15 @@ pub mod fs {
     impl Drop for DirLock {
         fn drop(&mut self) {
             // A concurrently forked child may still hold a copy of the descriptor.
-            let _ = self.0.unlock();
+            let _ = self.0.unlock_file();
         }
     }
 
-    /// Wait for and take an exclusive lock for `dir`, which must exist. Unix locks the
-    /// directory itself; Windows (which cannot open a directory like a file) locks a file in it.
+    /// Wait for and take an exclusive lock for `dir`, which must exist, through the file that
+    /// [`open_dir_lock`] opens.
     pub fn lock_dir(dir: &Path) -> io::Result<DirLock> {
         let file = imp::open_lock_target(dir)?;
-        file.lock()?;
+        file.lock_file()?;
         Ok(DirLock(file))
     }
 
@@ -596,6 +755,11 @@ pub mod fs {
         imp::sync_dir(dir)
     }
 
+    /// Set the modification time of the directory `dir`, which Windows cannot open as a file.
+    pub fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> io::Result<()> {
+        imp::set_dir_modified(dir, time)
+    }
+
     /// Replace `dest` with `tmp`: a rename, retried where the platform reports a sharing
     /// violation.
     pub fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
@@ -603,8 +767,8 @@ pub mod fs {
     }
 
     /// The canonical path, without the `\\?\` prefix on Windows.
-    pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
-        imp::canonicalize(path)
+    pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+        imp::canonicalize(path.as_ref())
     }
 
     /// A path from raw bytes (git `-z` output): the bytes as they are on Unix, UTF-8 (lossy)
@@ -640,6 +804,8 @@ pub mod lock {
         path::Path,
     };
 
+    use crate::fs::FileLock as _;
+
     /// A lock that marks its holder alive until dropped (or the process exits).
     pub struct HeldLock(File);
 
@@ -648,7 +814,7 @@ pub mod lock {
             // A concurrent fork can retain the file description; clear the lock explicitly.
             #[cfg(target_os = "linux")]
             crate::linux::ofd_unlock(&self.0);
-            let _ = self.0.unlock();
+            let _ = self.0.unlock_file();
         }
     }
 
@@ -657,7 +823,7 @@ pub mod lock {
     }
 
     fn try_lock(file: &File) -> io::Result<()> {
-        match file.try_lock() {
+        match file.try_lock_file() {
             Ok(()) => Ok(()),
             Err(TryLockError::WouldBlock) => Err(would_block()),
             Err(TryLockError::Error(error)) => Err(error),
@@ -667,7 +833,11 @@ pub mod lock {
     /// Create `path` if needed and take the liveness lock on it: an OFD lock on Linux, a std
     /// file lock elsewhere. `ErrorKind::WouldBlock` when another holder has it.
     pub fn hold(path: &Path) -> io::Result<HeldLock> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
         #[cfg(target_os = "linux")]
         if !crate::linux::ofd_try_lock(&file)? {
             return Err(would_block());
@@ -727,10 +897,10 @@ pub mod lock {
                 return false;
             }
         }
-        match file.try_lock_shared() {
+        match file.try_lock_file_shared() {
             Err(TryLockError::WouldBlock) => true,
             Ok(()) => {
-                let _ = file.unlock();
+                let _ = file.unlock_file();
                 false
             }
             Err(TryLockError::Error(_)) => false,
@@ -750,12 +920,30 @@ pub mod shell {
         imp::interactive_shell()
     }
 
+    /// The POSIX shell as a command without arguments: `/bin/sh`, or on Windows the `sh.exe`
+    /// of Git for Windows. Where none is found it is `sh`, so running it reports the program
+    /// as missing.
+    pub fn posix() -> Command {
+        imp::posix_shell().unwrap_or_else(|_| Command::new("sh"))
+    }
+
     /// A command that runs `script` with a POSIX shell (`/bin/sh -c`; on Windows, the `sh.exe`
     /// of Git for Windows, or `NotFound`).
     pub fn script(script: &str) -> io::Result<Command> {
         let mut command = imp::posix_shell()?;
         command.arg("-c").arg(script);
         Ok(command)
+    }
+}
+
+/// Random bytes from the operating system.
+pub mod random {
+    use std::io;
+
+    /// Fill `bytes` from the system's random source: `/dev/urandom` on Unix,
+    /// `BCryptGenRandom` on Windows.
+    pub fn fill(bytes: &mut [u8]) -> io::Result<()> {
+        crate::imp::random_fill(bytes)
     }
 }
 
@@ -855,6 +1043,8 @@ mod tests {
         }
     }
 
+    // Windows paths need a drive, so "/c" there is not the absolute path the rule asks for.
+    #[cfg(unix)]
     #[test]
     fn xdg_variables_win_over_home() {
         let dirs = dirs::resolve_unix(&env(&[
@@ -940,6 +1130,36 @@ mod tests {
     }
 
     #[test]
+    fn windows_rules_take_home_and_absolute_xdg_folders_first() {
+        let dirs = dirs::resolve_windows(&env(&[
+            ("HOME", "C:/h"),
+            ("USERPROFILE", "C:/Users/u"),
+            ("APPDATA", "C:/Users/u/AppData/Roaming"),
+            ("LOCALAPPDATA", "C:/Users/u/AppData/Local"),
+            (
+                "XDG_CONFIG_HOME",
+                if cfg!(windows) {
+                    "C:/h/config"
+                } else {
+                    "/h/config"
+                },
+            ),
+            ("XDG_STATE_HOME", "relative/state"),
+        ]));
+        assert_eq!(dirs.home.as_deref(), Some(Path::new("C:/h")));
+        let config = if cfg!(windows) {
+            "C:/h/config/roomia"
+        } else {
+            "/h/config/roomia"
+        };
+        assert_eq!(dirs.config_root.as_deref(), Some(Path::new(config)));
+        assert_eq!(
+            dirs.state_root.as_deref(),
+            Some(Path::new("C:/Users/u/AppData/Local/roomia/state"))
+        );
+    }
+
+    #[test]
     fn the_real_environment_matches_the_pure_rules() {
         let expected = dirs::resolve(&|name| std::env::var_os(name));
         assert_eq!(dirs::home(), expected.home);
@@ -951,7 +1171,8 @@ mod tests {
     #[test]
     fn temp_dir_and_null_device() {
         assert!(dirs::temp_dir().is_dir());
-        assert_eq!(dirs::null_device(), Path::new("/dev/null"));
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        assert_eq!(dirs::null_device(), Path::new(null));
         assert!(std::fs::File::open(dirs::null_device()).is_ok());
     }
 

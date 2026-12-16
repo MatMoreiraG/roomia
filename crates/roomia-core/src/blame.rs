@@ -786,7 +786,7 @@ mod tests {
     impl Repo {
         fn new() -> Result<Self> {
             let dir = tempfile::tempdir()?;
-            let path = dir.path().canonicalize()?.join("repo");
+            let path = roomia_platform::fs::canonicalize(dir.path())?.join("repo");
             fs::create_dir_all(&path)?;
             let repo = Self { _dir: dir, path };
             repo.git(&["init", "-q", "-b", "main"])?;
@@ -1067,6 +1067,7 @@ mod tests {
 
     /// C-style quoted names (a quote, a tab, a backslash) come back unquoted.
     #[test]
+    #[cfg_attr(windows, ignore = "Windows file names cannot hold quotes or tabs")]
     fn quoted_file_names_are_unquoted() -> Result<()> {
         let text = format!(
             "{A} 1 1 1\n\

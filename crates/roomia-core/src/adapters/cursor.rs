@@ -187,9 +187,7 @@ fn headless_cmd(
 /// Writable state for the sandboxed CLI: `~/.cursor` (created when missing) and, when it exists,
 /// `~/.config/cursor`.
 fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
-    let home = home
-        .canonicalize()
-        .context("could not resolve Cursor home")?;
+    let home = roomia_platform::fs::canonicalize(home).context("could not resolve Cursor home")?;
     let mut dirs = Vec::new();
     for (relative, create) in [(".cursor", true), (".config/cursor", false)] {
         let path = home.join(relative);
@@ -207,7 +205,7 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
             }
             Err(error) => return Err(error.into()),
         }
-        let resolved = path.canonicalize()?;
+        let resolved = roomia_platform::fs::canonicalize(&path)?;
         ensure!(resolved == path, "Cursor sandbox path changed");
         dirs.push(resolved);
     }
@@ -572,7 +570,7 @@ mod tests {
     fn state_dirs_create_the_cursor_folder_and_keep_an_existing_config() -> Result<()> {
         let home = tempfile::tempdir()?;
         let dirs = state_dirs(home.path())?;
-        let base = home.path().canonicalize()?;
+        let base = roomia_platform::fs::canonicalize(home.path())?;
         assert_eq!(dirs, [base.join(".cursor")]);
         fs::create_dir_all(home.path().join(".config/cursor"))?;
         assert_eq!(

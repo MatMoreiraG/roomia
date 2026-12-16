@@ -147,7 +147,7 @@ fn host_binary() -> Result<PathBuf> {
         for dir in env::split_paths(&path) {
             let binary = dir.join(&name);
             if binary.is_file() {
-                return Ok(binary.canonicalize()?);
+                return Ok(roomia_core::platform::os::fs::canonicalize(&binary)?);
             }
         }
     }

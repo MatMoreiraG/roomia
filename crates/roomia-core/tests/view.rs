@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
     env,
@@ -119,7 +120,7 @@ fn check_read_only(root: &Path) -> Result<()> {
     fs::create_dir(&backlog)?;
     fs::write(backlog.join("task.md"), "Check the output")?;
     let worker_lock = fs::File::create(backlog.join(".worker.lock"))?;
-    worker_lock.lock()?;
+    worker_lock.lock_file()?;
     for (id, status, chair, handoff) in [
         ("stale", "running", Some(1), false),
         ("handoff", "handoff", None, true),

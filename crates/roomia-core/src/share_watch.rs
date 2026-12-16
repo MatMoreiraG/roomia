@@ -320,8 +320,16 @@ mod tests {
             Utc::now(),
             Instant::now(),
         );
-        let mut cmd = Command::new("/bin/sleep");
-        cmd.arg("20");
+        // A CLI that runs for about 20 seconds; Windows has no sleep program, so it pings.
+        let cmd = if cfg!(windows) {
+            let mut ping = Command::new("ping");
+            ping.args(["-n", "21", "127.0.0.1"]);
+            ping
+        } else {
+            let mut sleep = Command::new("/bin/sleep");
+            sleep.arg("20");
+            sleep
+        };
         let started = Instant::now();
         let Err(error) = crate::adapter::spawn(
             cmd,
@@ -344,7 +352,7 @@ mod tests {
             Utc::now(),
             Instant::now() + Duration::from_millis(250),
         );
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = roomia_platform::shell::posix();
         cmd.args(["-c", "(/bin/sleep 1; printf late-output) & exit 0"]);
         let output = crate::adapter::spawn(
             cmd,

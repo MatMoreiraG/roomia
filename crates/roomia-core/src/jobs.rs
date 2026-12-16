@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -1437,10 +1438,10 @@ impl Jobs {
         if !self.0.is_dir() {
             return Ok(Some(Vec::new()));
         }
-        let lock = File::open(&self.0)?;
+        let lock = roomia_platform::fs::open_dir_lock(&self.0)?;
         if wait {
-            lock.lock()?;
-        } else if lock.try_lock().is_err() {
+            lock.lock_file()?;
+        } else if lock.try_lock_file().is_err() {
             return Ok(None);
         }
         let _lock = UnlockOnDrop(lock);
@@ -1577,7 +1578,7 @@ impl Jobs {
             .create(true)
             .truncate(false)
             .open(self.path(id, "wait")?)?;
-        file.lock_shared()?;
+        file.lock_file_shared()?;
         Ok(file)
     }
 
@@ -1586,12 +1587,12 @@ impl Jobs {
             .ok()
             .filter(|path| path.is_file())
             .and_then(|path| File::open(path).ok())
-            .is_some_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+            .is_some_and(|file| matches!(file.try_lock_file(), Err(TryLockError::WouldBlock)))
     }
 
     fn lock(&self) -> Result<UnlockOnDrop> {
         let lock = UnlockOnDrop(self.open_directory()?);
-        lock.0.lock()?;
+        lock.0.lock_file()?;
         // A managed rename needs this lock, so it waits; an external move does not. Check the
         // path again now that the lock is held, since records are written by path.
         self.check_fence()?;
@@ -1608,7 +1609,7 @@ impl Jobs {
             return crate::room::open_child_directory(&handle, name);
         }
         fs::create_dir_all(&self.0)?;
-        Ok(File::open(&self.0)?)
+        Ok(roomia_platform::fs::open_dir_lock(&self.0)?)
     }
 
     /// Refuse to write when the room path now names another directory or another room UUID
@@ -1697,10 +1698,10 @@ impl Jobs {
             return;
         }
         let jobs = Self::at(room.join("jobs"));
-        let Ok(lock) = File::open(&jobs.0) else {
+        let Ok(lock) = roomia_platform::fs::open_dir_lock(&jobs.0) else {
             return;
         };
-        if lock.try_lock().is_err() {
+        if lock.try_lock_file().is_err() {
             return;
         }
         let _lock = UnlockOnDrop(lock);
@@ -2530,13 +2531,13 @@ impl Jobs {
             Err(error) => return Err(error.into()),
         };
         let locked = if continues {
-            lock.try_lock()
+            lock.try_lock_file()
         } else {
-            lock.try_lock_shared()
+            lock.try_lock_file_shared()
         };
         match locked {
             Ok(()) => {
-                lock.unlock()?;
+                lock.unlock_file()?;
                 Ok(true)
             }
             Err(TryLockError::WouldBlock) => Ok(false),
@@ -3820,9 +3821,19 @@ impl Jobs {
         }
     }
 
+    /// Elsewhere an advisory lock on the same file marks the runner alive.
     #[cfg(not(target_os = "linux"))]
-    fn hold_runner_lock(&self, _id: &str) -> Result<File> {
-        bail!("background jobs require Linux")
+    fn hold_runner_lock(&self, id: &str) -> Result<File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(self.path(id, "run")?)?;
+        match file.try_lock_file() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => bail!("job {id} already has a runner"),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 
     fn refresh(&self, job: &mut Job) -> Result<()> {
@@ -5737,12 +5748,12 @@ fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf
     }
     let cwd = env::current_dir().ok();
     env::split_paths(&path?).find_map(|dir| {
-        let roomia = if dir.is_absolute() {
-            dir.join("roomia")
+        let dir = if dir.is_absolute() {
+            dir
         } else {
-            cwd.as_ref()?.join(dir).join("roomia")
+            cwd.as_ref()?.join(dir)
         };
-        executable(&roomia).then_some(roomia)
+        roomia_platform::fs::program_in(&dir, "roomia".as_ref())
     })
 }
 
@@ -6003,8 +6014,8 @@ pub(crate) fn process_birth(pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn process_birth(_pid: u32) -> Option<u64> {
-    None
+pub(crate) fn process_birth(pid: u32) -> Option<u64> {
+    roomia_platform::process::birth(pid)
 }
 
 /// How long a runner lock file may exist unlocked before an invisible pid counts as dead: the
@@ -6021,12 +6032,13 @@ fn runner_lock_held(file: &File) -> bool {
         return true;
     }
 
-    // Empty files were used by older runners holding a BSD flock.
-    if file.metadata().is_ok_and(|meta| meta.len() == 0) {
-        match file.try_lock_shared() {
+    // Empty files were used by older runners holding a BSD flock; elsewhere every runner
+    // holds the advisory lock.
+    if !cfg!(target_os = "linux") || file.metadata().is_ok_and(|meta| meta.len() == 0) {
+        match file.try_lock_file_shared() {
             Err(TryLockError::WouldBlock) => return true,
             Ok(()) => {
-                let _ = file.unlock();
+                let _ = file.unlock_file();
             }
             Err(TryLockError::Error(_)) => {}
         }
@@ -6205,12 +6217,7 @@ pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Command::new("ps")
-            .args(["-p", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        roomia_platform::process::is_running(roomia_platform::process::Identity { pid, birth })
     }
 }
 
@@ -6223,8 +6230,9 @@ fn detach(command: &mut Command) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn detach(_command: &mut Command) -> Result<()> {
-    bail!("background jobs require Linux")
+fn detach(command: &mut Command) -> Result<()> {
+    roomia_platform::process::detach(command);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -6234,7 +6242,7 @@ fn install_cancel_handler() -> Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 fn install_cancel_handler() -> Result<()> {
-    bail!("background jobs require Linux")
+    Ok(roomia_platform::process::install_stop_flag()?)
 }
 
 #[cfg(target_os = "linux")]
@@ -6260,8 +6268,33 @@ fn interrupt(job: &Job) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn interrupt(_job: &Job) -> Result<()> {
-    bail!("background jobs require Linux")
+fn interrupt(job: &Job) -> Result<()> {
+    use roomia_platform::process::{Identity, Stop, command_line, stop_group};
+    let pid = job.pid;
+    ensure!(pid > 1, "invalid job process group");
+    ensure!(
+        job.birth.is_some() && process_birth(pid) == job.birth,
+        "job runner identity changed"
+    );
+    // Where the arguments can be read, they must still name this job's runner.
+    if let Some(args) = command_line(pid) {
+        let mut args = args.iter().rev();
+        ensure!(
+            args.next().is_some_and(|arg| arg == job.id.as_str())
+                && args.next().is_some_and(|arg| arg == "job-run"),
+            "job runner identity changed"
+        );
+    }
+    // The runner interrupts its active adapter, which kills and reaps the CLI group; Windows
+    // has no such request, so there the whole tree stops.
+    stop_group(
+        Identity {
+            pid,
+            birth: job.birth,
+        },
+        Stop::Terminate,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6445,7 +6478,7 @@ mod tests {
     #[test]
     fn a_landed_merge_queues_the_notes_it_made_stale_once() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let workspace = temp.path().canonicalize()?;
+        let workspace = roomia_platform::fs::canonicalize(temp.path())?;
         let git = |args: &[&str]| -> Result<String> {
             let out = crate::test_git(&workspace)
                 .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
@@ -6765,7 +6798,7 @@ mod tests {
         jobs.save(&job)?;
         // A live runner holds the job's lock, or the refresh would call the job stale.
         let runner = fs::File::create(jobs.0.join("canc1.run"))?;
-        runner.lock()?;
+        runner.lock_file()?;
         jobs.cancel_for("canc1", true)?;
         let cancelled = jobs.read("canc1")?;
         assert_eq!(cancelled.status, Status::Failed);
@@ -7070,7 +7103,7 @@ mod tests {
         let jobs = Jobs::new(&room);
         let _lock = jobs.lock()?;
         let agent_lock = File::create(room.path().join(".codex.lock"))?;
-        agent_lock.lock()?;
+        agent_lock.lock_file()?;
         let config = Config::default();
         let settings = Settings::default();
         jobs.save(&Job::queued(
@@ -7090,7 +7123,7 @@ mod tests {
         jobs.schedule(4, &settings)?;
         assert_eq!(jobs.read("first")?.status, Status::Queued);
         assert_eq!(jobs.read("second")?.chair, Some(1));
-        agent_lock.unlock()?;
+        agent_lock.unlock_file()?;
         jobs.schedule(4, &settings)?;
         assert_eq!(jobs.read("first")?.chair, Some(2));
         Ok(())
@@ -7455,7 +7488,7 @@ mod tests {
         let mut config = Config::default();
         config.sessions.continuation = Continue::Latest(true);
         let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_shared()?;
+        running.lock_file_shared()?;
         {
             let _lock = jobs.lock()?;
             queue(&jobs, "waiting", "codex", &config)?;
@@ -7463,9 +7496,9 @@ mod tests {
         let mut delays = [200, 400, 800, 1600, 2000, 2000].into_iter();
         jobs.await_chair_with("waiting", NO_QUEUE_LIMIT, Instant::now, |delay| {
             assert_eq!(delay, Duration::from_millis(delays.next().unwrap()));
-            jobs.open_directory().unwrap().try_lock().unwrap();
+            jobs.open_directory().unwrap().try_lock_file().unwrap();
             if delays.len() == 0 {
-                running.unlock().unwrap();
+                running.unlock_file().unwrap();
             }
         })?;
         assert_eq!(delays.len(), 0);
@@ -7481,7 +7514,7 @@ mod tests {
         let mut config = Config::default();
         config.sessions.continuation = Continue::Latest(true);
         let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_shared()?;
+        running.lock_file_shared()?;
         {
             let _lock = jobs.lock()?;
             queue(&jobs, "waiting", "codex", &config)?;
@@ -7516,7 +7549,7 @@ mod tests {
         let mut config = Config::default();
         config.sessions.continuation = Continue::Latest(true);
         let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_shared()?;
+        running.lock_file_shared()?;
         {
             let _lock = jobs.lock()?;
             queue(&jobs, "waiting", "codex", &config)?;
@@ -7547,7 +7580,7 @@ mod tests {
         let mut config = Config::default();
         config.sessions.continuation = Continue::Latest(true);
         let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_shared()?;
+        running.lock_file_shared()?;
         {
             let _lock = jobs.lock()?;
             queue(&jobs, "waiting", "codex", &config)?;
@@ -7577,7 +7610,7 @@ mod tests {
         }
         // A fresh call holds the agent lock shared for its run; it does not stop the others.
         let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_shared()?;
+        running.lock_file_shared()?;
         jobs.schedule(4, &Settings::default())?;
         for (id, chair) in [("a1", 1), ("a2", 2), ("a3", 3)] {
             assert_eq!(jobs.read(id)?.chair, Some(chair));
@@ -7616,7 +7649,7 @@ mod tests {
         // A fresh call still in its adapter (its job record already gone) holds the agent
         // lock shared: a continuing job must not resume a session that call may be writing.
         let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_shared()?;
+        running.lock_file_shared()?;
         queue(&jobs, "c1", "codex", &resume)?;
         queue(&jobs, "c2", "codex", &fresh)?;
         queue(&jobs, "c3", "claude", &fresh)?;
@@ -7626,7 +7659,7 @@ mod tests {
         // The agent's later fresh job does not pass the standing one; other agents do.
         assert_eq!(jobs.read("c2")?.status, Status::Queued);
         assert_eq!(jobs.read("c3")?.chair, Some(1));
-        running.unlock()?;
+        running.unlock_file()?;
         jobs.schedule(4, &settings)?;
         assert_eq!(jobs.read("c1")?.chair, Some(2));
         // Fresh calls may run beside the continuing one once it has picked its session.
@@ -8105,7 +8138,7 @@ mod tests {
 
         // Pause an old-style probe after it has acquired its shared lock.
         let probe = File::open(&path)?;
-        probe.try_lock_shared()?;
+        probe.try_lock_file_shared()?;
         let runner = jobs.hold_runner_lock("start")?;
         assert!(jobs.hold_runner_lock("start").is_err());
 
@@ -8186,7 +8219,7 @@ mod tests {
         fs::create_dir_all(&jobs.0)?;
         let legacy = File::create(jobs.path("legacy", "run")?)?;
         legacy.set_modified(SystemTime::now() - Duration::from_secs(60))?;
-        legacy.try_lock()?;
+        legacy.try_lock_file()?;
         assert!(runner_alive(&jobs.0, "legacy", u32::MAX - 1, Some(1)));
         drop(legacy);
         wait_until_unlocked(&jobs.path("legacy", "run")?)?;
@@ -8296,6 +8329,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(unix),
+        ignore = "the execute bit and a \" (deleted)\" executable are Unix ideas"
+    )]
     fn resolves_replaced_executable_or_searches_path() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let replacement = dir.path().join("installed-roomia");
@@ -8624,7 +8661,7 @@ mod tests {
     #[test]
     fn stopped_message_has_facts_only() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?;
+        let project = roomia_platform::fs::canonicalize(temp.path())?;
         let room = Room::init(&project)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
@@ -8716,7 +8753,7 @@ mod tests {
     #[test]
     fn chain_depth_recorded() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?;
+        let project = roomia_platform::fs::canonicalize(temp.path())?;
         let room = Room::init(&project)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
@@ -8769,7 +8806,7 @@ mod tests {
     #[test]
     fn from_saved_without_work_refuses() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?;
+        let project = roomia_platform::fs::canonicalize(temp.path())?;
         let room = Room::init(&project)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
@@ -8799,7 +8836,7 @@ mod tests {
     #[test]
     fn leader_account_stop_still_saved() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?;
+        let project = roomia_platform::fs::canonicalize(temp.path())?;
         let room = Room::init(&project)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
@@ -9000,7 +9037,7 @@ mod tests {
         before.save(&queued)?;
         // The runner's lock belongs to its open file description, so it moves with the room.
         let runner = fs::File::create(before.0.join("canc2.run"))?;
-        runner.lock()?;
+        runner.lock_file()?;
         let mut failed = Job::running("retr1".into(), "codex", &Config::default(), "t", u32::MAX);
         failed.status = Status::Failed;
         failed.finished = Some(Utc::now());
