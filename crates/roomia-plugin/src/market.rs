@@ -8,9 +8,9 @@
 use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     collections::BTreeSet,
-    fs::{File, OpenOptions},
-    io::{self, Read, Seek, Write},
-    path::Path,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
 };
 
 use chrono::{DateTime, Utc};
@@ -75,6 +75,7 @@ impl Index {
 }
 
 /// A dedicated file per feed, in a private directory controlled by the caller.
+/// Reserve the sibling names `<state>.lock` and `<state>.tmp.<number>` for this file.
 /// Never fall back to initialization on an error. Losing the file requires
 /// trusted recovery, since an old signature alone cannot prove freshness.
 #[derive(Debug, Clone, Copy)]
@@ -181,8 +182,7 @@ pub(crate) fn authenticate<T: DeserializeOwned>(
 }
 
 impl State<'_> {
-    // The file itself is the lock. Never rename or truncate it.
-    fn open_locked(self) -> Result<File, Error> {
+    fn options() -> OpenOptions {
         let mut options = OpenOptions::new();
         options.read(true).write(true);
         #[cfg(unix)]
@@ -199,23 +199,73 @@ impl State<'_> {
             use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
             options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        let file = match self {
-            Self::Initialize(path) => options.create_new(true).open(path)?,
-            Self::Existing(path) => options.open(path)?,
-        };
-        file.lock_file()?;
+        options
+    }
+
+    fn validate_file(file: &File) -> Result<fs::Metadata, Error> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
-            return Err(Error::State);
-        }
-        if matches!(self, Self::Existing(_)) && metadata.len() != 8 + 32 + 32 {
             return Err(Error::State);
         }
         #[cfg(unix)]
         if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
             return Err(Error::State);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(Error::State);
+            }
+        }
+        Ok(metadata)
+    }
+
+    // Keep the lock on a stable inode across checkpoint replacements.
+    fn open_locked(path: &Path) -> Result<File, Error> {
+        let mut lock = path.as_os_str().to_owned();
+        lock.push(".lock");
+        let file = Self::options().create(true).truncate(false).open(lock)?;
+        Self::validate_file(&file)?;
+        file.lock_file()?;
         Ok(file)
+    }
+
+    fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+        let mut options = Self::options();
+        options.create_new(true);
+        // Skip files left by interrupted writes without opening or removing them.
+        let mut attempt = 0u64;
+        loop {
+            let mut temp = path.as_os_str().to_owned();
+            temp.push(format!(".tmp.{attempt}"));
+            match options.open(&temp) {
+                Ok(file) => return Ok((temp.into(), file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn publish_new(temp: &Path, path: &Path) -> io::Result<()> {
+        // Avoid even a brief second link where no-replace rename is available.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(unix)]
+        {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE)?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            fs::hard_link(temp, path)?;
+            if let Err(error) = fs::remove_file(temp) {
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+            Ok(())
+        }
     }
 
     pub(crate) fn accept(
@@ -240,8 +290,19 @@ impl State<'_> {
                 .into()
         };
 
-        let mut file = self.open_locked()?;
+        let (Self::Initialize(path) | Self::Existing(path)) = self;
+        let _lock = Self::open_locked(path)?;
+        #[cfg(unix)]
+        let directory = File::open(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
         if matches!(self, Self::Existing(_)) {
+            let mut file = Self::options().open(path)?;
+            if Self::validate_file(&file)?.len() != 8 + 32 + 32 {
+                return Err(Error::State);
+            }
             let mut counter = [0; 8];
             let mut previous = [0; 32];
             let mut stored = [0; 32];
@@ -262,16 +323,39 @@ impl State<'_> {
                 if previous != digest {
                     return Err(Error::Conflict(generated));
                 }
-                file.sync_all()?;
+                // A previous publication may have failed its directory sync.
+                #[cfg(unix)]
+                directory.sync_all()?;
                 return Ok(());
             }
-            file.rewind()?;
         }
         let counter = generated.to_le_bytes();
-        file.write_all(&counter)?;
-        file.write_all(&digest)?;
-        file.write_all(&checksum(&counter, &digest))?;
-        file.sync_all()?;
+        let (temp, mut file) = Self::create_temp(path)?;
+        let result = (|| -> Result<(), Error> {
+            Self::validate_file(&file)?;
+            file.write_all(&counter)?;
+            file.write_all(&digest)?;
+            file.write_all(&checksum(&counter, &digest))?;
+            file.sync_all()?;
+            drop(file);
+            match self {
+                Self::Initialize(_) => Self::publish_new(&temp, path)?,
+                Self::Existing(_) => fs::rename(&temp, path)?,
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
+        #[cfg(unix)]
+        if let Err(error) = directory.sync_all() {
+            // Only a new baseline can be undone safely under the lock.
+            if matches!(self, Self::Initialize(_)) {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error.into());
+        }
         Ok(())
     }
 }

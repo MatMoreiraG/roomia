@@ -205,6 +205,80 @@ fn both_feeds_authenticate_exact_bytes_before_parsing_or_creating_state() {
 }
 
 #[test]
+fn interrupted_temp_writes_do_not_block_initialization_or_replacement() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state");
+    let stale = dir.path().join("state.tmp.0");
+    fs::write(&stale, b"partial").unwrap();
+    verify_index(&index(1, ENTRY), State::Initialize(&path)).unwrap();
+    #[cfg(unix)]
+    let mut old = fs::File::open(&path).unwrap();
+    let saved = fs::read(&path).unwrap();
+    let next = index(2, ENTRY);
+    verify_index(&next, State::Existing(&path)).unwrap();
+    verify_index(&next, State::Existing(&path)).unwrap();
+
+    assert_ne!(fs::read(&path).unwrap(), saved);
+    assert_eq!(fs::read(&stale).unwrap(), b"partial");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A reader holding the old file still sees the complete old checkpoint.
+        let mut snapshot = Vec::new();
+        io::Read::read_to_end(&mut old, &mut snapshot).unwrap();
+        assert_eq!(snapshot, saved);
+        for file in [&path, &dir.path().join("state.lock")] {
+            assert_eq!(fs::metadata(file).unwrap().mode() & 0o777, 0o600);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_initial_write_leaves_no_checkpoint_and_can_be_retried() {
+    const CHILD_PATH: &str = "ROOMIA_TEST_LIMITED_STATE_PATH";
+    let text = index(1, ENTRY);
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let result = verify_index(&text, State::Initialize(Path::new(&path)));
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::FileTooLarge));
+        return;
+    }
+
+    // Limit regular file writes in just this child. Creation succeeds, but
+    // the first write returns EFBIG instead of killing the test with SIGXFSZ.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state");
+    let child = std::process::Command::new("sh")
+        .args(["-c", r#"ulimit -f 0 && trap '' XFSZ && exec "$@""#, "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "failed_initial_write_leaves_no_checkpoint_and_can_be_retried",
+        ])
+        .env(CHILD_PATH, &path)
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert!(dir.path().join("state.lock").exists());
+    assert!(!path.exists());
+    verify_index(&text, State::Initialize(&path)).unwrap();
+}
+
+#[test]
+fn initialize_never_overwrites_an_existing_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state");
+    for contents in [b"".as_slice(), b"corrupt", &[0; 72]] {
+        fs::write(&path, contents).unwrap();
+        assert!(matches!(
+            verify_index(&index(1, ENTRY), State::Initialize(&path)),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read(&path).unwrap(), contents);
+    }
+}
+
+#[test]
 fn both_feeds_reject_rollback_and_same_counter_with_different_signed_bytes() {
     for feed in [Feed::Index, Feed::Revocations] {
         let dir = tempdir().unwrap();
@@ -275,7 +349,9 @@ fn both_feeds_require_intact_state_even_for_higher_counters() {
             assert!(matches!(feed.accept(&new, state), Err(Error::State)));
             assert_eq!(fs::read(&path).unwrap(), damaged);
         }
-        assert!(feed.accept(&new, State::Existing(dir.path())).is_err());
+        let directory = dir.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        assert!(feed.accept(&new, State::Existing(&directory)).is_err());
     }
 }
 
@@ -290,6 +366,14 @@ fn state_refuses_links_and_special_files() {
     let new = index(1, ENTRY);
     verify_index(&index(0, ENTRY), State::Initialize(&path)).unwrap();
     let saved = fs::read(&path).unwrap();
+    let lock = dir.path().join("other.lock");
+    symlink(&path, &lock).unwrap();
+    let other = dir.path().join("other");
+    assert!(matches!(
+        verify_index(&new, State::Initialize(&other)),
+        Err(Error::Io(_))
+    ));
+    assert!(!other.exists());
     symlink(&path, &link).unwrap();
     assert!(matches!(
         verify_index(&new, State::Existing(&link)),
