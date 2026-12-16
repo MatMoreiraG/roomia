@@ -25,12 +25,68 @@ fn unsupported<T>(what: &str) -> io::Result<T> {
 
 // ---- process ----
 
-pub(crate) fn birth(_pid: u32) -> Option<u64> {
-    None
+mod win32 {
+    pub(super) use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+        System::{
+            Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{
+                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetProcessTimes, OpenProcess,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                TerminateProcess, WaitForSingleObject,
+            },
+        },
+    };
 }
 
-pub(crate) fn is_running(_pid: u32, _birth: Option<u64>) -> bool {
-    false
+/// An open process handle, closed when dropped.
+struct ProcessHandle(win32::HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from OpenProcess and is closed once.
+        unsafe { win32::CloseHandle(self.0) };
+    }
+}
+
+fn open_process(pid: u32, access: u32) -> Option<ProcessHandle> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: plain call; a null handle means failure.
+    let handle = unsafe { win32::OpenProcess(access, 0, pid) };
+    (!handle.is_null()).then_some(ProcessHandle(handle))
+}
+
+/// The creation time (FILETIME ticks) of a live `pid`. Exited processes whose handles are
+/// still open elsewhere are not live.
+pub(crate) fn birth(pid: u32) -> Option<u64> {
+    let process = open_process(
+        pid,
+        win32::PROCESS_QUERY_LIMITED_INFORMATION | win32::PROCESS_SYNCHRONIZE,
+    )?;
+    // SAFETY: the handle is open; a zero wait only polls whether the process has exited.
+    if unsafe { win32::WaitForSingleObject(process.0, 0) } != win32::WAIT_TIMEOUT {
+        return None;
+    }
+    let zero = win32::FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the handle is open and every out pointer is a live FILETIME.
+    let ok = unsafe {
+        win32::GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user)
+    };
+    (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+pub(crate) fn is_running(pid: u32, birth_time: Option<u64>) -> bool {
+    birth(pid).is_some_and(|current| birth_time.is_none_or(|birth| birth == current))
 }
 
 pub(crate) fn command_line(_pid: u32) -> Option<Vec<OsString>> {
@@ -38,24 +94,102 @@ pub(crate) fn command_line(_pid: u32) -> Option<Vec<OsString>> {
 }
 
 pub(crate) fn list() -> Vec<ProcInfo> {
-    Vec::new()
+    // SAFETY: plain call; INVALID_HANDLE_VALUE means failure.
+    let snapshot = unsafe { win32::CreateToolhelp32Snapshot(win32::TH32CS_SNAPPROCESS, 0) };
+    if snapshot == win32::INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let snapshot = ProcessHandle(snapshot);
+    // SAFETY: an all-zero PROCESSENTRY32W is valid plain data; dwSize is set before use.
+    let mut entry: win32::PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<win32::PROCESSENTRY32W>() as u32;
+    let mut found = Vec::new();
+    // SAFETY: the snapshot is open and `entry` is a live, sized PROCESSENTRY32W.
+    let mut more = unsafe { win32::Process32FirstW(snapshot.0, &mut entry) } != 0;
+    while more {
+        found.push(ProcInfo {
+            pid: entry.th32ProcessID,
+            parent: entry.th32ParentProcessID,
+            group: None,
+            exited: false,
+        });
+        // SAFETY: as above.
+        more = unsafe { win32::Process32NextW(snapshot.0, &mut entry) } != 0;
+    }
+    found
 }
 
-pub(crate) fn kill_group(_pid: u32, _stop: Stop) -> io::Result<()> {
-    unsupported("stopping a process group")
+/// `pid` and the processes started under it. A parent id can outlive its process and be
+/// reused, so a child counts only when it started after the parent it names.
+fn tree(pid: u32) -> Vec<u32> {
+    let processes = list();
+    let mut tree = vec![pid];
+    let mut index = 0;
+    while let Some(&parent) = tree.get(index) {
+        let parent_birth = birth(parent);
+        for process in &processes {
+            if process.parent == parent
+                && process.pid != parent
+                && !tree.contains(&process.pid)
+                && birth(process.pid)
+                    .zip(parent_birth)
+                    .is_some_and(|(child, parent)| child >= parent)
+            {
+                tree.push(process.pid);
+            }
+        }
+        index += 1;
+    }
+    tree
 }
 
-pub(crate) fn stop_process(_pid: u32, _stop: Stop) -> bool {
-    false
+fn terminate(pid: u32) -> bool {
+    let Some(process) = open_process(pid, win32::PROCESS_TERMINATE) else {
+        return false;
+    };
+    // SAFETY: the handle is open with PROCESS_TERMINATE. 1 is the exit code it gets.
+    unsafe { win32::TerminateProcess(process.0, 1) != 0 }
 }
 
-pub(crate) fn pid_is_running(_pid: u32) -> bool {
-    false
+/// Windows has no signals: every kind of stop terminates the process and all it started.
+pub(crate) fn kill_group(pid: u32, _stop: Stop) -> io::Result<()> {
+    if birth(pid).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no such process group",
+        ));
+    }
+    let tree = tree(pid);
+    let mut stopped = false;
+    for member in tree {
+        stopped |= terminate(member);
+    }
+    if stopped {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
-pub(crate) fn prepare_group(_cmd: &mut Command) {}
+pub(crate) fn stop_process(pid: u32, _stop: Stop) -> bool {
+    terminate(pid)
+}
 
-pub(crate) fn detach(_cmd: &mut Command) {}
+pub(crate) fn pid_is_running(pid: u32) -> bool {
+    birth(pid).is_some()
+}
+
+pub(crate) fn prepare_group(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(win32::CREATE_NEW_PROCESS_GROUP);
+}
+
+/// A new process group with its own hidden console, so closing the caller's console window
+/// does not end it and its console children open no window.
+pub(crate) fn detach(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(win32::CREATE_NEW_PROCESS_GROUP | win32::CREATE_NO_WINDOW);
+}
 
 /// `std` cannot replace the process: run the command and exit with its code.
 pub(crate) fn exec_replace(mut cmd: Command) -> io::Error {
@@ -65,16 +199,46 @@ pub(crate) fn exec_replace(mut cmd: Command) -> io::Error {
     }
 }
 
-pub(crate) fn on_shutdown(_handler: fn()) -> io::Result<()> {
-    unsupported("shutdown handlers")
+static SHUTDOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "system" fn console_stop(kind: u32) -> windows_sys::core::BOOL {
+    let handler = SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed);
+    if handler != 0 {
+        // SAFETY: only `on_shutdown` stores here, and it stores a valid `fn()`.
+        let handler: fn() = unsafe { std::mem::transmute(handler) };
+        handler();
+    }
+    // Ctrl+C and Ctrl+Break are handled; closing the console still ends the process.
+    i32::from(kind == win32::CTRL_C_EVENT || kind == win32::CTRL_BREAK_EVENT)
 }
 
+/// Ctrl+C and Ctrl+Break (and closing the console) stand in for SIGINT and SIGTERM.
+pub(crate) fn on_shutdown(handler: fn()) -> io::Result<()> {
+    SHUTDOWN.store(handler as usize, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the routine is a static function that stays valid for the whole process.
+    if unsafe { win32::SetConsoleCtrlHandler(Some(console_stop), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn ignore_interrupt(kind: u32) -> windows_sys::core::BOOL {
+    i32::from(kind == win32::CTRL_C_EVENT || kind == win32::CTRL_BREAK_EVENT)
+}
+
+/// Ctrl+C reaches every process on the console, the child included, so the caller only has
+/// to stay alive: it ignores Ctrl+C and Ctrl+Break, as Unix ignores SIGINT and SIGQUIT.
 pub(crate) fn install_forwarding() -> io::Result<()> {
-    unsupported("signal forwarding")
+    // SAFETY: the routine is a static function that stays valid for the whole process.
+    if unsafe { win32::SetConsoleCtrlHandler(Some(ignore_interrupt), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
+/// The child shares the console and gets its events directly: nothing to forward.
 pub(crate) fn forward_stop_to(_child: u32) -> io::Result<()> {
-    unsupported("signal forwarding")
+    Ok(())
 }
 
 pub(crate) fn freeze(_pid: u32) -> io::Result<()> {

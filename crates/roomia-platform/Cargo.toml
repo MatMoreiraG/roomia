@@ -11,16 +11,17 @@ serde.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+nix = { workspace = true, features = ["fs", "term"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
 ] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["fs", "term"] }
 
 [dev-dependencies]
 tempfile.workspace = true

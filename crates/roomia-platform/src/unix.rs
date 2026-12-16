@@ -282,7 +282,6 @@ pub(crate) fn take_terminal(cmd: &mut Command) {
 
 // ---- pty ----
 
-#[cfg(target_os = "linux")]
 pub(crate) fn open_pty(rows: u16, cols: u16) -> io::Result<crate::pty::Pty> {
     let size = nix::pty::Winsize {
         ws_row: rows,
@@ -295,14 +294,6 @@ pub(crate) fn open_pty(rows: u16, cols: u16) -> io::Result<crate::pty::Pty> {
         master: File::from(pty.master),
         slave: File::from(pty.slave),
     })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn open_pty(_rows: u16, _cols: u16) -> io::Result<crate::pty::Pty> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "pseudo-terminals are implemented only on Linux",
-    ))
 }
 
 // ---- crash ----

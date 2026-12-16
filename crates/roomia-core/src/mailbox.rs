@@ -184,12 +184,24 @@ impl Mailbox {
         }
     }
 
+    /// Without inotify the counter is polled; deliveries are rare and the wait is short.
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn wait_for_pending(&self, _timeout: Duration) -> Result<Option<u64>> {
-        if let Some(number) = self.pending_number()? {
-            return Ok(Some(number));
+    pub(crate) fn wait_for_pending(&self, timeout: Duration) -> Result<Option<u64>> {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(number) = self.pending_number()? {
+                return Ok(Some(number));
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            anyhow::ensure!(
+                self.dir.is_dir(),
+                "mailbox directory moved or removed while waiting"
+            );
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
         }
-        anyhow::bail!("waiting for new mail is supported on Linux")
     }
 
     /// Stores the message under the next number and returns that number.
