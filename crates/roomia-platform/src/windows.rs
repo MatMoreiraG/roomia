@@ -634,6 +634,11 @@ pub(crate) fn lock_byte(
         Foundation::{ERROR_IO_PENDING, ERROR_LOCK_VIOLATION},
         Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx},
     };
+    // `flock` keeps one lock per open file: locking again replaces the lock the handle holds.
+    // Windows stacks locks per handle instead, so a second lock would outlive one unlock (and
+    // turning a shared lock exclusive would wait for itself). Drop the handle's lock first,
+    // which is what `flock` does when it converts one.
+    let _ = unlock_byte(file);
     let mut flags = 0;
     if exclusive {
         flags |= LOCKFILE_EXCLUSIVE_LOCK;
