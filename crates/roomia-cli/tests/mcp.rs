@@ -7914,6 +7914,7 @@ fn agy_quota_uses_supported_probe_and_routing_uses_the_cache() -> Result<()> {
     fs::write(
         &agy,
         r#"#!/bin/sh
+printf '%s\n' "$#" "$@" > "$HOME/agy-args"
 test "$#" -eq 4 && test "$1" = -p && test "$3" = --effort && test "$4" = low || exit 11
 case "$2" in
     *'swarm tool with action "models"'*) ;;
@@ -7936,8 +7937,12 @@ printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
         let output = cli(&room, home).args(["quota", "agy"]).output()?;
         let stdout = String::from_utf8(output.stdout)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stdout}{stderr}");
-        assert!(stdout.contains("6% (read "), "{stdout}{stderr}");
+        let args = fs::read_to_string(home.join("agy-args")).unwrap_or_default();
+        assert!(output.status.success(), "{stdout}{stderr}{args}");
+        assert!(
+            stdout.contains("6% (read "),
+            "{stdout}{stderr}\nargs: {args}"
+        );
     }
     assert!(route()?.status.success());
     assert_eq!(fs::read_to_string(home.join("agy-probes"))?, "probe\n");
