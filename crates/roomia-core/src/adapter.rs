@@ -29,7 +29,7 @@ use crate::{
     instances::Instance,
     jobs::{self, Jobs},
     merge_queue::{self, MergeOutcome, PendingMerge},
-    platform::{self, HomeMounts, SandboxHome, SandboxPolicy},
+    platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{self, Budgets, Quota},
     roles::{self, Audit, Resolved},
     room::{CostEntry, Room, atomic_write},
@@ -2280,6 +2280,19 @@ pub(crate) fn add_draft_dir(cmd: &mut Command, room: &Room, role: Option<&Resolv
     }
 }
 
+/// True when `role_command` runs this call under the enforced sandbox: the mode is `Required`, so
+/// a sandbox that cannot be prepared fails the call instead of falling back to an unsandboxed run.
+pub(crate) fn sandbox_required(
+    agent: &str,
+    config: &Config,
+    room: &Room,
+    role: &Resolved,
+) -> Result<bool> {
+    let settings = Settings::load(room.path())?;
+    let mode = settings.sandbox_mode(config.agent(agent), role.trusted);
+    Ok(platform::effective_sandbox_mode(Some(role), mode) == SandboxMode::Required)
+}
+
 pub(crate) fn role_command(
     cmd: Command,
     agent: &str,
@@ -2700,7 +2713,27 @@ pub(crate) fn spawn_checked_observed(
         limits.into(),
         spawned,
         |line| on_line(line).map(|()| false),
+        |_| Ok(()),
         check,
+    )
+    .map(|(output, _)| output)
+}
+
+/// `spawn_checked` that also hands every raw stderr chunk to `on_stderr`; an error from it stops
+/// the process group and fails the call.
+pub(crate) fn spawn_checked_stderr(
+    cmd: Command,
+    limits: impl Into<ProcessLimits>,
+    mut on_line: impl FnMut(&[u8]) -> Result<()>,
+    on_stderr: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Output> {
+    spawn_watched(
+        cmd,
+        limits.into(),
+        |_| {},
+        |line| on_line(line).map(|()| false),
+        on_stderr,
+        || Ok(()),
     )
     .map(|(output, _)| output)
 }
@@ -2715,7 +2748,7 @@ pub(crate) fn spawn_until_final(
     limits: ProcessLimits,
     on_line: impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<(Output, bool)> {
-    spawn_watched(cmd, limits, |_| {}, on_line, || Ok(()))
+    spawn_watched(cmd, limits, |_| {}, on_line, |_| Ok(()), || Ok(()))
 }
 
 fn spawn_watched(
@@ -2723,6 +2756,7 @@ fn spawn_watched(
     limits: ProcessLimits,
     spawned: impl FnOnce(u32),
     mut on_line: impl FnMut(&[u8]) -> Result<bool>,
+    mut on_stderr: impl FnMut(&[u8]) -> Result<()>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<(Output, bool)> {
     cmd.stdin(Stdio::null())
@@ -2932,6 +2966,7 @@ fn spawn_watched(
                     if log_output {
                         jobs::output(&bytes);
                     }
+                    on_stderr(&bytes)?;
                     stderr.extend(bytes);
                 }
                 Ok(Message::StderrDone(result)) => {

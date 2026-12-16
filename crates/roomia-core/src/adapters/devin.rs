@@ -3,8 +3,9 @@
 //! A call runs `devin -p PROMPT --respect-workspace-trust false --permission-mode MODE
 //! --process-model in-process --export FILE` in the call's workdir and reads the reply from
 //! stdout. A read-only call uses `normal`, which auto-approves only read-only tools (a write is
-//! rejected in print mode); a writing call uses `smart`, which also auto-approves the edits and
-//! safe commands a senior needs. `--process-model in-process` keeps the agent loop
+//! rejected in print mode); a writing call uses `dangerous` only under the enforced sandbox and
+//! `smart` otherwise. Repeated confirmation refusals on stderr fail the call fast.
+//! `--process-model in-process` keeps the agent loop
 //! inside roomia's role sandbox instead of the shared background daemon. The reply's session id
 //! and token totals come from the `--export` file the CLI writes next to its own state. Devin
 //! quota comes from `quota::read_devin` (its `/usage` screen, read on a pseudo-terminal); a
@@ -25,7 +26,8 @@ use serde_json::Value;
 
 use crate::{
     adapter::{
-        self, Adapter, Config, MeasuredUsage, SessionRun, Turn, Usage, command, spawn_checked, turn,
+        self, Adapter, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
+        spawn_checked_stderr, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, catalog_entry, model_id},
     quota::{Quota, Reading, Window, cache_dir},
@@ -56,6 +58,9 @@ impl Adapter for Devin {
                 // The export must land where the sandbox mounts writable: the CLI's own data
                 // dir, which `state_dirs` below provides.
                 let export = export_path(&config.home);
+                // Required means a sandbox that cannot be prepared fails the call below, so
+                // `dangerous` never runs outside the sandbox.
+                let sandboxed = adapter::sandbox_required(self.name(), config, room, role)?;
                 let cmd = headless_cmd(
                     config,
                     room,
@@ -63,11 +68,13 @@ impl Adapter for Devin {
                     prompt,
                     role,
                     &export,
+                    sandboxed,
                 );
                 let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
                     state_dirs(&config.home)
                 })?;
-                let output = spawn_checked(
+                let mut watch = RefusalWatch::default();
+                let output = spawn_checked_stderr(
                     cmd,
                     config.process_limits().for_cli(),
                     |line| {
@@ -76,7 +83,7 @@ impl Adapter for Devin {
                         }
                         Ok(())
                     },
-                    || Ok(()),
+                    |bytes| watch.feed(bytes),
                 )?;
                 let export = read_export(&export);
                 finish_call(&output, export.as_ref(), session)
@@ -145,6 +152,57 @@ fn export_path(home: &Path) -> PathBuf {
     ))
 }
 
+/// `normal` auto-approves read-only tools only: a write is rejected in print mode (verified).
+/// `smart` also auto-approves workspace edits and the safe commands a writing role needs, but still
+/// asks about uncertain shell commands, which headless mode cannot answer. `dangerous` never
+/// asks, so it is used only when the enforced sandbox (`SandboxMode::Required`, which fails the
+/// call instead of running unsandboxed) contains the run.
+fn permission_mode(scope: EditScope, sandboxed: bool) -> &'static str {
+    match scope {
+        EditScope::ReadOnly => "normal",
+        _ if sandboxed => "dangerous",
+        _ => "smart",
+    }
+}
+
+const REFUSAL: &str = "rejected a tool call that requires confirmation";
+const REFUSAL_LIMIT: usize = 3;
+const REFUSAL_ERROR: &str = "Devin requires tool approval in non-interactive mode.";
+
+/// Line-buffered view of devin's stderr that fails the call after [`REFUSAL_LIMIT`] confirmation
+/// refusals in a row (any other non-blank line resets the count).
+#[derive(Default)]
+struct RefusalWatch {
+    partial: Vec<u8>,
+    refusals: usize,
+}
+
+impl RefusalWatch {
+    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        self.partial.extend_from_slice(bytes);
+        while let Some(end) = self.partial.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=end).collect();
+            self.line(&line)?;
+        }
+        // A newline-less flood must not grow without bound.
+        if self.partial.len() > 64 * 1024 {
+            self.partial.clear();
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, line: &[u8]) -> Result<()> {
+        let text = String::from_utf8_lossy(line).to_lowercase();
+        if text.contains(REFUSAL) {
+            self.refusals += 1;
+            ensure!(self.refusals < REFUSAL_LIMIT, "{REFUSAL_ERROR}");
+        } else if !text.trim().is_empty() {
+            self.refusals = 0;
+        }
+        Ok(())
+    }
+}
+
 fn headless_cmd(
     config: &Config,
     room: &Room,
@@ -152,6 +210,7 @@ fn headless_cmd(
     prompt: &str,
     role: &Resolved,
     export: &Path,
+    sandboxed: bool,
 ) -> Command {
     let mut cmd = command(CLI, &room.workspace());
     // `-p` takes the prompt as its value, so it goes first: a prompt that starts with '-' would
@@ -163,12 +222,7 @@ fn headless_cmd(
     } else {
         cmd.arg(prompt);
     }
-    // `normal` auto-approves read-only tools only: a write is rejected in print mode (verified).
-    // `smart` also auto-approves workspace edits and the safe commands a writing role needs.
-    let mode = match role.capabilities.scope() {
-        EditScope::ReadOnly => "normal",
-        _ => "smart",
-    };
+    let mode = permission_mode(role.capabilities.scope(), sandboxed);
     cmd.args([
         "--respect-workspace-trust",
         "false",
@@ -465,7 +519,15 @@ mod tests {
         };
         let mut role = role(&room, Some("senior"))?;
         let export = export_path(&home);
-        let cmd = headless_cmd(&config, &room, Some("chat-1"), "prompt", &role, &export);
+        let cmd = headless_cmd(
+            &config,
+            &room,
+            Some("chat-1"),
+            "prompt",
+            &role,
+            &export,
+            false,
+        );
         assert_eq!(
             args(&cmd),
             [
@@ -501,6 +563,7 @@ mod tests {
             "-look",
             &role,
             &export,
+            true,
         ));
         let mode = reading
             .windows(2)
@@ -509,6 +572,70 @@ mod tests {
         assert_eq!(mode, Some("normal"));
         assert_eq!(reading[1], " -look");
         Ok(())
+    }
+
+    #[test]
+    fn dangerous_mode_needs_the_enforced_sandbox_and_a_writing_role() {
+        assert_eq!(permission_mode(EditScope::Workspace, true), "dangerous");
+        assert_eq!(permission_mode(EditScope::Workspace, false), "smart");
+        assert_eq!(permission_mode(EditScope::ReadOnly, true), "normal");
+        assert_eq!(permission_mode(EditScope::ReadOnly, false), "normal");
+    }
+
+    #[test]
+    fn a_sandboxed_writing_command_passes_dangerous_and_in_process() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let role = role(&room, Some("senior"))?;
+        let export = export_path(&dir.path().join("home"));
+        let cmd = args(&headless_cmd(
+            &Config::default(),
+            &room,
+            None,
+            "p",
+            &role,
+            &export,
+            true,
+        ));
+        let at = cmd.iter().position(|arg| arg == "--permission-mode");
+        assert_eq!(at.map(|at| cmd[at + 1].as_str()), Some("dangerous"));
+        let at = cmd.iter().position(|arg| arg == "--process-model");
+        assert_eq!(at.map(|at| cmd[at + 1].as_str()), Some("in-process"));
+        Ok(())
+    }
+
+    #[test]
+    fn three_confirmation_refusals_in_a_row_fail_the_call() {
+        let line = "ERROR rejected a tool call that requires confirmation. Running in non-interactive mode\n";
+        let mut watch = RefusalWatch::default();
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        let error = watch.feed(line.as_bytes()).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Devin requires tool approval in non-interactive mode."
+        );
+    }
+
+    #[test]
+    fn refusal_lines_split_across_chunks_are_buffered_and_other_lines_reset() {
+        let line = "rejected a tool call that requires confirmation\n";
+        let mut watch = RefusalWatch::default();
+        for _ in 0..2 {
+            let (a, b) = line.split_at(20);
+            assert!(watch.feed(a.as_bytes()).is_ok());
+            assert!(watch.feed(b.as_bytes()).is_ok());
+        }
+        // An unrelated line and blank lines: the unrelated one resets the count.
+        assert!(watch.feed(b"\nworking on it\n").is_ok());
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        assert!(watch.feed(line.as_bytes()).is_err());
+        // An unfinished line never counts.
+        let mut partial = RefusalWatch::default();
+        for _ in 0..5 {
+            assert!(partial.feed(line.trim_end().as_bytes()).is_ok());
+        }
     }
 
     #[test]

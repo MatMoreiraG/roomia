@@ -130,6 +130,21 @@ pub(crate) struct SandboxPolicy<'a> {
     pub native: bool,
 }
 
+/// A role that is not a plain workspace editor with network always gets the required sandbox.
+pub(crate) fn effective_sandbox_mode(
+    role: Option<&crate::roles::Resolved>,
+    mode: SandboxMode,
+) -> SandboxMode {
+    if role.is_some_and(|role| {
+        role.capabilities.scope() != crate::roles::EditScope::Workspace
+            || !role.capabilities.network
+    }) {
+        SandboxMode::Required
+    } else {
+        mode
+    }
+}
+
 pub(crate) fn sandbox(
     cmd: Command,
     room: &Path,
@@ -139,14 +154,7 @@ pub(crate) fn sandbox(
     home: HomeMounts<'_>,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
-    let mode = if policy.role.is_some_and(|role| {
-        role.capabilities.scope() != crate::roles::EditScope::Workspace
-            || !role.capabilities.network
-    }) {
-        SandboxMode::Required
-    } else {
-        mode
-    };
+    let mode = effective_sandbox_mode(policy.role, mode);
     if mode == SandboxMode::Off {
         return Ok(cmd);
     }

@@ -1,7 +1,7 @@
 summary: Devin CLI (`devin`) for senior coding calls. Headless only. Quota comes from its `/usage` screen.
 # devin
 - Fit: well-scoped edits and reviews when the other agents are busy or spent. Routing weight 1; with no quota reading it ranks last on a tie.
-- Runs headless in the call's workdir (the job's checkout for a writing job), with the agent loop inside roomia's sandbox. Read-only calls reject writes; writing roles auto-approve edits and safe commands.
+- Runs headless in the call's workdir (the job's checkout for a writing job), with the agent loop inside roomia's sandbox. Read-only calls reject writes. Writing roles auto-approve everything inside the enforced sandbox only (`--permission-mode dangerous`); otherwise they run in `smart` mode, and a call that keeps asking for tool approval fails fast, since headless mode cannot answer.
 - Roles without shell access (intern, junior) are refused. For review work, call it as senior with `read_only: true`.
 - Models: `--model ID` with a family slug, alias or UID from `devin models` (cached a day, for example swe-2-flash, swe-2-flash-medium, swe-2-flash-high). On the Free plan only swe-2-flash and swe-2-flash-medium are accepted, the others need a paid plan. Order: explicit model, `call_defaults` in `settings.json`, CLI default. No effort setting.
 - Usage: session id and token totals come from the CLI's export file and go to the cost log. The reply is stdout's plain text.
