@@ -1635,8 +1635,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_review_only_enables_the_shell_with_private_scratch_and_read_only_binds() -> Result<()>
-    {
+    fn codex_review_keeps_private_scratch_and_read_only_binds_without_granting_a_shell()
+    -> Result<()> {
         use crate::{
             adapter::SessionRun, adapters::Codex, roles::Policy, room::Room, route::Settings,
         };
@@ -1699,7 +1699,8 @@ mod tests {
             role.capabilities.restrict_to_read_only();
             assert!(!role.capabilities.unrestricted_shell());
             let cmd = headless(&role);
-            assert!(cmd.get_args().any(|a| a == "features.shell_tool=true"));
+            assert!(cmd.get_args().any(|a| a == "features.shell_tool=false"));
+            assert!(!cmd.get_args().any(|a| a == "features.shell_tool=true"));
             assert!(cmd.get_args().any(|a| a == "read-only"));
             let wrapper = private(&role, &account)?;
             let args: Vec<_> = wrapper.get_args().collect();

@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    adapter::{Config, Effort, ModelRow, Usage},
-    adapters::{agy, claude, codex, cursor, devin, opencode},
+    adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
+    adapters::{agy, claude, codex, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     cost_summary::{self, Comparison},
     estimates::{Estimates, History, dirty_done},
@@ -431,23 +431,8 @@ impl Stop {
                         BeforeOrAfter::After
                     },
                 )
-            } else if did_work
-                && (error.is::<claude::QuotaRefused>()
-                    || error.is::<devin::QuotaRefused>()
-                    || error.is::<cursor::QuotaRefused>()
-                    || error.is::<agy::QuotaRefused>()
-                    || error.is::<opencode::FreeLimit>())
-            {
-                let reading = error
-                    .chain()
-                    .find(|cause| {
-                        cause.is::<claude::QuotaRefused>()
-                            || cause.is::<devin::QuotaRefused>()
-                            || cause.is::<cursor::QuotaRefused>()
-                            || cause.is::<agy::QuotaRefused>()
-                            || cause.is::<opencode::FreeLimit>()
-                    })
-                    .map_or_else(|| format!("{error}"), ToString::to_string);
+            } else if did_work && let Some(refusal) = provider_refusal(error) {
+                let reading = refusal.to_string();
                 (
                     StopKind::ProviderWindow,
                     "provider usage window".to_owned(),
@@ -3193,10 +3178,7 @@ impl Jobs {
                 !error.is::<crate::adapter::CallTimeout>()
                     && !error.is::<crate::adapter::WorktreeSealFailed>()
                     && !error.is::<crate::adapter::CheckBlocked>()
-                    && !error.is::<crate::adapters::opencode::FreeLimit>()
-                    && !error.is::<crate::adapters::devin::QuotaRefused>()
-                    && !error.is::<crate::adapters::cursor::QuotaRefused>()
-                    && !error.is::<crate::adapters::claude::QuotaRefused>()
+                    && provider_refusal(error).is_none()
                     && !error.is::<crate::quota::LimitReached>()
             })
             .and_then(|error| Some((self.late_output(&job)?, *error)));
@@ -5598,11 +5580,7 @@ fn has_retained_worktree(job: &Job) -> bool {
 /// The limit errors: a refusal or stop for quota, a cap or the hard token cap. Without a `stop`
 /// record (refused before any work) the job ends `limit_hit`.
 pub(crate) fn is_limit(error: &anyhow::Error) -> bool {
-    error.is::<opencode::FreeLimit>()
-        || error.is::<devin::QuotaRefused>()
-        || error.is::<cursor::QuotaRefused>()
-        || error.is::<claude::QuotaRefused>()
-        || error.is::<agy::QuotaRefused>()
+    provider_refusal(error).is_some()
         || error.is::<crate::quota::LimitReached>()
         || error.is::<crate::share_watch::ShareReached>()
         || error.is::<crate::roles::HardCapReached>()
@@ -5613,11 +5591,7 @@ fn stop_lesson(error: &anyhow::Error) -> Option<&'static str> {
         Some("Agent stopped at the timeout.")
     } else if error.is::<crate::quota::LimitReached>()
         || error.is::<crate::share_watch::ShareReached>()
-        || error.is::<opencode::FreeLimit>()
-        || error.is::<devin::QuotaRefused>()
-        || error.is::<cursor::QuotaRefused>()
-        || error.is::<agy::QuotaRefused>()
-        || error.is::<claude::QuotaRefused>()
+        || provider_refusal(error).is_some()
     {
         Some("Agent stopped for quota.")
     } else {
@@ -5774,7 +5748,10 @@ fn push_text(text: &mut String, part: &str, limit: usize) {
 
 fn progress_event(line: &[u8]) -> Option<Value> {
     let event: Value = serde_json::from_slice(line).ok()?;
-    (event["type"].is_string() || event["conversation_id"].is_string()).then_some(event)
+    (event["type"].is_string()
+        || event["conversation_id"].is_string()
+        || matches!(event["event"].as_str(), Some("step_update" | "result")))
+    .then_some(event)
 }
 
 fn progress_text(event: &Value) -> (bool, impl Iterator<Item = &str>) {
@@ -8934,6 +8911,27 @@ mod tests {
             "{error}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn nested_agy_result_is_visible_in_progress() {
+        let event = progress_event(
+            br#"{"event":"result","result":{"conversation_id":"id","response":"reply"}}"#,
+        )
+        .unwrap();
+        assert_eq!(progress_text(&event).1.collect::<Vec<_>>(), ["reply"]);
+    }
+
+    #[test]
+    fn copilot_exhaustion_preserves_work_but_a_room_cap_is_not_a_provider_stop() {
+        let error = anyhow::Error::new(crate::adapters::copilot::QuotaRefused("credits".into()))
+            .context("checkout");
+        assert!(Stop::from_error(&error, "copilot", false).is_none());
+        let stop = Stop::from_error(&error, "copilot", true).unwrap();
+        assert_eq!(stop.kind, StopKind::ProviderWindow);
+        assert!(stop.reading.contains("credits"));
+        let room = anyhow::Error::new(crate::quota::LimitReached("room cap".into()));
+        assert!(Stop::from_error(&room, "copilot", true).is_none());
     }
 
     #[test]

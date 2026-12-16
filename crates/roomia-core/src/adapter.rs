@@ -560,10 +560,12 @@ impl Config {
     pub fn takes_effort(adapter: &str, model: Option<&str>) -> bool {
         let base = model.map(|model| model.split_once('#').map_or(model, |(base, _)| base));
         match adapter {
-            // OpenCode rejects a variant it does not have (`Variant unavailable`, see its agent
-            // card), so roomia never adds one; an explicit effort is still passed through.
+            // An OpenCode variant is part of the chosen model, never a separate effort.
             "cursor" | "devin" | "local" | "opencode" => false,
-            "agy" => !crate::adapters::agy::model_names_effort(base),
+            "agy" => {
+                base != Some("gemini-pro-orchestrator")
+                    && !crate::adapters::agy::model_names_effort(base)
+            }
             "copilot" => !matches!(base, None | Some("auto")),
             _ => true,
         }
@@ -575,16 +577,17 @@ impl Config {
         role: &str,
         capabilities: &roles::Capabilities,
     ) -> Result<()> {
+        let takes_effort = Self::takes_effort(adapter, self.model.as_deref());
+        if !takes_effort {
+            self.effort = None;
+        }
         anyhow::ensure!(
             self.effort
                 .is_none_or(|effort| effort.allowed_by(adapter, capabilities.max_effort)),
             "{role} role caps effort at {}",
             capabilities.max_effort.name()
         );
-        if self.effort.is_none()
-            && capabilities.max_effort < Effort::Max
-            && Self::takes_effort(adapter, self.model.as_deref())
-        {
+        if self.effort.is_none() && capabilities.max_effort < Effort::Max && takes_effort {
             self.effort = Some(capabilities.max_effort);
         }
         anyhow::ensure!(
@@ -614,17 +617,8 @@ impl Config {
         }
     }
 
-    pub fn effective_model(&self, agent: &str) -> Option<String> {
-        let model = self.model.as_ref()?;
-        if matches!(agent, "opencode" | "local")
-            && let Some(effort) = self.effort
-        {
-            let base = model
-                .split_once('#')
-                .map_or(model.as_str(), |(base, _)| base);
-            return Some(format!("{base}#{}", effort.name()));
-        }
-        Some(model.clone())
+    pub fn effective_model(&self, _agent: &str) -> Option<String> {
+        self.model.clone()
     }
 
     pub fn env_args(&self, cmd: &mut Command, adapter: &str) {
@@ -698,7 +692,7 @@ impl SessionRun {
     }
 
     pub(crate) fn set_observed(&mut self, id: &str) {
-        if self.observed.as_deref() == Some(id) {
+        if id.trim().is_empty() || self.observed.as_deref() == Some(id) {
             return;
         }
         self.observed = Some(id.into());
@@ -1126,6 +1120,9 @@ fn run_call(
         config.role.as_deref(),
         config.role_approved,
     )?;
+    if let Some(reason) = crate::contract::role_refusal(adapter, role.role) {
+        bail!("{reason}");
+    }
     let mut config = config.clone();
     if !role_policy.trusted {
         // A queued call may have been configured before trust or account state changed.
@@ -1358,8 +1355,7 @@ fn run_call(
                 && jobs.cost_matches_account(entry.job.as_deref(), account_dir.as_deref())
         })
     };
-    let mut note = (adapter == "opencode" && config.effort.is_some() && config.model.is_none())
-        .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
+    let mut note: Option<String> = None;
     if resolving {
         note = Some("merge conflict resolution".into());
     } else if revising {
@@ -1586,6 +1582,7 @@ fn run_call(
         let _watch = writes_workspace.then(|| activity::watch_room(run_room));
         let _share = start_watch(quota.as_ref(), quota_checked_at, Instant::now());
         run(run_room, &config, &role, &mut session, &prompt)
+            .map_err(|error| explain_timeout(agent, error))
     };
     let seconds = started.elapsed().as_secs_f64();
     if let Some(mut attempt) = quota_attempt {
@@ -1593,12 +1590,10 @@ fn run_call(
         attempt.finish(&read_quota(finished), finished);
         let _ = jobs.record_quota_attempt(&job, attempt);
     }
-    if result.as_ref().is_err_and(|error| {
-        error.is::<crate::adapters::opencode::FreeLimit>()
-            || error.is::<crate::adapters::devin::QuotaRefused>()
-            || error.is::<crate::adapters::cursor::QuotaRefused>()
-            || error.is::<crate::adapters::claude::QuotaRefused>()
-    }) {
+    if result
+        .as_ref()
+        .is_err_and(|error| provider_refusal(error).is_some())
+    {
         jobs.record_limit_hit(&job)?;
     }
     let report = if let Some((worktree, before)) = worktree.zip(worktree_before.as_ref()) {
@@ -1764,7 +1759,7 @@ fn run_call(
             || result.as_ref().is_err_and(|err| {
                 err.is::<CallTimeout>()
                     || err.is::<crate::share_watch::ShareReached>()
-                    || err.is::<crate::adapters::claude::QuotaRefused>()
+                    || provider_refusal(err).is_some()
             })
         {
             mark_interrupted(room, &marker, id, true)?;
@@ -1876,10 +1871,7 @@ fn run_call(
     }
     if let Err(error) = &result {
         let refused = error.is::<crate::adapters::local::LocalPowerUnavailable>()
-            || error.is::<crate::adapters::agy::QuotaRefused>()
-            || error.is::<crate::adapters::devin::QuotaRefused>()
-            || error.is::<crate::adapters::cursor::QuotaRefused>()
-            || error.is::<crate::adapters::claude::QuotaRefused>();
+            || provider_refusal(error).is_some();
         jobs::update_cli(|cli| {
             let can_retry =
                 if let Some(limit) = error.downcast_ref::<crate::adapters::opencode::FreeLimit>() {
@@ -2140,6 +2132,7 @@ fn fix_round(
         let _watch = activity::watch_room(call.run_room);
         let _share = (call.watch)();
         run(call.run_room, call.config, role, &mut session, prompt)
+            .map_err(|error| explain_timeout(call.agent, error))
     };
     let seconds = started.elapsed().as_secs_f64();
     let cancelled = if jobs::cancellable() {
@@ -2193,7 +2186,7 @@ fn fix_round(
         || result.as_ref().is_err_and(|error| {
             error.is::<CallTimeout>()
                 || error.is::<crate::share_watch::ShareReached>()
-                || error.is::<crate::adapters::claude::QuotaRefused>()
+                || provider_refusal(error).is_some()
                 || error.is::<roles::HardCapReached>()
         })
     {
@@ -2243,13 +2236,42 @@ pub(crate) fn json_lines(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
         .filter_map(|line| serde_json::from_slice(line).ok())
 }
 
+/// The provider's own refusal, even when the job added recovery instructions.
+/// Roomia quota gates and token caps have separate retry and recovery rules.
+pub fn provider_refusal(error: &anyhow::Error) -> Option<&(dyn std::error::Error + 'static)> {
+    use crate::adapters::{agy, claude, copilot, cursor, devin, opencode};
+    error.chain().find(|cause| {
+        cause.is::<opencode::FreeLimit>()
+            || cause.is::<claude::QuotaRefused>()
+            || cause.is::<agy::QuotaRefused>()
+            || cause.is::<copilot::QuotaRefused>()
+            || cause.is::<cursor::QuotaRefused>()
+            || cause.is::<devin::QuotaRefused>()
+    })
+}
+
+fn explain_timeout(agent: &str, error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<CallTimeout>() {
+        Some(CallTimeout::Idle(_)) => error.context(format!(
+            "{agent} stalled with no output or watched file changes. Check the job log before raising the idle timeout"
+        )),
+        Some(CallTimeout::Hard(_)) => error.context(format!(
+            "{agent} reached the wall time limit. Split the task before retrying"
+        )),
+        None => error,
+    }
+}
+
 pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> Result<Turn> {
     Ok(Turn {
         session_id: session
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.trim().is_empty())
             .context("CLI did not return a session ID")?
             .into(),
-        text: text.context("CLI did not return a reply")?.into(),
+        text: text
+            .filter(|text| !text.trim().is_empty())
+            .context("CLI did not return a reply")?
+            .into(),
         usage,
         seconds: 0.0,
         metrics: CallMetrics::default(),
@@ -2304,6 +2326,73 @@ pub(crate) fn role_command(
     role_command_with(cmd, agent, config, room, role, writable, || Ok(Vec::new()))
 }
 
+/// Check the final command against the very mode passed to platform::sandbox. An earlier
+/// settings read in a command builder cannot authorize an unsandboxed fallback.
+fn check_permissions(
+    agent: &str,
+    cmd: &Command,
+    extra: &[String],
+    mode: SandboxMode,
+) -> Result<()> {
+    for arg in extra {
+        let flag = arg.split('=').next().unwrap_or_default();
+        anyhow::ensure!(
+            flag != "--"
+                && !matches!(
+                    (agent, flag),
+                    (
+                        "devin",
+                        "--process-model"
+                            | "--permission-mode"
+                            | "--respect-workspace-trust"
+                            | "--cloud"
+                    ) | ("copilot", "--allow-all" | "--allow-all-tools" | "--yolo")
+                        | ("cursor", "-f" | "--force" | "--trust")
+                ),
+            "{agent}: remove {flag} from routing args. Roomia sets permissions from the role."
+        );
+    }
+    if mode != SandboxMode::Required {
+        let mut args = cmd.get_args().peekable();
+        while let Some(arg) = args.next() {
+            let Some(arg) = arg.to_str() else { continue };
+            let (flag, value) = arg
+                .split_once('=')
+                .map_or((arg, None), |(key, value)| (key, Some(value)));
+            let bypass = flag == "--permission-mode"
+                && !matches!(
+                    value.or_else(|| args.peek().and_then(|arg| arg.to_str())),
+                    Some("normal" | "smart")
+                );
+            anyhow::ensure!(
+                !matches!(
+                    flag,
+                    "--force"
+                        | "-f"
+                        | "--trust"
+                        | "--respect-workspace-trust"
+                        | "--allow-all"
+                        | "--allow-all-tools"
+                        | "--allow-all-paths"
+                        | "--allow-all-urls"
+                        | "--allow-tool"
+                        | "--allowedTools"
+                        | "--allowed-tools"
+                        | "--dangerously-skip-permissions"
+                        | "--dangerously-bypass-approvals-and-sandbox"
+                        | "--yolo"
+                        | "--auto-approve"
+                        | "--full-auto"
+                        | "--dangerously-bypass-hook-trust"
+                        | "--allow-dangerously-skip-permissions"
+                ) && !bypass,
+                "{agent}: {flag} needs an enforced sandbox. Set sandbox = \"required\" for this account in routing.toml."
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `role_command` plus `additional_writable` directories that stay writable even when the call's
 /// account has its own `config_dir` (which replaces `writable` then).
 pub(crate) fn role_command_with(
@@ -2339,6 +2428,15 @@ pub(crate) fn role_command_with(
     if !role.trusted {
         mode = SandboxHome::HideSecrets;
     }
+    if agent == "agy" {
+        crate::adapters::agy::check_tool_role(role.role, sandbox, mode)?;
+    }
+    check_permissions(
+        agent,
+        &cmd,
+        &config.args,
+        platform::effective_sandbox_mode(Some(role), sandbox),
+    )?;
     let review = agent == "codex" && crate::adapters::Codex::private_review(role);
     let hooks = roles::git_hooks(room, &mut cmd, role, review)?;
     #[cfg(target_os = "linux")]
@@ -2473,6 +2571,22 @@ pub struct Output {
 }
 
 impl Output {
+    /// Keep a specific failure event. Otherwise a nonzero exit wins over partial text.
+    pub(crate) fn check_exit(
+        &self,
+        cli: &str,
+        parsed: &Result<Turn>,
+        error_prefix: &str,
+    ) -> Result<()> {
+        if parsed
+            .as_ref()
+            .is_err_and(|error| error.to_string().starts_with(error_prefix))
+        {
+            return Ok(());
+        }
+        self.ensure_success(cli)
+    }
+
     /// Fails with the CLI's own error text (last lines of stderr, or stdout if stderr is empty).
     pub fn ensure_success(&self, cli: &str) -> Result<()> {
         if self.status.success() {
@@ -3051,6 +3165,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_turns_fail_and_timeout_context_keeps_the_error_type() {
+        for blank in ["", "  \n"] {
+            assert!(turn(Some("id"), Some(blank), Usage::default()).is_err());
+            assert!(turn(Some(blank), Some("answer"), Usage::default()).is_err());
+        }
+        for (timeout, hint) in [
+            (CallTimeout::Idle(DEFAULT_TIMEOUT), "stalled"),
+            (CallTimeout::Hard(DEFAULT_TIMEOUT), "wall time"),
+        ] {
+            let error = explain_timeout("chair-2", timeout.into());
+            assert!(error.is::<CallTimeout>());
+            assert!(error.to_string().contains("chair-2"));
+            assert!(error.to_string().contains(hint));
+        }
+    }
+
+    #[test]
+    fn headless_approval_flags_cannot_survive_a_sandbox_fallback() {
+        for (agent, flag) in [
+            ("copilot", "--allow-all-tools"),
+            ("cursor", "--force"),
+            ("cursor", "--trust"),
+            ("devin", "--respect-workspace-trust"),
+            ("agy", "--dangerously-skip-permissions"),
+            ("claude", "--allowedTools"),
+            ("codex", "--yolo"),
+            ("devin", "--permission-mode=dangerous"),
+        ] {
+            let mut cmd = Command::new(agent);
+            cmd.arg(flag);
+            for mode in [SandboxMode::Off, SandboxMode::BestEffort] {
+                assert!(check_permissions(agent, &cmd, &[], mode).is_err());
+            }
+            assert!(check_permissions(agent, &cmd, &[], SandboxMode::Required).is_ok());
+        }
+        let mut cmd = Command::new("devin");
+        cmd.args(["--permission-mode", "dangerous"]);
+        assert!(check_permissions("devin", &cmd, &[], SandboxMode::Off).is_err());
+        for arg in [
+            "--process-model=daemon",
+            "--permission-mode=dangerous",
+            "--cloud",
+            "--",
+        ] {
+            assert!(
+                check_permissions(
+                    "devin",
+                    &Command::new("devin"),
+                    &[arg.into()],
+                    SandboxMode::Required
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn restrict_env_keeps_only_the_allow_list_and_explicit_values() {
         let mut cmd = Command::new("true");
         cmd.env("ROOMIA_TEST_EXPLICIT", "yes");
@@ -3117,22 +3288,23 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_effort_on_opencode_keeps_its_behaviour() -> Result<()> {
-        assert_eq!(
-            intern_effort("opencode", Some("example/model"), Some(Effort::Low))?,
-            Some(Effort::Low)
-        );
-        assert_eq!(
-            intern_effort("opencode", Some("example/model"), None)?,
-            None
-        );
-        let error = intern_effort("opencode", Some("example/model"), Some(Effort::High));
-        assert!(
-            error
-                .unwrap_err()
-                .to_string()
-                .contains("caps effort at medium")
-        );
+    fn unsupported_effort_does_not_change_a_model_or_consume_the_role_cap() -> Result<()> {
+        for (agent, model) in [
+            ("opencode", "example/model#low"),
+            ("local", "local/local"),
+            ("agy", "gemini-4-hydrogen-low"),
+            ("copilot", "auto"),
+        ] {
+            let mut config = Config {
+                model: Some(model.into()),
+                effort: Some(Effort::High),
+                ..Config::default()
+            };
+            config.apply_role(agent, "intern", &roles::Role::Viewer.capabilities())?;
+            assert_eq!(config.effort, None);
+            assert_eq!(config.effective_model(agent).as_deref(), Some(model));
+        }
+        assert!(intern_effort("codex", None, Some(Effort::High)).is_err());
         Ok(())
     }
 

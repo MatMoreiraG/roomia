@@ -5,11 +5,7 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     action_cost::QuotaForecast,
     adapter::{Config, Effort},
-    adapters::{
-        cursor,
-        devin::QuotaRefused,
-        opencode::{self, FreeLimit},
-    },
+    adapters::opencode,
     call_approval,
     call_policy::{CallPreset, Continue, Mode, PresetOverrides, RoomPolicy, Runner},
     instances::{self, Instance},
@@ -139,28 +135,13 @@ fn review_role_note(
     }
     let scope = |name: &str| policy.capabilities(name).ok().map(|caps| caps.scope());
     let allowed = settings.agent_roles(agent, policy).ok()?.allowed_roles;
-    let adapter = settings.adapter(agent).unwrap_or(agent);
     lighter_role_note(
         role,
         scope(role)?,
         allowed
             .iter()
-            .filter(|name| role_fits_contract(adapter, name))
             .filter_map(|name| Some((name.as_str(), scope(name)?))),
     )
-}
-
-/// Whether the adapter's CLI can run as `role`. Devin and Cursor cannot turn their shell off,
-/// so their contract refuses every role below senior; review work must not be pointed at a
-/// lighter role the preflight would refuse.
-fn role_fits_contract(adapter: &str, role: &str) -> bool {
-    let (Ok(agent), Ok(role)) = (
-        roomia_core::instances::Agent::parse(adapter),
-        role.parse::<Role>(),
-    ) else {
-        return true;
-    };
-    role >= roomia_core::contract::of(agent).min_role
 }
 
 fn is_review_work(task: &str, kind: Option<&str>) -> bool {
@@ -505,12 +486,10 @@ pub fn validate_estimate(minutes: f64) -> Result<f64> {
     Ok(minutes)
 }
 
-/// An effort from `call_defaults` or routing.toml is not sent to an agent that takes none; one the
-/// call names is kept.
-fn drop_default_effort(config: &mut Config, adapter: &str, requested: Option<&str>) {
-    if requested.is_none() && !Config::takes_effort(adapter, config.model.as_deref()) {
-        config.effort = None;
-    }
+/// Ignore only a known level on an adapter with no separate effort control.
+/// Typos and invalid levels on a supported model still go through Choices.
+fn ignores_effort(adapter: &str, model: Option<&str>, requested: &str) -> bool {
+    requested.parse::<Effort>().is_ok() && !Config::takes_effort(adapter, model)
 }
 
 /// Put the call's preset on `config`; the values the call passes win. Returns the effort the
@@ -964,11 +943,10 @@ fn plan_attempts(
             auto,
             &call_defaults,
         );
-        drop_default_effort(
-            &mut config,
-            instance.adapter().name(),
-            options.effort.as_deref(),
-        );
+        let adapter = instance.adapter().name();
+        if !Config::takes_effort(adapter, config.model.as_deref()) {
+            config.effort = None;
+        }
         let preset_effort = apply_preset(&mut config, instance, settings, options);
         if index == 0 {
             primary_quota = (checked || read_ahead(instance)).then(|| {
@@ -992,6 +970,7 @@ fn plan_attempts(
             options
                 .effort
                 .as_deref()
+                .filter(|level| !ignores_effort(adapter, config.model.as_deref(), level))
                 .or_else(|| preset_effort.map(Effort::name)),
             model_reason.as_deref(),
         ) {
@@ -1126,7 +1105,7 @@ fn authorize_attempt(
     let mut prepare = || -> Result<_> {
         refuse_model_above_plan(instance, config.model.as_deref())?;
         let choices = Choices::load(instance, settings);
-        let model_warning = choices.model_warning(
+        let mut model_warning = choices.model_warning(
             instance.name(),
             config.model.as_deref(),
             options.allow_unknown_model,
@@ -1152,13 +1131,28 @@ fn authorize_attempt(
             .as_deref()
             .or_else(|| config.effort.map(Effort::name))
         {
-            config.effort = Some(choices.effort(
-                instance.name(),
+            if ignores_effort(
+                instance.adapter().name(),
                 config.model.as_deref(),
-                role,
-                cap.max_effort,
                 requested,
-            )?);
+            ) {
+                let note = format!(
+                    "{}: ignored effort {requested}. This model has no separate effort setting.",
+                    instance.name()
+                );
+                model_warning = Some(match model_warning {
+                    Some(warning) => format!("{warning}\n{note}"),
+                    None => note,
+                });
+            } else {
+                config.effort = Some(choices.effort(
+                    instance.name(),
+                    config.model.as_deref(),
+                    role,
+                    cap.max_effort,
+                    requested,
+                )?);
+            }
         }
         config.apply_role(instance.adapter().name(), role, cap)?;
         Ok((model_warning, grant))
@@ -1435,7 +1429,7 @@ fn collect_notices(
                 .and_then(|attempt| unavailable_rows_note(&attempt.config)),
         )
         .chain(
-            background
+            (background || dry_run)
                 .then(|| {
                     attempts.iter().enumerate().filter_map(|(index, attempt)| {
                         attempt.model_warning.as_ref().map(|warning| {
@@ -2187,9 +2181,7 @@ fn execute(
         let turn = match result {
             Ok(turn) => turn,
             Err(error) => {
-                let limited = error.is::<FreeLimit>()
-                    || error.is::<QuotaRefused>()
-                    || error.is::<cursor::QuotaRefused>();
+                let limited = roomia_core::adapter::provider_refusal(&error).is_some();
                 let reserved = error.is::<LimitReached>();
                 limit_hit |= limited;
                 let failure = format!("{name}: {error:#}");
@@ -2254,10 +2246,14 @@ fn model_refusal(account: &str, adapter: &str, model: &str, plan: &str) -> Strin
         .map(|limit| format!(" {}", limit.reason))
         .unwrap_or_default();
     let free = roomia_core::plans::free_models(adapter);
-    let accepted = if free.is_empty() {
-        String::new()
-    } else {
-        format!(" Accepted on the Free plan: {}.", free.join(", "))
+    let accepted = match adapter {
+        "copilot" => " Retry with model: auto and omit effort.".to_owned(),
+        _ if !free.is_empty() => format!(
+            " Accepted on the Free plan: {}. Retry with model: {}.",
+            free.join(", "),
+            free[0]
+        ),
+        _ => String::new(),
     };
     format!(
         "{account}: model {model} is not available on its Free plan. Pick another model or an \
@@ -2269,16 +2265,10 @@ fn model_refusal(account: &str, adapter: &str, model: &str, plan: &str) -> Strin
 /// A role above the agent's highest one that `agent_limits` locks cannot work, so it is refused
 /// before any approval or spend; the reason is the table's.
 fn refuse_locked_role(adapter: &str, grant: &roles::Grant) -> Result<()> {
-    let Some(ceiling) = grant.above else {
-        return Ok(());
-    };
-    if let Some(limit) = roomia_core::agent_limits::role_lock(adapter, grant.role) {
-        anyhow::bail!(
-            "{adapter}: role {} is above its highest role, {ceiling}. {} Read agent_manual for \
-             {adapter}. No job was started.",
-            grant.role,
-            limit.reason
-        );
+    if grant.above.is_some()
+        && let Some(reason) = roomia_core::contract::role_refusal(adapter, grant.role)
+    {
+        anyhow::bail!("{reason} No job was started.");
     }
     Ok(())
 }
@@ -2338,6 +2328,8 @@ mod tests {
         let text = model_refusal("devin", "devin", "swe-2-flash-high", "Free");
         assert!(text.contains("Accepted on the Free plan: swe-2-flash, swe-2-flash-medium."));
         assert!(text.contains("Read the manual first: agent_manual for devin."));
+        assert!(text.contains("Retry with model: swe-2-flash."));
+        assert!(model_refusal("copilot", "copilot", "gpt", "Free").contains("model: auto"));
         let other = model_refusal("claude", "claude", "x", "Free");
         assert!(!other.contains("Accepted on the Free plan"));
         assert!(other.contains("agent_manual for claude."));
@@ -2362,13 +2354,24 @@ mod tests {
     }
 
     #[test]
-    fn review_work_is_not_pointed_at_a_role_the_adapter_contract_refuses() {
-        // Devin cannot turn its shell off, so intern and junior are refused before a job.
-        assert!(!role_fits_contract("devin", "intern"));
-        assert!(!role_fits_contract("devin", "junior"));
-        assert!(role_fits_contract("devin", "senior"));
-        assert!(role_fits_contract("claude", "intern"));
-        assert!(role_fits_contract("opencode", "intern"));
+    fn review_work_is_not_pointed_at_a_role_the_adapter_contract_refuses() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let policy = roles::Policy::load(&room)?;
+        for adapter in ["devin", "cursor"] {
+            assert!(
+                review_role_note(
+                    &Settings::default(),
+                    &policy,
+                    adapter,
+                    "senior",
+                    "review",
+                    Some("review")
+                )
+                .is_none()
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -2913,22 +2916,14 @@ reply_lines = 6
     }
 
     #[test]
-    fn a_default_effort_is_dropped_for_agents_that_take_none() {
-        let with = |adapter: &str, model: Option<&str>, requested: Option<&str>| {
-            let mut config = Config {
-                model: model.map(Into::into),
-                effort: Some(Effort::High),
-                ..Config::default()
-            };
-            drop_default_effort(&mut config, adapter, requested);
-            config.effort
-        };
+    fn ignored_effort_is_distinct_from_a_bad_level_or_a_real_override() {
         for adapter in ["opencode", "devin", "cursor", "local", "copilot"] {
-            assert_eq!(with(adapter, None, None), None, "{adapter}");
+            assert!(ignores_effort(adapter, None, "high"), "{adapter}");
+            assert!(!ignores_effort(adapter, None, "typo"));
         }
-        assert_eq!(with("copilot", Some("auto"), None), None);
-        assert_eq!(with("copilot", Some("gpt"), None), Some(Effort::High));
-        assert_eq!(with("codex", None, None), Some(Effort::High));
-        assert_eq!(with("opencode", None, Some("high")), Some(Effort::High));
+        assert!(ignores_effort("agy", Some("gemini-4-carbon-low"), "medium"));
+        assert!(ignores_effort("copilot", Some("auto"), "high"));
+        assert!(!ignores_effort("copilot", Some("gpt"), "high"));
+        assert!(!ignores_effort("codex", None, "high"));
     }
 }

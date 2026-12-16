@@ -84,9 +84,10 @@ impl Adapter for Devin {
                         Ok(())
                     },
                     |bytes| watch.feed(bytes),
-                )?;
+                );
                 let export = read_export(&export);
-                finish_call(&output, export.as_ref(), session)
+                record_export(export.as_ref(), session);
+                finish_call(&output?, export.as_ref())
             },
         )
     }
@@ -100,34 +101,28 @@ impl Adapter for Devin {
     }
 }
 
-/// The CLI has no headless switch that keeps the shell tool while turning writes off for every
-/// role, so a role that restricts the shell is refused instead of being run with a shell it does
-/// not allow.
-fn finish_call(
-    output: &crate::adapter::Output,
-    export: Option<&Value>,
-    session: &mut SessionRun,
-) -> Result<Turn> {
-    let parsed = parse(&output.stdout, export);
-    if let Some(usage) = export.and_then(export_usage) {
-        session.measured = Some(MeasuredUsage {
+fn record_export(export: Option<&Value>, session: &mut SessionRun) {
+    if let Some(export) = export {
+        session.observe(export, "session_id");
+        session.measured = export_usage(export).map(|usage| MeasuredUsage {
             usage,
             metrics: Default::default(),
             totals: None,
         });
     }
+}
+
+fn finish_call(output: &crate::adapter::Output, export: Option<&Value>) -> Result<Turn> {
+    let parsed = parse(&output.stdout, export);
     // A read-only run can print progress, write an export and exit zero, then end with the
     // CLI's quota error line; that error still makes the call a limit hit, not a done job.
     if quota_error(&output.stdout, &output.stderr) {
         return Err(QuotaRefused.into());
     }
-    if parsed.is_err() {
-        // A quota refusal is not a generic CLI failure: the router skips the agent.
-        if quota_refusal(&output.stdout, &output.stderr) {
-            return Err(QuotaRefused.into());
-        }
-        output.ensure_success("devin")?;
+    if parsed.is_err() && quota_refusal(&output.stdout, &output.stderr) {
+        return Err(QuotaRefused.into());
     }
+    output.ensure_success("devin")?;
     parsed
 }
 
@@ -135,7 +130,7 @@ fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
         "{}",
-        crate::contract::shell_refusal("devin", &role.name, true)
+        crate::contract::shell_refusal("devin", &role.name)
     );
     Ok(())
 }
@@ -223,9 +218,10 @@ fn headless_cmd(
         cmd.arg(prompt);
     }
     let mode = permission_mode(role.capabilities.scope(), sandboxed);
+    if sandboxed {
+        cmd.args(["--respect-workspace-trust", "false"]);
+    }
     cmd.args([
-        "--respect-workspace-trust",
-        "false",
         "--permission-mode",
         mode,
         // In-process keeps the agent loop inside roomia's sandbox; the shared daemon would run
@@ -533,8 +529,6 @@ mod tests {
             [
                 "-p",
                 "prompt",
-                "--respect-workspace-trust",
-                "false",
                 "--permission-mode",
                 "smart",
                 "--process-model",
@@ -570,6 +564,11 @@ mod tests {
             .find(|pair| pair[0] == "--permission-mode")
             .map(|pair| pair[1].as_str());
         assert_eq!(mode, Some("normal"));
+        assert!(
+            reading
+                .windows(2)
+                .any(|pair| pair == ["--respect-workspace-trust", "false"])
+        );
         assert_eq!(reading[1], " -look");
         Ok(())
     }
@@ -823,7 +822,8 @@ mod tests {
             }
         });
         let mut session = SessionRun::default();
-        assert!(finish_call(&output, Some(&export), &mut session).is_err());
+        record_export(Some(&export), &mut session);
+        assert!(finish_call(&output, Some(&export)).is_err());
         let measured = session.measured.expect("export usage must be recorded");
         assert_eq!(
             measured.usage,
@@ -857,7 +857,9 @@ mod tests {
             stderr: Vec::new(),
         };
         let mut session = SessionRun::default();
-        let error = finish_call(&output, Some(&export), &mut session).unwrap_err();
+        record_export(Some(&export), &mut session);
+        assert_eq!(session.observed.as_deref(), Some("chat-quota"));
+        let error = finish_call(&output, Some(&export)).unwrap_err();
         assert!(error.is::<QuotaRefused>(), "{error:#}");
         assert!(
             session.measured.is_some(),
@@ -870,9 +872,8 @@ mod tests {
             stdout: b"progress\n".to_vec(),
             stderr: b"Error: Agent error: Your daily usage quota has been exhausted.\n".to_vec(),
         };
-        let mut session = SessionRun::default();
         assert!(
-            finish_call(&failed, Some(&export), &mut session)
+            finish_call(&failed, Some(&export))
                 .unwrap_err()
                 .is::<QuotaRefused>()
         );
@@ -897,8 +898,7 @@ mod tests {
             stdout: reply.as_bytes().to_vec(),
             stderr: b"Quota read a moment ago.\n".to_vec(),
         };
-        let mut session = SessionRun::default();
-        let turn = finish_call(&output, Some(&export), &mut session).unwrap();
+        let turn = finish_call(&output, Some(&export)).unwrap();
         assert_eq!(turn.text, reply);
     }
 }

@@ -62,6 +62,7 @@ impl Claude {
         session: &SessionRun,
         prompt: &str,
         role: Option<&crate::roles::Resolved>,
+        sandboxed: bool,
     ) -> Command {
         let mut cmd = claude_command(room);
         let mut prompt = prompt.to_owned();
@@ -76,7 +77,7 @@ impl Claude {
             cmd.args(["--autocompact", &limit.to_string()]);
         }
         if let Some(role) = role {
-            if role.preapproves_cargo() {
+            if sandboxed && role.preapproves_cargo() {
                 let allowed = ["", "CARGO_TARGET_DIR=* ", "RUSTFLAGS=* "]
                     .into_iter()
                     .flat_map(|prefix| {
@@ -168,7 +169,9 @@ impl Adapter for Claude {
             prompt,
             |room, config, role, session, prompt| {
                 let cache = claude_cache_dir(&config.home, config.config_dir.as_deref());
-                let cmd = Self(config.clone()).headless_cmd(room, session, prompt, Some(role));
+                let sandboxed = adapter::sandbox_required(self.name(), config, room, role)?;
+                let cmd =
+                    Self(config.clone()).headless_cmd(room, session, prompt, Some(role), sandboxed);
                 let cmd = adapter::role_command_with(
                     cmd,
                     self.name(),
@@ -519,22 +522,16 @@ fn finish_output(
     rejected_five_hour: Option<DateTime<Utc>>,
     stopped_after_result: bool,
 ) -> Result<Turn> {
-    let failed = if stopped_after_result {
-        let turn = parse(&output.stdout);
-        if turn.is_ok() {
-            return turn;
-        }
-        true
-    } else {
-        !output.status.success()
-    };
-    if failed && let Some(resets_at) = rejected_five_hour {
+    let parsed = parse(&output.stdout);
+    if (parsed.is_err() || (!stopped_after_result && !output.status.success()))
+        && let Some(resets_at) = rejected_five_hour
+    {
         return Err(QuotaRefused::five_hour(resets_at).into());
     }
     if !stopped_after_result {
-        output.ensure_success("Claude")?;
+        output.check_exit("Claude", &parsed, "Claude reported a failed turn")?;
     }
-    parse(&output.stdout)
+    parsed
 }
 
 #[derive(Default)]
@@ -707,6 +704,7 @@ mod tests {
                 &SessionRun::default(),
                 "prompt",
                 Some(&role),
+                true,
             );
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
             assert!(!args.contains(&"--allowedTools"), "{name}");
@@ -730,8 +728,17 @@ mod tests {
                 &SessionRun::default(),
                 "prompt",
                 Some(&role),
+                true,
             );
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+            let optional = Claude::default().headless_cmd(
+                &room,
+                &SessionRun::default(),
+                "prompt",
+                Some(&role),
+                false,
+            );
+            assert!(!optional.get_args().any(|arg| arg == "--allowedTools"));
             let allowed = args
                 .windows(2)
                 .find(|pair| pair[0] == "--allowedTools")
@@ -765,8 +772,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let role = role(&room, "claude", Some("senior"))?;
-        let cmd =
-            Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
+        let cmd = Claude::default().headless_cmd(
+            &room,
+            &SessionRun::default(),
+            "prompt",
+            Some(&role),
+            true,
+        );
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         let allowed = args
             .windows(2)
@@ -800,8 +812,13 @@ mod tests {
         let mut role = role(&room, "claude", None)?;
         assert_eq!(role.name, "senior");
         role.capabilities.restrict_to_read_only();
-        let cmd =
-            Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
+        let cmd = Claude::default().headless_cmd(
+            &room,
+            &SessionRun::default(),
+            "prompt",
+            Some(&role),
+            true,
+        );
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         let denied = args
             .windows(2)
@@ -837,6 +854,7 @@ mod tests {
                 &SessionRun::default(),
                 "prompt",
                 Some(&role),
+                true,
             );
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
             assert!(!args.contains(&"--allowedTools"), "{name}");
@@ -917,7 +935,7 @@ mod tests {
             resume: Some("session".into()),
             ..SessionRun::default()
         };
-        let cmd = Claude(config).headless_cmd(&room, &session, "prompt", None);
+        let cmd = Claude(config).headless_cmd(&room, &session, "prompt", None, true);
         let args: Vec<_> = cmd.get_args().collect();
         let expected = &[
             "--add-dir",

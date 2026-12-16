@@ -170,10 +170,11 @@ impl Codex {
             cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
         }
         if let Some(role) = role {
-            if Self::private_review(role) {
-                cmd.args(["-c", "features.shell_tool=true"]);
-            } else if role.capabilities.shell != ["*"] {
+            // Private scratch changes the mounts, never the role's tools.
+            if !role.capabilities.unrestricted_shell() {
                 cmd.args(["-c", "features.shell_tool=false"]);
+            } else if Self::private_review(role) {
+                cmd.args(["-c", "features.shell_tool=true"]);
             }
             if !role.capabilities.delegate {
                 cmd.args([
@@ -1096,6 +1097,36 @@ mod tests {
             Some(r#"{"code":1}"#)
         );
         assert_eq!(error_text(&Value::Null), None);
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_never_grants_a_shell() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let mut policy = crate::roles::Policy::load(&room)?;
+        policy.senior = true;
+        for name in ["intern", "junior", "senior"] {
+            let mut role = policy.resolve(
+                &room,
+                "codex",
+                "codex",
+                &Default::default(),
+                Some(name),
+                true,
+            )?;
+            role.capabilities.restrict_to_read_only();
+            let cmd =
+                Codex::default().headless_cmd(&room, &SessionRun::default(), "review", Some(&role));
+            assert_eq!(
+                cmd.get_args().any(|arg| arg == "features.shell_tool=false"),
+                name != "senior"
+            );
+            assert_eq!(
+                cmd.get_args().any(|arg| arg == "features.shell_tool=true"),
+                name == "senior" && cfg!(target_os = "linux")
+            );
+        }
         Ok(())
     }
 
