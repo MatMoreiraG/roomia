@@ -1117,6 +1117,13 @@ fn authorize_attempt(
             options.role.as_deref(),
         )?;
         refuse_locked_role(instance.adapter().name(), &grant)?;
+        config.check_sandbox_settings(
+            instance.adapter().name(),
+            cx.room,
+            settings,
+            roles,
+            grant.role,
+        )?;
         // A fallback must already qualify for the requested role. Ask only for the primary.
         ensure!(
             index == 0 || grant.above.is_none(),

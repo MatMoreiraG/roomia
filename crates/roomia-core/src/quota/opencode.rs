@@ -1169,7 +1169,10 @@ mod tests {
         // That provider's own limit blocks the call, and the refusal names it.
         let nvidia = provider_path(&cache_folder(&config), "nvidia");
         record_limit_sample(&nvidia, now, Some(now + TimeDelta::hours(2)), None)?;
-        let error = quota_for(Some(model)).check_limited().unwrap_err().to_string();
+        let error = quota_for(Some(model))
+            .check_limited()
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("provider 'nvidia'"), "{error}");
         Ok(())
     }

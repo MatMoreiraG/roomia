@@ -88,30 +88,18 @@ impl Adapter for Copilot {
                         Ok(())
                     },
                     || Ok(()),
-                )?;
+                );
+                // Timeouts and cancellations still leave measurable session records.
+                let output = output.inspect_err(|_| {
+                    record_session_usage(&config.home, session, from);
+                })?;
                 let mut parsed = parse(&output.stdout);
-                if let Some(id) = parsed
-                    .as_ref()
-                    .ok()
-                    .map(|reply| reply.session_id.as_str())
-                    .or(session.observed.as_deref())
-                {
-                    let offset = if session.resume.as_deref() == Some(id) {
-                        from
-                    } else {
-                        0
-                    };
-                    let usage = session_usage(&config.home, id, offset);
-                    if let Ok(reply) = &mut parsed {
-                        reply.usage = usage;
-                    }
-                    if usage != Usage::default() {
-                        session.measured = Some(adapter::MeasuredUsage {
-                            usage,
-                            metrics: Default::default(),
-                            totals: None,
-                        });
-                    }
+                if let Ok(reply) = &parsed {
+                    session.set_observed(&reply.session_id);
+                }
+                let usage = record_session_usage(&config.home, session, from);
+                if let Ok(reply) = &mut parsed {
+                    reply.usage = usage;
                 }
                 // The result event only says "CLI exited with code N"; the reason is on stderr.
                 let stderr_line = stderr_error(&output.stderr);
@@ -207,6 +195,23 @@ fn headless_cmd(
         cmd.arg("--deny-tool=write");
     }
     cmd
+}
+
+fn record_session_usage(home: &Path, session: &mut adapter::SessionRun, from: u64) -> Usage {
+    let resume = session.resume.as_deref();
+    let Some(id) = session.observed.as_deref().or(resume) else {
+        return Usage::default();
+    };
+    let offset = if resume == Some(id) { from } else { 0 };
+    let usage = session_usage(home, id, offset);
+    if usage != Usage::default() {
+        session.measured = Some(adapter::MeasuredUsage {
+            usage,
+            metrics: Default::default(),
+            totals: None,
+        });
+    }
+    usage
 }
 
 fn session_file(home: &Path, id: &str) -> PathBuf {
@@ -575,6 +580,28 @@ mod tests {
                 .to_string()
                 .contains("Copilot reported")
         );
+    }
+
+    #[test]
+    fn interrupted_calls_count_only_new_records_even_before_the_first_event() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let record = r#"{"type":"session.usage_record","data":{"usage":{"inputTokens":7}}}"#;
+        for id in ["old", "new"] {
+            let file = session_file(home.path(), id);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, format!("{record}\n{record}\n"))?;
+        }
+        let mut session = adapter::SessionRun {
+            resume: Some("old".into()),
+            ..Default::default()
+        };
+        let from = record.len() as u64 + 1;
+        record_session_usage(home.path(), &mut session, from);
+        assert_eq!(session.measured.unwrap().usage.input_tokens, 7);
+        session.set_observed("new");
+        record_session_usage(home.path(), &mut session, from);
+        assert_eq!(session.measured.unwrap().usage.input_tokens, 14);
+        Ok(())
     }
 
     #[test]

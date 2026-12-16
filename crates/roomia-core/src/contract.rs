@@ -16,7 +16,7 @@ use crate::{
 pub enum ReadOnly {
     /// The CLI has its own read-only mode, and roomia's sandbox adds to it.
     Native,
-    /// Only roomia's sandbox keeps the call from writing; with `sandbox = 'off'` nothing does.
+    /// Roomia requires its own sandbox for read-only calls, even with `sandbox = 'off'`.
     SandboxOnly,
 }
 
@@ -89,7 +89,7 @@ const SANDBOX_ONLY: Evidence = fact(
 const EXIT_ONLY: Evidence = fact(
     "finish_signal",
     Source::Code,
-    "no final event is parsed; the call ends at process exit",
+    "the call waits for process exit, even after a final event",
 );
 
 const MEASURED_GUARD: Evidence = fact(

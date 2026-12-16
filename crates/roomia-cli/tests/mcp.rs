@@ -5502,6 +5502,47 @@ fn job_recover_prints_the_git_steps_for_a_kept_checkout() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn dry_run_checks_sandbox_settings_before_approval_and_reports_dropped_effort() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[agy]\nsandbox = 'off'\n[copilot]\nsandbox = 'best-effort'\n[cursor]\nsandbox = 'off'\n",
+    )?;
+    let dry = |agent: &str, role: &str, read_only: bool| -> Result<Value> {
+        let args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":agent,"role":role,
+            "task":"reply ok","read_only":read_only,"effort":"low","dry_run":true});
+        Ok(data(
+            &transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?[0],
+        ))
+    };
+    for (agent, role, message) in [
+        ("agy", "senior", "hide-secrets or private"),
+        ("cursor", "senior", "--trust needs an enforced sandbox"),
+        (
+            "copilot",
+            "junior",
+            "--allow-all-tools needs an enforced sandbox",
+        ),
+    ] {
+        let result = dry(agent, role, false)?;
+        assert_eq!(result["would_start"], false, "{result}");
+        assert!(result["refusals"].to_string().contains(message), "{result}");
+    }
+    let preview = dry("copilot", "junior", true)?;
+    assert_eq!(preview["attempts"][0]["effort"], Value::Null, "{preview}");
+    assert!(
+        preview["warnings"]
+            .to_string()
+            .contains("ignored effort low"),
+        "{preview}"
+    );
+    assert_eq!(job_records(&room)?, 0);
+    Ok(())
+}
+
 /// Comms C12: the adapter contract refuses a role the CLI cannot run before a job exists,
 /// in a dry run and in a real call alike.
 #[test]

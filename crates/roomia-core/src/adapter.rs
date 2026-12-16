@@ -571,6 +571,43 @@ impl Config {
         }
     }
 
+    /// Catch incompatible account settings before asking for approval. The command
+    /// builder still checks the actual flags and sandbox immediately before launch.
+    pub fn check_sandbox_settings(
+        &self,
+        adapter: &str,
+        room: &Room,
+        settings: &Settings,
+        policy: &roles::Policy,
+        role: roles::Role,
+    ) -> Result<()> {
+        let mode = settings.sandbox_mode(self.agent(adapter), policy.trusted);
+        if adapter == "agy" && role == roles::Role::Operator {
+            let home = if policy.trusted {
+                crate::call_policy::sandbox_home(room.path())?.0
+            } else {
+                SandboxHome::HideSecrets
+            };
+            crate::adapters::agy::check_tool_role(role, mode, home)?;
+        }
+        // Read-only and deliverables calls force Required in effective_sandbox_mode.
+        let cap = policy.of(role);
+        let effective =
+            if self.read_only || cap.scope() != roles::EditScope::Workspace || !cap.network {
+                SandboxMode::Required
+            } else {
+                mode
+            };
+        if policy.trusted {
+            check_routing_args(adapter, &self.args, effective)?;
+        }
+        match adapter {
+            "cursor" => require_sandbox(adapter, "--trust", effective),
+            "copilot" => require_sandbox(adapter, "--allow-all-tools", effective),
+            _ => Ok(()),
+        }
+    }
+
     pub fn apply_role(
         &mut self,
         adapter: &str,
@@ -2326,16 +2363,34 @@ pub(crate) fn role_command(
     role_command_with(cmd, agent, config, room, role, writable, || Ok(Vec::new()))
 }
 
-/// Check the final command against the very mode passed to platform::sandbox. An earlier
-/// settings read in a command builder cannot authorize an unsandboxed fallback.
-fn check_permissions(
-    agent: &str,
-    cmd: &Command,
-    extra: &[String],
-    mode: SandboxMode,
-) -> Result<()> {
-    for arg in extra {
+fn require_sandbox(agent: &str, flag: &str, mode: SandboxMode) -> Result<()> {
+    anyhow::ensure!(
+        mode == SandboxMode::Required,
+        "{agent}: {flag} needs an enforced sandbox. Set sandbox = \"required\" for this account in routing.toml."
+    );
+    Ok(())
+}
+
+fn check_routing_args(agent: &str, extra: &[String], mode: SandboxMode) -> Result<()> {
+    for (index, arg) in extra.iter().enumerate() {
         let flag = arg.split('=').next().unwrap_or_default();
+        if agent == "codex" {
+            // Codex also accepts feature toggles outside the ordered -c overrides.
+            let value = arg
+                .split_once('=')
+                .map(|(_, v)| v)
+                .or_else(|| extra.get(index + 1).map(String::as_str));
+            anyhow::ensure!(
+                !(flag == "--enable" && value == Some("shell_tool")),
+                "codex: remove --enable shell_tool from routing args. Roomia sets shell access from the role."
+            );
+            if (matches!(flag, "--ask-for-approval" | "-a") && value == Some("never"))
+                || arg == "-anever"
+                || (arg.contains("approval_policy") && arg.contains("never"))
+            {
+                require_sandbox(agent, "approval policy override", mode)?;
+            }
+        }
         anyhow::ensure!(
             flag != "--"
                 && !matches!(
@@ -2352,6 +2407,18 @@ fn check_permissions(
             "{agent}: remove {flag} from routing args. Roomia sets permissions from the role."
         );
     }
+    Ok(())
+}
+
+/// Check the final command against the very mode passed to platform::sandbox. An earlier
+/// settings read in a command builder cannot authorize an unsandboxed fallback.
+fn check_permissions(
+    agent: &str,
+    cmd: &Command,
+    extra: &[String],
+    mode: SandboxMode,
+) -> Result<()> {
+    check_routing_args(agent, extra, mode)?;
     if mode != SandboxMode::Required {
         let mut args = cmd.get_args().peekable();
         while let Some(arg) = args.next() {
@@ -2364,30 +2431,30 @@ fn check_permissions(
                     value.or_else(|| args.peek().and_then(|arg| arg.to_str())),
                     Some("normal" | "smart")
                 );
-            anyhow::ensure!(
-                !matches!(
-                    flag,
-                    "--force"
-                        | "-f"
-                        | "--trust"
-                        | "--respect-workspace-trust"
-                        | "--allow-all"
-                        | "--allow-all-tools"
-                        | "--allow-all-paths"
-                        | "--allow-all-urls"
-                        | "--allow-tool"
-                        | "--allowedTools"
-                        | "--allowed-tools"
-                        | "--dangerously-skip-permissions"
-                        | "--dangerously-bypass-approvals-and-sandbox"
-                        | "--yolo"
-                        | "--auto-approve"
-                        | "--full-auto"
-                        | "--dangerously-bypass-hook-trust"
-                        | "--allow-dangerously-skip-permissions"
-                ) && !bypass,
-                "{agent}: {flag} needs an enforced sandbox. Set sandbox = \"required\" for this account in routing.toml."
-            );
+            if matches!(
+                flag,
+                "--force"
+                    | "-f"
+                    | "--trust"
+                    | "--respect-workspace-trust"
+                    | "--allow-all"
+                    | "--allow-all-tools"
+                    | "--allow-all-paths"
+                    | "--allow-all-urls"
+                    | "--allow-tool"
+                    | "--allowedTools"
+                    | "--allowed-tools"
+                    | "--dangerously-skip-permissions"
+                    | "--dangerously-bypass-approvals-and-sandbox"
+                    | "--yolo"
+                    | "--auto-approve"
+                    | "--full-auto"
+                    | "--dangerously-bypass-hook-trust"
+                    | "--allow-dangerously-skip-permissions"
+            ) || bypass
+            {
+                require_sandbox(agent, flag, mode)?;
+            }
         }
     }
     Ok(())
@@ -3179,6 +3246,21 @@ mod tests {
             assert!(error.to_string().contains("chair-2"));
             assert!(error.to_string().contains(hint));
         }
+    }
+
+    #[test]
+    fn routing_cannot_enable_the_codex_shell_or_skip_approval_outside_isolation() {
+        let check = |args: &[&str], mode| {
+            let extra: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
+            check_permissions("codex", &Command::new("codex"), &extra, mode)
+        };
+        assert!(check(&["--enable", "shell_tool"], SandboxMode::Required).is_err());
+        assert!(check(&["--enable=shell_tool"], SandboxMode::Required).is_err());
+        assert!(check(&["--enable", "fixture"], SandboxMode::Off).is_ok());
+        assert!(check(&["-a", "never"], SandboxMode::Off).is_err());
+        assert!(check(&["--ask-for-approval=never"], SandboxMode::BestEffort).is_err());
+        assert!(check(&["-c", "approval_policy='never'"], SandboxMode::Off).is_err());
+        assert!(check(&["-c", "approval_policy='on-request'"], SandboxMode::Off).is_ok());
     }
 
     #[test]

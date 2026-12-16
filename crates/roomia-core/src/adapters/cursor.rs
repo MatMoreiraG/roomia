@@ -96,7 +96,10 @@ fn finish_call(
     parsed: Result<Turn>,
     record_limit: impl FnOnce() -> Result<()>,
 ) -> Result<Turn> {
-    if parsed.is_err() && quota_refusal(&output.stdout, &output.stderr) {
+    // A partial answer can quote the limit message. Only trust stderr in that case.
+    if (parsed.is_err() && quota_refusal(&output.stdout, &output.stderr))
+        || (!output.status.success() && quota_refusal(b"", &output.stderr))
+    {
         let _ = record_limit();
         return Err(QuotaRefused.into());
     }
@@ -613,7 +616,12 @@ mod tests {
         let result = format!(
             r#"{{"type":"result","subtype":"error","is_error":true,"result":"{LIMIT_TEXT}","session_id":"chat-4"}}"#
         );
-        for output in [failed(&result, ""), failed("", LIMIT_TEXT)] {
+        let partial = r#"{"type":"result","session_id":"s","result":"partial"}"#;
+        for output in [
+            failed(&result, ""),
+            failed("", LIMIT_TEXT),
+            failed(partial, LIMIT_TEXT),
+        ] {
             let error = finish_call(&output, parse(&output.stdout), record).unwrap_err();
             assert!(error.is::<QuotaRefused>(), "{error:#}");
         }
@@ -629,7 +637,7 @@ mod tests {
         let now = Utc::now();
         let record = || -> Result<()> { panic!("only a usage limit is recorded") };
         let result = r#"{"type":"result","subtype":"error","is_error":true,"result":"Model not available: nope"}"#;
-        let partial = r#"{"type":"result","session_id":"s","result":"partial"}"#;
+        let partial = r#"{"type":"result","session_id":"s","result":"You hit your usage limit"}"#;
         for output in [
             failed(result, ""),
             failed("", "Error: not logged in"),

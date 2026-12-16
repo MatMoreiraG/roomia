@@ -261,18 +261,28 @@ fn observe(session: &mut adapter::SessionRun, event: &Value) {
     }
 }
 
-pub(crate) fn event_text(event: &Value) -> Option<&str> {
-    let response = envelope(event);
-    (response["conversation_id"].is_string()
+fn success(response: &Value) -> bool {
+    (response["error"].is_null() || response["error"] == "")
         && response["status"]
             .as_str()
-            .is_none_or(|status| status.eq_ignore_ascii_case("SUCCESS")))
-    .then(|| response["response"].as_str())
-    .flatten()
+            .is_none_or(|status| status.eq_ignore_ascii_case("SUCCESS"))
+}
+
+pub(crate) fn event_text(event: &Value) -> Option<&str> {
+    let response = envelope(event);
+    ((event["event"] == "result" || response["conversation_id"].is_string()) && success(response))
+        .then(|| response["response"].as_str())
+        .flatten()
 }
 
 fn parse(bytes: &[u8], role: crate::roles::Role) -> Result<Turn> {
+    let mut initial_id = None;
     let event = json_lines(bytes)
+        .inspect(|event| {
+            if event["event"] == "init" {
+                initial_id = event["conversation_id"].as_str().map(str::to_owned);
+            }
+        })
         .filter(|event| {
             event["event"] == "result"
                 || (event["event"].is_null() && event["conversation_id"].is_string())
@@ -285,19 +295,16 @@ fn parse(bytes: &[u8], role: crate::roles::Role) -> Result<Turn> {
         })
         .ok_or_else(|| anyhow::anyhow!("agy did not return a final JSON reply"))?;
     let response = envelope(&event);
-    ensure!(
-        response["status"]
-            .as_str()
-            .is_none_or(|status| status.eq_ignore_ascii_case("SUCCESS")),
-        "agy reported a failed turn"
-    );
+    ensure!(success(response), "agy reported a failed turn");
     let text = event_text(&event);
     ensure!(
         role != crate::roles::Role::Viewer || text.is_some_and(|value| !value.trim().is_empty()),
         "agy returned an empty reply. Intern cannot use tools. Retry with role: intern and put the input in the prompt."
     );
     turn(
-        response["conversation_id"].as_str(),
+        response["conversation_id"]
+            .as_str()
+            .or(initial_id.as_deref()),
         text,
         counts(&response["usage"]),
     )
@@ -530,6 +537,18 @@ mod tests {
         let args: Vec<_> = cmd.get_args().collect();
         assert!(args.contains(&std::ffi::OsStr::new("gemini-4-hydrogen-high")));
         assert!(!args.contains(&std::ffi::OsStr::new("--effort")));
+        Ok(())
+    }
+
+    #[test]
+    fn stream_result_can_use_the_init_id_but_cannot_hide_an_error() -> Result<()> {
+        use crate::roles::Role;
+        let bytes = br#"{"event":"init","conversation_id":"a"}
+{"event":"result","result":{"response":"ok"}}"#;
+        assert_eq!(parse(bytes, Role::Viewer)?.session_id, "a");
+        let error = br#"{"event":"result","result":{"conversation_id":"a","response":"partial","error":{"code":429}}}"#;
+        assert!(parse(error, Role::Operator).is_err());
+        assert!(event_text(&serde_json::from_slice(error)?).is_none());
         Ok(())
     }
 
