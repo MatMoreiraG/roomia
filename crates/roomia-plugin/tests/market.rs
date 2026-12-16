@@ -14,6 +14,7 @@ use tempfile::tempdir;
 const TIME: &str = "2026-12-12T10:04:00Z";
 const ENTRY: &str = r#"[[entries]]
 id = "hello"
+name = "Hello"
 version = "1.0.0"
 source = "https://192.0.2.1/repo"
 commit = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
@@ -81,11 +82,43 @@ fn signed_empty_and_populated_indexes_and_both_commit_sizes() {
         let verified = verify_index(&text, State::Existing(&path)).unwrap();
         let entry = &verified.entries()[0];
         assert_eq!(entry.id, "hello");
+        assert_eq!(entry.name, "Hello");
         assert_eq!(entry.version, "1.0.0");
         assert_eq!(entry.source, "https://192.0.2.1/repo");
         assert_eq!(entry.commit, "b".repeat(size as usize));
         assert_eq!(entry.module_sha256, "a".repeat(64));
     }
+}
+
+#[test]
+fn display_names_are_required_and_count_unicode_characters() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state");
+    let check = |entry: &str| verify_index(&index(1, entry), State::Initialize(&path));
+    assert!(matches!(
+        check(&ENTRY.replace("name = \"Hello\"\n", "")),
+        Err(Error::Document(_))
+    ));
+    for name in [
+        "",
+        " Hello",
+        "Hello\u{a0}",
+        "A\\nB",
+        "A\\tB",
+        "A\\u007fB",
+        &"é".repeat(65),
+    ] {
+        assert!(
+            matches!(check(&ENTRY.replace("Hello", name)), Err(Error::Name)),
+            "{name:?}"
+        );
+    }
+    assert!(!path.exists());
+    let name = "é".repeat(64);
+    let verified = check(&ENTRY.replace("Hello", &name)).unwrap();
+    assert_eq!(verified.entries()[0].name, name);
+    let one = index(2, &ENTRY.replace("Hello", "星"));
+    verify_index(&one, State::Existing(&path)).unwrap();
 }
 
 #[test]
