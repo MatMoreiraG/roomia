@@ -251,6 +251,7 @@ impl State<'_> {
     fn publish_new(temp: &Path, path: &Path) -> io::Result<()> {
         // Avoid even a brief second link where no-replace rename is available.
         #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(unix)]
         {
             use rustix::fs::{CWD, RenameFlags, renameat_with};
             renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE)?;
