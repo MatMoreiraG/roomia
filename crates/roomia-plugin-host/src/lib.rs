@@ -84,6 +84,7 @@ const TYPES_INTERFACE: &str = "roomia:plugin/types@0.1.0";
 #[cfg(feature = "runtime")]
 const MEMORY_GUARD_BYTES: u64 = 64 * 1024;
 
+/// Allow at most 8 MiB of binary input before parsing or compiling a component.
 const MAX_COMPONENT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Read a component within the same size limit used by the installer and runtime.
@@ -314,8 +315,8 @@ pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -
         Box::new(move |call| {
             let (input, output) = &mut *pipes.borrow_mut();
             write_frame(output, &Response::Import(call))?;
-            match read_frame(input)? {
-                Some(Request::ImportResult(result)) => Ok(result),
+            match frames::read_frame_with_wait(input)? {
+                Some((Request::ImportResult(result), wait)) => Ok((result, wait)),
                 _ => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "expected broker import result",

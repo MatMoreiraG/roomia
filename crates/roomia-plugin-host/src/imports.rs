@@ -13,7 +13,8 @@ use crate::frames::{
 use crate::limits::Resources;
 use crate::{check_string, truncate_string};
 
-pub(crate) type Broker = Box<dyn FnMut(Import) -> io::Result<Result<ImportValue, HostError>>>;
+type BrokerReply = (Result<ImportValue, HostError>, Duration);
+pub(crate) type Broker = Box<dyn FnMut(Import) -> io::Result<BrokerReply>>;
 
 /// A capability call's reply: a value or an error the plugin handles itself.
 /// The outer error is a trap.
@@ -65,12 +66,17 @@ impl Host {
     fn import(&mut self, call: Import) -> wasmtime::Result<Result<ImportValue, HostError>> {
         self.check_deadline()?;
         if let Some(broker) = &mut self.broker {
-            let wait_started = (call.capability() == Capability::Net).then(Instant::now);
-            let result = broker(call)?;
-            if let Some(started) = wait_started {
-                // The broker applies the network deadline while guest execution is paused.
-                self.deadline += started.elapsed();
+            let started = Instant::now();
+            let (result, wait) = broker(call)?;
+            // Only the broker's ask and fetch time is exempt. The round trip
+            // bounds that measurement, never granting extra execution time.
+            if wait > started.elapsed() {
+                return Err(HostError::Invalid("invalid broker wait duration".into()).into());
             }
+            self.deadline = self
+                .deadline
+                .checked_add(wait)
+                .ok_or(HostError::Limit(Limit::Deadline))?;
             self.check_deadline()?;
             return Ok(result);
         }
