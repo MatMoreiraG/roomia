@@ -1219,6 +1219,7 @@ mod tests {
 
     /// A gate killed by a signal twice blocks the job without a fix round or fix tokens.
     #[test]
+    #[cfg_attr(not(unix), ignore = "POSIX signals; Windows has no kill -9")]
     fn a_gate_killed_by_a_signal_blocks_without_resuming_the_agent() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let run = test_runner::run(

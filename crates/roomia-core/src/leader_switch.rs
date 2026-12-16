@@ -32,6 +32,7 @@ pub fn handoff_instruction(to: &str) -> String {
 pub fn hold_channel(status_record: &Path) -> io::Result<File> {
     let file = File::options()
         .create(true)
+        .read(true)
         .append(true)
         .open(status_record.with_file_name(CHANNEL))?;
     file.lock_file_shared()?;

@@ -3826,6 +3826,7 @@ impl Jobs {
     fn hold_runner_lock(&self, id: &str) -> Result<File> {
         let file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(self.path(id, "run")?)?;
         match file.try_lock_file() {
@@ -8328,6 +8329,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(unix),
+        ignore = "the execute bit and a \" (deleted)\" executable are Unix ideas"
+    )]
     fn resolves_replaced_executable_or_searches_path() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let replacement = dir.path().join("installed-roomia");

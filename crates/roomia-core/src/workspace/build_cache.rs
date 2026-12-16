@@ -454,7 +454,7 @@ mod tests {
         release
             .deleted
             .iter()
-            .map(|(folder, _)| folder.display().to_string())
+            .map(|(folder, _)| folder.display().to_string().replace('\\', "/"))
             .collect()
     }
 

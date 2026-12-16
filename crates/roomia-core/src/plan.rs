@@ -56,7 +56,7 @@ impl Area {
         ensure!(!raw.is_empty(), "empty path");
         ensure!(!raw.contains('\0'), "path contains a NUL byte");
         let path = Path::new(raw);
-        let relative = if path.is_absolute() {
+        let relative = if path.has_root() {
             let canonical = roomia_platform::fs::canonicalize(workspace).ok();
             path.strip_prefix(workspace)
                 .ok()

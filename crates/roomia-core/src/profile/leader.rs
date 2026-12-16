@@ -239,6 +239,7 @@ fn json(value: &toml::Value) -> Option<serde_json::Value> {
 pub(crate) fn lock_log(room: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(room.join(LOG))
         .with_context(|| format!("opening {}", room.join(LOG).display()))?;

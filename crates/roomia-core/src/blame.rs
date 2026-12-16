@@ -1067,6 +1067,7 @@ mod tests {
 
     /// C-style quoted names (a quote, a tab, a backslash) come back unquoted.
     #[test]
+    #[cfg_attr(windows, ignore = "Windows file names cannot hold quotes or tabs")]
     fn quoted_file_names_are_unquoted() -> Result<()> {
         let text = format!(
             "{A} 1 1 1\n\

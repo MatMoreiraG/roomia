@@ -707,6 +707,7 @@ pub(crate) fn lock_chairs() -> Result<fs::File> {
     fs::create_dir_all(&dir)?;
     let file = fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(dir.join(".chairs.lock"))?;
     file.lock_file()?;
@@ -1246,7 +1247,7 @@ mod tests {
             view::{RoomEntry, RoomsIndex},
         };
 
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let registry = root.path().join("rooms");
         assert!(
             RoomsIndex::read_in(&registry, &root.path().join("leaders"))?

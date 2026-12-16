@@ -140,10 +140,7 @@ impl DeliverablesBeforeCall {
         let files = snapshot(&self.workspace, &self.dirs)
             .into_iter()
             .filter(|(path, modified)| self.files.get(path) != Some(modified))
-            .map(|(path, _)| {
-                let shown = path.strip_prefix(&self.workspace).unwrap_or(&path);
-                shown.display().to_string()
-            })
+            .map(|(path, _)| shown(&self.workspace, &path))
             .collect();
         file_list(&files)
     }
@@ -157,10 +154,22 @@ fn collect_recent_files(
 ) {
     workspace_diff::scan(workspace, dir, |path, modified| {
         if modified >= since {
-            let shown = path.strip_prefix(workspace).unwrap_or(path);
-            files.insert(shown.display().to_string());
+            files.insert(shown(workspace, path));
         }
     });
+}
+
+/// A path inside the workspace as git names it, with `/` on every platform, so it matches the
+/// tracking report; any other path in full.
+fn shown(workspace: &Path, path: &Path) -> String {
+    match path.strip_prefix(workspace) {
+        Ok(relative) => relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => path.display().to_string(),
+    }
 }
 
 fn file_list(files: &BTreeSet<String>) -> Option<String> {

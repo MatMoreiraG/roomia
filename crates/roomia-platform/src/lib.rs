@@ -575,6 +575,22 @@ pub mod fs {
         imp::os_str_to_bytes(text)
     }
 
+    /// A relative path as git writes it: its bytes, with `/` between the components on every
+    /// platform, so it compares equal to the paths git prints.
+    pub fn git_path_bytes(relative: &Path) -> Cow<'_, [u8]> {
+        let bytes = os_str_to_bytes(relative.as_os_str());
+        if cfg!(windows) && bytes.contains(&b'\\') {
+            Cow::Owned(
+                bytes
+                    .iter()
+                    .map(|byte| if *byte == b'\\' { b'/' } else { *byte })
+                    .collect(),
+            )
+        } else {
+            bytes
+        }
+    }
+
     /// Identifies a file across hard links.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct FileKey(u64, u64);
@@ -817,7 +833,11 @@ pub mod lock {
     /// Create `path` if needed and take the liveness lock on it: an OFD lock on Linux, a std
     /// file lock elsewhere. `ErrorKind::WouldBlock` when another holder has it.
     pub fn hold(path: &Path) -> io::Result<HeldLock> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
         #[cfg(target_os = "linux")]
         if !crate::linux::ofd_try_lock(&file)? {
             return Err(would_block());
@@ -1023,6 +1043,8 @@ mod tests {
         }
     }
 
+    // Windows paths need a drive, so "/c" there is not the absolute path the rule asks for.
+    #[cfg(unix)]
     #[test]
     fn xdg_variables_win_over_home() {
         let dirs = dirs::resolve_unix(&env(&[
@@ -1149,7 +1171,8 @@ mod tests {
     #[test]
     fn temp_dir_and_null_device() {
         assert!(dirs::temp_dir().is_dir());
-        assert_eq!(dirs::null_device(), Path::new("/dev/null"));
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        assert_eq!(dirs::null_device(), Path::new(null));
         assert!(std::fs::File::open(dirs::null_device()).is_ok());
     }
 

@@ -1024,7 +1024,7 @@ impl Worktree {
             .into_iter()
             .filter(|folder| !folder.as_os_str().is_empty())
             .find(|folder| fs::symlink_metadata(self.path.join(folder).join(".git")).is_ok())
-            .map(|folder| folder.join(".git").display().to_string())
+            .map(|folder| format!("{}/.git", folder.display()))
     }
 
     /// Seals, prepares and lands the job in one step, then removes the worktree. Returns a
@@ -3429,6 +3429,10 @@ pub(crate) fn git_command(path: &Path) -> Command {
             "-c",
             "maintenance.auto=false",
         ]);
+    // Job branches and checkouts nest deep; without this Git for Windows stops at 260
+    // characters.
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longPaths=true"]);
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -4135,6 +4139,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "POSIX signals; Windows has no kill -9")]
     fn sigkill_import_message_explains_the_signal() -> Result<()> {
         let status = Command::new("sh").args(["-c", "kill -9 $$"]).status()?;
         let error = Err::<(), _>(anyhow::anyhow!(git_failure_message("-c", &status, "", "")))
@@ -4831,7 +4836,10 @@ mod tests {
         let Err(error) = Worktree::create(&nested, "tracked-room") else {
             panic!("created a worktree with a tracked room directory");
         };
-        assert!(error.to_string().contains("ops/desk[1]"), "{error}");
+        assert!(
+            error.to_string().replace('\\', "/").contains("ops/desk[1]"),
+            "{error}"
+        );
 
         fs::create_dir(project.join(".roomia"))?;
         fs::write(project.join(".roomia/other"), "unrelated tracked file")?;
@@ -5561,7 +5569,15 @@ mod tests {
             let room = Room::init(dir.path())?;
             let workspace = Workspace::lock(&room, Access::Shared)?;
             let dead = workspace.start(&room, "dead")?;
-            let mut child = process::Command::new("/bin/sleep").arg("30").spawn()?;
+            // A process that runs for about 30 seconds; Windows has no sleep program.
+            let mut child = if cfg!(windows) {
+                process::Command::new("ping")
+                    .args(["-n", "31", "127.0.0.1"])
+                    .stdout(process::Stdio::null())
+                    .spawn()?
+            } else {
+                process::Command::new("/bin/sleep").arg("30").spawn()?
+            };
             let birth = has_birth.then(|| jobs::process_birth(child.id())).flatten();
             workspace.update(false, |ledger, _| {
                 ledger.calls[0].pid = child.id();

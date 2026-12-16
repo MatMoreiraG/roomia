@@ -474,8 +474,10 @@ impl Room {
             .with_context(|| format!("opening {}", self.path.join(name).display()))?
             .into());
         }
+        // Windows locks a file only through a handle that may read or write it, and an
+        // append-only handle may do neither.
         Ok(OpenOptions::new()
-            .read(read)
+            .read(read || cfg!(windows))
             .append(true)
             .open(self.path.join(name))?)
     }
@@ -740,17 +742,21 @@ pub(crate) fn relative_path(base: &Path, target: &Path) -> PathBuf {
     {
         return target.to_path_buf();
     }
-    let mut result = PathBuf::new();
-    for _ in common..from.len() {
-        result.push("..");
+    // Joined with `/` on every platform, so a room's settings read the same when it moves
+    // between systems; Windows accepts `/` in a path too.
+    let mut result = std::ffi::OsString::new();
+    let parts = std::iter::repeat_n(std::ffi::OsStr::new(".."), from.len() - common)
+        .chain(to[common..].iter().map(|component| component.as_os_str()));
+    for (index, part) in parts.enumerate() {
+        if index > 0 {
+            result.push("/");
+        }
+        result.push(part);
     }
-    for component in &to[common..] {
-        result.push(component.as_os_str());
-    }
-    if result.as_os_str().is_empty() {
+    if result.is_empty() {
         PathBuf::from(".")
     } else {
-        result
+        PathBuf::from(result)
     }
 }
 

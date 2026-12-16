@@ -406,7 +406,7 @@ impl Audit {
             let blamed_write = hashes_changed
                 && !roomia_write(path)
                 && relative.map_or(!report.overlapped, |relative| {
-                    let bytes = roomia_platform::fs::os_str_to_bytes(relative.as_os_str());
+                    let bytes = roomia_platform::fs::git_path_bytes(relative);
                     report
                         .blame
                         .as_ref()
@@ -452,7 +452,7 @@ impl Audit {
                         && !explained
                         && !report
                             .committed
-                            .contains(&*roomia_platform::fs::os_str_to_bytes(relative.as_os_str())))
+                            .contains(&*roomia_platform::fs::git_path_bytes(relative)))
                     .then_some(path)
                 }));
             }
@@ -775,7 +775,7 @@ mod tests {
             assert!(
                 blamed.lines().any(|line| {
                     line.starts_with("write outside the role's edit scope")
-                        && line.ends_with("/lib.rs")
+                        && line.replace('\\', "/").ends_with("/lib.rs")
                 }),
                 "{blamed}"
             );

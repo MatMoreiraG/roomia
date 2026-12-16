@@ -1035,7 +1035,8 @@ mod tests {
                 ),
             )?;
             let started = std::time::Instant::now();
-            let state = check(Path::new("/bin/sh"), &shell_args);
+            let shell = roomia_platform::shell::posix();
+            let state = check(Path::new(shell.get_program()), &shell_args);
             assert_eq!(state, expected, "{body}");
             assert!(!format!("{state:?}").contains(MARKER));
             assert!(!serde_json::to_string(&state)?.contains(MARKER));

@@ -79,7 +79,7 @@ fn walk(root: &Path, path: &Path, hits: &mut Vec<(String, usize)>) -> Result<()>
         .strip_prefix(root)
         .expect("walked paths start at the workspace root")
         .to_string_lossy()
-        .into_owned();
+        .replace('\\', "/");
     let text = fs::read_to_string(path)?;
     let mut in_test_module = false;
     let mut depth: i64 = 0;

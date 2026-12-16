@@ -3153,7 +3153,7 @@ mod tests {
 
     #[test]
     fn prompt_appends_the_selected_notes_and_reply_budget() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::canonical_tempdir()?;
         let room_path = dir.path().join("room");
         let room = Room::init_with_workspace(&room_path, Some(dir.path()))?;
         room.write_board(
@@ -3260,10 +3260,11 @@ mod tests {
     }
 
     /// Everything the prompt adds after the task and the notes line.
-    fn ending(prompt: &str) -> &str {
+    /// The prompt after its file pointers, with `/` for the separators of the paths in it.
+    fn ending(prompt: &str) -> String {
         let notes = prompt.find(" for minutes. Put deliverables in ").unwrap();
         let rest = &prompt[notes..];
-        &rest[rest.find("\n\n").map_or(rest.len(), |end| end + 2)..]
+        rest[rest.find("\n\n").map_or(rest.len(), |end| end + 2)..].replace('\\', "/")
     }
 
     const FULL_REPORT: &str = "Done: changed `a.rs` to fix the parser.\nLeft: nothing\n";
@@ -4161,7 +4162,7 @@ mod tests {
         assert!(
             job["violation"]
                 .as_str()
-                .is_some_and(|text| text.contains(".roomia/minutes.md")),
+                .is_some_and(|text| text.replace('\\', "/").contains(".roomia/minutes.md")),
             "{job:#}"
         );
         Ok(())
