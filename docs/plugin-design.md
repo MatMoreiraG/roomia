@@ -658,21 +658,56 @@ Three indexes, all static files served from the plugin index location (a fixed b
 - `<base>/plugins/community.toml` and `community.toml.sig`
 - `<base>/plugins/revoked.toml` and `revoked.toml.sig`
 
-Each is signed with ed25519. The public key is compiled into roomia. The signing key is kept
-outside the build service (open question 5). The client fetches them on app start and every 6 hours, keeps the last
-good copy in the cache folder, and refuses an index whose signature fails or whose `generated`
-time is older than the copy it has (rollback guard).
+Each file has an Ed25519 signature. The public key is compiled into roomia. The client fetches
+the files on app start and every 6 hours and caches the last good copy. For each channel it
+refuses invalid signatures, lower `generated` counters and different bytes at the same counter.
+The signed UTC `timestamp` records publication time. Only the counter determines ordering.
 
-An index entry: `id`, `version`, `source`, `rev`, `module_sha256`, `manifest_sha256`,
-`permissions` (copied from the manifest), `reviewed_at`, `reviewer`, and a download URL for the
-plugin archive.
+On the signing server, run `keygen` once. Use `pubkey` to recover the public key later.
+Both print only the lowercase hexadecimal public key.
 
-The verified index starts empty and stays empty until a plugin passes review.
+```sh
+roomia plugin market keygen --out market.key
+roomia plugin market pubkey --key market.key
+```
+
+Keep the raw 32-byte secret on that server, separate from the build service, assistants and
+published files. Pass only its path to the commands. `keygen` refuses existing paths and
+symlinks. On Unix it creates the file with mode `0600`, and signing refuses a key readable
+by the group or others.
+
+The input file contains only `[[entries]]` tables, one per unique plugin ID. All six fields
+are required. The display `name` has 1 to 64 characters, no control characters and no leading
+or trailing whitespace. For example, `entries.toml` can contain
+
+```toml
+[[entries]]
+id = "hello"
+name = "Hello World"
+version = "1.0.0"
+source = "https://example.com/hello"
+commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+module_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+```
+
+Use `entries = []` for an empty index. The verified index stays empty until a plugin passes
+review. The signer accepts only `verified` and `community`. Revocations have a separate schema.
+
+```sh
+roomia plugin market sign --key market.key --channel verified --entries entries.toml --out indexes
+```
+
+Keep the private `indexes` directory across runs. The signer locks the channel and increments
+`indexes/verified.generation` from zero before publishing. An interrupted run can skip a
+generation. The signer adds `channel`, `generated` and `timestamp`, atomically replaces the
+TOML file and then its raw 64-byte signature, and verifies the pair from disk. After success,
+publish only `verified.toml` and `verified.toml.sig` unchanged. Even a newline changes the
+signed bytes.
 
 Verification of one plugin version:
 
 1. The author opens a request with the source URL and commit.
-2. The build service clones at `rev`, checks `Cargo.lock` (or the language's lock file), and
+2. The build service clones at `commit`, checks `Cargo.lock` (or the language's lock file), and
    builds with `build.command` in a container image pinned by digest, with
    `RUSTFLAGS="--remap-path-prefix=$PWD=/src"`, no network after dependencies are fetched.
 3. It compares the built module's SHA-256 with `module_sha256`. A mismatch is a rejection.
@@ -898,14 +933,17 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 11. Step 0 review (M). The gate of section 10 applied to step 0, with fuzz targets for the
     manifest parser, the frame decoder and the archive reader. Done: the review record exists and
     has no open finding.
-12. Community index (S). A separate public repository, `roomia-plugins`, holds `community.toml`: one
-    entry per plugin (id, name, version, source URL, commit, module SHA-256). An author opens an
+12. Community index (S). A separate public repository, `roomia-plugins`, holds `community.toml`
+    with one entry per plugin (`id`, `name`, `version`, `source`, `commit`, `module_sha256`). An author opens an
     issue from a template with one field, the plugin repository URL. A GitHub Actions robot
     downloads the module, runs `roomia plugin check` (nothing is executed), and on a pass adds the
     entry in a commit that names the issue, then comments the result; on a fail it comments the
-    reason. The robot's token can write only to that repository. We host no plugin files, only the
-    list; the signing step fetches the approved list, signs it and the result is served as a static file. Revocation applies
-    to community entries too. Pull requests may be accepted later with the same robot. Done: a test
+    reason. The robot's token can write only to that repository. We host only the list and signature.
+    On the signing server, provision the key once with `roomia plugin market keygen --out market.key`
+    and read its public key with `roomia plugin market pubkey --key market.key`. Fetch the approved
+    list and run `roomia plugin market sign --key market.key --channel community --entries community.toml --out indexes`.
+    Publish `indexes/community.toml` and `indexes/community.toml.sig` as in section 8.
+    Revocation applies to community entries too. Pull requests may be accepted later with the same robot. Done: a test
     issue goes to a signed `community.toml` without a person in the loop.
 
 ## 12. Open questions for the owner

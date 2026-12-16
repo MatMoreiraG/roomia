@@ -1,0 +1,194 @@
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+use roomia_plugin::market::{self, Channel, Error, State};
+use tempfile::tempdir;
+
+const ENTRY: &str = r#"[[entries]]
+id = "hello"
+name = "Hello World"
+version = "1.0.0"
+source = "https://example.com/hello"
+commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+module_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#;
+
+fn market(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .current_dir(root)
+        .args(["plugin", "market"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn keygen(root: &Path) -> Vec<u8> {
+    let output = market(root, &["keygen", "--out", "key"]);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let secret = fs::read(root.join("key")).unwrap();
+    assert_eq!(secret.len(), 32);
+    assert!(
+        !output
+            .stdout
+            .windows(32)
+            .any(|bytes| bytes == secret.as_slice())
+    );
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    let hex = text.strip_suffix('\n').unwrap();
+    assert_eq!(hex.len(), 64);
+    assert!(
+        hex.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    let public: Vec<u8> = (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    assert!(secret != public);
+    let read = market(root, &["pubkey", "--key", "key"]);
+    assert!(read.status.success());
+    assert!(read.stderr.is_empty());
+    assert!(read.stdout == output.stdout);
+    public
+}
+
+fn sign(root: &Path, channel: &str) -> Output {
+    market(
+        root,
+        &[
+            "sign",
+            "--key",
+            "key",
+            "--channel",
+            channel,
+            "--entries",
+            "in.toml",
+            "--out",
+            "out",
+        ],
+    )
+}
+
+#[test]
+fn keygen_prints_only_the_public_key_and_never_overwrites() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    keygen(root);
+    let key = root.join("key");
+    let original = fs::read(&key).unwrap();
+    let again = market(root, &["keygen", "--out", "key"]);
+    assert!(!again.status.success());
+    assert!(again.stdout.is_empty());
+    assert!(fs::read(&key).unwrap() == original);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        assert_eq!(fs::metadata(&key).unwrap().mode() & 0o777, 0o600);
+        symlink("missing", root.join("link")).unwrap();
+        let linked = market(root, &["keygen", "--out", "link"]);
+        assert!(!linked.status.success());
+        assert!(linked.stdout.is_empty());
+        assert!(!root.join("missing").exists());
+        assert!(root.join("link").is_symlink());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn signing_refuses_group_or_world_readable_keys() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    keygen(root);
+    fs::write(root.join("in.toml"), ENTRY).unwrap();
+    for mode in [0o640, 0o604, 0o644] {
+        fs::set_permissions(root.join("key"), fs::Permissions::from_mode(mode)).unwrap();
+        let output = sign(root, "verified");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("readable by group or others"));
+    }
+    assert!(!root.join("out/verified.toml.sig").exists());
+}
+
+#[test]
+fn separate_signing_processes_increment_only_their_channel_and_verify_exact_bytes() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let public = keygen(root);
+    let key = public.as_slice().try_into().unwrap();
+    fs::write(root.join("in.toml"), ENTRY).unwrap();
+    for (feed, channel, generation) in [
+        ("verified", Channel::Verified, 1),
+        ("community", Channel::Community, 1),
+        ("verified", Channel::Verified, 2),
+    ] {
+        let start = chrono::Utc::now();
+        let output = sign(root, feed);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dir = root.join("out");
+        let counter = fs::read_to_string(dir.join(format!("{feed}.generation"))).unwrap();
+        assert_eq!(counter.trim(), generation.to_string());
+        let mut bytes = fs::read(dir.join(format!("{feed}.toml"))).unwrap();
+        let sig = fs::read(dir.join(format!("{feed}.toml.sig"))).unwrap();
+        assert_eq!(sig.len(), 64);
+        let path = root.join(format!("{feed}.state"));
+        let state = if generation == 1 {
+            State::Initialize(&path)
+        } else {
+            State::Existing(&path)
+        };
+        let index = market::verify(channel, &key, &bytes, &sig, state).unwrap();
+        assert_eq!(index.generated(), generation);
+        assert!((start..=chrono::Utc::now()).contains(&index.timestamp()));
+        assert_eq!(index.entries()[0].name, "Hello World");
+        bytes.push(b'\n');
+        assert!(matches!(
+            market::verify(channel, &key, &bytes, &sig, State::Existing(&path)),
+            Err(Error::Signature)
+        ));
+    }
+}
+
+#[test]
+fn rejected_inputs_never_consume_a_generation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    keygen(root);
+    let input = root.join("in.toml");
+    fs::write(&input, ENTRY).unwrap();
+    for channel in ["revoked", "revoked-not-supported", "other"] {
+        assert!(!sign(root, channel).status.success());
+    }
+    for invalid in [
+        format!("generated = 42\n{ENTRY}"),
+        format!("{ENTRY}unknown = true\n"),
+        format!("{ENTRY}{ENTRY}"),
+        ENTRY.replace("Hello World", " trailing "),
+        ENTRY.replace("1.0.0", "latest"),
+        ENTRY.replace("https:", "http:"),
+        ENTRY.replace(&"b".repeat(40), "main"),
+        ENTRY.replace(&"a".repeat(64), "short"),
+    ] {
+        fs::write(&input, invalid).unwrap();
+        assert!(!sign(root, "verified").status.success());
+    }
+    assert!(!root.join("out/verified.generation").exists());
+    fs::write(&input, "entries = []").unwrap();
+    assert!(sign(root, "verified").status.success());
+    let counter = root.join("out/verified.generation");
+    let signature = root.join("out/verified.toml.sig");
+    let original = fs::read(&signature).unwrap();
+    for bad in ["", "broken", "18446744073709551615"] {
+        fs::write(&counter, bad).unwrap();
+        assert!(!sign(root, "verified").status.success());
+        assert_eq!(fs::read(&signature).unwrap(), original);
+    }
+}

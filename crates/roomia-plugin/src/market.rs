@@ -2,7 +2,7 @@
 //!
 //! Sign the exact UTF-8 TOML bytes. Required fields are `channel` ("verified" or
 //! "community"), `generated` (u64), `timestamp` (quoted RFC 3339) and `[[entries]]`
-//! with `id`, `version`, `source`, `commit` and `module_sha256`. Use `entries = []`
+//! with `id`, `name`, `version`, `source`, `commit` and `module_sha256`. Use `entries = []`
 //! for an empty index. Only the counter determines ordering.
 
 use roomia_core::platform::os::fs::FileLock as _;
@@ -15,31 +15,44 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{is_hex, valid_id, valid_source};
 
+mod signing;
+pub use signing::Command;
+
 /// Expected signed channel. A community signature cannot promote a plugin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
     Verified,
     Community,
 }
 
+impl Channel {
+    fn feed(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Community => "community",
+        }
+    }
+}
+
 /// One plugin version and its immutable source and module pins.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub id: String,
+    pub name: String,
     pub version: String,
     pub source: String,
     pub commit: String,
     pub module_sha256: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     channel: Channel,
@@ -102,6 +115,10 @@ pub enum Error {
     Id,
     #[error("duplicate plugin id")]
     DuplicateId,
+    #[error(
+        "expected a display name of 1 to 64 characters without controls or surrounding whitespace"
+    )]
+    Name,
     #[error("invalid semantic version")]
     Version,
     #[error("invalid HTTPS source URL")]
@@ -133,15 +150,41 @@ pub fn verify(
     signature: &[u8],
     state: State<'_>,
 ) -> Result<Index, Error> {
+    verify_with_checkpoint(channel, key, bytes, signature, |generated| {
+        state.accept(channel.feed(), key, generated, bytes)
+    })
+}
+
+// Keep the signer's in-memory checkpoint private. Clients must still supply
+// persistent rollback state, even on their first fetch after a restart.
+fn verify_with_checkpoint(
+    channel: Channel,
+    key: &VerifyingKey,
+    bytes: &[u8],
+    signature: &[u8],
+    accept: impl FnOnce(u64) -> Result<(), Error>,
+) -> Result<Index, Error> {
     let mut doc: Document = authenticate(key, bytes, signature)?;
     if doc.channel != channel {
         return Err(Error::Channel);
     }
+    validate_entries(&mut doc.entries)?;
+    accept(doc.generated)?;
+    Ok(Index(doc))
+}
+
+fn validate_entries(entries: &mut [Entry]) -> Result<(), Error> {
     let mut ids = BTreeSet::new();
-    for entry in &mut doc.entries {
+    for entry in entries {
         valid_id(&entry.id).map_err(|_| Error::Id)?;
         if !ids.insert(&entry.id) {
             return Err(Error::DuplicateId);
+        }
+        if !(1..=64).contains(&entry.name.chars().count())
+            || entry.name.chars().any(char::is_control)
+            || entry.name.trim() != entry.name
+        {
+            return Err(Error::Name);
         }
         semver::Version::parse(&entry.version).map_err(|_| Error::Version)?;
         if !valid_source(&entry.source) {
@@ -153,12 +196,7 @@ pub fn verify(
         entry.commit.make_ascii_lowercase();
         normalize_hash(&mut entry.module_sha256)?;
     }
-    let feed = match channel {
-        Channel::Verified => "verified",
-        Channel::Community => "community",
-    };
-    state.accept(feed, key, doc.generated, bytes)?;
-    Ok(Index(doc))
+    Ok(())
 }
 
 pub(crate) fn normalize_hash(hash: &mut str) -> Result<(), Error> {
@@ -330,24 +368,8 @@ impl State<'_> {
             }
         }
         let counter = generated.to_le_bytes();
-        let (temp, mut file) = Self::create_temp(path)?;
-        let result = (|| -> Result<(), Error> {
-            Self::validate_file(&file)?;
-            file.write_all(&counter)?;
-            file.write_all(&digest)?;
-            file.write_all(&checksum(&counter, &digest))?;
-            file.sync_all()?;
-            drop(file);
-            match self {
-                Self::Initialize(_) => Self::publish_new(&temp, path)?,
-                Self::Existing(_) => fs::rename(&temp, path)?,
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(temp);
-            return Err(error);
-        }
+        let record = [&counter[..], &digest, &checksum(&counter, &digest)].concat();
+        Self::write_atomic(path, &record, matches!(self, Self::Initialize(_)))?;
         #[cfg(unix)]
         if let Err(error) = directory.sync_all() {
             // Only a new baseline can be undone safely under the lock.
@@ -355,6 +377,28 @@ impl State<'_> {
                 let _ = fs::remove_file(path);
             }
             return Err(error.into());
+        }
+        Ok(())
+    }
+
+    // Caller holds the lock and syncs the parent after publication.
+    fn write_atomic(path: &Path, bytes: &[u8], initialize: bool) -> Result<(), Error> {
+        let (temp, mut file) = Self::create_temp(path)?;
+        let result = (|| -> Result<(), Error> {
+            Self::validate_file(&file)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            if initialize {
+                Self::publish_new(&temp, path)?;
+            } else {
+                fs::rename(&temp, path)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(temp);
+            return Err(error);
         }
         Ok(())
     }

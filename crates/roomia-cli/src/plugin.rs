@@ -17,6 +17,7 @@ use roomia_plugin::{
     grants::{self, By, Grants},
     install::Paths,
     manifest::{FILE_NAME, Manifest},
+    market,
 };
 
 #[derive(Subcommand)]
@@ -25,6 +26,11 @@ pub enum Action {
     Check {
         #[arg(value_name = "DIR")]
         dir: PathBuf,
+    },
+    /// Manage marketplace signing keys and publish signed indexes.
+    Market {
+        #[command(subcommand)]
+        action: market::Command,
     },
     /// Grant a declared permission to the installed plugin.
     Grant { id: String, permission: String },
@@ -51,6 +57,7 @@ pub fn run(action: Action, room_path: &Path) {
 
 fn execute(action: Action, room_path: &Path) -> Result<()> {
     match action {
+        Action::Market { action } => action.execute()?,
         Action::Management(action) => cli::execute(action)?,
         Action::Check { dir } => {
             let path = dir.join(FILE_NAME);
