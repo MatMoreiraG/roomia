@@ -96,20 +96,30 @@ jobs:
       - name: test without the GUI
         run: cargo test --manifest-path app/Cargo.toml --locked --no-default-features
 
-  # This is the first step of the Windows port and only checks compilation.
-  # Remove continue-on-error once the job passes.
+  # Windows and macOS run the same workspace tests as Linux, the end-to-end tests with fake
+  # agents included. Tests that need bubblewrap skip themselves where it is missing.
   windows:
     runs-on: windows-latest
-    continue-on-error: true
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --workspace --all-targets
-      - name: Run the tests and keep the log
-        shell: bash
-        run: cargo test --workspace --no-fail-fast 2>&1 | tee windows-test.log
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: windows-test-log
-          path: windows-test.log
+          key: windows
+      - run: cargo check --workspace --all-targets
+      - run: cargo test --workspace --no-fail-fast
+
+  macos:
+    runs-on: macos-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+      - run: cargo check --workspace --all-targets
+      - run: cargo test --workspace --no-fail-fast
