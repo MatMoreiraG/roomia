@@ -6,9 +6,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 #[path = "mcp/job_channel.rs"]
 mod job_channel;
 mod terminal;
@@ -91,10 +88,19 @@ fn fixture_command(program: &str, fixture: &Path) -> Command {
         // The suite runs both ways: `ROOMIA_CALLS_RUNNER=detached cargo test` (comms C11).
         .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
         .stdin(Stdio::null())
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            roomia_core::platform::os::dirs::null_device(),
+        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CEILING_DIRECTORIES", fixture.parent().unwrap())
         .current_dir(fixture);
+    // Windows programs need the system folder, and temp files go to TEMP and TMP.
+    #[cfg(windows)]
+    command
+        .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+        .env("TEMP", fixture)
+        .env("TMP", fixture);
     command
 }
 
@@ -103,26 +109,30 @@ fn roomia_command(fixture: &Path) -> Command {
 }
 
 fn write_fixture_script(path: &Path, script: &str) -> Result<()> {
-    // The writer alone opens the executable for writing. Parallel test threads can fork
-    // without inheriting that descriptor and causing an exec to fail with ETXTBSY.
-    let mut writer = Command::new("/usr/bin/tee")
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let written = writer.stdin.take().unwrap().write_all(script.as_bytes());
-    let output = writer.wait_with_output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "could not write {} ({}): {}",
-        path.display(),
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    written?;
     #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    {
+        // The writer alone opens the executable for writing. Parallel test threads can fork
+        // without inheriting that descriptor and causing an exec to fail with ETXTBSY.
+        let mut writer = Command::new("/usr/bin/tee")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let written = writer.stdin.take().unwrap().write_all(script.as_bytes());
+        let output = writer.wait_with_output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "could not write {} ({}): {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        written?;
+    }
+    #[cfg(not(unix))]
+    fs::write(path, script)?;
+    roomia_core::make_test_program(path)?;
     Ok(())
 }
 
@@ -142,11 +152,14 @@ fn cli(room: &Room, fixture: &Path) -> Command {
 }
 
 fn fixture_git(workspace: &Path) -> Command {
-    let mut command = Command::new("/usr/bin/git");
+    let mut command = Command::new(roomia_core::test_git_program());
     command
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            roomia_core::platform::os::dirs::null_device(),
+        )
         .current_dir(workspace);
     command
 }
@@ -317,7 +330,6 @@ fn answer_call_default_request(
     })
 }
 
-#[cfg(unix)]
 #[test]
 fn leader_model_override_needs_model_reason_and_approval_from_call_defaults() -> Result<()> {
     let dir = fixture_dir()?;
@@ -339,7 +351,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."
 echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -441,7 +453,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."
 echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -743,7 +755,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let tool_data = |name, args| -> Result<Value> {
         Ok(data(
             &transcript(&room, fixture, &[tool(1, name, args)], false)?[0],
@@ -1110,7 +1122,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
 "#
         ),
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
 
     let call = tool(
         1,
@@ -1430,7 +1442,7 @@ fn continues_jobs_and_reports_per_call_costs() -> Result<()> {
     let dir = fixture_dir()?;
     let workspace = dir.path().join("workspace");
     fs::create_dir(&workspace)?;
-    std::os::unix::fs::symlink("/usr/bin/git", dir.path().join("git"))?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     let run_git = |args: &[&str]| -> Result<()> {
         let output = fixture_git(&workspace).args(args).output()?;
         assert!(
@@ -1489,7 +1501,7 @@ printf '{"type":"item.completed","item":{"type":"agent_message","text":"Reply fr
 printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens":%s,"output_tokens":%s},"context_start":100,"context_end":150,"steps":2}\n' "$((count * 250))" "$((count * 30))" "$((count * 7))"
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let mcp = |name: &str, args: Value| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -1642,7 +1654,7 @@ echo '{"type":"assistant","message":{"id":"msg","usage":{"input_tokens":120001,"
 echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"output_tokens":2}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let call = |args: Value| -> Result<Value> {
         Ok(data(
             &transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?[0],
@@ -1709,7 +1721,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
     ] {
         let path = dir.path().join(name);
         fs::write(&path, script)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(path)?;
     }
     let response = transcript(
         &room,
@@ -1746,7 +1758,6 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     let dir = fixture_dir()?;
@@ -1757,7 +1768,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     )?;
     let path = dir.path().join("codex");
     fs::write(&path, "#!/bin/sh\nexit 0\n")?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(path)?;
     let log: String = [("a", 100_000), ("b", 300_000)]
         .into_iter()
         .map(|(job, tokens)| {
@@ -1829,7 +1840,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         &opencode,
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"s\",\"part\":{\"text\":\"done\"}}'\n",
     )?;
-    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&opencode)?;
     let configured_reply = transcript(
         &room,
         dir.path(),
@@ -2091,7 +2102,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
     let dir = fixture_dir()?;
@@ -2107,7 +2117,7 @@ fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
         &codex,
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"cap-warning\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}'\n",
     )?;
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&codex)?;
 
     let long_task = "review ".repeat(220);
     let replies = transcript(
@@ -2193,7 +2203,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Job reply"
 echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":4,"output_tokens":3}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let mcp = |name: &str, args: Value| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -2622,7 +2632,6 @@ fn agent_manual_leader_returns_the_leader_card() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn call_agent_is_refused_until_a_stale_agent_card_is_read_again() -> Result<()> {
     let dir = fixture_dir()?;
@@ -2736,7 +2745,6 @@ fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let dir = fixture_dir()?;
@@ -2747,7 +2755,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
         &copier,
         format!("#!/bin/sh\n/bin/cat > '{}'\n", clipboard.display()),
     )?;
-    fs::set_permissions(&copier, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&copier)?;
 
     let versions = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
     let mut requests: Vec<_> = versions
@@ -3532,7 +3540,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"slow"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let mut child = mcp(&room, dir.path())?;
     let mut input = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -3591,9 +3599,9 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"fallback reply"}}'
 "#,
     )?;
-    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fallback)?;
     fs::write(&fake, "#!/nonexistent-roomia-fixture\n")?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let call = || -> Result<Value> {
         Ok(transcript(
             &room,
@@ -3721,7 +3729,11 @@ impl WorktreeFixture {
         fs::write(fixture.room.path().join("routing.toml"), routing)?;
         trust_fixture(&fixture.room, fixture.root.path())?;
         #[cfg(unix)]
-        std::os::unix::fs::symlink("/usr/bin/git", fixture.root.path().join("git"))?;
+        roomia_core::link_test_program(
+            fixture.root.path(),
+            "git",
+            &roomia_core::test_git_program(),
+        )?;
         let script = fixture.root.path().join("codex");
         write_fixture_script(
             &script,
@@ -4712,7 +4724,6 @@ fn a_room_that_turns_worktrees_off_gets_no_estimate_and_shares_the_checkout() ->
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn call_agent_report_argument_chooses_the_report_or_the_old_footer() -> Result<()> {
     let dir = fixture_dir()?;
@@ -4720,7 +4731,7 @@ fn call_agent_report_argument_chooses_the_report_or_the_old_footer() -> Result<(
     trust_fixture(&room, dir.path())?;
     roomia_core::vault::Vault::init(room.path(), &room.workspace())?;
     // The vault keeps its own Git repository; the fixture PATH has only the fake tools.
-    std::os::unix::fs::symlink("/usr/bin/git", dir.path().join("git"))?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     fs::write(
         room.path().join("routing.toml"),
         "[codex]\nsandbox = 'off'\n",
@@ -4740,7 +4751,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
             last_prompt.display()
         ),
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let replies = transcript(
         &room,
         dir.path(),
@@ -5964,7 +5975,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 "#,
     )?;
     #[cfg(unix)]
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     Ok(room)
 }
 
@@ -6158,7 +6169,6 @@ fn failing_reader_does_not_get_a_writers_changes_or_audit_findings() -> Result<(
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> Result<()> {
     let dir = fixture_dir()?;
@@ -6166,7 +6176,7 @@ fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> R
     let room = Room::init(root)?;
     let control = root.join("llm-local");
     fs::write(&control, "#!/bin/sh\nexit 1\n")?;
-    fs::set_permissions(&control, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&control)?;
     for background in [false, true] {
         let mut call = cli(&room, root);
         call.args(OUTSIDE_CALL).args(["local", "summarise"]);
@@ -6205,7 +6215,7 @@ printf 'local result\n' > deliverables/local.md || exit 3
 printf '%s\n' '{"type":"text","sessionID":"local-intern","part":{"text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
     let control = root.join("llm-local");
     fs::write(
         &control,
@@ -6217,7 +6227,7 @@ case "$1" in
 esac
 "#,
     )?;
-    fs::set_permissions(control, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(control)?;
     let writer = start_workspace_job(&room, root, "codex", "hold-workspace")?;
     wait_for_file(&room.path().join("writer-started"))?;
 
@@ -6394,15 +6404,13 @@ fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> R
 #[cfg(target_os = "linux")]
 #[test]
 fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
-    use std::os::unix::fs::symlink;
-
     let dir = fixture_dir()?;
     let work = dir.path().join("project");
     fs::create_dir(&work)?;
     let a = Room::init_with_workspace(dir.path().join("a"), Some(&work))?;
     let b = Room::init(dir.path().join("b"))?;
     let alias = dir.path().join("alias");
-    symlink(&work, &alias)?;
+    std::os::unix::fs::symlink(&work, &alias)?;
     fs::write(
         b.path().join("room.toml"),
         format!(
@@ -6433,7 +6441,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"shared"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let opencode = dir.path().join("opencode");
     fs::write(
         &opencode,
@@ -6442,7 +6450,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
     let mut first = mcp(&a, dir.path())?;
     let mut first_input = first.stdin.take().unwrap();
     let mut first_output = BufReader::new(first.stdout.take().unwrap());
@@ -6606,7 +6614,7 @@ done
 exit 4
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let start = cli(&room, home)
         .args(OUTSIDE_CALL)
         .args(["codex2", "second", "--background"])
@@ -6742,7 +6750,7 @@ fi
     )?;
     for path in [codex, claude] {
         #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(path)?;
     }
     for (instance, file) in [("codex2", "config.toml"), ("claude2", "settings.json")] {
         let command = || {
@@ -6825,7 +6833,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"primary"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"primary reply"}}'
 "#,
     )?;
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&codex)?;
     fs::create_dir(room.path().join("agents"))?;
     fs::write(
         room.path().join("agents/codex2.md"),
@@ -7039,7 +7047,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"trust-test"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let user = answer_role_request(room.path(), call_approval::Answer::Deny);
     let replies = transcript(
         &room,
@@ -7153,7 +7161,6 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn elicitation_handles_trust_promotion_and_exact_backlog_approval() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7170,7 +7177,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"elicitation-test"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let task = room.path().join("backlog/task.md");
     fs::create_dir_all(task.parent().unwrap())?;
     fs::write(&task, "agent: codex\nverify: echo before\n\nA task\n")?;
@@ -7274,8 +7281,6 @@ fn a_disabled_senior_role_is_refused_without_asking() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn an_senior_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<()> {
-    use std::os::unix::fs::symlink;
-
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -7287,7 +7292,7 @@ fn an_senior_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<
         room.path().join("room.toml"),
         "[workspace]\nworktrees = false\n",
     )?;
-    symlink("/usr/bin/git", dir.path().join("git"))?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     let git = |args: &[&str]| -> Result<String> {
         let output = fixture_git(room.path()).args(args).output()?;
         anyhow::ensure!(
@@ -7322,7 +7327,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"output_tok
             scratch = scratch.display()
         ),
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let replies = transcript(
         &room,
         dir.path(),
@@ -7359,8 +7364,6 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"output_tok
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn app_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
-    use std::os::unix::fs::symlink;
-
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -7375,7 +7378,7 @@ fn app_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
     )?;
     fs::create_dir(room.path().join("deploy"))?;
     fs::write(room.path().join("deploy/settings.txt"), "before")?;
-    symlink("/usr/bin/git", dir.path().join("git"))?;
+    roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     let git = |args: &[&str]| -> Result<String> {
         let output = fixture_git(room.path()).args(args).output()?;
         anyhow::ensure!(
@@ -7406,7 +7409,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_tokens":8}}'
 "#,
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(fake)?;
     let request = |role| {
         tool(
             1,
@@ -7511,7 +7514,7 @@ esac
 printf '%s\n' '{"type":"error","sessionID":"open","error":{"type":"provider.free-limit","status":429,"retryAfterMs":13250000}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
     let codex = home.join("codex");
     fs::write(
         &codex,
@@ -7520,7 +7523,7 @@ printf 'run\n' >> "$HOME/codex-runs"
 printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.completed","item":{"type":"agent_message","text":"fallback completed"}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let stats = |input| {
         fs::write(
             home.join("stats.json"),
@@ -7630,7 +7633,6 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn opencode_limit_error_leads_the_failure_and_a_known_limit_refuses_the_next_call() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7653,7 +7655,7 @@ printf 'run\n' >> "$HOME/opencode-runs"
 printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}' '{"type":"step_finish","sessionID":"open","part":{"tokens":{"input":400000,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}' '{"type":"error","sessionID":"open","error":{"type":"provider.free-limit","status":429,"retryAfterMs":13250000}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
 
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
@@ -7712,7 +7714,6 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn opencode_free_window_does_not_block_another_providers_model() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7751,7 +7752,7 @@ printf '%s\n' "$model" >> "$HOME/opencode-called"
 printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&opencode)?;
 
     let reply = transcript(
         &room,
@@ -7798,7 +7799,6 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn opencode_model_rows_skip_a_provider_without_balance() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7833,7 +7833,7 @@ esac
 printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(opencode)?;
     let call = |id: u32| {
         transcript(
             &room,
@@ -7900,7 +7900,6 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn agy_quota_uses_supported_probe_and_routing_uses_the_cache() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7922,7 +7921,7 @@ IFS= read -r reset < "$HOME/agy-reset" || exit 13
 printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}\n' "$reset"
 "#,
     )?;
-    fs::set_permissions(agy, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(agy)?;
     let route = || {
         cli(&room, home)
             .args(["route", "--tier", "heavy", "review this"])
@@ -7940,7 +7939,6 @@ printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn agy_quota_reads_both_windows_from_usage_and_never_runs_the_model_probe() -> Result<()> {
     let dir = fixture_dir()?;
@@ -7963,7 +7961,7 @@ printf 'usage\n' >> "$HOME/agy-calls"
 while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 "#,
     )?;
-    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&agy)?;
 
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
     assert!(output.status.success());
@@ -7975,7 +7973,6 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn agy_paid_plan_reads_per_family_windows_forces_refresh_and_routes_by_model() -> Result<()> {
     let dir = fixture_dir()?;
@@ -8000,7 +7997,7 @@ printf 'usage\n' >> "$HOME/agy-probes"
 while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 "#,
     )?;
-    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&agy)?;
 
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
     assert!(output.status.success());
@@ -8023,7 +8020,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
     );
 
     fs::write(home.join("codex"), "#!/bin/sh\nexit 0\n")?;
-    fs::set_permissions(home.join("codex"), fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(home.join("codex"))?;
 
     // With weekly cap = 5 on agy, Claude (10% used) is refused while Gemini (3% used) is eligible.
     fs::write(
@@ -8050,7 +8047,6 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 
 /// With the Claude weekly window spent and the Gemini windows free, an agy call is checked
 /// against the window of the model it will use: the given model, else the configured default.
-#[cfg(unix)]
 #[test]
 fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<()> {
     let dir = fixture_dir()?;
@@ -8069,7 +8065,7 @@ fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<(
         &agy,
         "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$HOME/agy-usage\"\n",
     )?;
-    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&agy)?;
     fs::write(room.path().join("routing.toml"), "[agy]\nweight = 1\n")?;
     // Read the windows once so the cache holds them.
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
@@ -8257,7 +8253,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
     )?;
     for path in [codex, claude] {
         #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(path)?;
     }
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
@@ -8328,7 +8324,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_tokens":1000}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let call = tool(
         1,
         "call_agent",
@@ -8398,7 +8394,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":3100000,"output_tokens":1000}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
         .args(["codex", "big job"])
@@ -8565,7 +8561,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
   '{"type":"result","result":"Done","usage":{"input_tokens":1000,"output_tokens":10}}'
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
     let next_reading = |used| {
         fs::write(
             room.path().join("reading"),
@@ -9258,7 +9254,7 @@ printf '%s\n' '{"type":"result","session_id":"fixture","result":"claude reply"}'
     )?;
     for path in [codex, claude] {
         #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(path)?;
     }
     Ok(())
 }
@@ -9297,7 +9293,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":1}}'
 "#,
     )?;
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&codex)?;
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
         .args(["codex", "small fix", "--estimate", "30"])
@@ -9341,7 +9337,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     // A healthy primary can still fall back to an account with little quota.
     let opencode = home.join("opencode");
     fs::write(&opencode, "#!/bin/sh\nexit 1\n")?;
-    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&opencode)?;
     fs::write(
         room.path().join("routing.toml"),
         "[opencode]\nweight = 9\n[codex]\nlimits = { five_hour = 80 }\n",
@@ -9399,7 +9395,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens":75000,"output_tokens":1000}}\n' "$tokens"
 "#,
     )?;
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&codex)?;
     let call = |id: u32, task: &str| {
         tool(
             id,
@@ -9722,7 +9718,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"t"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(codex)?;
     let call = |id, override_cache| {
         tool(
             id,

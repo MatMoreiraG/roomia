@@ -4,9 +4,6 @@ use std::{
     process::{Command, Output},
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 use anyhow::{Context, Result, ensure};
 use roomia_core::{
     TestStateHome,
@@ -191,7 +188,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
 "#,
         )?;
         #[cfg(unix)]
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+        roomia_core::make_test_program(&fake)?;
         self.stdout(".", &["trust"])?;
         let mut args = vec!["call", "vault-chair", draft, "--effort", "high"];
         if !options.contains(&"--plan") {
@@ -837,10 +834,10 @@ done
 exit 1
 "#,
     )?;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake)?;
 
     // Do not let the fixture fall back to an installed agent.
-    std::os::unix::fs::symlink("/usr/bin/git", home.join("git"))?;
+    roomia_core::link_test_program(&home, "git", &roomia_core::test_git_program())?;
     let output = project.roomia_env(
         ".",
         &[("PATH", home.to_str().context("fixture path is not UTF-8")?)],
@@ -903,14 +900,14 @@ fn garden_fixture(
     fs::create_dir_all(home.join("gardener"))?;
     let fake_bin = home.join("codex");
     fs::write(&fake_bin, fake)?;
-    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o700))?;
+    roomia_core::make_test_program(&fake_bin)?;
     if let Some(settings) = settings {
         let config = home.join("config/roomia");
         fs::create_dir_all(&config)?;
         fs::write(config.join("settings.json"), settings)?;
     }
     // Do not let the fixture fall back to an installed agent.
-    std::os::unix::fs::symlink("/usr/bin/git", home.join("git"))?;
+    roomia_core::link_test_program(&home, "git", &roomia_core::test_git_program())?;
     Ok(())
 }
 

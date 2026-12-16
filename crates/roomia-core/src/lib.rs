@@ -64,6 +64,12 @@ mod workspace_diff;
 #[doc(hidden)]
 pub use state::test_state::StateHome as TestStateHome;
 
+#[cfg(any(test, feature = "test-support"))]
+mod test_program;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use test_program::{link_test_program, make_test_program, test_git_program};
+
 /// Agent sandboxes can mask both system temp directories, including for fixture executables.
 #[cfg(any(test, feature = "test-support"))]
 fn visible_fixture_base(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {

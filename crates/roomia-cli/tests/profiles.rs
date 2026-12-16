@@ -8,9 +8,6 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 use anyhow::{Context, Result};
 use roomia_core::{room::Room, route::Settings};
 
@@ -65,7 +62,7 @@ impl Fixture {
         let path = self.home().join("bin").join(name);
         fs::write(&path, "#!/bin/sh\nexit 0\n")?;
         #[cfg(unix)]
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        roomia_core::make_test_program(&path)?;
         Ok(())
     }
 
@@ -970,7 +967,6 @@ fn profile_check_reports_a_bad_file_with_its_line_and_does_not_check_readiness()
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn profile_check_probes_a_login_without_writing_the_status_cache() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -978,7 +974,7 @@ fn profile_check_probes_a_login_without_writing_the_status_cache() -> Result<()>
     let bin = fixture.home().join("bin/agent");
     // `agent status` exits 1: installed but logged out.
     fs::write(&bin, "#!/bin/sh\nexit 1\n")?;
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    roomia_core::make_test_program(&bin)?;
     let before = tree(fixture.home())?;
     let output = fixture.roomia(&["profile", "check", "cursor-room"])?;
     assert!(!output.status.success());
