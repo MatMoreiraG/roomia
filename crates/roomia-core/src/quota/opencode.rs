@@ -1127,6 +1127,51 @@ mod tests {
     }
 
     #[test]
+    fn only_the_accounts_own_free_window_holds_a_model_of_another_provider() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Config {
+            home: dir.path().to_owned(),
+            ..Config::default()
+        };
+        let now = at("2026-12-13T10:00:00Z");
+        // The account's own free window is spent.
+        let account = path(&config);
+        std::fs::create_dir_all(account.parent().expect("a cache folder"))?;
+        let spent = Cache {
+            limited_until: Some(now + TimeDelta::hours(2)),
+            hit_at: Some(now),
+            ..Cache::default()
+        };
+        std::fs::write(&account, serde_json::to_vec(&spent)?)?;
+        // The quota that decides a call, exactly as `Instance::quota_at` picks it: the named
+        // model's own provider, else the account's free window.
+        let quota_for = |model: Option<&str>| {
+            model
+                .and_then(|model| ProviderStatus::quota_for_model(&config, model, now))
+                .unwrap_or_else(|| read_cached(&account, now))
+        };
+
+        // No model and an OpenCode (Zen) model are the account's own free window: blocked, and
+        // the refusal names the provider.
+        let error = quota_for(None).check_limited().unwrap_err().to_string();
+        assert!(error.contains("provider 'opencode'"), "{error}");
+        let zen = "opencode/deepseek-v4.1-flash-free";
+        assert!(ProviderStatus::quota_for_model(&config, zen, now).is_none());
+        assert!(quota_for(Some(zen)).check_limited().is_err());
+
+        // Another provider with no limit of its own is allowed although the account window is spent.
+        let model = "nvidia/moonshotai/kimi-k3.1-pro";
+        assert!(quota_for(Some(model)).check_limited().is_ok());
+
+        // That provider's own limit blocks the call, and the refusal names it.
+        let nvidia = provider_path(&cache_folder(&config), "nvidia");
+        record_limit_sample(&nvidia, now, Some(now + TimeDelta::hours(2)), None)?;
+        let error = quota_for(Some(model)).check_limited().unwrap_err().to_string();
+        assert!(error.contains("provider 'nvidia'"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn local_provider_is_not_a_quota_provider() {
         let models = ["local/local", "groq/llama", "github-copilot/gpt"].map(str::to_owned);
         assert_eq!(filter_usable_providers(model_prefixes(&models)), ["groq"]);
