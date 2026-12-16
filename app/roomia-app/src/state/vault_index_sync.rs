@@ -59,7 +59,7 @@ impl IndexLock {
             .truncate(false)
             .write(true)
             .open(&path)?;
-        match file.try_lock() {
+        match roomia_platform::fs::FileLock::try_lock_file(&file) {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => Err(error),
