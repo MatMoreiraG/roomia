@@ -3740,6 +3740,7 @@ impl WorktreeFixture {
             r#"#!/bin/sh
 set -eu
 name=${CODEX_HOME##*/}
+name=${name##*\\}
 printf '%s' "$PWD" > "$CODEX_HOME/cwd"
 if [ -f .git ]; then
     test ! -e .roomia
