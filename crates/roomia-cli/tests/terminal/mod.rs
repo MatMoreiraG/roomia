@@ -114,7 +114,7 @@ fn open_slave(master: libc::c_int, flags: libc::c_int) -> std::io::Result<fs::Fi
 }
 
 /// macOS has no `TIOCGPTPEER`: ask the master for the slave's name and open it.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn open_slave(master: libc::c_int, flags: libc::c_int) -> std::io::Result<fs::File> {
     use std::{
         ffi::CStr,
