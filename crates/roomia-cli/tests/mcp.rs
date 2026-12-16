@@ -10751,14 +10751,15 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     );
     assert!(first.ends_with("write=blocked\n"), "{first}");
 
-    // Writing: --permission-mode smart and the call_defaults model, in the workspace.
+    // Writing under the enforced sandbox: --permission-mode dangerous and the call_defaults
+    // model, in the workspace.
     write_call_defaults(root.path(), json!({"devin": {"model": "swe-2-flash"}}))?;
     let write = call(&["devin", "Write the file"])?;
     assert!(write.status.success(), "{}", stderr(&write));
     assert_eq!(fs::read_to_string(project.join("pwned.txt"))?, "written\n");
     let second = &devin_calls(root.path())?[1];
     assert!(
-        second.contains("--permission-mode\nsmart\n--process-model"),
+        second.contains("--permission-mode\ndangerous\n--process-model\nin-process\n"),
         "{second}"
     );
     assert!(second.contains("--model\nswe-2-flash\n"), "{second}");
