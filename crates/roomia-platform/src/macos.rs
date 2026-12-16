@@ -39,12 +39,48 @@ pub(crate) fn alive(pid: u32) -> bool {
     if let Some(info) = bsd_info(pid) {
         return info.pbi_status != libc::SZOMB;
     }
+    if let Some(info) = short_bsd_info(pid) {
+        return info.pbsi_status != libc::SZOMB;
+    }
     let Ok(raw) = i32::try_from(pid) else {
         return false;
     };
     // SAFETY: signal 0 only checks that the process exists.
-    let result = unsafe { libc::kill(raw, 0) };
-    result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    if unsafe { libc::kill(raw, 0) } != 0
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return false;
+    }
+    // libproc may refuse to describe a zombie that kill still finds; ps shows its state.
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_or(true, |out| {
+            out.status.success()
+                && !String::from_utf8_lossy(&out.stdout)
+                    .trim_start()
+                    .starts_with('Z')
+        })
+}
+
+/// The short BSD record, which libproc also gives for some processes the full one omits.
+fn short_bsd_info(pid: u32) -> Option<libc::proc_bsdshortinfo> {
+    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    let mut info = MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdshortinfo>() as i32;
+    // SAFETY: the buffer is a live proc_bsdshortinfo of `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    // SAFETY: proc_pidinfo filled the whole struct when it reports its full size.
+    (written == size).then(|| unsafe { info.assume_init() })
 }
 
 /// The raw `KERN_PROCARGS2` block: argc, the executable path, then arguments and environment.
