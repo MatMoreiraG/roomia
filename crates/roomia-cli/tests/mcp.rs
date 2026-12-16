@@ -2819,10 +2819,11 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let id = jobs[0]["id"].as_str().unwrap();
     assert_eq!(jobs[0]["agent"], "agy");
     assert_eq!(jobs[0]["status"], "handoff");
-    let files = room.path().join("deliverables/handoff");
+    let files = room.path().join("deliverables").join("handoff");
     let task = files.join(format!("{id}.md"));
     let result = files.join(format!("{id}.result.md"));
-    assert!(paste.contains(task.to_str().unwrap()));
+    // The instruction names the task file as a JSON string.
+    assert!(paste.contains(serde_json::to_string(&task)?.trim_matches('"')));
     let written = fs::read_to_string(task)?;
     assert!(written.contains("Review this plan.\nUse three bullets."));
     assert!(written.contains(result.to_str().unwrap()));
@@ -9866,7 +9867,7 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
         assert_eq!(result["changes"], "M src/lib.rs");
         assert_eq!(
             result["partial_reply"],
-            json!(room.path().join(format!("jobs/{failed}.md")))
+            json!(room.path().join("jobs").join(format!("{failed}.md")))
         );
         assert_eq!(
             result["inbox"],

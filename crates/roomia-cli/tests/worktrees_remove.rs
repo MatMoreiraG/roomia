@@ -15,7 +15,10 @@ use roomia_core::{TestStateHome, room::Room, workspace};
 fn git(dir: &Path, args: &[&str]) -> Result<()> {
     let status = Command::new("git")
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            roomia_core::platform::os::dirs::null_device(),
+        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["-c", "user.name=Test", "-c", "user.email=test@localhost"])
         .args(args)

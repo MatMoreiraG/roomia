@@ -427,6 +427,9 @@ fn room_refuses_to_start_and_lists_every_problem() -> Result<()> {
 
     // The agent disappears from the machine and room.toml gets a typo.
     fs::remove_file(fixture.home().join("bin/codex"))?;
+    // On Windows the fake agent runs through its launcher, `codex.exe`.
+    #[cfg(windows)]
+    fs::remove_file(fixture.home().join("bin/codex.exe"))?;
     let path = fixture.room().join("room.toml");
     let config = fs::read_to_string(&path)?;
     fs::write(&path, format!("{config}\n[calls]\ntimeot = \"5m\"\n"))?;

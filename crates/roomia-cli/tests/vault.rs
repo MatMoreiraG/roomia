@@ -64,7 +64,10 @@ impl Project {
     fn git(&self, args: &[&str]) -> Result<String> {
         let out = Command::new("git")
             .current_dir(self.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                roomia_core::platform::os::dirs::null_device(),
+            )
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
                 "-c",
@@ -91,17 +94,35 @@ impl Project {
         let path = self.path();
         let home = self.dir.path().join("home");
         fs::create_dir_all(&home)?;
-        Ok(Command::new(env!("CARGO_BIN_EXE_roomia"))
-            .current_dir(path.join(cwd))
-            .env_clear()
+        // The home folder first, then where git lives: /usr/bin and /bin, or on Windows the
+        // folder of Git for Windows.
+        let system: Vec<PathBuf> = if cfg!(unix) {
+            vec!["/usr/bin".into(), "/bin".into()]
+        } else {
+            let git = roomia_core::test_git_program();
+            git.parent().map(Path::to_path_buf).into_iter().collect()
+        };
+        let search = std::env::join_paths(std::iter::once(home.clone()).chain(system))?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
+        command.current_dir(path.join(cwd)).env_clear();
+        // Windows programs need the system folder, and a temporary folder of their own.
+        #[cfg(windows)]
+        command
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+            .env("TEMP", self.dir.path())
+            .env("TMP", self.dir.path());
+        Ok(command
             .envs(
                 std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)),
             )
             .env("HOME", &home)
-            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .env("PATH", search)
             .env("TMPDIR", self.dir.path())
             .env("TZ", "UTC")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                roomia_core::platform::os::dirs::null_device(),
+            )
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("TEST_ROOMIA", env!("CARGO_BIN_EXE_roomia"))
             .env("XDG_STATE_HOME", home.join("state"))
