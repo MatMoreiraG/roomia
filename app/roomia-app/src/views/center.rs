@@ -90,8 +90,12 @@ fn chairs_meta(
     chairs_busy: usize,
     testing: usize,
     review: usize,
+    gate: usize,
 ) -> String {
-    let meta = format!("{name} · {chairs_total} chairs · {chairs_busy} working");
+    let mut meta = format!("{name} · {chairs_total} chairs · {chairs_busy} working");
+    if gate > 0 {
+        meta.push_str(&format!(", {gate} in gate"));
+    }
     let mut phases = Vec::new();
     if review > 0 {
         phases.push(format!("{review} waiting for leader review"));
@@ -2301,6 +2305,7 @@ impl RoomiaApp {
                     details.chairs_busy,
                     testing,
                     review,
+                    details.gate_jobs().count(),
                 );
                 if details.unread > 0 {
                     meta.push_str(&format!(" · {} unread", details.unread));
@@ -2315,7 +2320,22 @@ impl RoomiaApp {
                     .busy_elsewhere
                     .iter()
                     .filter(|chair| chair.room != details.room);
-                let tile_count = details.chairs.len() + foreign.clone().count();
+                let gate_rows: Vec<String> = details
+                    .gate_jobs()
+                    .map(|job| {
+                        format!(
+                            "gate: {} testing {}m",
+                            job.id,
+                            job.elapsed_seconds.max(0) / 60
+                        )
+                    })
+                    .chain(
+                        details
+                            .blocked_merges()
+                            .map(|entry| format!("blocked: {}", entry.id)),
+                    )
+                    .collect();
+                let tile_count = details.chairs.len() + foreign.clone().count() + gate_rows.len();
                 let body = if tile_count == 0 {
                     self.chairs_note("This room has no chairs configured.")
                 } else {
@@ -2353,6 +2373,11 @@ impl RoomiaApp {
                                 }))
                                 .children(
                                     foreign.map(|chair| tile().child(self.foreign_chair(chair))),
+                                )
+                                .children(
+                                    gate_rows
+                                        .into_iter()
+                                        .map(|text| tile().child(self.gate_row(text))),
                                 ),
                         )
                         .into_any_element()
@@ -2378,6 +2403,26 @@ impl RoomiaApp {
         // `body_height` is the most it grows before the body scrolls.
         .flex_none()
         .max_h(px(s.card_height_with_body(body_height)))
+    }
+
+    /// A chair-less row: a job in the check gate, or a merge blocked until a retry.
+    fn gate_row(&self, text: String) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        div()
+            .h(px(s.free_chair_height()))
+            .px(px(s.pad_small))
+            .rounded(px(theme.radii.chair))
+            .border_1()
+            .border_color(hsla(theme.colors.line))
+            .bg(hsla(theme.colors.raised))
+            .line_height(px(s.chair_line_height()))
+            .text_size(px(s.text_label))
+            .text_color(hsla(theme.colors.muted))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(text)
     }
 
     fn foreign_chair(&self, chair: &BusyChair) -> impl IntoElement {
@@ -2876,19 +2921,19 @@ mod pane_tests {
     fn chairs_title_names_how_many_chairs_are_testing() {
         // Without a gate job the text is what it always was.
         assert_eq!(
-            chairs_meta("sala", 4, 0, 0, 0),
+            chairs_meta("sala", 4, 0, 0, 0, 0),
             "sala · 4 chairs · 0 working"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 0, 0),
+            chairs_meta("sala", 4, 2, 0, 0, 0),
             "sala · 4 chairs · 2 working"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 1, 0),
+            chairs_meta("sala", 4, 2, 1, 0, 0),
             "sala · 4 chairs · 2 working (1 testing)"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 1, 1),
+            chairs_meta("sala", 4, 2, 1, 1, 0),
             "sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)"
         );
     }
