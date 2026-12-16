@@ -510,7 +510,12 @@ printf 'roomia: role %s does not allow git %s\n' "${ROOMIA_ROLE-unknown}" "$acti
 exit 1
 "#;
 
-pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) -> Result<PathBuf> {
+pub(crate) fn git_hooks(
+    room: &Room,
+    cmd: &mut Command,
+    role: &super::Resolved,
+    harden_git: bool,
+) -> Result<PathBuf> {
     let directory = state::directory(&format!("hooks/{}", state::digest(HOOK.as_bytes())))?;
     state::external(&directory, room)?;
     let lock = roomia_platform::fs::open_dir_lock(&directory)?;
@@ -525,7 +530,7 @@ pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) 
             roomia_platform::fs::set_mode(&path, 0o755)?;
         }
     }
-    let (hook_index, count) = if role.capabilities.unrestricted_shell() {
+    let (hook_index, count) = if !harden_git && role.capabilities.unrestricted_shell() {
         let inherited = std::env::var("GIT_CONFIG_COUNT")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())

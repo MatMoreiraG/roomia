@@ -316,7 +316,7 @@ impl std::fmt::Debug for SecretEnv {
 pub struct Config {
     pub home: PathBuf,
     pub role: Option<String>,
-    /// Forbid workspace and room writes for this call while keeping the role's shell policy.
+    /// Forbid workspace and room writes for this call.
     pub read_only: bool,
     pub model: Option<String>,
     pub args: Vec<String>,
@@ -2322,7 +2322,26 @@ pub(crate) fn role_command_with(
     if !role.trusted {
         mode = SandboxHome::HideSecrets;
     }
-    let hooks = roles::git_hooks(room, &mut cmd, role)?;
+    let review = agent == "codex" && crate::adapters::Codex::private_review(role);
+    let hooks = roles::git_hooks(room, &mut cmd, role, review)?;
+    #[cfg(target_os = "linux")]
+    if review {
+        // Never consult the optional sandbox mode or the writable provider directories.
+        return platform::linux::codex_review(
+            cmd,
+            room.path(),
+            &workspace,
+            role,
+            &hooks,
+            HomeMounts {
+                home: &config.home,
+                mode,
+                hide: &hide,
+            },
+            &crate::adapters::Codex::account(config),
+        )
+        .context("Codex read-only sandbox unavailable");
+    }
     platform::sandbox(
         cmd,
         room.path(),

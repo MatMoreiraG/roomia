@@ -3749,6 +3749,12 @@ name=${name##*\\}
 # Git for Windows' sh keeps $PWD in POSIX form; roomia sees the Windows path.
 if cwd=$(pwd -W 2>/dev/null); then cwd=$(printf '%s' "$cwd" | /usr/bin/tr / '\\'); else cwd=$PWD; fi
 printf '%s' "$cwd" > "$CODEX_HOME/cwd"
+if [ "$3" = read-only ]; then
+    test "$cwd/.roomia" = "$ROOMIA_JOB_ROOM"
+    test "$GIT_OPTIONAL_LOCKS" = 0
+    test "$GIT_CONFIG_GLOBAL" = /dev/null
+    case "$*" in *features.shell_tool=true*) ;; *) exit 8 ;; esac
+fi
 if [ -f .git ]; then
     test ! -e .roomia
     git branch --show-current > "$CODEX_HOME/branch"
@@ -4843,12 +4849,11 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
             "--worktree",
         ])?;
         assert_eq!(reader["text"], "done");
-        for name in ["chair-a", "chair-reader"] {
-            assert_eq!(
-                fs::read_to_string(fixture.root.path().join(name).join("cwd"))?,
-                project.to_str().unwrap()
-            );
-        }
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("chair-a/cwd"))?,
+            project.to_str().unwrap()
+        );
+        assert!(!fixture.root.path().join("chair-reader/cwd").try_exists()?);
         assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     }
     Ok(())
@@ -4897,8 +4902,7 @@ fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Resul
     assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     assert!(!fixture.room.path().join(".worktree-notice").exists());
     for name in ["chair-a", "chair-b"] {
-        let cwd = fs::read_to_string(fixture.root.path().join(name).join("cwd"))?;
-        assert_eq!(Path::new(&cwd), project);
+        assert!(!fixture.root.path().join(name).join("cwd").try_exists()?);
     }
     assert_eq!(fs::read_to_string(project.join("shared"))?, "original\n");
     assert!(!project.join("report.md").exists());
@@ -4950,10 +4954,7 @@ fn a_non_git_writer_waits_for_the_shared_checkout_while_a_reader_runs() -> Resul
         read["warning"].is_null() && read["merge"].is_null(),
         "{read}"
     );
-    assert_eq!(
-        fs::read_to_string(fixture.root.path().join("chair-reader/cwd"))?,
-        project.to_str().unwrap()
-    );
+    assert!(!fixture.root.path().join("chair-reader/cwd").try_exists()?);
     assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     fixture.release("chair-a")?;
     for job in [&first, &second] {
