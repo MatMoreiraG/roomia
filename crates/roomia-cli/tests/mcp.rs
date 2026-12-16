@@ -3741,15 +3741,19 @@ impl WorktreeFixture {
 set -eu
 name=${CODEX_HOME##*/}
 name=${name##*\\}
-printf '%s' "$PWD" > "$CODEX_HOME/cwd"
+# Git for Windows' sh keeps $PWD in POSIX form; roomia sees the Windows path.
+if cwd=$(pwd -W 2>/dev/null); then cwd=$(printf '%s' "$cwd" | /usr/bin/tr / '\\'); else cwd=$PWD; fi
+printf '%s' "$cwd" > "$CODEX_HOME/cwd"
 if [ -f .git ]; then
     test ! -e .roomia
     git branch --show-current > "$CODEX_HOME/branch"
 fi
 hold() {
-    for attempt in $(/usr/bin/seq 1 1200); do
+    attempt=0
+    while [ "$attempt" -lt 1200 ]; do
         [ -e "$CODEX_HOME/release" ] && return
         /bin/sleep 0.05
+        attempt=$((attempt + 1))
     done
     return 1
 }
@@ -3925,7 +3929,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         let testing = self.root.path().join("testing");
         let release = self.root.path().join("release-tests");
         self.set_tests(&format!(
-            ": > '{}'; for attempt in $(/usr/bin/seq 1 1200); do [ -e '{}' ] && exit 0; /bin/sleep 0.05; done; exit 1",
+            ": > '{}'; attempt=0; while [ \"$attempt\" -lt 1200 ]; do [ -e '{}' ] && exit 0; /bin/sleep 0.05; attempt=$((attempt + 1)); done; exit 1",
             testing.display(),
             release.display()
         ))?;
@@ -4026,7 +4030,7 @@ fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_r
     // Fails while `fixed` is missing, printing a long output of which only a digest may travel.
     fixture.set_tests(&format!(
         "echo ran >> '{}'; if [ -f fixed ]; then exit 0; fi; \
-         for n in $(/usr/bin/seq 1 300); do echo \"noise line $n\"; done; \
+         n=1; while [ \"$n\" -le 300 ]; do echo \"noise line $n\"; n=$((n + 1)); done; \
          echo 'error: fixed is missing'; echo ' --> src/lib.rs:1:1'; exit 1",
         runs.display()
     ))?;
@@ -5875,8 +5879,8 @@ fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()>
     let path = fixture.cwd("chair-a")?;
     assert!(
         error.contains(&format!(
-            "protected path changed: {}/protected",
-            path.display()
+            "protected path changed: {}",
+            path.join("protected").display()
         )),
         "{error}"
     );
@@ -10095,9 +10099,11 @@ case "$*" in
     *) exit 3 ;;
 esac
 : > "$CODEX_HOME/holding"
-for attempt in $(/usr/bin/seq 1 1200); do
+attempt=0
+while [ "$attempt" -lt 1200 ]; do
     [ -e "$CODEX_HOME/release" ] && break
     /bin/sleep 0.05
+    attempt=$((attempt + 1))
 done
 printf '%s\n' '{"type":"thread.started","thread_id":"plan-thread"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'

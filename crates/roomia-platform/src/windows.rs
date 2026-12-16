@@ -576,6 +576,21 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
     if let Some(sh) = crate::find_in_paths("sh.exe", &paths) {
         return Ok(Command::new(sh));
     }
+    // A `git.exe` that is a shim (Scoop, a wrapper) has no shell beside it: ask Git where it
+    // lives, `<root>\mingw64\libexec\git-core`, and look above that.
+    if let Some(git) = crate::find_in_paths("git.exe", &paths)
+        && let Ok(output) = Command::new(git).arg("--exec-path").output()
+        && output.status.success()
+    {
+        let exec = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        if let Some(sh) = exec
+            .ancestors()
+            .map(|dir| dir.join("usr/bin/sh.exe"))
+            .find(|sh| sh.is_file())
+        {
+            return Ok(Command::new(sh));
+        }
+    }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         "no POSIX shell found (install Git for Windows)",
