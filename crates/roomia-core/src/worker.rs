@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{HashSet, VecDeque},
     ffi::OsStr,
@@ -96,8 +97,8 @@ pub fn add(
     );
     let backlog = room.path().join("backlog");
     fs::create_dir_all(&backlog)?;
-    let lock = File::open(&backlog)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(&backlog)?;
+    lock.lock_file()?;
     let mut contents = format!("agent: {agent}\n");
     if let Some(cmd) = verify {
         contents.push_str(&format!("verify: {cmd}\n"));
@@ -263,9 +264,9 @@ fn worker_lock_held(file: &File) -> Result<bool> {
 
 #[cfg(not(target_os = "linux"))]
 fn worker_lock_held(file: &File) -> Result<bool> {
-    match file.try_lock_shared() {
+    match file.try_lock_file_shared() {
         Ok(()) => {
-            file.unlock()?;
+            file.unlock_file()?;
             Ok(false)
         }
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
@@ -330,8 +331,8 @@ pub fn approve_with(
     if !backlog.try_exists()? && target == "all" {
         return Ok(false);
     }
-    let lock = File::open(&backlog)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(&backlog)?;
+    lock.lock_file()?;
     let guard = UnlockOnDrop(lock);
     let mut entries = Vec::new();
     let mut preview = String::new();
@@ -359,8 +360,8 @@ pub fn approve_with(
         return Ok(false);
     }
 
-    let lock = File::open(&backlog)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(&backlog)?;
+    lock.lock_file()?;
     let _guard = UnlockOnDrop(lock);
     for (_, path, content) in &entries {
         ensure!(
@@ -481,12 +482,12 @@ impl Drop for WorkerLock {
             request.l_type = libc::F_UNLCK as _;
             let _ = fcntl(&self.0, FcntlArg::F_OFD_SETLK(&request));
         }
-        let _ = self.0.unlock();
+        let _ = self.0.unlock_file();
     }
 }
 
 fn lock_worker(file: File) -> Result<WorkerLock> {
-    file.try_lock()
+    file.try_lock_file()
         .context("could not acquire room worker lock")?;
     let lock = WorkerLock(file);
     #[cfg(target_os = "linux")]
@@ -575,8 +576,8 @@ fn run_task(
     let result = format!(
         "\n\n## {now} — {status} ({agent}, {seconds:.2} s)\n\n{reply}\n\n### Verification\n\n{verification}\n"
     );
-    let lock = File::open(backlog)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(backlog)?;
+    lock.lock_file()?;
     match fs::remove_file(backlog.join("waiting").join(name)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
@@ -682,7 +683,7 @@ mod tests {
         let worker = lock_worker(file)?;
         assert!(worker_lock_held(&probe)?);
         assert!(matches!(
-            File::open(&path)?.try_lock(),
+            File::open(&path)?.try_lock_file(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
         drop(worker);

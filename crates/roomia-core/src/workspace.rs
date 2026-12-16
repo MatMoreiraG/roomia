@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -3016,7 +3017,8 @@ fn wait_for_build(checkout: &Path, wait: Duration) -> Build {
         .filter(|path| path.is_file())
         .collect();
     let held = |path: &PathBuf| {
-        File::open(path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+        File::open(path)
+            .is_ok_and(|file| matches!(file.try_lock_file(), Err(TryLockError::WouldBlock)))
     };
     let deadline = std::time::Instant::now() + wait;
     loop {
@@ -3456,8 +3458,8 @@ pub enum Access {
 pub(crate) fn acquire(file: &File, access: Access) -> Result<()> {
     if !jobs::cancellable() {
         match access {
-            Access::Exclusive => file.lock()?,
-            Access::Shared => file.lock_shared()?,
+            Access::Exclusive => file.lock_file()?,
+            Access::Shared => file.lock_file_shared()?,
         }
         return Ok(());
     }
@@ -3473,8 +3475,8 @@ pub(crate) fn acquire(file: &File, access: Access) -> Result<()> {
 
 fn try_acquire(file: &File, access: Access) -> Result<(), TryLockError> {
     match access {
-        Access::Exclusive => file.try_lock(),
-        Access::Shared => file.try_lock_shared(),
+        Access::Exclusive => file.try_lock_file(),
+        Access::Shared => file.try_lock_file_shared(),
     }
 }
 
@@ -3512,9 +3514,9 @@ impl Holder {
                 Err(error) if error.kind() == io::ErrorKind::NotFound && !reap => continue,
                 Err(error) => return Err(error.into()),
             };
-            match file.try_lock_shared() {
+            match file.try_lock_file_shared() {
                 Ok(()) if reap => {
-                    file.unlock()?;
+                    file.unlock_file()?;
                     fs::remove_file(&path)?;
                 }
                 Ok(()) => {}
@@ -3549,7 +3551,7 @@ struct WorkspaceLock {
 impl Drop for WorkspaceLock {
     fn drop(&mut self) {
         if let Some(holder) = self.holder.take()
-            && holder.gate.lock().is_ok()
+            && holder.gate.lock_file().is_ok()
         {
             let _gate = UnlockOnDrop(holder.gate);
             drop(self.lock.take());
@@ -3642,7 +3644,7 @@ impl Workspace {
                     let path = directory.join(format!("{key}-{id}"));
                     Holder::active_in(&directory, true)?;
                     let lease = open_lock(&path)?;
-                    lease.lock()?;
+                    lease.lock_file()?;
                     let mut lease = UnlockOnDrop(lease);
                     lease.0.set_len(0)?;
                     lease.0.write_all(label.as_bytes())?;
@@ -3733,7 +3735,7 @@ impl Workspace {
         if cancellable {
             acquire(&file, Access::Exclusive)?;
         } else {
-            file.lock()?;
+            file.lock_file()?;
         }
         let _guard = UnlockOnDrop(file);
         let path = self.state.with_extension("json");
@@ -5966,7 +5968,7 @@ mod tests {
         fs::create_dir_all(job.path.join("target/debug"))?;
         fs::write(job.path.join("target/debug/half"), "half written\n")?;
         let lock = File::create(job.path.join("target/debug/.cargo-lock"))?;
-        lock.lock()?;
+        lock.lock_file()?;
 
         let started = std::time::Instant::now();
         let work = job.save_stop_with(&room, "building", Duration::from_millis(300))?;
@@ -5984,7 +5986,7 @@ mod tests {
         let other = Worktree::create(&room, "built")?;
         fs::create_dir_all(other.path.join("target/debug"))?;
         let lock = File::create(other.path.join("target/debug/.cargo-lock"))?;
-        lock.lock()?;
+        lock.lock_file()?;
         let release = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
             drop(lock);

@@ -9,6 +9,7 @@
 //!
 //! [`listen`] backs `roomia mail await` and MCP `awaitmail`.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
@@ -150,7 +151,7 @@ pub fn listen(room: &Path, timeout: Duration) -> Result<Listen> {
         .truncate(false)
         .write(true)
         .open(mailbox.dir().join(LOCK))?;
-    let _lock = match lock.try_lock() {
+    let _lock = match lock.try_lock_file() {
         Ok(()) => UnlockOnDrop(lock),
         Err(TryLockError::WouldBlock) => {
             return Ok(mailbox.pending_number()?.map_or(Listen::Busy, Listen::Mail));
@@ -167,7 +168,7 @@ pub fn listening(room: &Path) -> bool {
     let Ok(file) = File::open(dir(room).join(LOCK)) else {
         return false;
     };
-    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+    matches!(file.try_lock_file(), Err(TryLockError::WouldBlock))
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@
 //!
 //! The counter can also be watched without taking the folder lock.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -338,7 +339,7 @@ impl Mailbox {
 
     fn lock(&self) -> Result<UnlockOnDrop> {
         let lock = roomia_platform::fs::open_dir_lock(&self.dir)?;
-        lock.lock()?;
+        lock.lock_file()?;
         Ok(UnlockOnDrop(lock))
     }
 

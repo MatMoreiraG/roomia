@@ -93,6 +93,14 @@ pub(crate) fn command_line(_pid: u32) -> Option<Vec<OsString>> {
     None
 }
 
+pub(crate) fn environment(_pid: u32) -> io::Result<Vec<OsString>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(crate) fn terminal(_pid: u32) -> io::Result<crate::process::Terminal> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub(crate) fn list() -> Vec<ProcInfo> {
     // SAFETY: plain call; INVALID_HANDLE_VALUE means failure.
     let snapshot = unsafe { win32::CreateToolhelp32Snapshot(win32::TH32CS_SNAPPROCESS, 0) };
@@ -575,4 +583,68 @@ pub(crate) fn copy_text(text: &str) -> bool {
 
 pub(crate) fn open(_target: &OsStr) -> io::Result<()> {
     unsupported("opening a target (needs ShellExecuteW)")
+}
+
+// ---- advisory locks ----
+
+/// The byte that stands for the whole file. Windows locks are mandatory for the bytes they
+/// cover, so the lock sits far past any data a file will hold.
+const LOCK_OFFSET: u64 = 1 << 62;
+
+fn lock_overlapped() -> windows_sys::Win32::System::IO::OVERLAPPED {
+    // SAFETY: an all-zero OVERLAPPED is valid; the offset is set below.
+    let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = LOCK_OFFSET as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (LOCK_OFFSET >> 32) as u32;
+    overlapped
+}
+
+pub(crate) fn lock_byte(
+    file: &File,
+    exclusive: bool,
+    wait: bool,
+) -> Result<(), std::fs::TryLockError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_IO_PENDING, ERROR_LOCK_VIOLATION},
+        Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx},
+    };
+    let mut flags = 0;
+    if exclusive {
+        flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    }
+    if !wait {
+        flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    }
+    let mut overlapped = lock_overlapped();
+    // SAFETY: the handle is open for the life of `file`, which is synchronous, so the call
+    // completes before `overlapped` goes out of scope.
+    let ok = unsafe { LockFileEx(file.as_raw_handle() as _, flags, 0, 1, 0, &mut overlapped) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code == ERROR_LOCK_VIOLATION as i32 || code == ERROR_IO_PENDING as i32 => {
+            Err(std::fs::TryLockError::WouldBlock)
+        }
+        _ => Err(std::fs::TryLockError::Error(error)),
+    }
+}
+
+pub(crate) fn unlock_byte(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::ERROR_NOT_LOCKED, Storage::FileSystem::UnlockFileEx};
+    let mut overlapped = lock_overlapped();
+    // SAFETY: as in `lock_byte`.
+    if unsafe { UnlockFileEx(file.as_raw_handle() as _, 0, 1, 0, &mut overlapped) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // Unlocking an unlocked file is not an error on Unix either.
+    if error.raw_os_error() == Some(ERROR_NOT_LOCKED as i32) {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }

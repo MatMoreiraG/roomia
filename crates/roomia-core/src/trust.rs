@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions},
@@ -33,7 +34,7 @@ pub(crate) fn rename_marker(base: &Path, workspace: &Path) -> PathBuf {
 
 fn lock_updates(base: &Path) -> Result<state::UnlockOnDrop> {
     let lock = open_update_lock(base)?;
-    lock.lock()?;
+    lock.lock_file()?;
     Ok(state::UnlockOnDrop(lock))
 }
 
@@ -50,7 +51,7 @@ pub(crate) fn try_lock_updates(base: &Path) -> Result<state::UnlockOnDrop> {
     use anyhow::Context;
 
     let lock = open_update_lock(base)?;
-    lock.try_lock()
+    lock.try_lock_file()
         .context("workspace trust updates are busy")?;
     Ok(state::UnlockOnDrop(lock))
 }

@@ -1,6 +1,7 @@
 //! A room-local marker and an external binding. Enrollment leaves the activity registry and
 //! every path-keyed store in place, so older writers can keep using them until relocation lands.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
@@ -259,7 +260,7 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
     // Lock order: room directory, then identity registry. Re-read after locking to pick up an
     // enrollment made by another process. Ordinary activity updates do not take these locks.
     let room_lock = roomia_platform::fs::open_dir_lock(&room)?;
-    room_lock.lock()?;
+    room_lock.lock_file()?;
     let room_lock = UnlockOnDrop(room_lock);
     ensure!(
         directory == locked_directory(&room, &room_lock)?,
@@ -268,7 +269,7 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
     let marker = read_marker(&room)?;
     fs::create_dir_all(dir)?;
     let registry_lock = roomia_platform::fs::open_dir_lock(dir)?;
-    registry_lock.lock()?;
+    registry_lock.lock_file()?;
     let registry_lock = UnlockOnDrop(registry_lock);
     if let Some(id) = &marker
         && let Some(binding) = Binding::read(dir, id)?
@@ -517,7 +518,7 @@ fn keep_out_of_git(room: &Path) -> Result<()> {
         .append(true)
         .create(true)
         .open(exclude)?;
-    file.lock()?;
+    file.lock_file()?;
     let mut file = UnlockOnDrop(file);
     let mut existing = Vec::new();
     file.0.read_to_end(&mut existing)?;
@@ -577,7 +578,7 @@ fn add_exclude_lines(exclude: &Path, rules: &[&str]) -> Result<()> {
         .append(true)
         .create(true)
         .open(exclude)?;
-    file.lock()?;
+    file.lock_file()?;
     let mut file = UnlockOnDrop(file);
     let mut existing = Vec::new();
     file.0.read_to_end(&mut existing)?;

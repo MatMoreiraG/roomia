@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -514,7 +515,7 @@ pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) 
     let directory = state::directory(&format!("hooks/{}", state::digest(HOOK.as_bytes())))?;
     state::external(&directory, room)?;
     let lock = roomia_platform::fs::open_dir_lock(&directory)?;
-    lock.lock()?;
+    lock.lock_file()?;
     let _guard = state::UnlockOnDrop(lock);
     for hook in ["pre-commit", "pre-push", "pre-rebase"] {
         let path = directory.join(hook);

@@ -1,5 +1,6 @@
 //! The broker's HTTPS client and per-plugin network quota.
 
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Write},
@@ -731,7 +732,7 @@ impl Quota {
             .open(dir.join(format!("{id}.lock")))
             .map_err(quota_error)?;
         loop {
-            match lock.try_lock() {
+            match lock.try_lock_file() {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {
                     thread::sleep(remaining(deadline)?.min(Duration::from_millis(10)))
@@ -925,7 +926,12 @@ mod tests {
             let worker = thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((socket, _)) => serve(socket, Arc::clone(&tls), port),
+                        Ok((socket, _)) => {
+                            // macOS and Windows hand out accepted sockets non-blocking like
+                            // the listener; Linux does not.
+                            socket.set_nonblocking(false).unwrap();
+                            serve(socket, Arc::clone(&tls), port)
+                        }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(1))
                         }

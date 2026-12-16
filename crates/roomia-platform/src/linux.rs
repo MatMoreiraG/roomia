@@ -116,6 +116,39 @@ pub(crate) fn command_line(pid: u32) -> Option<Vec<OsString>> {
     )
 }
 
+/// The environment of `pid`; `PermissionDenied` for another user's process.
+pub(crate) fn environment(pid: u32) -> io::Result<Vec<OsString>> {
+    let env = fs::read(format!("/proc/{pid}/environ"))?;
+    Ok(env
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| OsString::from_vec(entry.to_vec()))
+        .collect())
+}
+
+/// The parent, process group, session, controlling terminal and its foreground group.
+pub(crate) fn terminal(pid: u32) -> io::Result<crate::process::Terminal> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid process status");
+    let (_, fields) = stat.rsplit_once(')').ok_or_else(invalid)?;
+    let mut fields = fields.split_whitespace().skip(1);
+    let mut next = || -> io::Result<i64> {
+        fields
+            .next()
+            .and_then(|field| field.parse().ok())
+            .ok_or_else(invalid)
+    };
+    let parent = u32::try_from(next()?).map_err(|_| invalid())?;
+    let mut field = || -> io::Result<i32> { i32::try_from(next()?).map_err(|_| invalid()) };
+    Ok(crate::process::Terminal {
+        parent,
+        group: field()?,
+        session: field()?,
+        tty: field()?,
+        foreground: field()?,
+    })
+}
+
 fn all_pids() -> impl Iterator<Item = u32> {
     fs::read_dir("/proc")
         .into_iter()
@@ -771,15 +804,16 @@ mod tests {
 
     #[test]
     fn names_the_process_holding_a_flock_or_an_ofd_lock() -> io::Result<()> {
+        use crate::fs::FileLock as _;
         let dir = std::env::temp_dir().join(format!("roomia-holders-{}", std::process::id()));
         fs::create_dir_all(&dir)?;
         let path = dir.join("held.lock");
         let holder = File::create(&path)?;
         let probe = File::open(&path)?;
         assert!(lock_holders(&probe)?.is_empty());
-        holder.lock()?;
+        holder.lock_file()?;
         assert_eq!(lock_holders(&probe)?, vec![std::process::id()]);
-        holder.unlock()?;
+        holder.unlock_file()?;
         let ofd = fs::OpenOptions::new().write(true).open(&path)?;
         assert!(ofd_try_lock(&ofd)?);
         assert_eq!(lock_holders(&probe)?, vec![std::process::id()]);

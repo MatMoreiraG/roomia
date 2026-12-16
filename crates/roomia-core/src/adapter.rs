@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -639,7 +640,7 @@ fn read_interrupted(marker: &Path) -> Result<BTreeSet<String>> {
 /// `Room::set_session` uses) instead of writing back what the call read when it started.
 fn mark_interrupted(room: &Room, marker: &Path, id: &str, interrupted: bool) -> Result<()> {
     let lock = roomia_platform::fs::open_dir_lock(room.path())?;
-    lock.lock()?;
+    lock.lock_file()?;
     let mut sessions = read_interrupted(marker)?;
     let changed = if interrupted {
         sessions.insert(id.to_owned())

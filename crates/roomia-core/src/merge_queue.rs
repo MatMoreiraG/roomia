@@ -15,6 +15,7 @@
 //!   Its state is rewritten atomically before each step, so a later process can tell how far a
 //!   dead holder got.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions, TryLockError},
@@ -2037,7 +2038,7 @@ impl Queue {
 
     fn lock(&self) -> Result<UnlockOnDrop> {
         let file = open_lock(&self.dir.join("queue.lock"))?;
-        file.lock()?;
+        file.lock_file()?;
         Ok(UnlockOnDrop(file))
     }
 
@@ -2056,7 +2057,7 @@ impl Queue {
 
     fn try_lock_turn(&self) -> Result<Option<UnlockOnDrop>> {
         let file = open_lock(&self.dir.join("turn.lock"))?;
-        match file.try_lock() {
+        match file.try_lock_file() {
             Ok(()) => Ok(Some(UnlockOnDrop(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error.into()),
@@ -2131,7 +2132,7 @@ pub(crate) fn guard_rename(base: &Path, key: &str) -> Result<(UnlockOnDrop, Unlo
         queue.dir.display()
     );
     let gate = open_lock(&queue.dir.join("queue.lock"))?;
-    gate.try_lock()
+    gate.try_lock_file()
         .context("the merge queue is updating its FIFO")?;
     let gate = UnlockOnDrop(gate);
     if let Some(turn) = queue.try_lock_turn()? {

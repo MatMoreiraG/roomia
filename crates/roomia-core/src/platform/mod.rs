@@ -11,12 +11,15 @@ pub use roomia_platform as os;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-#[cfg(target_os = "linux")]
-pub use linux::user_terminal;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod terminal;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use terminal::user_terminal;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn user_terminal() -> Result<std::fs::File> {
-    anyhow::bail!("verifying an interactive terminal requires Linux")
+    anyhow::bail!("verifying an interactive terminal requires Linux or macOS")
 }
 
 pub(crate) const SECRET_PATHS: &[&str] = &[

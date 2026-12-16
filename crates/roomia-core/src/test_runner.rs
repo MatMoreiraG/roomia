@@ -3,6 +3,7 @@
 //! Selection and execution take paths and commands. [`detect_config`] turns detected commands
 //! into room configuration.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs, io,
@@ -681,7 +682,7 @@ pub fn detect_config(room: &Room, write: bool) -> Result<String> {
     }
     if write && !detected.is_empty() {
         let lock = roomia_platform::fs::open_dir_lock(room.path())?;
-        lock.lock()?;
+        lock.lock_file()?;
         let path = room.path().join("room.toml");
         let original = match fs::read_to_string(&path) {
             Ok(text) => text,

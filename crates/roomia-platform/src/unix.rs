@@ -28,7 +28,12 @@ pub(crate) fn birth(pid: u32) -> Option<u64> {
     crate::linux::birth(pid)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn birth(pid: u32) -> Option<u64> {
+    crate::macos::birth(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn birth(_pid: u32) -> Option<u64> {
     None
 }
@@ -60,9 +65,44 @@ pub(crate) fn command_line(pid: u32) -> Option<Vec<OsString>> {
     crate::linux::command_line(pid)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn command_line(pid: u32) -> Option<Vec<OsString>> {
+    crate::macos::command_line(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn command_line(_pid: u32) -> Option<Vec<OsString>> {
     None
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn environment(pid: u32) -> io::Result<Vec<OsString>> {
+    crate::linux::environment(pid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn environment(pid: u32) -> io::Result<Vec<OsString>> {
+    crate::macos::environment(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn environment(_pid: u32) -> io::Result<Vec<OsString>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn terminal(pid: u32) -> io::Result<crate::process::Terminal> {
+    crate::linux::terminal(pid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn terminal(pid: u32) -> io::Result<crate::process::Terminal> {
+    crate::macos::terminal(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn terminal(_pid: u32) -> io::Result<crate::process::Terminal> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(target_os = "linux")]
@@ -70,7 +110,12 @@ pub(crate) fn list() -> Vec<ProcInfo> {
     crate::linux::list()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn list() -> Vec<ProcInfo> {
+    crate::macos::list()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn list() -> Vec<ProcInfo> {
     Vec::new()
 }
@@ -972,25 +1017,27 @@ mod tests {
 
     #[test]
     fn lock_dir_excludes_other_holders_until_dropped() {
+        use crate::fs::FileLock as _;
         let temp = tempfile::tempdir().unwrap();
         let held = pfs::lock_dir(temp.path()).unwrap();
         let contender = File::open(temp.path()).unwrap();
         assert!(matches!(
-            contender.try_lock(),
+            contender.try_lock_file(),
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        contender.try_lock().unwrap();
+        contender.try_lock_file().unwrap();
     }
 
     #[test]
     fn lock_dir_releases_with_an_inherited_descriptor() {
+        use crate::fs::FileLock as _;
         let temp = tempfile::tempdir().unwrap();
         let held = pfs::lock_dir(temp.path()).unwrap();
         let inherited = held.0.try_clone().unwrap();
         let contender = File::open(temp.path()).unwrap();
         drop(held);
-        contender.try_lock().unwrap();
+        contender.try_lock_file().unwrap();
         drop(inherited);
     }
 
@@ -1047,6 +1094,7 @@ mod tests {
 
     #[test]
     fn hold_file_takes_the_std_and_the_ofd_lock() {
+        use crate::fs::FileLock as _;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("worker");
         let file = OpenOptions::new()
@@ -1058,7 +1106,7 @@ mod tests {
         assert!(lock::is_held(&path));
         let second = File::open(&path).unwrap();
         assert!(matches!(
-            second.try_lock(),
+            second.try_lock_file(),
             Err(fs::TryLockError::WouldBlock)
         ));
         let again = OpenOptions::new().append(true).open(&path).unwrap();
@@ -1072,12 +1120,13 @@ mod tests {
 
     #[test]
     fn is_held_sees_a_legacy_flock_on_an_empty_file() {
+        use crate::fs::FileLock as _;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("legacy");
         let file = File::create(&path).unwrap();
-        file.lock().unwrap();
+        file.lock_file().unwrap();
         assert!(lock::is_held(&path));
-        file.unlock().unwrap();
+        file.unlock_file().unwrap();
         assert!(!lock::is_held(&path));
     }
 

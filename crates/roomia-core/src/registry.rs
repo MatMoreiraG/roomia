@@ -4,6 +4,7 @@
 //! room path, the time of its last job event and the processes of its running and queued jobs.
 //! Job saves write it, and only when it changes. The status line reads it on every refresh.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
     fs,
@@ -331,7 +332,7 @@ fn lock_updates(dir: &Path) -> Result<fs::File> {
         .create(true)
         .truncate(false)
         .open(update_lock_path(dir))?;
-    file.lock()?;
+    file.lock_file()?;
     Ok(file)
 }
 
@@ -518,7 +519,7 @@ fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Pruned> {
         Err(error) => return Err(error).with_context(|| format!("open {}", dir.display())),
     };
     let _guard = if confirm {
-        folder.lock()?;
+        folder.lock_file()?;
         Some(state::UnlockOnDrop(folder))
     } else {
         None
@@ -708,7 +709,7 @@ pub(crate) fn lock_chairs() -> Result<fs::File> {
         .create(true)
         .append(true)
         .open(dir.join(".chairs.lock"))?;
-    file.lock()?;
+    file.lock_file()?;
     Ok(file)
 }
 

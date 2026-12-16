@@ -1,5 +1,6 @@
 //! Stage, verify and install plugin packages.
 
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
@@ -254,14 +255,14 @@ pub fn install_lock(plugins: &Path) -> Result<File> {
         .read(true)
         .write(true)
         .open(plugins.join(".install.lock"))?;
-    lock.lock()?;
+    lock.lock_file()?;
     Ok(lock)
 }
 
 pub(crate) fn read_lock(plugins: &Path) -> Result<Option<File>> {
     match File::open(plugins.join(".install.lock")) {
         Ok(lock) => {
-            lock.lock_shared()?;
+            lock.lock_file_shared()?;
             Ok(Some(lock))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

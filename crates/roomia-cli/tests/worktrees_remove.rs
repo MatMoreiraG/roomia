@@ -1,6 +1,7 @@
 //! `roomia worktrees remove JOB_ID` against a temp room with a retained job checkout.
 #![cfg(unix)]
 
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     fs,
     io::Write,
@@ -75,7 +76,7 @@ fn remove_deletes_a_retained_checkout_only_after_confirmation() -> Result<()> {
     fs::create_dir_all(record.parent().unwrap())?;
     // A held runner lock is what marks the job's runner as alive.
     let runner = fs::File::create(record.with_extension("run"))?;
-    runner.lock()?;
+    runner.lock_file()?;
     fs::write(
         &record,
         serde_json::to_vec(&serde_json::json!({

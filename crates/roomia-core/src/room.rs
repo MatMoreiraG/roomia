@@ -1,5 +1,6 @@
 //! Rooms on disk: creating and opening a room, its workspace path, and the board, minutes, cost,
 //! session and atomic file helpers the commands share.
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -274,8 +275,8 @@ impl Room {
                     .to_owned())
             })
             .transpose()?;
-        let lock = File::open(path)?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(path)?;
+        lock.lock_file()?;
         for (name, contents) in [
             ("minutes.md", ""),
             ("board.md", ""),
@@ -410,8 +411,8 @@ impl Room {
     }
 
     pub(crate) fn ensure_routing_config(&self) -> Result<PathBuf> {
-        let lock = File::open(&self.path)?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(&self.path)?;
+        lock.lock_file()?;
         let _guard = crate::state::UnlockOnDrop(lock);
         let routing = default_routing();
         for (name, default) in [
@@ -563,7 +564,7 @@ impl Room {
         }
 
         let mut file = File::open(self.path.join("minutes.md"))?;
-        file.lock_shared()?;
+        file.lock_file_shared()?;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
 
@@ -598,7 +599,7 @@ impl Room {
         let line = serde_json::to_string(&entry)?;
         let path = self.path.join("costs.log");
         let mut file = self.open_for_append("costs.log", true)?;
-        file.lock()?;
+        file.lock_file()?;
         let mut record = String::new();
         if file.metadata()?.len() > 0 {
             file.seek(SeekFrom::End(-1))?;
@@ -618,7 +619,7 @@ impl Room {
     pub(crate) fn costs(&self) -> Result<Vec<CostEntry>> {
         let path = self.path.join("costs.log");
         let file = File::open(&path)?;
-        file.lock_shared()?;
+        file.lock_file_shared()?;
         let mut costs = Vec::new();
         for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
             let line = line?;
@@ -663,8 +664,8 @@ impl Room {
 
     /// Saves `id` as the session for `agent`.
     pub fn set_session(&self, agent: &str, id: &str) -> Result<()> {
-        let lock = File::open(&self.path)?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(&self.path)?;
+        lock.lock_file()?;
         let mut sessions = self.sessions()?;
         sessions.insert(agent.to_owned(), id.to_owned());
         atomic_write(
@@ -682,7 +683,7 @@ impl Room {
     pub(crate) fn append(&self, name: &str, text: &str) -> Result<()> {
         let path = self.path.join(name);
         let mut file = self.open_for_append(name, false)?;
-        file.lock()?;
+        file.lock_file()?;
         writes::append(&path, text.as_bytes(), || {
             Ok(file.write_all(text.as_bytes())?)
         })

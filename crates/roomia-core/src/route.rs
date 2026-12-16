@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
     env, fs, io,
@@ -941,7 +942,7 @@ fn edit_routing(
 ) -> Result<bool> {
     let path = room.ensure_routing_config()?;
     let lock = roomia_platform::fs::open_dir_lock(room.path())?;
-    lock.lock()?;
+    lock.lock_file()?;
     let _lock = crate::state::UnlockOnDrop(lock);
     // The profile writers (leader changes, the Settings window, reset) hold this lock while
     // they edit room.toml and routing.toml; take it too so no update is lost.

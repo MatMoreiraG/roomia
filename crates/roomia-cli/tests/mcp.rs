@@ -1,3 +1,4 @@
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -2445,7 +2446,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert!(status(cancel_id)?["seen_at"].is_null());
     let child_lock = fs::File::open(room.path().join("cancel-child.lock"))?;
     assert!(matches!(
-        child_lock.try_lock(),
+        child_lock.try_lock_file(),
         Err(fs::TryLockError::WouldBlock)
     ));
     // Fresh calls of one agent run side by side; a continuing one waits for the running call.
@@ -2481,7 +2482,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert_eq!(status(cancel_id)?["error"], "cancelled");
     let deadline = Instant::now() + Wait::from_secs(30);
     loop {
-        match child_lock.try_lock() {
+        match child_lock.try_lock_file() {
             Ok(()) => break,
             Err(fs::TryLockError::WouldBlock) => {
                 anyhow::ensure!(

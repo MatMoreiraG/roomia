@@ -5,6 +5,7 @@
 //! [`rollback_history_move`]; after an external move, readers find them through the room
 //! registry and [`repair_history_located`] moves them once no leader runs.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -297,7 +298,7 @@ fn lock_in(history: &Path, account_name: &str) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(history.join(format!("{account_name}.lock")))?;
-    lock.lock()?;
+    lock.lock_file()?;
     Ok(lock)
 }
 

@@ -1,5 +1,6 @@
 //! A private file-backed key-value store with atomic replacement and a per-plugin quota.
 
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
@@ -151,7 +152,7 @@ impl Storage {
             .read(true)
             .write(true)
             .open(self.dir.join(".lock"))?;
-        lock.lock()?;
+        lock.lock_file()?;
         Ok(Some(lock))
     }
 

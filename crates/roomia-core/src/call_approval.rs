@@ -14,6 +14,7 @@
 //! above the agent's highest one (#98). Both use the same files, dialog and wait. A kind written
 //! by a newer roomia reads as [`Kind::Other`], so an older app still shows and answers it.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -292,7 +293,7 @@ fn lock(room: &Path) -> Result<UnlockOnDrop> {
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let file = roomia_platform::fs::open_dir_lock(&dir)
         .with_context(|| format!("opening {}", dir.display()))?;
-    file.lock()?;
+    file.lock_file()?;
     Ok(UnlockOnDrop(file))
 }
 

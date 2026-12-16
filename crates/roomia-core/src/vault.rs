@@ -50,6 +50,7 @@ pub(crate) use session::declared_unfinished;
 pub use session::{LeaderJob, LeaderNote, LeaderSections, NO_SUMMARY};
 pub use write::{NoteActor, NoteChange};
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
@@ -348,7 +349,7 @@ impl Vault {
             self.fence.check(room)?;
         }
         let file = roomia_platform::fs::open_dir_lock(&self.root)?;
-        file.lock().context("could not lock the vault")?;
+        file.lock_file().context("could not lock the vault")?;
         if let Some(room) = room {
             self.fence.check(room)?;
         }
@@ -358,7 +359,8 @@ impl Vault {
     /// A lock that other readers share and that waits for (and is waited for by) a writer.
     fn lock_shared(&self) -> Result<UnlockOnDrop> {
         let file = roomia_platform::fs::open_dir_lock(&self.root)?;
-        file.lock_shared().context("could not lock the vault")?;
+        file.lock_file_shared()
+            .context("could not lock the vault")?;
         Ok(UnlockOnDrop(file))
     }
 

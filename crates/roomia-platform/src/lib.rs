@@ -11,6 +11,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -223,6 +225,29 @@ pub mod process {
     /// Every process the platform lists (empty where it cannot list them).
     pub fn list() -> Vec<ProcInfo> {
         imp::list()
+    }
+
+    /// Where a process sits among sessions and terminals, as `/proc/<pid>/stat` reports it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Terminal {
+        pub parent: u32,
+        pub group: i32,
+        pub session: i32,
+        /// The controlling terminal's device, 0 for none.
+        pub tty: i32,
+        /// The terminal's foreground process group, -1 for none.
+        pub foreground: i32,
+    }
+
+    /// The session and terminal of `pid` (Linux and macOS; `Unsupported` elsewhere).
+    pub fn terminal(pid: u32) -> io::Result<Terminal> {
+        imp::terminal(pid)
+    }
+
+    /// The environment of `pid`, as `NAME=value` entries (Linux and macOS; `Unsupported`
+    /// elsewhere). `PermissionDenied` for another user's process.
+    pub fn environment(pid: u32) -> io::Result<Vec<OsString>> {
+        imp::environment(pid)
     }
 
     /// A child that leads its own process group, so the whole tree can be stopped.
@@ -600,13 +625,79 @@ pub mod fs {
         imp::allocated_bytes(meta)
     }
 
+    /// Advisory whole-file locks with the semantics of `flock`. Use these instead of std's
+    /// `File::lock` family: on Windows std locks every byte of the file, which makes the lock
+    /// mandatory and fails reads and writes through any other handle, while these lock one
+    /// byte far past any data, so other handles can still read and write the file.
+    pub trait FileLock {
+        /// Wait for and take an exclusive lock.
+        fn lock_file(&self) -> io::Result<()>;
+        /// Wait for and take a shared lock.
+        fn lock_file_shared(&self) -> io::Result<()>;
+        /// Take an exclusive lock or return `WouldBlock`.
+        fn try_lock_file(&self) -> Result<(), std::fs::TryLockError>;
+        /// Take a shared lock or return `WouldBlock`.
+        fn try_lock_file_shared(&self) -> Result<(), std::fs::TryLockError>;
+        /// Release the lock this handle holds.
+        fn unlock_file(&self) -> io::Result<()>;
+    }
+
+    #[cfg(unix)]
+    impl FileLock for File {
+        fn lock_file(&self) -> io::Result<()> {
+            #[allow(clippy::disallowed_methods)]
+            self.lock()
+        }
+        fn lock_file_shared(&self) -> io::Result<()> {
+            #[allow(clippy::disallowed_methods)]
+            self.lock_shared()
+        }
+        fn try_lock_file(&self) -> Result<(), std::fs::TryLockError> {
+            #[allow(clippy::disallowed_methods)]
+            self.try_lock()
+        }
+        fn try_lock_file_shared(&self) -> Result<(), std::fs::TryLockError> {
+            #[allow(clippy::disallowed_methods)]
+            self.try_lock_shared()
+        }
+        fn unlock_file(&self) -> io::Result<()> {
+            #[allow(clippy::disallowed_methods)]
+            self.unlock()
+        }
+    }
+
+    #[cfg(windows)]
+    impl FileLock for File {
+        fn lock_file(&self) -> io::Result<()> {
+            imp::lock_byte(self, true, true).map_err(|error| match error {
+                std::fs::TryLockError::Error(error) => error,
+                std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
+            })
+        }
+        fn lock_file_shared(&self) -> io::Result<()> {
+            imp::lock_byte(self, false, true).map_err(|error| match error {
+                std::fs::TryLockError::Error(error) => error,
+                std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
+            })
+        }
+        fn try_lock_file(&self) -> Result<(), std::fs::TryLockError> {
+            imp::lock_byte(self, true, false)
+        }
+        fn try_lock_file_shared(&self) -> Result<(), std::fs::TryLockError> {
+            imp::lock_byte(self, false, false)
+        }
+        fn unlock_file(&self) -> io::Result<()> {
+            imp::unlock_byte(self)
+        }
+    }
+
     /// An exclusive lock on a directory, released when dropped.
     pub struct DirLock(pub(crate) File);
 
     impl Drop for DirLock {
         fn drop(&mut self) {
             // A concurrently forked child may still hold a copy of the descriptor.
-            let _ = self.0.unlock();
+            let _ = self.0.unlock_file();
         }
     }
 
@@ -614,7 +705,7 @@ pub mod fs {
     /// [`open_dir_lock`] opens.
     pub fn lock_dir(dir: &Path) -> io::Result<DirLock> {
         let file = imp::open_lock_target(dir)?;
-        file.lock()?;
+        file.lock_file()?;
         Ok(DirLock(file))
     }
 
@@ -668,6 +759,8 @@ pub mod lock {
         path::Path,
     };
 
+    use crate::fs::FileLock as _;
+
     /// A lock that marks its holder alive until dropped (or the process exits).
     pub struct HeldLock(File);
 
@@ -676,7 +769,7 @@ pub mod lock {
             // A concurrent fork can retain the file description; clear the lock explicitly.
             #[cfg(target_os = "linux")]
             crate::linux::ofd_unlock(&self.0);
-            let _ = self.0.unlock();
+            let _ = self.0.unlock_file();
         }
     }
 
@@ -685,7 +778,7 @@ pub mod lock {
     }
 
     fn try_lock(file: &File) -> io::Result<()> {
-        match file.try_lock() {
+        match file.try_lock_file() {
             Ok(()) => Ok(()),
             Err(TryLockError::WouldBlock) => Err(would_block()),
             Err(TryLockError::Error(error)) => Err(error),
@@ -755,10 +848,10 @@ pub mod lock {
                 return false;
             }
         }
-        match file.try_lock_shared() {
+        match file.try_lock_file_shared() {
             Err(TryLockError::WouldBlock) => true,
             Ok(()) => {
-                let _ = file.unlock();
+                let _ = file.unlock_file();
                 false
             }
             Err(TryLockError::Error(_)) => false,

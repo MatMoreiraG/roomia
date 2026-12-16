@@ -1,3 +1,4 @@
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,7 +12,7 @@ pub(crate) struct UnlockOnDrop(pub(crate) fs::File);
 impl Drop for UnlockOnDrop {
     fn drop(&mut self) {
         // A concurrently forked child may still hold a copy of the descriptor.
-        let _ = self.0.unlock();
+        let _ = self.0.unlock_file();
     }
 }
 
@@ -116,8 +117,8 @@ pub(crate) fn edit_json<T: serde::Serialize + serde::de::DeserializeOwned + Defa
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let lock = fs::File::open(parent)?;
-    lock.lock()?;
+    let lock = roomia_platform::fs::open_dir_lock(parent)?;
+    lock.lock_file()?;
     let _guard = UnlockOnDrop(lock);
     let mut value = read_json(path)?;
     let result = edit(&mut value)?;
@@ -206,16 +207,16 @@ mod tests {
     #[test]
     fn explicit_unlock_releases_the_lock_with_an_inherited_descriptor() -> Result<()> {
         let cache = tempfile::tempdir()?;
-        let lock = fs::File::open(cache.path())?;
-        lock.lock()?;
+        let lock = roomia_platform::fs::open_dir_lock(cache.path())?;
+        lock.lock_file()?;
         let inherited = lock.try_clone()?;
-        let contender = fs::File::open(cache.path())?;
+        let contender = roomia_platform::fs::open_dir_lock(cache.path())?;
         assert!(matches!(
-            contender.try_lock(),
+            contender.try_lock_file(),
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(UnlockOnDrop(lock));
-        contender.try_lock()?;
+        contender.try_lock_file()?;
         drop(inherited);
         Ok(())
     }

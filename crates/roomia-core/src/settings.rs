@@ -19,6 +19,7 @@
 //! Readers use the JSON settings. [`SettingsFile::section_toml`] lets readers share their
 //! field handling with room-level TOML overrides.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, HashSet},
     fmt, fs, io,
@@ -2033,7 +2034,7 @@ pub(crate) fn lock_parent(path: &Path) -> Result<fs::File, SaveError> {
     let io = |error: io::Error| SaveError::Io(format!("locking {}: {error}", parent.display()));
     fs::create_dir_all(parent).map_err(io)?;
     let lock = roomia_platform::fs::open_dir_lock(parent).map_err(io)?;
-    lock.lock().map_err(io)?;
+    lock.lock_file().map_err(io)?;
     Ok(lock)
 }
 

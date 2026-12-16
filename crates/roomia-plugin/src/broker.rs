@@ -1,5 +1,6 @@
 //! The trusted side of a plugin session. The runtime gets a grant decision for each import.
 
+use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -797,7 +798,7 @@ fn run_session(
         .read(true)
         .write(true)
         .open(log_dir.join(format!("{}.lock", manifest.id)))?;
-    lock.try_lock()
+    lock.try_lock_file()
         .with_context(|| format!("locking the activity log for {}", manifest.id))?;
     let log = Writer::open(
         log_dir,

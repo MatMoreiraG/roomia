@@ -15,6 +15,7 @@
 //! fewest tasks of that stage so far (agents at their `chairs` cap last, then rank), so disjoint
 //! tasks spread over the available accounts.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -788,7 +789,7 @@ impl Plan {
             .truncate(false)
             .write(true)
             .open(room.join(DIR).join(".lock"))?;
-        file.lock()?;
+        file.lock_file()?;
         Ok(file)
     }
 

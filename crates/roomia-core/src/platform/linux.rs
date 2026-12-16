@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use nix::{
     libc,
     sys::signal::{Signal, killpg},
@@ -95,137 +95,6 @@ fn tree_resident_pages(procs: &[(u32, u32, u64)], root: u32) -> Option<u64> {
         }
     }
     Some(total)
-}
-
-/// Verify that a foreground command inherited its controlling terminal from a non-agent shell.
-pub fn user_terminal() -> Result<fs::File> {
-    use std::os::fd::AsRawFd;
-
-    let terminal = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .context("requires an interactive terminal with a controlling session")?;
-    // The kernel reports the terminal's controlling session and foreground process group.
-    let (session, foreground, group, input_session) = unsafe {
-        (
-            libc::tcgetsid(terminal.as_raw_fd()),
-            libc::tcgetpgrp(terminal.as_raw_fd()),
-            libc::getpgrp(),
-            libc::tcgetsid(libc::STDIN_FILENO),
-        )
-    };
-    ensure!(
-        session > 0 && session == input_session && foreground == group,
-        "requires an interactive terminal in the foreground of its controlling session"
-    );
-
-    verify_user_terminal(std::process::id())?;
-    Ok(terminal)
-}
-
-pub(crate) fn verify_user_terminal(pid: u32) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let ProcessTerminal {
-        parent: mut pid,
-        session,
-        group,
-        tty,
-        foreground,
-    } = process_terminal(pid)?;
-    ensure!(
-        tty != 0 && group == foreground,
-        "requires a foreground controlling terminal"
-    );
-    ensure!(
-        process_terminal(pid)?.session == session,
-        "requires an interactive terminal inherited from a user shell"
-    );
-    while pid > 1 {
-        let proc = PathBuf::from(format!("/proc/{pid}"));
-        let parent = process_terminal(pid)?.parent;
-        let cmdline = fs::read(proc.join("cmdline"))?;
-        let mut args = cmdline
-            .split(|byte| *byte == 0)
-            .map(std::ffi::OsStr::from_bytes);
-        fn name(arg: &std::ffi::OsStr) -> Option<&str> {
-            Path::new(arg).file_name()?.to_str()
-        }
-        let executable = args.next().and_then(name).unwrap_or_default();
-        let agent = |name: &str| {
-            matches!(
-                name,
-                "claude"
-                    | "codex"
-                    | "agy"
-                    | "opencode"
-                    | "copilot"
-                    | "gemini"
-                    | "agent"
-                    | "cursor-agent"
-                    | "devin"
-            )
-        };
-        let wrapper = matches!(
-            executable,
-            "sh" | "bash" | "dash" | "zsh" | "node" | "bun" | "env" | "python" | "python3"
-        );
-        let agent_command = agent(executable)
-            || (wrapper && args.next().and_then(name).is_some_and(agent))
-            || (executable == "roomia"
-                && args.any(|arg| matches!(arg.to_str(), Some("mcp" | "job-run" | "worker"))));
-        let agent_env = match fs::read(proc.join("environ")) {
-            Ok(env) => env.split(|byte| *byte == 0).any(|entry| {
-                [
-                    b"ROOMIA_ROLE=".as_slice(),
-                    b"ROOMIA_LEADER=",
-                    b"CLAUDECODE=",
-                    b"CODEX_THREAD_ID=",
-                ]
-                .iter()
-                .any(|prefix| entry.starts_with(prefix))
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
-            Err(error) => return Err(error).context("checking terminal ancestry"),
-        };
-        ensure!(
-            !agent_command && !agent_env && executable != "script",
-            "requires a user terminal outside agent and script sessions"
-        );
-        ensure!(parent != pid, "invalid terminal process ancestry");
-        pid = parent;
-    }
-    Ok(())
-}
-
-struct ProcessTerminal {
-    parent: u32,
-    group: i32,
-    session: i32,
-    tty: i32,
-    foreground: i32,
-}
-
-fn process_terminal(pid: u32) -> Result<ProcessTerminal> {
-    let stat =
-        fs::read_to_string(format!("/proc/{pid}/stat")).context("checking terminal ancestry")?;
-    let (_, fields) = stat.rsplit_once(')').context("invalid process status")?;
-    let mut fields = fields.split_whitespace().skip(1);
-    let parent = fields.next().context("missing process parent")?.parse()?;
-    let mut field = || -> Result<i32> {
-        Ok(fields
-            .next()
-            .context("missing process terminal field")?
-            .parse()?)
-    };
-    Ok(ProcessTerminal {
-        parent,
-        group: field()?,
-        session: field()?,
-        tty: field()?,
-        foreground: field()?,
-    })
 }
 
 impl Platform for Linux {

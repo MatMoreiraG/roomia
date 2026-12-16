@@ -16,6 +16,7 @@
 //! never inside it) and deleted after the lock is released. A failure is logged in the job's
 //! merge log and on stderr, and never fails the caller.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions, TryLockError},
@@ -334,7 +335,7 @@ fn build_lock_held(target: &Path) -> bool {
     let held = |lock: PathBuf| {
         fs::symlink_metadata(&lock).is_ok_and(|meta| meta.is_file())
             && File::open(&lock)
-                .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+                .is_ok_and(|file| matches!(file.try_lock_file(), Err(TryLockError::WouldBlock)))
     };
     let Ok(entries) = fs::read_dir(target) else {
         return false;
@@ -610,7 +611,7 @@ mod tests {
 
         // A build lock held by a process working elsewhere also keeps it.
         let lock = File::create(target.join("debug/.cargo-lock"))?;
-        lock.lock()?;
+        lock.lock_file()?;
         let kept = release(&room, job.id());
         assert!(
             kept.kept

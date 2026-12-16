@@ -8,6 +8,7 @@
 //! the provider's window, never tokens. Entries are kept in
 //! `$XDG_CACHE_HOME/roomia/spend-without-job.jsonl` (one JSON line each, never twice).
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
@@ -176,7 +177,7 @@ pub fn record(path: &Path, found: &[Unexplained]) -> anyhow::Result<()> {
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let lock = fs::File::open(parent)?;
-    lock.lock()?;
+    lock.lock_file()?;
     let _guard = crate::state::UnlockOnDrop(lock);
     let old = load(path);
     let new: Vec<_> =

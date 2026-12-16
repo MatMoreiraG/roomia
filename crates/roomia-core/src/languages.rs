@@ -17,6 +17,7 @@
 //!
 //! The writing guide is `docs/languages.md`.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
@@ -971,7 +972,7 @@ fn table_mut<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn
 
 fn edit_room_toml(room: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<()> {
     let lock = roomia_platform::fs::open_dir_lock(room)?;
-    lock.lock()?;
+    lock.lock_file()?;
     let path = room.join("room.toml");
     let original = match fs::read_to_string(&path) {
         Ok(text) => text,

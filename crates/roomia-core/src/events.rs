@@ -13,6 +13,7 @@
 //! only after a reply that carried the events was written (MCP `inbox`), so a restart of the
 //! MCP server between a finish and the leader's read loses nothing.
 
+use roomia_platform::fs::FileLock as _;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -135,7 +136,7 @@ fn locked(room: &Path, fence: &RoomFence) -> Result<(File, UnlockOnDrop)> {
     } else {
         writes::append(&path, &[], || Ok(open()?))?
     };
-    lock.lock()?;
+    lock.lock_file()?;
     // Checked under the lock; the append itself still goes by path.
     fence.check(room)?;
     Ok((open()?, UnlockOnDrop(lock)))
