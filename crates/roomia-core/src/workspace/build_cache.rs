@@ -227,7 +227,9 @@ fn move_out(
             ],
         )?;
         if !files.stdout.is_empty() {
-            tracked.push(folder.display().to_string());
+            tracked.push(
+                String::from_utf8_lossy(&roomia_platform::fs::git_path_bytes(&folder)).into_owned(),
+            );
             continue;
         }
         let name = folder.to_string_lossy().replace(['/', '\\'], "%");

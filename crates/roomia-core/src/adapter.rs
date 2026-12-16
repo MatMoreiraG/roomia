@@ -3846,7 +3846,10 @@ mod tests {
             "Review the project and write a report",
             |_, _, _, _, _| {
                 fs::write(&report, "Study results\n")?;
-                fs::File::open(&report)?
+                // Windows needs write access to change a file's times.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&report)?
                     .set_modified(SystemTime::now() - Duration::from_secs(60))?;
                 turn(
                     Some("sess-cap"),

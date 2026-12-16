@@ -107,11 +107,10 @@ impl Protection {
 
     fn matches(&self, path: &Path) -> bool {
         let relative = path.strip_prefix(&self.workspace).expect("workspace entry");
+        // Patterns are written with `/`, also on Windows.
+        let relative = roomia_platform::fs::git_path_bytes(relative);
         self.patterns.iter().any(|pattern| {
-            pattern.matches(
-                relative.as_os_str().as_encoded_bytes().as_bstr(),
-                wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
-            )
+            pattern.matches(relative.as_bstr(), wildmatch::Mode::NO_MATCH_SLASH_LITERAL)
         })
     }
 
