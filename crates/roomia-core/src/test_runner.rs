@@ -1123,8 +1123,16 @@ fn execute(
     command
         .arg("-c")
         .arg(format!("exec 2>&1\n{script}"))
-        .current_dir(dir)
-        .envs(&opts.env);
+        .current_dir(dir);
+    // Merge tests must not see the caller's credentials: base allow list, the toolchain
+    // variables a build needs, then the room's explicit `opts.env`.
+    crate::adapter::restrict_env(&mut command, &["ROOMIA_".to_owned(), "RUSTUP_".to_owned()]);
+    for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command.envs(&opts.env);
     if let Some(sandbox) = sandbox {
         command = sandbox(command);
     }

@@ -595,6 +595,9 @@ fn mount_hidden(wrapper: &mut Command, hidden: &std::collections::BTreeMap<PathB
 }
 
 fn wrap(mut wrapper: Command, cmd: Command) -> Command {
+    // bwrap would hand its whole environment to the agent; only what the agent's command sets
+    // explicitly (see `Config::env_args`) and the base allow list go through.
+    crate::adapter::restrict_env(&mut wrapper, &[]);
     for (key, value) in cmd.get_envs() {
         match value {
             Some(value) => wrapper.env(key, value),

@@ -525,6 +525,42 @@ pub(crate) fn parse_job_subject(subject: &str) -> Option<JobSubject<'_>> {
     jobs::is_job_id(id).then_some(JobSubject::Chair { id, staged })
 }
 
+/// Checks, and with `create` makes, every folder from `root` down to `dir` one at a time,
+/// refusing a symlink or anything that is not a folder, so a copy cannot leave `root`.
+fn plain_dirs(root: &Path, dir: &Path, create: bool) -> Result<()> {
+    let relative = dir
+        .strip_prefix(root)
+        .context("the deliverable folder is outside the deliverables folder")?;
+    let mut current = root.to_owned();
+    let mut parts = std::iter::once(None).chain(relative.components().map(Some));
+    while let Some(part) = parts.next() {
+        match part {
+            Some(std::path::Component::Normal(part)) => current.push(part),
+            Some(_) => anyhow::bail!("the deliverable folder is not a plain path"),
+            None => {}
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => ensure!(
+                metadata.is_dir(),
+                "{} is a link or not a folder",
+                current.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(());
+                }
+                if part.is_none() {
+                    fs::create_dir_all(&current)?;
+                } else {
+                    fs::create_dir(&current)?;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 impl Worktree {
     #[cfg(test)]
     pub(crate) fn create(room: &Room, id: &str) -> Result<Self> {
@@ -1551,7 +1587,19 @@ impl Worktree {
                 .ok()
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or(file);
-            let wanted = room.deliverables().join(name);
+            ensure!(
+                name.components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "the deliverable path leaves the deliverables folder: {}",
+                file.display()
+            );
+            let root = room.deliverables();
+            let wanted = root.join(name);
+            let parent = wanted
+                .parent()
+                .context("deliverable has no parent folder")?
+                .to_owned();
+            plain_dirs(&root, &parent, false)?;
             let mut copy = wanted.clone();
             let mut attempt = 1;
             while fs::symlink_metadata(&copy).is_ok() && !same(&copy) {
@@ -1570,15 +1618,13 @@ impl Worktree {
             if fs::symlink_metadata(&copy).is_ok() {
                 continue;
             }
-            fs::create_dir_all(copy.parent().context("deliverable has no parent folder")?)?;
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&copy)
-                .and_then(|mut target| target.write_all(&content))
-                .with_context(|| {
-                    format!("could not keep {} as {}", file.display(), copy.display())
-                })?;
+            plain_dirs(&root, &parent, true)?;
+            roomia_platform::fs::open_nofollow(
+                &copy,
+                OpenOptions::new().write(true).create_new(true),
+            )
+            .and_then(|mut target| target.write_all(&content))
+            .with_context(|| format!("could not keep {} as {}", file.display(), copy.display()))?;
             kept.push((file.clone(), copy));
         }
         Ok(kept)
@@ -4129,6 +4175,23 @@ fn intersection(a: &Paths, b: &Paths) -> Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_dirs_refuses_a_linked_folder() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("deliverables");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        plain_dirs(&root, &root.join("a/b"), true)?;
+        assert!(root.join("a/b").is_dir());
+        std::os::unix::fs::symlink(&outside, root.join("link"))?;
+        assert!(plain_dirs(&root, &root.join("link/x"), true).is_err());
+        assert!(plain_dirs(&root, &root.join("link/x"), false).is_err());
+        assert!(!outside.join("x").exists());
+        assert!(plain_dirs(&root, &temp.path().join("elsewhere"), true).is_err());
+        Ok(())
+    }
 
     #[test]
     fn git_signal_explanations() {
