@@ -665,6 +665,7 @@ pub fn run(
         settings,
         storage: Paths::user()?.storage,
         room: None,
+        latest_seen: Cell::new(None),
         #[cfg(test)]
         test_secret: None,
     };

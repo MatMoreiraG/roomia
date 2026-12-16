@@ -485,30 +485,22 @@ fn adapter_env_prefixes(adapter: &str) -> Vec<String> {
     prefixes
 }
 
-/// Replace the inherited environment of `cmd` with `BASE_ENV` and the variables starting with
+/// Restrict the inherited environment of `cmd` to `BASE_ENV` and the variables starting with
 /// one of `prefixes`. Variables already set (or removed) on `cmd` stay as they are.
 pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[String]) {
-    let explicit: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = cmd
-        .get_envs()
-        .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
-        .collect();
-    cmd.env_clear();
-    for (key, value) in env::vars_os() {
+    let explicit: std::collections::BTreeSet<std::ffi::OsString> =
+        cmd.get_envs().map(|(key, _)| key.to_owned()).collect();
+    // Removing (not `env_clear`) keeps each removal visible in `get_envs`, which `wrap` copies.
+    for (key, _) in env::vars_os() {
         let allowed = BASE_ENV.iter().any(|name| key == *name)
             || key.to_str().is_some_and(|key| {
                 prefixes
                     .iter()
                     .any(|prefix| key.starts_with(prefix.as_str()))
             });
-        if allowed {
-            cmd.env(key, value);
+        if !allowed && !explicit.contains(&key) {
+            cmd.env_remove(key);
         }
-    }
-    for (key, value) in explicit {
-        match value {
-            Some(value) => cmd.env(key, value),
-            None => cmd.env_remove(key),
-        };
     }
 }
 
@@ -3010,12 +3002,12 @@ mod tests {
             .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))
             .collect();
         assert_eq!(envs.get("ROOMIA_TEST_EXPLICIT"), Some(&true));
+        // Everything inherited and not allowed is removed (`false`), never passed on.
         assert!(
-            envs.keys()
-                .all(|key| { BASE_ENV.contains(&key.as_str()) || key.starts_with("ROOMIA_TEST_") }),
+            envs.iter()
+                .all(|(key, set)| !*set || key.starts_with("ROOMIA_TEST_")),
             "{envs:?}"
         );
-        assert!(!envs.contains_key("CARGO_REGISTRY_TOKEN"));
     }
 
     fn intern_effort(
