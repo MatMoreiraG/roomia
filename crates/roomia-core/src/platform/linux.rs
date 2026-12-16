@@ -468,8 +468,8 @@ pub(crate) fn sandbox_command(
     Ok(wrapper)
 }
 
-pub(crate) const REVIEW_HOME: &str = "/tmp/roomia-home";
-pub(crate) const REVIEW_READY: &[u8] = b"{\"roomia_codex_ready\":true}\n";
+const REVIEW_HOME: &str = "/tmp/roomia-home";
+const REVIEW_READY: &[u8] = b"{\"roomia_codex_ready\":true}\n";
 
 /// The only code running before the supervisor pins and seeds the private HOME.
 /// Pass the entire provider command as positional arguments, never as shell text.
@@ -502,12 +502,171 @@ pub(crate) fn codex_review(
     probe_sandbox(probe)?;
 
     roomia_platform::process::close_extra_fds_on_exec(&mut wrapper);
+    if let Some(name) = codex_login_file(&wrapper, &binary, account)? {
+        bind_codex_login(&mut wrapper, account, &name)?;
+    }
     copy_env(&mut wrapper, &cmd);
     wrapper
+        .arg("--chdir")
+        .arg(workspace)
+        .env("PWD", workspace)
         .args(["--", "/bin/sh", "-c", REVIEW_START, "sh"])
         .arg(binary)
         .args(cmd.get_args());
     Ok(wrapper)
+}
+
+/// --unshare-pid --as-pid-1 gives bwrap a single direct child. It is
+/// still our fixed launcher, blocked until we create .ready.
+pub(crate) fn review_home(pid: u32, line: &[u8]) -> Result<fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    ensure!(line == REVIEW_READY, "unexpected Codex sandbox startup");
+    let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
+    let child: u32 = children.trim().parse().context("locating Codex sandbox")?;
+    let root = PathBuf::from(format!("/proc/{child}/root"));
+    let home =
+        roomia_platform::fs::open_dir_nofollow(&root.join(REVIEW_HOME.trim_start_matches('/')))?;
+    ensure!(
+        home.metadata()?.dev() != fs::metadata(root.join("tmp"))?.dev(),
+        "missing private Codex HOME"
+    );
+    Ok(home)
+}
+
+/// Discover the CLI's file-backed login without reading any account files.
+/// Only empty placeholders exist in the offline status probe. Watch that
+/// private directory, so activity from other calls cannot select a file.
+fn codex_login_file(
+    wrapper: &Command,
+    binary: &Path,
+    account: &Path,
+) -> Result<Option<std::ffi::OsString>> {
+    use crate::adapter::{ProcessLimits, spawn_checked_observed};
+    use nix::{
+        errno::Errno,
+        sys::inotify::{AddWatchFlags, InitFlags, Inotify},
+    };
+    use std::{cell::Cell, collections::BTreeSet, os::fd::AsRawFd};
+
+    if !account.try_exists()? {
+        return Ok(None);
+    }
+    let mut candidates = BTreeSet::new();
+    for entry in fs::read_dir(account)? {
+        let entry = entry?;
+        if entry.path().extension() == Some(OsStr::new("json")) {
+            candidates.insert(entry.file_name());
+            ensure!(candidates.len() <= 128, "too many Codex account files");
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let mut probe = Command::new(BWRAP);
+    roomia_platform::process::close_extra_fds_on_exec(&mut probe);
+    probe
+        .env_clear()
+        .args(wrapper.get_args())
+        .args([
+            "--unshare-net",
+            "--chdir",
+            REVIEW_HOME,
+            "--",
+            "/bin/sh",
+            "-c",
+            REVIEW_START,
+            "sh",
+        ])
+        .arg(binary)
+        .args(["login", "status"]);
+    let watch = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK)?;
+    let pid = Cell::new(0);
+    let mut started = false;
+    let output = spawn_checked_observed(
+        probe,
+        ProcessLimits::from(Duration::from_secs(5)).silent(),
+        |child| pid.set(child),
+        |line| {
+            if !started {
+                let home = review_home(pid.get(), line)?;
+                let root = PathBuf::from(format!("/proc/self/fd/{}", home.as_raw_fd()));
+                let dir = root.join(".codex");
+                for name in &candidates {
+                    fs::File::create_new(dir.join(name))?;
+                }
+                watch.add_watch(&dir, AddWatchFlags::IN_OPEN)?;
+                fs::File::create_new(root.join(".ready"))?;
+                started = true;
+            }
+            Ok(())
+        },
+        || Ok(()),
+    )?;
+    // Empty placeholders normally cause the CLI to report a logged-out account.
+    ensure!(
+        started && matches!(output.status.code(), Some(0 | 1)),
+        "Codex login probe unavailable"
+    );
+    let mut opened = BTreeSet::new();
+    loop {
+        match watch.read_events() {
+            Ok(events) => {
+                for event in events {
+                    ensure!(
+                        !event.mask.contains(AddWatchFlags::IN_Q_OVERFLOW),
+                        "Codex login probe overflow"
+                    );
+                    if let Some(name) = event.name
+                        && candidates.contains(&name)
+                    {
+                        opened.insert(name);
+                    }
+                }
+            }
+            Err(Errno::EAGAIN) => break,
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    ensure!(opened.len() <= 1, "ambiguous Codex login probe");
+    Ok(opened.pop_first())
+}
+
+/// Pin the selected file without read access. bwrap consumes the path descriptor
+/// while building the namespace, before either the launcher or Codex runs.
+fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Result<()> {
+    use nix::fcntl::{OFlag, openat};
+    use std::os::{
+        fd::AsRawFd,
+        unix::{fs::MetadataExt, process::CommandExt},
+    };
+    let dir = roomia_platform::fs::open_dir_nofollow(&roomia_platform::fs::canonicalize(account)?)?;
+    let file = fs::File::from(openat(
+        &dir,
+        name,
+        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.len() <= 1024 * 1024,
+        "unsafe or oversized Codex login file"
+    );
+    wrapper
+        .arg("--ro-bind-fd")
+        .arg(file.as_raw_fd().to_string())
+        .arg(Path::new(REVIEW_HOME).join(".codex").join(name));
+    // SAFETY: only fcntl runs after fork. Keep the descriptor owned by the
+    // command and clear CLOEXEC only in the bwrap child, after close_extra_fds.
+    unsafe {
+        wrapper.pre_exec(move || {
+            if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -700,11 +859,7 @@ fn codex_review_mounts(
     for key in ["TMPDIR", "TMP", "TEMP"] {
         wrapper.args(["--setenv", key, "/var/tmp"]);
     }
-    wrapper
-        .args(["--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"])
-        .arg("--chdir")
-        .arg(workspace)
-        .env("PWD", workspace);
+    wrapper.args(["--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"]);
     Ok(wrapper)
 }
 
@@ -1443,6 +1598,34 @@ mod tests {
                 .get_envs()
                 .any(|(key, value)| key == "CI" && value == Some(os("1")))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_login_mount_pins_a_regular_file_without_read_access() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let account = tempfile::tempdir()?;
+        let name = OsStr::new("auth.json");
+        let login = account.path().join(name);
+        fs::write(&login, "fixture")?;
+        let mut wrapper = Command::new(BWRAP);
+        bind_codex_login(&mut wrapper, account.path(), name)?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "--ro-bind-fd");
+        assert_eq!(
+            args[2],
+            Path::new(REVIEW_HOME).join(".codex").join(name).as_os_str()
+        );
+        let fd = args[1].to_str().unwrap().parse::<i32>()?;
+        // SAFETY: F_GETFL only queries the descriptor owned by wrapper.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_PATH != 0);
+        let alias = OsStr::new("linked.json");
+        symlink(&login, account.path().join(alias))?;
+        assert!(bind_codex_login(&mut wrapper, account.path(), alias).is_err());
+        fs::hard_link(&login, account.path().join("another.json"))?;
+        assert!(bind_codex_login(&mut wrapper, account.path(), name).is_err());
         Ok(())
     }
 

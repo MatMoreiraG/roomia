@@ -3744,6 +3744,14 @@ impl WorktreeFixture {
             &script,
             r#"#!/bin/sh
 set -eu
+if [ "$1" = login ] && [ "$2" = status ]; then
+    # The offline probe has empty placeholders and no account data.
+    if [ -f "$CODEX_HOME/auth.json" ]; then
+        : < "$CODEX_HOME/auth.json"
+        if [ ! -s "$CODEX_HOME/auth.json" ]; then exit 1; fi
+    fi
+    exit 0
+fi
 name=${CODEX_HOME##*/}
 name=${name##*\\}
 # Git for Windows' sh keeps $PWD in POSIX form; roomia sees the Windows path.
@@ -3805,6 +3813,9 @@ case "$*" in
         /bin/mkdir -p ignored
         printf 'job copy\n' > ignored/data ;;
     *verify-read-only*)
+        test -s "$CODEX_HOME/auth.json"
+        test ! -e "$CODEX_HOME/unrelated.json"
+        if (: > "$CODEX_HOME/auth.json") 2>/dev/null; then exit 7; fi
         test "$ROOMIA_ROLE" = senior
         test "$ROOMIA_CAN" = ''
         test "$ROOMIA_DELEGATE" = 0
@@ -4867,6 +4878,11 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
 fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let project = fixture.room.workspace();
+    for name in ["chair-a", "chair-b"] {
+        let account = fixture.root.path().join(name);
+        fs::write(account.join("auth.json"), "fixture")?;
+        fs::write(account.join("unrelated.json"), "fixture")?;
+    }
     let sync = fixture.call(&[
         "chair-a",
         "verify-read-only in CLI",

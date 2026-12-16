@@ -428,7 +428,7 @@ fn usage(counts: &Value) -> Usage {
 #[cfg(target_os = "linux")]
 mod review {
     use super::*;
-    use crate::platform::linux::{REVIEW_HOME, REVIEW_READY};
+    use crate::platform::linux::review_home;
     use roomia_platform::fs::{create_private, open_dir_nofollow, open_nofollow};
     use std::{
         fs::{self, OpenOptions},
@@ -500,17 +500,7 @@ mod review {
             if self.sessions.is_some() {
                 return Ok(false);
             }
-            ensure!(line == REVIEW_READY, "unexpected Codex sandbox startup");
-            // --unshare-pid --as-pid-1 gives bwrap a single direct child. It is
-            // still our fixed launcher, blocked until we create .ready.
-            let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
-            let child: u32 = children.trim().parse().context("locating Codex sandbox")?;
-            let root = PathBuf::from(format!("/proc/{child}/root"));
-            let home = open_dir_nofollow(&root.join(REVIEW_HOME.trim_start_matches('/')))?;
-            ensure!(
-                home.metadata()?.dev() != fs::metadata(root.join("tmp"))?.dev(),
-                "missing private Codex HOME"
-            );
+            let home = review_home(pid, line)?;
             self.seed(&path(&home))?;
             Ok(true)
         }
@@ -519,22 +509,20 @@ mod review {
             let codex = home.join(".codex");
             let sessions = codex.join("sessions");
             fs::create_dir(&sessions)?;
-            for name in ["auth.json", "config.toml"]
-                .into_iter()
-                .filter(|_| self.missing.is_none())
-            {
-                let file = match open_nofollow(
-                    &path(&self.account).join(name),
+            // The CLI's login is mounted separately by bubblewrap. Only the
+            // non-credential configuration gets a disposable writable copy.
+            if self.missing.is_none() {
+                match open_nofollow(
+                    &path(&self.account).join("config.toml"),
                     OpenOptions::new().read(true),
                 ) {
-                    Ok(file) => file,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(file) => roomia_platform::fs::write_private(
+                        &codex.join("config.toml"),
+                        &regular(&file, 1024 * 1024)?,
+                    )?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
-                };
-                roomia_platform::fs::write_private(
-                    &codex.join(name),
-                    &regular(&file, 1024 * 1024)?,
-                )?;
+                }
             }
             if let Some((relative, len)) = &self.resume {
                 ensure!(self.missing.is_none(), "missing Codex account for resume");
@@ -687,7 +675,7 @@ mod review {
                 let before = resume.map(|_| (saved.clone(), fs::metadata(&saved).unwrap().len()));
                 let mut review = Supervisor::new(&config, resume, before.as_ref())?;
                 review.seed(home.path())?;
-                assert!(codex.join("auth.json").is_file());
+                assert!(!codex.join("auth.json").exists());
                 assert!(codex.join("config.toml").is_file());
                 assert!(!codex.join("history.jsonl").exists());
                 fs::write(codex.join("config.toml"), "private")?;
@@ -720,7 +708,7 @@ mod review {
         }
 
         #[test]
-        fn account_symlinks_cannot_supply_credentials_or_redirect_rollouts() -> Result<()> {
+        fn account_symlinks_cannot_supply_config_or_redirect_rollouts() -> Result<()> {
             use std::os::unix::fs::symlink;
             let account = tempfile::tempdir()?;
             let outside = tempfile::tempdir()?;
@@ -742,7 +730,7 @@ mod review {
 
             symlink(
                 outside.path().join("credential"),
-                account.path().join("auth.json"),
+                account.path().join("config.toml"),
             )?;
             let next = tempfile::tempdir()?;
             fs::create_dir(next.path().join(".codex"))?;
