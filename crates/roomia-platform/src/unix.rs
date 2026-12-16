@@ -446,6 +446,25 @@ pub(crate) fn file_key(meta: &Metadata) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+pub(crate) fn random_fill(bytes: &mut [u8]) -> io::Result<()> {
+    use std::io::Read;
+    File::open("/dev/urandom")?.read_exact(bytes)
+}
+
+pub(crate) fn handle_key(file: &File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+pub(crate) fn path_key(path: &Path, follow: bool) -> io::Result<(u64, u64)> {
+    let meta = if follow {
+        fs::metadata(path)?
+    } else {
+        fs::symlink_metadata(path)?
+    };
+    Ok((meta.dev(), meta.ino()))
+}
+
 pub(crate) fn link_count(meta: &Metadata) -> u64 {
     meta.nlink()
 }
@@ -824,6 +843,7 @@ mod tests {
         process::forward_stop_to(0).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn freeze_and_thaw_stop_and_resume_a_group() {
         assert!(process::freeze(0).is_err());
@@ -844,6 +864,7 @@ mod tests {
         child.child().wait().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_helpers_read_proc() {
         let me = std::process::id();
@@ -858,6 +879,7 @@ mod tests {
         assert!(process::environ_has(me, b"ROOMIA_PLATFORM_NEVER_SET=1").is_ok());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn signal_checked_signals_only_a_verified_process() {
         let mut cmd = Command::new("sleep");

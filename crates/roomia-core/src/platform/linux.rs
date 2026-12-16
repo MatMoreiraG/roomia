@@ -1246,7 +1246,7 @@ mod tests {
             "/bin/true",
         ]);
         if spawn(probe, Duration::from_secs(5), |_| Ok(())).is_ok_and(|out| out.status.success()) {
-            let mut shell = Command::new("/bin/sh");
+            let mut shell = roomia_platform::shell::posix();
             shell
                 .args([
                     "-eu",
@@ -1287,7 +1287,7 @@ mod tests {
                 hide: &[],
             },
         )?;
-        let mut shell = Command::new("/bin/sh");
+        let mut shell = roomia_platform::shell::posix();
         shell
             .args(["-c", "make test"])
             .current_dir(&folder)
@@ -1487,7 +1487,7 @@ mod tests {
                 mount(mode),
                 std::slice::from_ref(&config),
             )?;
-            let mut shell = Command::new("/bin/sh");
+            let mut shell = roomia_platform::shell::posix();
             let verify = format!(
                 r#"{checks} && test -f "$HOME/.config/opencode/settings" && test -w . && test -w "$1""#
             );
@@ -1697,7 +1697,7 @@ mod tests {
             home: temp.path().to_owned(),
             ..Config::default()
         };
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = roomia_platform::shell::posix();
         cmd.args([
             "-c",
             r#"
@@ -1775,7 +1775,7 @@ mod tests {
                 || Ok(vec![tool_cache.clone()]),
             )?(cmd))
         };
-        let mut shell = Command::new("/bin/sh");
+        let mut shell = roomia_platform::shell::posix();
         shell
             .args([
                 "-c",
@@ -1803,7 +1803,7 @@ echo hi > "$3""#,
         assert!(!outside.exists());
         assert_eq!(fs::read_to_string(&policy)?, "trusted policy");
 
-        let mut shell = Command::new("/bin/sh");
+        let mut shell = roomia_platform::shell::posix();
         shell.args([
             "-c",
             r#"(/bin/sleep 2; echo survived > escaped) & echo ready; wait"#,

@@ -84,15 +84,24 @@ pub mod dirs {
     }
 
     /// The Windows rules (always compiled): config in `%APPDATA%\roomia`, state in
-    /// `%LOCALAPPDATA%\roomia\state`, cache in `%LOCALAPPDATA%\roomia\cache`.
+    /// `%LOCALAPPDATA%\roomia\state`, cache in `%LOCALAPPDATA%\roomia\cache`. A set `HOME`
+    /// wins over `USERPROFILE`, as in Git for Windows, and an absolute `XDG_CONFIG_HOME`,
+    /// `XDG_STATE_HOME` or `XDG_CACHE_HOME` wins over the Known Folders, as on Unix.
     pub fn resolve_windows(env: Env<'_>) -> Dirs {
         let var = |name: &str| env(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
-        let home = var("USERPROFILE").or_else(|| var("HOME"));
-        let local = var("LOCALAPPDATA");
+        let xdg = |name: &str| {
+            var(name)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join("roomia"))
+        };
+        let home = var("HOME").or_else(|| var("USERPROFILE"));
+        let local = var("LOCALAPPDATA").map(|dir| dir.join("roomia"));
         Dirs {
-            config_root: var("APPDATA").map(|dir| dir.join("roomia")),
-            state_root: local.as_ref().map(|dir| dir.join("roomia").join("state")),
-            cache_root: local.map(|dir| dir.join("roomia").join("cache")),
+            config_root: xdg("XDG_CONFIG_HOME")
+                .or_else(|| var("APPDATA").map(|dir| dir.join("roomia"))),
+            state_root: xdg("XDG_STATE_HOME")
+                .or_else(|| local.as_ref().map(|dir| dir.join("state"))),
+            cache_root: xdg("XDG_CACHE_HOME").or_else(|| local.map(|dir| dir.join("cache"))),
             home,
         }
     }
@@ -562,6 +571,25 @@ pub mod fs {
         imp::file_key(meta).map(|(dev, ino)| FileKey(dev, ino))
     }
 
+    /// The key of an open file or directory: device and inode on Unix, volume serial number
+    /// and file index on Windows (where [`file_key`] has none).
+    pub fn handle_key(file: &File) -> io::Result<FileKey> {
+        imp::handle_key(file).map(|(dev, ino)| FileKey(dev, ino))
+    }
+
+    /// The key of `path`, following a final symlink only when `follow` is set.
+    pub fn path_key(path: &Path, follow: bool) -> io::Result<FileKey> {
+        imp::path_key(path, follow).map(|(dev, ino)| FileKey(dev, ino))
+    }
+
+    /// Open the file that stands for the directory `dir` when locking it, which must exist.
+    /// Unix opens the directory itself. Windows cannot lock a directory, so it opens a named
+    /// stream of the directory (`dir:roomia.lock`), which no listing shows, and falls back to
+    /// a `.roomia.lock` file in `dir` where the file system has no named streams.
+    pub fn open_dir_lock(dir: &Path) -> io::Result<File> {
+        imp::open_lock_target(dir)
+    }
+
     /// The number of hard links to a file.
     pub fn link_count(meta: &Metadata) -> u64 {
         imp::link_count(meta)
@@ -582,8 +610,8 @@ pub mod fs {
         }
     }
 
-    /// Wait for and take an exclusive lock for `dir`, which must exist. Unix locks the
-    /// directory itself; Windows (which cannot open a directory like a file) locks a file in it.
+    /// Wait for and take an exclusive lock for `dir`, which must exist, through the file that
+    /// [`open_dir_lock`] opens.
     pub fn lock_dir(dir: &Path) -> io::Result<DirLock> {
         let file = imp::open_lock_target(dir)?;
         file.lock()?;
@@ -750,12 +778,30 @@ pub mod shell {
         imp::interactive_shell()
     }
 
+    /// The POSIX shell as a command without arguments: `/bin/sh`, or on Windows the `sh.exe`
+    /// of Git for Windows. Where none is found it is `sh`, so running it reports the program
+    /// as missing.
+    pub fn posix() -> Command {
+        imp::posix_shell().unwrap_or_else(|_| Command::new("sh"))
+    }
+
     /// A command that runs `script` with a POSIX shell (`/bin/sh -c`; on Windows, the `sh.exe`
     /// of Git for Windows, or `NotFound`).
     pub fn script(script: &str) -> io::Result<Command> {
         let mut command = imp::posix_shell()?;
         command.arg("-c").arg(script);
         Ok(command)
+    }
+}
+
+/// Random bytes from the operating system.
+pub mod random {
+    use std::io;
+
+    /// Fill `bytes` from the system's random source: `/dev/urandom` on Unix,
+    /// `BCryptGenRandom` on Windows.
+    pub fn fill(bytes: &mut [u8]) -> io::Result<()> {
+        crate::imp::random_fill(bytes)
     }
 }
 
@@ -936,6 +982,36 @@ mod tests {
         assert_eq!(
             dirs.cache_root.as_deref(),
             Some(Path::new("C:/Users/u/AppData/Local/roomia/cache"))
+        );
+    }
+
+    #[test]
+    fn windows_rules_take_home_and_absolute_xdg_folders_first() {
+        let dirs = dirs::resolve_windows(&env(&[
+            ("HOME", "C:/h"),
+            ("USERPROFILE", "C:/Users/u"),
+            ("APPDATA", "C:/Users/u/AppData/Roaming"),
+            ("LOCALAPPDATA", "C:/Users/u/AppData/Local"),
+            (
+                "XDG_CONFIG_HOME",
+                if cfg!(windows) {
+                    "C:/h/config"
+                } else {
+                    "/h/config"
+                },
+            ),
+            ("XDG_STATE_HOME", "relative/state"),
+        ]));
+        assert_eq!(dirs.home.as_deref(), Some(Path::new("C:/h")));
+        let config = if cfg!(windows) {
+            "C:/h/config/roomia"
+        } else {
+            "/h/config/roomia"
+        };
+        assert_eq!(dirs.config_root.as_deref(), Some(Path::new(config)));
+        assert_eq!(
+            dirs.state_root.as_deref(),
+            Some(Path::new("C:/Users/u/AppData/Local/roomia/state"))
         );
     }
 

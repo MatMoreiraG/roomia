@@ -325,7 +325,7 @@ impl Mailbox {
     }
 
     fn lock(&self) -> Result<UnlockOnDrop> {
-        let lock = File::open(&self.dir)?;
+        let lock = roomia_platform::fs::open_dir_lock(&self.dir)?;
         lock.lock()?;
         Ok(UnlockOnDrop(lock))
     }

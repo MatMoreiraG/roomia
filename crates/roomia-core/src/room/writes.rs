@@ -108,7 +108,7 @@ type Journal = BTreeMap<String, Entry>;
 
 fn lock(room: &Path) -> Result<(PathBuf, UnlockOnDrop)> {
     let directory = state::directory(&format!("room-writes/{}", state::path_digest(room)))?;
-    let lock = File::open(&directory)?;
+    let lock = roomia_platform::fs::open_dir_lock(&directory)?;
     lock.lock()?;
     Ok((directory.join("writes.json"), UnlockOnDrop(lock)))
 }

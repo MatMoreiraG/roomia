@@ -1330,6 +1330,7 @@ dependencies = [
  "nix",
  "serde",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

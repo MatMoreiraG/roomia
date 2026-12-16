@@ -940,7 +940,7 @@ fn edit_routing(
     edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<bool>,
 ) -> Result<bool> {
     let path = room.ensure_routing_config()?;
-    let lock = fs::File::open(room.path())?;
+    let lock = roomia_platform::fs::open_dir_lock(room.path())?;
     lock.lock()?;
     let _lock = crate::state::UnlockOnDrop(lock);
     // The profile writers (leader changes, the Settings window, reset) hold this lock while

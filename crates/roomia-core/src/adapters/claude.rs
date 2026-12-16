@@ -1184,7 +1184,7 @@ mod tests {
             "fake job",
             |job| {
                 id = job.to_owned();
-                let mut cmd = Command::new("/bin/sh");
+                let mut cmd = roomia_platform::shell::posix();
                 cmd.args(["-c", script]);
                 let limits = ProcessLimits::from(Duration::from_secs(60))
                     .with_grace(idle, grace)

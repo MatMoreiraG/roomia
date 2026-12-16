@@ -15,8 +15,7 @@
 //! by a newer roomia reads as [`Kind::Other`], so an older app still shows and answers it.
 
 use std::{
-    fs::{self, File},
-    io,
+    fs, io,
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -291,7 +290,8 @@ fn path(room: &Path, id: &str) -> Result<PathBuf> {
 fn lock(room: &Path) -> Result<UnlockOnDrop> {
     let dir = dir(room);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let file = File::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
+    let file = roomia_platform::fs::open_dir_lock(&dir)
+        .with_context(|| format!("opening {}", dir.display()))?;
     file.lock()?;
     Ok(UnlockOnDrop(file))
 }

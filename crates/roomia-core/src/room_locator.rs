@@ -371,7 +371,10 @@ pub(crate) fn directory_at(
         return Ok(None);
     }
     match fs::symlink_metadata(&canonical) {
-        Ok(metadata) if metadata.is_dir() => Ok(Some((canonical, DirectoryId::of(&metadata)?))),
+        Ok(metadata) if metadata.is_dir() => Ok(Some((
+            canonical.clone(),
+            DirectoryId::of_link_path(&canonical)?,
+        ))),
         Ok(_) => Ok(None),
         Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),

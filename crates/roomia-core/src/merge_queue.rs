@@ -2205,12 +2205,7 @@ impl Drop for EntryGuard<'_> {
 fn open_lock(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    options.open(path)
+    roomia_platform::fs::open_nofollow(path, &mut options)
 }
 
 fn project_head(room: &Room) -> Result<String> {

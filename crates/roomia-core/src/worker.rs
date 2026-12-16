@@ -4,7 +4,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -642,7 +641,7 @@ fn requeue_parts(name: &str) -> Option<(&str, &str)> {
 }
 
 fn verify(room: &Room, script: &str) -> (bool, String) {
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = roomia_platform::shell::posix();
     // Merge streams before executing so the output tail keeps its original order.
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{script}"))
@@ -669,6 +668,7 @@ fn verify(room: &Room, script: &str) -> (bool, String) {
 mod tests {
     use super::*;
     use crate::{adapter::Adapter, quota::Quota};
+    use std::process::Command;
 
     #[test]
     fn worker_status_reads_the_lock_through_a_read_only_descriptor() -> Result<()> {
@@ -993,7 +993,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         doc_fixture(dir.path())?;
         let check = |draft: &str| -> Result<(bool, String)> {
-            let output = Command::new("/bin/sh")
+            let output = roomia_platform::shell::posix()
                 .arg(DOC_CHECK)
                 .arg(draft)
                 .current_dir(dir.path())

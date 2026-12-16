@@ -248,6 +248,59 @@ pub(crate) fn file_key(_meta: &Metadata) -> Option<(u64, u64)> {
     None
 }
 
+pub(crate) fn random_fill(bytes: &mut [u8]) -> io::Result<()> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+
+    for chunk in bytes.chunks_mut(u32::MAX as usize) {
+        // SAFETY: the buffer and its length come from one live slice.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::other(format!(
+                "BCryptGenRandom failed with status {status:#x}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn handle_key(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    // SAFETY: the handle is open for the life of `file`; the call only fills `info`.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+
+pub(crate) fn path_key(path: &Path, follow: bool) -> io::Result<(u64, u64)> {
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(flags)
+        .open(path)?;
+    handle_key(&file)
+}
+
 pub(crate) fn link_count(_meta: &Metadata) -> u64 {
     1
 }
@@ -256,12 +309,30 @@ pub(crate) fn allocated_bytes(meta: &Metadata) -> u64 {
     meta.file_size()
 }
 
-/// Windows cannot open a directory like a file with `std`, so lock a file in it.
+/// Windows cannot lock a directory, so lock a named stream of it, which listings (and git)
+/// never show. File systems without named streams (FAT, some network shares) get a
+/// `.roomia.lock` file in the directory instead.
 pub(crate) fn open_lock_target(dir: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(".roomia.lock"))
+    let open = |path: &Path| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    };
+    if !fs::metadata(dir)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "not a directory",
+        ));
+    }
+    let mut stream = dir.as_os_str().to_owned();
+    stream.push(":roomia.lock");
+    match open(Path::new(&stream)) {
+        Ok(file) => Ok(file),
+        Err(_) => open(&dir.join(".roomia.lock")),
+    }
 }
 
 /// `std` cannot open a directory to flush it on Windows, and NTFS commits renames itself.

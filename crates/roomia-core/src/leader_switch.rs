@@ -109,7 +109,7 @@ fn cancel_matching(room: &Room, id: Option<&str>) -> Result<()> {
 }
 
 fn lock(room: &Room) -> Result<UnlockOnDrop> {
-    let directory = fs::File::open(room.path())?;
+    let directory = roomia_platform::fs::open_dir_lock(room.path())?;
     directory.lock()?;
     Ok(UnlockOnDrop(directory))
 }

@@ -2032,7 +2032,7 @@ pub(crate) fn lock_parent(path: &Path) -> Result<fs::File, SaveError> {
         .unwrap_or_else(|| Path::new("."));
     let io = |error: io::Error| SaveError::Io(format!("locking {}: {error}", parent.display()));
     fs::create_dir_all(parent).map_err(io)?;
-    let lock = fs::File::open(parent).map_err(io)?;
+    let lock = roomia_platform::fs::open_dir_lock(parent).map_err(io)?;
     lock.lock().map_err(io)?;
     Ok(lock)
 }

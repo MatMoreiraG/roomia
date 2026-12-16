@@ -132,7 +132,7 @@ impl RoomFence {
                 return Err(error).with_context(|| format!("opening room {}", path.display()));
             }
         };
-        if crate::room_identity::DirectoryId::of(&handle.metadata()?)? != *directory {
+        if crate::room_identity::DirectoryId::of_file(&handle)? != *directory {
             return Err(moved("now names another directory"));
         }
         if let Some(id) = &self.id
@@ -351,7 +351,7 @@ impl Room {
             .context("could not open room")?;
         anyhow::ensure!(path.is_dir(), "room path is not a directory");
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        let directory = crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&path)?)?;
+        let directory = crate::room_identity::DirectoryId::of_link_path(&path)?;
         anyhow::ensure!(Self::is_initialized(&path), "room is not initialized");
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let room_id = crate::room_identity::read_marker(&path).ok().flatten();
@@ -380,8 +380,7 @@ impl Room {
         };
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         anyhow::ensure!(
-            crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&room.path)?)?
-                == room.directory,
+            crate::room_identity::DirectoryId::of_link_path(&room.path)? == room.directory,
             "room directory changed while opening {}",
             room.path.display()
         );
@@ -485,8 +484,7 @@ impl Room {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(crate) fn verify_directory(&self) -> Result<()> {
         anyhow::ensure!(
-            crate::room_identity::DirectoryId::of(&fs::symlink_metadata(&self.path)?)?
-                == self.directory,
+            crate::room_identity::DirectoryId::of_link_path(&self.path)? == self.directory,
             "room directory changed at {}",
             self.path.display()
         );
@@ -501,7 +499,7 @@ impl Room {
         &self,
         canonical: &Path,
     ) -> Result<crate::room_identity::DirectoryId> {
-        let current = crate::room_identity::DirectoryId::of(&fs::symlink_metadata(canonical)?)?;
+        let current = crate::room_identity::DirectoryId::of_link_path(canonical)?;
         anyhow::ensure!(
             self.workspace_directory
                 .as_ref()
@@ -709,7 +707,7 @@ pub fn workspace_base(room: &Path) -> PathBuf {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn workspace_directory(path: &Path) -> Option<crate::room_identity::DirectoryId> {
-    crate::room_identity::DirectoryId::of(&fs::metadata(path).ok()?).ok()
+    crate::room_identity::DirectoryId::of_path(path).ok()
 }
 
 /// Resolves a `workspace.path` value (relative or absolute) for `room`.

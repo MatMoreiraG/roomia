@@ -5,8 +5,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::{self, File},
-    io,
+    fs, io,
     path::{Component, Path, PathBuf},
     process::Command,
     time::Duration,
@@ -681,7 +680,7 @@ pub fn detect_config(room: &Room, write: bool) -> Result<String> {
         languages::propose(room.path(), &stored)?;
     }
     if write && !detected.is_empty() {
-        let lock = File::open(room.path())?;
+        let lock = roomia_platform::fs::open_dir_lock(room.path())?;
         lock.lock()?;
         let path = room.path().join("room.toml");
         let original = match fs::read_to_string(&path) {
@@ -1117,7 +1116,7 @@ fn execute(
     cancelled: &impl Fn() -> bool,
     learn: Option<admission_costs::Learn<'_>>,
 ) -> Execution {
-    let mut command = Command::new("/bin/sh");
+    let mut command = roomia_platform::shell::posix();
     // Merge streams before executing so the output tail keeps its original order.
     command
         .arg("-c")

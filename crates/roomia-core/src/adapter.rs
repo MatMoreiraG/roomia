@@ -638,7 +638,7 @@ fn read_interrupted(marker: &Path) -> Result<BTreeSet<String>> {
 /// finish concurrently, so the update re-reads the marker under the room lock (the one
 /// `Room::set_session` uses) instead of writing back what the call read when it started.
 fn mark_interrupted(room: &Room, marker: &Path, id: &str, interrupted: bool) -> Result<()> {
-    let lock = fs::File::open(room.path())?;
+    let lock = roomia_platform::fs::open_dir_lock(room.path())?;
     lock.lock()?;
     let mut sessions = read_interrupted(marker)?;
     let changed = if interrupted {
@@ -3382,7 +3382,7 @@ mod tests {
             idle: Some(idle),
             ..hard.into()
         };
-        let mut silent = Command::new("/bin/sh");
+        let mut silent = roomia_platform::shell::posix();
         silent.args(["-c", "/bin/sleep 5"]);
         let error = spawn(silent, limits, |_| Ok(())).err().unwrap();
         assert!(
@@ -3390,7 +3390,7 @@ mod tests {
         );
 
         for output in ["printf x", "printf x >&2"] {
-            let mut active = Command::new("/bin/sh");
+            let mut active = roomia_platform::shell::posix();
             active.args([
                 "-c",
                 &format!("while :; do {output}; /bin/sleep 0.05; done"),
@@ -3400,7 +3400,7 @@ mod tests {
                 matches!(error.downcast_ref::<CallTimeout>(), Some(CallTimeout::Hard(limit)) if *limit == hard)
             );
         }
-        let mut succeeds = Command::new("/bin/sh");
+        let mut succeeds = roomia_platform::shell::posix();
         succeeds.args([
             "-c",
             "for n in 1 2 3 4 5; do printf x; /bin/sleep 0.08; done",
@@ -3433,7 +3433,7 @@ mod tests {
             dir.path().display()
         );
         let run = || {
-            let mut cmd = Command::new("/bin/sh");
+            let mut cmd = roomia_platform::shell::posix();
             cmd.args(["-c", &script]);
             spawn(cmd, limits, |_| Ok(()))
         };
@@ -3458,7 +3458,7 @@ mod tests {
             vec![dir.path().to_owned()],
             Duration::from_millis(50),
         );
-        let mut silent = Command::new("/bin/sh");
+        let mut silent = roomia_platform::shell::posix();
         silent.args(["-c", "/bin/sleep 5"]);
         let error = spawn(silent, limits, |_| Ok(())).err().unwrap();
         assert!(matches!(

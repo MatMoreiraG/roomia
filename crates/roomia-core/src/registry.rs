@@ -249,15 +249,14 @@ pub(crate) fn storage_key(dir: &Path, room: &Room) -> Result<String> {
         if key_owner(dir, &legacy)?.is_some() {
             // Legacy enrollment looks up the key this spelling used before the rename.
             // An unbound replacement uses its own directory identity for these stores.
-            let directory = DirectoryId::of(&fs::metadata(room.path())?)?;
+            let directory = DirectoryId::of_path(room.path())?;
             return unbound_room_key(&legacy, &directory);
         }
         return Ok(legacy);
     };
     let binding = Binding::read(&dir.join("by-id"), &id)?.context("room binding is missing")?;
     ensure!(
-        binding.room == room.path()
-            && DirectoryId::of(&fs::metadata(room.path())?)? == binding.room_directory,
+        binding.room == room.path() && DirectoryId::of_path(room.path())? == binding.room_directory,
         "room binding path changed"
     );
     let key = binding_key(dir, &binding.room_key, &id)?;
@@ -513,7 +512,7 @@ pub fn prune_missing(confirm: bool) -> Result<Pruned> {
 }
 
 fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Pruned> {
-    let folder = match fs::File::open(dir) {
+    let folder = match roomia_platform::fs::open_dir_lock(dir) {
         Ok(folder) => folder,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Pruned::default()),
         Err(error) => return Err(error).with_context(|| format!("open {}", dir.display())),

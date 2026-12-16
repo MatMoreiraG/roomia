@@ -2,7 +2,7 @@
 //! per account in roomia's cache.
 
 use std::{
-    fs::{self, File},
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -28,7 +28,7 @@ pub(crate) fn claude_cache_dir(home: &Path, config_dir: Option<&Path>) -> PathBu
 
 pub(crate) fn write_claude_cache(cache: &Path, event: &Value) -> Result<()> {
     fs::create_dir_all(cache)?;
-    let lock = File::open(cache)?;
+    let lock = roomia_platform::fs::open_dir_lock(cache)?;
     lock.lock()?;
     let _guard = crate::state::UnlockOnDrop(lock);
     let path = cache.join(CLAUDE_CACHE);
@@ -129,7 +129,7 @@ fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> R
     }
 
     fs::create_dir_all(cache)?;
-    let lock = File::open(cache)?;
+    let lock = roomia_platform::fs::open_dir_lock(cache)?;
     // A status line can wait for the next refresh if another process owns the cache.
     if let Err(error) = lock.try_lock() {
         return match error {

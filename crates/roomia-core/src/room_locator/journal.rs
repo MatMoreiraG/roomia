@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Component, Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -759,7 +759,7 @@ fn start(
         .context("workspace has no parent")?;
     let target = parent_path.join(name);
     let parent = open_directory(parent_path)?;
-    let parent_id = DirectoryId::of(&parent.metadata()?)?;
+    let parent_id = DirectoryId::of_file(&parent)?;
     check_workspace_pending(&store.root, &before.workspace)?;
     check_workspace_pending(&store.root, &target)?;
     let workspace_key =
@@ -868,7 +868,7 @@ fn start(
         create_directory(marker.parent().context("operation marker has no parent")?)?;
     }
     let mut nonce = [0_u8; 16];
-    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    roomia_platform::random::fill(&mut nonce)?;
     journal.operation = format!("{:032x}", u128::from_ne_bytes(nonce));
     let probe = store
         .identities
@@ -936,7 +936,7 @@ fn recover(
         .context("workspace has no parent")?;
     let parent = open_directory(parent_path)?;
     ensure!(
-        DirectoryId::of(&parent.metadata()?)? == journal.parent,
+        DirectoryId::of_file(&parent)? == journal.parent,
         "rename parent identity changed"
     );
     let before_move = !matches_workspace(&location.workspace, &journal)?;
@@ -1500,7 +1500,7 @@ fn matches_workspace(path: &Path, journal: &Journal) -> Result<bool> {
 fn guard_room(binding: &Binding, path: &Path) -> Result<UnlockOnDrop> {
     let room = open_directory(path)?;
     ensure!(
-        DirectoryId::of(&room.metadata()?)? == binding.room_directory,
+        DirectoryId::of_file(&room)? == binding.room_directory,
         "rename room identity changed"
     );
     room.try_lock().with_context(|| {

@@ -262,7 +262,7 @@ fn try_admit(
     policy: &Policy,
 ) -> io::Result<Result<Reservation, String>> {
     fs::create_dir_all(dir)?;
-    let lock = fs::File::open(dir)?;
+    let lock = roomia_platform::fs::open_dir_lock(dir)?;
     lock.lock()?;
     let _lock = UnlockOnDrop(lock);
     let (reserved_mb, running) = live_entries(dir, birth)?;

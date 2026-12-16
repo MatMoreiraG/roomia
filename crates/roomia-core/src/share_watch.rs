@@ -344,7 +344,7 @@ mod tests {
             Utc::now(),
             Instant::now() + Duration::from_millis(250),
         );
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = roomia_platform::shell::posix();
         cmd.args(["-c", "(/bin/sleep 1; printf late-output) & exit 0"]);
         let output = crate::adapter::spawn(
             cmd,

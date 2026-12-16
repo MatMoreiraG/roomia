@@ -44,7 +44,7 @@ impl<'de> Deserialize<'de> for RoomId {
 impl RoomId {
     fn new() -> Result<Self> {
         let mut bytes = [0_u8; 16];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        roomia_platform::random::fill(&mut bytes)?;
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         let hex = format!("{:032x}", u128::from_be_bytes(bytes));
@@ -85,14 +85,42 @@ pub(crate) struct DirectoryId {
 }
 
 impl DirectoryId {
-    pub(crate) fn of(metadata: &fs::Metadata) -> Result<Self> {
+    fn from_key(metadata: &fs::Metadata, key: roomia_platform::fs::FileKey) -> Result<Self> {
         ensure!(metadata.is_dir(), "expected a room or workspace directory");
-        let key = roomia_platform::fs::file_key(metadata)
-            .context("this platform cannot identify a directory")?;
         Ok(Self {
             device: key.device(),
             inode: key.inode(),
         })
+    }
+
+    /// The directory open as `file`.
+    pub(crate) fn of_file(file: &fs::File) -> Result<Self> {
+        Self::from_key(&file.metadata()?, roomia_platform::fs::handle_key(file)?)
+    }
+
+    /// The directory at `path`, following a final symlink.
+    pub(crate) fn of_path(path: &Path) -> Result<Self> {
+        Self::at(path, true)
+    }
+
+    /// The directory at `path` itself; a symlink there is not a directory.
+    pub(crate) fn of_link_path(path: &Path) -> Result<Self> {
+        Self::at(path, false)
+    }
+
+    fn at(path: &Path, follow: bool) -> Result<Self> {
+        let metadata = if follow {
+            fs::metadata(path)?
+        } else {
+            fs::symlink_metadata(path)?
+        };
+        // Unix reads the key from the same metadata; Windows has to open the directory for it.
+        let key = match roomia_platform::fs::file_key(&metadata) {
+            Some(key) => key,
+            None if metadata.is_dir() => roomia_platform::fs::path_key(path, follow)?,
+            None => anyhow::bail!("expected a room or workspace directory"),
+        };
+        Self::from_key(&metadata, key)
     }
 }
 
@@ -208,9 +236,19 @@ pub(crate) fn enroll_if_possible(room: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The directory under `lock`. Unix locks the room directory itself and reads it from that
+/// descriptor; Windows locks a stream of it, so it reads the path while holding the lock.
+fn locked_directory(room: &Path, lock: &UnlockOnDrop) -> Result<DirectoryId> {
+    if cfg!(unix) {
+        DirectoryId::of_file(&lock.0)
+    } else {
+        DirectoryId::of_path(room)
+    }
+}
+
 fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
     let room = room.canonicalize()?;
-    let directory = DirectoryId::of(&fs::metadata(&room)?)?;
+    let directory = DirectoryId::of_path(&room)?;
     if let Some(id) = read_marker(&room)?
         && let Some(binding) = Binding::read(dir, &id)?
         && binding.verify_owner(&room, &directory).is_ok()
@@ -220,16 +258,16 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
 
     // Lock order: room directory, then identity registry. Re-read after locking to pick up an
     // enrollment made by another process. Ordinary activity updates do not take these locks.
-    let room_lock = File::open(&room)?;
+    let room_lock = roomia_platform::fs::open_dir_lock(&room)?;
     room_lock.lock()?;
     let room_lock = UnlockOnDrop(room_lock);
     ensure!(
-        directory == DirectoryId::of(&room_lock.0.metadata()?)?,
+        directory == locked_directory(&room, &room_lock)?,
         "room directory changed"
     );
     let marker = read_marker(&room)?;
     fs::create_dir_all(dir)?;
-    let registry_lock = File::open(dir)?;
+    let registry_lock = roomia_platform::fs::open_dir_lock(dir)?;
     registry_lock.lock()?;
     let registry_lock = UnlockOnDrop(registry_lock);
     if let Some(id) = &marker
@@ -281,7 +319,7 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
             },
         };
         let workspace = configured.workspace().canonicalize()?;
-        let workspace_directory = DirectoryId::of(&fs::metadata(&workspace)?)?;
+        let workspace_directory = DirectoryId::of_path(&workspace)?;
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let workspace_key = crate::room_locator::workspace_key(
             dir.parent()
@@ -307,7 +345,7 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
             workspace_directory,
             workspace_key,
             workspace,
-            room_directory: DirectoryId::of(&room_lock.0.metadata()?)?,
+            room_directory: locked_directory(&room, &room_lock)?,
             room_key,
         };
         atomic_write(&id.binding_path(dir), &serde_json::to_vec_pretty(&binding)?)?;
@@ -318,7 +356,7 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
     // marker without generating a second UUID or changing its frozen keys.
     if marker.is_none() {
         ensure!(
-            directory == DirectoryId::of(&fs::metadata(&room)?)?,
+            directory == DirectoryId::of_path(&room)?,
             "room directory changed"
         );
         atomic_write(&room.join(MARKER), format!("{VERSION} {id}\n").as_bytes())?;
@@ -362,8 +400,8 @@ fn adopt_moved(dir: &Path, binding: &Binding, room: &Path) -> Result<bool> {
         workspace: location.workspace.clone(),
         room_key: location.room_key.clone(),
         workspace_key: location.workspace_key.clone(),
-        room_directory: DirectoryId::of(&fs::metadata(&location.room)?)?,
-        workspace_directory: DirectoryId::of(&fs::metadata(&location.workspace)?)?,
+        room_directory: DirectoryId::of_path(&location.room)?,
+        workspace_directory: DirectoryId::of_path(&location.workspace)?,
         ..binding.clone()
     };
     // Move the activity entry first, so a failure of the binding write leaves a state the next

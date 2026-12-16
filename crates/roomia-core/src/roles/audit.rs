@@ -513,7 +513,7 @@ exit 1
 pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) -> Result<PathBuf> {
     let directory = state::directory(&format!("hooks/{}", state::digest(HOOK.as_bytes())))?;
     state::external(&directory, room)?;
-    let lock = File::open(&directory)?;
+    let lock = roomia_platform::fs::open_dir_lock(&directory)?;
     lock.lock()?;
     let _guard = state::UnlockOnDrop(lock);
     for hook in ["pre-commit", "pre-push", "pre-rebase"] {

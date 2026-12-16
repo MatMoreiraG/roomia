@@ -437,13 +437,10 @@ pub fn new_session_uuid() -> String {
 }
 
 fn random_bytes(bytes: &mut [u8]) {
-    if fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(bytes))
-        .is_ok()
-    {
+    if roomia_platform::random::fill(bytes).is_ok() {
         return;
     }
-    // Without /dev/urandom: the clock and process id, enough to tell runs apart.
+    // Without a system random source: the clock and process id, enough to tell runs apart.
     let seed = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|since| since.as_nanos())
@@ -982,7 +979,7 @@ mod tests {
     }
 
     fn sleeper_with_default_hup(run: &str, script: &str) -> std::process::Child {
-        let mut command = Command::new("/bin/sh");
+        let mut command = roomia_platform::shell::posix();
         command
             .args(["-c", script])
             .env(RUN_VAR, run)
@@ -1250,7 +1247,7 @@ mod tests {
     fn losing_the_run_marker_does_not_confirm_exit() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
-        let mut leader = Command::new("/bin/sh")
+        let mut leader = roomia_platform::shell::posix()
             .args([
                 "-c",
                 "read -r line; exec /usr/bin/env -u ROOMIA_LEADER_RUN /bin/sleep 30",
@@ -1282,7 +1279,7 @@ mod tests {
     #[test]
     fn a_gone_leader_is_not_signalled() {
         let run = new_run_id();
-        let mut child = Command::new("/bin/sh")
+        let mut child = roomia_platform::shell::posix()
             .args(["-c", "exit 0"])
             .env(RUN_VAR, &run)
             .spawn()

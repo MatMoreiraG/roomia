@@ -1437,7 +1437,7 @@ impl Jobs {
         if !self.0.is_dir() {
             return Ok(Some(Vec::new()));
         }
-        let lock = File::open(&self.0)?;
+        let lock = roomia_platform::fs::open_dir_lock(&self.0)?;
         if wait {
             lock.lock()?;
         } else if lock.try_lock().is_err() {
@@ -1697,7 +1697,7 @@ impl Jobs {
             return;
         }
         let jobs = Self::at(room.join("jobs"));
-        let Ok(lock) = File::open(&jobs.0) else {
+        let Ok(lock) = roomia_platform::fs::open_dir_lock(&jobs.0) else {
             return;
         };
         if lock.try_lock().is_err() {

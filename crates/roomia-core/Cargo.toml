@@ -24,6 +24,9 @@ tempfile = { workspace = true, optional = true }
 toml = "1.2"
 toml_edit = "0.25"
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs", "poll", "term"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["fs", "inotify", "poll", "term"] }
 
