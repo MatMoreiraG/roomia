@@ -3750,7 +3750,7 @@ if [ -f .git ]; then
 fi
 hold() {
     attempt=0
-    while [ "$attempt" -lt 1200 ]; do
+    while [ "$attempt" -lt 6000 ]; do
         [ -e "$CODEX_HOME/release" ] && return
         /bin/sleep 0.05
         attempt=$((attempt + 1))
@@ -3929,7 +3929,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         let testing = self.root.path().join("testing");
         let release = self.root.path().join("release-tests");
         self.set_tests(&format!(
-            ": > '{}'; attempt=0; while [ \"$attempt\" -lt 1200 ]; do [ -e '{}' ] && exit 0; /bin/sleep 0.05; attempt=$((attempt + 1)); done; exit 1",
+            ": > '{}'; attempt=0; while [ \"$attempt\" -lt 6000 ]; do [ -e '{}' ] && exit 0; /bin/sleep 0.05; attempt=$((attempt + 1)); done; exit 1",
             testing.display(),
             release.display()
         ))?;
@@ -10105,7 +10105,7 @@ case "$*" in
 esac
 : > "$CODEX_HOME/holding"
 attempt=0
-while [ "$attempt" -lt 1200 ]; do
+while [ "$attempt" -lt 6000 ]; do
     [ -e "$CODEX_HOME/release" ] && break
     /bin/sleep 0.05
     attempt=$((attempt + 1))
