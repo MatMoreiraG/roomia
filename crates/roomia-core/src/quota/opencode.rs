@@ -1129,8 +1129,11 @@ mod tests {
     #[test]
     fn only_the_accounts_own_free_window_holds_a_model_of_another_provider() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        // An isolated `config_dir` puts the account and provider caches in their own folder
+        // (keyed by the temp path), so the shared root caches are never read or written.
         let config = Config {
             home: dir.path().to_owned(),
+            config_dir: Some(dir.path().to_owned()),
             ..Config::default()
         };
         let now = at("2026-12-13T10:00:00Z");
