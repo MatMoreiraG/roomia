@@ -223,8 +223,7 @@ fn executable_path(room: &Path, name: &OsStr) -> Option<PathBuf> {
         return is_executable(&path).then_some(path);
     }
     env::split_paths(&env::var_os("PATH")?)
-        .map(|dir| room.join(dir).join(name))
-        .find(|path| is_executable(path))
+        .find_map(|dir| roomia_platform::fs::program_in(&room.join(dir), name))
 }
 
 /// One agent as a room may call it: adapter, optional config directory and the account behind it.
@@ -991,7 +990,7 @@ mod tests {
 
     fn check_status_commands(agent: Agent, variable: &str, expected_args: &str) -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let workspace = temp.path().canonicalize()?;
+        let workspace = roomia_platform::fs::canonicalize(temp.path())?;
         let config_dir = workspace.join("account");
         fs::create_dir(&config_dir)?;
         let (program, args) = agent.status_command().unwrap();

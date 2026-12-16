@@ -34,6 +34,19 @@ pub(crate) fn birth(pid: u32) -> Option<u64> {
         .then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
 
+/// Whether `pid` exists and has not exited: a zombie counts as gone.
+pub(crate) fn alive(pid: u32) -> bool {
+    if let Some(info) = bsd_info(pid) {
+        return info.pbi_status != libc::SZOMB;
+    }
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    let result = unsafe { libc::kill(raw, 0) };
+    result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 /// The raw `KERN_PROCARGS2` block: argc, the executable path, then arguments and environment.
 fn process_arguments(pid: u32) -> io::Result<Vec<u8>> {
     let pid = i32::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;

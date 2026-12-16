@@ -125,7 +125,7 @@ fn release_into(room: &Room, id: &str, release: &mut Release) -> Result<()> {
     let moved = match fs::symlink_metadata(&checkout) {
         Ok(meta) if meta.is_dir() => {
             ensure!(
-                checkout.canonicalize()? == checkout,
+                roomia_platform::fs::canonicalize(&checkout)? == checkout,
                 "the job checkout path {} was redirected",
                 checkout.display()
             );
@@ -403,7 +403,7 @@ mod tests {
 
     fn project() -> Result<(tempfile::TempDir, Room)> {
         let dir = tempfile::tempdir()?;
-        let project = dir.path().canonicalize()?.join("project");
+        let project = roomia_platform::fs::canonicalize(dir.path())?.join("project");
         fs::create_dir(&project)?;
         worktree_git(&project, ["init", "-q", "-b", "main"])?;
         fs::write(project.join(".gitignore"), "target/\n")?;

@@ -918,7 +918,7 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().expect("temporary folder");
-        let workspace = dir.path().canonicalize().expect("canonical folder");
+        let workspace = roomia_platform::fs::canonicalize(dir.path()).expect("canonical folder");
         let room = workspace.join(".roomia");
         std::fs::create_dir_all(&room).expect("room folder");
         let vault = Vault::init(&room, &workspace).expect("vault init");

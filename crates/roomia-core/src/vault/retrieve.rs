@@ -1005,7 +1005,7 @@ fn normalize_queries(paths: &[String]) -> Vec<String> {
 
 /// Extracts workspace-relative path candidates from task text.
 pub fn extract_paths(task: &str, workspace: &Path) -> Vec<String> {
-    let canonical_ws = workspace.canonicalize().ok();
+    let canonical_ws = roomia_platform::fs::canonicalize(workspace).ok();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
 
@@ -1132,7 +1132,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().expect("temporary folder");
-        let workspace = dir.path().canonicalize().expect("canonical");
+        let workspace = roomia_platform::fs::canonicalize(dir.path()).expect("canonical");
         let room = workspace.join(".roomia");
         fs::create_dir_all(&room).expect("room");
         fs::create_dir_all(workspace.join("src")).expect("src");

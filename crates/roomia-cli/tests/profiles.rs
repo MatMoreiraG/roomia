@@ -253,7 +253,7 @@ fn init_without_a_name_uses_standard_and_matches_a_room_made_before_profiles() -
     );
     assert_eq!(
         Room::open(&room)?.workspace(),
-        fixture.project().canonicalize()?
+        roomia_core::platform::os::fs::canonicalize(fixture.project())?
     );
     // Running init again keeps the room as it is.
     fs::write(room.join("board.md"), "kept")?;
@@ -430,7 +430,13 @@ fn room_refuses_to_start_and_lists_every_problem() -> Result<()> {
     let path = fixture.room().join("room.toml");
     let config = fs::read_to_string(&path)?;
     fs::write(&path, format!("{config}\n[calls]\ntimeot = \"5m\"\n"))?;
-    for command in [&["mcp"][..], &["worker", "--once"]] {
+    // `roomia worker` exists only on Linux.
+    let commands: &[&[&str]] = if cfg!(target_os = "linux") {
+        &[&["mcp"], &["worker", "--once"]]
+    } else {
+        &[&["mcp"]]
+    };
+    for &command in commands {
         let output = fixture.roomia(command)?;
         assert!(!output.status.success(), "{command:?} started");
         let error = stderr(&output);

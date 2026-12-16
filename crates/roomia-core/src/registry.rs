@@ -172,7 +172,7 @@ impl RoomPaths {
 
     /// Locates the room at a current path. A marker is only accepted at the verified directory.
     pub fn current(&self, path: &Path) -> Option<RoomLocation> {
-        let path = path.canonicalize().ok()?;
+        let path = roomia_platform::fs::canonicalize(path).ok()?;
         let id = crate::room_identity::read_marker(&path).ok()??;
         let location = self.locate(&id).ok()?;
         (location.room == path).then_some(location)
@@ -412,7 +412,7 @@ const TEMPORARY_MARKER: &str = ".temporary";
 
 pub(crate) fn is_temporary(dir: &Path, room: &Path) -> bool {
     let worktrees = dir.with_file_name("worktrees");
-    let worktrees = worktrees.canonicalize().unwrap_or(worktrees);
+    let worktrees = roomia_platform::fs::canonicalize(&worktrees).unwrap_or(worktrees);
     room.starts_with(worktrees) || room.join(TEMPORARY_MARKER).is_file()
 }
 
@@ -590,7 +590,7 @@ pub fn forget_room(room: &Room) -> Result<bool> {
     if !dir.is_dir() {
         return Ok(false);
     }
-    let dir = dir.canonicalize()?;
+    let dir = roomia_platform::fs::canonicalize(&dir)?;
     state::external(&dir, room)?;
     let _lock = lock_updates(&dir)?;
     let path = keyed_entry(&dir, &key_for_path(&dir, room.path())?);
@@ -680,7 +680,7 @@ pub(crate) fn seated_elsewhere(own: &Path, agent: &str) -> usize {
 }
 
 fn seated_in(dir: &Path, own: &Path, agent: &str) -> usize {
-    let own = own.canonicalize().unwrap_or_else(|_| own.to_owned());
+    let own = roomia_platform::fs::canonicalize(own).unwrap_or_else(|_| own.to_owned());
     entries(dir)
         .filter(|entry| entry.room != own)
         .map(|entry| {
@@ -773,7 +773,7 @@ fn other_rooms_in(
     now: DateTime<Utc>,
     recent: impl Fn(&Path) -> TimeDelta,
 ) -> Vec<PathBuf> {
-    let own = own.canonicalize().unwrap_or_else(|_| own.to_owned());
+    let own = roomia_platform::fs::canonicalize(own).unwrap_or_else(|_| own.to_owned());
     let mut rooms = entries(dir)
         .filter(|entry| {
             entry.room.is_absolute()
@@ -809,7 +809,7 @@ mod tests {
     fn room(dir: &Path, name: &str) -> Result<PathBuf> {
         let room = dir.join(name).join(".roomia");
         fs::create_dir_all(room.join("jobs"))?;
-        Ok(room.canonicalize()?)
+        Ok(roomia_platform::fs::canonicalize(&room)?)
     }
 
     fn me() -> Process {
@@ -908,7 +908,7 @@ mod tests {
 
         let moved_project = root.path().join("moved");
         fs::rename(&project, &moved_project)?;
-        let moved = moved_project.join(".roomia").canonicalize()?;
+        let moved = roomia_platform::fs::canonicalize(moved_project.join(".roomia"))?;
         register_room(&moved, now() + TimeDelta::seconds(1))?;
 
         assert_eq!(read_entry(&old_path).unwrap().room, moved);
@@ -942,7 +942,7 @@ mod tests {
         fs::create_dir_all(copy.join("jobs"))?;
         fs::write(copy.join("sessions.json"), "{}\n")?;
         fs::copy(room.path().join("room-id"), copy.join("room-id"))?;
-        let copy = copy.canonicalize()?;
+        let copy = roomia_platform::fs::canonicalize(&copy)?;
         assert!(register_room(&copy, now()).is_err());
         assert_eq!(read_entry(&recorded).unwrap().room, room.path());
         assert!(!entry_path(&dir, &copy).exists());
@@ -968,7 +968,7 @@ mod tests {
 
         let moved_project = root.path().join("moved");
         fs::rename(&project, &moved_project)?;
-        let moved = moved_project.join(".roomia").canonicalize()?;
+        let moved = roomia_platform::fs::canonicalize(moved_project.join(".roomia"))?;
         assert!(register_room(&moved, now() + TimeDelta::seconds(1)).is_err());
         assert_eq!(read_entry(&recorded).unwrap().room, room.path());
         assert!(!entry_path(&dir, &moved).exists());

@@ -1524,7 +1524,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().expect("temporary folder");
-        let workspace = dir.path().canonicalize().expect("canonical");
+        let workspace = roomia_platform::fs::canonicalize(dir.path()).expect("canonical");
         let room = workspace.join(".roomia");
         fs::create_dir_all(&room).expect("room");
         let vault = Vault::init(&room, &workspace).expect("vault");

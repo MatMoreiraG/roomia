@@ -222,7 +222,7 @@ fn run(base: &Command, args: &[&str]) -> Result<(), String> {
 fn same_path(a: &Path, b: &Path) -> bool {
     a == b
         || matches!(
-            (a.canonicalize(), b.canonicalize()),
+            (roomia_core::platform::os::fs::canonicalize(a), roomia_core::platform::os::fs::canonicalize(b)),
             (Ok(a), Ok(b)) if a == b
         )
 }

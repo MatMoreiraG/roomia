@@ -110,7 +110,7 @@ pub fn find(
 /// and of every leader `roomia lead` recorded as running. A leader that exited is no longer
 /// recorded, so its past spend is not covered.
 pub fn spans(room: &Path, since: DateTime<Utc>) -> Vec<JobSpan> {
-    let room = room.canonicalize().unwrap_or_else(|_| room.to_owned());
+    let room = roomia_platform::fs::canonicalize(room).unwrap_or_else(|_| room.to_owned());
     let mut rooms = crate::registry::rooms_active_since(since);
     if !rooms.contains(&room) {
         rooms.push(room);
@@ -176,7 +176,7 @@ pub fn record(path: &Path, found: &[Unexplained]) -> anyhow::Result<()> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let lock = fs::File::open(parent)?;
+    let lock = roomia_platform::fs::open_dir_lock(parent)?;
     lock.lock_file()?;
     let _guard = crate::state::UnlockOnDrop(lock);
     let old = load(path);

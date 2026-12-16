@@ -820,7 +820,7 @@ weekly_cap = 70
             "leader_may_change = [\"room.chairs\"]\n[room]\nchairs = 2\n[calls]\nreport_after_minutes = 10\n",
         )?;
         let rendered = profile.render(&room_dir, no_accounts)?;
-        let project_abs = project.canonicalize()?;
+        let project_abs = roomia_platform::fs::canonicalize(&project)?;
         fs::write(
             room_dir.join("room.toml"),
             format!(

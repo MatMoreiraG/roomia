@@ -922,8 +922,8 @@ mod tests {
     impl Fixture {
         fn new() -> Result<Self> {
             let dir = tempfile::tempdir()?;
-            let repo = dir.path().canonicalize()?.join("repo");
-            let room = dir.path().canonicalize()?.join("room");
+            let repo = roomia_platform::fs::canonicalize(dir.path())?.join("repo");
+            let room = roomia_platform::fs::canonicalize(dir.path())?.join("room");
             fs::create_dir_all(&repo)?;
             fs::create_dir_all(room.join("jobs"))?;
             let fixture = Self {

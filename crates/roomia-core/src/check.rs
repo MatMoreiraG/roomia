@@ -151,7 +151,7 @@ pub(crate) fn run_outcome_with_progress(
 pub fn run_in(room: &Room, dir: Option<&Path>, base: Option<&str>) -> Result<CheckRun> {
     let policy = RoomPolicy::load(room.path())?;
     let dir = match dir {
-        Some(dir) => dir.canonicalize()?,
+        Some(dir) => roomia_platform::fs::canonicalize(dir)?,
         None => room.workspace(),
     };
     let changed = match base {

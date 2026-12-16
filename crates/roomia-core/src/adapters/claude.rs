@@ -152,7 +152,7 @@ fn cache_tmp_dir_with(home: &Path, xdg_cache: Option<PathBuf>) -> Result<PathBuf
         Err(error) if error.kind() == ErrorKind::NotFound => fs::create_dir_all(&dir)?,
         Err(error) => return Err(error.into()),
     }
-    Ok(dir.canonicalize()?)
+    Ok(roomia_platform::fs::canonicalize(&dir)?)
 }
 
 impl Adapter for Claude {
@@ -636,7 +636,7 @@ mod tests {
         let home = fixture.path().join("home");
         fs::create_dir(&home)?;
         let room = Room::init(fixture.path().join("project"))?;
-        let workspace = room.workspace().canonicalize()?;
+        let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
         let routing = room.path().join("routing.toml");
         let role = role(&room, "claude", Some("senior"))?;
         let mounts = |dirs: &[PathBuf]| {
@@ -683,7 +683,7 @@ mod tests {
         let xdg = fixture.path().join("xdg-cache");
         assert_eq!(
             cache_tmp_dir_with(&home, Some(xdg.clone()))?,
-            xdg.join("claude-tmp").canonicalize()?
+            roomia_platform::fs::canonicalize(xdg.join("claude-tmp"))?
         );
         Ok(())
     }

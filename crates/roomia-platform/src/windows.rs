@@ -508,6 +508,16 @@ pub(crate) fn open_lock_target(dir: &Path) -> io::Result<File> {
 }
 
 /// `std` cannot open a directory to flush it on Windows, and NTFS commits renames itself.
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+
+pub(crate) fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> io::Result<()> {
+    OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?
+        .set_modified(time)
+}
+
 pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }

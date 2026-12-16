@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn prepares_only_changed_path_fields_for_a_moved_project() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let old = root.path().join("old");
         let new = root.path().join("new");
         fs::create_dir_all(old.join("account"))?;

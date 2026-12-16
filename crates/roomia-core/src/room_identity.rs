@@ -248,7 +248,7 @@ fn locked_directory(room: &Path, lock: &UnlockOnDrop) -> Result<DirectoryId> {
 }
 
 fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
-    let room = room.canonicalize()?;
+    let room = roomia_platform::fs::canonicalize(room)?;
     let directory = DirectoryId::of_path(&room)?;
     if let Some(id) = read_marker(&room)?
         && let Some(binding) = Binding::read(dir, &id)?
@@ -319,7 +319,7 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
                 }
             },
         };
-        let workspace = configured.workspace().canonicalize()?;
+        let workspace = roomia_platform::fs::canonicalize(configured.workspace())?;
         let workspace_directory = DirectoryId::of_path(&workspace)?;
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let workspace_key = crate::room_locator::workspace_key(
@@ -678,8 +678,11 @@ mod tests {
 
         let id = enroll_in(&room, &dir)?;
         let binding = Binding::read(&dir, &id)?.unwrap();
-        assert_eq!(binding.room, room.canonicalize()?);
-        assert_eq!(binding.workspace, project.canonicalize()?);
+        assert_eq!(binding.room, roomia_platform::fs::canonicalize(&room)?);
+        assert_eq!(
+            binding.workspace,
+            roomia_platform::fs::canonicalize(&project)?
+        );
         assert_eq!(binding.room_key, state::path_digest(&binding.room));
         assert_eq!(
             binding.workspace_key,

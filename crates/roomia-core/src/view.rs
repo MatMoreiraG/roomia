@@ -644,7 +644,7 @@ mod tests {
         )?;
         let queue = crate::state::base_path()?.join("workspaces").join(format!(
             "{}.queue",
-            crate::state::path_digest(&workspace.canonicalize()?)
+            crate::state::path_digest(&roomia_platform::fs::canonicalize(&workspace)?)
         ));
         fs::create_dir_all(&queue)?;
         fs::write(
@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn job_history_lists_every_job_newest_first_without_writing() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let workspace = root.path().join("project");
         let room_path = workspace.join(".roomia");
         let jobs_dir = room_path.join("jobs");

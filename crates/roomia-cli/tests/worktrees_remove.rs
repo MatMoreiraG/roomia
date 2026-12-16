@@ -48,7 +48,8 @@ fn roomia(root: &Path, room: &Room, args: &[&str], answer: &str) -> Result<Outpu
 #[test]
 fn remove_deletes_a_retained_checkout_only_after_confirmation() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let _state = TestStateHome::set(root.path().canonicalize()?.join("state"));
+    let _state =
+        TestStateHome::set(roomia_core::platform::os::fs::canonicalize(root.path())?.join("state"));
     let project = root.path().join("project");
     fs::create_dir(&project)?;
     git(&project, &["init", "-q", "-b", "main"])?;

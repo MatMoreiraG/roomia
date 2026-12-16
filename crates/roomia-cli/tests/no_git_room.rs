@@ -9,7 +9,11 @@ use anyhow::Result;
 fn init_without_git_explains_and_creates_nothing() -> Result<()> {
     let root = tempfile::Builder::new()
         .prefix("roomia-no-git-")
-        .tempdir_in("/var/tmp")?;
+        .tempdir_in(if cfg!(unix) {
+            std::path::PathBuf::from("/var/tmp")
+        } else {
+            std::env::temp_dir()
+        })?;
     let project = root.path().join("project");
     fs::create_dir_all(&project)?;
     fs::write(project.join("main.txt"), "hello")?;

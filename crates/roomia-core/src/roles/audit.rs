@@ -50,7 +50,7 @@ pub(crate) struct Protection {
 
 impl Protection {
     pub(crate) fn new(room: &Room, globs: &[String], capabilities: &Capabilities) -> Result<Self> {
-        let workspace = room.workspace().canonicalize()?;
+        let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
         let mut fixed = CONFIG_FILES
             .iter()
             .map(|file| room.path().join(file))
@@ -882,7 +882,7 @@ mod tests {
         let checkout = tempfile::tempdir()?;
         let mut intern = role(&room, 0)?;
         // A job checkout: the room is the real one, outside the workspace the job sees.
-        intern.protection.workspace = checkout.path().canonicalize()?;
+        intern.protection.workspace = roomia_platform::fs::canonicalize(checkout.path())?;
         let report = || {
             let mut report = crate::workspace::Report::read_only();
             report.overlapped = false;

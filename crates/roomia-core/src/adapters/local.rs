@@ -377,8 +377,7 @@ impl Local {
             return is_executable(ctl).then(|| ctl.clone());
         }
         env::split_paths(&env::var_os("PATH")?)
-            .map(|dir| dir.join(ctl))
-            .find(|path| is_executable(path))
+            .find_map(|dir| roomia_platform::fs::program_in(&dir, ctl.as_os_str()))
     }
 
     fn control(

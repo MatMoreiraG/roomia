@@ -195,7 +195,8 @@ impl FileEdit {
     pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
         let parent = path.parent().context("repair file has no parent")?;
         ensure!(
-            parent.canonicalize()? == parent && fs::symlink_metadata(path)?.is_file(),
+            roomia_platform::fs::canonicalize(parent)? == parent
+                && fs::symlink_metadata(path)?.is_file(),
             "rename repair requires a regular file at {}",
             path.display()
         );
@@ -800,10 +801,7 @@ fn start(
     let empty = worktree_rename::Repair::default();
     let members = journal.members(&empty)?;
     ensure!(
-        !store
-            .root
-            .canonicalize()?
-            .starts_with(&location.recorded_workspace),
+        !roomia_platform::fs::canonicalize(&store.root)?.starts_with(&location.recorded_workspace),
         "workspace contains its rename state directory"
     );
     let _queue = merge_queue::guard_rename(&store.root, &location.workspace_key)?;
@@ -1234,7 +1232,7 @@ fn replay_steps(
         )? {
             write_synced(&path, &bytes)?;
         } else {
-            File::open(store.registry())?.sync_all()?;
+            roomia_platform::fs::sync_dir(store.registry())?;
         }
         if member.before.id != journal.before.id {
             checkpoint(Checkpoint::PeerRegistryPublished(index));
@@ -1577,7 +1575,7 @@ fn create_directory(path: &Path) -> Result<()> {
 
 fn sync_parent(path: &Path) -> Result<()> {
     let parent = path.parent().context("path has no parent to sync")?;
-    File::open(parent)?.sync_all()?;
+    roomia_platform::fs::sync_dir(parent)?;
     Ok(())
 }
 

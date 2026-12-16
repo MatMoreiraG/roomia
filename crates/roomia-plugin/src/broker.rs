@@ -76,8 +76,9 @@ pub fn verified_component(dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
         .module_sha256
         .as_ref()
         .context("plugin has no module SHA-256")?;
-    let dir = fs::canonicalize(dir)?;
-    let path = fs::canonicalize(dir.join(name)).with_context(|| format!("locating {name}"))?;
+    let dir = roomia_core::platform::os::fs::canonicalize(dir)?;
+    let path = roomia_core::platform::os::fs::canonicalize(dir.join(name))
+        .with_context(|| format!("locating {name}"))?;
     ensure!(
         path.starts_with(&dir),
         "component is outside {}",
@@ -776,7 +777,7 @@ fn run_session(
 ) -> Result<()> {
     let manifest = &common.manifest;
     roomia_plugin_log::check_id(&manifest.id)?;
-    let dir = dir.canonicalize()?;
+    let dir = roomia_core::platform::os::fs::canonicalize(dir)?;
     let path = verified_component(&dir, manifest)?;
     let pin = install::read_pin(&dir, manifest)?;
     ensure!(
@@ -1435,7 +1436,7 @@ mod tests {
         let (path, installed) = installed(dir.path(), "hello").unwrap();
         assert_eq!(
             verified_component(&path, &installed).unwrap(),
-            plugin.join("plugin.wasm").canonicalize().unwrap()
+            roomia_core::platform::os::fs::canonicalize(plugin.join("plugin.wasm")).unwrap()
         );
         fs::write(plugin.join("plugin.wasm"), b"changed").unwrap();
         assert!(

@@ -67,7 +67,7 @@ pub use state::test_state::StateHome as TestStateHome;
 /// Agent sandboxes can mask both system temp directories, including for fixture executables.
 #[cfg(any(test, feature = "test-support"))]
 fn visible_fixture_base(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    let path = path.canonicalize()?;
+    let path = roomia_platform::fs::canonicalize(path)?;
     if path.starts_with("/tmp") || path.starts_with("/var/tmp") {
         return Err(std::io::Error::other(format!(
             "the sandbox masks fixture directory {}",
@@ -127,7 +127,7 @@ pub fn test_fixture_dir(
         }
     };
 
-    if let Ok(manifest) = manifest.canonicalize() {
+    if let Ok(manifest) = roomia_platform::fs::canonicalize(manifest) {
         sweep(&manifest, true);
     }
     let cache = std::env::var_os("HOME")
@@ -156,6 +156,15 @@ pub fn test_fixture_dir(
         "could not create a sandbox-visible fixture directory: {}",
         errors.join(", ")
     )))
+}
+
+/// A temporary directory under the canonical temp folder, so its path matches the canonical
+/// paths roomia records (macOS links `/var` to `/private/var`; Windows may name the folder with
+/// an 8.3 short name).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::tempdir_in(roomia_platform::fs::canonicalize(std::env::temp_dir())?)
 }
 
 #[cfg(test)]
@@ -192,6 +201,7 @@ fn test_git(workspace: &std::path::Path) -> std::process::Command {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[cfg(target_os = "linux")]
     fn sandbox_fixtures_skip_masked_candidates() -> std::io::Result<()> {
         let masked = tempfile::tempdir_in("/tmp")?;
         let visible = super::sandbox_fixture_dir()?;

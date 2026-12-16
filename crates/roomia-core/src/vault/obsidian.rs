@@ -64,7 +64,7 @@ fn registered_paths(config: &Path) -> Option<Vec<PathBuf>> {
 
 /// Canonical form when the folder exists; otherwise the path without a trailing slash.
 fn normalize(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.components().collect())
+    roomia_platform::fs::canonicalize(path).unwrap_or_else(|_| path.components().collect())
 }
 
 /// The short help shown instead of opening the link when the vault is not known.

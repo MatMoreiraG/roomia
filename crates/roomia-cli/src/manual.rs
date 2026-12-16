@@ -77,8 +77,8 @@ fn notes_file(dir: &Path, name: &str) -> Option<File> {
 }
 
 fn agents_file(dir: &Path, file: &str) -> Option<File> {
-    let dir = dir.canonicalize().ok()?;
-    let path = dir.join("agents").join(file).canonicalize().ok()?;
+    let dir = roomia_core::platform::os::fs::canonicalize(dir).ok()?;
+    let path = roomia_core::platform::os::fs::canonicalize(dir.join("agents").join(file)).ok()?;
     if !path.starts_with(&dir) {
         return None;
     }

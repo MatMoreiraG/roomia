@@ -27,7 +27,11 @@ impl Project {
         let project = Self::without_git(
             tempfile::Builder::new()
                 .prefix("roomia-vault-cli-")
-                .tempdir_in("/var/tmp")?,
+                .tempdir_in(if cfg!(unix) {
+                    std::path::PathBuf::from("/var/tmp")
+                } else {
+                    std::env::temp_dir()
+                })?,
         )?;
         project.git(&["init", "--quiet", "--initial-branch=main"])?;
         project.git(&["add", "--all"])?;
@@ -55,9 +59,7 @@ impl Project {
     }
 
     fn path(&self) -> PathBuf {
-        self.dir
-            .path()
-            .canonicalize()
+        roomia_core::platform::os::fs::canonicalize(self.dir.path())
             .expect("canonical folder")
             .join("project")
     }

@@ -48,13 +48,13 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 pub(crate) fn directory(name: &str) -> Result<PathBuf> {
     let path = base()?.join(name);
     fs::create_dir_all(&path)?;
-    Ok(path.canonicalize()?)
+    Ok(roomia_platform::fs::canonicalize(&path)?)
 }
 
 pub(crate) fn base() -> Result<PathBuf> {
     let path = base_path()?;
     fs::create_dir_all(&path)?;
-    Ok(path.canonicalize()?)
+    Ok(roomia_platform::fs::canonicalize(&path)?)
 }
 
 pub(crate) fn base_path() -> Result<PathBuf> {
@@ -62,7 +62,7 @@ pub(crate) fn base_path() -> Result<PathBuf> {
     if let Some(home) = test_state::home() {
         return Ok(home.join("roomia"));
     }
-    Ok(root()?.join("roomia"))
+    root()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -102,7 +102,8 @@ pub(crate) mod test_state {
 
 pub(crate) fn external(path: &Path, room: &crate::room::Room) -> Result<()> {
     anyhow::ensure!(
-        !path.starts_with(room.path()) && !path.starts_with(room.workspace().canonicalize()?),
+        !path.starts_with(room.path())
+            && !path.starts_with(roomia_platform::fs::canonicalize(room.workspace())?),
         "roomia approval and trust state must be outside the room and workspace"
     );
     Ok(())
@@ -142,13 +143,10 @@ pub(crate) fn path_digest(path: &Path) -> String {
 fn root() -> Result<PathBuf> {
     use anyhow::Context;
 
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .context("no user state directory")
+    roomia_platform::dirs::state_root().context("no user state directory")
 }
 
+/// The state folder, ending in `roomia`.
 #[cfg(test)]
 fn root() -> Result<PathBuf> {
     thread_local! {
@@ -158,7 +156,7 @@ fn root() -> Result<PathBuf> {
         if root.is_none() {
             *root = Some(tempfile::tempdir()?);
         }
-        Ok(root.as_ref().unwrap().path().to_owned())
+        Ok(root.as_ref().unwrap().path().join("roomia"))
     })
 }
 

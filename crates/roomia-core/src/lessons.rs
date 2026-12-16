@@ -143,6 +143,9 @@ impl AgentsDir {
         };
         ensure!(metadata.is_dir(), "{} must be a directory", path.display());
         let lock = roomia_platform::fs::open_dir_nofollow(&path)?;
+        // Windows cannot lock a directory handle; it locks the directory's lock stream.
+        #[cfg(windows)]
+        let lock = roomia_platform::fs::open_dir_lock(&path)?;
         lock.lock_file()?;
         Ok(Some(Self {
             path,

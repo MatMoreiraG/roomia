@@ -116,9 +116,7 @@ impl Fixture {
     }
 
     fn room_path(&self) -> String {
-        self.room
-            .path()
-            .canonicalize()
+        roomia_core::platform::os::fs::canonicalize(self.room.path())
             .unwrap()
             .display()
             .to_string()

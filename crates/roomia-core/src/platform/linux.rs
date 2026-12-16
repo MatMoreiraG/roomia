@@ -144,8 +144,8 @@ pub fn plugin_sandbox_command(bwrap: &Path, dir: &Path, host: &Path) -> Result<C
 }
 
 fn plugin_sandbox_mounts(bwrap: &Path, dir: &Path, host: &Path) -> Result<Command> {
-    let dir = dir.canonicalize()?;
-    let host = host.canonicalize()?;
+    let dir = roomia_platform::fs::canonicalize(dir)?;
+    let host = roomia_platform::fs::canonicalize(host)?;
     valid_mount(&dir)?;
     valid_mount(&host)?;
     let mut wrapper = Command::new(bwrap);
@@ -221,7 +221,7 @@ fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command
     let mut wrapper = sandbox_root(false, false);
     wrapper.arg("--unshare-net");
     if home.mode == SandboxHome::Private {
-        let home = home.home.canonicalize()?;
+        let home = roomia_platform::fs::canonicalize(home.home)?;
         valid_mount(&home)?;
         ensure!(
             !home.starts_with(checkout),
@@ -283,7 +283,7 @@ pub(crate) fn sandbox_command(
         wrapper.arg("--unshare-net");
     }
     let private = if home.mode == SandboxHome::Private {
-        let canonical = home.home.canonicalize()?;
+        let canonical = roomia_platform::fs::canonicalize(home.home)?;
         valid_mount(&canonical)?;
         anyhow::ensure!(
             !dirs.contains(canonical.as_path()),
@@ -326,7 +326,7 @@ pub(crate) fn sandbox_command(
             if !private.as_ref().is_some_and(|home| path.starts_with(home)) {
                 fs::create_dir_all(&path)?;
             }
-            let Ok(root) = path.canonicalize() else {
+            let Ok(root) = roomia_platform::fs::canonicalize(&path) else {
                 continue;
             };
             if private.as_ref().is_some_and(|home| root.starts_with(home)) {
@@ -339,7 +339,7 @@ pub(crate) fn sandbox_command(
                 root.display()
             );
             for name in ["budgets.toml", "budgets"] {
-                match root.join(name).canonicalize() {
+                match roomia_platform::fs::canonicalize(root.join(name)) {
                     Ok(path) => {
                         budgets.insert(path);
                     }
@@ -500,7 +500,7 @@ fn mount_test_fixture_cache(wrapper: &mut Command, home: &HomeMounts<'_>, checko
     if home.mode == SandboxHome::Private {
         return;
     }
-    let Ok(home) = home.home.canonicalize() else {
+    let Ok(home) = roomia_platform::fs::canonicalize(home.home) else {
         return;
     };
     let cache = super::test_fixture_cache(&home);
@@ -545,7 +545,7 @@ fn hidden_paths(
     required: &[&Path],
     agent_dirs: &[PathBuf],
 ) -> Result<std::collections::BTreeMap<PathBuf, bool>> {
-    let base = home.home.canonicalize()?;
+    let base = roomia_platform::fs::canonicalize(home.home)?;
     let mut paths = std::collections::BTreeMap::new();
     for path in super::SECRET_PATHS
         .iter()
@@ -558,7 +558,7 @@ fn hidden_paths(
             }
         }))
     {
-        let resolved = match path.canonicalize() {
+        let resolved = match roomia_platform::fs::canonicalize(&path) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
@@ -725,7 +725,7 @@ mod tests {
                 "plugin-sandbox-probe",
             ])
             .arg(fs::read_link("/proc/self/ns/net")?)
-            .arg(secret.canonicalize()?);
+            .arg(roomia_platform::fs::canonicalize(&secret)?);
         let output = wrap(wrapper, probe).output()?;
         ensure!(
             output.status.success(),
@@ -924,7 +924,7 @@ mod tests {
         }
         // A room inside the project with the project as its workspace, as `roomia init` makes.
         let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
-        let room_dir = room.path().canonicalize()?;
+        let room_dir = roomia_platform::fs::canonicalize(room.path())?;
         let settings = Settings::load(room.path())?;
         let policy = roles::Policy::load(&room)?;
         let mut role = settings.resolve_adapter_role(
@@ -955,7 +955,7 @@ mod tests {
         assert_eq!(
             add_dirs(&shared)
                 .iter()
-                .map(|dir| dir.canonicalize())
+                .map(roomia_platform::fs::canonicalize)
                 .collect::<std::io::Result<Vec<_>>>()?,
             std::slice::from_ref(&room_dir)
         );
@@ -1143,7 +1143,7 @@ mod tests {
     #[test]
     fn test_sandbox_wraps_each_command_with_the_candidate_and_private_scratch() -> Result<()> {
         let fixture = crate::sandbox_fixture_dir()?;
-        let home = fixture.path().canonicalize()?;
+        let home = roomia_platform::fs::canonicalize(fixture.path())?;
         let secret = home.join(".ssh");
         fs::create_dir(&secret)?;
         let checkout = home.join("checkout");
@@ -1476,8 +1476,8 @@ mod tests {
         let sibling = fixture.path().join("accounts/sibling");
         fs::create_dir_all(&selected)?;
         fs::create_dir_all(&sibling)?;
-        let selected = selected.canonicalize()?;
-        let sibling = sibling.canonicalize()?;
+        let selected = roomia_platform::fs::canonicalize(&selected)?;
+        let sibling = roomia_platform::fs::canonicalize(&sibling)?;
         fs::write(
             root.join("routing.toml"),
             format!(

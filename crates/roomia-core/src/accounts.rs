@@ -123,7 +123,7 @@ pub fn find(name: &str) -> Result<Option<Account>> {
 
 /// The resolved path, or the path as given when it cannot be resolved.
 pub fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+    roomia_platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// `~/.claude-NAME` or `~/.codex-NAME`: by convention, the interactive config directory of account

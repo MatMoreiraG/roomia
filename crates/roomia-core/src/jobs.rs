@@ -1609,7 +1609,7 @@ impl Jobs {
             return crate::room::open_child_directory(&handle, name);
         }
         fs::create_dir_all(&self.0)?;
-        Ok(File::open(&self.0)?)
+        Ok(roomia_platform::fs::open_dir_lock(&self.0)?)
     }
 
     /// Refuse to write when the room path now names another directory or another room UUID
@@ -5747,12 +5747,12 @@ fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf
     }
     let cwd = env::current_dir().ok();
     env::split_paths(&path?).find_map(|dir| {
-        let roomia = if dir.is_absolute() {
-            dir.join("roomia")
+        let dir = if dir.is_absolute() {
+            dir
         } else {
-            cwd.as_ref()?.join(dir).join("roomia")
+            cwd.as_ref()?.join(dir)
         };
-        executable(&roomia).then_some(roomia)
+        roomia_platform::fs::program_in(&dir, "roomia".as_ref())
     })
 }
 
@@ -6477,7 +6477,7 @@ mod tests {
     #[test]
     fn a_landed_merge_queues_the_notes_it_made_stale_once() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let workspace = temp.path().canonicalize()?;
+        let workspace = roomia_platform::fs::canonicalize(temp.path())?;
         let git = |args: &[&str]| -> Result<String> {
             let out = crate::test_git(&workspace)
                 .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
@@ -8656,7 +8656,7 @@ mod tests {
     #[test]
     fn stopped_message_has_facts_only() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?;
+        let project = roomia_platform::fs::canonicalize(temp.path())?;
         let room = Room::init(&project)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
@@ -8748,7 +8748,7 @@ mod tests {
     #[test]
     fn chain_depth_recorded() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?;
+        let project = roomia_platform::fs::canonicalize(temp.path())?;
         let room = Room::init(&project)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
@@ -8801,7 +8801,7 @@ mod tests {
     #[test]
     fn from_saved_without_work_refuses() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?;
+        let project = roomia_platform::fs::canonicalize(temp.path())?;
         let room = Room::init(&project)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
@@ -8831,7 +8831,7 @@ mod tests {
     #[test]
     fn leader_account_stop_still_saved() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?;
+        let project = roomia_platform::fs::canonicalize(temp.path())?;
         let room = Room::init(&project)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;

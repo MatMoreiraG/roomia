@@ -351,12 +351,11 @@ fn permission_object(config: &mut Map<String, Value>) -> &mut Value {
 }
 
 fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
-    let home = home
-        .canonicalize()
-        .context("could not resolve OpenCode home")?;
+    let home =
+        roomia_platform::fs::canonicalize(home).context("could not resolve OpenCode home")?;
     let real_home = env::var_os("HOME")
         .map(PathBuf::from)
-        .and_then(|path| path.canonicalize().ok());
+        .and_then(|path| roomia_platform::fs::canonicalize(&path).ok());
     let use_xdg = real_home.as_deref() == Some(home.as_path());
     state_dirs_with(&home, |var| {
         use_xdg
@@ -384,7 +383,7 @@ fn state_dirs_with(
                 }
                 fs::create_dir_all(&base)?;
             }
-            let base = base.canonicalize()?;
+            let base = roomia_platform::fs::canonicalize(&base)?;
             (base, Path::new("opencode"))
         } else {
             (home.to_path_buf(), Path::new(relative))
@@ -410,7 +409,7 @@ fn state_dirs_with(
             }
         }
         if path.try_exists()? {
-            dirs.push(path.canonicalize()?);
+            dirs.push(roomia_platform::fs::canonicalize(&path)?);
             ensure!(dirs.last() == Some(&path), "OpenCode sandbox path changed");
         }
     }
@@ -1729,7 +1728,7 @@ custom/unknown
         let state = xdg.path().join("state");
         let config = xdg.path().join("config");
         fs::create_dir_all(config.join("opencode"))?;
-        let home_canon = home.path().canonicalize()?;
+        let home_canon = roomia_platform::fs::canonicalize(home.path())?;
         let dirs = state_dirs_with(&home_canon, |var| match var {
             "XDG_DATA_HOME" => Some(data.clone()),
             "XDG_CACHE_HOME" => Some(cache.clone()),
@@ -1737,7 +1736,7 @@ custom/unknown
             "XDG_CONFIG_HOME" => Some(config.clone()),
             _ => None,
         })?;
-        let xdg_canon = xdg.path().canonicalize()?;
+        let xdg_canon = roomia_platform::fs::canonicalize(xdg.path())?;
         assert_eq!(
             dirs,
             vec![

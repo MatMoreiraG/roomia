@@ -2013,9 +2013,7 @@ impl Queue {
     }
 
     fn at(room: &Room, directory: &Path) -> Result<Self> {
-        let project = room
-            .workspace()
-            .canonicalize()
+        let project = roomia_platform::fs::canonicalize(room.workspace())
             .context("could not resolve workspace")?;
         let key = workspace::storage_key(room, &project)?;
         Ok(Self::with_key(directory, &key))
@@ -2124,10 +2122,10 @@ impl Queue {
 pub(crate) fn guard_rename(base: &Path, key: &str) -> Result<(UnlockOnDrop, UnlockOnDrop)> {
     let directory = base.join("workspaces");
     fs::create_dir_all(&directory)?;
-    let queue = Queue::with_key(&directory.canonicalize()?, key);
+    let queue = Queue::with_key(&roomia_platform::fs::canonicalize(&directory)?, key);
     fs::create_dir_all(&queue.dir)?;
     ensure!(
-        queue.dir.canonicalize()? == queue.dir,
+        roomia_platform::fs::canonicalize(&queue.dir)? == queue.dir,
         "invalid merge queue directory {}",
         queue.dir.display()
     );
@@ -2169,7 +2167,7 @@ pub(crate) fn prepare_rename<'a>(
     let locations: std::collections::BTreeMap<_, _> = locations
         .map(|location| (location.recorded_room.as_path(), location))
         .collect();
-    let directory = base.join("workspaces").canonicalize()?;
+    let directory = roomia_platform::fs::canonicalize(base.join("workspaces"))?;
     let queue = Queue::with_key(&directory, workspace_key);
     let mut edits = Vec::new();
     for path in queue.entries()? {
@@ -2210,13 +2208,13 @@ fn open_lock(path: &Path) -> io::Result<File> {
 }
 
 fn project_head(room: &Room) -> Result<String> {
-    let project = room.workspace().canonicalize()?;
+    let project = roomia_platform::fs::canonicalize(room.workspace())?;
     git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])
 }
 
 /// The job head is on the room branch (an ancestor of the room checkout's HEAD).
 fn on_branch(room: &Room, head: &str) -> Result<bool> {
-    let project = room.workspace().canonicalize()?;
+    let project = roomia_platform::fs::canonicalize(room.workspace())?;
     // A head that was never imported into the project cannot be on its branch.
     if !git(&project)
         .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
@@ -2377,7 +2375,7 @@ mod tests {
     impl Fixture {
         fn new() -> Result<Self> {
             let temp = tempfile::tempdir()?;
-            let dir = temp.path().canonicalize()?;
+            let dir = roomia_platform::fs::canonicalize(temp.path())?;
             let project = dir.join("project");
             fs::create_dir(&project)?;
             git(&project, &["init", "-q", "-b", "main"])?;

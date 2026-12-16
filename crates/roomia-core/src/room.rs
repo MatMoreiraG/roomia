@@ -257,15 +257,15 @@ impl Room {
     ) -> Result<Self> {
         let resolved_workspace = workspace
             .map(|dir| -> Result<PathBuf> {
-                let dir = dir.canonicalize().context("could not resolve workspace")?;
+                let dir = roomia_platform::fs::canonicalize(dir)
+                    .context("could not resolve workspace")?;
                 anyhow::ensure!(dir.is_dir(), "workspace path is not a directory");
                 Ok(dir)
             })
             .transpose()?;
         fs::create_dir_all(path.join("deliverables"))?;
-        let room_canon = path
-            .canonicalize()
-            .context("could not resolve room directory")?;
+        let room_canon =
+            roomia_platform::fs::canonicalize(path).context("could not resolve room directory")?;
         let setting = resolved_workspace
             .map(|dir| -> Result<String> {
                 let stored = relative_workspace(&room_canon, &dir);
@@ -346,10 +346,8 @@ impl Room {
 
     /// Opens an existing room, resolving the workspace from its room.toml.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path
-            .as_ref()
-            .canonicalize()
-            .context("could not open room")?;
+        let path =
+            roomia_platform::fs::canonicalize(path.as_ref()).context("could not open room")?;
         anyhow::ensure!(path.is_dir(), "room path is not a directory");
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let directory = crate::room_identity::DirectoryId::of_link_path(&path)?;
@@ -902,22 +900,22 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 mod tests {
     #[test]
     fn locate_accepts_project_dir_and_walks_up() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let project = dir.path().join("proj");
+        let temp = tempfile::tempdir()?;
+        // Rooms are canonical; the temp folder is a symlink on macOS (`/var` to `/private/var`).
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        let dir = dir.as_path();
+        let project = dir.join("proj");
         let room = Room::init(project.join(".roomia"))?;
         let deep = project.join("a/b");
         fs::create_dir_all(&deep)?;
+        assert_eq!(Room::locate(Some(&project), dir), project.join(".roomia"));
         assert_eq!(
-            Room::locate(Some(&project), dir.path()),
-            project.join(".roomia")
-        );
-        assert_eq!(
-            Room::locate(Some(&project.join(".roomia")), dir.path()),
+            Room::locate(Some(&project.join(".roomia")), dir),
             project.join(".roomia")
         );
         assert_eq!(Room::locate(None, &deep), project.join(".roomia"));
-        let legacy = Room::init(dir.path().join("room"))?;
-        assert_eq!(Room::locate(None, dir.path()), legacy.path());
+        let legacy = Room::init(dir.join("room"))?;
+        assert_eq!(Room::locate(None, dir), legacy.path());
         assert!(Room::open(Room::locate(None, &deep)).is_ok());
         drop(room);
         Ok(())
@@ -979,7 +977,10 @@ mod tests {
         existing.push_str("[calls]\ntimeout = '30m'\n");
         fs::write(&config, existing)?;
         let room = Room::init_with_workspace(room.path(), Some(dir.path()))?;
-        assert_eq!(room.workspace(), dir.path().canonicalize()?);
+        assert_eq!(
+            room.workspace(),
+            roomia_platform::fs::canonicalize(dir.path())?
+        );
         assert_eq!(
             crate::call_policy::RoomPolicy::load(room.path())?.timeout,
             std::time::Duration::from_secs(1800)
@@ -1000,7 +1001,10 @@ mod tests {
             "# keep this\n[workspace]\ndefault_junior = 'shared'\n",
         )?;
         let room = Room::init_with_workspace(&room_dir, Some(&project))?;
-        assert_eq!(room.workspace(), project.canonicalize()?);
+        assert_eq!(
+            room.workspace(),
+            roomia_platform::fs::canonicalize(&project)?
+        );
         let text = fs::read_to_string(&path)?;
         assert!(text.starts_with("# keep this\n"));
         assert!(text.contains("path = \"../project\""), "{text}");
@@ -1021,23 +1025,32 @@ mod tests {
         let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
         let text = fs::read_to_string(room.path().join("room.toml"))?;
         assert!(text.contains("[workspace]\npath = \".\""), "{text}");
-        assert_eq!(room.workspace(), project.canonicalize()?);
+        assert_eq!(
+            room.workspace(),
+            roomia_platform::fs::canonicalize(&project)?
+        );
 
         // Relative sub-folder under the project resolves against the folder holding .roomia.
         fs::write(
             room.path().join("room.toml"),
             "[workspace]\npath = \"sub\"\n",
         )?;
-        assert_eq!(Room::open(room.path())?.workspace(), sub.canonicalize()?);
+        assert_eq!(
+            Room::open(room.path())?.workspace(),
+            roomia_platform::fs::canonicalize(&sub)?
+        );
 
         // Existing room.toml with an absolute path still works.
         fs::write(
             room.path().join("room.toml"),
-            format!("workspace = {:?}\n", project.canonicalize()?),
+            format!(
+                "workspace = {:?}\n",
+                roomia_platform::fs::canonicalize(&project)?
+            ),
         )?;
         assert_eq!(
             Room::open(room.path())?.workspace(),
-            project.canonicalize()?
+            roomia_platform::fs::canonicalize(&project)?
         );
 
         // Empty workspace path is rejected.

@@ -694,7 +694,7 @@ mod tests {
     fn room_only_move_and_unverified_workspace_enforce_verified_cwd() {
         let dir = tempfile::tempdir().unwrap();
         let room = Room::init(dir.path().join("room")).unwrap();
-        let root = room.path().canonicalize().unwrap();
+        let root = roomia_core::platform::os::fs::canonicalize(room.path()).unwrap();
         let inside = root.join("sub");
         fs::create_dir(&inside).unwrap();
         let outside = dir.path().join("elsewhere");
@@ -702,7 +702,7 @@ mod tests {
 
         // The shell's folder when it exists, inside the workspace or not; else the room.
         assert_eq!(verified_cwd(&room, None, Some(&inside)).unwrap(), inside);
-        let outside = outside.canonicalize().unwrap();
+        let outside = roomia_core::platform::os::fs::canonicalize(&outside).unwrap();
         assert_eq!(verified_cwd(&room, None, Some(&outside)).unwrap(), outside);
         let missing = dir.path().join("missing");
         assert_eq!(verified_cwd(&room, None, Some(&missing)).unwrap(), root);

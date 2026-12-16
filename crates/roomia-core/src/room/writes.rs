@@ -115,7 +115,7 @@ fn lock(room: &Path) -> Result<(PathBuf, UnlockOnDrop)> {
 }
 
 fn writer_state(path: &Path) -> Result<(PathBuf, UnlockOnDrop, Journal)> {
-    let room = path.parent().unwrap().canonicalize()?;
+    let room = roomia_platform::fs::canonicalize(path.parent().unwrap())?;
     let (journal_path, lock) = lock(&room)?;
     let journal = state::read_json(&journal_path)?;
     Ok((journal_path, lock, journal))

@@ -240,7 +240,7 @@ impl Package {
 }
 
 fn local_origin(path: &Path, kind: &str) -> Result<String> {
-    let path = path.canonicalize()?;
+    let path = roomia_core::platform::os::fs::canonicalize(path)?;
     Ok(format!(
         "{kind}-{}",
         sha256_hex(path.as_os_str().as_encoded_bytes())

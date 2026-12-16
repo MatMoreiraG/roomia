@@ -110,7 +110,7 @@ fn room_key(room: &Path) -> String {
 }
 
 fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+    roomia_platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// The file for `record` in `dir`.
@@ -363,7 +363,7 @@ pub fn resolve_leader_cwd(
     {
         candidate = root.join(relative);
     }
-    let resolved = candidate.canonicalize().with_context(|| {
+    let resolved = roomia_platform::fs::canonicalize(&candidate).with_context(|| {
         format!(
             "the leader's folder {} is missing or inaccessible",
             candidate.display()
@@ -803,8 +803,31 @@ mod process {
         Gone,
     }
 
-    pub(super) fn liveness(_pid: u32, _birth: Option<u64>, _run: &str) -> Liveness {
-        Liveness::Unverified("checking a leader's process needs Linux".into())
+    /// A gone process is gone anywhere. A live one is verified by its start time and the run
+    /// id in its environment where the platform can read another process's environment
+    /// (macOS); elsewhere it stays unverified.
+    pub(super) fn liveness(pid: u32, birth: Option<u64>, run: &str) -> Liveness {
+        use roomia_platform::process;
+
+        if pid == 0 || run.is_empty() {
+            return Liveness::Gone;
+        }
+        let Some(current) = process::birth(pid) else {
+            return Liveness::Gone;
+        };
+        if birth.is_some_and(|birth| birth != current) {
+            return Liveness::Gone;
+        }
+        let marker = format!("{}={run}", super::RUN_VAR);
+        match process::environment(pid) {
+            Ok(env) if env.is_empty() => {
+                Liveness::Unverified("its environment is empty (still starting?)".into())
+            }
+            Ok(env) if !env.iter().any(|item| *item == *marker) => Liveness::Gone,
+            Ok(_) if birth.is_some() => Liveness::Running,
+            Ok(_) => Liveness::Unverified("no start time was recorded".into()),
+            Err(error) => Liveness::Unverified(format!("its environment cannot be read: {error}")),
+        }
     }
 
     pub(super) fn signal_verified(
@@ -1016,6 +1039,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn a_record_is_running_only_with_its_start_time_and_run_id() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
@@ -1057,6 +1084,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn live_leader_blocks_managed_rename_and_keeps_chair() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("leaders");
@@ -1080,7 +1111,10 @@ mod tests {
         assert_eq!(leader.run, run);
         assert_eq!(leader.liveness, Liveness::Running);
         let found = find_run_located(&dir, &moved, Some("room-1"), &run, &paths).unwrap();
-        assert_eq!(found.record.room, moved.canonicalize().unwrap());
+        assert_eq!(
+            found.record.room,
+            roomia_platform::fs::canonicalize(&moved).unwrap()
+        );
 
         // Checking leaves the record and its process as they were.
         assert!(path.exists());
@@ -1091,6 +1125,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn ending_a_leader_waits_for_it_and_for_what_carries_its_run_id() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
@@ -1131,6 +1169,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn a_child_left_with_the_run_id_is_reported_not_signalled() {
         let run = new_run_id();
         let dir = tempfile::tempdir().unwrap();
@@ -1174,6 +1216,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn clipboard_helpers_can_outlive_a_verified_leader() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
@@ -1244,6 +1290,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn losing_the_run_marker_does_not_confirm_exit() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
@@ -1277,6 +1327,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn a_gone_leader_is_not_signalled() {
         let run = new_run_id();
         let mut child = roomia_platform::shell::posix()
@@ -1299,6 +1353,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn activity_sees_processor_use_and_a_fresh_transcript() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
@@ -1331,6 +1389,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn the_child_guard_kills_and_reaps_its_child_on_drop() {
         let child = Command::new("sleep")
             .arg("30")
@@ -1346,6 +1408,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn the_rooms_index_lists_a_room_that_only_has_a_leader() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
@@ -1377,6 +1443,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "verifying a leader's process needs Linux for now"
+    )]
     fn a_status_line_report_updates_the_ancestor_leader() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();

@@ -49,7 +49,11 @@ pub(crate) fn is_running(pid: u32, birth_time: Option<u64>) -> bool {
     {
         crate::linux::alive(pid)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::alive(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Command::new("ps")
             .args(["-p", &pid.to_string()])
@@ -515,6 +519,10 @@ pub(crate) fn open_lock_target(dir: &Path) -> io::Result<File> {
 
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+pub(crate) fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> io::Result<()> {
+    File::open(dir)?.set_modified(time)
 }
 
 pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
@@ -1062,9 +1070,9 @@ mod tests {
         symlink(&real, &link).unwrap();
         assert_eq!(
             pfs::canonicalize(&link).unwrap(),
-            real.canonicalize().unwrap()
+            fs::canonicalize(&real).unwrap()
         );
-        assert!(pfs::canonicalize(&temp.path().join("missing")).is_err());
+        assert!(pfs::canonicalize(temp.path().join("missing")).is_err());
     }
 
     #[test]

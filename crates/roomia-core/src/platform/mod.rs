@@ -212,7 +212,7 @@ pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
     };
     paths
         .into_iter()
-        .filter_map(|path| match path.canonicalize() {
+        .filter_map(|path| match roomia_platform::fs::canonicalize(&path) {
             Ok(path) => Some(Ok(path)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => Some(Err(error.into())),

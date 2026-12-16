@@ -781,14 +781,14 @@ pub fn account_dir(adapter: &str, selected: Option<&Path>) -> Option<PathBuf> {
     selected
         .map(Path::to_owned)
         .or_else(|| primary_dir(adapter))
-        .map(|path| path.canonicalize().unwrap_or(path))
+        .map(|path| roomia_platform::fs::canonicalize(&path).unwrap_or(path))
 }
 
 /// The primary account's config directory: `~/.claude` or `~/.codex`, unless the user moved their
 /// main login and says so with `ROOMIA_PRIMARY_CLAUDE_DIR` or `ROOMIA_PRIMARY_CODEX_DIR`.
 pub fn primary_dir(adapter: &str) -> Option<PathBuf> {
     let path = primary_override(adapter).or_else(|| default_dir(adapter))?;
-    Some(path.canonicalize().unwrap_or(path))
+    Some(roomia_platform::fs::canonicalize(&path).unwrap_or(path))
 }
 
 /// The CLI's own default config directory, used when its variable is unset.
@@ -829,7 +829,7 @@ pub fn session_dir(adapter: &str) -> Option<PathBuf> {
     env::var_os(dir_variable(adapter)?)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .map(|path| path.canonicalize().unwrap_or(path))
+        .map(|path| roomia_platform::fs::canonicalize(&path).unwrap_or(path))
         .or_else(|| primary_dir(adapter))
 }
 
@@ -846,10 +846,10 @@ fn account_cache_dir(home: &Path, config_dir: Option<&Path>, adapter: &str) -> P
     let Some(selected) = config_dir.map(Path::to_owned) else {
         return cache;
     };
-    let selected = selected.canonicalize().unwrap_or(selected);
+    let selected = roomia_platform::fs::canonicalize(&selected).unwrap_or(selected);
     let default = home.join(format!(".{adapter}"));
     let primary = primary_override(adapter).unwrap_or(default);
-    if selected == primary.canonicalize().unwrap_or(primary) {
+    if selected == roomia_platform::fs::canonicalize(&primary).unwrap_or(primary) {
         return cache;
     }
     cache

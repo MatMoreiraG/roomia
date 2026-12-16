@@ -271,13 +271,12 @@ fn check_service(service: &str) -> Result<()> {
 
 fn check_dir(dir: &Path) -> Result<()> {
     let home = home()?;
-    let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+    let real = |path: PathBuf| roomia_core::platform::os::fs::canonicalize(&path).unwrap_or(path);
     let absolute = std::path::absolute(dir)?;
     let dir = absolute
         .ancestors()
         .find_map(|parent| {
-            parent
-                .canonicalize()
+            roomia_core::platform::os::fs::canonicalize(parent)
                 .ok()
                 .map(|real| real.join(absolute.strip_prefix(parent).expect("ancestor")))
         })
@@ -510,7 +509,7 @@ pub fn link(name: &str, service: &str, dir: &Path, yes: bool) -> Result<()> {
     confirm(yes)?;
     map.insert(
         name.into(),
-        json!({"service": service, "dir": fs::canonicalize(dir)?, "auth": "login"}),
+        json!({"service": service, "dir": roomia_core::platform::os::fs::canonicalize(dir)?, "auth": "login"}),
     );
     save(&map)
 }
@@ -523,7 +522,10 @@ pub fn remove(name: &str) -> Result<()> {
     save(&map)?;
     let own = config_root()?.join("accounts");
     if let Some(dir) = entry["dir"].as_str().map(PathBuf::from)
-        && let (Ok(dir), Ok(own)) = (fs::canonicalize(&dir), fs::canonicalize(&own))
+        && let (Ok(dir), Ok(own)) = (
+            roomia_core::platform::os::fs::canonicalize(&dir),
+            roomia_core::platform::os::fs::canonicalize(&own),
+        )
         && dir.starts_with(&own)
         && dir != own
     {
@@ -766,7 +768,7 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
                 assert_eq!(owner("claude", &other).unwrap().name, "claude2");
                 assert_eq!(
                     resolve("claude2").unwrap().interactive_dir(),
-                    Some(other.canonicalize().unwrap())
+                    Some(roomia_core::platform::os::fs::canonicalize(&other).unwrap())
                 );
                 let taken = alias("claude3", &other, false).unwrap_err().to_string();
                 assert!(

@@ -28,7 +28,10 @@ impl InstanceLogin for Instance {
                 account::find(name)?.with_context(|| format!("account {name} no longer exists"))?;
             ensure!(
                 account.service == self.adapter().name()
-                    && account.dir.canonicalize().ok().as_deref() == self.dir(),
+                    && roomia_core::platform::os::fs::canonicalize(&account.dir)
+                        .ok()
+                        .as_deref()
+                        == self.dir(),
                 "account {name} changed; retry the call"
             );
             account.dir = self
@@ -45,7 +48,7 @@ impl InstanceLogin for Instance {
         }
         for account in account::all() {
             if let Some(dir) = self.dir()
-                && let Ok(other) = account.dir.canonicalize()
+                && let Ok(other) = roomia_core::platform::os::fs::canonicalize(&account.dir)
             {
                 ensure!(
                     (dir == other && self.adapter().name() == account.service)

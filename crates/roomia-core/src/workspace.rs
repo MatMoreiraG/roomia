@@ -226,11 +226,8 @@ impl Layout {
 
 /// Look up the checkout for display without creating state directories or running Git.
 pub(crate) fn job_checkout(room: &Room, id: &str) -> Option<PathBuf> {
-    let directory = state::base_path()
-        .ok()?
-        .join("worktrees")
-        .canonicalize()
-        .ok()?;
+    let directory =
+        roomia_platform::fs::canonicalize(state::base_path().ok()?.join("worktrees")).ok()?;
     let project = crate::room_locator::checkout_project(room).ok()?;
     let layout = Layout::in_directory(room, id, project, &directory).ok()?;
     let record = fs::symlink_metadata(layout.job_dir().join(RECORD)).ok()?;
@@ -283,9 +280,7 @@ pub(crate) fn sealed_git(room: &Room, id: &str) -> Result<(PathBuf, MergeSource)
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
         "invalid job id {id:?}"
     );
-    let directory = state::base_path()?
-        .join("worktrees")
-        .canonicalize()
+    let directory = roomia_platform::fs::canonicalize(state::base_path()?.join("worktrees"))
         .context("no job checkouts")?;
     let project = crate::room_locator::checkout_project(room)?;
     let layout = Layout::in_directory(room, id, project, &directory)?;
@@ -439,12 +434,11 @@ fn parse_numstat(bytes: &[u8]) -> Vec<ChangedFile> {
 }
 
 fn shared_git(project: &Path) -> Result<(PathBuf, PathBuf)> {
-    let shared_git_dir = PathBuf::from(git_text(
+    let shared_git_dir = roomia_platform::fs::canonicalize(PathBuf::from(git_text(
         project,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?)
-    .canonicalize()?;
-    let shared_objects = shared_git_dir.join("objects").canonicalize()?;
+    )?))?;
+    let shared_objects = roomia_platform::fs::canonicalize(shared_git_dir.join("objects"))?;
     Ok((shared_git_dir, shared_objects))
 }
 
@@ -477,7 +471,10 @@ pub fn require_git_repository(folder: &Path) -> Result<()> {
 
 fn ensure_checkout_root(project: &Path) -> Result<()> {
     ensure!(
-        Path::new(&git_text(project, &["rev-parse", "--show-toplevel"])?).canonicalize()?
+        roomia_platform::fs::canonicalize(Path::new(&git_text(
+            project,
+            &["rev-parse", "--show-toplevel"]
+        )?))?
             == project,
         "worktree mode requires the workspace to be the Git checkout root"
     );
@@ -538,7 +535,7 @@ impl Worktree {
     /// earlier job (`from_saved`, C13): the branch starts at `saved.commit` and the job keeps
     /// that job's `saved.base` as its starting commit, so the merge queue lands both jobs' work.
     pub(crate) fn create_from(room: &Room, id: &str, saved: Option<&SavedStart>) -> Result<Self> {
-        let project = room.workspace().canonicalize()?;
+        let project = roomia_platform::fs::canonicalize(room.workspace())?;
         ensure_checkout_root(&project)?;
         let target = git_text(&project, &["symbolic-ref", "HEAD"])
             .context("worktree mode needs a checked-out branch")?;
@@ -751,9 +748,10 @@ impl Worktree {
                     .split(|byte| *byte == b'\n')
                     .filter(|line| !line.is_empty())
                     .all(|line| {
-                        roomia_platform::fs::path_from_bytes(line)
-                            .canonicalize()
-                            .is_ok_and(|path| path == shared_objects)
+                        roomia_platform::fs::canonicalize(roomia_platform::fs::path_from_bytes(
+                            line,
+                        ))
+                        .is_ok_and(|path| path == shared_objects)
                     }),
             "the job changed its Git object alternates"
         );
@@ -1105,7 +1103,8 @@ impl Worktree {
         let common = fs::read_to_string(self.git_dir.join("commondir"))
             .context("the job worktree lost its commondir file")?;
         ensure!(
-            self.git_dir.join(common.trim()).canonicalize()? == self.common_git_dir,
+            roomia_platform::fs::canonicalize(self.git_dir.join(common.trim()))?
+                == self.common_git_dir,
             "the job changed the common Git directory of its worktree"
         );
         let back = fs::read_to_string(self.git_dir.join("gitdir"))
@@ -1519,7 +1518,7 @@ impl Worktree {
             let source = self.path.join(&file);
             // A link, also in a parent folder, could point anywhere outside the checkout.
             if fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file())
-                && source.canonicalize()? == source
+                && roomia_platform::fs::canonicalize(&source)? == source
             {
                 files.push(file);
             }
@@ -1539,7 +1538,7 @@ impl Worktree {
         for file in files {
             let source = self.path.join(file);
             ensure!(
-                source.canonicalize()? == source,
+                roomia_platform::fs::canonicalize(&source)? == source,
                 "the deliverable path was redirected"
             );
             let content = fs::read(&source)?;
@@ -2027,7 +2026,7 @@ impl Worktree {
 
     fn remove(&self, deliverables: &[PathBuf]) -> Result<()> {
         ensure!(
-            self.path.canonicalize()? == self.path,
+            roomia_platform::fs::canonicalize(&self.path)? == self.path,
             "the job checkout path was redirected"
         );
         self.verify_admin()?;
@@ -2035,7 +2034,7 @@ impl Worktree {
         for file in deliverables {
             let source = self.path.join(file);
             ensure!(
-                source.canonicalize()? == source,
+                roomia_platform::fs::canonicalize(&source)? == source,
                 "the deliverable path was redirected"
             );
             fs::remove_file(source)?;
@@ -2455,7 +2454,7 @@ pub fn process_worktree_dirs(room: &Room) -> Result<Vec<PathBuf>> {
         .map(|directory| directory.join("checkout"))
         .collect::<Vec<_>>();
     let directory = state::directory("worktrees")?;
-    let key = storage_key(room, &room.workspace().canonicalize()?)?;
+    let key = storage_key(room, &roomia_platform::fs::canonicalize(room.workspace())?)?;
     let integration = integration_root(&directory, &key).join("checkout");
     if integration.is_dir() {
         found.push(integration);
@@ -2564,7 +2563,7 @@ pub fn human_bytes(bytes: u64) -> String {
 /// Estimates one job checkout of the room's workspace: the tracked files at HEAD and the
 /// ignored build directories at its root.
 pub fn checkout_estimate(room: &Room) -> Result<CheckoutEstimate> {
-    let project = room.workspace().canonicalize()?;
+    let project = roomia_platform::fs::canonicalize(room.workspace())?;
     ensure_checkout_root(&project)?;
     let tree = worktree_git(
         &project,
@@ -2669,7 +2668,7 @@ pub(crate) struct IntegrationCheckout {
 /// lives at `<state>/worktrees/<workspace key>.integration`; the dot keeps it apart from
 /// job keys, whose ids cannot contain one.
 pub(crate) fn integration_checkout(room: &Room) -> Result<IntegrationCheckout> {
-    let project = room.workspace().canonicalize()?;
+    let project = roomia_platform::fs::canonicalize(room.workspace())?;
     let key = storage_key(room, &project)?;
     ensure_checkout_root(&project)?;
     let (_, shared_objects) = shared_git(&project)?;
@@ -2775,9 +2774,7 @@ fn integration_dependency(base: &Path, key: &str) -> Result<Option<PathBuf>> {
     let path = integration_root(&directory, key).join("git/objects/info/alternates");
     match fs::symlink_metadata(&path) {
         Ok(_) => Ok(Some(
-            directory
-                .canonicalize()?
-                .join(path.strip_prefix(&directory)?),
+            roomia_platform::fs::canonicalize(&directory)?.join(path.strip_prefix(&directory)?),
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -3342,7 +3339,7 @@ pub(crate) fn git_scope(room: &Room) -> Vec<PathBuf> {
             continue;
         };
         let dir = Path::new(&dir);
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let dir = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if !scope.contains(&dir) {
             scope.push(dir);
         }
@@ -3792,9 +3789,7 @@ struct WorkspaceState {
 
 impl WorkspaceState {
     fn resolve(room: &Room) -> Result<Self> {
-        let root = room
-            .workspace()
-            .canonicalize()
+        let root = roomia_platform::fs::canonicalize(room.workspace())
             .context("could not resolve workspace")?;
         let directory = state::directory("workspaces")?;
         ensure!(
@@ -4157,7 +4152,7 @@ mod tests {
 
     fn worktree_project() -> Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;
-        let project = dir.path().canonicalize()?.join("project");
+        let project = roomia_platform::fs::canonicalize(dir.path())?.join("project");
         fs::create_dir(&project)?;
         worktree_git(&project, ["init", "-q", "-b", "main"])?;
         fs::write(project.join("seed"), "shared object")?;
@@ -4285,9 +4280,8 @@ mod tests {
     fn measure_job_checkouts_of_this_repository() -> Result<()> {
         use std::time::Instant;
 
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()?;
+        let source =
+            roomia_platform::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
         let scratch = source.join("target/j9-measure");
         let _ = fs::remove_dir_all(&scratch);
         fs::create_dir_all(&scratch)?;

@@ -656,7 +656,7 @@ fn mark_interrupted(room: &Room, marker: &Path, id: &str, interrupted: bool) -> 
 /// Checks the input checkout before creating a private clone. Setup errors after these
 /// checks still fail the call, since they are not a reason to switch to the shared checkout.
 fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
-    let project = room.workspace().canonicalize()?;
+    let project = roomia_platform::fs::canonicalize(room.workspace())?;
     let git = |args: &[&str]| -> Result<_> {
         #[cfg(test)]
         let mut command = crate::test_git(&project);
@@ -709,7 +709,10 @@ fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
         return Ok(Some("workspace is not a Git checkout root"));
     }
     let root = checked(root, "rev-parse --show-toplevel")?;
-    if Path::new(std::str::from_utf8(&root)?.trim_end_matches('\n')).canonicalize()? != project {
+    if roomia_platform::fs::canonicalize(Path::new(
+        std::str::from_utf8(&root)?.trim_end_matches('\n'),
+    ))? != project
+    {
         return Ok(Some("workspace is not a Git checkout root"));
     }
     let branch = git(&["symbolic-ref", "--quiet", "HEAD"])?;
@@ -2213,7 +2216,7 @@ pub(crate) fn role_command_with(
     additional_writable: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
     let routing = room.path().join("routing.toml");
-    let workspace = room.workspace().canonicalize()?;
+    let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
     let settings = Settings::load(room.path())?;
     let sandbox = settings.sandbox_mode(config.agent(agent), role.trusted);
     let (mut mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
@@ -3220,7 +3223,7 @@ mod tests {
         reply: &str,
     ) -> Result<(String, Option<String>)> {
         // No workspace repository: the shared checkout needs none and the call stays simple.
-        let temp = tempfile::tempdir()?;
+        let temp = crate::canonical_tempdir()?;
         let room = Room::init(temp.path().join(".roomia"))?;
         fs::write(room.path().join("room.toml"), room_toml)?;
         let workspace = room.workspace();
@@ -3678,7 +3681,7 @@ mod tests {
     /// A Git project with one commit and its room, for calls that run in a job checkout.
     fn git_room() -> Result<(tempfile::TempDir, Room, PathBuf)> {
         let temp = tempfile::tempdir()?;
-        let project = temp.path().canonicalize()?.join("project");
+        let project = roomia_platform::fs::canonicalize(temp.path())?.join("project");
         fs::create_dir(&project)?;
         fs::write(project.join("seed"), "seed\n")?;
         for args in [

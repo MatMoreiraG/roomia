@@ -620,6 +620,30 @@ pub mod fs {
         imp::link_count(meta)
     }
 
+    /// The executable `name` in `dir`, as a shell searching `PATH` would find it: the file
+    /// itself on Unix; on Windows, a name without an extension also tries each `PATHEXT`
+    /// extension (`claude` finds `claude.exe` or `claude.cmd`).
+    pub fn program_in(dir: &Path, name: &OsStr) -> Option<PathBuf> {
+        let executable =
+            |path: &Path| std::fs::metadata(path).is_ok_and(|meta| is_executable(path, &meta));
+        let path = dir.join(name);
+        if executable(&path) {
+            return Some(path);
+        }
+        if cfg!(windows) && Path::new(name).extension().is_none() {
+            let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+            for extension in pathext.split(';').filter(|extension| !extension.is_empty()) {
+                let mut file = name.to_owned();
+                file.push(extension.to_ascii_lowercase());
+                let path = dir.join(file);
+                if executable(&path) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
     /// Bytes allocated on disk (`blocks * 512` on Unix, else the length).
     pub fn allocated_bytes(meta: &Metadata) -> u64 {
         imp::allocated_bytes(meta)
@@ -715,6 +739,11 @@ pub mod fs {
         imp::sync_dir(dir)
     }
 
+    /// Set the modification time of the directory `dir`, which Windows cannot open as a file.
+    pub fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> io::Result<()> {
+        imp::set_dir_modified(dir, time)
+    }
+
     /// Replace `dest` with `tmp`: a rename, retried where the platform reports a sharing
     /// violation.
     pub fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
@@ -722,8 +751,8 @@ pub mod fs {
     }
 
     /// The canonical path, without the `\\?\` prefix on Windows.
-    pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
-        imp::canonicalize(path)
+    pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+        imp::canonicalize(path.as_ref())
     }
 
     /// A path from raw bytes (git `-z` output): the bytes as they are on Unix, UTF-8 (lossy)

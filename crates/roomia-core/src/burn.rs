@@ -65,7 +65,11 @@ pub(crate) fn sample(window: &Window) -> Option<Sample> {
 pub fn path(home: &Path, adapter: &str, dir: Option<&Path>) -> PathBuf {
     let key = dir.map_or_else(
         || "default".to_owned(),
-        |dir| crate::state::path_digest(&dir.canonicalize().unwrap_or_else(|_| dir.to_owned())),
+        |dir| {
+            crate::state::path_digest(
+                &roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()),
+            )
+        },
     );
     cache_dir(home)
         .join("readings")
