@@ -3728,7 +3728,6 @@ impl WorktreeFixture {
         }
         fs::write(fixture.room.path().join("routing.toml"), routing)?;
         trust_fixture(&fixture.room, fixture.root.path())?;
-        #[cfg(unix)]
         roomia_core::link_test_program(
             fixture.root.path(),
             "git",
@@ -5974,7 +5973,6 @@ printf '%s\n' '{"type":"thread.started","thread_id":"workspace-fixture"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    #[cfg(unix)]
     roomia_core::make_test_program(codex)?;
     Ok(room)
 }
@@ -6749,7 +6747,6 @@ fi
 "#,
     )?;
     for path in [codex, claude] {
-        #[cfg(unix)]
         roomia_core::make_test_program(path)?;
     }
     for (instance, file) in [("codex2", "config.toml"), ("claude2", "settings.json")] {
@@ -8252,7 +8249,6 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
 "#,
     )?;
     for path in [codex, claude] {
-        #[cfg(unix)]
         roomia_core::make_test_program(path)?;
     }
     let output = cli(&room, home)
@@ -9253,7 +9249,6 @@ printf '%s\n' '{"type":"result","session_id":"fixture","result":"claude reply"}'
 "#,
     )?;
     for path in [codex, claude] {
-        #[cfg(unix)]
         roomia_core::make_test_program(path)?;
     }
     Ok(())

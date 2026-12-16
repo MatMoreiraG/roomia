@@ -187,7 +187,6 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fixture-session"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"First reply line.\nSecond reply line."}}'
 "#,
         )?;
-        #[cfg(unix)]
         roomia_core::make_test_program(&fake)?;
         self.stdout(".", &["trust"])?;
         let mut args = vec!["call", "vault-chair", draft, "--effort", "high"];

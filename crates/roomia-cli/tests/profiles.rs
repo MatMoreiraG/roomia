@@ -30,8 +30,7 @@ impl Fixture {
                 .status()?
                 .success()
         );
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(real_git()?, dir.path().join("bin/git"))?;
+        roomia_core::link_test_program(&dir.path().join("bin"), "git", &real_git()?)?;
         Ok(Self { dir })
     }
 
@@ -61,7 +60,6 @@ impl Fixture {
     fn install(&self, name: &str) -> Result<()> {
         let path = self.home().join("bin").join(name);
         fs::write(&path, "#!/bin/sh\nexit 0\n")?;
-        #[cfg(unix)]
         roomia_core::make_test_program(&path)?;
         Ok(())
     }
@@ -85,7 +83,14 @@ impl Fixture {
             .env("XDG_STATE_HOME", home.join("state"))
             .env("PATH", home.join("bin"))
             .envs(env.iter().copied())
-            .current_dir(self.project())
+            .current_dir(self.project());
+        // Windows programs need the system folder, and temp files go to TEMP and TMP.
+        #[cfg(windows)]
+        command
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+            .env("TEMP", home)
+            .env("TMP", home);
+        command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .args(args);
@@ -107,12 +112,10 @@ impl Fixture {
 }
 
 /// The git on the test runner's own PATH.
-#[cfg(unix)]
 fn real_git() -> Result<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
-        .map(|dir| dir.join("git"))
-        .find(|git| git.is_file())
+        .find_map(|dir| roomia_core::platform::os::fs::program_in(&dir, "git".as_ref()))
         .context("git is not on PATH")
 }
 
