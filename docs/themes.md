@@ -46,8 +46,8 @@ Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The 
   scrolling of long chair lines (`chair_marquee`).
 - graph: the Memory tab's graph. `lens` is the fisheye strength from 0 to 1 (0 turns it off).
   `density` is `light`, `medium`, `high`, `max` or `auto`.
-  Link opacity, from 0 to 1: `link_rest_alpha` (default 0.22) when nothing is hovered,
-  `link_dim_alpha` (default 0.06) for the other links under a hover, and `link_lit_alpha`
+  Link opacity, from 0 to 1: `link_rest_alpha` (default 0.24) when nothing is hovered,
+  `link_dim_alpha` (default 0.05) for the other links under a hover, and `link_lit_alpha`
   (default 0.95) for the links of the hovered note or region.
   `land_border` is the width in pixels of a continent border on the Map level (default 3.4, from
   0.5 to 24). `land_fill_alpha` is the opacity of a continent fill (default 0.072, from 0 to 1);

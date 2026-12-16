@@ -700,8 +700,8 @@ impl Default for GraphTheme {
             land_fill_alpha: 0.072,
             region_name_size: 1.0,
             region_name_halo: 0.85,
-            link_rest_alpha: 0.22,
-            link_dim_alpha: 0.06,
+            link_rest_alpha: 0.24,
+            link_dim_alpha: 0.05,
             link_lit_alpha: 0.95,
         }
     }
@@ -2166,7 +2166,7 @@ mod tests {
                 graph.link_dim_alpha,
                 graph.link_lit_alpha
             ),
-            (0.22, 0.06, 0.95)
+            (0.24, 0.05, 0.95)
         );
         let linked = Theme::parse(
             "[graph]\nlink_rest_alpha = 0\nlink_dim_alpha = 0.5\nlink_lit_alpha = 1\n",
