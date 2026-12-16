@@ -58,9 +58,25 @@ mod imp {
     /// The launcher. It runs `<its own path without .exe>` with `sh`, or, when a
     /// `<name>.target` file sits next to it, the program named there.
     const LAUNCHER: &str = r#"
-use std::{env, fs, process::{exit, Command}};
+use std::{env, fs, os::windows::process::CommandExt, process::{exit, Command}};
 
 const SH: &str = @SH@;
+
+/// With globbing off, sh strips quotes from its command line without reading any escape, so
+/// a `\"` would lose its quote: each argument goes in single quotes instead, and each single
+/// quote in it in double quotes.
+fn sh_quote(arg: &str) -> String {
+    let mut quoted = String::from("'");
+    for c in arg.chars() {
+        if c == '\'' {
+            quoted.push_str("'\"'\"'");
+        } else {
+            quoted.push(c);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
 
 fn main() {
     let exe = env::current_exe().expect("launcher path");
@@ -68,17 +84,21 @@ fn main() {
     let mut target = stem.clone().into_os_string();
     target.push(".target");
     let mut command = match fs::read_to_string(&target) {
-        Ok(program) => Command::new(program.trim()),
+        Ok(program) => {
+            let mut command = Command::new(program.trim());
+            command.args(env::args_os().skip(1));
+            command
+        }
         Err(_) => {
             let mut command = Command::new(SH);
-            command.arg(stem.to_string_lossy().replace('\\', "/"));
-            if env::var_os("MSYS").is_none() {
-                command.env("MSYS", "noglob");
+            command.raw_arg(sh_quote(&stem.to_string_lossy().replace('\\', "/")));
+            for arg in env::args_os().skip(1) {
+                command.raw_arg(sh_quote(&arg.to_string_lossy()));
             }
+            command.env("MSYS", "noglob");
             command
         }
     };
-    command.args(env::args_os().skip(1));
     match command.status() {
         Ok(status) => exit(status.code().unwrap_or(1)),
         Err(error) => {
