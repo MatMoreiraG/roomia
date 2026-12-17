@@ -1310,7 +1310,8 @@ mod tests {
                 (5, Some("review"))
             ]
         );
-        assert_eq!(room.chairs_busy, 3);
+        // Running, waiting and review hold a chair, and so does a blocked job (issue 251).
+        assert_eq!(room.chairs_busy, 4);
         assert_eq!(
             room.chairs[4].job.as_ref().unwrap().state_text(),
             "waiting for leader review"
