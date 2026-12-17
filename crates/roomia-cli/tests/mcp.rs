@@ -22,10 +22,19 @@ fn request(id: u32, method: &str, params: Value) -> Value {
 
 const OUTSIDE_REASON: &str = "standalone: fixture work.";
 
-const OUTSIDE_CALL: [&str; 3] = ["call", "--plan=none", "--reason=standalone: fixture work."];
+/// `--shell-free` keeps a senior call senior (#247); tests of the expected_shell rule pass their
+/// own arguments.
+const OUTSIDE_CALL: [&str; 4] = [
+    "call",
+    "--plan=none",
+    "--reason=standalone: fixture work.",
+    "--shell-free=fixture work",
+];
 
 /// An MCP `tools/call` request. These tests read the reply of the call itself, so a delegating
-/// call without `background` waits in the foreground; pass `null` to send it omitted.
+/// call without `background` waits in the foreground; pass `null` to send it omitted. A
+/// `call_agent` without `expected_shell` or `shell_free` gets `shell_free`, so a senior call stays
+/// senior; pass `shell_free: null` to send neither.
 fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
     if matches!(name, "call_agent" | "job_continue")
         && let Some(arguments) = arguments.as_object_mut()
@@ -38,6 +47,19 @@ fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
                 arguments.remove("background");
             }
             Some(_) => {}
+        }
+    }
+    if name == "call_agent"
+        && let Some(arguments) = arguments.as_object_mut()
+    {
+        match arguments.get("shell_free") {
+            None if !arguments.contains_key("expected_shell") => {
+                arguments.insert("shell_free".into(), json!("fixture work"));
+            }
+            Some(Value::Null) => {
+                arguments.remove("shell_free");
+            }
+            _ => {}
         }
     }
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
@@ -1580,6 +1602,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "Compact old job",
             "--continue",
@@ -2029,6 +2052,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         "call",
         "--plan=none",
         "--reason=standalone: fixture work.",
+        "--shell-free=fixture work",
         "auto",
         "Design a cache",
     ])?;
@@ -2044,6 +2068,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "--model-reason=Testing CLI model override.",
             "codex",
             "Format files",
@@ -2066,6 +2091,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "Format files"
         ])?
@@ -2401,6 +2427,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "call",
         "--plan=none",
         "--reason=standalone: fixture work.",
+        "--shell-free=fixture work",
         "codex",
         "timeout-me",
         "--timeout",
@@ -2443,6 +2470,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "after timeout"
         ])?
@@ -2455,6 +2483,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "resume timeout",
             "--continue",
@@ -2472,6 +2501,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "second after timeout",
             "--continue"
@@ -2485,6 +2515,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "call",
         "--plan=none",
         "--reason=standalone: fixture work.",
+        "--shell-free=fixture work",
         "codex",
         "cancel-me",
         "--background",
@@ -2515,6 +2546,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "call",
         "--plan=none",
         "--reason=standalone: fixture work.",
+        "--shell-free=fixture work",
         "codex",
         "queue-me",
         "--background",
@@ -2590,6 +2622,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "after cancellation",
             "--continue"
@@ -2606,6 +2639,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "ordinary call"
         ])?
@@ -6878,6 +6912,7 @@ fi
                 "call",
                 "--plan=none",
                 "--reason=standalone: fixture work.",
+                "--shell-free=fixture work",
                 instance,
                 "say ok",
             ][..],
@@ -11110,6 +11145,43 @@ mod compatibility {
             extra["dry_run"] = true.into();
             Ok(data(&self.call(agent, role, extra)?))
         }
+    }
+
+    #[test]
+    fn preview_senior_without_expected_shell() -> Result<()> {
+        let f = Fixture::new()?;
+        for program in ["codex", "agent"] {
+            write_fixture_script(&f.dir.path().join(program), "#!/bin/sh\nexit 0\n")?;
+        }
+        let model = json!({"model":"gpt-6-astra", "shell_free": null});
+        let dry = f.preview("codex", "senior", model.clone())?;
+        let reason = dry["role_downgraded"].as_str().unwrap();
+        assert!(reason.starts_with("Runs as junior"), "{dry}");
+        assert_eq!(dry["role_check"], reason, "{dry}");
+        assert_eq!(dry["attempts"][0]["role"], "junior", "{dry}");
+        assert_eq!(dry["contract"]["shell"], false, "{dry}");
+
+        let mut listed = model.clone();
+        listed["expected_shell"] = json!(["cargo fmt*"]);
+        let dry = f.preview("codex", "senior", listed)?;
+        assert_eq!(dry["role_check"], "accepted", "{dry}");
+        assert_eq!(dry["attempts"][0]["role"], "senior", "{dry}");
+        assert!(dry.get("role_downgraded").is_none(), "{dry}");
+
+        let dry = f.preview(
+            "cursor",
+            "senior",
+            json!({"model":"composer-2.5", "shell_free": null}),
+        )?;
+        assert_eq!(dry["role_check"], "accepted", "{dry}");
+        assert_eq!(dry["attempts"][0]["role"], "senior", "{dry}");
+        assert!(
+            dry["shell_undeclared"]
+                .as_str()
+                .is_some_and(|note| note.contains("cannot run as junior")),
+            "{dry}"
+        );
+        Ok(())
     }
 
     #[test]

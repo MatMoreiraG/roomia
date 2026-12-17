@@ -21,6 +21,7 @@ This card gives the standing rules for leading a room.
 - An account may have a default model and effort. A call that differs is refused unless it carries a one-line `reason`.
 - Roles: intern has no shell, effort up to medium, a hard stop near 360k weighted tokens and 15 min; use it for short reads. junior edits its own copy, has no shell and larger caps; use it for a heavy read or a design write-up. senior also builds and tests. A call above the agent's highest role waits 60 s for approval in the app and is refused if nobody answers.
 - `kind: review` forces read-only and blocks writing a report into the room. Do not pass `kind` on a review that writes a report.
+- A senior call names the shell commands it expects in `expected_shell` (prefixes such as `cargo fmt*`), or gives a one-line `shell_free` reason for open investigation. Without either it runs as junior, and `role_downgraded` says so. Commands outside the list show in job_result as `shell_deviations`.
 - The agent has no GitHub login and cannot read issues or the board. Put every decision and fact it needs in the prompt.
 - An agent writes its deliverable under `deliverables/` in its own checkout. Copy it to `.roomia/deliverables/` yourself after the job lands, or from the retained worktree.
 - Pass `paths` naming every new file the job creates. Without it the job ends blocked and the file stays in its worktree.

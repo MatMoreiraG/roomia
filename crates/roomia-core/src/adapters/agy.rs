@@ -588,6 +588,8 @@ mod tests {
         assert_eq!(reply.session_id, "chat-1");
         assert_eq!(reply.text, "Done");
         assert_eq!(reply.metrics, Default::default());
+        // agy's output shows no shell commands: nothing is recorded for its jobs.
+        assert_eq!(reply.shell_commands, None);
         assert_eq!(
             reply.usage,
             Usage {

@@ -8,3 +8,4 @@ summary: Cursor CLI (`agent`) for senior coding calls. Headless only. Quota come
 - Quota: `agent usage` gives the plan, one usage percent and a reset. roomia reads it at most every 10 minutes; `--refresh --force` always. The percent counts what is left, not what is used (`USAGE_IS_REMAINING` in `quota/cursor.rs`). If the output does not parse the quota stays unknown, and calls can be refused without warning.
 - Login: the user's own Cursor account (`agent login`). Routing, init and profile checks use it only while `agent status` exits 0. roomia never reads the credentials and drops `CURSOR_API_KEY`.
 - Not available: `roomia lead cursor`, `roomia open cursor`, effort mapping.
+- Pass `expected_shell` or `shell_free` on every call. Cursor cannot run as junior, so a call without either stays senior and the reply says no list was given. Its shell commands are not seen, so nothing is recorded.

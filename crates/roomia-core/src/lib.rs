@@ -18,6 +18,7 @@ pub mod cost_summary;
 pub mod estimates;
 pub mod estimates_backtest;
 pub mod events;
+pub mod expected_shell;
 pub mod instances;
 pub mod jobs;
 pub mod landed_outside;

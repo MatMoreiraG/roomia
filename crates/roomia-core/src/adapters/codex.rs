@@ -387,12 +387,17 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut totals = None;
     let mut reported = CallMetrics::default();
     let mut requests = Requests::default();
+    let mut shell = Vec::new();
     for event in json_lines(bytes) {
         requests.observe(&event);
         match event["type"].as_str() {
             Some("thread.started") => session = event["thread_id"].as_str().map(str::to_owned),
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
                 text = event_text(&event).map(str::to_owned);
+            }
+            // `exec --json` reports each shell command as a `command_execution` item (#247).
+            Some("item.completed") if event["item"]["type"] == "command_execution" => {
+                shell.extend(event["item"]["command"].as_str().map(str::to_owned));
             }
             Some("turn.completed") => {
                 let counts: &Value = &event["usage"];
@@ -419,6 +424,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         context_end: reported.context_end.or(requests.metrics.context_end),
         steps: reported.steps.or(requests.metrics.steps),
     };
+    reply.shell_commands = Some(shell);
     Ok(reply)
 }
 
@@ -1214,6 +1220,27 @@ mod tests {
                 output_tokens: 8
             }
         );
+        // No command ran: observed and clean, not unobservable.
+        assert_eq!(reply.shell_commands, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn shell_commands_come_from_command_execution_items() -> Result<()> {
+        let reply = parse(
+            br#"
+{"type":"thread.started","thread_id":"thread-1"}
+{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"bash -lc 'cargo fmt'","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"bash -lc 'cargo fmt'","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"c2","type":"command_execution","command":"bash -lc 'rm -rf target'","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}
+{"type":"turn.completed","usage":{"input_tokens":14,"cached_input_tokens":3,"output_tokens":8}}
+"#,
+        )?;
+        let ran = reply.shell_commands.unwrap();
+        assert_eq!(ran, ["bash -lc 'cargo fmt'", "bash -lc 'rm -rf target'"]);
+        let found = crate::expected_shell::deviations(&["cargo fmt*".into()], &ran).unwrap();
+        assert_eq!(found.commands, ["bash -lc 'rm -rf target'"]);
         Ok(())
     }
 }

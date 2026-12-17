@@ -221,6 +221,13 @@ pub struct Options {
     /// The leader's MCP session, set only on a leader's `call_agent` (never for a called agent):
     /// the call is refused when the agent's card was not read lately (`[leader] card_read_minutes`).
     pub leader_session: Option<String>,
+    /// Shell command patterns a senior call expects to run (`cargo fmt*`), checked (#247).
+    pub expected_shell: Vec<String>,
+    /// A senior call's one-line reason for open investigation instead of a list, checked.
+    pub shell_free: Option<String>,
+    /// The call comes from `call_agent` or `roomia call`, which take `expected_shell`: a senior
+    /// call that declares neither a list nor `shell_free` runs as junior when the agent can.
+    pub shell_rule: bool,
 }
 
 /// What a `dry_run` call collects instead of acting: every refusal (not only the first) and
@@ -231,6 +238,7 @@ struct DryRun {
     role_refusal: Option<String>,
     refusals: Vec<String>,
     asks: Vec<String>,
+    shell: ShellNote,
 }
 
 impl DryRun {
@@ -261,9 +269,14 @@ impl DryRun {
         background: bool,
         warnings: Vec<String>,
     ) -> Value {
-        json!({
+        let role_check = self
+            .role_refusal
+            .as_deref()
+            .or(self.shell.role_downgraded.as_deref())
+            .unwrap_or("accepted");
+        let mut result = json!({
             "dry_run": true,
-            "role_check": self.role_refusal.as_deref().unwrap_or("accepted"),
+            "role_check": role_check,
             "agent": attempts.first().map(Attempt::instance_name),
             "would_start": self.refusals.is_empty() && !attempts.is_empty(),
             "refusals": self.refusals,
@@ -282,7 +295,81 @@ impl DryRun {
             })).collect::<Vec<_>>(),
             "warnings": warnings,
             "note": "Dry run: no job was created, no agent ran and no quota was spent.",
-        })
+        });
+        self.shell.add_to(&mut result);
+        result
+    }
+}
+
+/// What the expected_shell rule (#247) did to a senior call that declared neither a list nor
+/// `shell_free`: ran it as junior, or, on an agent that cannot run as junior, kept it senior and
+/// noted that no list was given.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ShellNote {
+    role_downgraded: Option<String>,
+    shell_undeclared: Option<String>,
+}
+
+impl ShellNote {
+    fn add_to(&self, result: &mut Value) {
+        if let Some(reason) = &self.role_downgraded {
+            result["role_downgraded"] = reason.as_str().into();
+        }
+        if let Some(note) = &self.shell_undeclared {
+            result["shell_undeclared"] = note.as_str().into();
+        }
+    }
+}
+
+/// The expected_shell rule (#247) for one agent of the call: what it did, and the role the call
+/// then asks for. A senior call that declared no shell use runs as junior where the agent can.
+/// A role the policy refuses is left to the normal role check.
+fn shell_role<'a>(
+    settings: &Settings,
+    roles: &roles::Policy,
+    options: &'a Options,
+    agent: &str,
+    adapter: &str,
+) -> (ShellNote, Option<&'a str>) {
+    let shell = settings
+        .authorize_role(roles, agent, adapter, options.role.as_deref())
+        .map(|grant| shell_rule(options, agent, adapter, grant.role))
+        .unwrap_or_default();
+    let role = match shell.role_downgraded {
+        Some(_) => Some(Role::Contributor.name()),
+        None => options.role.as_deref(),
+    };
+    (shell, role)
+}
+
+/// The expected_shell rule for one agent of the call. `granted` is the role the call would get:
+/// the one it names, or the agent's default. Intern and junior calls ignore the rule.
+fn shell_rule(options: &Options, agent: &str, adapter: &str, granted: Role) -> ShellNote {
+    if !options.shell_rule
+        || granted != Role::Operator
+        || !options.expected_shell.is_empty()
+        || options.shell_free.is_some()
+    {
+        return ShellNote::default();
+    }
+    if roomia_core::agent_limits::role_lock(adapter, Role::Contributor).is_some() {
+        return ShellNote {
+            role_downgraded: None,
+            shell_undeclared: Some(format!(
+                "No expected_shell or shell_free was given; {agent} cannot run as junior, so the call stays senior."
+            )),
+        };
+    }
+    let source = if options.role.is_some() {
+        "role senior"
+    } else {
+        "the agent's default role, senior,"
+    };
+    ShellNote {
+        role_downgraded: Some(format!(
+            "Runs as junior: {source} needs expected_shell or shell_free, and neither was given."
+        )),
+        shell_undeclared: None,
     }
 }
 
@@ -653,6 +740,16 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let names = roomia_core::names::Names::load();
     let name = instances::id(&settings, &names, name);
     let cx = CallContext::load(room, settings, name, task, &options)?;
+    options.expected_shell = roomia_core::expected_shell::clean_patterns(&options.expected_shell)?;
+    options.shell_free = options
+        .shell_free
+        .as_deref()
+        .map(roomia_core::expected_shell::clean_reason)
+        .transpose()?;
+    ensure!(
+        options.expected_shell.is_empty() || options.shell_free.is_none(),
+        "Pass expected_shell or shell_free, not both: shell_free means open investigation with no list."
+    );
     let mut dry = options.dry_run.then(DryRun::default);
     // An invalid continuation still leaves a named target whose policy we can preview.
     let agents = match choose_agents(&cx, name, &mut options) {
@@ -682,6 +779,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         background,
         total,
         primary_quota: _,
+        shell,
     } = planned;
     if let Some(dry) = &mut dry
         && (options.mcp || (cx.detached && options.interactive))
@@ -728,6 +826,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         attempts,
         &first_name,
         options,
+        shell,
         background,
         warnings,
         &displayed_warnings,
@@ -903,6 +1002,8 @@ struct PlannedAttempts {
     background: bool,
     total: Duration,
     primary_quota: Option<Quota>,
+    /// What the expected_shell rule did to the primary attempt.
+    shell: ShellNote,
 }
 
 /// Build one attempt per agent that may take the call. The primary's refusals are the call's;
@@ -946,6 +1047,7 @@ fn plan_attempts(
     let mut background = false;
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
+    let mut primary_shell = ShellNote::default();
     let mut ordinary = 0;
     let model_reason = options.model_reason.as_deref().and_then(clean_model_reason);
     let call_defaults = roomia_core::settings::SettingsFile::load_default()
@@ -1011,8 +1113,15 @@ fn plan_attempts(
                 None
             }
         };
+        let (shell, role) = shell_role(settings, &cx.roles, options, instance.name(), adapter);
+        if index == 0 {
+            if let Some(dry) = dry.as_mut() {
+                dry.shell = shell.clone();
+            }
+            primary_shell = shell;
+        }
         let Some((model_warning, grant)) =
-            authorize_attempt(cx, instance, index, &mut config, options, dry)?
+            authorize_attempt(cx, instance, index, &mut config, options, role, dry)?
         else {
             continue;
         };
@@ -1107,17 +1216,20 @@ fn plan_attempts(
         background,
         total,
         primary_quota,
+        shell: primary_shell,
     })
 }
 
 /// Check model and role for one attempt and put effort and role limits on `config`. `None` leaves
 /// a fallback out. The grant is missing only in a dry run whose primary was refused.
+/// `requested_role` is the call's role, or junior when the expected_shell rule lowered it.
 fn authorize_attempt(
     cx: &CallContext,
     instance: &Instance,
     index: usize,
     config: &mut Config,
     options: &Options,
+    requested_role: Option<&str>,
     dry: &mut Option<DryRun>,
 ) -> Result<Option<(Option<String>, Option<roles::Grant>)>> {
     let CallContext {
@@ -1146,7 +1258,7 @@ fn authorize_attempt(
         let mut valid = plan.is_some() && model.is_some();
         let mut model_warning = model.flatten();
         let grant = settings
-            .authorize_role(roles, instance.name(), adapter, options.role.as_deref())
+            .authorize_role(roles, instance.name(), adapter, requested_role)
             .inspect_err(|error| {
                 if let Some(dry) = preview.as_deref_mut() {
                     dry.role_refusal = Some(format!("{error:#}"));
@@ -1213,20 +1325,16 @@ fn authorize_attempt(
     let (model_warning, grant) = match prepare() {
         Ok(result) => result,
         Err(error) if index == 0 => {
-            let note = options
-                .role
-                .as_deref()
-                .map(roles::current_name)
-                .and_then(|role| {
-                    review_role_note(
-                        settings,
-                        roles,
-                        instance.name(),
-                        role,
-                        task,
-                        options.kind.as_deref(),
-                    )
-                });
+            let note = requested_role.map(roles::current_name).and_then(|role| {
+                review_role_note(
+                    settings,
+                    roles,
+                    instance.name(),
+                    role,
+                    task,
+                    options.kind.as_deref(),
+                )
+            });
             let error = match note {
                 Some(note) => error.context(note),
                 None => error,
@@ -1536,11 +1644,13 @@ fn collect_notices(
 }
 
 /// Start the job, in the background or waiting for it, and attach the warnings to the reply.
+#[allow(clippy::too_many_arguments)]
 fn start_job(
     cx: &CallContext,
     attempts: Vec<Attempt>,
     first_name: &str,
     options: Options,
+    shell: ShellNote,
     background: bool,
     warnings: Vec<String>,
     displayed_warnings: &[String],
@@ -1572,6 +1682,9 @@ fn start_job(
     // they all meet the unread lock. The worker and the gardener are unattended and skip it.
     let leader_lock = options.mcp || (detached && options.interactive);
     let shown = warnings.clone();
+    // The list (or the shell_free reason) is kept only for a call that runs senior; an intern
+    // or junior call ignores it.
+    let senior = first.config.role.as_deref() == Some(Role::Operator.name());
     let submission = Submission {
         plan_task,
         outside_plan_reason,
@@ -1580,6 +1693,16 @@ fn start_job(
         paths: options.paths,
         max_unread: leader_lock.then_some(policy.leader.max_unread),
         decision: options.decision,
+        shell: roomia_core::expected_shell::ShellDeclaration {
+            expected_shell: if senior {
+                options.expected_shell
+            } else {
+                Vec::new()
+            },
+            shell_free: options.shell_free.filter(|_| senior),
+            role_downgraded: shell.role_downgraded.clone(),
+            shell_undeclared: shell.shell_undeclared.clone(),
+        },
     };
     let result = if background || detached {
         // A sync call through the door is submit + wait: the job outlives a caller that dies
@@ -1612,6 +1735,9 @@ fn start_job(
         )
     };
     let mut result = result;
+    if let Ok(value) = result.as_mut() {
+        shell.add_to(value);
+    }
     if background
         && let Ok(value) = result.as_mut()
         && let Some(note) = busy_agent_note(room, jobs, first_name, value)
@@ -2973,6 +3099,117 @@ reply_lines = 6
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    fn shell_call(role: Option<&str>, expected: &[&str], free: Option<&str>) -> Options {
+        Options {
+            role: role.map(str::to_owned),
+            expected_shell: expected.iter().map(|item| (*item).to_owned()).collect(),
+            shell_free: free.map(str::to_owned),
+            shell_rule: true,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn a_senior_call_without_expected_shell_runs_as_junior_and_says_so() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let settings = Settings::load(dir.path())?;
+        let roles = roles::Policy::load(&room)?;
+        if !roles.senior {
+            return Ok(());
+        }
+        // Senior by name and senior as the agent's default both run as junior.
+        for options in [
+            shell_call(Some("senior"), &[], None),
+            shell_call(None, &[], None),
+        ] {
+            let (note, role) = shell_role(&settings, &roles, &options, "claude", "claude");
+            assert_eq!(role, Some("junior"));
+            let reason = note.role_downgraded.as_deref().unwrap();
+            assert!(reason.starts_with("Runs as junior"), "{reason}");
+            assert_eq!(note.shell_undeclared, None);
+            let mut response = json!({});
+            note.add_to(&mut response);
+            assert_eq!(response["role_downgraded"], reason);
+        }
+        // The dry run's role_check shows the same reason.
+        let (note, _) = shell_role(
+            &settings,
+            &roles,
+            &shell_call(None, &[], None),
+            "codex",
+            "codex",
+        );
+        let dry = DryRun {
+            shell: note.clone(),
+            ..DryRun::default()
+        }
+        .result(&[], Vec::new(), None, false, Vec::new());
+        assert_eq!(dry["role_check"], note.role_downgraded.clone().unwrap());
+        assert_eq!(dry["role_downgraded"], note.role_downgraded.unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn a_senior_call_with_a_list_or_shell_free_stays_senior() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let settings = Settings::load(dir.path())?;
+        let roles = roles::Policy::load(&room)?;
+        if !roles.senior {
+            return Ok(());
+        }
+        let listed = shell_call(Some("senior"), &["cargo fmt*", "git log*"], None);
+        assert_eq!(
+            shell_role(&settings, &roles, &listed, "codex", "codex"),
+            (ShellNote::default(), Some("senior"))
+        );
+        let free = shell_call(None, &[], Some("open investigation of a flaky test"));
+        assert_eq!(
+            shell_role(&settings, &roles, &free, "claude", "claude"),
+            (ShellNote::default(), None)
+        );
+        // Intern and junior ignore the rule, and so do calls from plan dispatch or the garden.
+        let junior = shell_call(Some("junior"), &[], None);
+        assert_eq!(
+            shell_role(&settings, &roles, &junior, "claude", "claude"),
+            (ShellNote::default(), Some("junior"))
+        );
+        let dispatch = Options {
+            role: Some("senior".into()),
+            ..Options::default()
+        };
+        assert_eq!(
+            shell_role(&settings, &roles, &dispatch, "claude", "claude"),
+            (ShellNote::default(), Some("senior"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_senior_only_agent_is_not_downgraded_and_the_missing_list_is_noted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let settings = Settings::load(dir.path())?;
+        let roles = roles::Policy::load(&room)?;
+        if !roles.senior {
+            return Ok(());
+        }
+        let undeclared = shell_call(None, &[], None);
+        for agent in ["cursor", "devin"] {
+            let (note, role) = shell_role(&settings, &roles, &undeclared, agent, agent);
+            assert_eq!(role, None, "{agent}");
+            assert_eq!(note.role_downgraded, None, "{agent}");
+            let undeclared = note.shell_undeclared.as_deref().unwrap();
+            assert!(undeclared.contains("cannot run as junior"), "{undeclared}");
+            let mut response = json!({});
+            note.add_to(&mut response);
+            assert_eq!(response["shell_undeclared"], undeclared);
+            assert!(response.get("role_downgraded").is_none());
+        }
         Ok(())
     }
 

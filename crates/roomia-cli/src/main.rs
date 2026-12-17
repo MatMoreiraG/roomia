@@ -239,6 +239,14 @@ enum Action {
         /// committed only inside these; others hold the merge for your review.
         #[arg(long = "path", value_name = "PATH")]
         paths: Vec<String>,
+        /// For a senior call: a shell command the agent is expected to run, as a prefix with a
+        /// trailing * such as "cargo fmt*". Repeatable. A senior call with neither this nor
+        /// --shell-free runs as junior when the agent accepts junior.
+        #[arg(long = "expected-shell", value_name = "PATTERN")]
+        expected_shell: Vec<String>,
+        /// Instead of --expected-shell: a one-line reason for open investigation with no list.
+        #[arg(long, value_name = "REASON", conflicts_with = "expected_shell")]
+        shell_free: Option<String>,
         /// Return at once and run the call in the background.
         #[arg(long)]
         background: bool,
@@ -1667,6 +1675,8 @@ fn run(
             no_report,
             timeout,
             paths,
+            expected_shell,
+            shell_free,
             background,
             continuation,
             from_saved,
@@ -1690,6 +1700,7 @@ fn run(
             no_report,
             timeout,
             paths,
+            (expected_shell, shell_free),
             background,
             continuation,
             from_saved,
@@ -2800,6 +2811,7 @@ fn call_command(
     no_report: bool,
     timeout: Option<Duration>,
     paths: Vec<String>,
+    (expected_shell, shell_free): (Vec<String>, Option<String>),
     background: bool,
     continuation: Option<Continue>,
     from_saved: Option<String>,
@@ -2861,6 +2873,9 @@ fn call_command(
             decision,
             interactive: true,
             dry_run,
+            expected_shell,
+            shell_free,
+            shell_rule: true,
             ..Default::default()
         },
     )?;
@@ -2869,6 +2884,11 @@ fn call_command(
     } else if let Some(text) = result["text"].as_str() {
         if let Some(role) = result["role"].as_str() {
             eprintln!("Role: {role}");
+        }
+        for key in ["role_downgraded", "shell_undeclared"] {
+            if let Some(note) = result[key].as_str() {
+                eprintln!("{note}");
+            }
         }
         if let Some(warning) = result["warning"].as_str() {
             eprintln!("Warning: {warning}");

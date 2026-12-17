@@ -166,6 +166,25 @@ Rows use their original order within each section. Tests are in `crates/roomia-c
 | 14 | Interrupted Copilot logs 7 input tokens once | `compatibility::copilot_timeout` |
 | 15 | Claude keeps the final result when the process lingers. The existing fake job uses a shortened grace period. | `claude.rs::a_result_ends_the_job_even_when_the_cli_lingers` |
 
+## 6. Expected shell for senior calls
+
+A senior call from `call_agent` or `roomia call` declares its shell use (#247). `expected_shell` (`--expected-shell`, repeatable) lists command prefixes with a trailing `*`, such as `cargo fmt*`. `shell_free` (`--shell-free`) gives a one-line reason for open investigation instead of a list. The job record keeps either one.
+
+A senior call with neither runs as junior when the agent accepts junior. The reply and the dry run's `role_check` give the reason in `role_downgraded`. Cursor, Devin and agy cannot run as junior, so their call stays senior and `shell_undeclared` says no list was given. Intern and junior calls ignore the list. Plan dispatch, the garden and the worker are not affected, and neither is the leader's own session.
+
+Where the adapter's output shows the commands the agent ran, Roomia compares each one with the list. A command outside it goes into the job's `shell_deviations`: at most 20 commands of up to 200 characters, and a count. Nothing is stopped or warned during the job. job_result and the job view show the field only when it has entries. An agent whose commands cannot be seen records nothing.
+
+| Agent | Shell observable |
+| --- | --- |
+| codex | Yes. `codex.rs::parse` reads `command_execution` items from `exec --json` and unwraps `bash -lc`. Not verified for private reviews. |
+| claude | Yes. `claude.rs::parse` reads `tool_use` blocks named `Bash` from stream-json. Commands of native subagents are not verified. |
+| agy | No. The stream holds `init`, text `step_update` events and the final result. Not verified for a senior run with tools. |
+| opencode | No. The adapter sees `tool_use` events but does not read commands. Not verified whether they carry the command text. |
+| copilot | No. The adapter sees `toolRequests` but does not read commands. Not verified whether they carry the command text. |
+| cursor | No. The CLI returns one final JSON reply. |
+| devin | No. The reply is plain text. Not verified whether the session export lists commands. |
+| local | No. It runs as intern only, with no shell. |
+
 ## Leader test list
 
 No rows require a live agent. All 75 checks use local policy, cached readings or fixture executables.

@@ -362,12 +362,26 @@ pub(crate) fn assistant_text(event: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|block| block["text"].as_str())
 }
 
+/// The commands of the Bash tool calls in one stream-json `assistant` event (#247).
+fn bash_commands(event: &Value) -> impl Iterator<Item = &str> {
+    event["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| {
+            event["type"] == "assistant" && block["type"] == "tool_use" && block["name"] == "Bash"
+        })
+        .filter_map(|block| block["input"]["command"].as_str())
+}
+
 fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut session = None;
     let mut result = None;
     let mut requests = Requests::default();
+    let mut shell = Vec::new();
     for event in json_lines(bytes) {
         requests.observe(&event);
+        shell.extend(bash_commands(&event).map(str::to_owned));
         match event["type"].as_str() {
             Some("system") if event["subtype"] == "init" => {
                 session = event["session_id"].as_str().map(str::to_owned);
@@ -390,6 +404,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     )?;
     reply.add_verification_denials(denied_verification(&result).into_iter().map(str::to_owned));
     reply.metrics = requests.metrics;
+    reply.shell_commands = Some(shell);
     Ok(reply)
 }
 
@@ -895,6 +910,23 @@ mod tests {
             result["verification_denials"],
             json!(["cargo test", "cargo clippy", "cargo fmt"])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shell_commands_come_from_bash_tool_calls() -> Result<()> {
+        let reply = parse(br#"{"type":"system","subtype":"init","session_id":"session-1"}
+{"type":"assistant","message":{"id":"msg-1","content":[{"type":"text","text":"Formatting"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo fmt --all"}}]}}
+{"type":"assistant","message":{"id":"msg-2","content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"src/lib.rs"}},{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"git push origin main"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Bash ok"}]}}
+{"type":"result","result":"Done","num_turns":2,"usage":{"input_tokens":4,"output_tokens":8}}
+"#)?;
+        let ran = reply.shell_commands.unwrap();
+        assert_eq!(ran, ["cargo fmt --all", "git push origin main"]);
+        let patterns = ["cargo fmt*".to_owned(), "git log*".to_owned()];
+        let found = crate::expected_shell::deviations(&patterns, &ran).unwrap();
+        assert_eq!(found.count, 1);
+        assert_eq!(found.commands, ["git push origin main"]);
         Ok(())
     }
 
