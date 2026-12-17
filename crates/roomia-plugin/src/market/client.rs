@@ -780,7 +780,7 @@ mod tests {
             load_index(&config(&[], dir.path()), Channel::Verified),
             Err(Error::NoKey)
         ));
-        assert!(PINNED_KEYS.is_empty());
+        assert_eq!(PINNED_KEYS.len(), 1);
     }
 
     #[test]
