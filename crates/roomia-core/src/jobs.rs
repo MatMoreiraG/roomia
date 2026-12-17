@@ -4036,6 +4036,7 @@ impl Jobs {
             unread: job.unread_at(options.now),
             chair_freed: job.chair_freed.is_some(),
             landed_outside: job.landed_outside(),
+            shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
                 .quota_attempts
                 .iter()

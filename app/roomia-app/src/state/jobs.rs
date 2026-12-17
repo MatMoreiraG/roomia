@@ -185,6 +185,31 @@ pub fn cancellable(status: Status) -> bool {
     matches!(status, Status::Running | Status::Waiting | Status::Queued)
 }
 
+/// The most shell commands the job panel lists; the rest is a count.
+const DEVIATION_LINES: usize = 20;
+
+/// The heading and lines of the shell commands outside the call's list; `None` when none.
+pub fn deviation_summary(job: &JobView) -> Option<(String, Vec<String>)> {
+    let found = job
+        .shell_deviations
+        .as_ref()
+        .filter(|found| found.count > 0)?;
+    let mut lines: Vec<String> = found
+        .commands
+        .iter()
+        .take(DEVIATION_LINES)
+        .cloned()
+        .collect();
+    let more = found.count.saturating_sub(lines.len());
+    if more > 0 {
+        lines.push(format!("and {more} more"));
+    }
+    Some((
+        format!("Shell commands outside the list ({})", found.count),
+        lines,
+    ))
+}
+
 /// One quota attempt as a line: `work · m1 · 5 h 10% → 14% · weekly 2% → 3%`.
 pub fn quota_line(attempt: &QuotaAttemptView) -> String {
     let mut parts = vec![attempt.account.clone()];
@@ -409,6 +434,7 @@ mod tests {
             message: None,
             quota_attempts: Vec::new(),
             landed_outside: None,
+            shell_deviations: None,
         }
     }
 
@@ -560,6 +586,34 @@ mod tests {
         attempt.weekly = None;
         attempt.model = None;
         assert_eq!(quota_line(&attempt), "work · no reading");
+    }
+
+    #[test]
+    fn deviation_summary_is_empty_for_none_and_cut_at_twenty() {
+        use roomia_core::expected_shell::ShellDeviations;
+
+        let mut job = view("n1", Status::Done, None);
+        assert_eq!(deviation_summary(&job), None);
+        let found = |count: usize| ShellDeviations {
+            count,
+            commands: (0..count.min(30)).map(|n| format!("cmd {n}")).collect(),
+        };
+        job.shell_deviations = Some(found(0));
+        assert_eq!(deviation_summary(&job), None);
+        job.shell_deviations = Some(found(1));
+        assert_eq!(
+            deviation_summary(&job),
+            Some((
+                "Shell commands outside the list (1)".to_owned(),
+                vec!["cmd 0".to_owned()]
+            ))
+        );
+        job.shell_deviations = Some(found(25));
+        let (heading, lines) = deviation_summary(&job).unwrap();
+        assert_eq!(heading, "Shell commands outside the list (25)");
+        assert_eq!(lines.len(), 21);
+        assert_eq!(lines[19], "cmd 19");
+        assert_eq!(lines[20], "and 5 more");
     }
 
     fn rows(rows: Vec<JobRow>) -> Result<Vec<JobRow>, String> {

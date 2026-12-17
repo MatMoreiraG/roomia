@@ -163,6 +163,10 @@ pub struct JobView {
     /// time and author, whether the gate was skipped, and the job's files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_outside: Option<OutsideLanding>,
+    /// Shell commands outside the call's `expected_shell`; none for an agent whose commands
+    /// are not seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_deviations: Option<crate::expected_shell::ShellDeviations>,
 }
 
 /// One adapter attempt of a job with the account-wide usage read before and after it.
@@ -628,6 +632,9 @@ mod tests {
                 "pid": if id == "dead" { u32::MAX } else { pid },
                 "birth": crate::jobs::process_birth(pid),
             });
+            if id == "active" {
+                job["shell_deviations"] = json!({"count": 3, "commands": ["rm -rf target"]});
+            }
             if id == "testing" {
                 job["merge_started"] = json!(finished);
             }
@@ -676,6 +683,9 @@ mod tests {
         assert_eq!(job("active").task, "Do the work");
         assert_eq!(job("active").full_task, "Do the work\nMore detail");
         assert!(job("active").checkout.is_none());
+        let found = job("active").shell_deviations.as_ref().unwrap();
+        assert_eq!((found.count, found.commands.len()), (3, 1));
+        assert_eq!(job("queued").shell_deviations, None);
         assert_eq!(job("active").account.as_deref(), Some("primary"));
         assert_eq!(job("queued").status, Status::Queued);
         assert_eq!(job("testing").elapsed(now), 300);

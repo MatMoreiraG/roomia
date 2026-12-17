@@ -19,8 +19,8 @@ use crate::state::{
     Details,
     job_read::{self, JobCommand},
     jobs::{
-        Dot, JobDetail, Loaded, against_estimate, cancellable, duration, local_time, quota_line,
-        result_label,
+        Dot, JobDetail, Loaded, against_estimate, cancellable, deviation_summary, duration,
+        local_time, quota_line, result_label,
     },
     merge::{Diff, MergeEntry, QueueState},
     open_external::{self, ProcessSpawner},
@@ -475,6 +475,21 @@ impl RoomiaApp {
                         .iter()
                         .map(|attempt| text(quota_line(attempt)).font(self.fonts.mono.clone())),
                 )
+            })
+            .when_some(deviation_summary(job), |el, (heading, lines)| {
+                el.child(
+                    div()
+                        .pt(px(s.small))
+                        .text_size(px(s.text_small))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(c.muted))
+                        .child(heading),
+                )
+                .children(lines.into_iter().map(|line| {
+                    text(line)
+                        .text_color(hsla(c.muted))
+                        .font(self.fonts.mono.clone())
+                }))
             })
             .child(section("Task"))
             .child(text(job.full_task.clone()))
