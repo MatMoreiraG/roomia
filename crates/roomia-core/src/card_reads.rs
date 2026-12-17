@@ -146,7 +146,7 @@ pub fn check(
         Some(_) => {
             record(room, session, [(agent, card_hash)], now)?;
             bail!(
-                "The card of {agent} changed since it was last read. Read agent_manual for {agent}, then call again:\n\n{card_text}"
+                "The card of {agent} changed since it was last read. Read agent_manual for {agent}, then call again.\n\n{card_text}"
             )
         }
         None => {
