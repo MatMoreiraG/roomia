@@ -271,6 +271,7 @@ impl CommonCapabilities {
     }
 
     fn new(paths: &Paths, manifest: Manifest, room: Option<Room>) -> Result<Self> {
+        let revocations = crate::market::client::revocations_for(paths)?;
         let grants = Snapshot::read(paths.grants())?;
         let settings = Settings::new(
             settings::file_path(&paths.config, &manifest),
@@ -283,7 +284,7 @@ impl CommonCapabilities {
             storage: paths.storage.clone(),
             room,
             latest_seen: Cell::new(None),
-            revocations: None,
+            revocations,
             #[cfg(test)]
             test_secret: None,
         })
@@ -731,14 +732,15 @@ pub fn run(
     let mut defaults = settings::defaults(&manifest)?;
     defaults.extend(settings);
     let settings = Settings::new(settings::file_path(config, &manifest), defaults);
+    let paths = Paths::user()?;
     let common = CommonCapabilities {
         grants: Snapshot::read(grants_path)?,
         manifest,
         settings,
-        storage: Paths::user()?.storage,
+        storage: paths.storage.clone(),
         room: None,
         latest_seen: Cell::new(None),
-        revocations: None,
+        revocations: crate::market::client::revocations_for(&paths)?,
         #[cfg(test)]
         test_secret: None,
     };

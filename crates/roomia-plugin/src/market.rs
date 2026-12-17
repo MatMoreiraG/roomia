@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::manifest::{is_hex, valid_id, valid_source};
 
+pub mod client;
+pub mod keys;
 mod signing;
 pub use signing::Command;
 

@@ -27,7 +27,7 @@ pub enum Action {
         #[arg(value_name = "DIR")]
         dir: PathBuf,
     },
-    /// Manage marketplace signing keys and publish signed indexes.
+    /// Refresh and list the marketplace indexes; sign them on the signing server.
     Market {
         #[command(subcommand)]
         action: market::Command,

@@ -38,6 +38,17 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
+    /// Fetch and verify the signed marketplace indexes and the revocation list.
+    Refresh {
+        /// Index base URL; the feeds are at BASE/plugins/. Defaults to https://roomia.dev.
+        #[arg(long, value_name = "URL")]
+        base: Option<String>,
+    },
+    /// List the cached marketplace entries.
+    List {
+        #[arg(long, value_enum)]
+        channel: Option<Channel>,
+    },
 }
 
 impl Command {
@@ -45,6 +56,8 @@ impl Command {
         let public = match self {
             Self::Keygen { out } => generate(&out)?,
             Self::Pubkey { key } => read_key(&key, false)?.verifying_key(),
+            Self::Refresh { base } => return crate::cli::market_refresh(base.as_deref()),
+            Self::List { channel } => return crate::cli::market_list(channel),
             Self::Sign {
                 key,
                 channel,

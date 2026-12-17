@@ -59,6 +59,11 @@ impl Paths {
     pub fn grants(&self) -> PathBuf {
         self.config.join(grants::FILE_NAME)
     }
+
+    /// Marketplace rollback state and the last verified feeds, next to the grants.
+    pub fn market(&self) -> PathBuf {
+        self.config.join("market")
+    }
 }
 
 pub struct Package {
