@@ -122,11 +122,16 @@ impl JobState {
     }
 
     /// Whether a job in this state, with this phase text, holds its chair: running, waiting, or
-    /// in the merge queue until it is accepted, blocked or failed. As core's
-    /// `holds_merge_chair`, a merging record without phase text is an older one whose chair
-    /// was already released.
+    /// in the merge queue, or blocked or parked waiting for `roomia merge retry`, until its
+    /// work is accepted or refused. As core's `holds_merge_chair`, a merging record without
+    /// phase text is an older one whose chair was already released. Core also needs a
+    /// resumable session for a blocked job; the app cannot see it, and the job line is
+    /// dropped from the chair once the user or leader dismisses it (see `JobLine::holds_chair`).
     pub fn holds_chair(self, phase: Option<&str>) -> bool {
-        self.seated() || self == Self::Review || (self == Self::Merging && phase.is_some())
+        self.seated()
+            || self == Self::Review
+            || (self == Self::Merging && phase.is_some())
+            || self == Self::Finished(Status::Blocked)
     }
 }
 
@@ -158,8 +163,8 @@ pub struct JobLine {
 }
 
 impl JobLine {
-    /// Whether this job holds its chair now (see [`JobState::holds_chair`]). A dismissed job
-    /// never does (issue 102).
+    /// Whether this job holds its chair now (see [`JobState::holds_chair`]), blocked ones
+    /// included. A dismissed job never does (issue 102).
     pub fn holds_chair(&self) -> bool {
         self.chair.is_some() && !self.chair_freed && self.state.holds_chair(self.phase.as_deref())
     }
@@ -215,12 +220,19 @@ impl JobLine {
 /// finished are ignored.
 fn assign_chairs(chairs_total: usize, live: &[JobLine], finished: &[JobLine]) -> Vec<Chair> {
     // A seated job wins over a merging one should both name the same chair.
+    // A blocked job is a finished result that still holds its chair; it yields to a live job.
     let seated = |number: usize| {
         let on = |job: &&JobLine| job.holds_chair() && job.chair == Some(number);
         live.iter()
             .filter(on)
             .find(|job| job.state.seated())
             .or_else(|| live.iter().find(on))
+            .or_else(|| {
+                finished
+                    .iter()
+                    .filter(on)
+                    .max_by(|a, b| a.finished.cmp(&b.finished).then_with(|| a.id.cmp(&b.id)))
+            })
     };
     // A freed result does not bring back an older one, as core's `chair_results` does for a
     // dismissed one.
@@ -1124,6 +1136,46 @@ mod tests {
         assert_eq!(shown.elapsed_seconds, 600);
         // Finished jobs are not part of the unfinished list.
         assert!(room.jobs.is_empty());
+    }
+
+    #[test]
+    fn a_blocked_job_holds_its_chair_until_dismissed_and_tests_on_retry() {
+        let now = Utc::now();
+        let build = |jobs: &[JobView], results: &[JobView]| {
+            RoomDetails::new(
+                "/w/p/.roomia".into(),
+                "p".into(),
+                "/w/p".into(),
+                true,
+                None,
+                Leader::None,
+                2,
+                jobs,
+                results,
+                now,
+            )
+        };
+        let blocked = finished("held", Status::Blocked, 1, 3, now);
+        let room = build(&[], std::slice::from_ref(&blocked));
+        assert_eq!(slots(&room), [(1, Some("held")), (2, None)]);
+        let shown = room.chairs[0].job.as_ref().unwrap();
+        assert!(shown.holds_chair());
+        assert_eq!(shown.state_text(), "blocked");
+        assert_eq!(room.chairs_busy, 1);
+        // The retry's gate run shows the same chair as testing.
+        let mut retry = job("held", Status::Merging, Some(1), 3, now);
+        retry.phase = Some("testing crates/core".into());
+        let room = build(&[retry], &[blocked.clone()]);
+        let shown = room.chairs[0].job.as_ref().unwrap();
+        assert!(shown.testing());
+        assert_eq!(shown.state_text(), "testing");
+        assert_eq!(room.gate_jobs().count(), 0);
+        // Once the user frees the chair, it shows free and no longer counts as busy.
+        let mut freed = blocked;
+        freed.chair_freed = true;
+        let room = build(&[], &[freed]);
+        assert_eq!(slots(&room), [(1, None), (2, None)]);
+        assert_eq!(room.chairs_busy, 0);
     }
 
     #[test]
