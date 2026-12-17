@@ -54,7 +54,7 @@ impl QueueState {
             Self::Testing | Self::Landing => c.accent_3,
             Self::Waiting => c.muted,
             Self::Parked(_) => c.warn,
-            Self::LandedOutside(_) => c.good,
+            Self::LandedOutside(_) => c.warn,
         }
     }
 }
@@ -558,6 +558,7 @@ pub(crate) mod tests {
                 })
                 .collect(),
             landed_outside: Vec::new(),
+            acknowledged_outside: Vec::new(),
             entries: entries
                 .iter()
                 .map(|(id, room, state)| QueuedMerge {

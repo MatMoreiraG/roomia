@@ -939,6 +939,15 @@ enum MergeAction {
         /// Job id whose merge to retry.
         id: String,
     },
+    /// Acknowledge a job whose work landed outside the merge queue, so the app and `roomia
+    /// status` stop listing it (`status --all` still does; MCP `merge_ack`).
+    Ack {
+        /// Job id whose landing outside the queue to acknowledge.
+        id: String,
+        /// A short note: why the landing is fine.
+        #[arg(long)]
+        note: String,
+    },
     /// Save the work of a job that failed, timed out or hit a limit: seal its kept checkout
     /// and send it through the gate and the merge queue (MCP `job_salvage`).
     Salvage {
@@ -1792,6 +1801,15 @@ fn run(
             action: MergeAction::Retry { id },
         } => println!("{}", calls::retry_merge(&Room::open(room_path)?, &id)?),
         Action::Merge {
+            action: MergeAction::Ack { id, note },
+        } => {
+            human_command()?;
+            println!(
+                "{}",
+                calls::acknowledge_outside(&Room::open(room_path)?, &id, &note)?
+            );
+        }
+        Action::Merge {
             action: MergeAction::Salvage { id },
         } => println!("{}", calls::salvage(&Room::open(room_path)?, &id)?),
         Action::Route {
@@ -1866,7 +1884,28 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
     if json {
         // The same discovery as `rooms prune` and the app: moved rooms show where they are.
         let rooms = RoomsIndex::read_located(all, &RoomPaths::read())?;
-        println!("{}", serde_json::json!({ "room": view, "rooms": rooms }));
+        let mut room_json = serde_json::json!(view);
+        if all
+            && let Ok(queue) = &view.merge_queue
+            && !queue.acknowledged_outside.is_empty()
+        {
+            // `status --all` keeps the acknowledged landings (each carries `acknowledged`).
+            let mut list = room_json["merge_queue"]["landed_outside"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            list.extend(
+                queue
+                    .acknowledged_outside
+                    .iter()
+                    .map(|entry| serde_json::json!(entry)),
+            );
+            room_json["merge_queue"]["landed_outside"] = list.into();
+        }
+        println!(
+            "{}",
+            serde_json::json!({ "room": room_json, "rooms": rooms })
+        );
     } else {
         println!(
             "{} ({}/{} chairs busy)",

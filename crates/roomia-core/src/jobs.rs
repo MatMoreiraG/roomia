@@ -283,6 +283,9 @@ pub(crate) struct Job {
     plan_task: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outside_plan_reason: Option<String>,
+    /// The leader's acknowledgement of this job's landing outside the queue (`merge ack`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outside_ack: Option<crate::landed_outside::Acknowledgement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_reason: Option<String>,
     /// The row of the account's default model list this call took, naming no model.
@@ -722,6 +725,7 @@ impl Job {
             plan_id: None,
             plan_task: None,
             outside_plan_reason: None,
+            outside_ack: None,
             model_reason: None,
             model_row: config.model_row,
             parent_session: None,
@@ -2744,6 +2748,7 @@ impl Jobs {
             plan_id: None,
             plan_task: None,
             outside_plan_reason: None,
+            outside_ack: None,
             model_reason: None,
             model_row: None,
             parent_session: None,
@@ -4111,6 +4116,30 @@ impl Jobs {
         Ok(())
     }
 
+    /// `roomia merge ack` / MCP `merge_ack`: the leader has seen that job `id` landed outside
+    /// the queue, so the app and `roomia status` stop listing it. Acknowledging twice keeps the
+    /// first time and note.
+    pub fn acknowledge_outside(&self, id: &str, note: &str) -> Result<Value> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.status == Status::Blocked {
+            self.refresh(&mut job)?;
+        }
+        ensure!(
+            job.landed_outside().is_some(),
+            "job {id} did not land outside the merge queue; there is nothing to acknowledge"
+        );
+        let ack = job
+            .outside_ack
+            .get_or_insert_with(|| crate::landed_outside::Acknowledgement {
+                at: Utc::now().to_rfc3339(),
+                note: note.trim().to_owned(),
+            })
+            .clone();
+        self.save(&job)?;
+        Ok(serde_json::json!({"id": job.id, "acknowledged": ack}))
+    }
+
     /// The job's last merge outcome, as recorded.
     pub(crate) fn merge_value(&self, id: &str) -> Option<Value> {
         self.read(id).ok()?.merge
@@ -4120,7 +4149,11 @@ impl Jobs {
         let mut outside: Vec<_> = jobs
             .iter()
             .filter_map(|job| {
-                let landing = job.landed_outside()?;
+                let mut landing = job.landed_outside()?;
+                if job.outside_ack.is_some() {
+                    landing.acknowledged.clone_from(&job.outside_ack);
+                }
+                landing.settle();
                 Some((job, landing))
             })
             .collect();

@@ -891,6 +891,12 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             &["id"],
         ),
         tool(
+            "merge_ack",
+            "Leader only. Acknowledge a job whose work landed outside the merge queue (room_status merge_queue.landed_outside), with a short note. The app and room_status stop listing it; roomia status --all still does.",
+            json!({"id": job, "note": {"type": "string", "description": "Short note: why the landing is fine."}}),
+            &["id", "note"],
+        ),
+        tool(
             "job_continue",
             "Leader only. Resume the session of a job that failed, timed out or hit a limit, telling the agent where it was cut off, so it finishes instead of starting over. Runs as call_agent with continue set to the job ID (same checks, quota and chairs); other call_agent arguments such as background or effort pass through. A job in its own checkout starts from the room branch: for a job stopped at a limit pass from_saved set to its ID, otherwise job_salvage first if the agent should see its earlier edits.",
             json!({"id": job, "task": {"type": "string", "description": "Extra instructions after the cut-off note."}, "from_saved": {"type": "string", "description": "Start the checkout from this job's saved work (usually the same ID)."}, "background": {"type": "boolean", "description": "Default true, as in call_agent: return once the job starts; pass false to wait."}, "effort": string, "preset": preset, "plan": string, "reason": string, "dry_run": {"type": "boolean"}}),
@@ -1170,6 +1176,10 @@ fn call_tool(
         "job_salvage" => {
             human_command()?;
             calls::salvage(room, &cx.job()?)
+        }
+        "merge_ack" => {
+            human_command()?;
+            calls::acknowledge_outside(room, &cx.job()?, cx.string("note")?)
         }
         "inbox" => {
             human_command()?;

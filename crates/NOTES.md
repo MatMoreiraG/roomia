@@ -1104,6 +1104,11 @@ the test fixtures pass the variable through their cleared environment.
 - `call_agent {dry_run: true}` (CLI `roomia call --dry-run`) runs every check of a real call, collects
   every refusal and every approval it would ask, reads quota from cache only, and returns the
   preflight checks and the contract. No job, card, agent run or spend.
+- `merge_ack {id, note}` (CLI `roomia merge ack ID --note TEXT`, leader only) acknowledges a job that
+  landed outside the merge queue: the job record gets `outside_ack {at, note}`, and
+  `MergeQueueView.landed_outside` (room_status, the app's Merge queue card and summary) leaves it out;
+  it stays in `acknowledged_outside` and in `roomia status --json --all`. A landing whose commit has a
+  `Roomia-Leader` mark counts as acknowledged at once; a hand commit ("no Roomia mark") does not.
 - `job_salvage {id}` (CLI `roomia merge salvage ID`) lands a failed, timed-out or limit-hit job's
   kept checkout through the gate and merge queue; its failure result offers `salvage`.
   `job_continue {id, task?}` resumes that job's session as `call_agent` with `continue` set to the
