@@ -407,6 +407,27 @@ impl ProviderStatus {
             ProviderState::Until(_) | ProviderState::Available => (true, self.capacity_text()),
         }
     }
+
+    /// This provider's quota window for the briefing and quota displays: `Free (<provider>)`,
+    /// `Limited` while the provider is not available. One window per provider row means a limit
+    /// marks only that provider, not the whole OpenCode account.
+    pub fn window(&self, now: DateTime<Utc>) -> Window {
+        let resets_at = match self.state {
+            ProviderState::Until(until) if until > now => Some(until),
+            _ => None,
+        };
+        Window {
+            name: format!("Free ({})", self.name),
+            used: if self.availability(now).0 {
+                Reading::Unknown
+            } else {
+                Reading::Limited
+            },
+            resets_at,
+            read_at: None,
+            credits: None,
+        }
+    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -1416,5 +1437,30 @@ mod tests {
         sample.store_reading(&path, Some(2 * baseline))?;
         assert_eq!(read_cached(&path, hit).windows[0].used, Reading::Unknown);
         Ok(())
+    }
+
+    #[test]
+    fn a_provider_window_marks_only_its_own_provider() {
+        use ProviderState::{Available, Unavailable, Until};
+        let now = at("2026-12-13T10:00:00Z");
+        let available = ProviderStatus::for_test("groq", Available).window(now);
+        assert_eq!(available.name, "Free (groq)");
+        assert_eq!(available.used, Reading::Unknown);
+        assert_eq!(available.resets_at, None);
+
+        let until = now + TimeDelta::minutes(40);
+        let limited = ProviderStatus::for_test("nvidia", Until(until)).window(now);
+        assert_eq!(limited.name, "Free (nvidia)");
+        assert_eq!(limited.used, Reading::Limited);
+        assert_eq!(limited.resets_at, Some(until));
+
+        let gone = ProviderStatus::for_test("cheapllm", Unavailable).window(now);
+        assert_eq!(gone.used, Reading::Limited);
+        assert_eq!(gone.resets_at, None);
+        // A cooldown that already passed reads as available again.
+        let back =
+            ProviderStatus::for_test("nvidia", Until(now - TimeDelta::minutes(1))).window(now);
+        assert_eq!(back.used, Reading::Unknown);
+        assert_eq!(back.resets_at, None);
     }
 }

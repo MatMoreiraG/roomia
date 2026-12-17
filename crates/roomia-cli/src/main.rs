@@ -3105,8 +3105,16 @@ fn quota_command(
         } else {
             format!("{shown} ({})", aliases.join(", "))
         };
-        let mut details = quota
-            .windows
+        // OpenCode exposes one window per provider row: a limit marks only that provider.
+        let windows: Vec<_> = if providers.is_empty() {
+            quota.windows.clone()
+        } else {
+            providers
+                .iter()
+                .map(|provider| provider.window(now))
+                .collect()
+        };
+        let mut details = windows
             .iter()
             .map(|window| {
                 let mut display = quota.display(window, now);
