@@ -959,6 +959,15 @@ enum MergeAction {
         #[arg(long)]
         job: Option<String>,
     },
+    /// Close a parked or blocked job as accepted with a reason, without landing anything
+    /// (MCP `merge_close`).
+    Close {
+        /// Job id whose parked or blocked merge to close.
+        id: String,
+        /// Why nothing needs to land.
+        #[arg(long)]
+        reason: String,
+    },
     /// Save the work of a job that failed, timed out or hit a limit: seal its kept checkout
     /// and send it through the gate and the merge queue (MCP `job_salvage`).
     Salvage {
@@ -1815,6 +1824,15 @@ fn run(
             action: MergeAction::Retry { id },
         } => println!("{}", calls::retry_merge(&Room::open(room_path)?, &id)?),
         Action::Merge {
+            action: MergeAction::Close { id, reason },
+        } => {
+            human_command()?;
+            println!(
+                "{}",
+                calls::close_merge(&Room::open(room_path)?, &id, &reason)?
+            );
+        }
+        Action::Merge {
             action: MergeAction::Ack { id, note, job },
         } => {
             human_command()?;
@@ -2486,6 +2504,7 @@ fn job_command(
         "dismiss" => {
             human_command()?;
             let id = target.as_deref().context("missing job id to dismiss")?;
+            calls::close_unchanged(&room, &jobs, id)?;
             println!("{}", jobs.dismiss_as(id, Dismissal::Chair)?);
         }
         "wait" => {

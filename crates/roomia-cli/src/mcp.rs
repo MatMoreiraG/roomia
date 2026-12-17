@@ -939,6 +939,12 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             &["id"],
         ),
         tool(
+            "merge_close",
+            "Leader only. Close a parked or blocked job as accepted without landing anything, with the reason recorded in its merge outcome. For a job whose branch adds nothing or whose work is not wanted.",
+            json!({"id": job, "reason": {"type": "string", "description": "Why nothing needs to land."}}),
+            &["id", "reason"],
+        ),
+        tool(
             "merge_ack",
             "Leader only. Acknowledge a job whose work landed outside the merge queue (room_status merge_queue.landed_outside), with a short note. The app and room_status stop listing it; roomia status --all still does. Set job to the ID of a job you fixed by hand (the landing must be a hand landing): it is closed as accepted, frees its chair, shows once in unread results, and its note gets your note and the hand-made diff.",
             json!({"id": job, "note": {"type": "string", "description": "Short note: why the landing is fine."}, "job": job}),
@@ -1224,6 +1230,10 @@ fn call_tool(
         "job_salvage" => {
             human_command()?;
             calls::salvage(room, &cx.job()?)
+        }
+        "merge_close" => {
+            human_command()?;
+            calls::close_merge(room, &cx.job()?, cx.string("reason")?)
         }
         "merge_ack" => {
             human_command()?;

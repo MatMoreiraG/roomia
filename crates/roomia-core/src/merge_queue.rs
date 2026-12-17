@@ -2294,6 +2294,17 @@ fn project_head(room: &Room) -> Result<String> {
     git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])
 }
 
+/// The job's sealed head changes nothing against the room branch: its tree equals the tree at
+/// the merge base with the room checkout's HEAD (also true when the head is already on it).
+pub fn adds_nothing(room: &Room, id: &str) -> Result<bool> {
+    let pending = PendingMerge::load(room, id)?;
+    let path = pending.worktree.path.as_path();
+    let room_head = project_head(room)?;
+    let base = git_text(path, &["merge-base", &room_head, &pending.head])?;
+    Ok(git_text(path, &["rev-parse", &format!("{base}^{{tree}}")])?
+        == git_text(path, &["rev-parse", &format!("{}^{{tree}}", pending.head)])?)
+}
+
 /// The job head is on the room branch (an ancestor of the room checkout's HEAD).
 fn on_branch(room: &Room, head: &str) -> Result<bool> {
     let project = roomia_platform::fs::canonicalize(room.workspace())?;
@@ -3508,6 +3519,89 @@ mod tests {
         assert!(result.get("worktree_merge_blocked").is_none());
         assert_eq!(fs::read_to_string(fx.project.join("seed"))?, "job edit\n");
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
+        Ok(())
+    }
+
+    /// A job parked at the merge, with a kept checkout that adds `change` (or nothing).
+    fn parked_job(fx: &Fixture, jobs: &Jobs, change: bool) -> Result<String> {
+        jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = if change {
+                    fx.pending(id, "new", "job work\n")?
+                } else {
+                    let worktree = Worktree::create(&fx.room, id)?;
+                    let head = worktree.seal(id, &[])?;
+                    PendingMerge::new(worktree, head)
+                };
+                jobs.save_reply(id, "Done: x\nLeft: docs")?;
+                jobs.enter_merge(id)?;
+                let outcome = park_unfinished(&fx.room, jobs, id, &pending, "stuck");
+                assert_eq!(outcome.state, MergeState::Parked);
+                jobs.finish_merge(id, false, outcome.reason)?;
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "reply"}),
+        )
+    }
+
+    #[test]
+    fn closing_a_parked_job_records_the_reason_and_needs_one() -> Result<()> {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let id = parked_job(&fx, &jobs, true)?;
+        let selector = format!("id {id}");
+        assert_eq!(jobs.status(Some(&selector))?["status"], "blocked");
+        assert!(jobs.close_merge(&fx.room, &id, "  ", false).is_err());
+        assert_eq!(jobs.status(Some(&selector))?["status"], "blocked");
+        let before = fx.head()?;
+        let closed = jobs.close_merge(&fx.room, &id, "leader landed it elsewhere", false)?;
+        assert_eq!(closed.unwrap()["closed"], true);
+        let view = jobs.status(Some(&selector))?;
+        assert_eq!(view["status"], "done");
+        assert_eq!(view["merge"]["state"], "accepted");
+        assert_eq!(view["merge"]["reason"], "leader landed it elsewhere");
+        assert_eq!(fx.head()?, before);
+        // A closed job has no parked merge left to close or retry.
+        assert!(jobs.close_merge(&fx.room, &id, "again", false).is_err());
+        assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_that_adds_nothing_closes_as_no_changes_and_one_that_adds_work_does_not() -> Result<()>
+    {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let empty = parked_job(&fx, &jobs, false)?;
+        let work = parked_job(&fx, &jobs, true)?;
+        assert!(adds_nothing(&fx.room, &empty)?);
+        assert!(!adds_nothing(&fx.room, &work)?);
+
+        assert!(
+            jobs.close_merge(&fx.room, &work, "no changes", true)?
+                .is_none()
+        );
+        assert_eq!(
+            jobs.status(Some(&format!("id {work}")))?["status"],
+            "blocked"
+        );
+
+        assert!(
+            jobs.close_merge(&fx.room, &empty, "no changes", true)?
+                .is_some()
+        );
+        let view = jobs.status(Some(&format!("id {empty}")))?;
+        assert_eq!(view["status"], "done");
+        assert_eq!(view["merge"]["state"], "accepted");
+        assert_eq!(view["merge"]["reason"], "no changes");
+        // A done job is left alone by the dismissal path.
+        assert!(
+            jobs.close_merge(&fx.room, &empty, "no changes", true)?
+                .is_none()
+        );
         Ok(())
     }
 
