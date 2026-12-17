@@ -2,9 +2,8 @@
 //!
 //! A call runs `devin -p PROMPT --respect-workspace-trust false --permission-mode MODE
 //! --process-model in-process --export FILE` in the call's workdir and reads the reply from
-//! stdout. A read-only call uses `normal`, which auto-approves only read-only tools (a write is
-//! rejected in print mode); a writing call uses `dangerous` only under the enforced sandbox and
-//! `smart` otherwise. Repeated confirmation refusals on stderr fail the call fast.
+//! stdout. Under the enforced sandbox every call uses `dangerous` (the read-only mounts stop a
+//! read-only call writing); unsandboxed, a read-only call uses `normal` and a writing call `smart`. Repeated confirmation refusals on stderr fail the call fast.
 //! `--process-model in-process` keeps the agent loop
 //! inside roomia's role sandbox instead of the shared background daemon. The reply's session id
 //! and token totals come from the `--export` file the CLI writes next to its own state. Devin
@@ -73,6 +72,7 @@ impl Adapter for Devin {
                 let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
                     state_dirs(&config.home)
                 })?;
+                let mode = permission_mode(role.capabilities.scope(), sandboxed);
                 let mut watch = RefusalWatch::default();
                 let output = spawn_checked_stderr(
                     cmd,
@@ -87,7 +87,7 @@ impl Adapter for Devin {
                 );
                 let export = read_export(&export);
                 record_export(export.as_ref(), session);
-                finish_call(&output?, export.as_ref())
+                finish_call(&watch.explain_stall(output, mode)?, export.as_ref())
             },
         )
     }
@@ -154,8 +154,10 @@ fn export_path(home: &Path) -> PathBuf {
 /// call instead of running unsandboxed) contains the run.
 fn permission_mode(scope: EditScope, sandboxed: bool) -> &'static str {
     match scope {
-        EditScope::ReadOnly => "normal",
+        // Inside the enforced sandbox the CLI's own mode must not restrict anything: the
+        // read-only mounts keep a read-only call from writing.
         _ if sandboxed => "dangerous",
+        EditScope::ReadOnly => "normal",
         _ => "smart",
     }
 }
@@ -170,6 +172,7 @@ const REFUSAL_ERROR: &str = "Devin requires tool approval in non-interactive mod
 struct RefusalWatch {
     partial: Vec<u8>,
     refusals: usize,
+    seen: bool,
 }
 
 impl RefusalWatch {
@@ -186,9 +189,27 @@ impl RefusalWatch {
         Ok(())
     }
 
+    /// An idle timeout after at least one refusal is the CLI waiting on an approval nobody can
+    /// give, so it reports that instead of the generic stall.
+    fn explain_stall<T>(&self, result: Result<T>, mode: &str) -> Result<T> {
+        result.map_err(|error| {
+            if self.seen
+                && matches!(
+                    error.downcast_ref::<adapter::CallTimeout>(),
+                    Some(adapter::CallTimeout::Idle(_))
+                )
+            {
+                anyhow::anyhow!("{REFUSAL_ERROR} Permission mode used: {mode}.")
+            } else {
+                error
+            }
+        })
+    }
+
     fn line(&mut self, line: &[u8]) -> Result<()> {
         let text = String::from_utf8_lossy(line).to_lowercase();
         if text.contains(REFUSAL) {
+            self.seen = true;
             self.refusals += 1;
             ensure!(self.refusals < REFUSAL_LIMIT, "{REFUSAL_ERROR}");
         } else if !text.trim().is_empty() {
@@ -563,7 +584,7 @@ mod tests {
             .windows(2)
             .find(|pair| pair[0] == "--permission-mode")
             .map(|pair| pair[1].as_str());
-        assert_eq!(mode, Some("normal"));
+        assert_eq!(mode, Some("dangerous"));
         assert!(
             reading
                 .windows(2)
@@ -577,8 +598,25 @@ mod tests {
     fn dangerous_mode_needs_the_enforced_sandbox_and_a_writing_role() {
         assert_eq!(permission_mode(EditScope::Workspace, true), "dangerous");
         assert_eq!(permission_mode(EditScope::Workspace, false), "smart");
-        assert_eq!(permission_mode(EditScope::ReadOnly, true), "normal");
+        assert_eq!(permission_mode(EditScope::ReadOnly, true), "dangerous");
         assert_eq!(permission_mode(EditScope::ReadOnly, false), "normal");
+    }
+
+    #[test]
+    fn a_stall_after_one_refusal_reports_the_approval_message() {
+        let mut watch = RefusalWatch::default();
+        let line = "rejected a tool call that requires confirmation\n";
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        let idle = || -> Result<()> {
+            Err(adapter::CallTimeout::Idle(std::time::Duration::from_secs(60)).into())
+        };
+        let error = watch.explain_stall(idle(), "normal").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Devin requires tool approval in non-interactive mode. Permission mode used: normal."
+        );
+        let quiet = RefusalWatch::default().explain_stall(idle(), "normal");
+        assert!(quiet.unwrap_err().is::<adapter::CallTimeout>());
     }
 
     #[test]
