@@ -413,8 +413,13 @@ impl RoomView {
 
 /// Saves external landings found in a read-only room view once the jobs lock is available.
 pub fn reconcile_outside_landings(room: &Room, queue: &MergeQueueView) -> Result<()> {
-    Jobs::new(room).reconcile_outside(&queue.landed_outside)?;
-    merge_queue::reconcile_dead_outside(room, &queue.landed_outside)
+    let all = [
+        queue.landed_outside.as_slice(),
+        queue.acknowledged_outside.as_slice(),
+    ]
+    .concat();
+    Jobs::new(room).reconcile_outside(&all)?;
+    merge_queue::reconcile_dead_outside(room, &all)
 }
 
 /// Read just the unread jobs, without loading room status, quota, or account state.

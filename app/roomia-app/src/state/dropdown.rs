@@ -175,6 +175,28 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_counts_only_unacknowledged_landings() {
+        let landed = |id: &str| OutsideMerge {
+            id: id.into(),
+            head: Some(format!("head-{id}")),
+            outside: OutsideLanding {
+                commit: "123456789".into(),
+                commit_known: true,
+                by: "Ada".into(),
+                ..OutsideLanding::default()
+            },
+            recorded: true,
+        };
+        let mut queue = queue(&[], &[]);
+        queue.landed_outside.push(landed("a"));
+        queue.acknowledged_outside.push(landed("b"));
+        let summary = MergeSummary::build(&Ok(queue), Path::new("/r"), &[]);
+        assert_eq!(summary.line(), "1 landed outside");
+        assert_eq!(summary.entries.len(), 1);
+        assert_eq!(summary.entries[0].id, "a");
+    }
+
+    #[test]
     fn a_landing_replaces_the_parked_row_and_displays_saved_changes() {
         let mut queue = queue(&[], &[("p", json!("dirty checkout"))]);
         queue.landed_outside.push(OutsideMerge {

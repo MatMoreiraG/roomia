@@ -55,9 +55,35 @@ pub struct OutsideLanding {
     pub was: Option<String>,
     /// The job's changed files with their line counts, kept so the record outlives the checkout.
     pub files: Vec<ChangedFile>,
+    /// The leader has seen this landing: the app and `roomia status` stop listing it (`status
+    /// --all` still does). Set by `roomia merge ack`, or at once for a landing made by the
+    /// leader's own commit path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acknowledged: Option<Acknowledgement>,
+}
+
+/// When and why a landing outside the queue was acknowledged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Acknowledgement {
+    /// RFC 3339 time of the acknowledgement.
+    pub at: String,
+    pub note: String,
 }
 
 impl OutsideLanding {
+    /// A landing by the leader's own commit path (the commit carries a `Roomia-Leader` mark, so
+    /// it is not a "no Roomia mark" hand commit) counts as acknowledged at once, unless a
+    /// person acknowledged it already.
+    pub(crate) fn settle(&mut self) {
+        if self.acknowledged.is_none() && self.leader.is_some() {
+            self.acknowledged = Some(Acknowledgement {
+                at: self.at.clone().unwrap_or_default(),
+                note: "landed by the leader's own commit path".into(),
+            });
+        }
+    }
+
     /// `landed outside the queue in 1a2b3c4d by leader session (claude2) at 2026-12-10 11:44;
     /// gate skipped`.
     pub fn line(&self) -> String {
@@ -370,6 +396,7 @@ fn describe(dir: &Path, id: &str, commit: &str) -> Result<OutsideLanding> {
         }
         _ => "an unknown author (no Roomia mark)".into(),
     };
+    landing.settle();
     Ok(landing)
 }
 

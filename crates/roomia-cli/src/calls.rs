@@ -2055,6 +2055,14 @@ pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
     Ok(json!({"id": id, "merge": outcome}))
 }
 
+/// `merge_ack` / `roomia merge ack`: acknowledge a landing outside the merge queue.
+pub fn acknowledge_outside(room: &Room, id: &str, note: &str) -> Result<Value> {
+    ensure!(!note.trim().is_empty(), "the acknowledgement needs a note");
+    let jobs = Jobs::new(room);
+    let id = jobs.resolve_job_id(id)?;
+    jobs.acknowledge_outside(&id, note)
+}
+
 pub fn approve_review(room: &Room, id: &str, receipt: &str, reason: &str) -> Result<Value> {
     let result = merge_queue::approve_review(room, id, receipt, reason)?;
     if let Some(id) = result["id"].as_str() {

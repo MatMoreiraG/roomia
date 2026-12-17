@@ -252,6 +252,10 @@ pub struct MergeQueueView {
     /// This room's jobs whose work reached the branch outside the queue.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub landed_outside: Vec<OutsideMerge>,
+    /// Landings the leader acknowledged (`roomia merge ack`) or made through its own commit
+    /// path: left out of `landed_outside`, kept for `roomia status --all`.
+    #[serde(skip)]
+    pub acknowledged_outside: Vec<OutsideMerge>,
     /// Every entry of the workspace queue, first in line first, for in-process readers (the
     /// app's Merge queue card). Not part of the JSON output.
     #[serde(skip)]
@@ -406,6 +410,10 @@ pub(crate) fn snapshot_with_records(
             });
         }
     }
+    let (acknowledged_outside, landed_outside): (Vec<_>, Vec<_>) = outside
+        .iter()
+        .cloned()
+        .partition(|known| known.outside.acknowledged.is_some());
     Ok(MergeQueueView {
         length,
         testing,
@@ -414,7 +422,8 @@ pub(crate) fn snapshot_with_records(
             .into_iter()
             .filter(|parked| !outside.iter().any(|known| known.id == parked.id))
             .collect(),
-        landed_outside: outside,
+        landed_outside,
+        acknowledged_outside,
         entries,
         branch: checkout_branch(&room.workspace()),
     })
@@ -3470,6 +3479,85 @@ mod tests {
         assert!(view.landed_outside[0].recorded);
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
         Ok(())
+    }
+
+    /// A job parked on a dirty checkout whose head the leader then merges by hand: it landed
+    /// outside the queue with no Roomia mark.
+    fn hand_merged_job(fx: &Fixture) -> Result<String> {
+        fx.config("[merge]\nsandbox_tests = false\nland_when_dirty = \"never\"\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let (id, head) = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "feature", "one\ntwo\n")?;
+                let head = pending.head.clone();
+                jobs.save_reply(id, "reply")?;
+                jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+                jobs.enter_merge(id)?;
+                fs::write(fx.project.join("seed"), "dirty\n")?;
+                let outcome = fx.process(id, pending);
+                jobs.finish_merge(id, false, outcome.reason)?;
+                Ok((id.to_owned(), head))
+            },
+            |_| json!({"text": "reply"}),
+        )?;
+        fs::write(fx.project.join("seed"), "seed\n")?;
+        git(
+            &fx.project,
+            &["merge", "--no-ff", "-q", "-m", "merge by hand", &head],
+        )?;
+        Ok(id)
+    }
+
+    /// Acknowledging a landing outside the queue takes it out of the queue view; the view
+    /// keeps it in `acknowledged_outside`, which `roomia status --all` lists.
+    #[test]
+    fn acknowledging_a_landing_outside_hides_it_and_keeps_it_for_all() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let view = snapshot(&fx.room)?;
+        assert_eq!(view.landed_outside.len(), 1, "{view:?}");
+        assert!(view.landed_outside[0].outside.acknowledged.is_none());
+
+        let jobs = Jobs::new(&fx.room);
+        assert!(jobs.acknowledge_outside("nosuch", "x").is_err());
+        let result = jobs.acknowledge_outside(&id, " seen, hand merge ")?;
+        assert_eq!(result["acknowledged"]["note"], "seen, hand merge");
+
+        let view = snapshot(&fx.room)?;
+        assert!(view.landed_outside.is_empty(), "{view:?}");
+        assert!(view.parked.is_empty(), "{view:?}");
+        let [kept] = view.acknowledged_outside.as_slice() else {
+            panic!("{view:?}");
+        };
+        assert_eq!(kept.id, id);
+        let ack = kept.outside.acknowledged.as_ref().expect("acknowledged");
+        assert_eq!(ack.note, "seen, hand merge");
+        assert!(!ack.at.is_empty());
+        // The record still says it landed outside; acknowledging again keeps the first note.
+        let again = jobs.acknowledge_outside(&id, "later")?;
+        assert_eq!(again["acknowledged"]["note"], "seen, hand merge");
+        Ok(())
+    }
+
+    /// A landing carrying the leader's own mark counts as acknowledged at once.
+    #[test]
+    fn a_leader_landing_is_acknowledged_at_once() {
+        let mut landing = OutsideLanding {
+            leader: Some("claude2".into()),
+            at: Some("2026-12-10T11:44:15-03:00".into()),
+            ..OutsideLanding::default()
+        };
+        landing.settle();
+        assert!(landing.acknowledged.is_some());
+        let mut hand = OutsideLanding {
+            by: "Test (no Roomia mark)".into(),
+            ..OutsideLanding::default()
+        };
+        hand.settle();
+        assert!(hand.acknowledged.is_none());
     }
 
     /// Issue 123: a queued job whose same changes reached the branch as a chair commit is
