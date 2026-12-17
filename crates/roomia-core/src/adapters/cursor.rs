@@ -179,12 +179,21 @@ fn headless_cmd(
     cmd
 }
 
-/// Writable state for the sandboxed CLI: `~/.cursor` (created when missing) and, when it exists,
-/// `~/.config/cursor`.
-fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
+/// Writable state for the sandboxed CLI: `~/.cursor` and `~/.grok` (both created when missing)
+/// and, when it exists, `~/.config/cursor`.
+///
+/// The CLI is now Grok Build (`agent` points to `~/.grok/bin/agent-host`) and writes its folder
+/// trust, sessions and background-service socket under `~/.grok`. Which subfolders it needs was
+/// not verified, so the whole folder is bound read-write, login file included. Other agents'
+/// sandboxes hide it (`SECRET_PATHS`).
+pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     let home = roomia_platform::fs::canonicalize(home).context("could not resolve Cursor home")?;
     let mut dirs = Vec::new();
-    for (relative, create) in [(".cursor", true), (".config/cursor", false)] {
+    for (relative, create) in [
+        (".cursor", true),
+        (".grok", true),
+        (".config/cursor", false),
+    ] {
         let path = home.join(relative);
         match fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(
@@ -567,11 +576,15 @@ mod tests {
         let home = tempfile::tempdir()?;
         let dirs = state_dirs(home.path())?;
         let base = roomia_platform::fs::canonicalize(home.path())?;
-        assert_eq!(dirs, [base.join(".cursor")]);
+        assert_eq!(dirs, [base.join(".cursor"), base.join(".grok")]);
         fs::create_dir_all(home.path().join(".config/cursor"))?;
         assert_eq!(
             state_dirs(home.path())?,
-            [base.join(".cursor"), base.join(".config/cursor")]
+            [
+                base.join(".cursor"),
+                base.join(".grok"),
+                base.join(".config/cursor")
+            ]
         );
         fs::remove_dir(home.path().join(".cursor"))?;
         fs::write(home.path().join(".cursor"), "")?;

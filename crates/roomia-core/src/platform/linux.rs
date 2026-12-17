@@ -2032,6 +2032,79 @@ mod tests {
     }
 
     #[test]
+    fn cursor_sandbox_binds_grok_writable_and_hides_other_credentials() -> Result<()> {
+        let home = crate::sandbox_fixture_dir()?;
+        let workspace = home.path().join("project");
+        let room = home.path().join("room");
+        for path in [
+            &workspace,
+            &room,
+            &home.path().join(".ssh"),
+            &home.path().join(".claude"),
+            &home.path().join(".grok/bin"),
+        ] {
+            fs::create_dir_all(path)?;
+        }
+        let policy = room.join("routing.toml");
+        fs::write(&policy, "")?;
+        let base = roomia_platform::fs::canonicalize(home.path())?;
+        let mounts = || HomeMounts {
+            home: home.path(),
+            mode: SandboxHome::HideSecrets,
+            hide: &[],
+        };
+        let plan = |dirs: &[PathBuf]| {
+            sandbox_command(
+                &room,
+                &workspace,
+                SandboxPolicy {
+                    routing: &policy,
+                    role: None,
+                    hooks: None,
+                    native: false,
+                },
+                mounts(),
+                dirs,
+            )
+        };
+
+        let cursor = plan(&crate::adapters::cursor::state_dirs(home.path())?)?;
+        let args = cursor.get_args().collect::<Vec<_>>();
+        let grok = base.join(".grok");
+        assert!(
+            args.windows(3)
+                .any(|args| args == ["--bind", grok.to_str().unwrap(), grok.to_str().unwrap()])
+        );
+        // Nothing wider than the agent's own folders is writable, and no other login is exposed.
+        assert!(!args.iter().any(|arg| *arg == base.as_os_str()));
+        assert!(
+            !args
+                .windows(2)
+                .any(|args| args == ["--tmpfs", grok.to_str().unwrap()])
+        );
+        for hidden in [".ssh", ".claude"] {
+            assert!(
+                args.windows(2)
+                    .any(|args| args == ["--tmpfs", base.join(hidden).to_str().unwrap()])
+            );
+        }
+
+        // Every other agent's sandbox hides ~/.grok.
+        let other = plan(&[])?;
+        let args = other.get_args().collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|args| args == ["--tmpfs", grok.to_str().unwrap()])
+        );
+        assert!(
+            !args
+                .windows(3)
+                .any(|args| args == ["--bind", grok.to_str().unwrap(), grok.to_str().unwrap()])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn hides_instance_config_dirs_and_binds_only_the_selected_login() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let home = fixture.path().join("home");
