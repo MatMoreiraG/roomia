@@ -21,7 +21,7 @@ use gpui::{
 use roomia_core::models::display_name;
 
 use super::{
-    RoomiaApp, Tab, marquee,
+    MOTION_FRAME, RoomiaApp, Tab, marquee,
     widgets::{
         Icon, agent_icon as draw_agent_icon, button, card, card_head, chair_glyph, hsla, icon,
         note, pill, strip_card, tint_dot, wrapped_tip,
@@ -1331,22 +1331,41 @@ impl RoomiaApp {
         let c = &theme.colors;
         let s = &theme.sizes;
         let ellipsis = || div().overflow_hidden().whitespace_nowrap().text_ellipsis();
-        let dot = div()
-            .flex_none()
-            .size(px(s.status_dot))
-            .rounded_full()
-            .bg(hsla(row.color));
+        let dot_size = px(s.status_dot);
+        let dot = div().flex_none().size(dot_size);
         let dot = if row.pulse && super::motion::pulsing() {
-            dot.with_animation(
-                ElementId::NamedInteger("merge-pulse".into(), index as u64),
-                Animation::new(Duration::from_millis(theme.motion.merge_pulse_ms))
-                    .repeat()
-                    .with_easing(pulsating_between(theme.opacity.free_chair, 1.0)),
-                |el, t| el.opacity(t),
-            )
-            .into_any_element()
+            let frame = self.motion_frame.clone();
+            let period = Duration::from_millis(theme.motion.merge_pulse_ms.max(1)).as_secs_f64();
+            let ease = pulsating_between(theme.opacity.free_chair, 1.0);
+            let color = hsla(row.color);
+            dot.id(ElementId::NamedInteger("merge-pulse".into(), index as u64))
+                .child(
+                    canvas(
+                        |_, window, cx| {
+                            let start = window.use_keyed_state("start", cx, |_, _| Instant::now());
+                            *start.read(cx)
+                        },
+                        move |bounds, start, window, _| {
+                            if bounds.is_empty()
+                                || !bounds.intersects(&window.content_mask().bounds)
+                            {
+                                return;
+                            }
+                            let now = Instant::now();
+                            let phase = now.duration_since(start).as_secs_f64() % period / period;
+                            let mut color = color;
+                            color.a *= ease(phase as f32);
+                            window.paint_quad(fill(bounds, color).corner_radii(dot_size * 0.5));
+                            if window.is_visible() {
+                                frame.painted(now + MOTION_FRAME);
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
         } else {
-            dot.into_any_element()
+            dot.rounded_full().bg(hsla(row.color)).into_any_element()
         };
         let detail = |text: String| {
             ellipsis()
@@ -2339,7 +2358,6 @@ impl RoomiaApp {
                 let body = if tile_count == 0 {
                     self.chairs_note("This room has no chairs configured.")
                 } else {
-                    let frame_requested = Rc::new(Cell::new(false));
                     let tile = || {
                         div()
                             .flex_1()
@@ -2364,12 +2382,7 @@ impl RoomiaApp {
                                 .min_w_0()
                                 .gap(px(s.icon_gap))
                                 .children(details.chairs.iter().map(|chair| {
-                                    tile().child(self.chair(
-                                        &details.room,
-                                        chair,
-                                        frame_requested.clone(),
-                                        cx,
-                                    ))
+                                    tile().child(self.chair(&details.room, chair, cx))
                                 }))
                                 .children(
                                     foreign.map(|chair| tile().child(self.foreign_chair(chair))),
@@ -2481,13 +2494,7 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn chair(
-        &self,
-        room: &Path,
-        chair: &Chair,
-        frame_requested: Rc<Cell<bool>>,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn chair(&self, room: &Path, chair: &Chair, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -2751,7 +2758,7 @@ impl RoomiaApp {
                                             el.child(marquee::line(
                                                 job_text.into(),
                                                 theme,
-                                                frame_requested,
+                                                self.motion_frame.clone(),
                                             ))
                                         },
                                     ),
