@@ -14,7 +14,10 @@ use nix::{
 };
 
 use super::{HomeMounts, Platform, SandboxHome, SandboxPolicy};
-use crate::roles::{Action, EditScope};
+use crate::{
+    roles::{Action, EditScope},
+    settings::BuildScratch,
+};
 
 pub struct Linux;
 
@@ -218,7 +221,7 @@ fn apparmor_hint(content: Option<&str>) -> Option<&'static str> {
 
 fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command> {
     valid_mount(checkout)?;
-    let mut wrapper = sandbox_root(false, false);
+    let mut wrapper = sandbox_root(false, false, BuildScratch::Disk);
     wrapper.arg("--unshare-net");
     if home.mode == SandboxHome::Private {
         let home = roomia_platform::fs::canonicalize(home.home)?;
@@ -265,7 +268,8 @@ pub(crate) fn sandbox_command(
         && policy
             .role
             .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
-    let mut wrapper = sandbox_root(policy.native, native_workspace);
+    let scratch = BuildScratch::load(home.home);
+    let mut wrapper = sandbox_root(policy.native, native_workspace, scratch);
     let dirs = [room, workspace]
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
@@ -281,6 +285,13 @@ pub(crate) fn sandbox_command(
     };
     if policy.role.is_some_and(|role| !role.capabilities.network) {
         wrapper.arg("--unshare-net");
+    }
+    if scratch != BuildScratch::Disk {
+        export_build_env(
+            &mut wrapper,
+            scratch_dir(policy.native, native_workspace),
+            workspace,
+        );
     }
     let private = if home.mode == SandboxHome::Private {
         let canonical = roomia_platform::fs::canonicalize(home.home)?;
@@ -868,7 +879,34 @@ fn codex_review_mounts(
     Ok(wrapper)
 }
 
-fn sandbox_root(native: bool, native_workspace: bool) -> Command {
+/// Where the sandbox keeps RAM build scratch: the private /var/tmp when the sandbox has one
+/// (read-only root, native provider), else /tmp.
+fn scratch_dir(native: bool, native_workspace: bool) -> &'static str {
+    if native && !native_workspace {
+        "/var/tmp/roomia-build"
+    } else {
+        "/tmp/roomia-build"
+    }
+}
+
+/// `--size` for the next `--tmpfs`, only for the RAM build scratch.
+fn size_tmpfs(wrapper: &mut Command, scratch: BuildScratch) {
+    if let BuildScratch::Ram(mb) = scratch {
+        wrapper
+            .arg("--size")
+            .arg(mb.saturating_mul(1024 * 1024).to_string());
+    }
+}
+
+/// Export the build variables of the toolchains the checkout uses, under the RAM scratch
+/// folder. With `disk` nothing is exported, so each tool keeps its own default.
+fn export_build_env(wrapper: &mut Command, dir: &str, workspace: &Path) {
+    for (var, sub) in super::build_vars(workspace) {
+        wrapper.env(var, Path::new(dir).join(sub));
+    }
+}
+
+fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> Command {
     let mut wrapper = Command::new(BWRAP);
     wrapper.arg("--unshare-user");
     if !native {
@@ -883,14 +921,23 @@ fn sandbox_root(native: bool, native_workspace: bool) -> Command {
     }
     wrapper.args(["--proc", "/proc"]);
     if !native {
+        size_tmpfs(&mut wrapper, scratch);
         wrapper.args(["--tmpfs", "/tmp"]);
     } else if !native_workspace {
         // Codex's own bubblewrap treats /tmp as a writable root and creates /tmp/.git as a
         // protected mount point there. Under the read-only root that fails with
         // "Can't create file /tmp/.git: Read-only file system", so give it a private /tmp.
+        wrapper.args(["--tmpfs", "/tmp"]);
+        size_tmpfs(&mut wrapper, scratch);
         wrapper
-            .args(["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"])
+            .args(["--tmpfs", "/var/tmp"])
             .env("TMPDIR", "/var/tmp");
+    } else if scratch != BuildScratch::Disk {
+        // The root is the host's: give the build scratch its own capped RAM folder.
+        size_tmpfs(&mut wrapper, scratch);
+        wrapper
+            .arg("--tmpfs")
+            .arg(scratch_dir(native, native_workspace));
     }
     wrapper
 }
@@ -1765,6 +1812,37 @@ mod tests {
             assert!(private(&role, &home).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn ram_build_scratch_caps_the_sandbox_tmpfs_and_disk_does_not() {
+        let args = |native, workspace, scratch| {
+            sandbox_root(native, workspace, scratch)
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let cap = BuildScratch::Ram(2);
+        let bytes = (2u64 * 1024 * 1024).to_string();
+        let has = |args: &[String], size: &str, tmpfs: &str| {
+            args.windows(3)
+                .any(|w| w[0] == "--size" && w[1] == size && w[2] == "--tmpfs")
+                && args.iter().any(|arg| arg == tmpfs)
+        };
+        let args_ram = args(false, false, cap);
+        assert!(has(&args_ram, &bytes, "/tmp"));
+        for disk in [(false, false), (true, false), (true, true)] {
+            assert!(!args(disk.0, disk.1, BuildScratch::Disk).contains(&"--size".to_owned()));
+        }
+        let native = args(true, false, cap);
+        let tmpfs = native.iter().position(|arg| arg == "/var/tmp").unwrap();
+        assert_eq!(
+            native[tmpfs - 3..tmpfs],
+            ["--size", bytes.as_str(), "--tmpfs"]
+        );
+        assert_eq!(native.iter().filter(|arg| *arg == "--size").count(), 1);
+        let workspace = args(true, true, cap);
+        assert!(has(&workspace, &bytes, "/tmp/roomia-build"));
     }
 
     #[test]

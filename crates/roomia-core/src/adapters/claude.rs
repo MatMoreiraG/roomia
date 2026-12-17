@@ -16,10 +16,42 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, SessionRun, Turn, Usage,
         command, json_lines, spawn, tokens, turn,
     },
+    platform,
     quota::{Quota, claude_cache_dir, claude_info, read_claude_account, write_claude_cache},
     roles::{CARGO_VERIFICATION_COMMANDS, EditScope},
     room::Room,
+    settings::BuildScratch,
 };
+
+/// The footer sentence about where to build, from the Performance setting and the build
+/// variables of the toolchains found in the checkout.
+fn build_footer(scratch: BuildScratch, vars: &[&str]) -> String {
+    let names = vars
+        .iter()
+        .map(|var| format!("`{var}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match (scratch, vars.is_empty()) {
+        (BuildScratch::Disk, true) => "Build in the checkout's own default folders, with no \
+             target-dir or cache-dir option: they are disk backed and removed with the \
+             worktree. Never build under /tmp or /var/tmp, because those are RAM backed in the \
+             sandbox. "
+            .to_owned(),
+        (BuildScratch::Disk, false) => format!(
+            "Build in the checkout's own default folders, with no target-dir or cache-dir \
+             option, and leave {names} unset: the defaults are disk backed and removed with \
+             the worktree. Never build under /tmp or /var/tmp, because those are RAM backed in \
+             the sandbox. "
+        ),
+        (BuildScratch::Ram(_), true) => String::new(),
+        (BuildScratch::Ram(mb), false) => format!(
+            "{names} {} already set to a size-capped RAM folder ({mb} MB) in the sandbox: \
+             leave {}, and pass no target-dir or cache-dir option. ",
+            if vars.len() == 1 { "is" } else { "are" },
+            if vars.len() == 1 { "it" } else { "them" },
+        ),
+    }
+}
 
 #[derive(Default)]
 pub struct Claude(pub Config);
@@ -91,14 +123,18 @@ impl Claude {
                      The working directory is already the checkout root. Use Cargo's \
                      `--manifest-path` option for nested workspaces. \
                      Use no `cd` or `&&`. If you need an environment-variable prefix, use a single \
-                     `CARGO_TARGET_DIR=value` or `RUSTFLAGS=value` assignment. Build in the \
-                     checkout's own default `target` folder, with no target-dir option: it is disk \
-                     backed and removed with the worktree. Never pass a target dir under /tmp or \
-                     /var/tmp, because those are RAM backed in the sandbox. \
+                     `CARGO_TARGET_DIR=value` or `RUSTFLAGS=value` assignment. {}\
                      `cargo fmt` takes no target dir.",
                     CARGO_VERIFICATION_COMMANDS
                         .map(|command| format!("`{command}`"))
                         .join(", "),
+                    build_footer(
+                        BuildScratch::load(&self.0.home),
+                        &platform::build_vars(&room.workspace())
+                            .iter()
+                            .map(|(var, _)| *var)
+                            .collect::<Vec<_>>(),
+                    ),
                 ));
             }
             let mut denied = vec![];
@@ -773,14 +809,32 @@ mod tests {
             let prompt = args.last().unwrap();
             assert!(prompt.contains("one per tool call"));
             assert!(prompt.contains("Use no `cd` or `&&`."));
-            assert!(prompt.contains("default `target` folder, with no target-dir option"));
-            assert!(prompt.contains("Never pass a target dir under /tmp or /var/tmp"));
-            assert!(prompt.contains("RAM backed in the sandbox"));
+            assert!(prompt.contains("`cargo fmt` takes no target dir."));
             assert!(!prompt.contains("/var/tmp/<name>"));
             assert!(!prompt.contains("/var/tmp/roomia-job-target"));
             assert_eq!(cmd.get_current_dir(), Some(room.workspace().as_path()));
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_footer_names_where_to_build_for_each_scratch_setting() {
+        let disk = build_footer(BuildScratch::Disk, &["CARGO_TARGET_DIR", "GOCACHE"]);
+        assert!(disk.contains("checkout's own default folders"));
+        assert!(disk.contains("leave `CARGO_TARGET_DIR`, `GOCACHE` unset"));
+        assert!(disk.contains("Never build under /tmp or /var/tmp"));
+        assert!(!disk.contains("already set"));
+        let none = build_footer(BuildScratch::Disk, &[]);
+        assert!(none.contains("checkout's own default folders"));
+        assert!(!none.contains("unset"));
+
+        let ram = build_footer(BuildScratch::Ram(2048), &["CARGO_TARGET_DIR", "GOCACHE"]);
+        assert!(ram.contains("`CARGO_TARGET_DIR`, `GOCACHE` are already set"));
+        assert!(ram.contains("2048 MB"));
+        assert!(ram.contains("leave them"));
+        assert!(!ram.contains("default folders"));
+        assert!(build_footer(BuildScratch::Ram(1), &["CCACHE_DIR"]).contains("is already set"));
+        assert_eq!(build_footer(BuildScratch::Ram(1), &[]), "");
     }
 
     #[test]
