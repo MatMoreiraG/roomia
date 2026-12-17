@@ -35,9 +35,7 @@ pub fn t(key: &str, english: &str) -> String {
     let Some(code) = current else {
         return english.to_owned();
     };
-    let languages = LANGUAGES
-        .read()
-        .unwrap_or_else(|error| error.into_inner());
+    let languages = LANGUAGES.read().unwrap_or_else(|error| error.into_inner());
     languages
         .get(&code)
         .and_then(|table| table.get(key))
@@ -61,11 +59,7 @@ pub fn check(english_keys: &[&str], toml_text: &str) -> Report {
 
     let mut missing = Vec::new();
     for key in english_keys {
-        if !table.contains_key(*key)
-            && !missing
-                .iter()
-                .any(|seen: &String| seen.as_str() == *key)
-        {
+        if !table.contains_key(*key) && !missing.iter().any(|seen: &String| seen.as_str() == *key) {
             missing.push((*key).to_owned());
         }
     }

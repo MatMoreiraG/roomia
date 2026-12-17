@@ -3160,6 +3160,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
     fn resolver_agent_gets_a_fresh_session_in_the_conflicted_checkout() -> Result<()> {
         let (fx, outcome, _, _) = conflict_resolution(
             "on_conflict = 'resolver'\nresolver_agent = 'cursor'",
@@ -3177,6 +3181,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
     fn failed_or_unresolved_calls_park_the_original_job() -> Result<()> {
         for (action, reason) in [
             (FakeResolution::Fail, "fake resolver failed"),
@@ -3204,6 +3212,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
     fn a_failed_gate_parks_the_resolved_checkout() -> Result<()> {
         let (fx, outcome, id, parent) = conflict_resolution(
             "on_conflict = 'resolver'\nresolver_agent = 'cursor'",

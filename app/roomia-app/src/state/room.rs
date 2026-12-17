@@ -818,6 +818,7 @@ impl RoomDetails {
         details
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         room: PathBuf,
@@ -1213,7 +1214,7 @@ mod tests {
         // The retry's gate run shows the same chair as testing.
         let mut retry = job("held", Status::Merging, Some(1), 3, now);
         retry.phase = Some("testing crates/core".into());
-        let room = build(&[retry], &[blocked.clone()]);
+        let room = build(&[retry], std::slice::from_ref(&blocked));
         let shown = room.chairs[0].job.as_ref().unwrap();
         assert!(shown.testing());
         assert_eq!(shown.state_text(), "testing");

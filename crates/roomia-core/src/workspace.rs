@@ -532,8 +532,8 @@ fn plain_dirs(root: &Path, dir: &Path, create: bool) -> Result<()> {
         .strip_prefix(root)
         .context("the deliverable folder is outside the deliverables folder")?;
     let mut current = root.to_owned();
-    let mut parts = std::iter::once(None).chain(relative.components().map(Some));
-    while let Some(part) = parts.next() {
+    let parts = std::iter::once(None).chain(relative.components().map(Some));
+    for part in parts {
         match part {
             Some(std::path::Component::Normal(part)) => current.push(part),
             Some(_) => anyhow::bail!("the deliverable folder is not a plain path"),

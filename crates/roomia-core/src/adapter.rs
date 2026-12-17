@@ -4390,6 +4390,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
     fn cursor_usage_limit_is_a_limit_hit_not_a_plain_failure() -> Result<()> {
         let (temp, room, project) = git_room()?;
         call(

@@ -5449,10 +5449,10 @@ impl Jobs {
         // any free chair; with none free it waits as a queued gate run with no chair. Record
         // the old assignment before shifting the start below so a job seated there keeps it.
         let own = self.retry_chair(&job)?;
-        if let Some(chair) = job.chair.take() {
-            if own != Some(chair) {
-                job.vacated_chairs.insert(chair, job.started);
-            }
+        if let Some(chair) = job.chair.take()
+            && own != Some(chair)
+        {
+            job.vacated_chairs.insert(chair, job.started);
         }
         job.chair = own;
         if let Some(finished) = job.finished.take() {
