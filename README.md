@@ -206,7 +206,7 @@ Linux only for now, and early.
    sudo apt-get install -y libfontconfig-dev libfreetype-dev libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev
    ```
 
-3. bubblewrap is required, not optional. Headless calls run inside it, and roomia looks for it at `/usr/bin/bwrap`. On Ubuntu 24.04 it also needs unprivileged user namespaces, which AppArmor blocks by default. This is the setting CI uses:
+3. bubblewrap is required, not optional. Headless calls run inside it, and roomia looks for it at `/usr/bin/bwrap`. On Ubuntu 24.04 it also needs unprivileged user namespaces, which AppArmor blocks by default. This is the setting CI uses. It relaxes a protection for the whole system, not only for roomia; INSTALL.md explains the trade-off and how to undo it:
 
    ```bash
    sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
