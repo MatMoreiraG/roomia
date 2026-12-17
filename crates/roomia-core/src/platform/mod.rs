@@ -32,6 +32,7 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".config/gh",
     ".cursor",
     ".config/cursor",
+    ".grok",
     ".local/share/devin",
     ".config/devin",
     ".config/roomia/accounts",
