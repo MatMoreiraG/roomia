@@ -6277,7 +6277,8 @@ fn interrupt(job: &Job) -> Result<()> {
         "job runner identity changed"
     );
     // The runner interrupts its active adapter, which kills and reaps the CLI group.
-    killpg(Pid::from_raw(i32::try_from(pid)?), Signal::SIGTERM)?;
+    let group = roomia_platform::process::checked_group(i64::from(pid))?;
+    killpg(Pid::from_raw(group), Signal::SIGTERM)?;
     Ok(())
 }
 
