@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -34,7 +34,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::{
-    adapter,
+    adapter, admission,
     call_policy::{LandWhenDirty, MergePolicy, OnConflict, ReviewMode, RoomPolicy},
     check::PassedCheck,
     jobs::{self, Jobs},
@@ -56,8 +56,35 @@ pub const EXCERPT_CHARS: usize = 2000;
 const LOG_TAIL_LINES: usize = 5000;
 /// How often a waiting process looks at the queue again.
 const POLL: Duration = Duration::from_millis(50);
+/// How long a gate held for low memory sleeps before it looks again (issue 245).
+const MEM_HOLD_SLEEP: Duration = Duration::from_secs(5);
+/// The longest a gate is held for low memory in total; after that it starts anyway.
+const MEM_HOLD_MAX: Duration = Duration::from_secs(10 * 60);
 /// A dead holder's entry is run again this many times before it is blocked.
 const MAX_RECOVERIES: u32 = 1;
+
+/// Whether a gate about to start waits in the queue (issue 245): free memory is known and under
+/// `floor`, another gate runs and the wait so far is under `max_wait`. The only running gate is
+/// never held, and an unknown amount of memory never holds.
+fn hold_gate(
+    free: Option<u64>,
+    floor: u64,
+    running_gates: usize,
+    waited: Duration,
+    max_wait: Duration,
+) -> bool {
+    free.is_some_and(|free| free < floor) && running_gates > 0 && waited < max_wait
+}
+
+/// The blocked reason of a gate that was killed by SIGKILL or timed out while free memory was
+/// under the floor, in plain words; `None` for any other failure (issue 245).
+fn out_of_memory_reason(run: &TestOutcome, id: &str) -> Option<String> {
+    run.out_of_memory().then(|| {
+        format!(
+            "out of memory while the gate ran; retry with roomia merge retry {id}; nothing landed"
+        )
+    })
+}
 
 /// A sealed job worktree waiting to be merged: the worktree and the head `seal` returned.
 pub struct PendingMerge {
@@ -1203,13 +1230,17 @@ impl Step<'_> {
                 .map(|note| format!("; {note}"))
                 .unwrap_or_default(),
         ));
+        let admission = policy.admission.gate(self.room.path());
+        if let Some(gate) = &admission {
+            self.hold_for_memory(gate);
+        }
         let opts = RunOpts {
             timeout: policy.merge.test_timeout,
             retry_failed: policy.merge.retry_failed_test,
             kill_pause: test_runner::KILL_PAUSE,
             env: policy.tests.env.clone(),
             tail_lines: LOG_TAIL_LINES,
-            admission: policy.admission.gate(self.room.path()),
+            admission,
         };
         let run = test_runner::run_with_progress(
             checkout.path(),
@@ -1241,6 +1272,29 @@ impl Step<'_> {
             sandboxed: sandbox.is_some() && !run.commands.is_empty(),
             run,
         })
+    }
+
+    /// Holds this gate while free memory is under [`test_runner::GATE_MEM_FLOOR`] and another
+    /// gate runs (issue 245), for at most [`MEM_HOLD_MAX`]; then it starts anyway.
+    fn hold_for_memory(&self, gate: &admission::Gate) {
+        let began = Instant::now();
+        let mut noted = false;
+        while hold_gate(
+            roomia_platform::memory::available(),
+            test_runner::GATE_MEM_FLOOR,
+            admission::running_gates(gate),
+            began.elapsed(),
+            MEM_HOLD_MAX,
+        ) && !self.cancel.requested()
+        {
+            if !noted {
+                noted = true;
+                self.log
+                    .line("holding the gate: low free memory while another gate runs");
+            }
+            self.phase("waiting for memory");
+            thread::sleep(MEM_HOLD_SLEEP);
+        }
     }
 
     /// The outcome fields that come from the test step.
@@ -1540,7 +1594,9 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         if let Tested::Ran { run, .. } = &tested
             && !run.is_passed()
         {
-            let reason = if run.state == TestState::TimedOut {
+            let reason = if let Some(reason) = out_of_memory_reason(run, &step.entry.id) {
+                reason
+            } else if run.state == TestState::TimedOut {
                 format!(
                     "a test command timed out after {} s on the candidate; nothing landed",
                     policy.merge.test_timeout.as_secs()
@@ -2377,8 +2433,6 @@ fn git(path: &Path) -> Command {
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use std::time::Instant;
-
     use nix::{
         sys::{
             signal::{Signal, kill, killpg},
@@ -2389,6 +2443,89 @@ mod tests {
 
     use super::*;
     use crate::{adapter::Config, workspace::Holds};
+
+    const FLOOR: u64 = test_runner::GATE_MEM_FLOOR;
+    const SEC: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_gate_is_held_only_for_low_memory_beside_another_gate() {
+        let max = MEM_HOLD_MAX;
+        // Low memory and another gate running: hold.
+        assert!(hold_gate(Some(FLOOR - 1), FLOOR, 1, SEC, max));
+        assert!(hold_gate(Some(0), FLOOR, 3, SEC, max));
+        // Never the only running gate.
+        assert!(!hold_gate(Some(0), FLOOR, 0, SEC, max));
+        // Enough memory, exactly the floor, or unknown memory never holds.
+        assert!(!hold_gate(Some(FLOOR), FLOOR, 2, SEC, max));
+        assert!(!hold_gate(Some(FLOOR * 4), FLOOR, 2, SEC, max));
+        assert!(!hold_gate(None, FLOOR, 2, SEC, max));
+    }
+
+    #[test]
+    fn a_held_gate_starts_anyway_after_the_longest_wait() {
+        let max = MEM_HOLD_MAX;
+        assert!(hold_gate(Some(0), FLOOR, 1, max - SEC, max));
+        assert!(!hold_gate(Some(0), FLOOR, 1, max, max));
+        assert!(!hold_gate(Some(0), FLOOR, 1, max + SEC, max));
+    }
+
+    fn run_of(killed: bool, timed_out: bool, low_memory: bool) -> TestOutcome {
+        let state = if timed_out {
+            TestState::TimedOut
+        } else {
+            TestState::Failed
+        };
+        TestOutcome {
+            state,
+            counts: None,
+            excerpt: String::new(),
+            reason: None,
+            commands: vec![test_runner::TestCommandOutcome {
+                folder: PathBuf::new(),
+                command: "cargo test".into(),
+                state,
+                status: None,
+                timed_out,
+                killed,
+                low_memory,
+                retried: false,
+                excerpt: String::new(),
+                counts: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_kill_or_timeout_under_low_memory_blocks_as_out_of_memory() {
+        for (killed, timed_out) in [(true, false), (false, true)] {
+            let reason = out_of_memory_reason(&run_of(killed, timed_out, true), "abc12")
+                .expect("out of memory");
+            assert!(
+                reason.starts_with(
+                    "out of memory while the gate ran; retry with roomia merge retry abc12"
+                ),
+                "{reason}"
+            );
+            assert!(!reason.contains("signal"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_kill_or_timeout_with_enough_memory_or_a_plain_failure_keeps_its_wording() {
+        assert_eq!(
+            out_of_memory_reason(&run_of(true, false, false), "abc12"),
+            None
+        );
+        assert_eq!(
+            out_of_memory_reason(&run_of(false, true, false), "abc12"),
+            None
+        );
+        // Low memory alone, without a kill or timeout, is not an out-of-memory block.
+        assert_eq!(
+            out_of_memory_reason(&run_of(false, false, true), "abc12"),
+            None
+        );
+    }
 
     struct Fixture {
         _temp: tempfile::TempDir,
