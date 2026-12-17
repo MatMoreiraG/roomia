@@ -190,7 +190,7 @@ Tested on Arch Linux with Hyprland, and about 90% of the testing has been done w
 
 ## Install
 
-Linux only for now, and early. Copy the snippet below and give your agents a room.
+Linux first, and early. Copy the snippet below and give your agents a room. On Windows, use the installer script instead ([INSTALL.md](INSTALL.md), "Path C: Windows").
 
 ```bash
 git clone https://github.com/MatMoreiraG/roomia.git

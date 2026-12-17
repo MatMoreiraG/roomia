@@ -2,7 +2,7 @@
 
 roomia runs several AI coding CLIs on one project at once: one leader delegates jobs to the others, each in its own checkout. This guide takes you from a fresh machine to a first delegated call. Pick the path for your system, follow its steps in order, then continue with "First run".
 
-Linux only for now. It is tested on Arch Linux with Hyprland, and about 90% of the testing uses Claude Code as the leader. Other distributions and other leaders should work but have had much less use. macOS and Windows are not supported yet.
+Linux is the main platform for now. It is tested on Arch Linux with Hyprland, and about 90% of the testing uses Claude Code as the leader. Other distributions and other leaders should work but have had much less use. Windows support is new and checked only in CI so far (see "Path C: Windows"). macOS is not supported yet.
 
 What you are setting up:
 
@@ -14,7 +14,7 @@ Requirements in short:
 
 - Rust 1.89 or newer (stable). The workspace uses edition 2024.
 - git. Job checkouts are Git worktrees.
-- bubblewrap, installed at `/usr/bin/bwrap`. It is required, not optional. Headless calls run inside it by default: it unshares user and PID namespaces, mounts the workspace and room with the right read/write split, and hides credential folders (`~/.ssh`, `~/.gnupg`, cloud and CLI credential dirs) from called agents. roomia calls the fixed path `/usr/bin/bwrap`, so it must be there.
+- On Linux, bubblewrap, installed at `/usr/bin/bwrap`. It is required, not optional. Headless calls run inside it by default: it unshares user and PID namespaces, mounts the workspace and room with the right read/write split, and hides credential folders (`~/.ssh`, `~/.gnupg`, cloud and CLI credential dirs) from called agents. roomia calls the fixed path `/usr/bin/bwrap`, so it must be there.
 - A C toolchain (`gcc` and `make`) to build the dependencies.
 - Network access. Cargo downloads the crates, and the app build also fetches GPUI from a git revision (`app/Cargo.toml`), so the first app build needs network too.
 
@@ -189,6 +189,34 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    ```
 
 10. Install and sign in to at least one agent CLI (see "The agent CLIs"), then go to "First run".
+
+## Path C: Windows
+
+On Windows the senior role runs inside [roomwrap](https://github.com/MatMoreiraG/roomwrap), a bubblewrap for Windows: the agent sees your home read-only, with credential folders hidden, and writes only to its own checkout. The installer script sets up the CLI and roomwrap together. The desktop app is not covered yet.
+
+1. Install Git for Windows (https://git-scm.com/download/win) and Rust with rustup (https://rustup.rs). rustup asks for the Visual Studio C++ build tools; accept them. Open a new terminal afterwards, so both are on PATH.
+
+2. Clone the repo and run the installer from it:
+
+   ```powershell
+   git clone https://github.com/MatMoreiraG/roomia.git
+   cd roomia
+   powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
+   ```
+
+   It builds and installs `roomia.exe` and `roomwrap.exe` into cargo's bin folder (usually `%USERPROFILE%\.cargo\bin`), so roomia finds roomwrap next to itself.
+
+3. At the end it shows one Windows administrator prompt, for `roomwrap --allow-loopback`. That lets agents in the sandbox reach `localhost`, such as a dev server or a local model. If you decline, everything else still works; you can run that command later from an elevated prompt. `-SkipLoopback` skips the step.
+
+4. Check that it works:
+
+   ```powershell
+   roomia --version
+   ```
+
+5. Install and sign in to at least one agent CLI (see "The agent CLIs"), then go to "First run".
+
+The first senior call on a machine can take a while, because roomwrap grants its sandbox read access to your profile once. Programs installed outside your home and Windows' own folders are not visible inside the sandbox.
 
 ## Running the app
 
