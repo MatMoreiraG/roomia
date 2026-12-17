@@ -1,5 +1,14 @@
 [workspace]
-members = ["crates/*"]
+members = [
+    "crates/roomia-i18n",
+    "crates/roomia-cli",
+    "crates/roomia-core",
+    "crates/roomia-platform",
+    "crates/roomia-plugin",
+    "crates/roomia-plugin-host",
+    "crates/roomia-plugin-log",
+    "crates/roomia-plugin-sdk",
+]
 exclude = ["spikes", "app", "fuzz"]
 resolver = "2"
 
