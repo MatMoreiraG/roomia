@@ -1246,14 +1246,20 @@ mod tests {
         let mut setup = setup(vec![free_limited()]);
         // One provider limited, another available: opencode stays usable and is not avoided.
         let windows = vec![
-            status("nvidia", ProviderState::Until(now() + TimeDelta::minutes(40))),
+            status(
+                "nvidia",
+                ProviderState::Until(now() + TimeDelta::minutes(40)),
+            ),
             status("groq", ProviderState::Available),
         ];
         setup.providers.insert("opencode".into(), windows.clone());
         setup.accounts[0].quota.windows = windows.iter().map(|p| p.window(now())).collect();
         let posture = assess(&setup, &Rules::default(), now());
         assert!(posture.avoid.is_empty(), "{:?}", posture.avoid);
-        assert_eq!(posture.use_first, ["opencode (free; nvidia (resets in 40 min))"]);
+        assert_eq!(
+            posture.use_first,
+            ["opencode (free; nvidia (resets in 40 min))"]
+        );
         let text = briefing(&setup, &posture, &Rules::default(), now());
         assert!(!text.contains("\nAvoid:"), "{text}");
         assert!(text.contains("nvidia"), "{text}");
@@ -1264,7 +1270,10 @@ mod tests {
             vec![status("nvidia", ProviderState::Unavailable)],
         );
         let posture = assess(&setup, &Rules::default(), now());
-        assert_eq!(posture.avoid, ["opencode (every provider limited: nvidia (limit))"]);
+        assert_eq!(
+            posture.avoid,
+            ["opencode (every provider limited: nvidia (limit))"]
+        );
         assert!(posture.use_first.is_empty());
     }
 
