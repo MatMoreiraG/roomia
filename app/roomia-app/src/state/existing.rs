@@ -257,11 +257,13 @@ fn filter_leftovers_with_job_processes(
             .find(|process| process.pid == leftover.pid)
             .map(|process| process.command_line.as_slice())
             .unwrap_or_default();
-        if own_tree.contains(&leftover.pid) || is_never_leftover(&leftover.name, command_line) {
+        if own_tree.contains(&leftover.pid) {
             continue;
         }
         if job_tree.contains(&leftover.pid) {
             split.jobs.push(leftover);
+        } else if is_never_leftover(&leftover.name, command_line) {
+            continue;
         } else if leftover.name.ends_with(" (deleted)") {
             split.replaced.push(leftover);
         } else {
@@ -746,7 +748,7 @@ mod tests {
                 leftover(401, "rustc"),
                 leftover(600, "bwrap"),
                 leftover(601, "cargo"),
-                leftover(500, "cargo"),
+                leftover(500, "make"),
             ],
         );
         assert_eq!(
@@ -758,7 +760,7 @@ mod tests {
                 leftover(601, "cargo"),
             ]
         );
-        assert_eq!(split.remaining, vec![leftover(500, "cargo")]);
+        assert_eq!(split.remaining, vec![leftover(500, "make")]);
 
         let jobs_only = filter_leftovers_with_job_processes(
             100,
@@ -794,12 +796,12 @@ mod tests {
             vec![
                 leftover(401, "cargo"),
                 leftover(500, "roomia"),
-                leftover(501, "cargo"),
+                leftover(501, "make"),
             ],
         );
         assert_eq!(
             split.remaining,
-            vec![leftover(500, "roomia"), leftover(501, "cargo")]
+            vec![leftover(500, "roomia"), leftover(501, "make")]
         );
         assert_eq!(split.jobs, vec![leftover(401, "cargo")]);
     }
