@@ -1287,7 +1287,71 @@ pub const PERFORMANCE: &[Row] = &[
         "the level's value",
     )
     .advanced(),
+    row(
+        "custom.build.scratch",
+        "Build scratch",
+        RowKind::Choice(BUILD_SCRATCH_CHOICES),
+        "Where agents build: disk uses each tool's own folder in the checkout or home; ram \
+         points the build folders at a size-capped RAM folder in the job sandbox.",
+        "disk",
+    ),
+    row(
+        "custom.build.scratch_ram_mb",
+        "Build scratch RAM cap",
+        RowKind::Whole,
+        "Megabytes the RAM build scratch may hold when build scratch is ram.",
+        "4096",
+    )
+    .advanced(),
 ];
+
+/// The values of the `build.scratch` row.
+pub const BUILD_SCRATCH_CHOICES: &[&str] = &["disk", "ram"];
+
+/// Where a job sandbox puts build output, from `[custom.build]` of hardware.toml.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuildScratch {
+    /// Each toolchain keeps its own default folder in the checkout or home.
+    #[default]
+    Disk,
+    /// A RAM folder in the sandbox, capped at this many megabytes.
+    Ram(u64),
+}
+
+/// The default of `custom.build.scratch_ram_mb`.
+pub const BUILD_SCRATCH_RAM_MB: u64 = 4096;
+
+impl BuildScratch {
+    /// Reads `[custom.build]` of a hardware.toml text; anything missing or invalid is `disk`
+    /// (and 4096 MB for the cap).
+    pub fn parse(text: &str) -> Self {
+        let Ok(table) = toml::from_str::<toml::Table>(text) else {
+            return Self::Disk;
+        };
+        let build = table
+            .get("custom")
+            .and_then(toml::Value::as_table)
+            .and_then(|custom| custom.get("build"))
+            .and_then(toml::Value::as_table);
+        let get = |key: &str| build.and_then(|build| build.get(key));
+        match get("scratch").and_then(toml::Value::as_str).map(str::trim) {
+            Some(mode) if mode.eq_ignore_ascii_case("ram") => Self::Ram(
+                get("scratch_ram_mb")
+                    .and_then(toml::Value::as_integer)
+                    .and_then(|mb| u64::try_from(mb).ok())
+                    .filter(|mb| *mb > 0)
+                    .unwrap_or(BUILD_SCRATCH_RAM_MB),
+            ),
+            _ => Self::Disk,
+        }
+    }
+
+    /// The setting in the roomia config folder of `home`.
+    pub fn load(home: &Path) -> Self {
+        std::fs::read_to_string(config_dir_for(home).join(HARDWARE_FILE))
+            .map_or(Self::Disk, |text| Self::parse(&text))
+    }
+}
 
 const ASK_HELP: &str = "From this usage a leader's call waits up to 60 s for approval in this \
     app. Unattended work is not started.";
@@ -2368,6 +2432,43 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn build_scratch_defaults_to_disk_and_reads_the_ram_cap() {
+        assert_eq!(BuildScratch::parse(""), BuildScratch::Disk);
+        assert_eq!(BuildScratch::parse("level = \"high\""), BuildScratch::Disk);
+        assert_eq!(BuildScratch::parse("not toml ["), BuildScratch::Disk);
+        assert_eq!(
+            BuildScratch::parse("[custom.build]\nscratch = \"disk\"\nscratch_ram_mb = 10\n"),
+            BuildScratch::Disk
+        );
+        assert_eq!(
+            BuildScratch::parse("[custom.build]\nscratch = \"bogus\"\n"),
+            BuildScratch::Disk
+        );
+        assert_eq!(
+            BuildScratch::parse("[custom.build]\nscratch = \"ram\"\n"),
+            BuildScratch::Ram(BUILD_SCRATCH_RAM_MB)
+        );
+        assert_eq!(
+            BuildScratch::parse("[custom.build]\nscratch = \"ram\"\nscratch_ram_mb = 512\n"),
+            BuildScratch::Ram(512)
+        );
+        assert_eq!(
+            BuildScratch::parse("[custom.build]\nscratch = \"ram\"\nscratch_ram_mb = -1\n"),
+            BuildScratch::Ram(BUILD_SCRATCH_RAM_MB)
+        );
+        assert_eq!(
+            BuildScratch::parse("custom.build.scratch = \"ram\"\n"),
+            BuildScratch::Ram(BUILD_SCRATCH_RAM_MB)
+        );
+        let row = PERFORMANCE
+            .iter()
+            .find(|row| row.key == "custom.build.scratch")
+            .unwrap();
+        assert_eq!(row.default, "disk");
+        assert_eq!(row.kind, RowKind::Choice(&["disk", "ram"]));
+    }
 
     fn file(text: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();

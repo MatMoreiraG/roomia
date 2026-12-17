@@ -641,7 +641,7 @@ fn apply_table(
         let group_key = format!("{prefix}.{group}");
         if !matches!(
             group.as_str(),
-            "graph" | "motion" | "effects" | "live" | "terminal" | "memory" | "project"
+            "graph" | "motion" | "effects" | "live" | "terminal" | "memory" | "project" | "build"
         ) {
             warnings.push(format!("unknown key {group_key:?}"));
             continue;
@@ -850,6 +850,8 @@ fn apply_leaf(
                 insert_pin(pinned, key);
             }
         }
+        // Read by the job sandbox in roomia-core, not a window knob.
+        ("build", "scratch" | "scratch_ram_mb") => {}
         _ => warnings.push(format!("unknown key {key:?}")),
     }
 }
