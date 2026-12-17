@@ -22,7 +22,7 @@ use crate::state::{
         Dot, JobDetail, Loaded, against_estimate, cancellable, duration, local_time, quota_line,
         result_label,
     },
-    merge::{Diff, MergeEntry, QueueState},
+    merge::{Diff, MergeEntry, QueueState, kind_color},
     open_external::{self, ProcessSpawner},
     settings::secs,
 };
@@ -407,14 +407,16 @@ impl RoomiaApp {
         }
 
         let merge_entry = self.merge_entry(&id);
+        // The note and its colour: a bypass warns, a hand landing is muted.
         let merge_note = job
             .landed_outside
             .as_ref()
-            .map(|landing| landing.line())
+            .map(|landing| (landing.line(), landing.kind))
             .or_else(|| match &merge_entry?.state {
-                QueueState::LandedOutside(line) => Some(line.clone()),
+                QueueState::LandedOutside(line, kind) => Some((line.clone(), *kind)),
                 _ => None,
-            });
+            })
+            .map(|(line, kind)| (line, kind_color(kind, &self.theme)));
         let recorded_diff = job
             .landed_outside
             .as_ref()
@@ -450,8 +452,9 @@ impl RoomiaApp {
                 against_estimate(seconds, job.estimate_minutes),
             ))
             .child(actions)
-            .when_some(merge_note, |el, note| {
-                el.child(section("Merge")).child(text(note))
+            .when_some(merge_note, |el, (note, color)| {
+                el.child(section("Merge"))
+                    .child(text(note).text_color(hsla(color)))
             })
             .when_some(diff, |el, diff| {
                 el.child(section("Changes"))
@@ -503,7 +506,7 @@ impl RoomiaApp {
 
     fn outside_entry(&self, id: &str) -> Option<&MergeEntry> {
         self.merge_entry(id)
-            .filter(|entry| matches!(entry.state, QueueState::LandedOutside(_)))
+            .filter(|entry| matches!(entry.state, QueueState::LandedOutside(..)))
     }
 
     /// The changed files of the sealed job, one clickable line per path.

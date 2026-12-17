@@ -665,9 +665,12 @@ impl Job {
 
     /// The merge outcome says the work landed outside the queue (issue 123).
     fn landed_outside(&self) -> Option<crate::landed_outside::OutsideLanding> {
-        self.merge
+        let mut landing = self
+            .merge
             .as_ref()
-            .and_then(crate::landed_outside::recorded)
+            .and_then(crate::landed_outside::recorded)?;
+        landing.settle_kind();
+        Some(landing)
     }
 
     fn merge_landed(&self) -> bool {

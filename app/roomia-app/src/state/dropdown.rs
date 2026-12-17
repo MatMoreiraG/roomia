@@ -95,7 +95,7 @@ pub fn merge_rows(queue: &MergeSummary, diffs: &MergeDiffs, theme: &Theme) -> Ve
                 },
                 label: entry.state.label(),
                 note: match &entry.state {
-                    QueueState::Parked(reason) | QueueState::LandedOutside(reason) => {
+                    QueueState::Parked(reason) | QueueState::LandedOutside(reason, _) => {
                         Some(reason.clone())
                     }
                     _ => entry.phase.clone(),
