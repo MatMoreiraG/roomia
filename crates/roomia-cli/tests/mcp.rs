@@ -1073,8 +1073,8 @@ fn scripted_conversation() -> Result<()> {
         .iter()
         .find(|tool| tool["name"] == "call_agent")
         .unwrap();
-    assert_eq!(call["inputSchema"]["required"], json!(["task", "plan"]));
-    assert_eq!(call["inputSchema"]["then"]["required"], json!(["reason"]));
+    assert_eq!(call["inputSchema"]["required"], json!(["task"]));
+    assert!(call["inputSchema"].get("then").is_none());
     assert!(
         call["inputSchema"]["properties"]
             .get("override_quota_prediction")
@@ -10115,7 +10115,7 @@ fn wait_until_settled(room: &Room, id: &str) -> Result<Value> {
 }
 
 #[test]
-fn direct_calls_require_plan_membership_and_record_it_in_status() -> Result<()> {
+fn direct_calls_take_optional_plan_membership_and_record_it_in_status() -> Result<()> {
     let fixture = WorktreeFixture::new(false, "off")?;
     let room = &fixture.room;
     let invoke = |name, args| -> Result<Value> {
@@ -10127,56 +10127,38 @@ fn direct_calls_require_plan_membership_and_record_it_in_status() -> Result<()> 
     )?);
     let plan = proposal["id"].as_str().context("missing plan id")?;
     let call = |args| invoke("call_agent", args);
-    for (args, outside) in [
-        (json!({"agent":"chair-a","task":"hold-agent"}), false),
-        (
-            json!({"agent":"chair-a","task":"hold-agent","plan":"none"}),
-            true,
-        ),
-        (
-            json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"one\ntwo"}),
-            true,
-        ),
-        (
-            json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"Refactor the parser"}),
-            true,
-        ),
-        (
-            json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"standalone:"}),
-            true,
-        ),
+    // `plan` is optional: each of these is accepted (dry run, so no job starts).
+    for extra in [
+        json!({}),
+        json!({"plan":"none"}),
+        json!({"plan":"none","reason":"one\ntwo"}),
+        json!({"plan":"none","reason":"Refactor the parser"}),
+        json!({"plan":"none","reason":"standalone:"}),
+        json!({"reason":"no plan at all"}),
     ] {
+        let mut args = json!({"agent":"chair-a","task":"hold-agent","dry_run":true});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         let reply = call(args)?;
-        assert_eq!(reply["result"]["isError"], true);
-        let message = content(&reply);
-        for hint in ["PLAN_ID", "none", "reason", "plan_dispatch"] {
-            assert!(message.contains(hint), "{message}");
-        }
-        if outside {
-            for hint in [
-                "standalone:",
-                "follow-up:",
-                "outside this goal:",
-                "linked calls",
-            ] {
-                assert!(message.contains(hint), "{message}");
-            }
-        }
+        assert_ne!(reply["result"]["isError"], true, "{}", content(&reply));
     }
-
-    for (args, hint) in [
-        (&["call", "chair-a", "hold-agent"][..], "PLAN_ID:TASK"),
-        (
-            &["call", "chair-a", "hold-agent", "--plan", "none"][..],
-            "--reason",
-        ),
+    for args in [
+        &["call", "chair-a", "hold-agent", "--dry-run"][..],
+        &[
+            "call",
+            "chair-a",
+            "hold-agent",
+            "--plan",
+            "none",
+            "--dry-run",
+        ][..],
     ] {
         let output = fixture.command().args(args).output()?;
-        assert!(!output.status.success());
-        let message = String::from_utf8(output.stderr)?;
         assert!(
-            message.contains(hint) && message.contains("plan_dispatch"),
-            "{message}"
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
     let invalid = call(json!({

@@ -129,8 +129,9 @@ fn review_role_note(
     role: &str,
     task: &str,
     kind: Option<&str>,
+    paths: &[String],
 ) -> Option<String> {
-    if !is_review_work(task, kind) {
+    if !is_review_work(task, kind, paths) {
         return None;
     }
     let scope = |name: &str| policy.capabilities(name).ok().map(|caps| caps.scope());
@@ -144,7 +145,11 @@ fn review_role_note(
     )
 }
 
-fn is_review_work(task: &str, kind: Option<&str>) -> bool {
+/// Quiet when the call names `paths` to write or the task asks for edits.
+fn is_review_work(task: &str, kind: Option<&str>, paths: &[String]) -> bool {
+    if !paths.is_empty() {
+        return false;
+    }
     if kind == Some("review") {
         return true;
     }
@@ -157,7 +162,21 @@ fn is_review_work(task: &str, kind: Option<&str>) -> bool {
     let writes = words.iter().any(|word| {
         matches!(
             *word,
-            "fix" | "fixes" | "implement" | "refactor" | "apply" | "commit"
+            "fix"
+                | "fixes"
+                | "implement"
+                | "refactor"
+                | "apply"
+                | "commit"
+                | "add"
+                | "change"
+                | "write"
+                | "create"
+                | "remove"
+                | "update"
+                | "rename"
+                | "wire"
+                | "drop"
         )
     });
     reads && !writes
@@ -390,42 +409,42 @@ pub enum PlanMembership {
 }
 
 impl PlanMembership {
-    const MCP_HELP: &str = r#"Set plan to {"id":"PLAN_ID","task":1}, or "none" with a reason starting `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Use plan_dispatch to start ready tasks from a plan."#;
-    const CLI_HELP: &str = "Pass --plan PLAN_ID:TASK, or --plan none with a --reason starting `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Use plan_dispatch (roomia plan dispatch) to start ready tasks from a plan.";
+    const MCP_HELP: &str = r#"Plan is optional. To link the call to a plan task, set plan to {"id":"PLAN_ID","task":1}. Use plan_dispatch to start ready tasks from a plan."#;
+    const CLI_HELP: &str = "--plan is optional. To link the call to a plan task, pass --plan PLAN_ID:TASK. Use plan_dispatch (roomia plan dispatch) to start ready tasks from a plan.";
 
-    pub fn from_mcp(plan: &Value, reason: Option<&str>) -> Result<Self> {
-        if plan.as_str() == Some("none") {
-            return Self::outside(reason, Self::MCP_HELP);
+    /// No plan, or a plan of `none`, is a call outside any plan. A `none` with a reason that
+    /// starts with a known prefix still records that reason.
+    pub fn from_mcp(plan: &Value, reason: Option<&str>) -> Result<Option<Self>> {
+        if plan.is_null() || plan.as_str() == Some("none") {
+            return Ok(Self::outside(reason));
         }
         let link: roomia_core::plan::TaskRef = serde_json::from_value(plan.clone())
-            .map_err(|_| anyhow::anyhow!("Plan membership is required. {}", Self::MCP_HELP))?;
+            .map_err(|_| anyhow::anyhow!("Invalid plan. {}", Self::MCP_HELP))?;
         ensure!(link.task > 0, "plan task must be a positive task number");
-        Ok(Self::Task(link))
+        Ok(Some(Self::Task(link)))
     }
 
-    pub fn from_cli(plan: Option<&str>, reason: Option<&str>) -> Result<Self> {
-        if plan == Some("none") {
-            return Self::outside(reason, Self::CLI_HELP);
-        }
+    pub fn from_cli(plan: Option<&str>, reason: Option<&str>) -> Result<Option<Self>> {
+        let Some(plan) = plan.filter(|plan| *plan != "none") else {
+            return Ok(Self::outside(reason));
+        };
         let (id, task) = plan
-            .and_then(|plan| plan.split_once(':'))
+            .split_once(':')
             .and_then(|(id, task)| Some((id, task.parse::<usize>().ok()?)))
             .filter(|(id, task)| !id.is_empty() && *task > 0)
-            .with_context(|| format!("Plan membership is required. {}", Self::CLI_HELP))?;
-        Ok(Self::Task(roomia_core::plan::TaskRef {
+            .with_context(|| format!("Invalid plan. {}", Self::CLI_HELP))?;
+        Ok(Some(Self::Task(roomia_core::plan::TaskRef {
             id: id.to_owned(),
             task,
-        }))
+        })))
     }
 
-    fn outside(reason: Option<&str>, help: &str) -> Result<Self> {
+    fn outside(reason: Option<&str>) -> Option<Self> {
         let reason = reason
-            .filter(|reason| !reason.contains(['\r', '\n']))
-            .map(str::trim)
-            .unwrap_or_default();
-        let reason = roomia_core::call_policy::validate_outside_plan_reason(reason)
-            .with_context(|| format!("An outside-plan call needs one line. {help}"))?;
-        Ok(Self::Outside(reason.to_owned()))
+            .filter(|reason| !reason.contains(['\r', '\n']))?
+            .trim();
+        let reason = roomia_core::call_policy::validate_outside_plan_reason(reason).ok()?;
+        Some(Self::Outside(reason.to_owned()))
     }
 }
 
@@ -1333,6 +1352,7 @@ fn authorize_attempt(
                     role,
                     task,
                     options.kind.as_deref(),
+                    &options.paths,
                 )
             });
             let error = match note {
@@ -1628,6 +1648,7 @@ fn collect_notices(
                 attempt.config.role.as_deref()?,
                 task,
                 options.kind.as_deref(),
+                &options.paths,
             )
         }))
         .chain(
@@ -2557,10 +2578,26 @@ mod tests {
     #[test]
     fn review_work_on_an_editing_role_points_to_the_lighter_role() {
         use roomia_core::roles::EditScope::{Deliverables, Workspace};
-        assert!(is_review_work("Critique the plan in docs/plan.md", None));
-        assert!(is_review_work("Look over the diff", Some("review")));
-        assert!(!is_review_work("Review the bug and fix it", None));
-        assert!(!is_review_work("Add a flag to the CLI", None));
+        assert!(is_review_work(
+            "Critique the plan in docs/plan.md",
+            None,
+            &[]
+        ));
+        assert!(is_review_work("Look over the diff", Some("review"), &[]));
+        assert!(!is_review_work("Review the bug and fix it", None, &[]));
+        assert!(!is_review_work("Add a flag to the CLI", None, &[]));
+        // An edit task or a call with paths gets no warning; a review task does.
+        assert!(!is_review_work(
+            "Review the module and update its docs",
+            None,
+            &[]
+        ));
+        assert!(!is_review_work(
+            "Audit the parser",
+            None,
+            &["src".to_owned()]
+        ));
+        assert!(is_review_work("Audit the parser", None, &[]));
         let allowed = || [("intern", Deliverables), ("junior", Workspace)].into_iter();
         let note = lighter_role_note("senior", Workspace, allowed()).unwrap();
         assert!(note.contains("role senior can edit"));
@@ -2585,7 +2622,8 @@ mod tests {
                     adapter,
                     "senior",
                     "review",
-                    Some("review")
+                    Some("review"),
+                    &[]
                 )
                 .is_none()
             );

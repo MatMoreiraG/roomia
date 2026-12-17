@@ -14,7 +14,7 @@ This card gives the standing rules for leading a room.
 - Always pass model, effort, estimate (minutes) and reason. If you leave the default model or effort, say so.
 - `preset` (`roomia call --preset`) sets max_context, reply lines, effort and idle timeout together: `low` (60k, 3, low, 5 min), `standard` (120k, 5, medium, 10 min), `high` (200k, 10, high, 20 min). An effort or timeout passed with it wins. An effort the agent does not support is left out. The preset's effort counts as requested for the account default and the role ceiling.
 - Name the files and lines to read. When you know where to change code, write a surgical prompt: the files and approximate lines, "read only these", wire the option into the CLI, end with `cargo fmt` only. Do not use it for open investigations ("find out why").
-- Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`, or start ready tasks with plan_dispatch. Use `plan: "none"` only for a standalone job, and start `reason` with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`.
+- Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`, or start ready tasks with plan_dispatch. `plan` is optional; leave it out for a standalone job. `reason` is optional too.
 - A cancelled or finished job that is still unread blocks the next call. Read it with job_result and dismiss it with job_dismiss first.
 - Check quota just before the call. A 5 h reading older than the last window reset makes call_agent refuse ("cannot verify cap"): run `quota` with `refresh: true`, then call again.
 - Pick the agent by free quota, reset time and fit, not by habit. Give a risky or high-stakes item the strongest model at high effort.

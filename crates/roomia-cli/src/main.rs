@@ -260,11 +260,10 @@ enum Action {
         /// Hours the leader expects its session to go on; kept with the job.
         #[arg(long, value_name = "HOURS", value_parser = parse_session_hours)]
         session_hours: Option<f64>,
-        /// Required. Use PLAN_ID:TASK or none. See roomia plan dispatch for ready tasks.
+        /// Optional. Use PLAN_ID:TASK to link the call to a plan task. See roomia plan dispatch.
         #[arg(long, value_name = "PLAN_ID:TASK|none")]
         plan: Option<String>,
-        /// Explain the delegation. With --plan none, start with `standalone: <why>`,
-        /// `follow-up: <job id>` or `outside this goal: <goal name>`.
+        /// Explain the delegation. Optional; kept with the job.
         #[arg(long)]
         reason: Option<String>,
         /// Check the call without starting it and print what would happen as JSON: every
@@ -2912,7 +2911,7 @@ fn call_command(
             background: background.then_some(true),
             continuation,
             from_saved,
-            plan: Some(plan),
+            plan,
             decision,
             interactive: true,
             dry_run,

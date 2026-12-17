@@ -563,10 +563,7 @@ A proposal leaves tasks on `auto` when no agent is eligible. The leader can prop
 dispatch a task directly by passing `--plan ID:TASK` to `roomia call` or
 `"plan": {"id": "ID", "task": N}` to MCP `call_agent`. Direct calls update the saved plan and
 write its ID to the job record and vault job note. A task can start once its prerequisites have
-landed and it has no associated job. For work outside a plan, pass `--plan none` or
-`"plan": "none"` with a reason that starts with `standalone: <why>`, `follow-up: <job id>` or
-`outside this goal: <goal name>`. Several jobs sharing one goal belong in `plan` with linked
-calls. Room status lists those reasons by job ID under
+landed and it has no associated job. `plan` is optional: a call without it is accepted. `--plan none` or `"plan": "none"` still works, and a `reason` that starts with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>` is still recorded. Room status lists those reasons by job ID under
 `outside_plan_reasons`. `roomia plan dispatch ID [--task N] [--agent N=AGENT]` and MCP
 `plan_dispatch {id, tasks?, agents?}` start each ready task (not started, every earlier overlapping
 task landed) as an ordinary background call with `worktree = true`, so it runs in its own checkout

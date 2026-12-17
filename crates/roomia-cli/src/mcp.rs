@@ -805,7 +805,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         })
     };
     let plan = json!({
-        "description": "Plan and task number from plan, or none with a reason that starts with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`.",
+        "description": "Optional. Plan and task number from plan, or none. A call without plan is accepted.",
         "oneOf": [
             {"type": "object", "properties": {
                 "id": {"type": "string", "minLength": 1},
@@ -814,19 +814,14 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             {"type": "string", "enum": ["none"]}
         ]
     });
-    let call_reason = json!({"type": "string", "description": "With plan none, start with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Several jobs sharing one goal belong in `plan` with linked calls. Kept with the job."});
+    let call_reason = json!({"type": "string", "description": "Optional. Why you are making the call. Kept with the job."});
     let model_reason = json!({"type": "string", "description": "One or two lines explaining why a model or effort different from the account's call_defaults is needed. Opens a 60 s approval card in the Roomia app (approved automatically if unanswered, cancelled if denied). Kept with the job."});
-    let mut call = tool(
+    let call = tool(
         "call_agent",
-        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Set plan for every call. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
+        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Plan is optional; set it to link the call to a plan task. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
         json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. A calls.mode set in the room or routing still wins."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}}),
-        &["task", "plan"],
+        &["task"],
     );
-    call["inputSchema"]["if"] = json!({"properties": {"plan": {"const": "none"}}});
-    call["inputSchema"]["then"] = json!({
-        "required": ["reason"],
-        "properties": {"reason": {"pattern": r"^[^\r\n]*\S[^\r\n]*$"}}
-    });
     vec![
         tool(
             "room_status",
@@ -1521,7 +1516,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             decision,
             continuation,
             from_saved,
-            plan: Some(plan),
+            plan,
             paths,
             dry_run,
             leader_session: (!connection.called_agent).then(|| connection.session.clone()),
