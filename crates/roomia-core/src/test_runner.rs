@@ -1104,10 +1104,13 @@ fn run_one(
 /// The first line of every check command's shell (issue 245): on Linux it raises the shell's
 /// `oom_score_adj` to 500, never lowering it, so cargo, rustc and the tests it starts inherit it and
 /// the kernel's OOM killer takes them before the leader's session, its MCP server or the app.
-/// Raising needs no privilege; the shell's own builtin writes it, inside a sandbox too. Elsewhere
-/// the file is missing and the line does nothing.
+/// Raising needs no privilege; the shell's own builtin writes it, inside a sandbox too. On other
+/// Unix systems the file is missing and the line does nothing; Windows gets no line.
+#[cfg(unix)]
 const OOM_FIRST: &str = "{ read roomia_oom < /proc/self/oom_score_adj && [ \"$roomia_oom\" -lt 500 ] \
      && echo 500 > /proc/self/oom_score_adj; } 2>/dev/null; unset roomia_oom\n";
+#[cfg(not(unix))]
+const OOM_FIRST: &str = "";
 
 struct Execution {
     success: bool,
