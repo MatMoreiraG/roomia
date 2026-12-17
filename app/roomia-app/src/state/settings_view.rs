@@ -2596,7 +2596,8 @@ mod tests {
                 GPU_KEY,
                 "custom.motion.animations",
                 "custom.effects.shadows",
-                "custom.terminal.scrollback"
+                "custom.terminal.scrollback",
+                "custom.build.scratch"
             ]
         );
         // Routing: an agent's rows are the default ones.
@@ -2949,7 +2950,7 @@ mod tests {
         assert_eq!(config.knobs.graph_curved_edge_limit, 7);
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
         let file = TomlFile::load(&path)?;
-        assert_eq!(performance_rows(Some(&file)).len(), 9);
+        assert_eq!(performance_rows(Some(&file)).len(), 10);
         Ok(())
     }
 
@@ -2962,9 +2963,9 @@ mod tests {
         // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
         assert_eq!(APPEARANCE.len(), 18);
         assert_eq!(appearance_rows(None).len(), 16);
-        // Performance: 8 hardware.toml rows, plus the Graphics card row (settings.json).
-        assert_eq!(PERFORMANCE.len(), 8);
-        assert_eq!(performance_rows(None).len(), 5);
+        // Performance: 10 hardware.toml rows, plus the Graphics card row (settings.json).
+        assert_eq!(PERFORMANCE.len(), 10);
+        assert_eq!(performance_rows(None).len(), 6);
         standard_room(dir.path())?;
         let room = RoomPage::read(dir.path(), false).map_err(|error| anyhow!(error))?;
         let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
@@ -3261,7 +3262,8 @@ mod tests {
                 GPU_KEY,
                 "custom.motion.animations",
                 "custom.effects.shadows",
-                "custom.terminal.scrollback"
+                "custom.terminal.scrollback",
+                "custom.build.scratch"
             ]
         );
         // The General page does not list it: the Performance page owns it.
