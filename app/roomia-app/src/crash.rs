@@ -615,6 +615,40 @@ pub(crate) fn cpu_pct(before: (u64, u64), after: (u64, u64)) -> Option<f64> {
     Some((busy as f64 * 1000.0 / total as f64).round() / 10.0)
 }
 
+#[derive(Clone, Copy)]
+struct ProcessCpuTimes {
+    app: u64,
+    children: u64,
+}
+
+fn parse_process_cpu_times(text: &str) -> Option<ProcessCpuTimes> {
+    // The parenthesized command can contain spaces and closing parentheses.
+    let mut fields = text.rsplit_once(')')?.1.split_whitespace();
+    // After the command, field 3 (state) is first. Start at field 14 (utime).
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    let cutime: u64 = fields.next()?.parse().ok()?;
+    let cstime: u64 = fields.next()?.parse().ok()?;
+    Some(ProcessCpuTimes {
+        app: utime.checked_add(stime)?,
+        children: cutime.checked_add(cstime)?,
+    })
+}
+
+fn process_cpu_pct(before: u64, after: u64, interval_ticks: f64) -> Option<f64> {
+    let ticks = after.checked_sub(before)?;
+    (interval_ticks > 0.0).then(|| (ticks as f64 * 1000.0 / interval_ticks).round() / 10.0)
+}
+
+fn parse_rss_breakdown(text: &str) -> [Option<u64>; 3] {
+    ["RssAnon:", "RssFile:", "RssShmem:"].map(|key| {
+        let line = text.lines().find_map(|line| line.strip_prefix(key))?;
+        let mut fields = line.split_whitespace();
+        let value = fields.next()?.parse().ok()?;
+        (fields.next()? == "kB").then_some(value)
+    })
+}
+
 fn loadavg() -> String {
     platform_crash::load_average_text()
         .map(|t| t.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
@@ -934,6 +968,8 @@ fn write_panic(global: &Global, info: &std::panic::PanicHookInfo<'_>) {
 struct Beat {
     sensors: Sensors,
     cpu: Option<(u64, u64)>,
+    process_cpu: Option<(Instant, ProcessCpuTimes)>,
+    clock_ticks_per_second: f64,
     power: (Option<bool>, Vec<(String, String)>),
 }
 
@@ -941,6 +977,26 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
     let cpu = platform_crash::cpu_times_text().and_then(|t| parse_cpu_times(&t));
     let cpu_pct = beat.cpu.zip(cpu).and_then(|(a, b)| cpu_pct(a, b));
     beat.cpu = cpu.or(beat.cpu);
+    let process_cpu = fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|text| parse_process_cpu_times(&text))
+        .map(|times| (Instant::now(), times));
+    let (app_cpu_pct, children_cpu_pct) = beat
+        .process_cpu
+        .zip(process_cpu)
+        .map(|((before_at, before), (after_at, after))| {
+            let interval_ticks = (after_at - before_at).as_secs_f64() * beat.clock_ticks_per_second;
+            (
+                process_cpu_pct(before.app, after.app, interval_ticks),
+                process_cpu_pct(before.children, after.children, interval_ticks),
+            )
+        })
+        .unwrap_or_default();
+    beat.process_cpu = process_cpu.or(beat.process_cpu);
+    let [rss_anon_kb, rss_file_kb, rss_shmem_kb] = fs::read_to_string("/proc/self/status")
+        .ok()
+        .map(|text| parse_rss_breakdown(&text))
+        .unwrap_or_default();
     let power = (beat.sensors.ac(), beat.sensors.nvidia_status());
     for change in power_changes(&beat.power, &power) {
         event(&change);
@@ -965,7 +1021,12 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
         "time": Utc::now().to_rfc3339(),
         "uptime_s": global.start.elapsed().as_secs(),
         "rss_kib": rss_kib(),
+        "rss_anon_kb": rss_anon_kb,
+        "rss_file_kb": rss_file_kb,
+        "rss_shmem_kb": rss_shmem_kb,
         "cpu_pct": cpu_pct,
+        "app_cpu_pct": app_cpu_pct,
+        "children_cpu_pct": children_cpu_pct,
         "loadavg": loadavg(),
         "ac": power.0,
         "battery_pct": beat.sensors.battery_pct(),
@@ -974,10 +1035,22 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
         "last_tick": ms_to_rfc3339(LAST_TICK_MS.load(Ordering::Relaxed)),
         "last_event": last_event,
         "events": events,
-    })
-    .to_string();
+    });
+    #[cfg(target_env = "gnu")]
+    let json = {
+        // SAFETY: mallinfo2 takes no arguments and returns allocator statistics by value.
+        let info = unsafe { libc::mallinfo2() };
+        let mut json = json;
+        json["mallinfo2"] = serde_json::json!({
+            "arena": info.arena,
+            "hblkhd": info.hblkhd,
+            "uordblks": info.uordblks,
+            "fordblks": info.fordblks,
+        });
+        json
+    };
     beat.power = power;
-    json
+    json.to_string()
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -1059,6 +1132,9 @@ pub fn init() {
                     Path::new("/sys/bus/pci/devices"),
                 ),
                 cpu: None,
+                process_cpu: None,
+                // SAFETY: _SC_CLK_TCK is a valid sysconf selector and needs no pointers.
+                clock_ticks_per_second: unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64,
                 power: (None, Vec::new()),
             };
             let mut temp = heartbeat.as_os_str().to_owned();
@@ -1413,6 +1489,40 @@ mod tests {
         assert_eq!(cpu_pct(a, b), Some(50.0));
         assert_eq!(cpu_pct(b, a), None);
         assert_eq!(parse_cpu_times("cpu0 1 2 3 4\n"), None);
+    }
+
+    #[test]
+    fn proc_self_stat_gives_app_and_children_cpu_percent() {
+        let before =
+            parse_process_cpu_times("42 (roomia ) app) S 1 2 3 4 5 6 7 8 9 10 100 20 30 4 18 0\n")
+                .unwrap();
+        let after = parse_process_cpu_times(
+            "42 (roomia ) app) S 1 2 3 4 5 6 7 8 9 10 650 95 120 39 18 0\n",
+        )
+        .unwrap();
+        assert_eq!((before.app, before.children), (120, 34));
+        assert_eq!(process_cpu_pct(before.app, after.app, 500.0), Some(125.0));
+        assert_eq!(
+            process_cpu_pct(before.children, after.children, 500.0),
+            Some(25.0)
+        );
+        assert_eq!(process_cpu_pct(before.app, after.app, 0.0), None);
+        assert_eq!(process_cpu_pct(after.app, before.app, 500.0), None);
+        assert!(parse_process_cpu_times("42 (roomia) S 1 2\n").is_none());
+    }
+
+    #[test]
+    fn proc_self_status_gives_rss_breakdown() {
+        assert_eq!(
+            parse_rss_breakdown(
+                "Name:\troomia-app\nVmRSS:\t600 kB\nRssAnon:\t400 kB\nRssFile:\t180 kB\nRssShmem:\t20 kB\n"
+            ),
+            [Some(400), Some(180), Some(20)]
+        );
+        assert_eq!(
+            parse_rss_breakdown("RssFile: broken kB\nRssShmem: 0 kB\n"),
+            [None, None, Some(0)]
+        );
     }
 
     #[test]

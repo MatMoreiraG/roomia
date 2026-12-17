@@ -10,11 +10,20 @@ roomia-app leaves evidence when it dies. All files are in `~/.local/state/roomia
 | `crashes/<timestamp>-signal.md` | Written by the signal handler for SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTERM, SIGHUP, SIGINT and SIGQUIT: signal, si_code, sender pid and uid, sender name, fault address and a copy of the heartbeat. |
 | `crashes/<timestamp>-exit.md` | Written by the atexit hook when `exit()` runs without a clean finish: backtrace and the report fields. |
 | `app-run.json` | Run marker (pid, start time, version, boot_id, signal report path, exit report path). Removed on a clean exit. |
-| `app-heartbeat.json` | Rewritten every 5 s: RSS, uptime, CPU, load average, AC, battery, NVIDIA runtime_status, last frame, last tick, last event and the last events. |
+| `app-heartbeat.json` | Rewritten every 5 s with RSS, uptime, system-wide CPU (`cpu_pct`), app and child CPU, allocator statistics, load average, AC, battery, NVIDIA runtime_status, last frame, last tick, last event and the last events. |
 | `app.log`, `app.log.1` | stderr of the app; rotated at 5 MB. |
 
 For the four stop signals (SIGTERM, SIGHUP, SIGINT and SIGQUIT) the handler restores the
 default action and raises the signal again, so the exit status is what the sender expects.
+
+- `app_cpu_pct` and `children_cpu_pct` measure CPU time for the app and its waited-for
+  children between samples. One fully used logical CPU is 100%, and either value can exceed
+  100%. Both fields are null until two CPU samples are available.
+- `rss_anon_kb`, `rss_file_kb` and `rss_shmem_kb` are anonymous, file-backed and shared
+  resident memory in KiB from `/proc/self/status`. Unavailable values are null.
+- On glibc builds, `mallinfo2` reports allocator statistics in bytes. `arena` is memory obtained
+  outside `mmap`, `hblkhd` is memory in mapped allocations, `uordblks` is memory in use and
+  `fordblks` is free memory held by the allocator.
 
 ## Events
 
