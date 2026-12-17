@@ -3105,15 +3105,7 @@ fn quota_command(
         } else {
             format!("{shown} ({})", aliases.join(", "))
         };
-        // OpenCode exposes one window per provider row: a limit marks only that provider.
-        let windows: Vec<_> = if providers.is_empty() {
-            quota.windows.clone()
-        } else {
-            providers
-                .iter()
-                .map(|provider| provider.window(now))
-                .collect()
-        };
+        let windows = core_instances::account_windows(&quota, &providers, now);
         let mut details = windows
             .iter()
             .map(|window| {

@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use super::{AccountQuota, JobView, RoomView};
 use crate::{
-    posture,
+    instances, posture,
     quota::{Quota, Reading, Window},
 };
 
@@ -81,7 +81,9 @@ pub fn quotas_json(quotas: &[AccountQuota], now: DateTime<Utc>) -> Vec<Value> {
     quotas
         .iter()
         .map(|group| {
-            let mut value = quota_json(&group.quota, now);
+            let mut shown = group.quota.clone();
+            shown.windows = instances::account_windows(&group.quota, &group.providers, now);
+            let mut value = quota_json(&shown, now);
             value["account"] = json!(group.account);
             value["agent"] = json!(group.account);
             value["agents"] = json!(group.agents);
@@ -165,4 +167,45 @@ pub(super) fn quota_ser<S: Serializer>(quota: &Quota, serializer: S) -> Result<S
         .map(|window| window_json(quota, window))
         .collect();
     quota_fields(quota, windows).serialize(serializer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quota::{ProviderState, ProviderStatus};
+
+    #[test]
+    fn quotas_json_lists_every_opencode_provider_window() {
+        let group = AccountQuota {
+            account: "opencode".into(),
+            agents: vec!["opencode".into()],
+            adapter: crate::instances::Agent::Opencode,
+            quota: Quota {
+                agent: "opencode".into(),
+                windows: vec![Window {
+                    name: "Free (cheapllm)".into(),
+                    used: Reading::Unknown,
+                    resets_at: None,
+                    read_at: None,
+                    credits: None,
+                }],
+                limits: Default::default(),
+                plan: None,
+                error: None,
+            },
+            free_allowance: None,
+            providers: vec![
+                ProviderStatus::for_test("cheapllm", ProviderState::Available),
+                ProviderStatus::for_test("otherllm", ProviderState::Unavailable),
+            ],
+        };
+        let value = quotas_json(&[group], Utc::now());
+        let names: Vec<_> = value[0]["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|window| window["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["Free (cheapllm)", "Free (otherllm)"]);
+    }
 }

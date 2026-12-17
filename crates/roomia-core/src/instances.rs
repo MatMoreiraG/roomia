@@ -858,6 +858,23 @@ pub struct AccountQuota {
     pub providers: Vec<quota::ProviderStatus>,
 }
 
+/// The windows to show for an account: OpenCode has one per provider row (a limit marks only
+/// that provider), every other account its own. Shared by the CLI, `quota` and `room_status`.
+pub fn account_windows(
+    quota: &quota::Quota,
+    providers: &[quota::ProviderStatus],
+    now: DateTime<Utc>,
+) -> Vec<quota::Window> {
+    if providers.is_empty() {
+        quota.windows.clone()
+    } else {
+        providers
+            .iter()
+            .map(|provider| provider.window(now))
+            .collect()
+    }
+}
+
 /// The instances whose quota to show, optionally narrowed to one name.
 pub fn quota_instances(
     path: &Path,
