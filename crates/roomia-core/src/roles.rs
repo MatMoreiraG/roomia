@@ -18,7 +18,8 @@
 //! approve one call above it.
 //!
 //! `[roles] senior` in room.toml switches the senior role on or off for every agent. It is on
-//! by default where roomia has a real sandbox (Linux) and off elsewhere. Only the user changes
+//! by default where roomia has a real sandbox (bubblewrap on Linux, roomwrap on Windows) and off
+//! elsewhere. Only the user changes
 //! it (the leader never can, see `profile::leader`). Off, a call that asks for senior is refused
 //! outright, with no approval asked.
 //!
@@ -103,7 +104,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # [protect]
 # paths = [".env*", "**/.env*"]
 # [roles]
-# senior = true  # on by default on Linux, where a real sandbox exists; off elsewhere
+# senior = true  # on by default on Linux and Windows, where a real sandbox exists; off elsewhere
 #
 # Called roles are fixed in code: intern reads and writes its own report, junior also edits
 # its own copy of the workspace, senior also gets a shell to build and test. No called role
@@ -111,8 +112,8 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 "#;
 
 /// Whether called agents may get the senior role when room.toml does not say (#98): on where
-/// roomia has a real sandbox (bubblewrap on Linux), off elsewhere.
-pub const SENIOR_DEFAULT: bool = cfg!(target_os = "linux");
+/// roomia has a real sandbox (bubblewrap on Linux, roomwrap on Windows), off elsewhere.
+pub const SENIOR_DEFAULT: bool = cfg!(any(target_os = "linux", windows));
 pub const SENIOR_SWITCH: &str = "roles.senior";
 
 pub(crate) const CARGO_VERIFICATION_COMMANDS: [&str; 4] =
