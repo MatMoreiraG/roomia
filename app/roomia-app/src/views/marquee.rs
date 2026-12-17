@@ -1,11 +1,11 @@
 use std::{
-    cell::Cell,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use gpui::{IntoElement, SharedString, Styled, TextAlign, canvas, point, px};
 
+use super::{MOTION_FRAME, MotionFrame};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy)]
@@ -16,22 +16,31 @@ struct Marquee {
 }
 
 impl Marquee {
+    fn phase(self, text_width: f32, elapsed: Duration) -> f64 {
+        let travel = f64::from(text_width + self.gap) / f64::from(self.speed);
+        elapsed.as_secs_f64() % (self.pause.as_secs_f64() + travel)
+    }
+
     fn offset(self, text_width: f32, box_width: f32, elapsed: Duration) -> f32 {
         if box_width <= 0.0 || text_width <= box_width {
             return 0.0;
         }
-        let pause = self.pause.as_secs_f32();
-        let cycle = pause + (text_width + self.gap) / self.speed;
-        (elapsed.as_secs_f32() % cycle - pause).max(0.0) * self.speed
+        let moving_for = self.phase(text_width, elapsed) - self.pause.as_secs_f64();
+        moving_for.max(0.0) as f32 * self.speed
+    }
+
+    fn next_wake(self, text_width: f32, elapsed: Duration) -> Duration {
+        let pause_left = self.pause.as_secs_f64() - self.phase(text_width, elapsed);
+        if pause_left > 0.0 {
+            Duration::from_secs_f64(pause_left)
+        } else {
+            MOTION_FRAME
+        }
     }
 }
 
-/// A single line in a clipped parent. Share the frame request across visible tiles.
-pub(super) fn line(
-    text: SharedString,
-    theme: &Theme,
-    frame_requested: Rc<Cell<bool>>,
-) -> impl IntoElement {
+/// A single line in a clipped parent.
+pub(super) fn line(text: SharedString, theme: &Theme, frame: Rc<MotionFrame>) -> impl IntoElement {
     let line_height = px(theme.sizes.chair_line_height());
     let motion = Marquee {
         pause: Duration::from_millis(theme.motion.chair_marquee_pause_ms),
@@ -51,33 +60,40 @@ pub(super) fn line(
                 &[run],
                 None,
             );
-            let moving =
-                line.width() > bounds.size.width && !cx.reduce_motion() && super::motion::moving();
-            let offset = if moving {
+            let moving = line.width() > bounds.size.width
+                && motion.speed > 0.0
+                && !cx.reduce_motion()
+                && super::motion::moving();
+            let (offset, wake) = if moving {
                 let start = window.use_keyed_state("marquee-start", cx, |_, _| Instant::now());
-                motion.offset(
-                    f32::from(line.width()),
-                    f32::from(bounds.size.width),
-                    start.read(cx).elapsed(),
+                let now = Instant::now();
+                let elapsed = now.duration_since(*start.read(cx));
+                let width = f32::from(line.width());
+                (
+                    motion.offset(width, f32::from(bounds.size.width), elapsed),
+                    Some(now + motion.next_wake(width, elapsed)),
                 )
             } else {
-                0.0
+                (0.0, None)
             };
-            Some((line, px(offset), moving))
+            Some((line, px(offset), wake))
         },
         move |bounds, state, window, cx| {
-            let Some((line, offset, moving)) = state else {
+            let Some((line, offset, wake)) = state else {
                 return;
             };
             let origin = bounds.origin - point(offset, px(0.0));
             let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
             let next = line.width() + px(motion.gap) - offset;
-            if moving && next < bounds.size.width {
+            if wake.is_some() && next < bounds.size.width {
                 let origin = bounds.origin + point(next, px(0.0));
                 let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
             }
-            if moving && window.is_visible() && !frame_requested.replace(true) {
-                window.request_animation_frame();
+            if let Some(wake) = wake
+                && window.is_visible()
+                && bounds.intersects(&window.content_mask().bounds)
+            {
+                frame.painted(wake);
             }
         },
     )
@@ -113,5 +129,16 @@ mod tests {
         assert_eq!(offset(3500), 0.0);
         assert_eq!(offset(3750), 0.0);
         assert_eq!(offset(4250), 10.0);
+    }
+
+    #[test]
+    fn next_wake_skips_the_rest_of_each_pause() {
+        let wake = |ms| MOTION.next_wake(100.0, Duration::from_millis(ms));
+        assert_eq!(wake(0), Duration::from_millis(500));
+        assert_eq!(wake(200), Duration::from_millis(300));
+        assert_eq!(wake(500), Duration::from_millis(50));
+        assert_eq!(wake(750), Duration::from_millis(50));
+        assert_eq!(wake(3500), Duration::from_millis(500));
+        assert_eq!(wake(3750), Duration::from_millis(250));
     }
 }

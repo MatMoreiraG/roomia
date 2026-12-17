@@ -14,7 +14,7 @@ use gpui::{
     FillOptions, FillRule, PathBuilder, PathStyle, Pixels, Point, Styled, Window, canvas, point, px,
 };
 
-use super::widgets::hsla;
+use super::{GLOBE_FRAME, widgets::hsla};
 use crate::{state::graph_map::BiomeMap, theme::Color};
 
 /// Size of the square the corner globe sits in, in pixels.
@@ -187,22 +187,27 @@ pub(super) fn wire(spin: f32) -> Vec<Vec<[f32; 2]>> {
 
 fn spin_now() -> f32 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs_f32() * SPIN
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    let frame = elapsed / GLOBE_FRAME.as_millis();
+    frame as f32 * GLOBE_FRAME.as_secs_f32() * SPIN
 }
 
-/// Set by `paint`: a globe was drawn since the ticker last looked.
+static SPINNING: AtomicBool = AtomicBool::new(false);
 static PAINTED: AtomicBool = AtomicBool::new(false);
 
-/// Whether a globe was painted since the last call, and clears the mark. The ticker owned by
-/// `RoomiaApp` reads this: while it is true and motion is on, it repaints the root about every
-/// 66 ms; when it is false the ticker ends, so nothing runs while no globe is on screen.
+/// Begins a root frame with the current focus, power, and motion policy.
+pub(super) fn set_spinning(spinning: bool) {
+    SPINNING.store(spinning, Ordering::Relaxed);
+    PAINTED.store(false, Ordering::Relaxed);
+}
+
+/// Whether a spinning globe was painted since the ticker last looked.
 pub(super) fn visible_this_frame() -> bool {
     PAINTED.swap(false, Ordering::Relaxed)
 }
 
-/// Paints the globe centred at `center` with the given radius. It asks for no frame itself: the
-/// app's globe ticker repaints at about 15 frames per second, and the spin reads the wall clock
-/// so its speed does not depend on the frame rate.
+/// Paints the globe centred at `center` with the given radius. The app's ticker repaints at
+/// 8 fps, and the spin follows the same cadence during redraws from other causes.
 pub(super) fn paint(
     window: &mut Window,
     center: Point<Pixels>,
@@ -213,10 +218,10 @@ pub(super) fn paint(
     let at = |p: [f32; 2]| -> Point<Pixels> {
         point(center.x + px(p[0] * radius), center.y + px(p[1] * radius))
     };
-    // Turning needs frames; with animations off (Light, reduce motion) the globe stands still
-    // at a fixed angle and asks for none.
-    PAINTED.store(true, Ordering::Relaxed);
-    let moving = super::motion::moving();
+    let moving = SPINNING.load(Ordering::Relaxed) && window.is_window_active();
+    if moving {
+        PAINTED.store(true, Ordering::Relaxed);
+    }
     let spin = if moving { spin_now() } else { REST_SPIN };
     let circle = |path: &mut PathBuilder| {
         for i in 0..=SAMPLES * 2 {
