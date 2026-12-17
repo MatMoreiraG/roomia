@@ -252,11 +252,18 @@ fn filter_leftovers_with_job_processes(
     let job_tree = tree(processes, job_roots);
     let mut split = Leftovers::default();
     for leftover in leftovers {
+        let command_line = job_processes
+            .iter()
+            .find(|process| process.pid == leftover.pid)
+            .map(|process| process.command_line.as_slice())
+            .unwrap_or_default();
         if own_tree.contains(&leftover.pid) {
             continue;
         }
         if job_tree.contains(&leftover.pid) {
             split.jobs.push(leftover);
+        } else if is_never_leftover(&leftover.name, command_line) {
+            continue;
         } else if leftover.name.ends_with(" (deleted)") {
             split.replaced.push(leftover);
         } else {
@@ -296,6 +303,23 @@ fn job_worktree_dirs(room: &Path) -> Vec<PathBuf> {
     roomia_core::room::Room::open(room)
         .and_then(|room| roomia_core::workspace::process_worktree_dirs(&room))
         .unwrap_or_default()
+}
+
+/// Processes that are never the old leader's leftovers: the app itself, a roomia MCP server, and
+/// cargo or rustc builds started from the old session. Replaced binaries (`... (deleted)`) are
+/// grouped apart by the caller.
+fn is_never_leftover(name: &str, command_line: &[OsString]) -> bool {
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    let is_roomia = command_line
+        .first()
+        .and_then(|program| Path::new(program).file_name())
+        .is_some_and(|program| program.to_string_lossy().starts_with("roomia"));
+    matches!(name, "roomia-app" | "cargo" | "rustc")
+        || (is_roomia
+            && command_line
+                .iter()
+                .skip(1)
+                .any(|argument| argument == "mcp"))
 }
 
 fn is_job_runner(command_line: &[OsString]) -> bool {
@@ -538,6 +562,31 @@ mod tests {
     }
 
     #[test]
+    fn filter_leftovers_skips_what_is_not_the_old_leaders() {
+        let processes = [fake_process(100, 1)];
+        let details = [job_process(500, &["/usr/bin/roomia", "mcp"], None)];
+        let split = filter_leftovers_with_job_processes(
+            100,
+            &[],
+            &processes,
+            &details,
+            &[],
+            vec![
+                leftover(900, "roomia-app"),
+                leftover(500, "roomia"),
+                leftover(501, "cargo"),
+                leftover(502, "rustc"),
+                leftover(503, "roomia (deleted)"),
+                leftover(200, "sleep"),
+            ],
+        );
+        assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
+        assert_eq!(split.replaced, vec![leftover(503, "roomia (deleted)")]);
+        let none = filter_leftovers(100, &[], &processes, vec![leftover(501, "cargo")]);
+        assert_eq!(none.into_resume(), Resume::Ready);
+    }
+
+    #[test]
     fn filter_leftovers_separates_a_binary_replaced_by_an_install() {
         let processes = [fake_process(100, 1)];
         let split = filter_leftovers(
@@ -699,7 +748,7 @@ mod tests {
                 leftover(401, "rustc"),
                 leftover(600, "bwrap"),
                 leftover(601, "cargo"),
-                leftover(500, "cargo"),
+                leftover(500, "make"),
             ],
         );
         assert_eq!(
@@ -711,7 +760,7 @@ mod tests {
                 leftover(601, "cargo"),
             ]
         );
-        assert_eq!(split.remaining, vec![leftover(500, "cargo")]);
+        assert_eq!(split.remaining, vec![leftover(500, "make")]);
 
         let jobs_only = filter_leftovers_with_job_processes(
             100,
@@ -747,12 +796,12 @@ mod tests {
             vec![
                 leftover(401, "cargo"),
                 leftover(500, "roomia"),
-                leftover(501, "cargo"),
+                leftover(501, "make"),
             ],
         );
         assert_eq!(
             split.remaining,
-            vec![leftover(500, "roomia"), leftover(501, "cargo")]
+            vec![leftover(500, "roomia"), leftover(501, "make")]
         );
         assert_eq!(split.jobs, vec![leftover(401, "cargo")]);
     }
