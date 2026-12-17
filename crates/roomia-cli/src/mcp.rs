@@ -945,8 +945,8 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "merge_ack",
-            "Leader only. Acknowledge a job whose work landed outside the merge queue (room_status merge_queue.landed_outside), with a short note. The app and room_status stop listing it; roomia status --all still does.",
-            json!({"id": job, "note": {"type": "string", "description": "Short note: why the landing is fine."}}),
+            "Leader only. Acknowledge a job whose work landed outside the merge queue (room_status merge_queue.landed_outside), with a short note. The app and room_status stop listing it; roomia status --all still does. Set job to the ID of a job you fixed by hand (the landing must be a hand landing): it is closed as accepted, frees its chair, shows once in unread results, and its note gets your note and the hand-made diff.",
+            json!({"id": job, "note": {"type": "string", "description": "Short note: why the landing is fine."}, "job": job}),
             &["id", "note"],
         ),
         tool(
@@ -1232,7 +1232,8 @@ fn call_tool(
         }
         "merge_ack" => {
             human_command()?;
-            calls::acknowledge_outside(room, &cx.job()?, cx.string("note")?)
+            let fixed = args.get("job").map(job_selector).transpose()?;
+            calls::acknowledge_outside(room, &cx.job()?, cx.string("note")?, fixed.as_deref())
         }
         "inbox" => {
             human_command()?;

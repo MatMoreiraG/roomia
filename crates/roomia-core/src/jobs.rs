@@ -673,6 +673,16 @@ impl Job {
         Some(landing)
     }
 
+    /// The leader fixed this job by hand and closed it as accepted (`merge ack --job`).
+    fn hand_fixed(&self) -> bool {
+        self.merge.as_ref().is_some_and(|merge| {
+            merge["state"] == MergeState::Accepted.as_str()
+                && merge["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with(crate::landed_outside::HAND_FIX_MARK))
+        })
+    }
+
     fn merge_landed(&self) -> bool {
         self.merge.as_ref().is_some_and(|merge| {
             serde_json::from_value::<MergeState>(merge["state"].clone())
@@ -4190,15 +4200,83 @@ impl Jobs {
     /// the queue, so the app and `roomia status` stop listing it. Acknowledging twice keeps the
     /// first time and note.
     pub fn acknowledge_outside(&self, id: &str, note: &str) -> Result<Value> {
+        self.acknowledge_fixed(id, note, None, |_| None)
+    }
+
+    /// [`Self::acknowledge_fixed`] with the hand-made diff read from the room workspace.
+    pub fn acknowledge_hand_fix(&self, id: &str, note: &str, fixed: Option<&str>) -> Result<Value> {
+        let workspace = self
+            .0
+            .parent()
+            .and_then(|room| Room::open(room).ok())
+            .map(|room| room.workspace());
+        self.acknowledge_fixed(id, note, fixed, |landing| {
+            crate::landed_outside::hand_diff(workspace.as_deref()?, landing)
+        })
+    }
+
+    /// [`Self::acknowledge_outside`], and with `fixed` (`--job`) also closes that job as fixed by
+    /// hand: the landing `id` must be a hand landing. The job's reply, which is its note in the
+    /// project log, gets the leader's note and the hand-made diff from `diff_of` (a clear mark
+    /// when it returns `None`); its merge state becomes `accepted`, its chair is freed and it is
+    /// unread again, so it shows once in the finished list. An unknown, dismissed or already
+    /// accepted job is an error and nothing changes. Closing a job twice changes nothing.
+    pub fn acknowledge_fixed(
+        &self,
+        id: &str,
+        note: &str,
+        fixed: Option<&str>,
+        diff_of: impl FnOnce(&crate::landed_outside::OutsideLanding) -> Option<String>,
+    ) -> Result<Value> {
+        use crate::landed_outside::{OutsideKind, hand_fix_note};
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         if job.status == Status::Blocked {
             self.refresh(&mut job)?;
         }
+        let mut target = match fixed {
+            Some(fixed) if fixed != id => {
+                let mut other = self
+                    .read(fixed)
+                    .with_context(|| format!("job {fixed} is unknown"))?;
+                if other.status == Status::Blocked {
+                    self.refresh(&mut other)?;
+                }
+                Some(other)
+            }
+            _ => None,
+        };
+        let closing = fixed.map(|_| target.as_ref().unwrap_or(&job));
+        if closing.is_some_and(Job::hand_fixed) {
+            let ack = job.outside_ack.clone();
+            return Ok(
+                json!({"id": job.id, "acknowledged": ack, "closed": fixed, "already": true}),
+            );
+        }
+        let landing = job.landed_outside();
         ensure!(
-            job.landed_outside().is_some(),
+            landing.is_some(),
             "job {id} did not land outside the merge queue; there is nothing to acknowledge"
         );
+        if let (Some(fixed), Some(closing)) = (fixed, closing) {
+            ensure!(
+                landing.as_ref().and_then(|landing| landing.kind) == Some(OutsideKind::HandLanding),
+                "job {id} did not land by hand (it is a bypass), so job {fixed} cannot be closed as fixed by hand"
+            );
+            ensure!(
+                closing.dismissed.is_none(),
+                "job {fixed} was dismissed; it cannot be closed as fixed by hand"
+            );
+            ensure!(
+                !closing.status.pending(),
+                "job {fixed} is still {}; wait for it to finish or cancel it first",
+                format!("{:?}", closing.status).to_lowercase()
+            );
+            ensure!(
+                !(closing.merge_landed() && closing.landed_outside().is_none()),
+                "job {fixed} is already accepted"
+            );
+        }
         let ack = job
             .outside_ack
             .get_or_insert_with(|| crate::landed_outside::Acknowledgement {
@@ -4206,8 +4284,66 @@ impl Jobs {
                 note: note.trim().to_owned(),
             })
             .clone();
-        self.save(&job)?;
-        Ok(serde_json::json!({"id": job.id, "acknowledged": ack}))
+        let Some((fixed, landing)) = fixed.zip(landing) else {
+            self.save(&job)?;
+            return Ok(json!({"id": job.id, "acknowledged": ack}));
+        };
+        let text = hand_fix_note(note, &landing, diff_of(&landing).as_deref());
+        if target.is_some() {
+            self.save(&job)?;
+        }
+        let closed = target.as_mut().unwrap_or(&mut job);
+        self.close_by_hand(closed, &landing, &text)?;
+        self.save(closed)?;
+        self.note_completion_facts(closed, None);
+        self.note_vault_completion(closed);
+        Ok(json!({"id": id, "acknowledged": ack, "closed": fixed}))
+    }
+
+    /// Closes `job` as accepted after the leader fixed it by hand: `text` joins its reply, its
+    /// merge outcome is `accepted`, it frees its chair and shows once more as an unread result.
+    fn close_by_hand(
+        &self,
+        job: &mut Job,
+        landing: &crate::landed_outside::OutsideLanding,
+        text: &str,
+    ) -> Result<()> {
+        let reply_path = self.path(&job.id, "md")?;
+        let reply = fs::read_to_string(&reply_path).unwrap_or_default();
+        if !reply.contains(crate::landed_outside::HAND_FIX_HEADING) {
+            let text = format!("{}\n\n{text}\n", reply.trim_end());
+            atomic_write(&reply_path, text.trim_start().as_bytes())?;
+        }
+        let head = job
+            .merge
+            .as_ref()
+            .and_then(|merge| merge["head"].as_str())
+            .map(str::to_owned);
+        job.merge = Some(
+            MergeOutcome {
+                state: MergeState::Accepted,
+                reason: Some(format!(
+                    "{}: {}",
+                    crate::landed_outside::HAND_FIX_MARK,
+                    landing.line()
+                )),
+                head,
+                to: landing.commit_known.then(|| landing.commit.clone()),
+                ..MergeOutcome::default()
+            }
+            .to_value(),
+        );
+        job.status = Status::Done;
+        job.error = None;
+        job.plan = None;
+        job.phase = None;
+        job.stale = false;
+        job.finished.get_or_insert_with(Utc::now);
+        job.seen_at = None;
+        if let Some(chair) = job.chair.take() {
+            job.vacated_chairs.insert(chair, job.started);
+        }
+        Ok(())
     }
 
     /// The job's last merge outcome, as recorded.

@@ -2182,11 +2182,23 @@ pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
 }
 
 /// `merge_ack` / `roomia merge ack`: acknowledge a landing outside the merge queue.
-pub fn acknowledge_outside(room: &Room, id: &str, note: &str) -> Result<Value> {
+/// With `fixed` (`--job`), the leader fixed that job by hand: it is closed as accepted.
+pub fn acknowledge_outside(
+    room: &Room,
+    id: &str,
+    note: &str,
+    fixed: Option<&str>,
+) -> Result<Value> {
     ensure!(!note.trim().is_empty(), "the acknowledgement needs a note");
     let jobs = Jobs::new(room);
     let id = jobs.resolve_job_id(id)?;
-    jobs.acknowledge_outside(&id, note)
+    let fixed = fixed
+        .map(|fixed| {
+            jobs.resolve_job_id(fixed)
+                .with_context(|| format!("job {fixed} is unknown"))
+        })
+        .transpose()?;
+    jobs.acknowledge_hand_fix(&id, note, fixed.as_deref())
 }
 
 pub fn approve_review(room: &Room, id: &str, receipt: &str, reason: &str) -> Result<Value> {
@@ -2491,6 +2503,18 @@ fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_an_unknown_job_by_hand_is_refused_before_anything_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let error = acknowledge_outside(&room, "abcde", "fixed", Some("abcde")).unwrap_err();
+        assert!(!format!("{error:#}").is_empty());
+        let error = acknowledge_outside(&room, "abcde", "  ", Some("abcde")).unwrap_err();
+        assert!(error.to_string().contains("needs a note"));
+        assert!(!room.path().join("jobs").exists() || Jobs::new(&room).overview()?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn a_locked_role_above_the_ceiling_is_refused_with_the_table_reason() {

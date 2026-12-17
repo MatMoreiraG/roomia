@@ -3684,6 +3684,176 @@ mod tests {
         Ok(())
     }
 
+    /// A job the queue accepted in the ordinary way.
+    fn accepted_job(fx: &Fixture) -> Result<String> {
+        let jobs = Jobs::new(&fx.room);
+        jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "other", "other\n")?;
+                jobs.save_reply(id, "reply")?;
+                jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+                jobs.enter_merge(id)?;
+                let outcome = fx.process(id, pending);
+                jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "reply"}),
+        )
+    }
+
+    fn reply_of(fx: &Fixture, id: &str) -> Result<String> {
+        Ok(fs::read_to_string(
+            fx.room.path().join("jobs").join(format!("{id}.md")),
+        )?)
+    }
+
+    /// Makes the finished job a background one, whose result the unread list tracks, and marks
+    /// it seen: closing it by hand must bring it back once.
+    fn as_background_seen(fx: &Fixture, id: &str) -> Result<()> {
+        let path = fx.room.path().join("jobs").join(format!("{id}.json"));
+        let mut record: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        record["background"] = true.into();
+        record["seen_at"] = "2026-12-10T11:44:15Z".into();
+        fs::write(&path, serde_json::to_vec(&record)?)?;
+        Ok(())
+    }
+
+    fn unread(fx: &Fixture, id: &str) -> bool {
+        crate::jobs::statusline_jobs(fx.room.path())
+            .iter()
+            .any(|job| job.id == id && job.unread_finish())
+    }
+
+    /// The leader fixed a blocked job by hand and landed it: `merge ack --job` puts the diff in
+    /// its note, closes it as accepted, frees its chair and lists it once as unread.
+    #[test]
+    fn a_job_fixed_by_hand_is_closed_as_accepted_with_its_diff() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        as_background_seen(&fx, &id)?;
+        assert!(!unread(&fx, &id));
+        let result = jobs.acknowledge_hand_fix(&id, "fixed the conflict", Some(&id))?;
+        assert_eq!(result["closed"], id.as_str());
+        assert_eq!(result["acknowledged"]["note"], "fixed the conflict");
+
+        let reply = reply_of(&fx, &id)?;
+        assert!(reply.starts_with("reply\n\n## Fixed by hand"), "{reply}");
+        assert!(reply.contains("fixed by hand by the leader: fixed the conflict"));
+        assert!(reply.contains("feature"), "{reply}");
+        assert!(reply.contains("+two"), "{reply}");
+        assert!(!reply.contains("unavailable"), "{reply}");
+
+        let status = jobs.status(Some(&id))?;
+        assert_eq!(status["status"], "done");
+        assert_eq!(status["merge"]["state"], "accepted");
+        assert!(
+            status["merge"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("fixed by hand by the leader"))
+        );
+        assert!(status["chair"].is_null(), "{status}");
+        assert!(unread(&fx, &id));
+        // The leader reads and dismisses it like any other finished job.
+        jobs.dismiss(&id)?;
+        assert!(!unread(&fx, &id));
+        Ok(())
+    }
+
+    /// Without a readable diff the note says so, and still names the files it changed.
+    #[test]
+    fn a_hand_fix_without_a_diff_says_so() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        jobs.acknowledge_fixed(&id, "fixed it", Some(&id), |_| None)?;
+        let reply = reply_of(&fx, &id)?;
+        assert!(
+            reply.contains("The hand-made diff is unavailable"),
+            "{reply}"
+        );
+        assert!(!reply.contains("```diff"), "{reply}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_hand_diff_is_cut_with_a_marker() {
+        let text: String = (0..250).map(|n| format!("line {n}\n")).collect();
+        let capped = crate::landed_outside::cap_lines(&text, 200);
+        assert_eq!(capped.lines().count(), 201);
+        assert!(capped.ends_with("[diff truncated: 50 more lines not shown]"));
+        assert_eq!(crate::landed_outside::cap_lines("a\nb", 200), "a\nb");
+    }
+
+    #[test]
+    fn an_unknown_dismissed_or_accepted_job_is_refused_and_nothing_changes() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        let before = reply_of(&fx, &id)?;
+        let error = jobs
+            .acknowledge_fixed(&id, "x", Some("zzzzz"), |_| Some("d".into()))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("zzzzz is unknown"),
+            "{error:#}"
+        );
+        assert_eq!(reply_of(&fx, &id)?, before);
+        assert!(!jobs.status(Some(&id))?["merge"]["outside"]["acknowledged"].is_object());
+        assert_eq!(jobs.status(Some(&id))?["merge"]["state"], "landed_outside");
+        assert!(
+            jobs.acknowledge_hand_fix("nosuch", "x", Some("nosuch"))
+                .is_err()
+        );
+
+        // A dismissed job is not closed.
+        jobs.dismiss(&id)?;
+        let error = jobs.acknowledge_hand_fix(&id, "x", Some(&id)).unwrap_err();
+        assert!(format!("{error:#}").contains("dismissed"), "{error:#}");
+        assert_eq!(reply_of(&fx, &id)?, before);
+        assert_eq!(jobs.status(Some(&id))?["merge"]["state"], "landed_outside");
+
+        // A job the queue accepted is already accepted.
+        let other = accepted_job(&fx)?;
+        let error = jobs
+            .acknowledge_hand_fix(&id, "x", Some(&other))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already accepted"),
+            "{error:#}"
+        );
+        let state = jobs.status(Some(&other))?["merge"]["state"].clone();
+        assert!(state.as_str().is_some_and(|s| s.starts_with("accepted")));
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_job_by_hand_twice_changes_nothing() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        let first = jobs.acknowledge_hand_fix(&id, "first", Some(&id))?;
+        let reply = reply_of(&fx, &id)?;
+        let status = jobs.status(Some(&id))?;
+        let again = jobs.acknowledge_hand_fix(&id, "second", Some(&id))?;
+        assert_eq!(again["already"], true);
+        assert_eq!(again["acknowledged"], first["acknowledged"]);
+        assert_eq!(reply_of(&fx, &id)?, reply);
+        assert_eq!(reply.matches("## Fixed by hand").count(), 1);
+        assert_eq!(jobs.status(Some(&id))?, status);
+        // Even after the leader dismissed the result.
+        jobs.dismiss(&id)?;
+        assert_eq!(
+            jobs.acknowledge_hand_fix(&id, "third", Some(&id))?["already"],
+            true
+        );
+        assert_eq!(reply_of(&fx, &id)?, reply);
+        Ok(())
+    }
+
     /// A landing carrying the leader's own mark counts as acknowledged at once.
     #[test]
     fn a_leader_landing_is_acknowledged_at_once() {

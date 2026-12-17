@@ -232,6 +232,88 @@ pub fn recorded(merge: &Value) -> Option<OutsideLanding> {
         .flatten()
 }
 
+/// How many lines of a hand-made diff the job's note keeps (the stat counts in them).
+pub const HAND_DIFF_LINES: usize = 200;
+
+/// Opens the merge reason of a job the leader fixed by hand and closed as accepted; also tells
+/// a second `merge ack` that the job is already closed.
+pub const HAND_FIX_MARK: &str = "fixed by hand by the leader";
+
+/// The heading [`hand_fix_note`] opens with; a reply that has it is not given the note twice.
+pub(crate) const HAND_FIX_HEADING: &str = "## Fixed by hand";
+
+/// The stat and changed hunks of the commit that carried a hand landing, against its first
+/// parent, capped at [`HAND_DIFF_LINES`] lines. `None` when the commit is unknown, has no parent
+/// or Git cannot read it.
+pub(crate) fn hand_diff(workspace: &Path, landing: &OutsideLanding) -> Option<String> {
+    if !landing.commit_known || !is_sha(&landing.commit) {
+        return None;
+    }
+    let parent = format!("{}^1", landing.commit);
+    let diff = git(
+        workspace,
+        &[
+            "diff",
+            "--stat",
+            "--patch",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            &parent,
+            &landing.commit,
+            "--",
+        ],
+    )
+    .ok()?;
+    (!diff.is_empty()).then(|| cap_lines(&diff, HAND_DIFF_LINES))
+}
+
+/// The first `max` lines of `text`, then a marker naming how many were left out.
+pub(crate) fn cap_lines(text: &str, max: usize) -> String {
+    let total = text.lines().count();
+    if total <= max {
+        return text.to_owned();
+    }
+    let mut kept: Vec<&str> = text.lines().take(max).collect();
+    let marker = format!("[diff truncated: {} more lines not shown]", total - max);
+    kept.push(&marker);
+    kept.join("\n")
+}
+
+/// What the job's reply (its note in the project log) gets when the leader fixed it by hand:
+/// who and why, then the hand-made diff, or a clear mark when it is unavailable.
+pub(crate) fn hand_fix_note(note: &str, landing: &OutsideLanding, diff: Option<&str>) -> String {
+    let short: String = landing.commit.chars().take(8).collect();
+    let mut text = format!(
+        "{HAND_FIX_HEADING}\n\nThe leader {HAND_FIX_MARK}: {}.",
+        note.trim()
+    );
+    if landing.commit_known {
+        text.push_str(&format!(" Landed in {short} by {}.", landing.by));
+    }
+    match diff {
+        Some(diff) => text.push_str(&format!("\n\nHand-made diff:\n\n```diff\n{diff}\n```")),
+        None => {
+            text.push_str("\n\nThe hand-made diff is unavailable");
+            if landing.files.is_empty() {
+                text.push('.');
+            } else {
+                text.push_str("; the files it changed were:");
+                for file in &landing.files {
+                    text.push_str(&format!(
+                        "\n- {} (+{} -{})",
+                        file.path,
+                        file.added.unwrap_or(0),
+                        file.removed.unwrap_or(0)
+                    ));
+                }
+            }
+        }
+    }
+    text
+}
+
 type Key = (PathBuf, String);
 
 struct Cached {

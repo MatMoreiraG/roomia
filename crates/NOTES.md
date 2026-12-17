@@ -1111,6 +1111,15 @@ the test fixtures pass the variable through their cleared environment.
   `MergeQueueView.landed_outside` (room_status, the app's Merge queue card and summary) leaves it out;
   it stays in `acknowledged_outside` and in `roomia status --json --all`. A landing whose commit has a
   `Roomia-Leader` mark counts as acknowledged at once; a hand commit ("no Roomia mark") does not.
+- `merge_ack {id, note, job?}` (CLI `--job ID`) also closes a job the leader fixed by hand. The
+  landing `id` must be a hand landing; `job` (usually the same id) must be known, not dismissed and
+  not already accepted, else nothing changes. The job's reply, which is its note in the project log,
+  gets a `## Fixed by hand` section with the leader's note and the landing commit's stat and hunks
+  against its first parent (200 lines, then `[diff truncated: N more lines not shown]`; "the
+  hand-made diff is unavailable" with the recorded files when Git cannot read it). Its merge state
+  becomes `accepted` (reason `fixed by hand by the leader: ...`), status `done`, the chair is freed
+  and `seen_at` is cleared so it shows once in the unread list (background jobs, as usual). A
+  second ack of the same job changes nothing (`already: true`), even after it was dismissed.
 - `job_salvage {id}` (CLI `roomia merge salvage ID`) lands a failed, timed-out or limit-hit job's
   kept checkout through the gate and merge queue; its failure result offers `salvage`.
   `job_continue {id, task?}` resumes that job's session as `call_agent` with `continue` set to the
