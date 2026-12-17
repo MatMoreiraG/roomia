@@ -23,7 +23,7 @@ You talk to one leader. It hands work to the plans you already pay for, and you 
 1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot or agy. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`).
 2. The leader starts by reading the room: `room_status`, the board, the minutes and a handoff if the last leader left one.
 3. For a goal with several parts, the leader proposes a plan (`roomia plan propose`). A plan is a list of tasks with separate file paths, so the tasks can run at the same time without touching each other.
-4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, a reason and the plan it belongs to (`"plan": {"id": "PLAN_ID", "task": 1}`). A call outside a plan says why: `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. `plan_dispatch` starts every ready task of a plan with its saved prompt.
+4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, and a reason. A call that belongs to a plan can link it (`"plan": {"id": "PLAN_ID", "task": 1}`); the link is optional. `plan_dispatch` starts every ready task of a plan with its saved prompt.
 5. The leader can name the account, or ask roomia to pick one with `roomia call auto` (`roomia route` shows the choice). The `light`, `medium`, and `heavy` routing tiers in `routing.toml` describe task difficulty. Roomia infers light or heavy from the task text. Use `--tier medium` to request medium explicitly. Weights set the order, quota headroom breaks ties, and an agent at or near a known limit is skipped.
 6. The call returns at once. The job runs in the background in a free chair, and the leader keeps working or keeps talking to you. When the job ends, the leader reads the result, runs the checks it trusts and tells you what happened.
 
@@ -271,9 +271,9 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 
 `roomia agents --manual [agent]` prints the bundled cards that tell the leader what each agent is good at. Put what you learn about an agent in `~/.config/roomia/agents/<name>.md` and every room shows it.
 
-Every `roomia call` and MCP `call_agent` specifies plan membership. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
+A `roomia call` or MCP `call_agent` may name the plan it belongs to. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
 
-For standalone work, use `--plan none --reason "standalone: investigate a separate report"` or send `"plan": "none", "reason": "standalone: investigate a separate report"` in MCP. The reason must start with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`; several jobs sharing one goal belong in a plan with linked calls. Room status shows these reasons under `outside_plan_reasons`, keyed by job ID, even while a plan has open tasks.
+Without `plan`, the call is standalone. A `--reason` is optional. A reason that starts with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>` is still recorded and shows in room status under `outside_plan_reasons`, keyed by job ID.
 
 ## What else it does
 
@@ -298,7 +298,7 @@ target/release/roomia --room ./room quota
 
 ```bash
 target/release/roomia --room ./room call auto "write unit tests for parse_header in src/header.rs" \
-  --plan none --reason "standalone: standalone test coverage request"
+  --reason "standalone: standalone test coverage request"
 ```
 
 ```bash
