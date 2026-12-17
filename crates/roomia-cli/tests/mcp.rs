@@ -10837,7 +10837,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     let stderr =
         |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
 
-    // Read-only: --permission-mode normal, and the sandbox refuses the write the CLI attempts.
+    // Read-only: --permission-mode dangerous, and the sandbox refuses the write the CLI attempts.
     let read = call(&["devin", "Review the code", "--read-only"])?;
     assert!(read.status.success(), "{}", stderr(&read));
     assert_eq!(String::from_utf8(read.stdout)?.trim(), "pong");
@@ -10848,11 +10848,14 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     assert!(first.contains("Review the code"), "{first}");
     assert!(
         first.contains(
-            "--respect-workspace-trust\nfalse\n--permission-mode\nnormal\n--process-model\nin-process\n--export\n"
+            "--respect-workspace-trust\nfalse\n--permission-mode\ndangerous\n--process-model\nin-process\n--export\n"
         ),
         "{first}"
     );
-    assert!(!first.contains("smart"), "{first}");
+    assert!(
+        !first.contains("smart") && !first.contains("normal"),
+        "{first}"
+    );
     assert!(
         first.contains(&format!("cwd={}\n", project.display())),
         "{first}"
