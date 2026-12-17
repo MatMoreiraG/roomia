@@ -354,7 +354,13 @@ fn room_state(workspace: &Path, relative: &Path) -> bool {
             }
             let internal = matches!(
                 &*name,
-                b"jobs" | b"mail" | b"costs.log" | b"sessions.json" | b"minutes.md"
+                b"jobs"
+                    | b"mail"
+                    | b"costs.log"
+                    | b"mcp.log"
+                    | b"mcp.log.old"
+                    | b"sessions.json"
+                    | b"minutes.md"
             ) || name.starts_with(b".roomia-") && name.ends_with(b".tmp")
                 || [
                     b".codex".as_slice(),

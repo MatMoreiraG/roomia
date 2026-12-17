@@ -1101,6 +1101,17 @@ fn run_one(
     }
 }
 
+/// The first line of every check command's shell (issue 245): on Linux it raises the shell's
+/// `oom_score_adj` to 500, never lowering it, so cargo, rustc and the tests it starts inherit it and
+/// the kernel's OOM killer takes them before the leader's session, its MCP server or the app.
+/// Raising needs no privilege; the shell's own builtin writes it, inside a sandbox too. On other
+/// Unix systems the file is missing and the line does nothing; Windows gets no line.
+#[cfg(unix)]
+const OOM_FIRST: &str = "{ read roomia_oom < /proc/self/oom_score_adj && [ \"$roomia_oom\" -lt 500 ] \
+     && echo 500 > /proc/self/oom_score_adj; } 2>/dev/null; unset roomia_oom\n";
+#[cfg(not(unix))]
+const OOM_FIRST: &str = "";
+
 struct Execution {
     success: bool,
     status: Option<i32>,
@@ -1122,7 +1133,7 @@ fn execute(
     // Merge streams before executing so the output tail keeps its original order.
     command
         .arg("-c")
-        .arg(format!("exec 2>&1\n{script}"))
+        .arg(format!("{OOM_FIRST}exec 2>&1\n{script}"))
         .current_dir(dir);
     // Merge tests must not see the caller's credentials: base allow list, the toolchain
     // variables a build needs, then the room's explicit `opts.env`.
@@ -1925,6 +1936,31 @@ mod tests {
             &opts(Duration::from_secs(5), false, 40),
         );
         assert!(!failed.commands[0].killed && !failed.killed());
+        Ok(())
+    }
+
+    /// Issue 245: what a gate command starts is the OOM killer's first choice, never lowered.
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "oom_score_adj is Linux only")]
+    fn gate_commands_raise_their_oom_score_adj() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd(
+                "",
+                "cat /proc/self/oom_score_adj; echo \"left:${roomia_oom-unset}\"",
+            )],
+            &opts(Duration::from_secs(5), false, 40),
+        );
+        assert_eq!(outcome.state, TestState::Passed, "{}", outcome.excerpt);
+        let excerpt = &outcome.commands[0].excerpt;
+        let adj: i32 = excerpt.lines().next().unwrap_or("").trim().parse().unwrap();
+        let before: i32 = std::fs::read_to_string("/proc/self/oom_score_adj")?
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(adj, before.max(500), "{excerpt}");
+        assert!(excerpt.contains("left:unset"), "{excerpt}");
         Ok(())
     }
 
