@@ -168,7 +168,7 @@ Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go 
 | Local model (llama.cpp) | backlog chores, summaries, classification overnight | No quota, only your power bill. A 32k context window and slow. |
 | Devin, free plan | well-scoped edits and reading when the others are busy | A daily and a weekly allowance, read from the CLI's own `/usage` screen. On the free plan only the SWE flash model (`swe-2-flash`) and the CLI default work; the other models answer that they need Pro. |
 
-Cursor has a free plan. roomia reads its usage screen, but a free Cursor plan once showed 0% while real calls were refused, so treat those readings with care. TODO: the real free-tier numbers for Cursor.
+The Cursor CLI is now Grok Build. Its Free plan reports one usage percent from `agent usage` and a monthly reset date. That percent is what is used, measured by making one small call and reading it again (2% became 3%). The Free plan accepts only the model `grok-4.7-medium` and refuses `auto`. roomia reads the usage screen at most every 10 minutes. Cursor publishes no token allowance for the Free plan, so no absolute number is given. A usage-limit failure counts as a limit, as for the other agents.
 
 When OpenCode, agy or Devin answers that it hit a usage limit, roomia counts that as a limit and not as a failure, and an automatic call moves to the next agent. Cursor works the same way: a usage-limit failure is recorded as a limit, and its quota reads as limited until the saved reset.
 
