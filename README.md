@@ -79,7 +79,7 @@ Each agent has one setting, its highest role (`role` in `routing.toml`). The def
 
 A call can ask for a role above the agent's highest one. That call waits for your approval in the app, the same dialog and the same 60 seconds as the quota ask level. roomia never quietly picks a lower role or another agent instead.
 
-`[roles] senior = false` in `room.toml` turns the senior role off for every agent in the room. It is on by default on Linux (bubblewrap) and Windows ([roomwrap](https://github.com/MatMoreiraG/roomwrap)), where roomia has a real sandbox, and off elsewhere. On Windows, `roomwrap.exe` must sit next to `roomia.exe` or on PATH. Only you change it. The leader can't.
+`[roles] senior = false` in `room.toml` turns the senior role off for every agent in the room. It is on by default on Linux (bubblewrap), Windows and macOS ([roomwrap](https://github.com/MatMoreiraG/roomwrap)), where roomia has a real sandbox, and off elsewhere. On Windows and macOS, roomwrap must sit next to roomia or on PATH. Only you change it. The leader can't.
 
 The leader itself is not one of these roles. It keeps the permissions of the CLI you run it in, because you watch it live.
 

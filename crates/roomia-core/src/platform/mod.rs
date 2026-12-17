@@ -11,9 +11,9 @@ pub use roomia_platform as os;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-#[cfg(any(windows, test))]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub mod windows;
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub mod roomwrap;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod terminal;
@@ -157,14 +157,14 @@ pub(crate) fn sandbox(
     #[cfg(target_os = "linux")]
     let result = linux::prepare_sandbox(room, workspace, policy, home, writable_dirs)
         .map(|wrap| -> Box<dyn FnOnce(Command) -> Command> { Box::new(wrap) });
-    #[cfg(windows)]
-    let result = windows::prepare_sandbox(room, workspace, policy, home, writable_dirs)
+    #[cfg(any(windows, target_os = "macos"))]
+    let result = roomwrap::prepare_sandbox(room, workspace, policy, home, writable_dirs)
         .map(|wrap| -> Box<dyn FnOnce(Command) -> Command> { Box::new(wrap) });
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let result: Result<Box<dyn FnOnce(Command) -> Command>> = {
         let _ = (room, workspace, policy, home, writable_dirs);
         Err(anyhow::anyhow!(
-            "the OpenCode sandbox requires Linux or Windows"
+            "the OpenCode sandbox requires Linux, Windows or macOS"
         ))
     };
     match result {
@@ -201,11 +201,11 @@ pub(crate) fn test_sandbox(
             },
         )
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         use anyhow::Context;
 
-        let home = std::env::var_os("USERPROFILE")
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .or_else(|| std::env::var_os("HOME"))
             .context("no home directory for the test sandbox")?;
         let (mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
@@ -215,7 +215,7 @@ pub(crate) fn test_sandbox(
                 .agents()
                 .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
         );
-        windows::prepare_test_sandbox(
+        roomwrap::prepare_test_sandbox(
             checkout,
             HomeMounts {
                 home: Path::new(&home),
@@ -224,11 +224,11 @@ pub(crate) fn test_sandbox(
             },
         )
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = (room, checkout);
         Err::<fn(Command) -> Command, _>(anyhow::anyhow!(
-            "the test sandbox requires Linux or Windows"
+            "the test sandbox requires Linux, Windows or macOS"
         ))
     }
 }
