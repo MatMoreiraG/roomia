@@ -455,6 +455,51 @@ pub mod crash {
         read_proc("stat")
     }
 
+    /// Linux CPU counters for the current process and its waited-for children.
+    pub fn process_cpu_times_text() -> Option<String> {
+        read_proc("self/stat")
+    }
+
+    /// Linux memory counters for the current process, including the RSS breakdown.
+    pub fn process_status_text() -> Option<String> {
+        read_proc("self/status")
+    }
+
+    /// Linux CPU accounting ticks per second, if available.
+    pub fn cpu_clock_ticks_per_second() -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: sysconf has no preconditions.
+            let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            u64::try_from(ticks).ok().filter(|&ticks| ticks > 0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// glibc allocator counters in bytes.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub struct MallInfo2 {
+        pub arena: usize,
+        pub hblkhd: usize,
+        pub uordblks: usize,
+        pub fordblks: usize,
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn mallinfo2() -> MallInfo2 {
+        // SAFETY: mallinfo2 takes no arguments and returns its counters by value.
+        let info = unsafe { libc::mallinfo2() };
+        MallInfo2 {
+            arena: info.arena,
+            hblkhd: info.hblkhd,
+            uordblks: info.uordblks,
+            fordblks: info.fordblks,
+        }
+    }
+
     #[cfg(all(unix, target_os = "linux"))]
     fn read_proc(name: &str) -> Option<String> {
         std::fs::read_to_string(Path::new("/proc").join(name)).ok()

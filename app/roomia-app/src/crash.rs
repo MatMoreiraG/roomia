@@ -977,8 +977,7 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
     let cpu = platform_crash::cpu_times_text().and_then(|t| parse_cpu_times(&t));
     let cpu_pct = beat.cpu.zip(cpu).and_then(|(a, b)| cpu_pct(a, b));
     beat.cpu = cpu.or(beat.cpu);
-    let process_cpu = fs::read_to_string("/proc/self/stat")
-        .ok()
+    let process_cpu = platform_crash::process_cpu_times_text()
         .and_then(|text| parse_process_cpu_times(&text))
         .map(|times| (Instant::now(), times));
     let (app_cpu_pct, children_cpu_pct) = beat
@@ -993,8 +992,7 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
         })
         .unwrap_or_default();
     beat.process_cpu = process_cpu.or(beat.process_cpu);
-    let [rss_anon_kb, rss_file_kb, rss_shmem_kb] = fs::read_to_string("/proc/self/status")
-        .ok()
+    let [rss_anon_kb, rss_file_kb, rss_shmem_kb] = platform_crash::process_status_text()
         .map(|text| parse_rss_breakdown(&text))
         .unwrap_or_default();
     let power = (beat.sensors.ac(), beat.sensors.nvidia_status());
@@ -1036,10 +1034,9 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
         "last_event": last_event,
         "events": events,
     });
-    #[cfg(target_env = "gnu")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let json = {
-        // SAFETY: mallinfo2 takes no arguments and returns allocator statistics by value.
-        let info = unsafe { libc::mallinfo2() };
+        let info = platform_crash::mallinfo2();
         let mut json = json;
         json["mallinfo2"] = serde_json::json!({
             "arena": info.arena,
@@ -1133,8 +1130,8 @@ pub fn init() {
                 ),
                 cpu: None,
                 process_cpu: None,
-                // SAFETY: _SC_CLK_TCK is a valid sysconf selector and needs no pointers.
-                clock_ticks_per_second: unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64,
+                clock_ticks_per_second: platform_crash::cpu_clock_ticks_per_second()
+                    .map_or(0.0, |ticks| ticks as f64),
                 power: (None, Vec::new()),
             };
             let mut temp = heartbeat.as_os_str().to_owned();

@@ -3600,9 +3600,8 @@ fn handoff_prompt_refuses_malformed_arguments_and_blank_tasks() -> Result<()> {
 fn job_status_and_quota_answer_while_a_sync_call_is_running() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
-    let fake = dir.path().join("codex");
-    fs::write(
-        &fake,
+    write_fixture_script(
+        &dir.path().join("codex"),
         r#"#!/bin/sh
 : > started
 while test ! -f release; do /bin/sleep 0.01; done
@@ -3610,7 +3609,6 @@ printf '%s\n' '{"type":"thread.started","thread_id":"slow"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
     )?;
-    roomia_core::make_test_program(fake)?;
     let mut child = mcp(&room, dir.path())?;
     let mut input = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -3630,18 +3628,31 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     assert!(room.path().join("started").exists());
     writeln!(input, "{}", tool(2, "job_status", json!({})))?;
     writeln!(input, "{}", tool(3, "quota", json!({"agent":"opencode"})))?;
-    let mut early = [response(&mut stdout)?, response(&mut stdout)?];
-    early.sort_by_key(|reply| reply["id"].as_u64());
-    assert_eq!(early[0]["id"], 2);
-    assert_eq!(data(&early[0])["jobs"][0]["status"], "running");
-    assert_eq!(early[1]["id"], 3);
-    assert_eq!(data(&early[1])["quotas"][0]["plan"], "free");
-    fs::write(room.path().join("release"), "")?;
-    let late = response(&mut stdout)?;
+    let late = (|| -> Result<_> {
+        let mut early = [
+            response(&mut stdout).context("first reply while the call is running")?,
+            response(&mut stdout).context("second reply while the call is running")?,
+        ];
+        early.sort_by_key(|reply| reply["id"].as_u64());
+        assert_eq!(early[0]["id"], 2);
+        assert_eq!(data(&early[0])["jobs"][0]["status"], "running");
+        assert_eq!(early[1]["id"], 3);
+        assert_eq!(data(&early[1])["quotas"][0]["plan"], "free");
+        fs::write(room.path().join("release"), "")?;
+        response(&mut stdout).context("call reply after release")
+    })();
+    drop(input);
+    let output = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let late =
+        late.with_context(|| format!("MCP server exited with {}: {stderr}", output.status))?;
     assert_eq!(late["id"], 1);
     assert_eq!(data(&late)["text"], "done");
-    drop(input);
-    assert!(child.wait()?.success());
+    assert!(
+        output.status.success(),
+        "MCP server exited with {}: {stderr}",
+        output.status
+    );
     Ok(())
 }
 
