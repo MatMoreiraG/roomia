@@ -3,7 +3,7 @@ use std::{
     env,
     io::{BufRead, Write},
     sync::{
-        Mutex,
+        Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -49,7 +49,35 @@ use crate::{
 };
 
 mod elicitation;
+mod server_log;
 use elicitation::Elicitation;
+
+/// Lock a mutex even after a request thread panicked while holding it: the guarded data are
+/// simple maps and flags, and one failed request must not end the server for every later one.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run one request; a panic in it becomes an internal error reply to that request (when it has
+/// an id) instead of ending the server, which Claude Code shows as "failed to connect" until
+/// the user runs /mcp. The panic hook has already logged it to `mcp.log`.
+fn guarded(request_id: Option<Value>, send: &impl Fn(Option<Value>) -> bool, run: impl FnOnce()) {
+    let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) else {
+        return;
+    };
+    let message = panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into());
+    if let Some(id) = request_id.filter(|id| id.is_string() || id.is_number()) {
+        send(Some(rpc_error(
+            &id,
+            -32603,
+            &format!("Internal error: {message}"),
+        )));
+    }
+}
 
 pub(crate) const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Delegate with call_agent. Write prompts and ask for reports in English. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nUse the agent cards when delegating. Log fit and quality with agent_lesson.\nNever ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back.\nRequest only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.\nRun readmail when a channel notice, awaitmail, or roomia mail await says `mail N`. Without a mail channel, run roomia mail await in a background shell while jobs run. Start it again after reading mail or after a timeout if jobs are still running.\nWrite .roomia/deliverables/handoff-leader.md when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read .roomia/deliverables/handoff-leader.md, verify its state, then read your own account's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -88,15 +116,15 @@ impl Connection {
     }
 
     fn wait_cancelled(&self, id: &str) -> bool {
-        self.closed.load(Ordering::Relaxed) || self.waits.lock().unwrap().get(id) == Some(&true)
+        self.closed.load(Ordering::Relaxed) || lock(&self.waits).get(id) == Some(&true)
     }
 
     fn client(&self) -> Option<String> {
-        self.client.lock().unwrap().clone()
+        lock(&self.client).clone()
     }
 
     fn shown(&self, mode: Mode) {
-        *self.shown.lock().unwrap() = Some((mode, Utc::now()));
+        *lock(&self.shown) = Some((mode, Utc::now()));
     }
 
     fn brief(&self, room: &Room) -> Option<String> {
@@ -113,7 +141,7 @@ impl Connection {
             return None;
         }
         let (posture, rules) = briefing::posture(room, self.client().as_deref()).ok()?;
-        let mut shown = self.shown.lock().unwrap();
+        let mut shown = lock(&self.shown);
         let now = Utc::now();
         let line = posture::reminder(&posture, *shown, &rules, now)?;
         *shown = Some((posture.mode, now));
@@ -146,7 +174,7 @@ impl Connection {
     }
 
     fn ensure_trust(&self, room: &Room, write: &impl Fn(Option<Value>)) -> Result<bool> {
-        let mut asked = self.asked_trust.lock().unwrap();
+        let mut asked = lock(&self.asked_trust);
         if trust::is_trusted(room)? {
             return Ok(true);
         }
@@ -183,17 +211,27 @@ pub fn serve(
         ),
         ..Connection::default()
     };
+    // Leader servers only: a called agent's room may be read-only and its servers come and go.
+    let log = (!called_agent).then(|| room.path());
+    if let Some(log) = log {
+        server_log::started(log);
+        server_log::log_panics(log);
+    }
     let writer = Mutex::new(Ok(output));
     // Returns whether the response reached the output; a failed write poisons the writer.
     let send = |response: Option<Value>| -> bool {
         let Some(response) = response else {
             return true;
         };
-        let mut writer = writer.lock().unwrap();
+        let mut writer = lock(&writer);
         match writer.as_mut() {
             Ok(output) => match write_response(output, &response) {
                 Ok(()) => true,
                 Err(error) => {
+                    // The server keeps reading; a client that stopped reading ends with stdin.
+                    if let Some(log) = log {
+                        server_log::line(log, &format!("stdout write failed: {error:#}"));
+                    }
                     *writer = Err(error);
                     false
                 }
@@ -215,18 +253,19 @@ pub fn serve(
                         let wait = (request["params"]["name"] == "job_wait")
                             .then(|| request["id"].to_string());
                         if let Some(id) = &wait {
-                            connection.waits.lock().unwrap().insert(id.clone(), false);
+                            lock(&connection.waits).insert(id.clone(), false);
                         }
                         scope.spawn(move || {
-                            dispatch(room, request, connection, send);
+                            let id = request.get("id").cloned();
+                            guarded(id, send, || dispatch(room, request, connection, send));
                             if let Some(id) = wait {
-                                connection.waits.lock().unwrap().remove(&id);
+                                lock(&connection.waits).remove(&id);
                             }
                         });
                     }
                     Ok(request) if request["method"] == "notifications/cancelled" => {
                         let id = request["params"]["requestId"].to_string();
-                        if let Some(cancelled) = connection.waits.lock().unwrap().get_mut(&id) {
+                        if let Some(cancelled) = lock(&connection.waits).get_mut(&id) {
                             *cancelled = true;
                         }
                     }
@@ -240,7 +279,13 @@ pub fn serve(
                     {
                         let (connection, send) = (&connection, &send);
                         channel = Some(scope.spawn(move || {
-                            job_channel::watch(room, &connection.closed, send);
+                            // A panic in one poll must not end job notices for the session.
+                            while !connection.closed.load(Ordering::Relaxed) {
+                                guarded(None, send, || {
+                                    job_channel::watch(room, &connection.closed, send);
+                                });
+                                thread::park_timeout(Duration::from_secs(5));
+                            }
                         }));
                     }
                     Ok(reply)
@@ -249,7 +294,10 @@ pub fn serve(
                     {
                         connection.elicitation.response(reply);
                     }
-                    Ok(request) => dispatch(room, request, &connection, &send),
+                    Ok(request) => {
+                        let id = request.get("id").cloned();
+                        guarded(id, &send, || dispatch(room, request, &connection, &send));
+                    }
                     Err(_) => write(Some(rpc_error(&Value::Null, -32700, "Parse error"))),
                 }
                 line.clear();
@@ -263,8 +311,14 @@ pub fn serve(
         connection.elicitation.close();
         read
     });
+    if let Some(log) = log {
+        server_log::ended(log, &read);
+    }
     read?;
-    writer.into_inner().unwrap().map(|_| ())
+    writer
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map(|_| ())
 }
 
 fn write_response(output: &mut impl Write, response: &Value) -> Result<()> {
@@ -310,7 +364,7 @@ fn dispatch(
     let mut inbox_through = None;
     let tool_reply = (method == "tools/call")
         .then(|| call_tool(room, params, connection, write, &rpc_id, &mut active_wait));
-    let _replies = connection.replies.lock().unwrap();
+    let _replies = lock(&connection.replies);
     let is_wait = method == "tools/call" && params["name"] == "job_wait";
     if is_wait && connection.wait_cancelled(&rpc_id) {
         return;
@@ -322,8 +376,7 @@ fn dispatch(
                 .filter(|version| VERSIONS.contains(version))
                 .unwrap_or(VERSIONS[0]);
             connection.elicitation.initialize(version, params);
-            *connection.client.lock().unwrap() =
-                params["clientInfo"]["name"].as_str().map(str::to_owned);
+            *lock(&connection.client) = params["clientInfo"]["name"].as_str().map(str::to_owned);
             connection.initialized.store(true, Ordering::Relaxed);
             let mut capabilities = json!({"tools": {}, "prompts": {}});
             if connection.claude_channel() {
@@ -1134,7 +1187,7 @@ fn call_tool(
         "job_status" => Jobs::new(room).poll_status(
             args.get("id").map(|_| cx.job()).transpose()?.as_deref(),
             RoomPolicy::load(room.path())?.progress_chars,
-            &mut connection.polls.lock().unwrap(),
+            &mut lock(&connection.polls),
         ),
         "job_result" => {
             let full = cx.flag("full")?;
@@ -2179,6 +2232,32 @@ mod tests {
                 assert_eq!(unread(&room), 1);
             },
         );
+    }
+
+    #[test]
+    fn a_panicking_request_gets_an_error_reply_and_the_server_goes_on() {
+        let replies = std::cell::RefCell::new(Vec::new());
+        let send = |reply: Option<Value>| {
+            replies.borrow_mut().extend(reply);
+            true
+        };
+        let held = Mutex::new(0);
+        guarded(Some(json!(7)), &send, || {
+            let _guard = held.lock().unwrap();
+            panic!("boom");
+        });
+        // A notification has no id to answer.
+        guarded(None, &send, || panic!("quiet"));
+        guarded(Some(json!(8)), &send, || {});
+        let replies = replies.into_inner();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[0]["error"]["code"], -32603);
+        assert_eq!(replies[0]["error"]["message"], "Internal error: boom");
+        // The lock the panic poisoned still serves later requests.
+        assert!(held.is_poisoned());
+        *lock(&held) += 1;
+        assert_eq!(*lock(&held), 1);
     }
 
     #[test]
