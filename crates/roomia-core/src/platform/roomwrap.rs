@@ -251,10 +251,12 @@ fn program_dirs(mounts: &Mounts, program: &OsStr) -> Vec<PathBuf> {
 
 fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
     let mut wrapper = Command::new(roomwrap);
-    wrapper.args(&mounts.args);
+    // The program's folders first: as in bwrap, a later rule covers the ones before it on the
+    // same path or below, so the role's own rules, hides included, win over these.
     for dir in program_dirs(mounts, cmd.get_program()) {
         wrapper.arg("--ro-bind-try").arg(&dir).arg(&dir);
     }
+    wrapper.args(&mounts.args);
     for (key, value) in &mounts.env {
         wrapper.env(key, value);
     }
@@ -402,8 +404,8 @@ pub(crate) fn test_sandbox_args(checkout: &Path, home: HomeMounts<'_>) -> Result
 }
 
 /// The same rules as the Linux role sandbox (`linux::sandbox_command`), as roomwrap options.
-/// roomwrap applies the deepest rule on a path whatever their order, so a read-only path inside a
-/// writable one stays read-only.
+/// roomwrap applies them in order, as bwrap does: a later rule covers the earlier ones on the
+/// same path or below it, so a read-only path or hide after a writable folder holding it wins.
 pub(crate) fn sandbox_args(
     room: &Path,
     workspace: &Path,
@@ -581,13 +583,11 @@ pub(crate) fn sandbox_args(
     Ok(mounts)
 }
 
-/// The rule roomwrap applies at `path`: the deepest bind or hide that covers it, by the options
-/// in `args`. For tests.
+/// The rule roomwrap applies at `path`, by the options in `args`: the last bind or hide that
+/// covers it, as in bwrap. For tests.
 #[cfg(test)]
 fn rule_at(args: &[OsString], path: &Path) -> Option<&'static str> {
-    use std::collections::BTreeMap;
-
-    let mut rules: BTreeMap<usize, &'static str> = BTreeMap::new();
+    let mut rule: Option<&'static str> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let (flag, target): (&'static str, &OsStr) = match arg.to_str() {
@@ -600,12 +600,11 @@ fn rule_at(args: &[OsString], path: &Path) -> Option<&'static str> {
             }
             _ => continue,
         };
-        let target = Path::new(target);
-        if path.starts_with(target) {
-            rules.insert(target.components().count(), flag);
+        if path.starts_with(Path::new(target)) {
+            rule = Some(flag);
         }
     }
-    rules.into_iter().next_back().map(|(_, flag)| flag)
+    rule
 }
 
 #[cfg(test)]
@@ -728,7 +727,16 @@ mod tests {
         let wrapped = wrap(Path::new(os::BINARY), &mounts, cmd);
         assert_eq!(wrapped.get_program(), os::BINARY);
         let args: Vec<_> = wrapped.get_args().collect();
-        assert_eq!(args[..2], ["--profile", PROFILE]);
+        // The program's folders come before the role's rules, so those win.
+        let profile = args.iter().position(|a| *a == "--profile").unwrap();
+        assert_eq!(args[profile + 1], PROFILE);
+        assert!(args[..profile].iter().all(|a| *a != "--"));
+        assert!(
+            args[profile..]
+                .iter()
+                .take_while(|a| **a != "--")
+                .all(|a| *a != "--ro-bind-try")
+        );
         assert_eq!(args[args.len() - 3..], ["--", "agent", "--flag"]);
         // roomia's own folder, for git hooks, and never the relative program's.
         let exe_dir =
