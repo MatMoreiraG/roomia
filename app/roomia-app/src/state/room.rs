@@ -788,7 +788,8 @@ impl RoomDetails {
             },
             (None, None) => Leader::None,
         };
-        let mut details = Self::new(
+        let merge = MergeSummary::build(&view.merge_queue, &view.room, &view.jobs);
+        let mut details = Self::new_with_merge(
             view.room.clone(),
             view.project.clone(),
             view.workspace.clone(),
@@ -798,6 +799,7 @@ impl RoomDetails {
             view.chairs.total,
             &view.jobs,
             &view.chair_results,
+            merge,
             now,
         );
         details.account_issues = view
@@ -813,7 +815,6 @@ impl RoomDetails {
         );
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
         details.unread = view.unread.len();
-        details.merge = MergeSummary::build(&view.merge_queue, &view.room, &view.jobs);
         details
     }
 
@@ -830,6 +831,49 @@ impl RoomDetails {
         chair_results: &[JobView],
         now: DateTime<Utc>,
     ) -> Self {
+        Self::new_with_merge(
+            room,
+            name,
+            workspace,
+            trusted,
+            profile,
+            leader,
+            chairs_total,
+            jobs,
+            chair_results,
+            MergeSummary::default(),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_merge(
+        room: PathBuf,
+        name: String,
+        workspace: PathBuf,
+        trusted: bool,
+        profile: Option<String>,
+        leader: Leader,
+        chairs_total: usize,
+        jobs: &[JobView],
+        chair_results: &[JobView],
+        merge: MergeSummary,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let gate_start = |job: &JobView| -> Option<DateTime<Utc>> {
+            if job.status != Status::Merging
+                || !job
+                    .phase
+                    .as_deref()
+                    .is_some_and(|phase| phase.starts_with("testing"))
+            {
+                return None;
+            }
+            merge
+                .head()
+                .filter(|entry| entry.id == job.id)
+                .and_then(|entry| entry.since)
+        };
         // Core's visible list keeps a finished job while it is its chair's latest assignment;
         // `chair_results` adds the latest finish of every chair. Both are only candidates.
         let finished: Vec<JobLine> = jobs
@@ -842,7 +886,11 @@ impl RoomDetails {
             .iter()
             .filter_map(|job| {
                 let state = JobState::of(job.status)?;
-                Some(JobLine::from_view(job, state, &workspace, now))
+                let mut line = JobLine::from_view(job, state, &workspace, now);
+                if let Some(since) = gate_start(job) {
+                    line.elapsed_seconds = (now - since).num_seconds().max(0);
+                }
+                Some(line)
             })
             .collect();
         jobs.sort_by(|a, b| {
@@ -875,7 +923,7 @@ impl RoomDetails {
             lead_choices: Vec::new(),
             existing: Vec::new(),
             last_session: None,
-            merge: MergeSummary::default(),
+            merge,
         }
     }
 }
@@ -1245,6 +1293,43 @@ mod tests {
         // Without phase text the tile keeps the state's word.
         let old = room.jobs.iter().find(|job| job.id == "old").unwrap();
         assert_eq!(old.state_text(), "merging");
+    }
+
+    #[test]
+    fn a_testing_job_counts_from_the_gate_start() {
+        let now = Utc::now();
+        let mut testing = job("gate", Status::Merging, Some(1), 40, now);
+        testing.phase = Some("testing crates/x".into());
+        testing.merge_started = Some(now - TimeDelta::minutes(2));
+        let merge = MergeSummary::build(
+            &Ok(super::super::merge::tests::queue(
+                &[(
+                    "gate",
+                    "/w/p/.roomia",
+                    roomia_core::view::QueuedState::Testing,
+                )],
+                &[],
+            )),
+            Path::new("/w/p/.roomia"),
+            std::slice::from_ref(&testing),
+        );
+        let room = RoomDetails::new_with_merge(
+            "/w/p/.roomia".into(),
+            "p".into(),
+            "/w/p".into(),
+            true,
+            None,
+            Leader::None,
+            2,
+            std::slice::from_ref(&testing),
+            &[],
+            merge,
+            now,
+        );
+        let shown = room.chairs[0].job.as_ref().unwrap();
+        assert_eq!(shown.state_text(), "testing");
+        assert!((shown.elapsed_seconds - 120).abs() <= 1);
+        assert_eq!(clock(shown.elapsed_seconds), "02:00");
     }
 
     /// Issue 102: a dismissed job holds no chair card, whatever its state.
