@@ -2677,7 +2677,7 @@ fn agent_manual_leader_returns_the_leader_card() -> Result<()> {
 }
 
 #[test]
-fn call_agent_is_refused_until_a_stale_agent_card_is_read_again() -> Result<()> {
+fn call_agent_checks_the_card_text_not_the_time() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     // 1 is the smallest window that keeps the check on; 0 turns it off.
@@ -2713,20 +2713,40 @@ fn call_agent_is_refused_until_a_stale_agent_card_is_read_again() -> Result<()> 
     let mut dry_args = args.clone();
     dry_args["dry_run"] = json!(true);
 
-    let refused = send(tool(2, "call_agent", args.clone()))?;
-    assert_eq!(refused["result"]["isError"], true, "{refused}");
-    assert!(content(&refused).contains(refusal), "{refused}");
-    assert_eq!(job_records(&room)?, 0);
+    // A read stays valid after a long time while the card text is the same.
+    let called = send(tool(2, "call_agent", args.clone()))?;
+    assert!(!content(&called).contains(refusal), "{called}");
+    // The call got past the check and became a job.
+    assert_eq!(job_records(&room)?, 1, "{called}");
 
+    // Changing the card text refuses once with the new text; a dry run is not refused.
+    let notes = dir.path().join(".config/roomia/agents/codex.md");
+    fs::create_dir_all(notes.parent().unwrap())?;
+    fs::write(&notes, "A new card line.\n")?;
     let dry = send(tool(3, "call_agent", dry_args))?;
     assert_eq!(data(&dry)["dry_run"], true, "{dry}");
     assert!(!content(&dry).contains(refusal), "{dry}");
 
-    send(tool(4, "agent_manual", json!({"agent": "codex"})))?;
-    let called = send(tool(5, "call_agent", args))?;
+    let refused = send(tool(4, "call_agent", args.clone()))?;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(content(&refused).contains(refusal), "{refused}");
+    assert!(content(&refused).contains("A new card line."), "{refused}");
+    assert_eq!(job_records(&room)?, 1);
+
+    // The changed card was recorded, so the next call passes.
+    let called = send(tool(5, "call_agent", args.clone()))?;
     assert!(!content(&called).contains(refusal), "{called}");
-    // The call got past the check and became a job.
-    assert_eq!(job_records(&room)?, 1, "{called}");
+    assert_eq!(job_records(&room)?, 2, "{called}");
+
+    // With no stored read (a new session after /restart or compact), the first call passes
+    // with the card text in its result and records the read.
+    fs::remove_file(&file)?;
+    let called = send(tool(6, "call_agent", args.clone()))?;
+    assert!(content(&called).contains("A new card line."), "{called}");
+    assert_eq!(job_records(&room)?, 3, "{called}");
+    let called = send(tool(7, "call_agent", args))?;
+    assert!(!content(&called).contains("A new card line."), "{called}");
+    assert_eq!(job_records(&room)?, 4, "{called}");
 
     drop(input);
     drop(output);

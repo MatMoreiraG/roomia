@@ -21,7 +21,8 @@ use roomia_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    Agent, choices::Choices, instances::InstanceLogin, mcp::check_quota, providers, route_task,
+    Agent, choices::Choices, instances::InstanceLogin, manual, mcp::check_quota, providers,
+    route_task,
 };
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits and Anthropic's terms bar bypassing protective measures.";
@@ -238,7 +239,8 @@ pub struct Options {
     /// quota is read from cached files only.
     pub dry_run: bool,
     /// The leader's MCP session, set only on a leader's `call_agent` (never for a called agent):
-    /// the call is refused when the agent's card was not read lately (`[leader] card_read_minutes`).
+    /// the call is refused once when the agent's card text changed since it was last read
+    /// (`[leader] card_read_minutes`).
     pub leader_session: Option<String>,
     /// Shell command patterns a senior call expects to run (`cargo fmt*`), checked (#247).
     pub expected_shell: Vec<String>,
@@ -781,7 +783,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         }
         result => result?,
     };
-    check_card_reads(&cx, &agents, &options)?;
+    let read_cards = check_card_reads(&cx, &agents, &options)?;
     let budgets = Budgets::load(Some(room.path()));
     // A dry run reads only cached quota: a refresh may run a provider CLI.
     let quota_mode = if options.dry_run {
@@ -840,7 +842,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             });
         return Ok(dry.result(&attempts, preflight, contract, background, warnings));
     }
-    start_job(
+    let result = start_job(
         &cx,
         attempts,
         &first_name,
@@ -849,7 +851,19 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         background,
         warnings,
         &displayed_warnings,
-    )
+    );
+    match (result, read_cards) {
+        (Ok(mut result), Some(cards)) => {
+            if let Some(object) = result.as_object_mut() {
+                object.insert("card".into(), cards.into());
+            }
+            Ok(result)
+        }
+        (Err(error), Some(cards)) => Err(error.context(format!(
+            "The card of the agent is:\n\n{cards}"
+        ))),
+        (result, None) => result,
+    }
 }
 
 /// What `call` loads once; every later step only reads it.
@@ -959,14 +973,21 @@ fn choose_agents(cx: &CallContext, name: &str, options: &mut Options) -> Result<
     Ok(agents)
 }
 
-/// Refuse a leader's call to an agent whose card it did not read lately.
-fn check_card_reads(cx: &CallContext, agents: &[Instance], options: &Options) -> Result<()> {
+/// Check the leader read each called agent's current card. Returns the card text of an agent
+/// with no recorded read, for this call's result; refuses once with the new text when a card
+/// changed.
+fn check_card_reads(
+    cx: &CallContext,
+    agents: &[Instance],
+    options: &Options,
+) -> Result<Option<String>> {
     let CallContext {
         room,
         ref policy,
         auto,
         ..
     } = *cx;
+    let mut shown = Vec::new();
     if let Some(session) = options
         .leader_session
         .as_deref()
@@ -974,16 +995,22 @@ fn check_card_reads(cx: &CallContext, agents: &[Instance], options: &Options) ->
     {
         // An auto call is checked against the agent routing ranks first.
         for agent in agents.iter().take(if auto { 1 } else { agents.len() }) {
-            roomia_core::card_reads::check(
+            let card = manual::current_card(room, agent);
+            let hash = roomia_core::card_reads::hash_card(&card);
+            if let Some(text) = roomia_core::card_reads::check(
                 room.path(),
                 session,
                 agent.name(),
+                &hash,
+                &card,
                 policy.leader.card_read_minutes,
                 chrono::Utc::now(),
-            )?;
+            )? {
+                shown.push(text);
+            }
         }
     }
-    Ok(())
+    Ok((!shown.is_empty()).then(|| shown.join("\n\n")))
 }
 
 /// Turn the `from_saved` selector into the ID of the job whose saved work the checkout starts from.

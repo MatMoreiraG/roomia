@@ -502,9 +502,23 @@ fn instructions(room: &Room, connection: &Connection) -> String {
     }
     if !connection.called_agent {
         let cards = manual::startup_cards(room);
-        // The startup cards count as a read of each agent at session start (issue 142).
-        let read = cards.iter().filter_map(|card| card_name(card));
-        let _ = roomia_core::card_reads::record(room.path(), &connection.session, read, Utc::now());
+        // The startup cards count as a read of each agent at session start (issues 142, 256).
+        let reads = cards
+            .iter()
+            .filter_map(|section| {
+                let name = card_name(section)?;
+                let body = card_body(section)?;
+                Some((name.to_owned(), roomia_core::card_reads::hash_card(body)))
+            })
+            .collect::<Vec<_>>();
+        let _ = roomia_core::card_reads::record(
+            room.path(),
+            &connection.session,
+            reads
+                .iter()
+                .map(|(name, hash)| (name.as_str(), hash.as_str())),
+            Utc::now(),
+        );
         for card in cards {
             text.push_str(&card);
         }
@@ -524,6 +538,16 @@ fn card_name(card: &str) -> Option<&str> {
     }
     let rest = card.split_once("<roomia-agent-card name=\"")?.1;
     Some(rest.split_once('"')?.0)
+}
+
+/// The card text inside a startup card section, without its wrapper tags.
+fn card_body(section: &str) -> Option<&str> {
+    if let Some((_, rest)) = section.split_once("<roomia-leader-card>\n") {
+        return rest.strip_suffix("</roomia-leader-card>");
+    }
+    let (_, rest) = section.split_once("<roomia-agent-card name=\"")?;
+    let (_, body) = rest.split_once(">\n")?;
+    body.strip_suffix("\n</roomia-agent-card>")
 }
 
 pub(crate) fn startup_sections(room: &Room) -> Vec<String> {
@@ -1306,10 +1330,12 @@ fn call_tool(
             if let Some(agent) = agent
                 && !connection.called_agent
             {
+                let text = card["card"].as_str().unwrap_or_default();
+                let hash = roomia_core::card_reads::hash_card(text);
                 let _ = roomia_core::card_reads::record(
                     room.path(),
                     &connection.session,
-                    [agent],
+                    [(agent, hash.as_str())],
                     Utc::now(),
                 );
             }
