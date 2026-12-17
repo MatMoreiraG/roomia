@@ -3101,7 +3101,8 @@ mod tests {
         assert!(matches!(entry.candidate, Some(Candidate::FastForward(_))));
         kill(child, Signal::SIGKILL)?;
         assert!(matches!(waitpid(child, None)?, WaitStatus::Signaled(..)));
-        let _ = killpg(Pid::from_raw(shell.unwrap()), Signal::SIGKILL);
+        let group = roomia_platform::process::checked_group(i64::from(shell.unwrap()))?;
+        let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
         assert_eq!(
             fx.head()?,
             fx.base,

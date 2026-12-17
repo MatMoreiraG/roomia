@@ -115,8 +115,8 @@ impl Platform for Linux {
 }
 
 fn signal_group(pid: u32, signal: Signal) -> Result<()> {
-    anyhow::ensure!(pid > 0, "process group must be positive");
-    killpg(Pid::from_raw(i32::try_from(pid)?), signal)?;
+    let group = roomia_platform::process::checked_group(i64::from(pid))?;
+    killpg(Pid::from_raw(group), signal)?;
     Ok(())
 }
 

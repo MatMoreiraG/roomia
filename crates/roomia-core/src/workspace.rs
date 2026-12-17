@@ -3445,14 +3445,15 @@ fn git_failure_message(
 /// Explains a signal that ended a git subprocess.
 fn git_signal_explanation(signal: i32) -> String {
     match signal {
-        9 => "git was killed by signal 9. This is usually the operating system or a memory limit \
-              ending it (out of memory), or something stopping the process from outside. roomia \
-              did not send it. Check the kernel log (for example `journalctl -k | grep -i -E \
-              \"killed process|oom\"`) and retry with `roomia merge retry`."
+        9 => "git was killed by a signal (signal 9, SIGKILL). This is usually the operating \
+              system, the sandbox or a memory limit ending it (out of memory), or something \
+              stopping the process from outside. roomia did not send it. Check the kernel log \
+              (for example `journalctl -k | grep -i -E \"killed process|oom\"`) and retry with \
+              `roomia merge retry`."
             .into(),
-        15 => "git was stopped by signal 15 (SIGTERM), sent from outside git.".into(),
-        2 => "git was interrupted by signal 2 (SIGINT).".into(),
-        other => format!("git was ended by signal {other}, sent from outside git."),
+        15 => "git was killed by a signal (signal 15, SIGTERM), sent from outside git.".into(),
+        2 => "git was killed by a signal (signal 2, SIGINT, an interrupt).".into(),
+        other => format!("git was killed by a signal (signal {other}), sent from outside git."),
     }
 }
 

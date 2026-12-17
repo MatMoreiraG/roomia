@@ -135,16 +135,34 @@ impl Stop {
     }
 }
 
-fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
-    let pid = i32::try_from(pid)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group"))?;
-    // killpg(0) would signal the caller's own group.
-    if pid <= 0 {
-        return Err(io::Error::new(
+/// The one guard every group signal goes through. Refuses pid <= 1 and the caller's own or
+/// parent's process group, and says why, so a stale or zero pid can never reach the leader.
+pub(crate) fn checked_group(pid: i64) -> io::Result<libc::pid_t> {
+    let refuse = |why: &str| {
+        Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "process group must be positive",
-        ));
+            format!("refusing to signal process group {pid}: {why}"),
+        ))
+    };
+    if pid <= 1 {
+        return refuse("a process group id must be greater than 1");
     }
+    let Ok(group) = libc::pid_t::try_from(pid) else {
+        return refuse("it does not fit a process id");
+    };
+    // SAFETY: plain system calls without pointers.
+    let (own, parent) = unsafe { (libc::getpgrp(), libc::getpgid(libc::getppid())) };
+    if group == own {
+        return refuse("it is roomia's own process group");
+    }
+    if group == parent {
+        return refuse("it is the parent process's group (the leader's terminal)");
+    }
+    Ok(group)
+}
+
+fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
+    let pid = checked_group(i64::from(pid))?;
     // SAFETY: plain system call.
     if unsafe { libc::killpg(pid, signal) } == 0 {
         Ok(())
@@ -801,6 +819,24 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         drop(guard);
         assert_eq!(disposition(libc::SIGPIPE), before);
+    }
+
+    #[test]
+    fn checked_group_refuses_unsafe_groups() {
+        // SAFETY: plain system calls.
+        let own = unsafe { libc::getpgrp() };
+        let parent = unsafe { libc::getpgid(libc::getppid()) };
+        for pid in [-5, 0, 1, i64::from(own), i64::from(parent), i64::MAX] {
+            let error = checked_group(pid).unwrap_err();
+            assert!(error.to_string().contains("refusing"), "{pid}: {error}");
+        }
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let mut child = process::spawn_group(&mut cmd).unwrap();
+        let id = child.child().id();
+        assert_eq!(checked_group(i64::from(id)).unwrap(), id as libc::pid_t);
+        child.child().kill().unwrap();
+        child.child().wait().unwrap();
     }
 
     #[test]

@@ -371,6 +371,13 @@ pub mod process {
         imp::thaw(pid)
     }
 
+    /// The guard for signalling a process group: refuses pid <= 1 and the caller's own or
+    /// parent's group, with an error that says why.
+    #[cfg(unix)]
+    pub fn checked_group(pid: i64) -> io::Result<i32> {
+        imp::checked_group(pid)
+    }
+
     /// The signal that ended the process, if one did.
     pub fn exit_signal(status: &ExitStatus) -> Option<i32> {
         imp::exit_signal(status)

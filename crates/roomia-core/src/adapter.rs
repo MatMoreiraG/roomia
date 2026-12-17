@@ -3190,7 +3190,9 @@ fn stop_after_result(
             sys::signal::{Signal, killpg},
             unistd::Pid,
         };
-        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
     }
     terminate(child);
     let status = child.wait()?;
@@ -3220,7 +3222,9 @@ fn terminate(child: &mut Child) -> bool {
             sys::signal::{Signal, killpg},
             unistd::Pid,
         };
-        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
