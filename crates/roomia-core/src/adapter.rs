@@ -2514,6 +2514,9 @@ pub(crate) fn role_command_with(
     if agent == "agy" {
         crate::adapters::agy::check_tool_role(role.role, sandbox, mode)?;
     }
+    if agent == "devin" {
+        crate::adapters::devin::check_sandbox(sandbox, mode)?;
+    }
     check_permissions(
         agent,
         &cmd,

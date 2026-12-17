@@ -2,8 +2,9 @@
 //!
 //! A call runs `devin -p PROMPT --respect-workspace-trust false --permission-mode MODE
 //! --process-model in-process --export FILE` in the call's workdir and reads the reply from
-//! stdout. Under the enforced sandbox every call uses `dangerous` (the read-only mounts stop a
-//! read-only call writing); unsandboxed, a read-only call uses `normal` and a writing call `smart`. Repeated confirmation refusals on stderr fail the call fast.
+//! stdout. Every call uses `dangerous`, so `check_sandbox` refuses to run outside the enforced
+//! sandbox (the read-only mounts stop a read-only call writing). Repeated confirmation refusals
+//! on stderr fail the call fast.
 //! `--process-model in-process` keeps the agent loop
 //! inside roomia's role sandbox instead of the shared background daemon. The reply's session id
 //! and token totals come from the `--export` file the CLI writes next to its own state. Devin
@@ -29,8 +30,9 @@ use crate::{
         spawn_checked_stderr, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, catalog_entry, model_id},
+    platform::{SandboxHome, SandboxMode},
     quota::{Quota, Reading, Window, cache_dir},
-    roles::{EditScope, Resolved},
+    roles::Resolved,
     room::Room,
 };
 
@@ -57,22 +59,12 @@ impl Adapter for Devin {
                 // The export must land where the sandbox mounts writable: the CLI's own data
                 // dir, which `state_dirs` below provides.
                 let export = export_path(&config.home);
-                // Required means a sandbox that cannot be prepared fails the call below, so
-                // `dangerous` never runs outside the sandbox.
-                let sandboxed = adapter::sandbox_required(self.name(), config, room, role)?;
-                let cmd = headless_cmd(
-                    config,
-                    room,
-                    session.resume.as_deref(),
-                    prompt,
-                    role,
-                    &export,
-                    sandboxed,
-                );
+                // `check_sandbox` (run by `role_command` below) fails the call unless the
+                // sandbox is enforced, so `dangerous` never runs outside it.
+                let cmd = headless_cmd(config, room, session.resume.as_deref(), prompt, &export);
                 let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
                     state_dirs(&config.home)
                 })?;
-                let mode = permission_mode(role.capabilities.scope(), sandboxed);
                 let mut watch = RefusalWatch::default();
                 let output = spawn_checked_stderr(
                     cmd,
@@ -87,7 +79,10 @@ impl Adapter for Devin {
                 );
                 let export = read_export(&export);
                 record_export(export.as_ref(), session);
-                finish_call(&watch.explain_stall(output, mode)?, export.as_ref())
+                finish_call(
+                    &watch.explain_stall(output, PERMISSION_MODE)?,
+                    export.as_ref(),
+                )
             },
         )
     }
@@ -147,19 +142,19 @@ fn export_path(home: &Path) -> PathBuf {
     ))
 }
 
-/// `normal` auto-approves read-only tools only: a write is rejected in print mode (verified).
-/// `smart` also auto-approves workspace edits and the safe commands a writing role needs, but still
-/// asks about uncertain shell commands, which headless mode cannot answer. `dangerous` never
-/// asks, so it is used only when the enforced sandbox (`SandboxMode::Required`, which fails the
-/// call instead of running unsandboxed) contains the run.
-fn permission_mode(scope: EditScope, sandboxed: bool) -> &'static str {
-    match scope {
-        // Inside the enforced sandbox the CLI's own mode must not restrict anything: the
-        // read-only mounts keep a read-only call from writing.
-        _ if sandboxed => "dangerous",
-        EditScope::ReadOnly => "normal",
-        _ => "smart",
-    }
+/// `dangerous` never asks, so it runs only inside the enforced sandbox ([`check_sandbox`]).
+const PERMISSION_MODE: &str = "dangerous";
+
+/// Devin cannot turn its shell off and runs with every tool approved, so the sandbox is the only
+/// limit: it runs only with the sandbox enforced and the sandbox home hiding secrets.
+pub(crate) fn check_sandbox(sandbox: SandboxMode, home: SandboxHome) -> Result<()> {
+    ensure!(
+        sandbox == SandboxMode::Required
+            && matches!(home, SandboxHome::HideSecrets | SandboxHome::Private),
+        "devin runs with every tool approved, so it needs the sandbox on and the sandbox home set \
+         to hide-secrets or private"
+    );
+    Ok(())
 }
 
 const REFUSAL: &str = "rejected a tool call that requires confirmation";
@@ -224,9 +219,7 @@ fn headless_cmd(
     room: &Room,
     session: Option<&str>,
     prompt: &str,
-    role: &Resolved,
     export: &Path,
-    sandboxed: bool,
 ) -> Command {
     let mut cmd = command(CLI, &room.workspace());
     // `-p` takes the prompt as its value, so it goes first: a prompt that starts with '-' would
@@ -238,13 +231,11 @@ fn headless_cmd(
     } else {
         cmd.arg(prompt);
     }
-    let mode = permission_mode(role.capabilities.scope(), sandboxed);
-    if sandboxed {
-        cmd.args(["--respect-workspace-trust", "false"]);
-    }
     cmd.args([
+        "--respect-workspace-trust",
+        "false",
         "--permission-mode",
-        mode,
+        PERMISSION_MODE,
         // In-process keeps the agent loop inside roomia's sandbox; the shared daemon would run
         // the tools outside it.
         "--process-model",
@@ -525,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn writing_calls_use_smart_mode_and_read_only_calls_use_normal() -> Result<()> {
+    fn calls_pass_dangerous_mode_and_the_trust_flag() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let home = dir.path().join("home");
@@ -534,24 +525,17 @@ mod tests {
             args: vec!["--fixture".into()],
             ..Config::default()
         };
-        let mut role = role(&room, Some("senior"))?;
         let export = export_path(&home);
-        let cmd = headless_cmd(
-            &config,
-            &room,
-            Some("chat-1"),
-            "prompt",
-            &role,
-            &export,
-            false,
-        );
+        let cmd = headless_cmd(&config, &room, Some("chat-1"), "prompt", &export);
         assert_eq!(
             args(&cmd),
             [
                 "-p",
                 "prompt",
+                "--respect-workspace-trust",
+                "false",
                 "--permission-mode",
-                "smart",
+                "dangerous",
                 "--process-model",
                 "in-process",
                 "--export",
@@ -569,37 +553,29 @@ mod tests {
             cmd.get_envs()
                 .any(|(key, value)| key == "DEVIN_SANDBOX" && value.is_none())
         );
-
-        role.capabilities.restrict_to_read_only();
-        let reading = args(&headless_cmd(
+        let dashed = args(&headless_cmd(
             &Config::default(),
             &room,
             None,
             "-look",
-            &role,
             &export,
-            true,
         ));
-        let mode = reading
-            .windows(2)
-            .find(|pair| pair[0] == "--permission-mode")
-            .map(|pair| pair[1].as_str());
-        assert_eq!(mode, Some("dangerous"));
-        assert!(
-            reading
-                .windows(2)
-                .any(|pair| pair == ["--respect-workspace-trust", "false"])
-        );
-        assert_eq!(reading[1], " -look");
+        assert_eq!(dashed[1], " -look");
         Ok(())
     }
 
     #[test]
-    fn dangerous_mode_needs_the_enforced_sandbox_and_a_writing_role() {
-        assert_eq!(permission_mode(EditScope::Workspace, true), "dangerous");
-        assert_eq!(permission_mode(EditScope::Workspace, false), "smart");
-        assert_eq!(permission_mode(EditScope::ReadOnly, true), "dangerous");
-        assert_eq!(permission_mode(EditScope::ReadOnly, false), "normal");
+    fn check_sandbox_needs_the_enforced_sandbox_and_a_private_home() {
+        for home in [SandboxHome::HideSecrets, SandboxHome::Private] {
+            assert!(check_sandbox(SandboxMode::Required, home).is_ok());
+        }
+        for sandbox in [SandboxMode::Off, SandboxMode::BestEffort] {
+            let error = check_sandbox(sandbox, SandboxHome::HideSecrets)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("every tool approved"), "{error}");
+        }
+        assert!(check_sandbox(SandboxMode::Required, SandboxHome::Real).is_err());
     }
 
     #[test]
@@ -617,28 +593,6 @@ mod tests {
         );
         let quiet = RefusalWatch::default().explain_stall(idle(), "normal");
         assert!(quiet.unwrap_err().is::<adapter::CallTimeout>());
-    }
-
-    #[test]
-    fn a_sandboxed_writing_command_passes_dangerous_and_in_process() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let room = Room::init(dir.path())?;
-        let role = role(&room, Some("senior"))?;
-        let export = export_path(&dir.path().join("home"));
-        let cmd = args(&headless_cmd(
-            &Config::default(),
-            &room,
-            None,
-            "p",
-            &role,
-            &export,
-            true,
-        ));
-        let at = cmd.iter().position(|arg| arg == "--permission-mode");
-        assert_eq!(at.map(|at| cmd[at + 1].as_str()), Some("dangerous"));
-        let at = cmd.iter().position(|arg| arg == "--process-model");
-        assert_eq!(at.map(|at| cmd[at + 1].as_str()), Some("in-process"));
-        Ok(())
     }
 
     #[test]
