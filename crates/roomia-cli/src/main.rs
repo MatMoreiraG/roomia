@@ -955,6 +955,10 @@ enum MergeAction {
         /// A short note: why the landing is fine.
         #[arg(long)]
         note: String,
+        /// The job the leader fixed by hand: close it as accepted, with the hand-made diff in
+        /// its note. The landing must be a hand landing.
+        #[arg(long)]
+        job: Option<String>,
     },
     /// Save the work of a job that failed, timed out or hit a limit: seal its kept checkout
     /// and send it through the gate and the merge queue (MCP `job_salvage`).
@@ -1812,12 +1816,12 @@ fn run(
             action: MergeAction::Retry { id },
         } => println!("{}", calls::retry_merge(&Room::open(room_path)?, &id)?),
         Action::Merge {
-            action: MergeAction::Ack { id, note },
+            action: MergeAction::Ack { id, note, job },
         } => {
             human_command()?;
             println!(
                 "{}",
-                calls::acknowledge_outside(&Room::open(room_path)?, &id, &note)?
+                calls::acknowledge_outside(&Room::open(room_path)?, &id, &note, job.as_deref())?
             );
         }
         Action::Merge {
