@@ -125,6 +125,16 @@ fn setup(
             providers.insert(account.quota.agent.clone(), found);
         }
     }
+    // OpenCode exposes one window per provider row: the briefing then names the limited
+    // providers instead of marking the whole account limited.
+    for account in &mut accounts {
+        if let Some(found) = providers.get(&account.quota.agent) {
+            account.quota.windows = found
+                .iter()
+                .map(|provider| provider.window(now))
+                .collect();
+        }
+    }
     let history = home
         .as_deref()
         .zip(leader_key.as_ref())
