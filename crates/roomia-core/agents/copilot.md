@@ -7,3 +7,4 @@ summary: GitHub Copilot CLI for junior coding calls, with quota counted in AI cr
 - Effort: the Free plan only has the `auto` model, which rejects effort. Pass effort only with an explicit model: low, medium, high or xhigh (max maps to xhigh).
 - A failed call shows the CLI's own `Error:` line. A limit error marks copilot limited until the monthly reset (1st, 00:00 UTC).
 - Runs in the bubblewrap sandbox. Shell is denied for roles without shell access.
+- A senior call needs `expected_shell` or `shell_free`, or it runs as junior. Its shell commands are not recorded.

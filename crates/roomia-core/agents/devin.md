@@ -8,3 +8,4 @@ summary: Devin CLI (`devin`) for senior coding calls. Headless only. Quota comes
 - Quota: `/usage` exists only in the interactive screen, so roomia opens one on a pseudo-terminal, reads the Daily and Weekly lines and closes it. That takes seconds: roomia reads it at most every 5 minutes; `--refresh --force` always. If the screen is not recognised the quota stays unknown. A "quota exhausted" or "usage limit" failure counts as a quota refusal, so auto routing skips the agent.
 - Login: the user's own Devin account (`devin auth login`). Routing, init and profile checks use it only while `devin auth status` exits 0. roomia never reads the credentials.
 - Not available: `roomia lead devin`, `roomia open devin`, effort mapping.
+- Pass `expected_shell` or `shell_free` on every call. Devin cannot run as junior, so a call without either stays senior and the reply says no list was given. Its shell commands are not seen, so nothing is recorded.

@@ -108,6 +108,9 @@ pub struct Turn {
     pub(crate) cost_note: Option<String>,
     /// How the check gate ended for a job checkout (issue 88).
     pub(crate) check: Option<crate::check::GateOutcome>,
+    /// The shell commands the agent ran, where the adapter's output shows them (#247). `None`
+    /// when the adapter cannot see them: nothing is recorded then.
+    pub(crate) shell_commands: Option<Vec<String>>,
 }
 
 /// The warning stays displayable for the worker while the turn carries a structured outcome.
@@ -167,6 +170,7 @@ impl Turn {
             worktree_merge_blocked: blocked || result["worktree_merge_blocked"] == true,
             cost_note: None,
             check: None,
+            shell_commands: None,
         }
     }
 
@@ -1657,6 +1661,7 @@ fn run_call(
             "the agent did not resume the original job session"
         );
         jobs.save_reply(&job, &turn.text)?;
+        record_shell(&jobs, &job, turn);
         if let Ok(report) = &report {
             turn.warning = report.warning.clone().map(|warning| TurnReport {
                 warning: Some(warning),
@@ -2126,6 +2131,7 @@ fn check_gate(
             next.add_verification_denials(previous.verification_denials.drain(..));
             let mut usage = previous.usage;
             usage.add(next.usage);
+            // `fix_round` already recorded this round's shell commands on the job.
             let merged = Turn {
                 usage,
                 seconds: previous.seconds + next.seconds,
@@ -2260,11 +2266,20 @@ fn fix_round(
     }
     let turn = result.context("the check fix round failed")?;
     call.jobs.save_reply(call.job, &turn.text)?;
+    record_shell(call.jobs, call.job, &turn);
     if let Some(error) = session.bookkeeping_error {
         return Err(error);
     }
     jobs::take_log_error()?;
     Ok(turn)
+}
+
+/// Keeps the turn's shell commands outside the job's `expected_shell` on the job (#247). Record
+/// only: a failure to write is dropped and never stops the job.
+pub(crate) fn record_shell(jobs: &Jobs, job: &str, turn: &Turn) {
+    if let Some(commands) = &turn.shell_commands {
+        let _ = jobs.record_shell_commands(job, commands);
+    }
 }
 
 pub(crate) fn json_lines(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
@@ -2318,6 +2333,7 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         worktree_merge_blocked: false,
         cost_note: None,
         check: None,
+        shell_commands: None,
     })
 }
 

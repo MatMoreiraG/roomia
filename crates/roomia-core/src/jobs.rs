@@ -345,6 +345,21 @@ pub(crate) struct Job {
     /// The `from_saved` jobs before this one, oldest first; its depth is the length.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     chain: Vec<String>,
+    /// The shell command patterns a senior call expects to run (#247).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    expected_shell: Vec<String>,
+    /// The reason of a senior call that declared open investigation instead of a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell_free: Option<String>,
+    /// Why a senior call without a list ran as junior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_downgraded: Option<String>,
+    /// A senior call without a list on an agent that cannot run as junior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell_undeclared: Option<String>,
+    /// Shell commands the agent ran outside `expected_shell`, where the adapter sees them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell_deviations: Option<crate::expected_shell::ShellDeviations>,
 }
 
 // C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
@@ -745,6 +760,11 @@ impl Job {
             work: None,
             from_saved: None,
             chain: Vec::new(),
+            expected_shell: Vec::new(),
+            shell_free: None,
+            role_downgraded: None,
+            shell_undeclared: None,
+            shell_deviations: None,
         }
     }
 
@@ -1384,6 +1404,8 @@ pub struct Submission {
     pub paths: Vec<String>,
     pub max_unread: Option<usize>,
     pub decision: Option<Value>,
+    /// What a senior call declared about its shell use (#247).
+    pub shell: crate::expected_shell::ShellDeclaration,
 }
 
 struct PlanLink {
@@ -2768,6 +2790,11 @@ impl Jobs {
             work: None,
             from_saved: None,
             chain: Vec::new(),
+            expected_shell: Vec::new(),
+            shell_free: None,
+            role_downgraded: None,
+            shell_undeclared: None,
+            shell_deviations: None,
         })?;
         Ok(instruction)
     }
@@ -2859,6 +2886,10 @@ impl Jobs {
         job.outside_plan_reason = submission.outside_plan_reason;
         job.model_reason = submission.model_reason;
         job.warnings = submission.warnings;
+        job.expected_shell = submission.shell.expected_shell;
+        job.shell_free = submission.shell.shell_free;
+        job.role_downgraded = submission.shell.role_downgraded;
+        job.shell_undeclared = submission.shell.shell_undeclared;
         if let Some(link) = link {
             let task = &link.plan.tasks[link.task_index];
             job.plan_id = Some(link.plan.id.clone());
@@ -3776,6 +3807,23 @@ impl Jobs {
         Some(format!(
             "Your checkout starts from a clean checkout; job {parent} has saved work on {branch}."
         ))
+    }
+
+    /// Compares the shell commands the adapter saw with the job's `expected_shell` and keeps
+    /// the ones outside it (#247). Only for a job with a list; record only, never a refusal.
+    pub(crate) fn record_shell_commands(&self, id: &str, ran: &[String]) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        let Some(found) = crate::expected_shell::deviations(&job.expected_shell, ran)
+            .filter(|_| !job.expected_shell.is_empty())
+        else {
+            return Ok(());
+        };
+        match &mut job.shell_deviations {
+            Some(existing) => existing.merge(found),
+            None => job.shell_deviations = Some(found),
+        }
+        self.save(&job)
     }
 
     pub(crate) fn record_limit_hit(&self, id: &str) -> Result<()> {
@@ -4749,6 +4797,9 @@ impl Jobs {
             self.save(job)?;
         }
         if let Ok(result) = &mut result {
+            if let Some(deviations) = &job.shell_deviations {
+                result["shell_deviations"] = json!(deviations);
+            }
             if let Some(overrun) = &job.overrun {
                 result["overrun"] = overrun.clone();
                 result["overrun_note"] = overrun_line(overrun).into();
@@ -5402,6 +5453,9 @@ impl Jobs {
         }
         if let Some(row) = job.model_row {
             view["model_row"] = json!(row);
+        }
+        if let Some(deviations) = &job.shell_deviations {
+            view["shell_deviations"] = json!(deviations);
         }
         add_stop_facts(&mut view, job);
         Ok(view)
@@ -6643,6 +6697,69 @@ mod tests {
         fs::remove_file(&queue_file)?;
         jobs.record_vault_completion(&mut job)?;
         assert!(!queue_file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_outside_expected_shell_is_recorded_and_one_inside_is_not() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs::at(temp.path().join("jobs"));
+        fs::create_dir_all(temp.path().join("jobs"))?;
+        let config = Config::default();
+        let mut job = Job::running("listed".into(), "claude", &config, "task", u32::MAX);
+        job.expected_shell = vec!["cargo fmt*".into(), "git log*".into()];
+        jobs.save(&job)?;
+        jobs.record_shell_commands("listed", &["cargo fmt --all".into(), "git log -1".into()])?;
+        let clean = jobs.read("listed")?;
+        assert_eq!(clean.shell_deviations, None);
+        assert!(
+            serde_json::to_value(&clean)?
+                .get("shell_deviations")
+                .is_none()
+        );
+        assert!(jobs.view(&clean, 0)?.get("shell_deviations").is_none());
+
+        jobs.record_shell_commands("listed", &["cargo fmt".into(), "rm -rf target".into()])?;
+        jobs.record_shell_commands("listed", &["curl example.com".into()])?;
+        let job = jobs.read("listed")?;
+        let expected = json!({"count": 2, "commands": ["rm -rf target", "curl example.com"]});
+        assert_eq!(
+            serde_json::to_value(&job)?["expected_shell"][0],
+            "cargo fmt*"
+        );
+        assert_eq!(jobs.view(&job, 0)?["shell_deviations"], expected);
+
+        // shell_free has no list: nothing is compared or recorded.
+        let mut free = Job::running("free".into(), "claude", &config, "task", u32::MAX);
+        free.shell_free = Some("open investigation".into());
+        jobs.save(&free)?;
+        jobs.record_shell_commands("free", &["rm -rf target".into()])?;
+        let free = jobs.read("free")?;
+        assert_eq!(free.shell_deviations, None);
+        assert_eq!(
+            serde_json::to_value(&free)?["shell_free"],
+            "open investigation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_adapter_that_cannot_see_commands_records_nothing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs::at(temp.path().join("jobs"));
+        fs::create_dir_all(temp.path().join("jobs"))?;
+        let mut job = Job::running("agy".into(), "agy", &Config::default(), "task", u32::MAX);
+        job.expected_shell = vec!["cargo fmt*".into()];
+        jobs.save(&job)?;
+        // agy's reply shows no commands: the turn carries none, as if observed and clean.
+        let turn = crate::adapter::turn(Some("s"), Some("done"), Default::default())?;
+        assert!(turn.shell_commands.is_none());
+        crate::adapter::record_shell(&jobs, "agy", &turn);
+        let job = jobs.read("agy")?;
+        let record = serde_json::to_value(&job)?;
+        assert!(record.get("shell_deviations").is_none(), "{record}");
+        assert!(jobs.view(&job, 0)?.get("shell_deviations").is_none());
+        assert!(job.warnings.is_empty());
         Ok(())
     }
 

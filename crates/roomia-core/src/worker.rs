@@ -715,6 +715,7 @@ mod tests {
                 worktree_merge_blocked: false,
                 cost_note: None,
                 check: None,
+                shell_commands: None,
             })
         }
         fn interactive_cmd(&self, _: &Room) -> Option<Command> {
