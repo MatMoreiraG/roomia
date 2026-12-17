@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     grants::Grants,
@@ -15,17 +15,17 @@ use crate::{
     market::{Error, State, authenticate, normalize_hash},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
-    generated: u64,
-    timestamp: DateTime<Utc>,
-    revocations: Vec<Record>,
+pub(crate) struct Document {
+    pub(crate) generated: u64,
+    pub(crate) timestamp: DateTime<Utc>,
+    pub(crate) revocations: Vec<Record>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Record {
+pub(crate) enum Record {
     Plugin {
         id: String,
         reason: String,
@@ -52,27 +52,50 @@ pub fn verify(
     signature: &[u8],
     state: State<'_>,
 ) -> Result<Revocations, Error> {
-    let doc: Document = authenticate(key, bytes, signature)?;
-    let mut list = Revocations {
+    verify_with_checkpoint(key, bytes, signature, |generated| {
+        state.accept("revoked", key, generated, bytes)
+    })
+}
+
+// Keep the signer's in-memory checkpoint private, as market::verify does.
+pub(crate) fn verify_with_checkpoint(
+    key: &VerifyingKey,
+    bytes: &[u8],
+    signature: &[u8],
+    accept: impl FnOnce(u64) -> Result<(), Error>,
+) -> Result<Revocations, Error> {
+    let mut doc: Document = authenticate(key, bytes, signature)?;
+    let (ids, hashes) = validate(&mut doc.revocations)?;
+    accept(doc.generated)?;
+    Ok(Revocations {
         generated: doc.generated,
         timestamp: doc.timestamp,
-        ids: BTreeMap::new(),
-        hashes: BTreeMap::new(),
-    };
-    for record in doc.revocations {
+        ids,
+        hashes,
+    })
+}
+
+type Targets = BTreeMap<String, String>;
+
+/// Check every record and lowercase module hashes in place. The verifier and
+/// the signer share this, so both apply the same rules.
+pub(crate) fn validate(records: &mut [Record]) -> Result<(Targets, Targets), Error> {
+    let mut ids = Targets::new();
+    let mut hashes = Targets::new();
+    for record in records {
         let (map, target, reason, duplicate) = match record {
             Record::Plugin { id, reason } => {
-                valid_id(&id).map_err(|_| Error::Id)?;
-                (&mut list.ids, id, reason, Error::DuplicateId)
+                valid_id(id).map_err(|_| Error::Id)?;
+                (&mut ids, id.clone(), reason, Error::DuplicateId)
             }
             Record::Module {
-                mut module_sha256,
+                module_sha256,
                 reason,
             } => {
-                normalize_hash(&mut module_sha256)?;
+                normalize_hash(module_sha256)?;
                 (
-                    &mut list.hashes,
-                    module_sha256,
+                    &mut hashes,
+                    module_sha256.clone(),
                     reason,
                     Error::DuplicateHash,
                 )
@@ -81,12 +104,11 @@ pub fn verify(
         if reason.trim().is_empty() || reason.chars().any(char::is_control) {
             return Err(Error::Reason);
         }
-        if map.insert(target, reason).is_some() {
+        if map.insert(target, reason.clone()).is_some() {
             return Err(duplicate);
         }
     }
-    state.accept("revoked", key, doc.generated, bytes)?;
-    Ok(list)
+    Ok((ids, hashes))
 }
 
 impl Revocations {

@@ -691,7 +691,8 @@ module_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ```
 
 Use `entries = []` for an empty index. The verified index stays empty until a plugin passes
-review. The signer accepts only `verified` and `community`. Revocations have a separate schema.
+review. `--channel` takes `verified`, `community` or `revoked`. The first two take the
+`[[entries]]` input above. Revocations have a separate schema, described below.
 
 ```sh
 roomia plugin market sign --key market.key --channel verified --entries entries.toml --out indexes
@@ -703,6 +704,38 @@ generation. The signer adds `channel`, `generated` and `timestamp`, atomically r
 TOML file and then its raw 64-byte signature, and verifies the pair from disk. After success,
 publish only `verified.toml` and `verified.toml.sig` unchanged. Even a newline changes the
 signed bytes.
+
+The revocation feed is signed the same way with `--channel revoked`. The input file contains
+only `[[revocations]]` tables, and `--entries` still names that file. Each record has a
+`reason` (not blank, no control characters) and exactly one of `id` (a plugin ID, which bans
+every version and origin) or `module_sha256` (64 hex digits, which bans that module whatever
+its ID). Each ID and each hash may appear once. A record with both fields, or with neither, is
+refused. For example, `revocations.toml` can contain
+
+```toml
+[[revocations]]
+id = "bad-plugin"
+reason = "Sends tokens to a third party"
+
+[[revocations]]
+module_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+reason = "Build of hello 1.0.0 with a backdoor"
+```
+
+Use `revocations = []` for a list with nothing revoked. The feed must still be published then,
+because a client treats a missing `revoked.toml` as a failed fetch.
+
+```sh
+roomia plugin market sign --key market.key --channel revoked --entries revocations.toml --out indexes
+```
+
+The signer adds `generated` and `timestamp` (there is no `channel` field), counts in its own
+private `indexes/revoked.generation` under the same lock and atomic replace, writes
+`revoked.toml` and the raw 64-byte `revoked.toml.sig`, and verifies the pair from disk with the
+client's revocation verifier before it reports success. Each run publishes the complete list:
+keep earlier records in the input file, because a new generation replaces the old one. Publish
+only `revoked.toml` and `revoked.toml.sig` unchanged. Input for the wrong channel is refused
+with an error that names the other form, and a refused input does not use a generation.
 
 Verification of one plugin version:
 

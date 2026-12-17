@@ -4,7 +4,10 @@ use std::{
     process::{Command, Output},
 };
 
-use roomia_plugin::market::{self, Channel, Error, State};
+use roomia_plugin::{
+    market::{self, Channel, Error, State},
+    revocation,
+};
 use tempfile::tempdir;
 
 const ENTRY: &str = r#"[[entries]]
@@ -164,9 +167,12 @@ fn rejected_inputs_never_consume_a_generation() {
     keygen(root);
     let input = root.join("in.toml");
     fs::write(&input, ENTRY).unwrap();
-    for channel in ["revoked", "revoked-not-supported", "other"] {
+    for channel in ["revoked-not-supported", "other"] {
         assert!(!sign(root, channel).status.success());
     }
+    // Entries are not a revocation list, so the revoked channel refuses them.
+    assert!(!sign(root, "revoked").status.success());
+    assert!(!root.join("out/revoked.generation").exists());
     for invalid in [
         format!("generated = 42\n{ENTRY}"),
         format!("{ENTRY}unknown = true\n"),
@@ -191,4 +197,111 @@ fn rejected_inputs_never_consume_a_generation() {
         assert!(!sign(root, "verified").status.success());
         assert_eq!(fs::read(&signature).unwrap(), original);
     }
+}
+
+const ID_BAN: &str = "[[revocations]]\nid = \"bad-plugin\"\nreason = \"steals tokens\"\n";
+const HASH_BAN: &str = "[[revocations]]\nmodule_sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nreason = \"known bad build\"\n";
+
+#[test]
+fn revoked_channel_signs_an_empty_list_and_both_record_kinds() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let public = keygen(root);
+    let key = public.as_slice().try_into().unwrap();
+    for (input, generation) in [
+        ("revocations = []\n".to_owned(), 1),
+        (ID_BAN.to_owned(), 2),
+        (HASH_BAN.to_owned(), 3),
+        (format!("{ID_BAN}{HASH_BAN}"), 4),
+    ] {
+        fs::write(root.join("in.toml"), input).unwrap();
+        let start = chrono::Utc::now();
+        let output = sign(root, "revoked");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let secret = fs::read(root.join("key")).unwrap();
+        assert!(
+            !output
+                .stdout
+                .windows(32)
+                .chain(output.stderr.windows(32))
+                .any(|bytes| bytes == secret.as_slice())
+        );
+        let out = root.join("out");
+        let counter = fs::read_to_string(out.join("revoked.generation")).unwrap();
+        assert_eq!(counter.trim(), generation.to_string());
+        let mut bytes = fs::read(out.join("revoked.toml")).unwrap();
+        let sig = fs::read(out.join("revoked.toml.sig")).unwrap();
+        assert_eq!(sig.len(), 64);
+        let path = root.join("revoked.state");
+        let state = if generation == 1 {
+            State::Initialize(&path)
+        } else {
+            State::Existing(&path)
+        };
+        let list = revocation::verify(&key, &bytes, &sig, state).unwrap();
+        assert_eq!(list.generated(), generation);
+        assert!((start..=chrono::Utc::now()).contains(&list.timestamp()));
+        bytes.push(b'\n');
+        assert!(matches!(
+            revocation::verify(&key, &bytes, &sig, State::Existing(&path)),
+            Err(Error::Signature)
+        ));
+    }
+    // The other channels keep their own counters.
+    assert!(!root.join("out/verified.generation").exists());
+    assert!(!root.join("out/community.generation").exists());
+}
+
+#[test]
+fn revoked_channel_refuses_ambiguous_records_and_wrong_channel_input() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    keygen(root);
+    let input = root.join("in.toml");
+    let both = format!("{ID_BAN}module_sha256 = \"{}\"\n", "a".repeat(64));
+    fs::write(&input, both).unwrap();
+    let refused = sign(root, "revoked");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("exactly one of id or module_sha256")
+    );
+
+    fs::write(&input, ENTRY).unwrap();
+    let refused = sign(root, "revoked");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("[[entries]]"));
+
+    for channel in ["verified", "community"] {
+        for text in [ID_BAN, "revocations = []\n"] {
+            fs::write(&input, text).unwrap();
+            let refused = sign(root, channel);
+            assert!(!refused.status.success());
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("--channel revoked"));
+        }
+    }
+    for feed in ["revoked", "verified", "community"] {
+        assert!(!root.join(format!("out/{feed}.generation")).exists());
+        assert!(!root.join(format!("out/{feed}.toml.sig")).exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn revoked_signing_refuses_group_or_world_readable_keys() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    keygen(root);
+    fs::write(root.join("in.toml"), "revocations = []\n").unwrap();
+    for mode in [0o640, 0o604, 0o644] {
+        fs::set_permissions(root.join("key"), fs::Permissions::from_mode(mode)).unwrap();
+        let output = sign(root, "revoked");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("readable by group or others"));
+    }
+    assert!(!root.join("out/revoked.toml.sig").exists());
 }

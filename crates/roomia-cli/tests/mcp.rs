@@ -640,7 +640,12 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             .to_owned();
         wait_for_job_status(&room, &id, "done")?;
         let next = call("after an unread finish", &[])?;
-        assert_eq!(next.status.success(), !detached, "{runner}");
+        assert_eq!(
+            next.status.success(),
+            !detached,
+            "{runner}: {}",
+            String::from_utf8_lossy(&next.stderr)
+        );
         if detached {
             let error = String::from_utf8(next.stderr)?;
             assert!(
