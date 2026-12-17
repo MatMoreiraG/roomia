@@ -1,7 +1,7 @@
 //! The graph scene: what is on screen for a frame, built from the graph state and painted.
 
 use std::{
-    cell::RefCell, cmp::Reverse, collections::BTreeMap, path::Path, rc::Rc, sync::Arc,
+    borrow::Cow, cell::RefCell, cmp::Reverse, collections::BTreeMap, path::Path, rc::Rc, sync::Arc,
     time::Duration,
 };
 
@@ -150,6 +150,33 @@ pub(super) struct Scene {
     /// The GPUI paths of the links, lands and cables, made by the first paint and kept for the
     /// next ones while the scene is kept (see [`SceneCache`]).
     paths: RefCell<Option<(Point<Pixels>, Rc<ScenePaths>)>>,
+    /// The scene this one replaced, until its paths are made (see [`Prior`]).
+    prior: Prior,
+}
+
+/// The scene before this one, lent to the first `paths_at` so a land whose rings did not move
+/// (a hover only recolours it) keeps its tessellated fill and outline. Dropped by that call, and
+/// by the next scene's own `inherit_from`, so the chain is never longer than two scenes. Left
+/// out of the `Debug` output: it is not part of what is drawn.
+#[derive(Default)]
+struct Prior(RefCell<Option<Rc<Scene>>>);
+
+impl std::fmt::Debug for Prior {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Prior")
+    }
+}
+
+impl LandDraw {
+    /// Whether the paths made for `self` (rings and outline width) also fit `other`: the colours
+    /// are applied when painting, so only their presence matters.
+    fn same_shape(&self, other: &Self) -> bool {
+        self.region == other.region
+            && self.width == other.width
+            && self.fill.is_some() == other.fill.is_some()
+            && self.stroke.is_some() == other.stroke.is_some()
+            && self.contours == other.contours
+    }
 }
 
 /// The tessellated paths of one scene at one window position, in the order `paint_scene`
@@ -164,8 +191,35 @@ struct ScenePaths {
     land_outlines: Vec<Option<gpui::Path>>,
 }
 
+/// The land paths of `prior` at `origin`, with its lands, if it was painted there.
+fn painted_lands(prior: &Scene, origin: Point<Pixels>) -> Option<(Rc<ScenePaths>, &[LandDraw])> {
+    let kept = prior.paths.borrow();
+    let (at, paths) = kept.as_ref()?;
+    (*at == origin).then(|| (paths.clone(), prior.lands.as_slice()))
+}
+
 impl ScenePaths {
-    fn build(scene: &Scene, origin: Point<Pixels>) -> Self {
+    /// The land path at `index` of `scene`: the one `prior` made when its land has the same
+    /// shape, else made now.
+    fn land(
+        scene: &Scene,
+        index: usize,
+        prior: Option<&(Rc<ScenePaths>, &[LandDraw])>,
+        pick: fn(&ScenePaths) -> &[Option<gpui::Path>],
+        make: impl FnOnce(&LandDraw) -> Option<gpui::Path>,
+    ) -> Option<gpui::Path> {
+        let land = &scene.lands[index];
+        if let Some((paths, lands)) = prior
+            && lands.get(index).is_some_and(|old| old.same_shape(land))
+            && let Some(path) = pick(paths).get(index)
+        {
+            return path.clone();
+        }
+        make(land)
+    }
+
+    fn build(scene: &Scene, origin: Point<Pixels>, prior: Option<&Scene>) -> Self {
+        let prior = prior.and_then(|old| painted_lands(old, origin));
         Self {
             edges: scene
                 .edges
@@ -186,17 +240,21 @@ impl ScenePaths {
                 .iter()
                 .map(|cable| cable_path(cable, origin))
                 .collect(),
-            land_fills: scene
-                .lands
-                .iter()
-                .map(|land| land.fill.and_then(|_| land_path(land, origin)))
+            land_fills: (0..scene.lands.len())
+                .map(|index| {
+                    let pick: fn(&ScenePaths) -> &[Option<gpui::Path>] = |p| &p.land_fills;
+                    Self::land(scene, index, prior.as_ref(), pick, |land| {
+                        land.fill.and_then(|_| land_path(land, origin))
+                    })
+                })
                 .collect(),
-            land_outlines: scene
-                .lands
-                .iter()
-                .map(|land| {
-                    land.stroke
-                        .and_then(|stroke| edge_path(&land_outline(land, stroke), origin))
+            land_outlines: (0..scene.lands.len())
+                .map(|index| {
+                    let pick: fn(&ScenePaths) -> &[Option<gpui::Path>] = |p| &p.land_outlines;
+                    Self::land(scene, index, prior.as_ref(), pick, |land| {
+                        land.stroke
+                            .and_then(|stroke| edge_path(&land_outline(land, stroke), origin))
+                    })
                 })
                 .collect(),
         }
@@ -212,26 +270,61 @@ impl Scene {
         {
             return paths.clone();
         }
-        let paths = Rc::new(ScenePaths::build(self, origin));
+        let prior = self.prior.0.borrow_mut().take();
+        let paths = Rc::new(ScenePaths::build(self, origin, prior.as_deref()));
         *kept = Some((origin, paths.clone()));
         paths
     }
+
+    /// Lends `prior` (the scene this one replaces) to the first `paths_at`.
+    fn inherit_from(&self, prior: &Rc<Scene>) {
+        prior.prior.0.borrow_mut().take();
+        *self.prior.0.borrow_mut() = Some(prior.clone());
+    }
 }
 
-/// The last scene built, kept for the next frame while nothing it is made from changed: the
-/// positions, filters, level, Map level, camera, pointer, selection, theme and budget. The
-/// globe's ticker (and anything else that repaints the app) renders the graph about thirty
-/// times a second with the layout at rest; those frames reuse the scene and its paths.
+/// The scene kept for the next frame, in two layers. The base holds what neither the camera nor
+/// the pointer changes (the nodes' positions, filters, level, Map level, selection, theme and
+/// budget; see [`SceneBase`]) and is made once for as long as those stay. The scene itself is
+/// made on top of it again when the camera or the pointer changes. The globe's ticker (and
+/// anything else that repaints the app) renders the graph about thirty times a second with the
+/// layout at rest; those frames reuse the scene and its paths.
 #[derive(Default)]
 pub(super) struct SceneCache {
-    kept: Option<(SceneKey, Rc<Scene>)>,
+    base: Option<BaseEntry>,
+    kept: Option<(u64, memory::SceneViewStamp, Rc<Scene>)>,
+    /// How many bases were made, read by the tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    base_builds: u64,
 }
 
-struct SceneKey {
-    stamp: memory::SceneStamp,
+struct BaseEntry {
+    key: BaseKey,
+    /// Counts the bases made: a scene is kept only with the base it was made on.
+    generation: u64,
+    shared: Rc<SceneBase>,
+}
+
+struct BaseKey {
+    stamp: memory::SceneBaseStamp,
     selected: Option<usize>,
     theme: Arc<crate::theme::Theme>,
     budget: Budget,
+}
+
+impl BaseKey {
+    fn matches(
+        &self,
+        stamp: &memory::SceneBaseStamp,
+        selected: Option<usize>,
+        theme: &Arc<crate::theme::Theme>,
+        budget: &Budget,
+    ) -> bool {
+        self.selected == selected
+            && Arc::ptr_eq(&self.theme, theme)
+            && self.budget == *budget
+            && self.stamp == *stamp
+    }
 }
 
 impl SceneCache {
@@ -245,26 +338,105 @@ impl SceneCache {
         budget: &Budget,
     ) -> (Rc<Scene>, bool) {
         let stamp = graph.scene_stamp();
-        if let Some((key, scene)) = &self.kept
-            && key.selected == selected
-            && Arc::ptr_eq(&key.theme, theme)
-            && key.budget == *budget
-            && key.stamp == stamp
+        let (generation, shared) = self.base_for(graph, &stamp.base, selected, theme, budget);
+        if let Some((kept_on, view, scene)) = &self.kept
+            && *kept_on == generation
+            && *view == stamp.view
         {
             return (scene.clone(), true);
         }
-        let scene = Rc::new(build_scene(graph, selected, theme, budget));
-        self.kept = Some((
-            SceneKey {
-                stamp,
+        let scene = Rc::new(build_scene_on(&shared, graph, selected, theme, budget));
+        if let Some((_, _, prior)) = &self.kept {
+            scene.inherit_from(prior);
+        }
+        self.kept = Some((generation, stamp.view, scene.clone()));
+        (scene, false)
+    }
+
+    /// The base for the graph as it is: the kept one, else a new one.
+    fn base_for(
+        &mut self,
+        graph: &GraphState,
+        stamp: &memory::SceneBaseStamp,
+        selected: Option<usize>,
+        theme: &Arc<crate::theme::Theme>,
+        budget: &Budget,
+    ) -> (u64, Rc<SceneBase>) {
+        if let Some(entry) = &self.base
+            && entry.key.matches(stamp, selected, theme, budget)
+        {
+            return (entry.generation, entry.shared.clone());
+        }
+        self.base_builds += 1;
+        let shared = Rc::new(SceneBase::new(graph, theme));
+        self.base = Some(BaseEntry {
+            key: BaseKey {
+                stamp: stamp.clone(),
                 selected,
                 theme: theme.clone(),
                 budget: *budget,
             },
-            scene.clone(),
-        ));
-        (scene, false)
+            generation: self.base_builds,
+            shared: shared.clone(),
+        });
+        (self.base_builds, shared)
     }
+}
+
+/// What a scene needs that depends on neither the camera nor the pointer, made once per base:
+/// the folder colours the nodes ask for and the Map level's region colours (each a string-keyed
+/// lookup, asked for again by every node, link and dot of every frame before).
+///
+/// What is left to each frame, because it is in screen pixels or follows the zoom or the hover
+/// (and cannot move here without changing the picture): the projection through the camera and
+/// the lens, the culling and the point-mode clusters, the choice and order of the links (lit
+/// ones first), the link widths, the curve limit, the label thresholds and their placement, the
+/// land rings, and the paths tessellated from them (a land keeps its paths only when its rings
+/// did not move; see [`Prior`]).
+struct SceneBase {
+    /// The colour of each of `memory::FOLDERS`.
+    folders: Vec<Color>,
+    /// The Map level's region colours by region id (empty at the Region level).
+    regions: Vec<Color>,
+}
+
+impl SceneBase {
+    fn new(graph: &GraphState, theme: &crate::theme::Theme) -> Self {
+        let c = &theme.colors;
+        Self {
+            folders: memory::FOLDERS
+                .iter()
+                .map(|folder| c.folder_color(folder))
+                .collect(),
+            regions: map_level_of(graph)
+                .map(|level| region_colors(level, theme))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The region colours of `level`: the base's, or made now should the base be for another
+    /// Map level (it never is, as the base's key holds both levels).
+    fn region_colors(&self, level: &MapLevel, theme: &crate::theme::Theme) -> Cow<'_, [Color]> {
+        if self.regions.len() == level.map.regions.len() {
+            Cow::Borrowed(&self.regions)
+        } else {
+            Cow::Owned(region_colors(level, theme))
+        }
+    }
+}
+
+/// The Map level a Map scene of `graph` is drawn from, if there is one.
+fn map_level_of(graph: &GraphState) -> Option<&MapLevel> {
+    match graph.sub_level() {
+        Some(level) if graph.is_subregion_map() => Some(level),
+        _ => graph.map_level.as_deref(),
+    }
+}
+
+fn region_colors(level: &MapLevel, theme: &crate::theme::Theme) -> Vec<Color> {
+    (level.map.regions.iter())
+        .map(|region| theme.colors.folder_color(&region.name))
+        .collect()
 }
 
 /// Coastline alpha when calm and when hovered, plus the faint hover tint.
@@ -310,7 +482,25 @@ pub(super) fn note_stem(note: &MemoryNote) -> &str {
 /// Its cost follows what is on screen, not the whole graph: big graphs find the visible nodes
 /// through the position grid and their links through each node's own list, and a crowded
 /// view turns into binned points with a bounded number of links and labels.
+#[cfg(test)]
 pub(super) fn build_scene(
+    graph: &GraphState,
+    selected: Option<usize>,
+    theme: &crate::theme::Theme,
+    budget: &Budget,
+) -> Scene {
+    build_scene_on(
+        &SceneBase::new(graph, theme),
+        graph,
+        selected,
+        theme,
+        budget,
+    )
+}
+
+/// [`build_scene`] on a base made for the same graph, selection, theme and budget.
+fn build_scene_on(
+    shared: &SceneBase,
     graph: &GraphState,
     selected: Option<usize>,
     theme: &crate::theme::Theme,
@@ -336,7 +526,8 @@ pub(super) fn build_scene(
             },
             edges: &graph.edges,
         };
-        return build_map_scene(level, &view, graph.hover_region, theme, budget);
+        let colors = shared.region_colors(level, theme);
+        return map_scene(level, &colors, &view, graph.hover_region, theme, budget);
     }
     if graph.level() == Level::Map
         && let Some(level) = &graph.map_level
@@ -353,7 +544,8 @@ pub(super) fn build_scene(
             },
             edges: &graph.edges,
         };
-        return build_map_scene(level, &view, graph.hover_region, theme, budget);
+        let colors = shared.region_colors(level, theme);
+        return map_scene(level, &colors, &view, graph.hover_region, theme, budget);
     }
     let camera = graph.camera;
     let zoom = camera.zoom;
@@ -461,11 +653,9 @@ pub(super) fn build_scene(
     // order: lit first, then by importance) are curved.
     let curve_ok = !points && zoom >= 0.2;
     // Every link and node asks for its folder's colour, a string-keyed lookup: the known
-    // folders' colours are worked out once per frame and picked by the node's group.
-    let known: Vec<Color> = memory::FOLDERS
-        .iter()
-        .map(|folder| c.folder_color(folder))
-        .collect();
+    // folders' colours are worked out once per base (see `SceneBase`) and picked by the node's
+    // group.
+    let known = &shared.folders;
     let color = |index: usize| {
         let folder = &graph.info[index].folder;
         match graph.groups.get(index) {
@@ -1099,8 +1289,22 @@ fn blend_region_colors(a: gpui::Hsla, b: gpui::Hsla) -> gpui::Hsla {
 /// outlined and the others dimmed; each region's best `map_dots_per_region` dots; and region
 /// names placed greedily by importance so none overlaps another. The overview cables and
 /// individual map links connect the prepared dots.
+#[cfg(test)]
 pub(super) fn build_map_scene(
     level: &MapLevel,
+    view: &MapView,
+    hover: Option<u8>,
+    theme: &crate::theme::Theme,
+    budget: &Budget,
+) -> Scene {
+    let colors = region_colors(level, theme);
+    map_scene(level, &colors, view, hover, theme, budget)
+}
+
+/// [`build_map_scene`] with the regions' colours (by region id) already worked out.
+fn map_scene(
+    level: &MapLevel,
+    region_colors: &[Color],
     view: &MapView,
     hover: Option<u8>,
     theme: &crate::theme::Theme,
@@ -1130,7 +1334,7 @@ pub(super) fn build_map_scene(
         if !has_notes(id) || !box_shown(region.bbox) {
             continue;
         }
-        let color = c.folder_color(&region.name);
+        let color = region_colors[id];
         let hovered = hover == Some(id as u8);
         let fill = Some(color.alpha(if hovered {
             LAND_HOVER_TINT.max(theme.graph.land_fill_alpha)
@@ -1183,7 +1387,7 @@ pub(super) fn build_map_scene(
         if notes.dots.is_empty() || (!region_shown && !bundle_links) {
             continue;
         }
-        let color = c.folder_color(&region.name);
+        let color = region_colors[id];
         let dim = hover.is_some_and(|hovered| hovered as usize != id);
         for dot in notes.dots.iter().take(per_region) {
             let unlensed = flat(view.positions.get(dot.node).copied().unwrap_or(dot.at));
@@ -1238,7 +1442,7 @@ pub(super) fn build_map_scene(
         budget.edge_limit.min(budget.point_edges),
         budget.bundle_links,
         theme,
-        |id| c.folder_color(&map.regions[id as usize].name),
+        |id| region_colors[id as usize],
     );
     dots.sort_by_key(|(rank, _)| Reverse(*rank));
     // A crowded map (many regions at a high density) bins its dots per screen cell as the
@@ -1917,6 +2121,147 @@ mod tests {
         graph.set_notes(&notes, &[]);
         let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
         assert!(!kept, "a new layout");
+    }
+
+    /// A graph, a cache that has seen it once (one base made), and the usual theme and budget.
+    fn warm_cache() -> (GraphState, SceneCache, Arc<crate::theme::Theme>, Budget) {
+        let notes = synthetic_notes(120, 5);
+        let theme = Arc::new(crate::theme::Theme::default());
+        let high = budget(Density::High);
+        let graph = settled(&notes);
+        let mut cache = SceneCache::default();
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 1);
+        (graph, cache, theme, high)
+    }
+
+    #[test]
+    fn a_camera_change_reuses_the_base_and_builds_a_scene_equal_to_a_direct_one() {
+        let (mut graph, mut cache, theme, high) = warm_cache();
+        graph.camera.zoom_at([600.0, 400.0], 1.5);
+        settle_camera(&mut graph);
+        let (zoomed, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept && cache.base_builds == 1, "a zoom");
+        graph.camera.pan_by([40.0, -25.0]);
+        settle_camera(&mut graph);
+        let (panned, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept && cache.base_builds == 1, "a pan");
+        assert!(!Rc::ptr_eq(&zoomed, &panned));
+        graph.lens = Lens { d: 0.3 };
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept && cache.base_builds == 1, "the lens");
+    }
+
+    #[test]
+    fn a_hover_or_a_held_node_reuses_the_base() {
+        let (mut graph, mut cache, theme, high) = warm_cache();
+        for hover in [Some(3), Some(7), None] {
+            graph.hover = hover;
+            let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+            assert!(!kept && cache.base_builds == 1, "hover {hover:?}");
+        }
+        graph.drag = Drag::Node {
+            node: 1,
+            grab: [0.0, 0.0],
+            last: [300.0, 300.0],
+            moved: 0.0,
+        };
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept && cache.base_builds == 1, "a held node");
+        // Back to a view seen before the base changed nothing: the scene is kept again.
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(kept && cache.base_builds == 1);
+    }
+
+    #[test]
+    fn a_filter_theme_selection_budget_or_layout_change_rebuilds_the_base() {
+        let (mut graph, mut cache, theme, high) = warm_cache();
+        let mut mask = vec![true; graph.len()];
+        mask[0] = false;
+        graph.set_visible_mask(mask);
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept && cache.base_builds == 2, "a filter");
+        let other = Arc::new(crate::theme::Theme::default());
+        let (_, kept) = cached(&mut cache, &graph, None, &other, &high);
+        assert!(!kept && cache.base_builds == 3, "a theme");
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &high);
+        assert!(!kept && cache.base_builds == 4, "the selection");
+        let light = budget(Density::Light);
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(!kept && cache.base_builds == 5, "the budget");
+        graph.set_notes(&synthetic_notes(120, 5), &[]);
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(!kept && cache.base_builds == 6, "a new layout");
+        let (_, kept) = cached(&mut cache, &graph, Some(2), &other, &light);
+        assert!(kept && cache.base_builds == 6, "nothing changed");
+    }
+
+    /// A graph at the Map level with its lands, and a cache that has seen it once.
+    fn map_cache() -> (GraphState, SceneCache, Arc<crate::theme::Theme>, Snapshot) {
+        let notes = realistic_vault(400, 3);
+        let snapshot = Snapshot::new(
+            std::path::PathBuf::from("/tmp/vault"),
+            notes.clone(),
+            false,
+            Vec::new(),
+            0,
+        );
+        let mut graph = settled(&notes);
+        let (_, _, level) = apply_ui_cost(&graph, &snapshot);
+        graph.map_level = Some(Rc::new(level));
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Map);
+        let theme = Arc::new(crate::theme::Theme::default());
+        let mut cache = SceneCache::default();
+        cached(&mut cache, &graph, None, &theme, &budget(Density::High));
+        (graph, cache, theme, snapshot)
+    }
+
+    #[test]
+    fn the_map_level_reuses_its_base_for_a_region_hover_and_rebuilds_for_a_new_level() {
+        let (mut graph, mut cache, theme, snapshot) = map_cache();
+        let high = budget(Density::High);
+        assert_eq!(cache.base_builds, 1);
+        for hover in [Some(0), Some(1), None] {
+            graph.hover_region = hover;
+            let (scene, kept) = cached(&mut cache, &graph, None, &theme, &high);
+            assert!(!kept && !scene.lands.is_empty() && cache.base_builds == 1);
+        }
+        graph.camera.pan_by([30.0, 10.0]);
+        settle_camera(&mut graph);
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept && cache.base_builds == 1, "a pan");
+        let (_, _, level) = apply_ui_cost(&graph, &snapshot);
+        graph.map_level = Some(Rc::new(level));
+        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept && cache.base_builds == 2, "a new Map level");
+    }
+
+    #[test]
+    fn a_hovered_land_keeps_its_paths_and_a_moved_one_makes_them_again() {
+        let (mut graph, mut cache, theme, _) = map_cache();
+        let high = budget(Density::High);
+        let origin = point(px(10.0), px(20.0));
+        let (calm, _) = cache.scene(&graph, None, &theme, &high);
+        calm.paths_at(origin);
+        graph.hover_region = Some(0);
+        let (lit, _) = cache.scene(&graph, None, &theme, &high);
+        assert!(calm.lands[0].same_shape(&lit.lands[0]));
+        let lent = lit.paths_at(origin);
+        assert!(lit.prior.0.borrow().is_none(), "the prior scene is let go");
+        let fresh = ScenePaths::build(&lit, origin, None);
+        assert_eq!(format!("{lent:?}"), format!("{fresh:?}"));
+        // A pan moves the rings: no land keeps its paths.
+        graph.camera.pan_by([30.0, 10.0]);
+        settle_camera(&mut graph);
+        let (moved, _) = cache.scene(&graph, None, &theme, &high);
+        assert!(!lit.lands[0].same_shape(&moved.lands[0]));
+        let again = moved.paths_at(origin);
+        let fresh = ScenePaths::build(&moved, origin, None);
+        assert_eq!(format!("{again:?}"), format!("{fresh:?}"));
     }
 
     #[test]
