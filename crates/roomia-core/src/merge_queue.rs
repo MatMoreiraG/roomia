@@ -3445,7 +3445,11 @@ mod tests {
                 .was
                 .as_deref()
                 .unwrap()
-                .starts_with("parked: ")
+                .starts_with("landed by hand after: parked: ")
+        );
+        assert_eq!(
+            found.outside.kind,
+            Some(landed_outside::OutsideKind::HandLanding)
         );
         assert_eq!(
             found.outside.files,

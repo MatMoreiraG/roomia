@@ -22,6 +22,29 @@ use crate::{
 /// work when the job's own commits are not on the branch.
 const SEARCH: usize = 200;
 
+/// Why the work reached the branch outside the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsideKind {
+    /// The job was blocked, parked or failed before the commit, and the commit carries no
+    /// Roomia mark: someone landed it by hand.
+    HandLanding,
+    /// A commit for a job that was not blocked: the gate was bypassed.
+    Bypass,
+}
+
+impl OutsideKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HandLanding => "hand landing",
+            Self::Bypass => "bypass",
+        }
+    }
+}
+
+/// Opens the `was` text of a hand landing, so it no longer reads as if nothing landed.
+const HAND_PREFIX: &str = "landed by hand after: ";
+
 /// Where and how a job's work reached the room branch outside the merge queue.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,6 +76,9 @@ pub struct OutsideLanding {
     /// What the queue had said before: `parked: dirty checkout`, `queued`...
     #[serde(skip_serializing_if = "Option::is_none")]
     pub was: Option<String>,
+    /// `hand_landing` or `bypass`. Records written before this field get it when read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<OutsideKind>,
     /// The job's changed files with their line counts, kept so the record outlives the checkout.
     pub files: Vec<ChangedFile>,
     /// The leader has seen this landing: the app and `roomia status` stop listing it (`status
@@ -76,11 +102,31 @@ impl OutsideLanding {
     /// it is not a "no Roomia mark" hand commit) counts as acknowledged at once, unless a
     /// person acknowledged it already.
     pub(crate) fn settle(&mut self) {
+        self.settle_kind();
         if self.acknowledged.is_none() && self.leader.is_some() {
             self.acknowledged = Some(Acknowledgement {
                 at: self.at.clone().unwrap_or_default(),
                 note: "landed by the leader's own commit path".into(),
             });
+        }
+    }
+
+    /// Fills `kind` when missing from `was` and the commit's mark, and makes a hand landing's
+    /// `was` say that the work landed.
+    pub(crate) fn settle_kind(&mut self) {
+        let blocked = self.was.as_deref().is_some_and(blocked_before);
+        let marked =
+            self.leader.is_some() || self.job.is_some() || self.by.starts_with("Roomia chair job");
+        let kind = *self.kind.get_or_insert(if blocked && !marked {
+            OutsideKind::HandLanding
+        } else {
+            OutsideKind::Bypass
+        });
+        if kind == OutsideKind::HandLanding
+            && let Some(was) = self.was.as_mut()
+            && !was.starts_with(HAND_PREFIX)
+        {
+            *was = format!("{HAND_PREFIX}{was}");
         }
     }
 
@@ -101,6 +147,9 @@ impl OutsideLanding {
         } else {
             " · gate passed"
         });
+        if let Some(kind) = self.kind {
+            line.push_str(&format!(" · {}", kind.label()));
+        }
         line
     }
 
@@ -253,7 +302,9 @@ pub(crate) fn detect_at(
     };
     Ok(evidence.map(|mut landing| {
         landing.gate_skipped = !landing.commit_known || !gate_passed_on(previous, &landing.commit);
-        landing.was = previous.map(was);
+        landing.was = previous.and_then(was);
+        landing.kind = None;
+        landing.settle_kind();
         landing
     }))
 }
@@ -417,13 +468,33 @@ fn gate_passed_on(previous: Option<&Value>, commit: &str) -> bool {
                     .all(|test| matches!(test.state.as_str(), "passed" | "passed_on_retry"))))
 }
 
-/// `parked: dirty checkout` from a merge outcome.
-fn was(previous: &Value) -> String {
+/// `parked: dirty checkout` from a merge outcome. A landing already recorded keeps its own.
+fn was(previous: &Value) -> Option<String> {
     let state = previous["state"].as_str().unwrap_or("blocked");
-    match previous["reason"].as_str() {
+    if state == MergeState::LandedOutside.as_str() {
+        return previous["outside"]["was"].as_str().map(str::to_owned);
+    }
+    Some(match previous["reason"].as_str() {
         Some(reason) => format!("{state}: {reason}"),
         None => state.to_owned(),
-    }
+    })
+}
+
+/// The `was` text names a stop before the commit (not `queued` or a waiting review).
+fn blocked_before(was: &str) -> bool {
+    was.starts_with(HAND_PREFIX)
+        || [
+            "conflict",
+            "tests_failed",
+            "parked",
+            "blocked",
+            "not_implemented",
+        ]
+        .iter()
+        .any(|state| {
+            was.strip_prefix(state)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        })
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -479,6 +550,55 @@ fn is_sha(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn landing(was: Option<&str>, by: &str) -> OutsideLanding {
+        OutsideLanding {
+            by: by.into(),
+            was: was.map(str::to_owned),
+            ..OutsideLanding::default()
+        }
+    }
+
+    #[test]
+    fn a_blocked_job_with_an_unmarked_commit_is_a_hand_landing() {
+        let mut hand = landing(Some("conflict: nothing landed"), "Test (no Roomia mark)");
+        hand.settle_kind();
+        assert_eq!(hand.kind, Some(OutsideKind::HandLanding));
+        assert_eq!(
+            hand.was.as_deref(),
+            Some("landed by hand after: conflict: nothing landed")
+        );
+        let before = hand.clone();
+        hand.settle_kind();
+        assert_eq!(hand, before);
+    }
+
+    #[test]
+    fn an_unblocked_job_with_a_foreign_commit_is_a_bypass() {
+        for was in [Some("queued"), None] {
+            let mut bypass = landing(was, "Test (no Roomia mark)");
+            bypass.settle_kind();
+            assert_eq!(bypass.kind, Some(OutsideKind::Bypass));
+            assert_eq!(bypass.was.as_deref(), was);
+        }
+    }
+
+    #[test]
+    fn an_old_record_without_kind_gets_one_at_read_time() {
+        let old = serde_json::json!({"state": "landed_outside", "outside": {
+            "commit": "abc", "commit_known": true, "gate_skipped": true,
+            "by": "Test (no Roomia mark)", "was": "tests_failed: red",
+        }});
+        let mut read = recorded(&old).expect("record");
+        assert_eq!(read.kind, None);
+        read.settle();
+        assert_eq!(read.kind, Some(OutsideKind::HandLanding));
+        assert_eq!(
+            read.was.as_deref(),
+            Some("landed by hand after: tests_failed: red")
+        );
+        assert_eq!(serde_json::json!(read)["kind"], "hand_landing");
+    }
 
     #[test]
     fn the_line_names_commit_author_time_and_gate() {

@@ -34,7 +34,7 @@ mod watch;
 
 pub use crate::{
     adapters::opencode::ModelClasses,
-    landed_outside::OutsideLanding,
+    landed_outside::{OutsideKind, OutsideLanding},
     merge_queue::{
         MergeQueueView, OutsideMerge, ParkedMerge, QueueHead, QueuedMerge, QueuedState, job_changes,
     },
