@@ -859,9 +859,9 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             }
             Ok(result)
         }
-        (Err(error), Some(cards)) => Err(error.context(format!(
-            "The card of the agent is:\n\n{cards}"
-        ))),
+        (Err(error), Some(cards)) => {
+            Err(error.context(format!("The card of the agent is:\n\n{cards}")))
+        }
         (result, None) => result,
     }
 }

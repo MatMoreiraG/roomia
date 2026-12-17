@@ -78,7 +78,14 @@ fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
 fn is_quota_or_clock_line(line: &str) -> bool {
     let lower = line.trim().to_ascii_lowercase();
     [
-        "quota:", "quota :", "\"quota\"", "clock:", "clock :", "\"clock\"", "now:", "time:",
+        "quota:",
+        "quota :",
+        "\"quota\"",
+        "clock:",
+        "clock :",
+        "\"clock\"",
+        "now:",
+        "time:",
     ]
     .iter()
     .any(|prefix| lower.starts_with(prefix))
@@ -102,7 +109,9 @@ where
     for (agent, hash) in agents {
         let agent = agent.as_ref();
         entry.reads.insert(agent.to_owned(), now);
-        entry.hashes.insert(agent.to_owned(), hash.as_ref().to_owned());
+        entry
+            .hashes
+            .insert(agent.to_owned(), hash.as_ref().to_owned());
     }
     save(room, &mut state, now)
 }

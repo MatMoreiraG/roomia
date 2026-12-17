@@ -5567,6 +5567,10 @@ fn job_recover_prints_the_git_steps_for_a_kept_checkout() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn dry_run_checks_sandbox_settings_before_approval_and_reports_dropped_effort() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
