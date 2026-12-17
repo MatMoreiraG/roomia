@@ -91,10 +91,10 @@ impl Claude {
                      The working directory is already the checkout root. Use Cargo's \
                      `--manifest-path` option for nested workspaces. \
                      Use no `cd` or `&&`. If you need an environment-variable prefix, use a single \
-                     `CARGO_TARGET_DIR=value` or `RUSTFLAGS=value` assignment. To keep build output \
-                     outside the checkout, pass `--target-dir /var/tmp/<name>` to `cargo test`, `cargo build` \
-                     or `cargo clippy`, for example \
-                     `cargo test --workspace --target-dir /var/tmp/roomia-job-target`. \
+                     `CARGO_TARGET_DIR=value` or `RUSTFLAGS=value` assignment. Build in the \
+                     checkout's own default `target` folder, with no target-dir option: it is disk \
+                     backed and removed with the worktree. Never pass a target dir under /tmp or \
+                     /var/tmp, because those are RAM backed in the sandbox. \
                      `cargo fmt` takes no target dir.",
                     CARGO_VERIFICATION_COMMANDS
                         .map(|command| format!("`{command}`"))
@@ -773,10 +773,11 @@ mod tests {
             let prompt = args.last().unwrap();
             assert!(prompt.contains("one per tool call"));
             assert!(prompt.contains("Use no `cd` or `&&`."));
-            assert!(prompt.contains("--target-dir /var/tmp/<name>"));
-            assert!(
-                prompt.contains("cargo test --workspace --target-dir /var/tmp/roomia-job-target")
-            );
+            assert!(prompt.contains("default `target` folder, with no target-dir option"));
+            assert!(prompt.contains("Never pass a target dir under /tmp or /var/tmp"));
+            assert!(prompt.contains("RAM backed in the sandbox"));
+            assert!(!prompt.contains("/var/tmp/<name>"));
+            assert!(!prompt.contains("/var/tmp/roomia-job-target"));
             assert_eq!(cmd.get_current_dir(), Some(room.workspace().as_path()));
         }
         Ok(())
