@@ -190,15 +190,49 @@ Tested on Arch Linux with Hyprland, and about 90% of the testing has been done w
 
 ## Install
 
-Linux only for now, and early. Copy the snippet below and give your agents a room.
+Linux only for now, and early.
 
-```bash
-git clone https://github.com/MatMoreiraG/roomia.git
-cd roomia
-cargo install --path crates/roomia-cli
-```
+1. Install Rust 1.89 or newer. The workspace uses edition 2024 and `rust-version = "1.89"` in `Cargo.toml`. CI builds on the stable toolchain.
 
-See [INSTALL.md](INSTALL.md) for requirements, building the app and a first run.
+2. Install the system packages. These are the names CI installs on Linux:
+
+   ```bash
+   sudo apt-get install -y git bubblewrap curl build-essential
+   ```
+
+   For the desktop app, also install its development libraries, the list CI uses:
+
+   ```bash
+   sudo apt-get install -y libfontconfig-dev libfreetype-dev libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev
+   ```
+
+3. bubblewrap is required, not optional. Headless calls run inside it, and roomia looks for it at `/usr/bin/bwrap`. On Ubuntu 24.04 it also needs unprivileged user namespaces, which AppArmor blocks by default. This is the setting CI uses:
+
+   ```bash
+   sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+   ```
+
+4. Clone the repository and build:
+
+   ```bash
+   git clone https://github.com/MatMoreiraG/roomia.git
+   cd roomia
+   cargo build --release -p roomia-cli
+   cargo build --release --manifest-path app/Cargo.toml   # optional: the desktop app
+   ```
+
+5. Put the binaries on your PATH by name. The status line, the MCP server and the app all look for `roomia` on PATH:
+
+   ```bash
+   install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
+   ```
+
+   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH.
+
+6. Install and log in to at least one agent CLI, such as Claude Code or Codex, before `roomia call`. With no agent CLI installed or logged in, `roomia call auto` fails.
+
+See [INSTALL.md](INSTALL.md) for the full guide, other distributions and a first run.
 
 ## Why
 
