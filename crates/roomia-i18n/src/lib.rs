@@ -1,130 +1,183 @@
-//! Small translations for roomia's interface text.
+//! Tiny, file-backed translations for roomia's interface text.
 //!
-//! English is passed to [`t`] as the fallback text. A language is loaded from
-//! a flat TOML text given by the caller; this crate never touches the file
-//! system.
+//! English is written where it is shown, as the second argument of [`t`]. A
+//! language is one flat TOML file under `lang/` whose keys are the strings the
+//! program passes to [`t`]. Selecting a language once per process is enough:
+//! [`t`] falls back to the English argument for an unknown language or for a
+//! key the file does not carry.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
-/// Loaded languages: language code -> (key -> translated text).
-static LANGUAGES: RwLock<BTreeMap<String, BTreeMap<String, String>>> = RwLock::new(BTreeMap::new());
-
-/// The language currently used by [`t`], if one has been loaded.
-static CURRENT: RwLock<Option<String>> = RwLock::new(None);
-
-/// Load a language from flat `"key" = "value"` TOML text and make it current.
+/// Every language this build knows: its code and its embedded file.
 ///
-/// Invalid TOML loads an empty language, so lookups fall back to English.
-pub fn load_language(code: &str, toml_text: &str) {
-    let table: BTreeMap<String, String> = toml::from_str(toml_text).unwrap_or_default();
-    LANGUAGES
-        .write()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(code.to_owned(), table);
-    *CURRENT.write().unwrap_or_else(|error| error.into_inner()) = Some(code.to_owned());
+/// Adding a language is one new file under `lang/` and one line here.
+const LANGUAGES: &[(&str, &str)] = &[("pt-BR", include_str!("../lang/pt-BR.toml"))];
+
+/// The language selected for this process, if any. Set once by [`select`].
+static SELECTED: OnceLock<Language> = OnceLock::new();
+
+/// A language file, or English when the code names no file.
+#[derive(Debug)]
+pub struct Language {
+    code: String,
+    table: Option<toml::Table>,
 }
 
-/// Return the translation of `key` for the current language, or `english`
-/// unchanged when no language is loaded or the language lacks `key`.
-pub fn t(key: &str, english: &str) -> String {
-    let current = CURRENT
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    let Some(code) = current else {
-        return english.to_owned();
-    };
-    let languages = LANGUAGES.read().unwrap_or_else(|error| error.into_inner());
-    languages
-        .get(&code)
-        .and_then(|table| table.get(key))
-        .cloned()
-        .unwrap_or_else(|| english.to_owned())
-}
-
-/// Keys missing from or extra in a language text compared with English keys.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Report {
-    /// English keys the language text does not carry.
-    pub missing: Vec<String>,
-    /// Keys the language text carries that are not in the English keys.
-    pub extra: Vec<String>,
-}
-
-/// Compare a flat language text with the keys the program uses.
-pub fn check(english_keys: &[&str], toml_text: &str) -> Report {
-    let table: BTreeMap<String, String> = toml::from_str(toml_text).unwrap_or_default();
-    let known: BTreeSet<&str> = english_keys.iter().copied().collect();
-
-    let mut missing = Vec::new();
-    for key in english_keys {
-        if !table.contains_key(*key) && !missing.iter().any(|seen: &String| seen.as_str() == *key) {
-            missing.push((*key).to_owned());
+impl Language {
+    /// Load the file for `code`. An unknown code loads no file, so every
+    /// lookup falls back to English.
+    #[must_use]
+    pub fn for_code(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            table: table(code),
         }
     }
 
-    let extra = table
-        .keys()
-        .filter(|key| !known.contains(key.as_str()))
-        .cloned()
-        .collect();
+    /// The code this language was loaded for.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        &self.code
+    }
 
-    Report { missing, extra }
+    /// The translation of `key`, or `english` when the file does not carry it.
+    #[must_use]
+    pub fn get<'a>(&'a self, key: &str, english: &'a str) -> &'a str {
+        self.table
+            .as_ref()
+            .and_then(|table| table.get(key))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(english)
+    }
+}
+
+/// Select the language for this process. The first call wins; later calls are
+/// ignored. An unknown code selects English.
+pub fn select(code: &str) {
+    let _ = SELECTED.set(Language::for_code(code));
+}
+
+/// The English text, or its translation when a language was selected and its
+/// file has `key`.
+#[must_use]
+pub fn t<'a>(key: &str, english: &'a str) -> &'a str {
+    match SELECTED.get() {
+        Some(language) => language.get(key, english),
+        None => english,
+    }
+}
+
+/// The keys a language file is missing and the extra keys it carries.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyReport {
+    /// Keys `used` names that the file does not carry.
+    pub missing: Vec<String>,
+    /// Keys the file carries that `used` does not name.
+    pub extra: Vec<String>,
+}
+
+impl KeyReport {
+    /// True when the file matches `used` exactly.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.missing.is_empty() && self.extra.is_empty()
+    }
+}
+
+/// Compare the file for `code` with the keys the program uses.
+///
+/// An unknown code has no file, so every used key is reported missing.
+#[must_use]
+pub fn key_report(code: &str, used: &[&str]) -> KeyReport {
+    let file_keys: BTreeSet<String> = table(code)
+        .map(|parsed| parsed.keys().cloned().collect())
+        .unwrap_or_default();
+    let used_keys: BTreeSet<String> = used.iter().map(|key| (*key).to_owned()).collect();
+    KeyReport {
+        missing: used_keys.difference(&file_keys).cloned().collect(),
+        extra: file_keys.difference(&used_keys).cloned().collect(),
+    }
+}
+
+/// The embedded text for `code`, if this build knows it.
+fn embedded(code: &str) -> Option<&'static str> {
+    LANGUAGES
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, text)| *text)
+}
+
+/// Parse the embedded text for `code` into a flat table.
+fn table(code: &str) -> Option<toml::Table> {
+    let text = embedded(code)?;
+    Some(toml::from_str(text).expect("language file is not valid TOML"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Every key `lang/pt-BR.toml` carries.
+    const PT_BR_KEYS: &[&str] = &[
+        "settings.title",
+        "settings.language",
+        "settings.theme",
+        "settings.appearance",
+        "settings.notifications",
+        "settings.save",
+        "settings.cancel",
+    ];
 
-    const PT_BR: &str = include_str!("../langs/pt-BR.toml");
-
-    fn reset() -> std::sync::MutexGuard<'static, ()> {
-        let guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        LANGUAGES
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
-        *CURRENT.write().unwrap_or_else(|error| error.into_inner()) = None;
-        guard
+    #[test]
+    fn reports_missing_keys() {
+        let mut used = PT_BR_KEYS.to_vec();
+        used.push("settings.unknown");
+        let report = key_report("pt-BR", &used);
+        assert_eq!(report.missing, ["settings.unknown"]);
+        assert!(report.extra.is_empty(), "extra: {:?}", report.extra);
     }
 
     #[test]
-    fn falls_back_to_english_without_a_language() {
-        let _guard = reset();
-        assert_eq!(t("settings.title", "Settings"), "Settings");
+    fn reports_extra_keys() {
+        let used = ["settings.title", "settings.language"];
+        let report = key_report("pt-BR", &used);
+        assert!(report.missing.is_empty(), "missing: {:?}", report.missing);
+        assert_eq!(
+            report.extra,
+            [
+                "settings.appearance",
+                "settings.cancel",
+                "settings.notifications",
+                "settings.save",
+                "settings.theme",
+            ]
+        );
     }
 
     #[test]
-    fn uses_the_loaded_translation() {
-        let _guard = reset();
-        load_language("pt-BR", PT_BR);
+    fn falls_back_to_english_for_an_unknown_language() {
+        let language = Language::for_code("xx-YY");
+        assert_eq!(language.get("settings.title", "Settings"), "Settings");
+    }
+
+    #[test]
+    fn falls_back_to_english_for_a_missing_key() {
+        let language = Language::for_code("pt-BR");
+        assert_eq!(language.get("settings.unknown", "Unknown"), "Unknown");
+    }
+
+    #[test]
+    fn returns_the_translation_for_a_known_key() {
+        let language = Language::for_code("pt-BR");
+        assert_eq!(language.get("settings.title", "Settings"), "Configurações");
+    }
+
+    #[test]
+    fn selected_language_reaches_t() {
+        // The process selects once; this is the only test that calls `select`.
+        select("pt-BR");
         assert_eq!(t("settings.title", "Settings"), "Configurações");
         assert_eq!(t("settings.unknown", "Unknown"), "Unknown");
-    }
-
-    #[test]
-    fn reports_missing_and_extra_keys() {
-        let _guard = reset();
-        let report = check(
-            &["settings.title", "settings.unknown"],
-            "\"settings.title\" = \"Configurações\"\n\"settings.extra\" = \"Extra\"\n",
-        );
-        assert_eq!(report.missing, ["settings.unknown"]);
-        assert_eq!(report.extra, ["settings.extra"]);
-    }
-
-    #[test]
-    fn switches_language() {
-        let _guard = reset();
-        load_language("pt-BR", PT_BR);
-        assert_eq!(t("settings.title", "Settings"), "Configurações");
-
-        load_language("es", "\"settings.title\" = \"Configuración\"\n");
-        assert_eq!(t("settings.title", "Settings"), "Configuración");
-        assert_eq!(t("settings.save", "Save"), "Save");
     }
 }
