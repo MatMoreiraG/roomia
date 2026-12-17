@@ -3446,7 +3446,7 @@ mod tests {
                 jobs.finish_merge(id, false, outcome.reason)?;
                 assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "blocked");
                 // A job the check gate blocks never enters the queue, so its record still names
-                // its chair; the retry frees it (issue 108).
+                // its chair; the retry's gate run keeps it (issue 251).
                 let record = fx.room.path().join("jobs").join(format!("{id}.json"));
                 let mut job: Value = serde_json::from_slice(&fs::read(&record)?)?;
                 job["chair"] = json!(1);
@@ -3461,7 +3461,7 @@ mod tests {
         let selector = format!("id {id}");
         let retried = jobs.status(Some(&selector))?;
         assert_eq!(retried["status"], "merging");
-        assert_eq!(retried["chair"], Value::Null);
+        assert_eq!(retried["chair"], 1);
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
         let parked = fx.process(&id, pending);
         assert_eq!(parked.state, MergeState::Parked);

@@ -781,11 +781,29 @@ impl Job {
         self.status.seated() || self.holds_merge_chair() || self.stopping
     }
 
+    /// The job keeps its chair while its work is not yet accepted or refused: in review or the
+    /// merge queue (including a retry's gate run), and after it ended blocked or parked while
+    /// its session can still be resumed and nobody dismissed it or freed the chair.
     fn holds_merge_chair(&self) -> bool {
+        self.holds_gate_chair() || self.holds_blocked_chair()
+    }
+
+    fn holds_gate_chair(&self) -> bool {
         // Older merging records could still name a chair that had already been released.
         matches!(self.status, Status::Review | Status::Merging)
             && self.chair.is_some()
             && self.phase.is_some()
+    }
+
+    /// Blocked covers both a blocked and a parked merge (`MergeState::Parked` is a merge
+    /// state; the job's status is `Blocked`).
+    fn holds_blocked_chair(&self) -> bool {
+        self.status == Status::Blocked
+            && self.chair.is_some()
+            && self.session.is_some()
+            && self.dismissed.is_none()
+            && self.chair_freed.is_none()
+            && !self.session_ended()
     }
 
     pub(crate) fn has_seat(&self) -> bool {
@@ -892,7 +910,7 @@ impl Job {
 
     fn registry_event(&self) -> registry::Event<'_> {
         // Keep reporting the seat while a cancelled adapter exits or the merge queue works.
-        let status = if self.stopping || self.holds_merge_chair() {
+        let status = if self.stopping || self.holds_gate_chair() {
             Status::Running
         } else {
             self.status
@@ -5247,6 +5265,31 @@ impl Jobs {
         }))
     }
 
+    /// The chair a retried merge runs on, under the jobs lock: the job's own chair while no
+    /// other job holds or was seated on it, else any free chair, else none.
+    fn retry_chair(&self, job: &Job) -> Result<Option<usize>> {
+        let room = self.0.parent().context("missing room")?;
+        let capacity = RoomPolicy::load(room)?.chairs;
+        let mut others = self.records()?;
+        others.retain(|other| other.id != job.id);
+        let mut occupied = HashSet::new();
+        for other in &mut others {
+            self.refresh(other)?;
+            if other.occupies_chair() {
+                occupied.extend(other.chair);
+            }
+        }
+        let current = job.chair.filter(|chair| {
+            *chair <= capacity
+                && !occupied.contains(chair)
+                && others.iter().all(|other| {
+                    // A job seated there since the chair was released has taken it over.
+                    other.chair != Some(*chair) || other.started < job.started
+                })
+        });
+        Ok(current.or_else(|| (1..=capacity).find(|chair| !occupied.contains(chair))))
+    }
+
     /// Reattaches to the kept worktree of a finished job and moves the job to `Merging`, under
     /// the jobs lock, so only one caller can claim it. `check` runs before the worktree is
     /// sealed (committed), `prepare` after.
@@ -5265,11 +5308,17 @@ impl Jobs {
             .with_context(|| format!("{} has no kept checkout to merge", job.label()))?;
         prepare(&mut job)?;
         let now = Utc::now();
-        // A retry runs after the job already released its chair. Record the old assignment
-        // before shifting the start below so a job seated there since keeps it.
+        // A blocked or parked job holds its chair, so the retry's gate run keeps the same one.
+        // On an older record that lost it (another job was seated there since) the retry takes
+        // any free chair; with none free it waits as a queued gate run with no chair. Record
+        // the old assignment before shifting the start below so a job seated there keeps it.
+        let own = self.retry_chair(&job)?;
         if let Some(chair) = job.chair.take() {
-            job.vacated_chairs.insert(chair, job.started);
+            if own != Some(chair) {
+                job.vacated_chairs.insert(chair, job.started);
+            }
         }
+        job.chair = own;
         if let Some(finished) = job.finished.take() {
             job.started += (now - finished).max(chrono::Duration::zero());
         }
@@ -7494,6 +7543,116 @@ mod tests {
         let next = jobs.read("next")?;
         assert_eq!(next.status, Status::Running);
         assert_eq!(next.chair, Some(1));
+        Ok(())
+    }
+
+    /// A job that ended blocked or parked on `chair`, with a session the retry can resume.
+    fn blocked(jobs: &Jobs, id: &str, chair: usize) -> Result<()> {
+        let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+        job.chair = Some(chair);
+        job.status = Status::Blocked;
+        job.session = Some("session".into());
+        job.finished = Some(Utc::now());
+        jobs.save(&job)
+    }
+
+    #[test]
+    fn a_blocked_job_keeps_its_chair_until_accepted_or_refused() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        blocked(&jobs, "held", 1)?;
+        let held = jobs.read("held")?;
+        assert!(held.holds_merge_chair() && held.occupies_chair() && held.has_seat());
+        assert_eq!(
+            jobs.free_chairs()?,
+            RoomPolicy::load(room.path())?.chairs - 1
+        );
+        // A queued job is not handed the held chair.
+        queue(&jobs, "next", "opencode", &Config::default())?;
+        jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("next")?.status, Status::Queued);
+        assert_eq!(jobs.read("held")?.chair, Some(1));
+        // With a second chair the queued job takes the free one, not chair 1.
+        jobs.schedule_with(2, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("next")?.chair, Some(2));
+        // The retry's gate run holds it as well.
+        let mut retry = jobs.read("held")?;
+        retry.status = Status::Merging;
+        retry.phase = Some("testing crates/core".into());
+        assert!(retry.holds_merge_chair());
+        // Accepted or failed work frees it.
+        for status in [Status::Done, Status::Failed] {
+            let mut job = jobs.read("held")?;
+            job.status = status;
+            assert!(
+                !job.holds_merge_chair() && !job.occupies_chair(),
+                "{status:?}"
+            );
+        }
+        // So does work the leader refused.
+        let mut refused = jobs.read("held")?;
+        refused.reviews.push(ReviewRequest {
+            base: "base".into(),
+            commit: "commit".into(),
+            requested: Utc::now(),
+            receipt: None,
+            verdict: Some(ReviewVerdict {
+                action: ReviewAction::Rejected,
+                reason: "no".into(),
+                at: Utc::now(),
+            }),
+        });
+        assert!(!refused.holds_merge_chair());
+        Ok(())
+    }
+
+    #[test]
+    fn a_dismissed_or_sessionless_blocked_job_frees_its_chair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        blocked(&jobs, "held", 1)?;
+        jobs.dismiss_as("held", Dismissal::Chair)?;
+        assert!(!jobs.read("held")?.holds_merge_chair());
+        blocked(&jobs, "held", 1)?;
+        jobs.dismiss_as("held", Dismissal::Result)?;
+        assert!(!jobs.read("held")?.holds_merge_chair());
+        blocked(&jobs, "held", 1)?;
+        let mut dead = jobs.read("held")?;
+        dead.session = None;
+        jobs.save(&dead)?;
+        assert!(!jobs.read("held")?.occupies_chair());
+        queue(&jobs, "next", "opencode", &Config::default())?;
+        jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("next")?.chair, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_retry_gets_its_own_chair_back_or_any_free_one() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let capacity = RoomPolicy::load(room.path())?.chairs;
+        assert!(capacity >= 2);
+        blocked(&jobs, "held", 2)?;
+        assert_eq!(jobs.retry_chair(&jobs.read("held")?)?, Some(2));
+        // An older record that lost its chair to a job seated there since takes a free one.
+        let mut lost = jobs.read("held")?;
+        lost.started = Utc::now() - chrono::TimeDelta::seconds(60);
+        seated(&jobs, "taker", 2)?;
+        assert_eq!(jobs.retry_chair(&lost)?, Some(1));
+        // With every chair busy the retry waits as a gate run with no chair, not an error.
+        for chair in 1..=capacity {
+            if chair != 2 {
+                seated(&jobs, &format!("busy{chair}"), chair)?;
+            }
+        }
+        assert_eq!(jobs.retry_chair(&lost)?, None);
         Ok(())
     }
 
