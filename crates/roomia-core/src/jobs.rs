@@ -27,7 +27,7 @@ use crate::{
     estimates::{Estimates, History, dirty_done},
     events,
     lessons::{self, Entry, JobContext},
-    merge_queue::{MergeOutcome, MergeState, PendingMerge},
+    merge_queue::{self, MergeOutcome, MergeState, PendingMerge},
     names::Names,
     plan::{Plan, TaskRef},
     registry,
@@ -5549,6 +5549,65 @@ impl Jobs {
         job.status = if ok { Status::Done } else { Status::Blocked };
         job.error = (!ok).then(|| error.unwrap_or_else(|| "merge blocked".into()));
         self.note_overrun(job);
+    }
+
+    /// `roomia merge close` and the no-changes dismissal: closes a parked or blocked job as
+    /// accepted with `reason` recorded in its merge outcome. Nothing landed, so the kept checkout
+    /// stays. With `only_unchanged` a job whose branch adds something is left alone (`Ok(None)`);
+    /// otherwise it is an error when the job is not parked or blocked.
+    pub fn close_merge(
+        &self,
+        room: &Room,
+        id: &str,
+        reason: &str,
+        only_unchanged: bool,
+    ) -> Result<Option<Value>> {
+        let reason = reason.trim();
+        ensure!(!reason.is_empty(), "closing a merge needs a reason");
+        let _lock = self.lock()?;
+        let id = self.resolve_id(id)?;
+        let mut job = self.read(&id)?;
+        if job.status == Status::Blocked {
+            self.refresh(&mut job)?;
+        }
+        let open = job.status == Status::Blocked && !job.merge_landed();
+        if only_unchanged && !open {
+            return Ok(None);
+        }
+        ensure!(open, "job {} has no parked or blocked merge", job.id);
+        if only_unchanged && !merge_queue::adds_nothing(room, &id).unwrap_or(false) {
+            return Ok(None);
+        }
+        let head = job
+            .merge
+            .as_ref()
+            .and_then(|merge| merge["head"].as_str())
+            .map(str::to_owned);
+        job.merge = Some(
+            MergeOutcome {
+                state: MergeState::Accepted,
+                reason: Some(reason.to_owned()),
+                head,
+                ..MergeOutcome::default()
+            }
+            .to_value(),
+        );
+        job.status = Status::Done;
+        job.error = None;
+        job.plan = None;
+        job.phase = None;
+        job.stale = false;
+        job.finished.get_or_insert_with(Utc::now);
+        job.seen_at = None;
+        if let Some(chair) = job.chair.take() {
+            job.vacated_chairs.insert(chair, job.started);
+        }
+        self.save(&job)?;
+        self.note_completion_facts(&job, None);
+        self.note_vault_completion(&mut job);
+        Ok(Some(
+            json!({"id": job.id, "closed": true, "reason": reason}),
+        ))
     }
 
     /// Clear a finished job from unread results and hide its job line in leader dismiss mode.

@@ -2181,6 +2181,19 @@ pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
     Ok(json!({"id": id, "merge": outcome}))
 }
 
+/// `merge_close` / `roomia merge close`: close a parked or blocked job as accepted, with a reason.
+pub fn close_merge(room: &Room, id: &str, reason: &str) -> Result<Value> {
+    Jobs::new(room)
+        .close_merge(room, id, reason, false)?
+        .context("the job was not closed")
+}
+
+/// `roomia job dismiss` on a parked or blocked job whose branch adds nothing: closes it as
+/// accepted with the reason "no changes" first. Any other job is left as it is.
+pub fn close_unchanged(room: &Room, jobs: &Jobs, id: &str) -> Result<bool> {
+    Ok(jobs.close_merge(room, id, "no changes", true)?.is_some())
+}
+
 /// `merge_ack` / `roomia merge ack`: acknowledge a landing outside the merge queue.
 /// With `fixed` (`--job`), the leader fixed that job by hand: it is closed as accepted.
 pub fn acknowledge_outside(
