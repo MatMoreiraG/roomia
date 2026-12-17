@@ -2557,7 +2557,7 @@ impl Jobs {
         } else {
             Some(registry::lock_chairs()?)
         };
-        let mut jobs = self.records()?;
+        let mut jobs = self.records_cached()?;
         let mut occupied = HashSet::new();
         let mut active_agents = HashMap::new();
         for job in &mut jobs {
@@ -3875,7 +3875,7 @@ impl Jobs {
     }
 
     fn refreshed(&self) -> Result<Vec<Job>> {
-        let mut jobs = self.records()?;
+        let mut jobs = self.records_cached()?;
         for job in &mut jobs {
             self.refresh_at(job, Utc::now())?;
         }
@@ -7507,6 +7507,46 @@ mod tests {
 
     fn queue(jobs: &Jobs, id: &str, agent: &str, config: &Config) -> Result<()> {
         jobs.save(&Job::queued(id.into(), agent, config, "", process::id()))
+    }
+
+    #[test]
+    fn schedule_rereads_only_changed_records_and_keeps_chair_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config::default();
+        let _lock = jobs.lock()?;
+        queue(&jobs, "aaa", "codex", &config)?;
+        queue(&jobs, "bbb", "codex", &config)?;
+        let path = jobs.path("aaa", "json")?;
+        let before = jobs.records_cached()?;
+        // Same length and mtime, new content in place: an unchanged stamp is not reread.
+        let original = fs::read_to_string(&path)?;
+        let modified = fs::metadata(&path)?.modified()?;
+        let tampered = original.replacen("\"aaa\"", "\"zzz\"", 1);
+        assert_eq!(tampered.len(), original.len());
+        fs::write(&path, &tampered)?;
+        let file = OpenOptions::new().write(true).open(&path)?;
+        file.set_modified(modified)?;
+        let cached = jobs.records_cached()?;
+        assert_eq!(
+            cached.iter().map(|job| &job.id).collect::<Vec<_>>(),
+            before.iter().map(|job| &job.id).collect::<Vec<_>>()
+        );
+        assert!(cached.iter().any(|job| job.id == "aaa"));
+        // A changed record is read again (here it no longer matches its name and is skipped).
+        file.set_modified(modified + Duration::from_secs(5))?;
+        let changed = jobs.records_cached()?;
+        assert!(changed.iter().all(|job| job.id != "aaa"));
+        fs::write(&path, &original)?;
+        // Chair order follows start time then id, whatever the cache holds.
+        let mut first = jobs.read("aaa")?;
+        first.started = Utc::now() - chrono::TimeDelta::seconds(10);
+        jobs.save(&first)?;
+        jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("aaa")?.status, Status::Running);
+        assert_eq!(jobs.read("bbb")?.status, Status::Queued);
+        Ok(())
     }
 
     #[test]
