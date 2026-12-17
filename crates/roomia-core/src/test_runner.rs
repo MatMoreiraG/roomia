@@ -34,6 +34,11 @@ pub struct TestCmd {
 /// that were filling the memory can finish.
 pub const KILL_PAUSE: Duration = Duration::from_secs(5);
 
+/// Free memory (`MemAvailable`, bytes) under which a gate does not start beside another gate, and
+/// under which a gate command killed by SIGKILL or timed out is reported as out of memory
+/// (issue 245).
+pub const GATE_MEM_FLOOR: u64 = 2 << 30;
+
 /// Per-command execution settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunOpts {
@@ -103,6 +108,9 @@ pub struct TestCommandOutcome {
     /// The command was killed by SIGKILL (comms C12): on a busy machine that is almost always
     /// the kernel's out-of-memory killer, not a failing test.
     pub killed: bool,
+    /// `MemAvailable` was under [`GATE_MEM_FLOOR`] when the command ended (issue 245); read
+    /// only for a command that was killed or timed out.
+    pub low_memory: bool,
     pub retried: bool,
     pub excerpt: String,
     pub counts: Option<TestCounts>,
@@ -146,6 +154,13 @@ impl TestOutcome {
         self.state == TestState::Failed
             && !failed.is_empty()
             && failed.iter().all(|command| command.killed)
+    }
+
+    /// A command was killed by SIGKILL or timed out while memory was under [`GATE_MEM_FLOOR`].
+    pub fn out_of_memory(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|command| (command.killed || command.timed_out) && command.low_memory)
     }
 }
 
@@ -1095,6 +1110,7 @@ fn run_one(
         status: execution.status,
         timed_out: execution.timed_out,
         killed: execution.killed,
+        low_memory: execution.low_memory,
         retried,
         excerpt,
         counts,
@@ -1117,6 +1133,7 @@ struct Execution {
     status: Option<i32>,
     timed_out: bool,
     killed: bool,
+    low_memory: bool,
     tail: String,
     failures: Option<String>,
 }
@@ -1229,6 +1246,9 @@ fn execute(
     {
         killed = true;
     }
+    // Read as the command ends, before the kill pause lets other gates finish.
+    let low_memory = (killed || timed_out)
+        && roomia_platform::memory::available().is_some_and(|free| free < GATE_MEM_FLOOR);
     if timed_out && tail.trim().is_empty() {
         tail = format!("timed out after {:.3} s\n", opts.timeout.as_secs_f64());
     }
@@ -1256,6 +1276,7 @@ fn execute(
         status,
         timed_out,
         killed,
+        low_memory,
         tail,
         failures,
     }

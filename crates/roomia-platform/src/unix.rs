@@ -599,6 +599,30 @@ pub(crate) fn open_with(program: &str, target: &OsStr) -> io::Result<()> {
     }
 }
 
+/// Bytes of memory the system can give new work without swapping (`MemAvailable` in
+/// `/proc/meminfo`). `None` where the file is missing (macOS and other Unix systems) or has no
+/// such line.
+pub(crate) fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_mem_available(&fs::read_to_string("/proc/meminfo").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The `MemAvailable:` line of a `/proc/meminfo` text, in bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_mem_available(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -630,6 +654,14 @@ mod tests {
     }
 
     // ---- process ----
+
+    #[test]
+    fn mem_available_is_read_in_bytes() {
+        let text = "MemTotal: 16777216 kB\nMemAvailable:    4096 kB\n";
+        assert_eq!(parse_mem_available(text), Some(4096 * 1024));
+        assert_eq!(parse_mem_available("MemTotal: 1 kB\n"), None);
+        assert_eq!(parse_mem_available("MemAvailable: lots kB\n"), None);
+    }
 
     #[test]
     fn birth_and_identity_follow_a_live_process() {

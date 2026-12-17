@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`pty`], [`desktop`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`pty`], [`desktop`], [`memory`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -951,6 +951,22 @@ pub mod random {
     /// `BCryptGenRandom` on Windows.
     pub fn fill(bytes: &mut [u8]) -> io::Result<()> {
         crate::imp::random_fill(bytes)
+    }
+}
+
+/// Memory the system can give new work.
+pub mod memory {
+    /// Bytes of memory available without swapping (`MemAvailable`). `None` on Windows and on
+    /// Unix systems without `/proc/meminfo`, and when it cannot be read.
+    pub fn available() -> Option<u64> {
+        #[cfg(unix)]
+        {
+            crate::unix::available_memory()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 }
 
