@@ -287,9 +287,9 @@ fn main() -> ExitCode {
 /// - `__EGL_VENDOR_LIBRARY_FILENAMES`, the EGL vendor manifests without NVIDIA's, for the GL
 ///   fallback.
 ///
-/// `discrete` sets only `ZED_DEVICE_ID`. `auto` sets nothing, except that the start-up probe
-/// (the `effective` function) asks for the discrete card on a machine on mains power that has
-/// one, so a laptop on its charger uses it and a laptop on battery leaves it asleep.
+/// `discrete` sets only `ZED_DEVICE_ID`. At startup, `auto` uses `integrated` on battery
+/// and selects a discrete card on mains when one is available. In other cases the renderer
+/// chooses the card.
 mod gpu {
     use std::{
         env, fs,
@@ -401,8 +401,14 @@ mod gpu {
             &cards,
             power_source(Path::new("/sys/class/power_supply")),
         );
-        if preference != requested {
-            eprintln!("render.gpu=auto: on mains power with a discrete card, using discrete");
+        match (requested, preference) {
+            (Preference::Auto, Preference::Integrated) => {
+                eprintln!("render.gpu=auto: on battery power, using integrated");
+            }
+            (Preference::Auto, Preference::Discrete) => {
+                eprintln!("render.gpu=auto: on mains power with a discrete card, using discrete");
+            }
+            _ => {}
         }
         let card = pick(&cards, preference).cloned();
         let mut choice = Choice {
@@ -476,18 +482,16 @@ mod gpu {
 
     /// The effective preference after the start-up probe.
     ///
-    /// `auto` asks for the discrete card only on a machine on mains power that has one, so
-    /// `ZED_DEVICE_ID` sorts it first without touching any other case. On battery, with no
-    /// discrete card, or with no mains reading, `auto` is left to the renderer as before. An
-    /// explicit `integrated` or `discrete` is the user's choice and is returned unchanged.
+    /// On battery, `auto` uses `integrated`. On mains, `auto` selects a discrete card when
+    /// available. The renderer handles the remaining `auto` cases and explicit choices keep
+    /// their requested preference.
     pub fn effective(preference: Preference, cards: &[Card], power: Power) -> Preference {
-        if preference == Preference::Auto
-            && power == Power::Mains
-            && pick(cards, Preference::Discrete).is_some()
-        {
-            Preference::Discrete
-        } else {
-            preference
+        match (preference, power) {
+            (Preference::Auto, Power::Battery) => Preference::Integrated,
+            (Preference::Auto, Power::Mains) if pick(cards, Preference::Discrete).is_some() => {
+                Preference::Discrete
+            }
+            _ => preference,
         }
     }
 
@@ -752,7 +756,7 @@ mod gpu {
         }
 
         #[test]
-        fn auto_asks_for_the_discrete_card_only_on_mains_power_with_one() {
+        fn auto_uses_integrated_on_battery_and_discrete_on_mains_when_available() {
             let intel = card("0000:00:02.0", INTEL, 0xa7ab, true);
             let nvidia = card("0000:01:00.0", NVIDIA, 0x2d98, false);
             let apu = card("0000:05:00.0", AMD, 0x1681, true);
@@ -763,7 +767,11 @@ mod gpu {
             );
             assert_eq!(
                 effective(Preference::Auto, &both, Power::Battery),
-                Preference::Auto
+                Preference::Integrated
+            );
+            assert_eq!(
+                effective(Preference::Auto, &both[..1], Power::Battery),
+                Preference::Integrated
             );
             assert_eq!(
                 effective(Preference::Auto, &both, Power::Unknown),
