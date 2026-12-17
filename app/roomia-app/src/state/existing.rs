@@ -252,7 +252,12 @@ fn filter_leftovers_with_job_processes(
     let job_tree = tree(processes, job_roots);
     let mut split = Leftovers::default();
     for leftover in leftovers {
-        if own_tree.contains(&leftover.pid) {
+        let command_line = job_processes
+            .iter()
+            .find(|process| process.pid == leftover.pid)
+            .map(|process| process.command_line.as_slice())
+            .unwrap_or_default();
+        if own_tree.contains(&leftover.pid) || is_never_leftover(&leftover.name, command_line) {
             continue;
         }
         if job_tree.contains(&leftover.pid) {
@@ -296,6 +301,23 @@ fn job_worktree_dirs(room: &Path) -> Vec<PathBuf> {
     roomia_core::room::Room::open(room)
         .and_then(|room| roomia_core::workspace::process_worktree_dirs(&room))
         .unwrap_or_default()
+}
+
+/// Processes that are never the old leader's leftovers: the app itself, a roomia MCP server, and
+/// cargo or rustc builds started from the old session. Replaced binaries (`... (deleted)`) are
+/// grouped apart by the caller.
+fn is_never_leftover(name: &str, command_line: &[OsString]) -> bool {
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    let is_roomia = command_line
+        .first()
+        .and_then(|program| Path::new(program).file_name())
+        .is_some_and(|program| program.to_string_lossy().starts_with("roomia"));
+    matches!(name, "roomia-app" | "cargo" | "rustc")
+        || (is_roomia
+            && command_line
+                .iter()
+                .skip(1)
+                .any(|argument| argument == "mcp"))
 }
 
 fn is_job_runner(command_line: &[OsString]) -> bool {
@@ -535,6 +557,31 @@ mod tests {
         assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
         assert!(split.jobs.is_empty());
         assert!(split.replaced.is_empty());
+    }
+
+    #[test]
+    fn filter_leftovers_skips_what_is_not_the_old_leaders() {
+        let processes = [fake_process(100, 1)];
+        let details = [job_process(500, &["/usr/bin/roomia", "mcp"], None)];
+        let split = filter_leftovers_with_job_processes(
+            100,
+            &[],
+            &processes,
+            &details,
+            &[],
+            vec![
+                leftover(900, "roomia-app"),
+                leftover(500, "roomia"),
+                leftover(501, "cargo"),
+                leftover(502, "rustc"),
+                leftover(503, "roomia (deleted)"),
+                leftover(200, "sleep"),
+            ],
+        );
+        assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
+        assert_eq!(split.replaced, vec![leftover(503, "roomia (deleted)")]);
+        let none = filter_leftovers(100, &[], &processes, vec![leftover(501, "cargo")]);
+        assert_eq!(none.into_resume(), Resume::Ready);
     }
 
     #[test]
