@@ -206,7 +206,7 @@ On Windows the senior role runs inside [roomwrap](https://github.com/MatMoreiraG
 
    It builds and installs `roomia.exe` and `roomwrap.exe` into cargo's bin folder (usually `%USERPROFILE%\.cargo\bin`), so roomia finds roomwrap next to itself. roomwrap is built from a fixed commit the script was tested with; `-RoomwrapRev` takes another full commit hash or a release tag, never a branch (a tag can still be moved, so a commit is safer).
 
-3. At the end it shows one Windows administrator prompt, for `roomwrap --allow-loopback`, run from a copy of the exact `roomwrap.exe` it just built, checked by its hash in a folder only administrators can write. That lets agents in the sandbox reach `localhost`, such as a dev server or a local model. If you decline, everything else still works; you can run that command later from an elevated prompt. `-SkipLoopback` skips the step.
+3. At the end it shows one Windows administrator prompt, that does what `roomwrap --allow-loopback` does with Windows' own `CheckNetIsolation`, so nothing built on your machine runs as an administrator. That lets agents in the sandbox reach `localhost`, such as a dev server or a local model. If you decline, everything else still works; you can run that command later from an elevated prompt. `-SkipLoopback` skips the step.
 
 4. Check that it works:
 

@@ -18,8 +18,9 @@ It builds and installs, with cargo, into cargo's bin folder (usually
 
 roomia finds roomwrap.exe next to roomia.exe, so both go to the same folder.
 
-Last, it runs `roomwrap --allow-loopback` once as an administrator, which
-shows one Windows administrator prompt. That lets sandboxed agents with the
+Last, it does what `roomwrap --allow-loopback` does, as an administrator,
+with Windows' own CheckNetIsolation (nothing built here runs elevated),
+which shows one Windows administrator prompt. That lets sandboxed agents with the
 network on reach localhost (a dev server, a local model). Declining is fine:
 everything else works, and you can run that command later from an elevated
 prompt.
@@ -111,37 +112,46 @@ if ($SkipLoopback) {
     Write-Host 'Skipped the localhost step. Later, from an elevated prompt: roomwrap --allow-loopback'
 } else {
     Write-Host 'Letting sandboxed agents reach localhost (one administrator prompt)...'
-    # The elevated step runs a copy of the roomwrap.exe just built, in a new folder under
-    # Program Files, which only administrators can write, and only if the copy is byte for byte
-    # what was built. So nothing running as you can swap the file while the prompt is open.
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $roomwrap).Hash
-    $source = $roomwrap.Replace("'", "''")
-    $elevated = @"
-`$ErrorActionPreference = 'Stop'
-`$dir = Join-Path `$env:ProgramFiles ('roomwrap-setup-' + [guid]::NewGuid())
-New-Item -ItemType Directory -Path `$dir | Out-Null
-try {
-    `$exe = Join-Path `$dir 'roomwrap.exe'
-    Copy-Item -LiteralPath '$source' -Destination `$exe
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath `$exe).Hash -ne '$hash') { exit 86 }
-    & `$exe --allow-loopback
-    exit `$LASTEXITCODE
-} finally {
-    Remove-Item -LiteralPath `$dir -Recurse -Force -ErrorAction SilentlyContinue
+    # Nothing built here runs as an administrator: the elevated step only asks Windows' own
+    # CheckNetIsolation to exempt roomwrap's 16 fixed app container names (rw.loopback.0 to
+    # rw.loopback.15) from the loopback block, which is all `roomwrap --allow-loopback` does.
+    # The script is fixed text with no path or value from this machine in it.
+    $elevated = @'
+$ErrorActionPreference = 'Stop'
+$check = Join-Path ([Environment]::SystemDirectory) 'CheckNetIsolation.exe'
+foreach ($sid in @(
+        'S-1-15-2-4016642594-3636618011-2081281281-2658856147-2142929836-2720103642-1625546462',
+        'S-1-15-2-1382939327-1382183779-2831961716-3104166558-1809183084-2875651095-2234446666',
+        'S-1-15-2-1389486636-873520823-517768898-684196117-2719723066-3123862759-3989267434',
+        'S-1-15-2-3432125184-4206106509-1278292891-3450388667-1276726877-3786974268-3236001814',
+        'S-1-15-2-1182294224-2961940169-2244978875-3688749824-1875039866-4187558027-2331860617',
+        'S-1-15-2-3564913618-848891897-2341641505-4168172922-3547056259-2498305579-1624996124',
+        'S-1-15-2-676091887-2403884219-2254686772-2293542819-2832829509-1699210794-3892345713',
+        'S-1-15-2-3434474844-302984877-4032770267-1602188596-1419167984-4195869987-2513970316',
+        'S-1-15-2-1006640097-1327562655-2188854540-2044333200-3343376219-2245045718-3673449499',
+        'S-1-15-2-3309422193-2241480175-2004624112-4243034943-802586100-3789134437-1799197845',
+        'S-1-15-2-765164954-1826246109-922143027-1870896031-3681441625-405860924-1949909679',
+        'S-1-15-2-1926355572-3878869480-449977702-1358729192-2063403186-202962732-771560262',
+        'S-1-15-2-2532940274-2350802562-1130631196-2980081440-1305115608-3289976991-604131999',
+        'S-1-15-2-351146617-1864747828-2896895489-1963761758-2146698233-1325662811-4046095190',
+        'S-1-15-2-3379134185-689245709-1142378396-3218636508-38574502-3241623899-754308806',
+        'S-1-15-2-222220859-3827701507-975033483-2381902613-915276634-3732361404-578005983'
+    )) {
+    & $check LoopbackExempt -a "-p=$sid" | Out-Null
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-"@
+exit 0
+'@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($elevated))
-    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
     try {
         $step = Start-Process -FilePath $powershell `
             -ArgumentList @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) `
             -Verb RunAs -Wait -PassThru -WindowStyle Hidden
         if ($step.ExitCode -eq 0) {
             Write-Host 'Done: sandboxed agents can reach localhost.'
-        } elseif ($step.ExitCode -eq 86) {
-            Write-Warning "roomwrap.exe changed after it was built, so the administrator step did not run it. Reinstall, or run 'roomwrap --allow-loopback' yourself from an elevated prompt."
         } else {
-            Write-Warning "roomwrap --allow-loopback failed with exit code $($step.ExitCode). Agents still work, without localhost."
+            Write-Warning "CheckNetIsolation failed with exit code $($step.ExitCode). Agents still work, without localhost. Later, from an elevated prompt: roomwrap --allow-loopback"
         }
     } catch {
         Write-Warning 'The administrator prompt was declined. Agents still work, without localhost. Later, from an elevated prompt: roomwrap --allow-loopback'
