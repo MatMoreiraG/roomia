@@ -14,7 +14,7 @@
 //! before the check, so the signal can never reach a process that took the id afterwards.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -639,6 +639,24 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
+/// `current` and every descendant of it in `processes` (each entry is `(pid, parent_pid)`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn self_and_descendants(processes: &[(u32, u32)], current: u32) -> BTreeSet<u32> {
+    let mut excluded = BTreeSet::from([current]);
+    loop {
+        let before = excluded.len();
+        for &(pid, parent) in processes {
+            if excluded.contains(&parent) {
+                excluded.insert(pid);
+            }
+        }
+        if excluded.len() == before {
+            break;
+        }
+    }
+    excluded
+}
+
 #[cfg(target_os = "linux")]
 mod process {
     use anyhow::{Result, bail};
@@ -747,12 +765,19 @@ mod process {
         os::ancestors(pid)
     }
 
-    /// Live processes carrying the run id, apart from known clipboard helpers.
+    /// Live processes carrying the run id, apart from the current process tree and known clipboard
+    /// helpers.
     pub(super) fn carrying(run: &str) -> Vec<LeftoverProcess> {
+        if run.is_empty() {
+            return Vec::new();
+        }
         let marker = marker(run);
-        let mut processes: Vec<_> = os::list()
+        let all = os::list();
+        let pairs: Vec<(u32, u32)> = all.iter().map(|info| (info.pid, info.parent)).collect();
+        let excluded = super::self_and_descendants(&pairs, std::process::id());
+        let mut processes: Vec<_> = all
             .into_iter()
-            .filter(|info| !info.exited)
+            .filter(|info| !info.exited && !excluded.contains(&info.pid))
             .filter(|info| matches!(os::environ_has(info.pid, &marker), Ok(Some(true))))
             .filter_map(|info| {
                 let pid = info.pid;
@@ -1604,5 +1629,38 @@ mod tests {
         assert!(matches!(resume_choice(&rec), TakeOver::No(_)));
         rec.program = "cursor".into();
         assert!(matches!(resume_choice(&rec), TakeOver::No(_)));
+    }
+
+    #[test]
+    fn self_and_descendants_excludes_current_tree_and_keeps_others() {
+        // Deliberately unsorted so grandchildren appear before their parents.
+        let processes = [
+            (103, 102), // grandchild of current (e.g. MCP server)
+            (102, 101), // child of child
+            (101, 100), // direct child of current
+            (100, 50),  // current process
+            (50, 1),    // parent of current
+            (51, 50),   // sibling of current
+            (200, 1),   // unrelated leftover
+            (201, 200), // child of unrelated leftover
+        ];
+        let excluded = self_and_descendants(&processes, 100);
+        assert_eq!(excluded, BTreeSet::from([100, 101, 102, 103]));
+    }
+
+    #[test]
+    fn self_and_descendants_handles_cycles_and_missing_current() {
+        let processes = [
+            (1, 0),
+            (5, 5),   // self-parented
+            (10, 11), // cycle
+            (11, 10),
+            (20, 1),
+        ];
+        assert_eq!(self_and_descendants(&processes, 999), BTreeSet::from([999]));
+        assert_eq!(
+            self_and_descendants(&processes, 10),
+            BTreeSet::from([10, 11])
+        );
     }
 }
