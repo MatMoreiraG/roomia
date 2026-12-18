@@ -258,7 +258,7 @@ Install and sign in to each CLI the way its own docs say. roomia never reads the
 
 You need at least one leader CLI to do anything useful: `claude`, `codex`, `agy`, `opencode` or `copilot` can all lead a room through `roomia lead`. `cursor` and `devin` only take delegated calls and cannot lead.
 
-The `local` agent is optional; skip it unless you want to run a model on your own machine. It drives OpenCode against a local server you set up yourself; [docs/local-models.md](docs/local-models.md) has the steps and what roomia checks. roomia can also use a control command that starts and stops the server (`llm-local` by default, `ROOMIA_LOCAL_CTL` to name another). That command is not part of roomia; it is the project's own setup. Without it, roomia never starts or stops a server.
+The `local` agent is optional; skip it unless you want to run a model on your own machine. It drives OpenCode against a local server you set up yourself; [docs/local-models.md](docs/local-models.md) has the steps and what roomia checks. roomia can also use a control command that starts and stops the server (`llm-local` by default, `ROOMIA_LOCAL_CTL` to name another). That command is not part of roomia: write or pick your own. Without it, roomia never starts or stops a server.
 
 Cursor and Devin count as installed only when their CLI is on PATH and logged in (`agent status` / `devin auth status` exit 0).
 
