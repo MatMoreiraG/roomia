@@ -399,7 +399,14 @@ impl Default for Config {
 
 /// Sign-in variables per service that another account's session may carry.
 const AUTH_VARS: &[(&str, &[&str])] = &[
-    ("claude", &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]),
+    (
+        "claude",
+        &[
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+        ],
+    ),
     ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
 ];
 

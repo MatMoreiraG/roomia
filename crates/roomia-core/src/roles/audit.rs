@@ -588,6 +588,8 @@ pub(crate) fn git_hooks(
             "SSH_AUTH_SOCK",
             "GH_TOKEN",
             "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
             "GIT_ASKPASS",
             "SSH_ASKPASS",
         ] {
