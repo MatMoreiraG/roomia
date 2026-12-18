@@ -51,7 +51,7 @@ fn claude_fixture() {
     assert!(matches!(
         items[2].kind,
         ChatKind::Command {
-            status: CommandStatus::Done,
+            status: CommandStatus::Completed,
             ..
         }
     ));
@@ -104,7 +104,7 @@ fn codex_pending_then_completed_command() {
     assert!(matches!(
         items[0].kind,
         ChatKind::Command {
-            status: CommandStatus::Pending,
+            status: CommandStatus::Running,
             exit_code: None,
             ..
         }
@@ -216,4 +216,134 @@ fn partial_line_is_skipped_then_whole_line_parses() {
     let items = parse_line("claude", &mut state, line, 40);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].offset, 40);
+}
+
+const BASH_REQUEST: &str = r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"rm -rf x"}}]}}"#;
+
+fn command(item: &ChatItem) -> (&str, CommandStatus, bool) {
+    match &item.kind {
+        ChatKind::Command {
+            command,
+            status,
+            deviation,
+            ..
+        } => (command, *status, *deviation),
+        other => panic!("not a command: {other:?}"),
+    }
+}
+
+#[test]
+fn claude_request_is_requested() {
+    let items = run("claude", &[BASH_REQUEST]);
+    assert_eq!(command(&items[0]).1, CommandStatus::Requested);
+}
+
+#[test]
+fn claude_denial_matches_request() {
+    let items = run(
+        "claude",
+        &[
+            BASH_REQUEST,
+            r#"{"type":"result","result":"no","permission_denials":[{"tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":"rm -rf x"}}]}"#,
+        ],
+    );
+    let commands: Vec<_> = items
+        .iter()
+        .filter(|item| matches!(item.kind, ChatKind::Command { .. }))
+        .collect();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[1].event_id.as_deref(), Some("t1"));
+    assert_eq!(commands[1].offset, commands[0].offset);
+    assert_eq!(
+        command(commands[1]),
+        ("rm -rf x", CommandStatus::Denied, false)
+    );
+}
+
+#[test]
+fn claude_unmatched_denial_is_own_command() {
+    let items = run(
+        "claude",
+        &[
+            r#"{"type":"result","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"cargo test"}},{"tool_name":"WebFetch","tool_input":{}}]}"#,
+        ],
+    );
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        command(&items[0]),
+        ("cargo test", CommandStatus::Denied, false)
+    );
+    assert_eq!(
+        command(&items[1]),
+        ("WebFetch", CommandStatus::Denied, false)
+    );
+    assert_ne!(items[0].event_id, items[1].event_id);
+}
+
+#[test]
+fn claude_request_without_result_is_unknown_after_finish() {
+    let mut state = ChatParseState::new("job1");
+    let first = parse_line("claude", &mut state, BASH_REQUEST, 7);
+    let closing = finish(&mut state);
+    assert_eq!(closing.len(), 1);
+    assert_eq!(closing[0].event_id, first[0].event_id);
+    assert_eq!(closing[0].offset, 7);
+    assert_eq!(command(&closing[0]).1, CommandStatus::Unknown);
+    assert!(finish(&mut state).is_empty());
+}
+
+#[test]
+fn codex_started_then_completed() {
+    let mut state = ChatParseState::new("job1");
+    let started = parse_line(
+        "codex",
+        &mut state,
+        r#"{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls"}}"#,
+        0,
+    );
+    assert_eq!(command(&started[0]).1, CommandStatus::Running);
+    let done = parse_line(
+        "codex",
+        &mut state,
+        r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"ls","exit_code":0}}"#,
+        9,
+    );
+    assert_eq!(command(&done[0]).1, CommandStatus::Completed);
+    assert!(finish(&mut state).is_empty());
+}
+
+#[test]
+fn codex_nonzero_exit_is_failed() {
+    let items = run(
+        "codex",
+        &[
+            r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"false","exit_code":2}}"#,
+        ],
+    );
+    assert_eq!(command(&items[0]).1, CommandStatus::Failed);
+}
+
+#[test]
+fn deviations_follow_expected_list() {
+    let mut items = run(
+        "codex",
+        &[
+            r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"cargo fmt","exit_code":0}}"#,
+            r#"{"type":"item.completed","item":{"id":"c2","type":"command_execution","command":"rm -rf x","exit_code":0}}"#,
+        ],
+    );
+    mark_deviations(&mut items, &["cargo fmt".to_owned()]);
+    assert!(!command(&items[0]).2);
+    assert!(command(&items[1]).2);
+}
+
+#[test]
+fn no_commands_no_deviation() {
+    let mut items = run(
+        "claude",
+        &[r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"hi"}]}}"#],
+    );
+    let before = items.clone();
+    mark_deviations(&mut items, &["cargo fmt".to_owned()]);
+    assert_eq!(items, before);
 }

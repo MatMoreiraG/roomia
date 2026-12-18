@@ -14,6 +14,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::expected_shell::within;
+
 #[cfg(test)]
 mod tests;
 
@@ -43,6 +45,8 @@ pub enum ChatKind {
         command: String,
         status: CommandStatus,
         exit_code: Option<i32>,
+        /// Outside the expected shell commands. Set by [`mark_deviations`].
+        deviation: bool,
     },
     /// A file the agent changed.
     FileChange {
@@ -64,12 +68,18 @@ pub enum ChatKind {
 /// How far a command has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandStatus {
-    /// Started, no result yet.
-    Pending,
+    /// The provider asked to run it; nothing else seen yet.
+    Requested,
+    /// The provider reported that execution started.
+    Running,
     /// Finished successfully.
-    Done,
+    Completed,
     /// Finished with an error or a non-zero exit code.
     Failed,
+    /// The permission system refused it explicitly.
+    Denied,
+    /// Requested, but the log ends without a trustworthy outcome.
+    Unknown,
 }
 
 /// What happened to a changed file.
@@ -120,6 +130,13 @@ pub fn detect_family(adapter: &str) -> Option<ChatFamily> {
     }
 }
 
+/// A command that has been requested or started and has no outcome yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenCommand {
+    command: String,
+    offset: u64,
+}
+
 /// State kept between lines of one job log.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatParseState {
@@ -127,7 +144,7 @@ pub struct ChatParseState {
     /// Last agent text of the current turn: event id, offset and text.
     last_text: Option<(String, u64, String)>,
     /// Commands started but not finished, by tool call id.
-    open_commands: HashMap<String, String>,
+    open_commands: HashMap<String, OpenCommand>,
     /// Plain text collected so far for adapters that print no JSON.
     plain: String,
     /// Offset of the first plain line.
@@ -188,8 +205,28 @@ impl ChatParseState {
     }
 
     fn end_turn(&mut self) {
+        // Open commands survive the turn: only `finish` or an outcome closes them.
         self.last_text = None;
-        self.open_commands.clear();
+    }
+
+    fn command_item(
+        &self,
+        offset: u64,
+        id: Option<String>,
+        command: &str,
+        status: CommandStatus,
+        exit_code: Option<i32>,
+    ) -> ChatItem {
+        self.item(
+            offset,
+            id,
+            ChatKind::Command {
+                command: command.to_owned(),
+                status,
+                exit_code,
+                deviation: false,
+            },
+        )
     }
 }
 
@@ -226,6 +263,40 @@ pub fn parse_line(
         ChatFamily::Cursor => cursor(state, &event, offset),
         ChatFamily::OpenCode => opencode(state, &event, offset),
         ChatFamily::Devin => Vec::new(),
+    }
+}
+
+/// Call once when the log has ended. Every command still without an outcome
+/// is returned again, under its event id, as [`CommandStatus::Unknown`].
+pub fn finish(state: &mut ChatParseState) -> Vec<ChatItem> {
+    let mut open: Vec<_> = std::mem::take(&mut state.open_commands)
+        .into_iter()
+        .collect();
+    open.sort_by(|a, b| (a.1.offset, &a.0).cmp(&(b.1.offset, &b.0)));
+    open.into_iter()
+        .map(|(id, open)| {
+            state.command_item(
+                open.offset,
+                Some(id),
+                &open.command,
+                CommandStatus::Unknown,
+                None,
+            )
+        })
+        .collect()
+}
+
+/// Sets `deviation` on every command that is not within `expected`, using the
+/// same rule as the final classification. Other items are left alone, so a log
+/// without commands never deviates.
+pub fn mark_deviations(items: &mut [ChatItem], expected: &[String]) {
+    for item in items {
+        if let ChatKind::Command {
+            command, deviation, ..
+        } = &mut item.kind
+        {
+            *deviation = !within(expected, command);
+        }
     }
 }
 
@@ -312,15 +383,19 @@ fn claude(state: &mut ChatParseState, event: &Value, offset: u64) -> Vec<ChatIte
                         match block["name"].as_str() {
                             Some("Bash") => {
                                 if let Some(command) = input["command"].as_str() {
-                                    state.open_commands.insert(id.clone(), command.to_owned());
-                                    items.push(state.item(
+                                    state.open_commands.insert(
+                                        id.clone(),
+                                        OpenCommand {
+                                            command: command.to_owned(),
+                                            offset,
+                                        },
+                                    );
+                                    items.push(state.command_item(
                                         offset,
                                         Some(id),
-                                        ChatKind::Command {
-                                            command: command.to_owned(),
-                                            status: CommandStatus::Pending,
-                                            exit_code: None,
-                                        },
+                                        command,
+                                        CommandStatus::Requested,
+                                        None,
                                     ));
                                 }
                             }
@@ -362,20 +437,19 @@ fn claude(state: &mut ChatParseState, event: &Value, offset: u64) -> Vec<ChatIte
                 if block["type"] != "tool_result" {
                     continue;
                 }
-                if let Some(command) = state.open_commands.remove(id) {
+                if let Some(open) = state.open_commands.remove(id) {
                     let failed = block["is_error"].as_bool() == Some(true);
-                    items.push(state.item(
+                    let status = if failed {
+                        CommandStatus::Failed
+                    } else {
+                        CommandStatus::Completed
+                    };
+                    items.push(state.command_item(
                         offset,
                         Some(id.to_owned()),
-                        ChatKind::Command {
-                            command,
-                            status: if failed {
-                                CommandStatus::Failed
-                            } else {
-                                CommandStatus::Done
-                            },
-                            exit_code: None,
-                        },
+                        &open.command,
+                        status,
+                        None,
                     ));
                 }
             }
@@ -385,6 +459,9 @@ fn claude(state: &mut ChatParseState, event: &Value, offset: u64) -> Vec<ChatIte
                 && let Some(text) = event["result"].as_str()
             {
                 items.extend(state.agent_text(offset, Some("result".to_owned()), text, true));
+            }
+            for denial in event["permission_denials"].as_array().into_iter().flatten() {
+                items.extend(claude_denial(state, denial, offset));
             }
             let usage = &event["usage"];
             if usage.is_object() {
@@ -407,6 +484,34 @@ fn claude(state: &mut ChatParseState, event: &Value, offset: u64) -> Vec<ChatIte
     items
 }
 
+/// One entry of `permission_denials`. A denial of a known request marks that
+/// command Denied (same id and offset); any other denial that names a command
+/// or tool becomes a Denied command of its own.
+fn claude_denial(state: &mut ChatParseState, denial: &Value, offset: u64) -> Option<ChatItem> {
+    let id = denial["tool_use_id"].as_str();
+    if let Some(id) = id
+        && let Some(open) = state.open_commands.remove(id)
+    {
+        return Some(state.command_item(
+            open.offset,
+            Some(id.to_owned()),
+            &open.command,
+            CommandStatus::Denied,
+            None,
+        ));
+    }
+    let name = denial["tool_name"].as_str();
+    let command = denial["tool_input"]["command"]
+        .as_str()
+        .filter(|_| name.is_none() || name == Some("Bash"))
+        .or(name)?;
+    let event_id = match id {
+        Some(id) => id.to_owned(),
+        None => state.next_id("denied", offset),
+    };
+    Some(state.command_item(offset, Some(event_id), command, CommandStatus::Denied, None))
+}
+
 fn codex(state: &mut ChatParseState, event: &Value, offset: u64) -> Vec<ChatItem> {
     let item = &event["item"];
     let id = item["id"].as_str().map(str::to_owned);
@@ -422,22 +527,27 @@ fn codex(state: &mut ChatParseState, event: &Value, offset: u64) -> Vec<ChatItem
                         .as_i64()
                         .and_then(|code| i32::try_from(code).ok());
                     let status = if !done {
-                        CommandStatus::Pending
+                        CommandStatus::Running
                     } else if exit_code.is_some_and(|code| code != 0) || item["status"] == "failed"
                     {
                         CommandStatus::Failed
                     } else {
-                        CommandStatus::Done
+                        CommandStatus::Completed
                     };
-                    vec![state.item(
-                        offset,
-                        id,
-                        ChatKind::Command {
-                            command: command.to_owned(),
-                            status,
-                            exit_code,
-                        },
-                    )]
+                    if let Some(id) = &id {
+                        if done {
+                            state.open_commands.remove(id);
+                        } else {
+                            state.open_commands.insert(
+                                id.clone(),
+                                OpenCommand {
+                                    command: command.to_owned(),
+                                    offset,
+                                },
+                            );
+                        }
+                    }
+                    vec![state.command_item(offset, id, command, status, exit_code)]
                 }
                 Some("agent_message") if done => item["text"]
                     .as_str()

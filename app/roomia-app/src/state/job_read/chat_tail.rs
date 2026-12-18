@@ -461,17 +461,18 @@ mod tests {
                 command: "ls".into(),
                 status,
                 exit_code: None,
+                deviation: false,
             },
         };
         let mut items = vec![msg("a", "one")];
-        retain_items(&mut items, vec![command(CommandStatus::Pending)]);
+        retain_items(&mut items, vec![command(CommandStatus::Requested)]);
         retain_items(&mut items, vec![msg("b", "two")]);
-        retain_items(&mut items, vec![command(CommandStatus::Done)]);
+        retain_items(&mut items, vec![command(CommandStatus::Completed)]);
         assert_eq!(items.len(), 3);
         assert!(matches!(
             items[1].kind,
             ChatKind::Command {
-                status: CommandStatus::Done,
+                status: CommandStatus::Completed,
                 ..
             }
         ));
