@@ -418,14 +418,6 @@ fn read_preview(
 }
 
 impl RoomiaApp {
-    /// The open chat's room and job.
-    #[allow(dead_code)] // read by the chair tiles
-    pub(super) fn chat_open(&self) -> Option<(&Path, &str)> {
-        self.chat
-            .as_ref()
-            .map(|chat| (chat.state.room.as_path(), chat.state.job_id.as_str()))
-    }
-
     /// The state whose text a chair tile shows: the open chat's, else the preview's.
     fn chat_source(&self, room: &Path, job_id: &str) -> Option<&ChatState> {
         self.chat
@@ -558,7 +550,6 @@ impl RoomiaApp {
     }
 
     /// Opens the chat of `job_id` over the center area; `origin` is the tab Back returns to.
-    #[allow(dead_code)] // called by the chair tiles
     pub(super) fn open_chat(
         &mut self,
         room: PathBuf,
