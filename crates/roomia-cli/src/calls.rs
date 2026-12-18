@@ -2530,12 +2530,11 @@ fn model_refusal(account: &str, adapter: &str, model: &str, plan: &str) -> Strin
     )
 }
 
-/// A role above the agent's highest one that `agent_limits` locks cannot work, so it is refused
+/// A role that `agent_limits` locks for the agent (above its highest one, or the fallback role
+/// when the senior role is disabled) cannot work, so it is refused
 /// before any approval or spend; the reason is the table's.
 fn refuse_locked_role(adapter: &str, grant: &roles::Grant) -> Result<()> {
-    if grant.above.is_some()
-        && let Some(reason) = roomia_core::contract::role_refusal(adapter, grant.role)
-    {
+    if let Some(reason) = roomia_core::contract::role_refusal(adapter, grant.role) {
         anyhow::bail!("{reason} No job was started.");
     }
     Ok(())
@@ -2592,6 +2591,20 @@ mod tests {
             above: None,
         };
         assert!(refuse_locked_role("local", &inside).is_ok());
+    }
+
+    #[test]
+    fn a_fallback_role_locked_for_devin_is_refused_up_front() {
+        let locked = roles::Role::ALL
+            .into_iter()
+            .find(|role| roomia_core::contract::role_refusal("devin", *role).is_some())
+            .expect("devin locks a role");
+        let grant = roles::Grant {
+            role: locked,
+            above: None,
+        };
+        let error = refuse_locked_role("devin", &grant).unwrap_err().to_string();
+        assert!(error.contains("No job was started."));
     }
     use roomia_core::call_policy::{
         Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,
