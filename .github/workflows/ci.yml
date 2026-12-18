@@ -109,6 +109,46 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows
+      - name: Installer script parses
+        shell: powershell
+        run: |
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\packaging\windows\install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 }
+          # roomwrap is pinned to a commit, never a branch.
+          $pin = ($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'RoomwrapRev' }).DefaultValue.Value
+          if ($pin -cnotmatch '^[0-9a-f]{40}$') { Write-Error "install.ps1 pins roomwrap to '$pin', not a commit"; exit 1 }
+          # The SIDs the administrator step exempts must be the ones Windows derives for
+          # roomwrap's loopback names, rw.loopback.0 to rw.loopback.15.
+          Add-Type -Namespace RoomiaCi -Name Sid -MemberDefinition @'
+          [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+          public static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
+          [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+          public static extern bool ConvertSidToStringSid(IntPtr sid, out string text);
+          '@
+          $want = foreach ($i in 0..15) {
+            $p = [IntPtr]::Zero
+            if ([RoomiaCi.Sid]::DeriveAppContainerSidFromAppContainerName("rw.loopback.$i", [ref]$p) -ne 0) { Write-Error "derive rw.loopback.$i failed"; exit 1 }
+            $t = $null
+            [RoomiaCi.Sid]::ConvertSidToStringSid($p, [ref]$t) | Out-Null
+            $t
+          }
+          $have = [regex]::Matches((Get-Content -Raw packaging\windows\install.ps1), "'(S-1-15-2-[0-9-]+)'") | ForEach-Object { $_.Groups[1].Value }
+          if (($want -join ',') -cne ($have -join ',')) { Write-Error "loopback SIDs in install.ps1 differ from Windows':`n$($want -join "`n")"; exit 1 }
+      - name: Installer's administrator step exempts the loopback names
+        shell: powershell
+        run: |
+          # The runner is an administrator, so the step's script runs as is, then is undone.
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\packaging\windows\install.ps1", [ref]$null, [ref]$null)
+          $here = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.VariablePath.UserPath -eq 'elevated' }, $true) | Select-Object -First 1
+          $script = $here.Right.Expression.Value
+          powershell -NoProfile -NonInteractive -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script)))
+          if ($LASTEXITCODE -ne 0) { Write-Error "the step failed with $LASTEXITCODE"; exit 1 }
+          $listed = CheckNetIsolation.exe LoopbackExempt -s | Out-String
+          $sids = [regex]::Matches((Get-Content -Raw packaging\windows\install.ps1), "'(S-1-15-2-[0-9-]+)'") | ForEach-Object { $_.Groups[1].Value }
+          $missing = $sids | Where-Object { $listed -notmatch [regex]::Escape($_) }
+          foreach ($sid in $sids) { CheckNetIsolation.exe LoopbackExempt -d "-p=$sid" | Out-Null }
+          if ($missing) { Write-Error "not exempted: $missing`n$listed"; exit 1 }
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
 

@@ -550,7 +550,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         applies: Applies::Live,
         default: DefaultValue::Bool(crate::roles::SENIOR_DEFAULT),
         help: "Let called agents build and test with a shell. Off: a call that asks for it is \
-               refused. On by default only on Linux, where the sandbox is real. Only you can \
+               refused. On by default only on Linux, where the sandbox is tested end to end; on Windows and macOS it runs inside roomwrap once you turn it on. Only you can \
                change it; the leader never can.",
     },
 ];
