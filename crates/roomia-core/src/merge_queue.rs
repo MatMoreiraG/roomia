@@ -76,6 +76,12 @@ fn hold_gate(
     free.is_some_and(|free| free < floor) && running_gates > 0 && waited < max_wait
 }
 
+/// Whether a gate about to start waits for a slot: `running_gates` already reach `max_parallel`.
+/// With none running the gate starts, whatever the cap.
+fn hold_gate_slot(running_gates: usize, max_parallel: usize) -> bool {
+    running_gates > 0 && running_gates >= max_parallel
+}
+
 /// The blocked reason of a gate that was killed by SIGKILL or timed out while free memory was
 /// under the floor, in plain words; `None` for any other failure (issue 245).
 fn out_of_memory_reason(run: &TestOutcome, id: &str) -> Option<String> {
@@ -1247,7 +1253,7 @@ impl Step<'_> {
         ));
         let admission = policy.admission.gate(self.room.path());
         if let Some(gate) = &admission {
-            self.hold_for_memory(gate);
+            self.hold_gate_slot(gate, policy.merge.max_parallel_gates);
         }
         let opts = RunOpts {
             timeout: policy.merge.test_timeout,
@@ -1289,25 +1295,39 @@ impl Step<'_> {
         })
     }
 
-    /// Holds this gate while free memory is under [`test_runner::GATE_MEM_FLOOR`] and another
-    /// gate runs (issue 245), for at most [`MEM_HOLD_MAX`]; then it starts anyway.
-    fn hold_for_memory(&self, gate: &admission::Gate) {
-        let began = Instant::now();
-        let mut noted = false;
-        while hold_gate(
-            roomia_platform::memory::available(),
-            test_runner::GATE_MEM_FLOOR,
-            admission::running_gates(gate),
-            began.elapsed(),
-            MEM_HOLD_MAX,
-        ) && !self.cancel.requested()
-        {
-            if !noted {
-                noted = true;
-                self.log
-                    .line("holding the gate: low free memory while another gate runs");
+    /// Holds this gate while `max_parallel` gates already run, without a time limit, and while
+    /// free memory is under [`test_runner::GATE_MEM_FLOOR`] and another gate runs (issue 245),
+    /// for at most [`MEM_HOLD_MAX`] of memory waiting (the slot wait does not count); then it starts anyway.
+    fn hold_gate_slot(&self, gate: &admission::Gate, max_parallel: usize) {
+        let mut mem_waited = Duration::ZERO;
+        let mut noted_slot = false;
+        let mut noted_mem = false;
+        while !self.cancel.requested() {
+            let running = admission::running_gates(gate);
+            if hold_gate_slot(running, max_parallel) {
+                if !noted_slot {
+                    noted_slot = true;
+                    self.log
+                        .line(format!("holding the gate: {running} gates already run"));
+                }
+                self.phase("waiting for a gate slot");
+            } else if hold_gate(
+                roomia_platform::memory::available(),
+                test_runner::GATE_MEM_FLOOR,
+                running,
+                mem_waited,
+                MEM_HOLD_MAX,
+            ) {
+                mem_waited += MEM_HOLD_SLEEP;
+                if !noted_mem {
+                    noted_mem = true;
+                    self.log
+                        .line("holding the gate: low free memory while another gate runs");
+                }
+                self.phase("waiting for memory");
+            } else {
+                break;
             }
-            self.phase("waiting for memory");
             thread::sleep(MEM_HOLD_SLEEP);
         }
     }
@@ -2493,6 +2513,16 @@ mod tests {
         assert!(hold_gate(Some(0), FLOOR, 1, max - SEC, max));
         assert!(!hold_gate(Some(0), FLOOR, 1, max, max));
         assert!(!hold_gate(Some(0), FLOOR, 1, max + SEC, max));
+    }
+
+    #[test]
+    fn a_gate_waits_for_a_slot_only_at_the_cap() {
+        assert!(!hold_gate_slot(0, 2));
+        assert!(!hold_gate_slot(1, 2));
+        assert!(hold_gate_slot(2, 2));
+        assert!(hold_gate_slot(3, 2));
+        assert!(!hold_gate_slot(0, 1));
+        assert!(hold_gate_slot(1, 1));
     }
 
     fn run_of(killed: bool, timed_out: bool, low_memory: bool) -> TestOutcome {

@@ -318,6 +318,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Lines of failing test output kept for the leader.",
     },
     RoomField {
+        key: "merge.max_parallel_gates",
+        section: "merge",
+        label: "Parallel gates",
+        kind: integer(1, None),
+        applies: Applies::Live,
+        default: DefaultValue::Integer(2),
+        help: "Most gates that run at once, counting the integration checkout; a gate over the cap waits for a slot.",
+    },
+    RoomField {
         key: "merge.sandbox_tests",
         section: "merge",
         label: "Sandbox tests",

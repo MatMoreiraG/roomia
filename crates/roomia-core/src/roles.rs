@@ -55,6 +55,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # max_retests = 2  # retest when the main branch moved, then park
 # excerpt_lines = 40  # failing excerpt sent to the leader
 # land_when_dirty = "if_disjoint"  # if_disjoint | never
+# max_parallel_gates = 2  # gates running at once, including the integration checkout; at least 1
 # sandbox_tests = true  # unavailable sandbox means unverified
 # [tests]
 # command = ""  # root command; empty and no folders means accepted, unverified
