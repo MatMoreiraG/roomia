@@ -44,6 +44,7 @@ mod plugin;
 mod preflight;
 mod profiles;
 mod providers;
+mod sandbox_cmd;
 mod statusline;
 mod vault;
 
@@ -182,6 +183,11 @@ enum Action {
     Untrust {
         /// Workspace to remove; defaults to the room workspace or the current folder.
         path: Option<PathBuf>,
+    },
+    /// Check or confirm agents whose senior role can run without a required sandbox.
+    Sandbox {
+        #[command(subcommand)]
+        action: sandbox_cmd::Action,
     },
     /// Show or set quota caps for delegated calls.
     Limits {
@@ -1655,6 +1661,7 @@ fn run(
         Action::Trust { path, list: false } => trust_command(path, explicit_room)?,
         Action::Trust { list: true, .. } => trust_list()?,
         Action::Untrust { path } => untrust_command(path, explicit_room)?,
+        Action::Sandbox { action } => sandbox_cmd::run(action, room_path)?,
         Action::Limits {
             action:
                 Some(LimitsAction::Set {
