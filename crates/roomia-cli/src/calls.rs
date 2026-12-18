@@ -414,8 +414,8 @@ impl PlanMembership {
     const MCP_HELP: &str = r#"Plan is optional. To link the call to a plan task, set plan to {"id":"PLAN_ID","task":1}. Use plan_dispatch to start ready tasks from a plan."#;
     const CLI_HELP: &str = "--plan is optional. To link the call to a plan task, pass --plan PLAN_ID:TASK. Use plan_dispatch (roomia plan dispatch) to start ready tasks from a plan.";
 
-    /// No plan, or a plan of `none`, is a call outside any plan. A `none` with a reason that
-    /// starts with a known prefix still records that reason.
+    /// No plan, or a plan of `none`, is a call outside any plan. A single-line reason is
+    /// recorded; no prefix is needed.
     pub fn from_mcp(plan: &Value, reason: Option<&str>) -> Result<Option<Self>> {
         if plan.is_null() || plan.as_str() == Some("none") {
             return Ok(Self::outside(reason));

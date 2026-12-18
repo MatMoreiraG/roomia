@@ -569,7 +569,7 @@ A proposal leaves tasks on `auto` when no agent is eligible. The leader can prop
 dispatch a task directly by passing `--plan ID:TASK` to `roomia call` or
 `"plan": {"id": "ID", "task": N}` to MCP `call_agent`. Direct calls update the saved plan and
 write its ID to the job record and vault job note. A task can start once its prerequisites have
-landed and it has no associated job. `plan` is optional: a call without it is accepted. `--plan none` or `"plan": "none"` still works, and a `reason` that starts with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>` is still recorded. Room status lists those reasons by job ID under
+landed and it has no associated job. The `plan` field is no longer needed, and `call_agent` no longer lists it, though a call that still passes it works. The `reason` is optional: any single line is recorded. Room status lists those reasons by job ID under
 `outside_plan_reasons`. `roomia plan dispatch ID [--task N] [--agent N=AGENT]` and MCP
 `plan_dispatch {id, tasks?, agents?}` start each ready task (not started, every earlier overlapping
 task landed) as an ordinary background call with `worktree = true`, so it runs in its own checkout
@@ -1287,7 +1287,7 @@ only after the job has landed. Approved verification commands run in the workspa
 
 Empty queues and local power waits recheck every 60 s. `--once` runs at most one task, exits when no approved tasks are queued and waits if the next task needs local power. `--max-hours` limits new starts. On Linux, SIGINT and SIGTERM let the current task finish and record its outcome before exit. Agent and verification timeouts kill the process group.
 
-A job whose final reply declares the work unfinished (a `Left:` section naming remaining work other than "nothing" or "none", or a line starting with `Blocked:` or `Could not`) is not queued for landing. `vault::session::declared_unfinished` reads the reply, `merge_queue::park_unfinished` records a parked outcome "unfinished: <Left text>" and the job ends blocked with its checkout kept; `roomia merge retry` lands it after review. A reply with no recognizable shape counts as finished.
+A job is parked instead of queued for landing only when `vault::session::declared_unfinished` finds a declaration in the final reply: a `Left:` text that says in words the work is not done (for example "unfinished", "incomplete", "not done", "could not finish"), unless the text starts with "nothing", "none", "n/a" or "no", or a line starting with `Blocked:`. A plain `Left:` section is only a note, and an empty `Done:` is no signal either (issue 258). `merge_queue::park_unfinished` records a parked outcome "unfinished: <text>" and the job ends blocked with its checkout kept; `roomia merge retry` lands it after review. A reply with no recognizable shape counts as finished.
 
 ## Translations
 

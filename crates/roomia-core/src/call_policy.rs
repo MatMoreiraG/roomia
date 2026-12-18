@@ -27,9 +27,6 @@ pub const DEFAULT_BUILD_RETENTION_DAYS: u32 = 7;
 /// The leader must have read an agent's card within this many minutes to call it (issue 142).
 pub const DEFAULT_CARD_READ_MINUTES: u64 = 30;
 
-/// The only prefixes a plan-none call may use to say why it is outside a plan.
-pub const OUTSIDE_PLAN_PREFIXES: [&str; 3] = ["standalone:", "follow-up:", "outside this goal:"];
-
 /// What differs between a call's requested model/effort and the account's `call_defaults`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallDefaultDiff {
@@ -101,21 +98,11 @@ pub fn check_call_default(
     }))
 }
 
-/// Check a plan-none reason: a known prefix (case-insensitive) followed by text. Batches of jobs
-/// that share a goal belong in a plan, not in several outside calls with job-description reasons.
+/// Check the optional reason of a call outside a plan: any non-empty text is accepted and
+/// returned trimmed.
 pub fn validate_outside_plan_reason(reason: &str) -> Result<&str> {
     let reason = reason.trim();
-    let prefix = OUTSIDE_PLAN_PREFIXES.iter().find(|prefix| {
-        reason
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    });
-    ensure!(
-        prefix.is_some_and(|prefix| !reason[prefix.len()..].trim().is_empty()),
-        "An outside-plan reason must start with `standalone: <why>`, `follow-up: <job id>` or \
-         `outside this goal: <goal name>` and say something after the prefix. Several jobs \
-         sharing one goal belong in `plan` with linked calls."
-    );
+    ensure!(!reason.is_empty(), "A reason must not be empty");
     Ok(reason)
 }
 
@@ -1167,32 +1154,19 @@ mod tests {
     }
 
     #[test]
-    fn outside_plan_reasons_need_a_known_prefix_and_text() -> Result<()> {
+    fn outside_plan_reasons_accept_any_non_empty_text() -> Result<()> {
         for reason in [
+            "refactor the parser",
             "standalone: refactor the parser",
             "Follow-up: job 123",
             "OUTSIDE THIS GOAL: launch checklist",
         ] {
             assert_eq!(validate_outside_plan_reason(reason)?, reason);
         }
-        for reason in [
-            "refactor the parser",
-            "standalone:",
-            "follow-up:   ",
-            "outside this goal:",
-            "standalone",
-            "",
-        ] {
+        assert_eq!(validate_outside_plan_reason("  padded  ")?, "padded");
+        for reason in ["", "   "] {
             let message = format!("{:#}", validate_outside_plan_reason(reason).unwrap_err());
-            for hint in [
-                "standalone:",
-                "follow-up:",
-                "outside this goal:",
-                "`plan`",
-                "linked calls",
-            ] {
-                assert!(message.contains(hint), "{message}");
-            }
+            assert!(message.contains("A reason must not be empty"), "{message}");
         }
         Ok(())
     }
