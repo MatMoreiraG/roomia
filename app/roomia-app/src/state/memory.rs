@@ -25,7 +25,10 @@ use roomia_core::vault::{
 
 use gpui::SharedString;
 
-use super::finder::{self, Candidate, Hit, Recents};
+use super::finder::{
+    self, Candidate, Hit, MISSING_CONCEPT_MIN_NOTES, MissingConcept, Recents, concept_suggestions,
+    missing_concepts,
+};
 use super::graph_density::{AutoDensity, Budget, Density, budget};
 use super::graph_filter::{GraphFilter, SessionAge};
 use super::graph_importance::{Importance, WORLD_RADIUS, world_radius};
@@ -4271,6 +4274,24 @@ impl MemoryTab {
 
     /// The Finder rows for the box text: the best notes, or the recent ones when it is empty.
     pub fn finder_hits(&self) -> Vec<Hit> {
+        self.with_finder_candidates(|candidates| {
+            finder::search(&self.finder_query, candidates, &self.recents, FINDER_ROWS)
+        })
+    }
+
+    /// The missing concepts (linked from several notes, explained by none) that fit the box text.
+    pub fn finder_concepts(&self) -> Vec<MissingConcept> {
+        self.with_finder_candidates(|candidates| {
+            let missing = missing_concepts(candidates, MISSING_CONCEPT_MIN_NOTES);
+            concept_suggestions(&self.finder_query, &missing, 3)
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// Builds the Finder's candidates from the notes and hands them to `f`.
+    fn with_finder_candidates<R>(&self, f: impl FnOnce(&[Candidate]) -> R) -> R {
         let notes = self.notes();
         let aliases: Vec<Vec<&str>> = notes.iter().map(|note| note.note.aliases()).collect();
         let tags: Vec<Vec<&str>> = notes.iter().map(|note| note.note.list("tags")).collect();
@@ -4293,7 +4314,7 @@ impl MemoryTab {
                 written: note.note.belongs_to_user(),
             })
             .collect();
-        finder::search(&self.finder_query, &candidates, &self.recents, FINDER_ROWS)
+        f(&candidates)
     }
 
     #[cfg(test)]
