@@ -754,7 +754,9 @@ mod tests {
         fs::create_dir_all(&project)?;
         let room = Room::init(&project)?;
         let settings = Settings::load(room.path())?;
-        let policy = crate::roles::Policy::load(&room)?;
+        let mut policy = crate::roles::Policy::load(&room)?;
+        // Off by default outside Linux; these tests are about what it gets.
+        policy.senior = true;
         let role = settings.resolve_adapter_role(
             &room,
             &policy,
@@ -808,7 +810,9 @@ mod tests {
         fs::create_dir_all(&project)?;
         let room = Room::init(&project)?;
         let settings = Settings::load(room.path())?;
-        let policy = crate::roles::Policy::load(&room)?;
+        let mut policy = crate::roles::Policy::load(&room)?;
+        // Off by default outside Linux; these tests are about what it gets.
+        policy.senior = true;
         let role = settings.resolve_adapter_role(
             &room,
             &policy,
