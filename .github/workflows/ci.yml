@@ -7,6 +7,47 @@ on:
     branches: [main]
 
 jobs:
+  # Decides whether this pull request into main needs the Windows and macOS jobs. Pushes to
+  # main and every other event run both. See .github/scripts/platforms.sh for the rules.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      windows: ${{ steps.decide.outputs.windows }}
+      macos: ${{ steps.decide.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: decide
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          # Runs everything unless every check below passes. On a pull request into main the
+          # checkout is the merge GitHub tests, so HEAD^1 is main and the diff is exactly what
+          # the jobs would test. --no-renames lists a moved file under its old path too.
+          decision='windows=true
+          macos=true'
+          if [ "$EVENT" = pull_request ] && [ "$BASE_REF" = main ] &&
+            [ "$(git rev-list --parents -n 1 HEAD | wc -w)" = 3 ] &&
+            git diff --no-renames --raw HEAD^1 HEAD > "$RUNNER_TEMP/raw" &&
+            git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/changed" &&
+            git ls-tree -r -t --name-only HEAD > "$RUNNER_TEMP/tree"; then
+            tr '\0' '\n' < "$RUNNER_TEMP/changed"
+            # A symlink or submodule can point a skipped path at anything, and Windows checks
+            # symlinks out as plain files. Two paths (files or folders) that differ only in case
+            # cannot both be checked out on Windows or macOS.
+            if awk '{ print $1, $2 }' "$RUNNER_TEMP/raw" | grep -qE '120000|160000'; then
+              echo "a symlink or submodule changed"
+            elif [ -n "$(tr '[:upper:]' '[:lower:]' < "$RUNNER_TEMP/tree" | sort | uniq -d)" ]; then
+              echo "two paths differ only in case"
+            elif sorted=$(.github/scripts/platforms.sh < "$RUNNER_TEMP/changed"); then
+              decision=$sorted
+            fi
+          fi
+          echo "$decision" | tee -a "$GITHUB_OUTPUT"
+
   check:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -99,6 +140,9 @@ jobs:
   # Windows and macOS run the same workspace tests as Linux, the end-to-end tests with fake
   # agents included. Tests that need bubblewrap skip themselves where it is missing.
   windows:
+    needs: changes
+    # Skips only when the decision succeeded and said 'false'.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.windows != 'false') }}
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -153,6 +197,9 @@ jobs:
       - run: cargo test --workspace --no-fail-fast
 
   macos:
+    needs: changes
+    # Skips only when the decision succeeded and said 'false'.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.macos != 'false') }}
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -165,3 +212,21 @@ jobs:
           key: macos
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
+
+  # One check that is green when Windows and macOS passed or were not needed, and red when
+  # either failed, was cancelled or the decision itself failed.
+  platforms:
+    needs: [changes, windows, macos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          MACOS: ${{ needs.macos.result }}
+        run: |
+          echo "changes=$CHANGES windows=$WINDOWS macos=$MACOS"
+          [ "$CHANGES" = success ] || exit 1
+          for r in "$WINDOWS" "$MACOS"; do
+            case "$r" in success | skipped) ;; *) exit 1 ;; esac
+          done
