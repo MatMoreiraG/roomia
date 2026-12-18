@@ -272,7 +272,9 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     record(&room, "foreground", "done", json!({"background":false}))?;
     record(&other, "elsewhere", "done", json!({}))?;
 
+    // Both finishes are recorded back to back, so one batch window covers them.
     let done = record(&room, "ready-done", "done", json!({}))?;
+    let failed = record(&room, "ready-failed", "failed", json!({}))?;
     record(&room, "read", "done", json!({}))?;
     record(&room, "dismissed", "failed", json!({}))?;
     client.send(tool(3, "job_result", json!({"id":"read"})))?;
@@ -281,7 +283,6 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
         let response = client.receive()?;
         assert_eq!(response["result"]["isError"], false, "{response}");
     }
-    let failed = record(&room, "ready-failed", "failed", json!({}))?;
     let before = (fs::read(&done)?, fs::read(&failed)?);
 
     let notice = client.receive()?;
