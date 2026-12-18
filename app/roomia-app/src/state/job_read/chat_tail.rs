@@ -1,7 +1,7 @@
 //! Incremental reader of one job log for the chair chat. It remembers the file identity, the
 //! byte offset, the bytes of an unfinished line and the parser state, so each call parses only
 //! what was appended. Plain blocking code for background threads: no UI types.
-// The chat view that uses this lands in a later job.
+// The chair tile preview reader (`preview`) lands in a later job.
 #![allow(dead_code)]
 
 use std::{

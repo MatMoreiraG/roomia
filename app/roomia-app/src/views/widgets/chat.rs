@@ -1,8 +1,6 @@
 //! Drawing of the chair chat: bubbles, collapsed command and file rows, the thinking dots, the
 //! scroll container and the header. Stateless helpers over `ChatState` and the theme; clicks
 //! come out as [`ChatEvent`]s through the `emit` callback of [`ChatCtx`].
-// The chat view that uses this lands in a later job.
-#![allow(dead_code)]
 
 use std::{
     rc::Rc,
@@ -40,6 +38,7 @@ pub enum ChatEvent {
     /// Read the log content before the first item.
     LoadEarlier,
     /// Open the diff of a file change (the path). Not drawn yet; reserved.
+    #[allow(dead_code)]
     OpenDiff(String),
     Back,
     StopJob,
@@ -263,6 +262,14 @@ fn line_of(item: &ChatItem) -> Option<Line> {
     }
 }
 
+/// A command or file row opens on click to show its full text.
+fn line_toggles(item: &ChatItem) -> bool {
+    matches!(
+        item.kind,
+        ChatKind::Command { .. } | ChatKind::FileChange { .. }
+    )
+}
+
 /// A collapsed command or file row. `expanded` shows the full command in mono.
 fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyElement {
     let theme = ctx.theme;
@@ -277,6 +284,7 @@ fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyEle
     };
     let full = match &item.kind {
         ChatKind::Command { command, .. } if expanded => Some(command.clone()),
+        ChatKind::FileChange { path, .. } if expanded => Some(path.clone()),
         _ => None,
     };
     let head = div()
@@ -329,7 +337,7 @@ fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyEle
         .when(stand_out, |el| {
             el.bg(hsla(c.raised)).border_1().border_color(hsla(tone))
         })
-        .when(matches!(item.kind, ChatKind::Command { .. }), |el| {
+        .when(line_toggles(item), |el| {
             el.cursor_pointer()
                 .on_click(ctx.click(ChatEvent::ToggleRow(id.to_owned())))
         })
@@ -456,7 +464,7 @@ pub fn thinking(ctx: &ChatCtx) -> AnyElement {
 }
 
 /// One row of the chat.
-pub fn chat_row(ctx: &ChatCtx, row: &ChatRow) -> AnyElement {
+pub fn chat_row(ctx: &ChatCtx, state: &ChatState, row: &ChatRow) -> AnyElement {
     match row {
         ChatRow::Summary {
             id,
@@ -472,8 +480,8 @@ pub fn chat_row(ctx: &ChatCtx, row: &ChatRow) -> AnyElement {
             ChatKind::AgentMessage { text, final_ } => bubble(ctx, false, text, *final_),
             ChatKind::Thinking => thinking(ctx),
             ChatKind::Command { .. } | ChatKind::FileChange { .. } => {
-                // A lone item has no folded form to expand; commands still show the full text.
-                item_line(ctx, id, item, false)
+                // A lone item opens on click to show its full command or path.
+                item_line(ctx, id, item, state.is_expanded(id))
             }
             ChatKind::Usage { .. } => div().into_any_element(),
         },
@@ -537,7 +545,7 @@ pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> Any
                     {
                         div().into_any_element()
                     } else {
-                        chat_row(ctx, row)
+                        chat_row(ctx, state, row)
                     }
                 })),
         );

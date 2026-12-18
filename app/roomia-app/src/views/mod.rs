@@ -2,6 +2,7 @@
 
 mod approvals;
 mod center;
+mod chat;
 mod close_jobs;
 mod crash_notice;
 mod existing;
@@ -324,6 +325,11 @@ pub struct RoomiaApp {
     jobs: JobsTab,
     /// The chair tile asking "Cancel this job?" after its X was pressed.
     chair_prompt: ChairPrompt,
+    /// The chair chat while it is open. It replaces the tab content; the leader terminals and
+    /// `center.layout` stay as they are (`views::chat`).
+    chat: Option<chat::ChatController>,
+    /// Counts chat opens; a read result is only used for the open it started with.
+    chat_generation: u64,
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
@@ -547,6 +553,8 @@ impl RoomiaApp {
             reloads: HashMap::new(),
             jobs: JobsTab::default(),
             chair_prompt: ChairPrompt::default(),
+            chat: None,
+            chat_generation: 0,
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
@@ -1482,6 +1490,8 @@ impl RoomiaApp {
     fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         let before = self.shown_tab();
         self.tab = tab;
+        // Choosing a tab or a room ends an open chat (Back does it through `close_chat`).
+        self.chat = None;
         self.dropdown.close();
         let shown = self.shown_tab();
         let work = shown.on_show();
@@ -1805,11 +1815,14 @@ impl Render for RoomiaApp {
             self.sidebar_state.room_menu.is_some() || self.sidebar_state.rename_dialog.is_some();
         if self.focus_pending && !room_menu_focused {
             self.focus_pending = false;
-            if shown.on_show().focus_project {
-                self.project
-                    .update(cx, |project, cx| project.focus(window, cx));
-            } else {
-                self.focus_leader_pane(window, cx);
+            // An open chat keeps the keyboard, so keys never go to a terminal under it.
+            if !self.focus_chat(window, cx) {
+                if shown.on_show().focus_project {
+                    self.project
+                        .update(cx, |project, cx| project.focus(window, cx));
+                } else {
+                    self.focus_leader_pane(window, cx);
+                }
             }
         }
         self.sync_login_focus(window, cx);
@@ -1831,11 +1844,14 @@ impl Render for RoomiaApp {
             .flex()
             .flex_col()
             .child(self.tab_bar(cx))
-            .child(match shown {
-                Tab::Leader => self.leader_view(cx).into_any_element(),
-                Tab::Jobs => self.jobs_view(cx).into_any_element(),
-                Tab::Memory => self.memory_view(cx).into_any_element(),
-                Tab::Project => self.project.clone().into_any_element(),
+            .child(match self.chat_view(window, cx) {
+                Some(chat) => chat,
+                None => match shown {
+                    Tab::Leader => self.leader_view(cx).into_any_element(),
+                    Tab::Jobs => self.jobs_view(cx).into_any_element(),
+                    Tab::Memory => self.memory_view(cx).into_any_element(),
+                    Tab::Project => self.project.clone().into_any_element(),
+                },
             });
         if let Some(job) = self.memory.sync_preview(self.sidebar_open) {
             self.spawn_card_layout(job, cx);
