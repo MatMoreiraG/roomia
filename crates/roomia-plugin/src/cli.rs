@@ -7,7 +7,8 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
+use chrono::Utc;
 use clap::Subcommand;
 
 use crate::{
@@ -15,6 +16,10 @@ use crate::{
     broker, export,
     grants::{self, By},
     install::{self, Package, Paths},
+    market::{
+        Channel, Entry,
+        client::{self, Config},
+    },
     secrets, settings,
 };
 
@@ -93,6 +98,106 @@ pub fn execute(action: Action) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `roomia plugin market refresh`: fetch the signed feeds with the keys pinned in this
+/// build, keep the verified copies and quarantine installed plugins that are revoked.
+pub fn market_refresh(base: Option<&str>) -> Result<()> {
+    let paths = Paths::user()?;
+    let dir = paths.market();
+    let config = Config {
+        base: base.unwrap_or(client::DEFAULT_BASE),
+        ..Config::standard(&dir)
+    };
+    let report = client::refresh(&config, &client::Curl, Utc::now())?;
+    for (name, index) in [
+        ("verified", &report.verified),
+        ("community", &report.community),
+    ] {
+        if let Ok(index) = index {
+            println!(
+                "{name}: generation {}, {} entries",
+                index.generated(),
+                index.entries().len()
+            );
+        }
+    }
+    let mut failures = report.errors().len();
+    for (feed, error) in report.errors() {
+        eprintln!("{feed}: {error}");
+    }
+    if let Ok(list) = &report.revoked {
+        println!("revoked: generation {}", list.generated());
+        match client::quarantine_installed(&paths, list) {
+            Ok(done) => {
+                for (id, reason) in done {
+                    println!("revoked plugin {id}: {reason}. All its grants were removed.");
+                }
+            }
+            Err(error) => {
+                failures += 1;
+                eprintln!("could not remove the grants of revoked plugins: {error:#}");
+            }
+        }
+    }
+    if failures > 0 {
+        bail!("the marketplace refresh had {failures} failure(s)");
+    }
+    Ok(())
+}
+
+/// `roomia plugin market list`: print the last verified copy of each channel, offline.
+pub fn market_list(channel: Option<Channel>) -> Result<()> {
+    let dir = Paths::user()?.market();
+    let config = Config::standard(&dir);
+    let all = channel.is_none();
+    let channels = match channel {
+        Some(channel) => vec![channel],
+        None => vec![Channel::Verified, Channel::Community],
+    };
+    let mut shown = 0;
+    for &channel in &channels {
+        match client::load_index(&config, channel) {
+            Ok(index) => {
+                shown += 1;
+                if !client::is_fresh(index.timestamp(), Utc::now()) {
+                    eprintln!(
+                        "{}: the cached copy was published {}. Run `roomia plugin market refresh`.",
+                        client::channel_label(channel),
+                        index.timestamp().format("%Y-%m-%d")
+                    );
+                }
+                for entry in index.entries() {
+                    println!("{}", entry_line(channel, entry));
+                }
+            }
+            // Without a channel argument, a channel never refreshed is only a note.
+            Err(error @ client::Error::NoCache(_)) if all => {
+                eprintln!("{error}");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    ensure!(
+        shown > 0,
+        "no cached marketplace index. Run `roomia plugin market refresh`"
+    );
+    Ok(())
+}
+
+fn entry_line(channel: Channel, entry: &Entry) -> String {
+    format!(
+        "{}\t{}\t{:?}\t{}\t{}\t{}",
+        client::channel_label(channel),
+        entry.id,
+        entry.name,
+        entry.version,
+        entry.source,
+        entry
+            .module_sha256
+            .get(..12)
+            .unwrap_or(&entry.module_sha256)
+    )
 }
 
 fn require_terminal() -> Result<()> {
@@ -314,6 +419,46 @@ mod tests {
             assert!(shown.contains("Allow once / 2 Deny / 3 Allow for this session"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn market_list_lines_carry_the_channel_label_and_a_short_hash() {
+        let entry = Entry {
+            id: "hello".into(),
+            name: "Hello".into(),
+            version: "1.0.0".into(),
+            source: "https://example.test/hello".into(),
+            commit: "b".repeat(40),
+            module_sha256: "0123456789abcdef".repeat(4),
+        };
+        assert_eq!(
+            entry_line(Channel::Verified, &entry),
+            "verified\thello\t\"Hello\"\t1.0.0\thttps://example.test/hello\t0123456789ab"
+        );
+        assert!(entry_line(Channel::Community, &entry).starts_with("community (unverified)\t"));
+    }
+
+    #[test]
+    fn parses_the_market_client_commands() {
+        #[derive(Parser)]
+        struct Market {
+            #[command(subcommand)]
+            action: crate::market::Command,
+        }
+        for arguments in [
+            &["refresh"][..],
+            &["refresh", "--base", "https://example.test"],
+            &["list"],
+            &["list", "--channel", "verified"],
+            &["list", "--channel", "community"],
+        ] {
+            assert!(
+                Market::try_parse_from(std::iter::once("market").chain(arguments.iter().copied()))
+                    .is_ok(),
+                "{arguments:?}"
+            );
+        }
+        assert!(Market::try_parse_from(["market", "list", "--channel", "other"]).is_err());
     }
 
     #[test]

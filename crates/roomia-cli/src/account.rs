@@ -51,6 +51,27 @@ pub fn env(account: &Account) -> Result<Vec<(String, String)>> {
     Ok(env)
 }
 
+/// Turns terminal echo off and back on when dropped. `disable` fails, instead of carrying on,
+/// when `stty` cannot change the terminal, so a secret is never read with echo on.
+struct EchoGuard;
+
+impl EchoGuard {
+    fn disable() -> Result<Self> {
+        let status = Command::new("stty")
+            .arg("-echo")
+            .status()
+            .context("could not run stty")?;
+        ensure!(status.success(), "stty -echo failed ({status})");
+        Ok(Self)
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("stty").arg("echo").status();
+    }
+}
+
 fn read_secret(prompt: &str) -> Result<String> {
     ensure!(
         std::io::stdin().is_terminal(),
@@ -58,15 +79,13 @@ fn read_secret(prompt: &str) -> Result<String> {
     );
     print!("{prompt}");
     std::io::stdout().flush()?;
-    let hide = |on: bool| {
-        let _ = Command::new("stty")
-            .arg(if on { "-echo" } else { "echo" })
-            .status();
-    };
-    hide(true);
+    let stdin = std::io::stdin();
+    // Refuse to read the secret when echo cannot be turned off.
+    let guard = EchoGuard::disable()
+        .context("could not turn off terminal echo; the secret was not read")?;
     let mut line = String::new();
-    let read = std::io::stdin().read_line(&mut line);
-    hide(false);
+    let read = stdin.read_line(&mut line);
+    drop(guard);
     println!();
     read?;
     let secret = line.trim().to_owned();

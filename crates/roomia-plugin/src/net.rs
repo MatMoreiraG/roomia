@@ -17,7 +17,7 @@ use std::{
 
 use chrono::Utc;
 use roomia_plugin_host::frames::{
-    HostError, MAX_NET_HEAD_BYTES, MAX_NET_REQUEST_BODY_BYTES, NetRequest, NetResponse,
+    BrokerWait, HostError, MAX_NET_HEAD_BYTES, MAX_NET_REQUEST_BODY_BYTES, NetRequest, NetResponse,
 };
 use roomia_plugin_log::{Decision, Entry, Kind};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
@@ -150,6 +150,7 @@ impl Client {
         request: NetRequest,
         audit: &mut Audit,
     ) -> Result<NetResponse> {
+        let _wait = BrokerWait::start();
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         if request.body.len() > MAX_NET_REQUEST_BODY_BYTES {
             return Err(limit("request body exceeds 1 MiB"));

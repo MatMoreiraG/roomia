@@ -3,7 +3,7 @@ use std::{
     env,
     io::{BufRead, Write},
     sync::{
-        Mutex,
+        Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -49,7 +49,35 @@ use crate::{
 };
 
 mod elicitation;
+mod server_log;
 use elicitation::Elicitation;
+
+/// Lock a mutex even after a request thread panicked while holding it: the guarded data are
+/// simple maps and flags, and one failed request must not end the server for every later one.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run one request; a panic in it becomes an internal error reply to that request (when it has
+/// an id) instead of ending the server, which Claude Code shows as "failed to connect" until
+/// the user runs /mcp. The panic hook has already logged it to `mcp.log`.
+fn guarded(request_id: Option<Value>, send: &impl Fn(Option<Value>) -> bool, run: impl FnOnce()) {
+    let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) else {
+        return;
+    };
+    let message = panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into());
+    if let Some(id) = request_id.filter(|id| id.is_string() || id.is_number()) {
+        send(Some(rpc_error(
+            &id,
+            -32603,
+            &format!("Internal error: {message}"),
+        )));
+    }
+}
 
 pub(crate) const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Delegate with call_agent. Write prompts and ask for reports in English. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nUse the agent cards when delegating. Log fit and quality with agent_lesson.\nNever ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back.\nRequest only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.\nRun readmail when a channel notice, awaitmail, or roomia mail await says `mail N`. Without a mail channel, run roomia mail await in a background shell while jobs run. Start it again after reading mail or after a timeout if jobs are still running.\nWrite .roomia/deliverables/handoff-leader.md when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read .roomia/deliverables/handoff-leader.md, verify its state, then read your own account's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -88,15 +116,15 @@ impl Connection {
     }
 
     fn wait_cancelled(&self, id: &str) -> bool {
-        self.closed.load(Ordering::Relaxed) || self.waits.lock().unwrap().get(id) == Some(&true)
+        self.closed.load(Ordering::Relaxed) || lock(&self.waits).get(id) == Some(&true)
     }
 
     fn client(&self) -> Option<String> {
-        self.client.lock().unwrap().clone()
+        lock(&self.client).clone()
     }
 
     fn shown(&self, mode: Mode) {
-        *self.shown.lock().unwrap() = Some((mode, Utc::now()));
+        *lock(&self.shown) = Some((mode, Utc::now()));
     }
 
     fn brief(&self, room: &Room) -> Option<String> {
@@ -113,7 +141,7 @@ impl Connection {
             return None;
         }
         let (posture, rules) = briefing::posture(room, self.client().as_deref()).ok()?;
-        let mut shown = self.shown.lock().unwrap();
+        let mut shown = lock(&self.shown);
         let now = Utc::now();
         let line = posture::reminder(&posture, *shown, &rules, now)?;
         *shown = Some((posture.mode, now));
@@ -146,7 +174,7 @@ impl Connection {
     }
 
     fn ensure_trust(&self, room: &Room, write: &impl Fn(Option<Value>)) -> Result<bool> {
-        let mut asked = self.asked_trust.lock().unwrap();
+        let mut asked = lock(&self.asked_trust);
         if trust::is_trusted(room)? {
             return Ok(true);
         }
@@ -183,17 +211,27 @@ pub fn serve(
         ),
         ..Connection::default()
     };
+    // Leader servers only: a called agent's room may be read-only and its servers come and go.
+    let log = (!called_agent).then(|| room.path());
+    if let Some(log) = log {
+        server_log::started(log);
+        server_log::log_panics(log);
+    }
     let writer = Mutex::new(Ok(output));
     // Returns whether the response reached the output; a failed write poisons the writer.
     let send = |response: Option<Value>| -> bool {
         let Some(response) = response else {
             return true;
         };
-        let mut writer = writer.lock().unwrap();
+        let mut writer = lock(&writer);
         match writer.as_mut() {
             Ok(output) => match write_response(output, &response) {
                 Ok(()) => true,
                 Err(error) => {
+                    // The server keeps reading; a client that stopped reading ends with stdin.
+                    if let Some(log) = log {
+                        server_log::line(log, &format!("stdout write failed: {error:#}"));
+                    }
                     *writer = Err(error);
                     false
                 }
@@ -215,18 +253,19 @@ pub fn serve(
                         let wait = (request["params"]["name"] == "job_wait")
                             .then(|| request["id"].to_string());
                         if let Some(id) = &wait {
-                            connection.waits.lock().unwrap().insert(id.clone(), false);
+                            lock(&connection.waits).insert(id.clone(), false);
                         }
                         scope.spawn(move || {
-                            dispatch(room, request, connection, send);
+                            let id = request.get("id").cloned();
+                            guarded(id, send, || dispatch(room, request, connection, send));
                             if let Some(id) = wait {
-                                connection.waits.lock().unwrap().remove(&id);
+                                lock(&connection.waits).remove(&id);
                             }
                         });
                     }
                     Ok(request) if request["method"] == "notifications/cancelled" => {
                         let id = request["params"]["requestId"].to_string();
-                        if let Some(cancelled) = connection.waits.lock().unwrap().get_mut(&id) {
+                        if let Some(cancelled) = lock(&connection.waits).get_mut(&id) {
                             *cancelled = true;
                         }
                     }
@@ -240,7 +279,13 @@ pub fn serve(
                     {
                         let (connection, send) = (&connection, &send);
                         channel = Some(scope.spawn(move || {
-                            job_channel::watch(room, &connection.closed, send);
+                            // A panic in one poll must not end job notices for the session.
+                            while !connection.closed.load(Ordering::Relaxed) {
+                                guarded(None, send, || {
+                                    job_channel::watch(room, &connection.closed, send);
+                                });
+                                thread::park_timeout(Duration::from_secs(5));
+                            }
                         }));
                     }
                     Ok(reply)
@@ -249,7 +294,10 @@ pub fn serve(
                     {
                         connection.elicitation.response(reply);
                     }
-                    Ok(request) => dispatch(room, request, &connection, &send),
+                    Ok(request) => {
+                        let id = request.get("id").cloned();
+                        guarded(id, &send, || dispatch(room, request, &connection, &send));
+                    }
                     Err(_) => write(Some(rpc_error(&Value::Null, -32700, "Parse error"))),
                 }
                 line.clear();
@@ -263,8 +311,14 @@ pub fn serve(
         connection.elicitation.close();
         read
     });
+    if let Some(log) = log {
+        server_log::ended(log, &read);
+    }
     read?;
-    writer.into_inner().unwrap().map(|_| ())
+    writer
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map(|_| ())
 }
 
 fn write_response(output: &mut impl Write, response: &Value) -> Result<()> {
@@ -310,7 +364,7 @@ fn dispatch(
     let mut inbox_through = None;
     let tool_reply = (method == "tools/call")
         .then(|| call_tool(room, params, connection, write, &rpc_id, &mut active_wait));
-    let _replies = connection.replies.lock().unwrap();
+    let _replies = lock(&connection.replies);
     let is_wait = method == "tools/call" && params["name"] == "job_wait";
     if is_wait && connection.wait_cancelled(&rpc_id) {
         return;
@@ -322,8 +376,7 @@ fn dispatch(
                 .filter(|version| VERSIONS.contains(version))
                 .unwrap_or(VERSIONS[0]);
             connection.elicitation.initialize(version, params);
-            *connection.client.lock().unwrap() =
-                params["clientInfo"]["name"].as_str().map(str::to_owned);
+            *lock(&connection.client) = params["clientInfo"]["name"].as_str().map(str::to_owned);
             connection.initialized.store(true, Ordering::Relaxed);
             let mut capabilities = json!({"tools": {}, "prompts": {}});
             if connection.claude_channel() {
@@ -449,9 +502,23 @@ fn instructions(room: &Room, connection: &Connection) -> String {
     }
     if !connection.called_agent {
         let cards = manual::startup_cards(room);
-        // The startup cards count as a read of each agent at session start (issue 142).
-        let read = cards.iter().filter_map(|card| card_name(card));
-        let _ = roomia_core::card_reads::record(room.path(), &connection.session, read, Utc::now());
+        // The startup cards count as a read of each agent at session start (issues 142, 256).
+        let reads = cards
+            .iter()
+            .filter_map(|section| {
+                let name = card_name(section)?;
+                let body = card_body(section)?;
+                Some((name.to_owned(), roomia_core::card_reads::hash_card(body)))
+            })
+            .collect::<Vec<_>>();
+        let _ = roomia_core::card_reads::record(
+            room.path(),
+            &connection.session,
+            reads
+                .iter()
+                .map(|(name, hash)| (name.as_str(), hash.as_str())),
+            Utc::now(),
+        );
         for card in cards {
             text.push_str(&card);
         }
@@ -471,6 +538,16 @@ fn card_name(card: &str) -> Option<&str> {
     }
     let rest = card.split_once("<roomia-agent-card name=\"")?.1;
     Some(rest.split_once('"')?.0)
+}
+
+/// The card text inside a startup card section, without its wrapper tags.
+fn card_body(section: &str) -> Option<&str> {
+    if let Some((_, rest)) = section.split_once("<roomia-leader-card>\n") {
+        return rest.strip_suffix("</roomia-leader-card>");
+    }
+    let (_, rest) = section.split_once("<roomia-agent-card name=\"")?;
+    let (_, body) = rest.split_once(">\n")?;
+    body.strip_suffix("\n</roomia-agent-card>")
 }
 
 pub(crate) fn startup_sections(room: &Room) -> Vec<String> {
@@ -752,7 +829,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         })
     };
     let plan = json!({
-        "description": "Plan and task number from plan, or none with a reason that starts with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`.",
+        "description": "Optional. Plan and task number from plan, or none. A call without plan is accepted.",
         "oneOf": [
             {"type": "object", "properties": {
                 "id": {"type": "string", "minLength": 1},
@@ -761,19 +838,14 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             {"type": "string", "enum": ["none"]}
         ]
     });
-    let call_reason = json!({"type": "string", "description": "With plan none, start with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Several jobs sharing one goal belong in `plan` with linked calls. Kept with the job."});
+    let call_reason = json!({"type": "string", "description": "Optional. Why you are making the call. Kept with the job."});
     let model_reason = json!({"type": "string", "description": "One or two lines explaining why a model or effort different from the account's call_defaults is needed. Opens a 60 s approval card in the Roomia app (approved automatically if unanswered, cancelled if denied). Kept with the job."});
-    let mut call = tool(
+    let call = tool(
         "call_agent",
-        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Set plan for every call. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
-        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. A calls.mode set in the room or routing still wins."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns every refusal at once, the approvals it would ask, and the capability contract. No job, no approval card, no spend."}}),
-        &["task", "plan"],
+        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Plan is optional; set it to link the call to a plan task. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
+        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. A calls.mode set in the room or routing still wins."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}}),
+        &["task"],
     );
-    call["inputSchema"]["if"] = json!({"properties": {"plan": {"const": "none"}}});
-    call["inputSchema"]["then"] = json!({
-        "required": ["reason"],
-        "properties": {"reason": {"pattern": r"^[^\r\n]*\S[^\r\n]*$"}}
-    });
     vec![
         tool(
             "room_status",
@@ -889,6 +961,18 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             "Leader only. Save the work of a job that failed, timed out or hit a limit: seal its kept checkout and send it through the test gate and merge queue like a finished job. Its partial reply becomes the job's reply. To let the agent finish instead, call_agent with continue set to the job ID.",
             json!({"id": job}),
             &["id"],
+        ),
+        tool(
+            "merge_close",
+            "Leader only. Close a parked or blocked job as accepted without landing anything, with the reason recorded in its merge outcome. For a job whose branch adds nothing or whose work is not wanted.",
+            json!({"id": job, "reason": {"type": "string", "description": "Why nothing needs to land."}}),
+            &["id", "reason"],
+        ),
+        tool(
+            "merge_ack",
+            "Leader only. Acknowledge a job whose work landed outside the merge queue (room_status merge_queue.landed_outside), with a short note. The app and room_status stop listing it; roomia status --all still does. Set job to the ID of a job you fixed by hand (the landing must be a hand landing): it is closed as accepted, frees its chair, shows once in unread results, and its note gets your note and the hand-made diff.",
+            json!({"id": job, "note": {"type": "string", "description": "Short note: why the landing is fine."}, "job": job}),
+            &["id", "note"],
         ),
         tool(
             "job_continue",
@@ -1134,7 +1218,7 @@ fn call_tool(
         "job_status" => Jobs::new(room).poll_status(
             args.get("id").map(|_| cx.job()).transpose()?.as_deref(),
             RoomPolicy::load(room.path())?.progress_chars,
-            &mut connection.polls.lock().unwrap(),
+            &mut lock(&connection.polls),
         ),
         "job_result" => {
             let full = cx.flag("full")?;
@@ -1170,6 +1254,15 @@ fn call_tool(
         "job_salvage" => {
             human_command()?;
             calls::salvage(room, &cx.job()?)
+        }
+        "merge_close" => {
+            human_command()?;
+            calls::close_merge(room, &cx.job()?, cx.string("reason")?)
+        }
+        "merge_ack" => {
+            human_command()?;
+            let fixed = args.get("job").map(job_selector).transpose()?;
+            calls::acknowledge_outside(room, &cx.job()?, cx.string("note")?, fixed.as_deref())
         }
         "inbox" => {
             human_command()?;
@@ -1237,10 +1330,12 @@ fn call_tool(
             if let Some(agent) = agent
                 && !connection.called_agent
             {
+                let text = card["card"].as_str().unwrap_or_default();
+                let hash = roomia_core::card_reads::hash_card(text);
                 let _ = roomia_core::card_reads::record(
                     room.path(),
                     &connection.session,
-                    [agent],
+                    [(agent, hash.as_str())],
                     Utc::now(),
                 );
             }
@@ -1370,7 +1465,9 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
                 .context("from_saved must be a job ID")
         })
         .transpose()?;
-    if let (Some(name), Some(role)) = (name.filter(|name| *name != "auto"), role.as_deref()) {
+    if !dry_run
+        && let (Some(name), Some(role)) = (name.filter(|name| *name != "auto"), role.as_deref())
+    {
         let policy = roles::Policy::load(room)?;
         let settings = Settings::load(room.path())?;
         let instance = instances::Instance::resolve(room, &settings, name)?;
@@ -1409,6 +1506,19 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
                 .collect()
         })
         .unwrap_or_default();
+    let expected_shell = args
+        .get("expected_shell")
+        .map(|value| {
+            serde_json::from_value::<Vec<String>>(value.clone()).context(
+                "expected_shell must be a list of command patterns, such as [\"cargo fmt*\"]",
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let shell_free = args
+        .get("shell_free")
+        .map(|_| cx.string("shell_free").map(str::to_owned))
+        .transpose()?;
     let decision = (reason.is_some() || ask.session_hours.is_some()).then(|| {
         briefing::decision(
             estimate_inputs.as_ref().map(|(setup, _, _)| setup),
@@ -1442,10 +1552,13 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             decision,
             continuation,
             from_saved,
-            plan: Some(plan),
+            plan,
             paths,
             dry_run,
             leader_session: (!connection.called_agent).then(|| connection.session.clone()),
+            expected_shell,
+            shell_free,
+            shell_rule: true,
         },
     );
     let result = result.map(|mut result| {
@@ -2177,6 +2290,32 @@ mod tests {
                 assert_eq!(unread(&room), 1);
             },
         );
+    }
+
+    #[test]
+    fn a_panicking_request_gets_an_error_reply_and_the_server_goes_on() {
+        let replies = std::cell::RefCell::new(Vec::new());
+        let send = |reply: Option<Value>| {
+            replies.borrow_mut().extend(reply);
+            true
+        };
+        let held = Mutex::new(0);
+        guarded(Some(json!(7)), &send, || {
+            let _guard = held.lock().unwrap();
+            panic!("boom");
+        });
+        // A notification has no id to answer.
+        guarded(None, &send, || panic!("quiet"));
+        guarded(Some(json!(8)), &send, || {});
+        let replies = replies.into_inner();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[0]["error"]["code"], -32603);
+        assert_eq!(replies[0]["error"]["message"], "Internal error: boom");
+        // The lock the panic poisoned still serves later requests.
+        assert!(held.is_poisoned());
+        *lock(&held) += 1;
+        assert_eq!(*lock(&held), 1);
     }
 
     #[test]

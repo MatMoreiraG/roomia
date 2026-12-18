@@ -1169,6 +1169,7 @@ mod tests {
             reason: None,
             commands: vec![TestCommandOutcome {
                 killed: false,
+                low_memory: false,
                 folder: PathBuf::new(),
                 command: command.into(),
                 state,
@@ -1481,6 +1482,7 @@ mod tests {
             status: Some(0),
             timed_out: false,
             killed: false,
+            low_memory: false,
             retried: false,
             excerpt: excerpt.into(),
             counts: None,

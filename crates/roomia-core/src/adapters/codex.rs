@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::{
     adapter::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
-        json_lines, spawn, tokens, turn,
+        json_lines, tokens, turn,
     },
     quota::{Quota, cache_codex_rates, codex_sessions, read_codex_account, rollouts},
     room::Room,
@@ -99,6 +99,27 @@ pub(crate) fn parse_debug_models(text: &str) -> Option<crate::models::Catalog> {
 }
 
 impl Codex {
+    /// Whether the headless command explicitly disables the Codex shell tool.
+    pub fn shell_enforced_off(capabilities: &crate::roles::Capabilities) -> bool {
+        !capabilities.unrestricted_shell()
+    }
+
+    pub(crate) fn private_review(role: &crate::roles::Resolved) -> bool {
+        cfg!(target_os = "linux")
+            && role.senior_enabled
+            && role.capabilities.scope() == crate::roles::EditScope::ReadOnly
+            && role.capabilities.can.is_empty()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn account(config: &Config) -> PathBuf {
+        config
+            .config_dir
+            .clone()
+            .or_else(|| crate::quota::primary_override("codex"))
+            .unwrap_or_else(|| config.home.join(".codex"))
+    }
+
     fn sessions(&self) -> PathBuf {
         self.0
             .config_dir
@@ -154,8 +175,11 @@ impl Codex {
             cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
         }
         if let Some(role) = role {
-            if role.capabilities.shell != ["*"] {
+            // Private scratch changes the mounts, never the role's tools.
+            if Self::shell_enforced_off(&role.capabilities) {
                 cmd.args(["-c", "features.shell_tool=false"]);
+            } else if Self::private_review(role) {
+                cmd.args(["-c", "features.shell_tool=true"]);
             }
             if !role.capabilities.delegate {
                 cmd.args([
@@ -197,17 +221,54 @@ impl Adapter for Codex {
                     crate::platform::native_state(self.name(), &config.home)
                 })?;
                 let mut requests = Requests::default();
-                let output = spawn(cmd, config.process_limits().for_cli(), |line| {
-                    if let Ok(event) = serde_json::from_slice(line) {
-                        session.observe(&event, "thread_id");
-                        requests.observe(&event);
-                        if let Some(measured) = requests.measurement() {
-                            role.check_usage(measured.usage)?;
+                #[cfg(target_os = "linux")]
+                let mut review = Self::private_review(role)
+                    .then(|| {
+                        review::Supervisor::new(config, session.resume.as_deref(), before.as_ref())
+                    })
+                    .transpose()?;
+                let pid = std::cell::Cell::new(0);
+                let limits = config.process_limits().for_cli();
+                // Raw tool output and CLI diagnostics can contain private account data.
+                let limits = if Self::private_review(role) {
+                    limits.silent()
+                } else {
+                    limits
+                };
+                let output = adapter::spawn_checked_observed(
+                    cmd,
+                    limits,
+                    |child| pid.set(child),
+                    |line| {
+                        #[cfg(target_os = "linux")]
+                        if let Some(review) = &mut review
+                            && review.start(pid.get(), line)?
+                        {
+                            return Ok(());
                         }
-                    }
-                    Ok(())
-                });
+                        if let Ok(event) = serde_json::from_slice(line) {
+                            session.observe(&event, "thread_id");
+                            requests.observe(&event);
+                            if let Some(measured) = requests.measurement() {
+                                role.check_usage(measured.usage)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                    || Ok(()),
+                );
+                #[cfg(target_os = "linux")]
+                if let Some(review) = review
+                    && let Some(id) = session.observed.as_deref().or(session.resume.as_deref())
+                    && let Err(error) = review.finish(id)
+                {
+                    session.bookkeeping_error =
+                        Some(error.context("saving read-only Codex session"));
+                }
                 let parsed = output.and_then(|output| {
+                    if Self::private_review(role) && !output.status.success() {
+                        bail!("Codex CLI exited with {}", output.status);
+                    }
                     if !output.status.success()
                         && let Some(message) = failure(&output.stdout)
                     {
@@ -326,12 +387,17 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut totals = None;
     let mut reported = CallMetrics::default();
     let mut requests = Requests::default();
+    let mut shell = Vec::new();
     for event in json_lines(bytes) {
         requests.observe(&event);
         match event["type"].as_str() {
             Some("thread.started") => session = event["thread_id"].as_str().map(str::to_owned),
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
                 text = event_text(&event).map(str::to_owned);
+            }
+            // `exec --json` reports each shell command as a `command_execution` item (#247).
+            Some("item.completed") if event["item"]["type"] == "command_execution" => {
+                shell.extend(event["item"]["command"].as_str().map(str::to_owned));
             }
             Some("turn.completed") => {
                 let counts: &Value = &event["usage"];
@@ -358,6 +424,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         context_end: reported.context_end.or(requests.metrics.context_end),
         steps: reported.steps.or(requests.metrics.steps),
     };
+    reply.shell_commands = Some(shell);
     Ok(reply)
 }
 
@@ -366,6 +433,327 @@ fn usage(counts: &Value) -> Usage {
         input_tokens: tokens(counts, "input_tokens"),
         cached_tokens: tokens(counts, "cached_input_tokens"),
         output_tokens: tokens(counts, "output_tokens"),
+    }
+}
+
+/// Retain a handle to the job's tmpfs until after bwrap exits (including timeouts).
+/// Only Roomia can open a host file for writing. The CLI never receives that handle.
+#[cfg(target_os = "linux")]
+mod review {
+    use super::*;
+    use crate::platform::linux::review_home;
+    use roomia_platform::fs::{create_private, open_dir_nofollow, open_nofollow};
+    use std::{
+        fs::{self, OpenOptions},
+        io::{self, Read},
+        os::{fd::AsRawFd, unix::fs::MetadataExt},
+    };
+
+    const MAX_ROLLOUT: u64 = 64 * 1024 * 1024;
+
+    fn path(dir: &File) -> PathBuf {
+        format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
+    }
+
+    fn regular(file: &File, max: u64) -> Result<Vec<u8>> {
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1 && meta.len() <= max,
+            "unsafe or oversized Codex file"
+        );
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= max, "oversized Codex file");
+        Ok(bytes)
+    }
+
+    pub(super) struct Supervisor {
+        account: File,
+        missing: Option<std::ffi::OsString>,
+        resume: Option<(PathBuf, u64)>,
+        sessions: Option<File>,
+    }
+
+    impl Supervisor {
+        pub(super) fn new(
+            config: &Config,
+            resume: Option<&str>,
+            before: Option<&(PathBuf, u64)>,
+        ) -> Result<Self> {
+            let account = Codex::account(config);
+            let resume = resume
+                .map(|id| -> Result<_> {
+                    let (old, len) = before.context("missing Codex rollout for resume")?;
+                    let relative = old.strip_prefix(account.join("sessions"))?;
+                    validate_name(relative, id)?;
+                    Ok((relative.to_owned(), *len))
+                })
+                .transpose()?;
+            let (account, missing) = match roomia_platform::fs::canonicalize(&account) {
+                Ok(dir) => (open_dir_nofollow(&dir)?, None),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let parent = account.parent().context("missing Codex account parent")?;
+                    let name = account.file_name().context("invalid Codex account")?;
+                    (
+                        open_dir_nofollow(&roomia_platform::fs::canonicalize(parent)?)?,
+                        Some(name.to_owned()),
+                    )
+                }
+                Err(e) => return Err(e.into()),
+            };
+            Ok(Self {
+                account,
+                missing,
+                resume,
+                sessions: None,
+            })
+        }
+
+        pub(super) fn start(&mut self, pid: u32, line: &[u8]) -> Result<bool> {
+            if self.sessions.is_some() {
+                return Ok(false);
+            }
+            let home = review_home(pid, line)?;
+            self.seed(&path(&home))?;
+            Ok(true)
+        }
+
+        fn seed(&mut self, home: &Path) -> Result<()> {
+            let codex = home.join(".codex");
+            let sessions = codex.join("sessions");
+            fs::create_dir(&sessions)?;
+            // The CLI's login is mounted separately by bubblewrap. Only the
+            // non-credential configuration gets a disposable writable copy.
+            if self.missing.is_none() {
+                match open_nofollow(
+                    &path(&self.account).join("config.toml"),
+                    OpenOptions::new().read(true),
+                ) {
+                    Ok(file) => roomia_platform::fs::write_private(
+                        &codex.join("config.toml"),
+                        &regular(&file, 1024 * 1024)?,
+                    )?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if let Some((relative, len)) = &self.resume {
+                ensure!(self.missing.is_none(), "missing Codex account for resume");
+                let mut dir = open_dir_nofollow(&path(&self.account).join("sessions"))?;
+                for part in relative.parent().unwrap() {
+                    dir = open_dir_nofollow(&path(&dir).join(part))?;
+                }
+                let old = path(&dir).join(relative.file_name().unwrap());
+                let file = open_nofollow(&old, OpenOptions::new().read(true))?;
+                let bytes = regular(&file, MAX_ROLLOUT)?;
+                ensure!(
+                    bytes.len() as u64 == *len,
+                    "Codex session changed before resume"
+                );
+                let dest = sessions.join(relative);
+                fs::create_dir_all(dest.parent().unwrap())?;
+                roomia_platform::fs::write_private(&dest, &bytes)?;
+            }
+            self.sessions = Some(open_dir_nofollow(&sessions)?);
+            File::create_new(home.join(".ready"))?;
+            Ok(())
+        }
+
+        pub(super) fn finish(self, id: &str) -> Result<()> {
+            let Some(sessions) = self.sessions else {
+                return Ok(());
+            };
+            let root = path(&sessions);
+            let Some(relative) = current_rollout(&root, id)? else {
+                // A CLI may fail before creating a rollout. Streamed usage still counts.
+                return Ok(());
+            };
+            validate_name(&relative, id)?;
+            let file = open_nofollow(&root.join(&relative), OpenOptions::new().read(true))?;
+            let bytes = regular(&file, MAX_ROLLOUT)?;
+            let first = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+            let meta: Value =
+                serde_json::from_slice(first).context("invalid Codex session metadata")?;
+            ensure!(
+                meta["type"] == "session_meta" && meta["payload"]["id"] == id,
+                "Codex rollout does not match the reported thread"
+            );
+            if let Some((old, _)) = &self.resume {
+                ensure!(old == &relative, "Codex changed session during resume");
+            }
+            // Walk the validated date components relative to pinned directories.
+            // No symlink, even in a parent, may redirect a write.
+            let account = match self.missing {
+                None => self.account,
+                Some(name) => crate::room::open_child_directory(&self.account, &name)?,
+            };
+            let mut dir = crate::room::open_child_directory(&account, "sessions".as_ref())?;
+            for part in relative.parent().unwrap() {
+                dir = crate::room::open_child_directory(&dir, part)?;
+            }
+            let target = path(&dir).join(relative.file_name().unwrap());
+            if let Some((_, len)) = self.resume {
+                let mut file = open_nofollow(&target, OpenOptions::new().read(true).append(true))?;
+                let old = regular(&file, MAX_ROLLOUT)?;
+                ensure!(
+                    old.len() as u64 == len && bytes.starts_with(&old),
+                    "refusing to replace Codex session history"
+                );
+                file.write_all(&bytes[old.len()..])?;
+            } else {
+                create_private(OpenOptions::new().write(true).create_new(true))
+                    .open(target)?
+                    .write_all(&bytes)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn validate_name(relative: &Path, id: &str) -> Result<()> {
+        let name = relative
+            .file_name()
+            .and_then(|v| v.to_str())
+            .context("invalid Codex rollout name")?;
+        let stamp = name
+            .strip_prefix("rollout-")
+            .and_then(|s| s.strip_suffix(&format!("-{id}.jsonl")))
+            .context("unexpected Codex rollout name")?;
+        let time = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S")?;
+        ensure!(
+            relative.parent() == Some(Path::new(&time.format("%Y/%m/%d").to_string()))
+                && !id.is_empty()
+                && id.len() <= 128
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid Codex rollout path"
+        );
+        Ok(())
+    }
+
+    /// The scratch tree is untrusted. Bound both traversal depth and total work.
+    fn current_rollout(root: &Path, id: &str) -> Result<Option<PathBuf>> {
+        let suffix = format!("-{id}.jsonl");
+        let mut todo = vec![(root.to_owned(), 0)];
+        let mut found = None;
+        let mut count = 0;
+        while let Some((dir, depth)) = todo.pop() {
+            for entry in fs::read_dir(dir)? {
+                count += 1;
+                ensure!(count <= 256, "too many private Codex session files");
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if depth < 3 && kind.is_dir() {
+                    todo.push((entry.path(), depth + 1));
+                } else if depth == 3
+                    && kind.is_file()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|s| s.starts_with("rollout-") && s.ends_with(&suffix))
+                {
+                    ensure!(found.is_none(), "multiple rollouts for one Codex thread");
+                    found = Some(entry.path().strip_prefix(root)?.to_owned());
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const ROLLOUT: &str = "sessions/2026/12/16/rollout-2026-12-16T12-34-56-review-id.jsonl";
+        const META: &[u8] = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"review-id\"}}\n";
+        const EVENT: &[u8] =
+            b"{\"type\":\"model.request.completed\",\"usage\":{\"input_tokens\":27}}\n";
+
+        #[test]
+        fn only_the_current_rollout_survives_and_resume_accounts_for_new_events() -> Result<()> {
+            let fixture = tempfile::tempdir()?;
+            let account = fixture.path().join("selected");
+            fs::create_dir(&account)?;
+            for name in ["auth.json", "config.toml", "history.jsonl"] {
+                fs::write(account.join(name), "fixture")?;
+            }
+            let config = Config {
+                config_dir: Some(account.clone()),
+                ..Config::default()
+            };
+            let saved = account.join(ROLLOUT);
+            for round in 0..3 {
+                let home = tempfile::tempdir()?;
+                let codex = home.path().join(".codex");
+                fs::create_dir(&codex)?;
+                let resume = (round > 0).then_some("review-id");
+                let before = resume.map(|_| (saved.clone(), fs::metadata(&saved).unwrap().len()));
+                let mut review = Supervisor::new(&config, resume, before.as_ref())?;
+                review.seed(home.path())?;
+                assert!(!codex.join("auth.json").exists());
+                assert!(codex.join("config.toml").is_file());
+                assert!(!codex.join("history.jsonl").exists());
+                fs::write(codex.join("config.toml"), "private")?;
+                fs::write(codex.join("unrelated"), "private")?;
+                let current = codex.join(ROLLOUT);
+                if round == 0 {
+                    fs::create_dir_all(current.parent().unwrap())?;
+                    fs::write(&current, META)?;
+                } else if round == 2 {
+                    fs::write(current, META)?;
+                    assert!(review.finish("review-id").is_err());
+                    assert_eq!(rollout_requests(&saved, 0).usage.input_tokens, 54);
+                    break;
+                }
+                OpenOptions::new()
+                    .append(true)
+                    .open(current)?
+                    .write_all(EVENT)?;
+                review.finish("review-id")?;
+                assert!(!account.join("unrelated").exists());
+                assert!(fs::read(account.join("config.toml"))? == b"fixture");
+                assert_eq!(
+                    rollout_requests(&saved, before.map_or(0, |(_, len)| len))
+                        .usage
+                        .input_tokens,
+                    27
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn account_symlinks_cannot_supply_config_or_redirect_rollouts() -> Result<()> {
+            use std::os::unix::fs::symlink;
+            let account = tempfile::tempdir()?;
+            let outside = tempfile::tempdir()?;
+            let config = Config {
+                config_dir: Some(account.path().into()),
+                ..Config::default()
+            };
+            symlink(outside.path(), account.path().join("sessions"))?;
+            let home = tempfile::tempdir()?;
+            let codex = home.path().join(".codex");
+            fs::create_dir(&codex)?;
+            let mut review = Supervisor::new(&config, None, None)?;
+            review.seed(home.path())?;
+            let current = codex.join(ROLLOUT);
+            fs::create_dir_all(current.parent().unwrap())?;
+            fs::write(current, META)?;
+            assert!(review.finish("review-id").is_err());
+            assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+
+            symlink(
+                outside.path().join("credential"),
+                account.path().join("config.toml"),
+            )?;
+            let next = tempfile::tempdir()?;
+            fs::create_dir(next.path().join(".codex"))?;
+            assert!(
+                Supervisor::new(&config, None, None)?
+                    .seed(next.path())
+                    .is_err()
+            );
+            Ok(())
+        }
     }
 }
 
@@ -724,6 +1112,61 @@ mod tests {
     }
 
     #[test]
+    fn read_only_never_grants_a_shell() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let mut policy = crate::roles::Policy::load(&room)?;
+        policy.senior = true;
+        for name in ["intern", "junior", "senior"] {
+            let mut role = policy.resolve(
+                &room,
+                "codex",
+                "codex",
+                &Default::default(),
+                Some(name),
+                true,
+            )?;
+            role.capabilities.restrict_to_read_only();
+            let cmd =
+                Codex::default().headless_cmd(&room, &SessionRun::default(), "review", Some(&role));
+            assert_eq!(
+                cmd.get_args().any(|arg| arg == "features.shell_tool=false"),
+                name != "senior"
+            );
+            assert_eq!(
+                cmd.get_args().any(|arg| arg == "features.shell_tool=true"),
+                name == "senior" && cfg!(target_os = "linux")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_senior_keeps_read_only_reviews_shell_free() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        fs::write(room.path().join("room.toml"), "[roles]\nsenior = false\n")?;
+        let policy = crate::roles::Policy::load(&room)?;
+        let settings = crate::route::Settings::default();
+        for name in ["intern", "junior"] {
+            let mut role = settings.resolve_adapter_role(
+                &room,
+                &policy,
+                "codex",
+                "codex",
+                Some(name),
+                false,
+            )?;
+            role.capabilities.restrict_to_read_only();
+            assert!(!Codex::private_review(&role));
+            let cmd =
+                Codex::default().headless_cmd(&room, &SessionRun::default(), "review", Some(&role));
+            assert!(cmd.get_args().any(|arg| arg == "features.shell_tool=false"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
@@ -777,6 +1220,27 @@ mod tests {
                 output_tokens: 8
             }
         );
+        // No command ran: observed and clean, not unobservable.
+        assert_eq!(reply.shell_commands, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn shell_commands_come_from_command_execution_items() -> Result<()> {
+        let reply = parse(
+            br#"
+{"type":"thread.started","thread_id":"thread-1"}
+{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"bash -lc 'cargo fmt'","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"bash -lc 'cargo fmt'","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"c2","type":"command_execution","command":"bash -lc 'rm -rf target'","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}
+{"type":"turn.completed","usage":{"input_tokens":14,"cached_input_tokens":3,"output_tokens":8}}
+"#,
+        )?;
+        let ran = reply.shell_commands.unwrap();
+        assert_eq!(ran, ["bash -lc 'cargo fmt'", "bash -lc 'rm -rf target'"]);
+        let found = crate::expected_shell::deviations(&["cargo fmt*".into()], &ran).unwrap();
+        assert_eq!(found.commands, ["bash -lc 'rm -rf target'"]);
         Ok(())
     }
 }

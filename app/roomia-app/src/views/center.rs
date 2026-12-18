@@ -21,7 +21,7 @@ use gpui::{
 use roomia_core::models::display_name;
 
 use super::{
-    RoomiaApp, Tab, marquee,
+    MOTION_FRAME, RoomiaApp, Tab, marquee,
     widgets::{
         Icon, agent_icon as draw_agent_icon, button, card, card_head, chair_glyph, hsla, icon,
         note, pill, strip_card, tint_dot, wrapped_tip,
@@ -90,8 +90,12 @@ fn chairs_meta(
     chairs_busy: usize,
     testing: usize,
     review: usize,
+    gate: usize,
 ) -> String {
-    let meta = format!("{name} · {chairs_total} chairs · {chairs_busy} working");
+    let mut meta = format!("{name} · {chairs_total} chairs · {chairs_busy} working");
+    if gate > 0 {
+        meta.push_str(&format!(", {gate} in gate"));
+    }
     let mut phases = Vec::new();
     if review > 0 {
         phases.push(format!("{review} waiting for leader review"));
@@ -1327,22 +1331,41 @@ impl RoomiaApp {
         let c = &theme.colors;
         let s = &theme.sizes;
         let ellipsis = || div().overflow_hidden().whitespace_nowrap().text_ellipsis();
-        let dot = div()
-            .flex_none()
-            .size(px(s.status_dot))
-            .rounded_full()
-            .bg(hsla(row.color));
+        let dot_size = px(s.status_dot);
+        let dot = div().flex_none().size(dot_size);
         let dot = if row.pulse && super::motion::pulsing() {
-            dot.with_animation(
-                ElementId::NamedInteger("merge-pulse".into(), index as u64),
-                Animation::new(Duration::from_millis(theme.motion.merge_pulse_ms))
-                    .repeat()
-                    .with_easing(pulsating_between(theme.opacity.free_chair, 1.0)),
-                |el, t| el.opacity(t),
-            )
-            .into_any_element()
+            let frame = self.motion_frame.clone();
+            let period = Duration::from_millis(theme.motion.merge_pulse_ms.max(1)).as_secs_f64();
+            let ease = pulsating_between(theme.opacity.free_chair, 1.0);
+            let color = hsla(row.color);
+            dot.id(ElementId::NamedInteger("merge-pulse".into(), index as u64))
+                .child(
+                    canvas(
+                        |_, window, cx| {
+                            let start = window.use_keyed_state("start", cx, |_, _| Instant::now());
+                            *start.read(cx)
+                        },
+                        move |bounds, start, window, _| {
+                            if bounds.is_empty()
+                                || !bounds.intersects(&window.content_mask().bounds)
+                            {
+                                return;
+                            }
+                            let now = Instant::now();
+                            let phase = now.duration_since(start).as_secs_f64() % period / period;
+                            let mut color = color;
+                            color.a *= ease(phase as f32);
+                            window.paint_quad(fill(bounds, color).corner_radii(dot_size * 0.5));
+                            if window.is_visible() {
+                                frame.painted(now + MOTION_FRAME);
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
         } else {
-            dot.into_any_element()
+            dot.rounded_full().bg(hsla(row.color)).into_any_element()
         };
         let detail = |text: String| {
             ellipsis()
@@ -2301,6 +2324,7 @@ impl RoomiaApp {
                     details.chairs_busy,
                     testing,
                     review,
+                    details.gate_jobs().count(),
                 );
                 if details.unread > 0 {
                     meta.push_str(&format!(" · {} unread", details.unread));
@@ -2315,11 +2339,25 @@ impl RoomiaApp {
                     .busy_elsewhere
                     .iter()
                     .filter(|chair| chair.room != details.room);
-                let tile_count = details.chairs.len() + foreign.clone().count();
+                let gate_rows: Vec<String> = details
+                    .gate_jobs()
+                    .map(|job| {
+                        format!(
+                            "gate: {} testing {}m",
+                            job.id,
+                            job.elapsed_seconds.max(0) / 60
+                        )
+                    })
+                    .chain(
+                        details
+                            .blocked_merges()
+                            .map(|entry| format!("blocked: {}", entry.id)),
+                    )
+                    .collect();
+                let tile_count = details.chairs.len() + foreign.clone().count() + gate_rows.len();
                 let body = if tile_count == 0 {
                     self.chairs_note("This room has no chairs configured.")
                 } else {
-                    let frame_requested = Rc::new(Cell::new(false));
                     let tile = || {
                         div()
                             .flex_1()
@@ -2344,15 +2382,15 @@ impl RoomiaApp {
                                 .min_w_0()
                                 .gap(px(s.icon_gap))
                                 .children(details.chairs.iter().map(|chair| {
-                                    tile().child(self.chair(
-                                        &details.room,
-                                        chair,
-                                        frame_requested.clone(),
-                                        cx,
-                                    ))
+                                    tile().child(self.chair(&details.room, chair, cx))
                                 }))
                                 .children(
                                     foreign.map(|chair| tile().child(self.foreign_chair(chair))),
+                                )
+                                .children(
+                                    gate_rows
+                                        .into_iter()
+                                        .map(|text| tile().child(self.gate_row(text))),
                                 ),
                         )
                         .into_any_element()
@@ -2378,6 +2416,26 @@ impl RoomiaApp {
         // `body_height` is the most it grows before the body scrolls.
         .flex_none()
         .max_h(px(s.card_height_with_body(body_height)))
+    }
+
+    /// A chair-less row: a job in the check gate, or a merge blocked until a retry.
+    fn gate_row(&self, text: String) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        div()
+            .h(px(s.free_chair_height()))
+            .px(px(s.pad_small))
+            .rounded(px(theme.radii.chair))
+            .border_1()
+            .border_color(hsla(theme.colors.line))
+            .bg(hsla(theme.colors.raised))
+            .line_height(px(s.chair_line_height()))
+            .text_size(px(s.text_label))
+            .text_color(hsla(theme.colors.muted))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(text)
     }
 
     fn foreign_chair(&self, chair: &BusyChair) -> impl IntoElement {
@@ -2436,13 +2494,7 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn chair(
-        &self,
-        room: &Path,
-        chair: &Chair,
-        frame_requested: Rc<Cell<bool>>,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn chair(&self, room: &Path, chair: &Chair, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -2706,7 +2758,7 @@ impl RoomiaApp {
                                             el.child(marquee::line(
                                                 job_text.into(),
                                                 theme,
-                                                frame_requested,
+                                                self.motion_frame.clone(),
                                             ))
                                         },
                                     ),
@@ -2876,19 +2928,19 @@ mod pane_tests {
     fn chairs_title_names_how_many_chairs_are_testing() {
         // Without a gate job the text is what it always was.
         assert_eq!(
-            chairs_meta("sala", 4, 0, 0, 0),
+            chairs_meta("sala", 4, 0, 0, 0, 0),
             "sala · 4 chairs · 0 working"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 0, 0),
+            chairs_meta("sala", 4, 2, 0, 0, 0),
             "sala · 4 chairs · 2 working"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 1, 0),
+            chairs_meta("sala", 4, 2, 1, 0, 0),
             "sala · 4 chairs · 2 working (1 testing)"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 1, 1),
+            chairs_meta("sala", 4, 2, 1, 1, 0),
             "sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)"
         );
     }

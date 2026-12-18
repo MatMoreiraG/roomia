@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`pty`], [`desktop`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`pty`], [`desktop`], [`memory`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -369,6 +369,13 @@ pub mod process {
     /// Resume the process group `pid`.
     pub fn thaw(pid: u32) -> io::Result<()> {
         imp::thaw(pid)
+    }
+
+    /// The guard for signalling a process group: refuses pid <= 1 and the caller's own or
+    /// parent's group, with an error that says why.
+    #[cfg(unix)]
+    pub fn checked_group(pid: i64) -> io::Result<i32> {
+        imp::checked_group(pid)
     }
 
     /// The signal that ended the process, if one did.
@@ -944,6 +951,22 @@ pub mod random {
     /// `BCryptGenRandom` on Windows.
     pub fn fill(bytes: &mut [u8]) -> io::Result<()> {
         crate::imp::random_fill(bytes)
+    }
+}
+
+/// Memory the system can give new work.
+pub mod memory {
+    /// Bytes of memory available without swapping (`MemAvailable`). `None` on Windows and on
+    /// Unix systems without `/proc/meminfo`, and when it cannot be read.
+    pub fn available() -> Option<u64> {
+        #[cfg(unix)]
+        {
+            crate::unix::available_memory()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 }
 

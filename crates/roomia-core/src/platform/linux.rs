@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use nix::{
     libc,
     sys::signal::{Signal, killpg},
@@ -14,7 +14,10 @@ use nix::{
 };
 
 use super::{HomeMounts, Platform, SandboxHome, SandboxPolicy};
-use crate::roles::{Action, EditScope};
+use crate::{
+    roles::{Action, EditScope},
+    settings::BuildScratch,
+};
 
 pub struct Linux;
 
@@ -115,8 +118,8 @@ impl Platform for Linux {
 }
 
 fn signal_group(pid: u32, signal: Signal) -> Result<()> {
-    anyhow::ensure!(pid > 0, "process group must be positive");
-    killpg(Pid::from_raw(i32::try_from(pid)?), signal)?;
+    let group = roomia_platform::process::checked_group(i64::from(pid))?;
+    killpg(Pid::from_raw(group), signal)?;
     Ok(())
 }
 
@@ -218,7 +221,7 @@ fn apparmor_hint(content: Option<&str>) -> Option<&'static str> {
 
 fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command> {
     valid_mount(checkout)?;
-    let mut wrapper = sandbox_root(false, false);
+    let mut wrapper = sandbox_root(false, false, BuildScratch::Disk);
     wrapper.arg("--unshare-net");
     if home.mode == SandboxHome::Private {
         let home = roomia_platform::fs::canonicalize(home.home)?;
@@ -265,7 +268,8 @@ pub(crate) fn sandbox_command(
         && policy
             .role
             .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
-    let mut wrapper = sandbox_root(policy.native, native_workspace);
+    let scratch = BuildScratch::load(home.home);
+    let mut wrapper = sandbox_root(policy.native, native_workspace, scratch);
     let dirs = [room, workspace]
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
@@ -281,6 +285,13 @@ pub(crate) fn sandbox_command(
     };
     if policy.role.is_some_and(|role| !role.capabilities.network) {
         wrapper.arg("--unshare-net");
+    }
+    if scratch != BuildScratch::Disk {
+        export_build_env(
+            &mut wrapper,
+            scratch_dir(policy.native, native_workspace),
+            workspace,
+        );
     }
     let private = if home.mode == SandboxHome::Private {
         let canonical = roomia_platform::fs::canonicalize(home.home)?;
@@ -468,7 +479,434 @@ pub(crate) fn sandbox_command(
     Ok(wrapper)
 }
 
-fn sandbox_root(native: bool, native_workspace: bool) -> Command {
+const REVIEW_HOME: &str = "/tmp/roomia-home";
+const REVIEW_READY: &[u8] = b"{\"roomia_codex_ready\":true}\n";
+
+/// The only code running before the supervisor pins and seeds the private HOME.
+/// Pass the entire provider command as positional arguments, never as shell text.
+const REVIEW_START: &str = r#"
+printf '%s\n' '{"roomia_codex_ready":true}'
+while [ ! -f "$HOME/.ready" ]; do /bin/sleep 0.01 || exit 1; done
+exec "$@"
+"#;
+
+pub(crate) fn codex_review(
+    cmd: Command,
+    room: &Path,
+    workspace: &Path,
+    role: &crate::roles::Resolved,
+    hooks: &Path,
+    home: HomeMounts<'_>,
+    account: &Path,
+) -> Result<Command> {
+    let path = std::env::var_os("PATH").context("missing PATH for Codex")?;
+    let binary = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| roomia_platform::fs::program_in(&dir, cmd.get_program()))
+        .context("codex is not installed on an absolute PATH")?;
+    let binary = roomia_platform::fs::canonicalize(binary)?;
+    let mut wrapper = codex_review_mounts(room, workspace, role, hooks, home, account, &binary)?;
+    // Keep the launcher as bwrap's direct child for the supervisor's /proc lookup.
+    wrapper.arg("--as-pid-1");
+    let mut probe = Command::new(BWRAP);
+    probe.args(wrapper.get_args()).args(["--", "/bin/true"]);
+    probe_sandbox(probe)?;
+
+    roomia_platform::process::close_extra_fds_on_exec(&mut wrapper);
+    if let Some(name) = codex_login_file(&wrapper, &binary, account)? {
+        bind_codex_login(&mut wrapper, account, &name)?;
+    }
+    copy_env(&mut wrapper, &cmd);
+    wrapper
+        .arg("--chdir")
+        .arg(workspace)
+        .env("PWD", workspace)
+        .args(["--", "/bin/sh", "-c", REVIEW_START, "sh"])
+        .arg(binary)
+        .args(cmd.get_args());
+    Ok(wrapper)
+}
+
+/// --unshare-pid --as-pid-1 gives bwrap a single direct child. It is
+/// still our fixed launcher, blocked until we create .ready.
+pub(crate) fn review_home(pid: u32, line: &[u8]) -> Result<fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    ensure!(line == REVIEW_READY, "unexpected Codex sandbox startup");
+    let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
+    let child: u32 = children.trim().parse().context("locating Codex sandbox")?;
+    let root = PathBuf::from(format!("/proc/{child}/root"));
+    let home =
+        roomia_platform::fs::open_dir_nofollow(&root.join(REVIEW_HOME.trim_start_matches('/')))?;
+    ensure!(
+        home.metadata()?.dev() != fs::metadata(root.join("tmp"))?.dev(),
+        "missing private Codex HOME"
+    );
+    Ok(home)
+}
+
+/// Discover the CLI's file-backed login without reading any account files.
+/// Only empty placeholders exist in the offline status probe. Watch that
+/// private directory, so activity from other calls cannot select a file.
+fn codex_login_file(
+    wrapper: &Command,
+    binary: &Path,
+    account: &Path,
+) -> Result<Option<std::ffi::OsString>> {
+    use crate::adapter::{ProcessLimits, spawn_checked_observed};
+    use nix::{
+        errno::Errno,
+        sys::inotify::{AddWatchFlags, InitFlags, Inotify},
+    };
+    use std::{cell::Cell, collections::BTreeSet, os::fd::AsRawFd};
+
+    if !account.try_exists()? {
+        return Ok(None);
+    }
+    let mut candidates = BTreeSet::new();
+    for entry in fs::read_dir(account)? {
+        let entry = entry?;
+        if entry.path().extension() == Some(OsStr::new("json")) {
+            candidates.insert(entry.file_name());
+            ensure!(candidates.len() <= 128, "too many Codex account files");
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let mut probe = Command::new(BWRAP);
+    roomia_platform::process::close_extra_fds_on_exec(&mut probe);
+    probe
+        .env_clear()
+        .args(wrapper.get_args())
+        .args([
+            "--unshare-net",
+            "--chdir",
+            REVIEW_HOME,
+            "--",
+            "/bin/sh",
+            "-c",
+            REVIEW_START,
+            "sh",
+        ])
+        .arg(binary)
+        .args(["login", "status"]);
+    let watch = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK)?;
+    let pid = Cell::new(0);
+    let mut started = false;
+    let output = spawn_checked_observed(
+        probe,
+        ProcessLimits::from(Duration::from_secs(5)).silent(),
+        |child| pid.set(child),
+        |line| {
+            if !started {
+                let home = review_home(pid.get(), line)?;
+                let root = PathBuf::from(format!("/proc/self/fd/{}", home.as_raw_fd()));
+                let dir = root.join(".codex");
+                for name in &candidates {
+                    fs::File::create_new(dir.join(name))?;
+                }
+                watch.add_watch(&dir, AddWatchFlags::IN_OPEN)?;
+                fs::File::create_new(root.join(".ready"))?;
+                started = true;
+            }
+            Ok(())
+        },
+        || Ok(()),
+    )?;
+    // Empty placeholders normally cause the CLI to report a logged-out account.
+    ensure!(
+        started && matches!(output.status.code(), Some(0 | 1)),
+        "Codex login probe unavailable"
+    );
+    let mut opened = BTreeSet::new();
+    loop {
+        match watch.read_events() {
+            Ok(events) => {
+                for event in events {
+                    ensure!(
+                        !event.mask.contains(AddWatchFlags::IN_Q_OVERFLOW),
+                        "Codex login probe overflow"
+                    );
+                    if let Some(name) = event.name
+                        && candidates.contains(&name)
+                    {
+                        opened.insert(name);
+                    }
+                }
+            }
+            Err(Errno::EAGAIN) => break,
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    ensure!(opened.len() <= 1, "ambiguous Codex login probe");
+    Ok(opened.pop_first())
+}
+
+/// Pin the selected file without read access. bwrap consumes the path descriptor
+/// while building the namespace, before either the launcher or Codex runs.
+fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Result<()> {
+    use nix::fcntl::{OFlag, openat};
+    use std::os::{
+        fd::AsRawFd,
+        unix::{fs::MetadataExt, process::CommandExt},
+    };
+    let dir = roomia_platform::fs::open_dir_nofollow(&roomia_platform::fs::canonicalize(account)?)?;
+    let file = fs::File::from(openat(
+        &dir,
+        name,
+        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.len() <= 1024 * 1024,
+        "unsafe or oversized Codex login file"
+    );
+    wrapper
+        .arg("--ro-bind-fd")
+        .arg(file.as_raw_fd().to_string())
+        .arg(Path::new(REVIEW_HOME).join(".codex").join(name));
+    // SAFETY: only fcntl runs after fork. Keep the descriptor owned by the
+    // command and clear CLOEXEC only in the bwrap child, after close_extra_fds.
+    unsafe {
+        wrapper.pre_exec(move || {
+            if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Deliberately separate from the writable role mounts. Even an account with its
+/// own config_dir, or a room with sandbox = "off", gets no writable host bind.
+fn codex_review_mounts(
+    room: &Path,
+    workspace: &Path,
+    role: &crate::roles::Resolved,
+    hooks: &Path,
+    home: HomeMounts<'_>,
+    account: &Path,
+    binary: &Path,
+) -> Result<Command> {
+    ensure!(
+        crate::adapters::Codex::private_review(role),
+        "expected a read-only Codex role"
+    );
+    let real_home = roomia_platform::fs::canonicalize(home.home)?;
+    valid_mount(&real_home)?;
+    let account = match roomia_platform::fs::canonicalize(account) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let parent = account.parent().context("invalid Codex account")?;
+            roomia_platform::fs::canonicalize(parent)?
+                .join(account.file_name().context("invalid Codex account")?)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    valid_mount(&account)?;
+    ensure!(
+        !overlaps(&account, &crate::state::base()?) && !real_home.starts_with(&account),
+        "Codex account overlaps HOME or Roomia state"
+    );
+    for root in [
+        Some(real_home.join(".config/roomia")),
+        crate::quota::config_root(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let root = roomia_platform::fs::canonicalize(&root).unwrap_or(root);
+        ensure!(
+            !root.starts_with(&account),
+            "Codex account contains Roomia configuration"
+        );
+    }
+    let mut mounts = std::collections::BTreeSet::from([
+        room.to_owned(),
+        workspace.to_owned(),
+        hooks.to_owned(),
+        binary.to_owned(),
+        room.join("routing.toml"),
+    ]);
+    let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[])?;
+    // A hidden path needs no read-only bind. Keep checking account overlaps.
+    for path in role.protection.mounts(false)? {
+        if overlaps(&path, &account) || !hidden.keys().any(|mask| path.starts_with(mask)) {
+            mounts.insert(path);
+        }
+    }
+    if let Some(git) = &role.protection.isolated {
+        ensure!(
+            !overlaps(&account, &git.project),
+            "Codex account overlaps project"
+        );
+        mounts.extend([
+            git.shared_git.clone(),
+            git.shared_objects.clone(),
+            git.common_git.clone(),
+        ]);
+    }
+    if account.try_exists()? {
+        ensure!(account.is_dir(), "invalid Codex account folder");
+        if !hidden.keys().any(|mask| account.starts_with(mask)) {
+            hidden.retain(|mask, _| !mask.starts_with(&account));
+            hidden.insert(account.clone(), true);
+        }
+    }
+
+    let mut wrapper = Command::new(BWRAP);
+    wrapper.args([
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+    ]);
+    if !role.capabilities.network {
+        wrapper.arg("--unshare-net");
+    }
+    let private = Path::new(REVIEW_HOME);
+    let scratch = ["/tmp", "/var/tmp", "/dev/shm", "/run"];
+    for dir in scratch {
+        wrapper.args(["--size", "67108864", "--tmpfs", dir]);
+    }
+    // Some distributions link /etc/resolv.conf into /run.
+    if let Ok(dns) = roomia_platform::fs::canonicalize("/etc/resolv.conf")
+        && dns.starts_with("/run")
+    {
+        mounts.insert(dns);
+    }
+    ensure!(
+        !overlaps(&real_home, private)
+            && !overlaps(&account, private)
+            && !scratch
+                .iter()
+                .any(|dir| Path::new(dir).starts_with(&real_home)
+                    || Path::new(dir).starts_with(&account)),
+        "overlapping private HOME or scratch mount"
+    );
+    wrapper.args([
+        "--perms",
+        "0700",
+        "--size",
+        "134217728",
+        "--tmpfs",
+        REVIEW_HOME,
+    ]);
+    let mask_home = !scratch.iter().any(|dir| real_home.starts_with(dir));
+    if mask_home {
+        wrapper
+            .args(["--size", "1048576", "--tmpfs"])
+            .arg(&real_home);
+    }
+    for dir in &mounts {
+        valid_mount(dir)?;
+        ensure!(
+            roomia_platform::fs::canonicalize(dir)? == *dir
+                && !overlaps(dir, private)
+                && !real_home.starts_with(dir)
+                && !overlaps(dir, &account)
+                && !scratch.iter().any(|path| Path::new(path).starts_with(dir))
+                && !hidden.keys().any(|mask| dir.starts_with(mask)),
+            "overlapping or noncanonical Codex review mount: {}",
+            dir.display()
+        );
+        wrapper.arg("--ro-bind").arg(dir).arg(dir);
+    }
+    if mask_home {
+        wrapper.arg("--remount-ro").arg(&real_home);
+    }
+    // Mask secrets inside re-exposed trees last. Elsewhere the empty filesystems
+    // already hide them, so do not recreate their host paths there.
+    for (path, directory) in hidden {
+        if (path.starts_with(&real_home) || scratch.iter().any(|dir| path.starts_with(dir)))
+            && !mounts.iter().any(|dir| path.starts_with(dir))
+        {
+            continue;
+        }
+        if directory {
+            wrapper
+                .args(["--size", "4096", "--tmpfs"])
+                .arg(&path)
+                .arg("--remount-ro")
+                .arg(&path);
+        } else {
+            wrapper.args(["--ro-bind", "/dev/null"]).arg(&path);
+        }
+    }
+    wrapper.args([
+        "--setenv",
+        "HOME",
+        REVIEW_HOME,
+        "--unsetenv",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ]);
+    for (key, folder) in [
+        ("CODEX_HOME", ".codex"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_RUNTIME_DIR", ".runtime"),
+    ] {
+        let dir = private.join(folder);
+        wrapper
+            .args(["--perms", "0700", "--dir"])
+            .arg(&dir)
+            .args(["--setenv", key])
+            .arg(dir);
+    }
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        wrapper.args(["--setenv", key, "/var/tmp"]);
+    }
+    wrapper.args(["--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"]);
+    Ok(wrapper)
+}
+
+/// Where the sandbox keeps RAM build scratch: the private /var/tmp when the sandbox has one
+/// (read-only root, native provider), else /tmp.
+fn scratch_dir(native: bool, native_workspace: bool) -> &'static str {
+    if native && !native_workspace {
+        "/var/tmp/roomia-build"
+    } else {
+        "/tmp/roomia-build"
+    }
+}
+
+/// `--size` for the next `--tmpfs`, only for the RAM build scratch.
+fn size_tmpfs(wrapper: &mut Command, scratch: BuildScratch) {
+    if let BuildScratch::Ram(mb) = scratch {
+        wrapper
+            .arg("--size")
+            .arg(mb.saturating_mul(1024 * 1024).to_string());
+    }
+}
+
+/// Export the build variables of the toolchains the checkout uses, under the RAM scratch
+/// folder. With `disk` nothing is exported, so each tool keeps its own default.
+fn export_build_env(wrapper: &mut Command, dir: &str, workspace: &Path) {
+    for (var, sub) in super::build_vars(workspace) {
+        wrapper.env(var, Path::new(dir).join(sub));
+    }
+}
+
+fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> Command {
     let mut wrapper = Command::new(BWRAP);
     wrapper.arg("--unshare-user");
     if !native {
@@ -483,14 +921,23 @@ fn sandbox_root(native: bool, native_workspace: bool) -> Command {
     }
     wrapper.args(["--proc", "/proc"]);
     if !native {
+        size_tmpfs(&mut wrapper, scratch);
         wrapper.args(["--tmpfs", "/tmp"]);
     } else if !native_workspace {
         // Codex's own bubblewrap treats /tmp as a writable root and creates /tmp/.git as a
         // protected mount point there. Under the read-only root that fails with
         // "Can't create file /tmp/.git: Read-only file system", so give it a private /tmp.
+        wrapper.args(["--tmpfs", "/tmp"]);
+        size_tmpfs(&mut wrapper, scratch);
         wrapper
-            .args(["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"])
+            .args(["--tmpfs", "/var/tmp"])
             .env("TMPDIR", "/var/tmp");
+    } else if scratch != BuildScratch::Disk {
+        // The root is the host's: give the build scratch its own capped RAM folder.
+        size_tmpfs(&mut wrapper, scratch);
+        wrapper
+            .arg("--tmpfs")
+            .arg(scratch_dir(native, native_workspace));
     }
     wrapper
 }
@@ -594,13 +1041,20 @@ fn mount_hidden(wrapper: &mut Command, hidden: &std::collections::BTreeMap<PathB
     }
 }
 
-fn wrap(mut wrapper: Command, cmd: Command) -> Command {
+fn copy_env(wrapper: &mut Command, cmd: &Command) {
+    // bwrap would hand its whole environment to the agent; only what the agent's command sets
+    // explicitly (see `Config::env_args`) and the base allow list go through.
+    crate::adapter::restrict_env(wrapper, &[]);
     for (key, value) in cmd.get_envs() {
         match value {
             Some(value) => wrapper.env(key, value),
             None => wrapper.env_remove(key),
         };
     }
+}
+
+fn wrap(mut wrapper: Command, cmd: Command) -> Command {
+    copy_env(&mut wrapper, &cmd);
     wrapper
         .arg("--")
         .arg(cmd.get_program())
@@ -1200,6 +1654,198 @@ mod tests {
     }
 
     #[test]
+    fn codex_login_mount_pins_a_regular_file_without_read_access() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let account = tempfile::tempdir()?;
+        let name = OsStr::new("auth.json");
+        let login = account.path().join(name);
+        fs::write(&login, "fixture")?;
+        let mut wrapper = Command::new(BWRAP);
+        bind_codex_login(&mut wrapper, account.path(), name)?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "--ro-bind-fd");
+        assert_eq!(
+            args[2],
+            Path::new(REVIEW_HOME).join(".codex").join(name).as_os_str()
+        );
+        let fd = args[1].to_str().unwrap().parse::<i32>()?;
+        // SAFETY: F_GETFL only queries the descriptor owned by wrapper.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_PATH != 0);
+        let alias = OsStr::new("linked.json");
+        symlink(&login, account.path().join(alias))?;
+        assert!(bind_codex_login(&mut wrapper, account.path(), alias).is_err());
+        fs::hard_link(&login, account.path().join("another.json"))?;
+        assert!(bind_codex_login(&mut wrapper, account.path(), name).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_review_keeps_private_scratch_and_read_only_binds_without_granting_a_shell()
+    -> Result<()> {
+        use crate::{
+            adapter::SessionRun, adapters::Codex, roles::Policy, room::Room, route::Settings,
+        };
+        let fixture = tempfile::tempdir()?;
+        let base = roomia_platform::fs::canonicalize(fixture.path())?;
+        let _state = crate::state::test_state::StateHome::set(base.join("state"));
+        let home = base.join("home");
+        let workspace = home.join("project");
+        fs::create_dir_all(&workspace)?;
+        let room = Room::init_with_workspace(workspace.join(".roomia"), Some(&workspace))?;
+        let git = workspace.join(".git");
+        let hooks = base.join("hooks");
+        let account = base.join("selected");
+        let sibling = base.join("other");
+        // The default protect glob also matches this hidden file.
+        let secret = workspace.join(".env");
+        fs::write(&secret, "")?;
+        let binary = home.join("codex");
+        for path in [&git, &hooks, &account, &sibling] {
+            fs::create_dir_all(path)?;
+        }
+        fs::write(&binary, "")?;
+        fs::write(account.join("auth.json"), "fixture")?;
+        fs::write(
+            room.path().join("routing.toml"),
+            "[codex]\nrole='intern'\nsandbox='off'\n",
+        )?;
+        let settings = Settings::load(room.path())?;
+        let policy = Policy::load(&room)?;
+        let resolve = |role, approved| {
+            settings.resolve_adapter_role(&room, &policy, "codex", "codex", Some(role), approved)
+        };
+        assert!(resolve("junior", false).is_err());
+        for name in ["intern", "junior"] {
+            let mut role = resolve(name, true)?;
+            let private = |role: &crate::roles::Resolved, selected: &Path| {
+                codex_review_mounts(
+                    room.path(),
+                    &workspace,
+                    role,
+                    &hooks,
+                    HomeMounts {
+                        home: &home,
+                        mode: SandboxHome::Real,
+                        hide: &[sibling.clone(), secret.clone()],
+                    },
+                    selected,
+                    &binary,
+                )
+            };
+            let headless = |role: &crate::roles::Resolved| {
+                Codex::default().headless_cmd(&room, &SessionRun::default(), "review", Some(role))
+            };
+            assert!(
+                headless(&role)
+                    .get_args()
+                    .any(|a| a == "features.shell_tool=false")
+            );
+            assert!(private(&role, &account).is_err());
+            role.capabilities.restrict_to_read_only();
+            assert!(!role.capabilities.unrestricted_shell());
+            let cmd = headless(&role);
+            assert!(cmd.get_args().any(|a| a == "features.shell_tool=false"));
+            assert!(!cmd.get_args().any(|a| a == "features.shell_tool=true"));
+            assert!(cmd.get_args().any(|a| a == "read-only"));
+            let wrapper = private(&role, &account)?;
+            let args: Vec<_> = wrapper.get_args().collect();
+            assert!(!args.windows(3).any(|a| a
+                == [
+                    OsStr::new("--ro-bind"),
+                    secret.as_os_str(),
+                    secret.as_os_str()
+                ]));
+            for flag in [
+                "--bind",
+                "--bind-try",
+                "--bind-fd",
+                "--dev-bind",
+                "--dev-bind-try",
+            ] {
+                assert!(!args.contains(&OsStr::new(flag)));
+            }
+            for path in [
+                Path::new("/"),
+                room.path(),
+                &workspace,
+                &git,
+                &binary,
+                &hooks,
+            ] {
+                assert_eq!(mount_of(&wrapper, path), Some(OsStr::new("--ro-bind")));
+            }
+            for path in ["/tmp", "/var/tmp", "/dev/shm", REVIEW_HOME] {
+                assert!(
+                    args.windows(4)
+                        .any(|a| a[0] == "--size" && a[2] == "--tmpfs" && a[3] == path)
+                );
+            }
+            assert!(
+                args.windows(3)
+                    .any(|a| a == ["--setenv", "HOME", REVIEW_HOME])
+            );
+            assert!(args.windows(3).any(|a| a
+                == [
+                    OsStr::new("--ro-bind"),
+                    OsStr::new("/dev/null"),
+                    secret.as_os_str()
+                ]));
+            for key in [
+                "CODEX_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "XDG_RUNTIME_DIR",
+            ] {
+                assert!(args.windows(3).any(|a| a[0] == "--setenv"
+                    && a[1] == key
+                    && Path::new(a[2]).starts_with(REVIEW_HOME)));
+            }
+            for path in [&account, &sibling] {
+                assert_eq!(mount_of(&wrapper, path), None);
+            }
+            assert!(private(&role, &git).is_err());
+            assert!(private(&role, &workspace).is_err());
+            assert!(private(&role, &home).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ram_build_scratch_caps_the_sandbox_tmpfs_and_disk_does_not() {
+        let args = |native, workspace, scratch| {
+            sandbox_root(native, workspace, scratch)
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let cap = BuildScratch::Ram(2);
+        let bytes = (2u64 * 1024 * 1024).to_string();
+        let has = |args: &[String], size: &str, tmpfs: &str| {
+            args.windows(3)
+                .any(|w| w[0] == "--size" && w[1] == size && w[2] == "--tmpfs")
+                && args.iter().any(|arg| arg == tmpfs)
+        };
+        let args_ram = args(false, false, cap);
+        assert!(has(&args_ram, &bytes, "/tmp"));
+        for disk in [(false, false), (true, false), (true, true)] {
+            assert!(!args(disk.0, disk.1, BuildScratch::Disk).contains(&"--size".to_owned()));
+        }
+        let native = args(true, false, cap);
+        let tmpfs = native.iter().position(|arg| arg == "/var/tmp").unwrap();
+        assert_eq!(
+            native[tmpfs - 3..tmpfs],
+            ["--size", bytes.as_str(), "--tmpfs"]
+        );
+        assert_eq!(native.iter().filter(|arg| *arg == "--size").count(), 1);
+        let workspace = args(true, true, cap);
+        assert!(has(&workspace, &bytes, "/tmp/roomia-build"));
+    }
+
+    #[test]
     fn builds_bwrap_arguments() -> Result<()> {
         let mut cmd = Command::new("opencode");
         cmd.args(["run", "a prompt"])
@@ -1382,6 +2028,79 @@ mod tests {
                     .ensure_success(&format!("{mode:?} sandbox home policy fixture"))?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_sandbox_binds_grok_writable_and_hides_other_credentials() -> Result<()> {
+        let home = crate::sandbox_fixture_dir()?;
+        let workspace = home.path().join("project");
+        let room = home.path().join("room");
+        for path in [
+            &workspace,
+            &room,
+            &home.path().join(".ssh"),
+            &home.path().join(".claude"),
+            &home.path().join(".grok/bin"),
+        ] {
+            fs::create_dir_all(path)?;
+        }
+        let policy = room.join("routing.toml");
+        fs::write(&policy, "")?;
+        let base = roomia_platform::fs::canonicalize(home.path())?;
+        let mounts = || HomeMounts {
+            home: home.path(),
+            mode: SandboxHome::HideSecrets,
+            hide: &[],
+        };
+        let plan = |dirs: &[PathBuf]| {
+            sandbox_command(
+                &room,
+                &workspace,
+                SandboxPolicy {
+                    routing: &policy,
+                    role: None,
+                    hooks: None,
+                    native: false,
+                },
+                mounts(),
+                dirs,
+            )
+        };
+
+        let cursor = plan(&crate::adapters::cursor::state_dirs(home.path())?)?;
+        let args = cursor.get_args().collect::<Vec<_>>();
+        let grok = base.join(".grok");
+        assert!(
+            args.windows(3)
+                .any(|args| args == ["--bind", grok.to_str().unwrap(), grok.to_str().unwrap()])
+        );
+        // Nothing wider than the agent's own folders is writable, and no other login is exposed.
+        assert!(!args.iter().any(|arg| *arg == base.as_os_str()));
+        assert!(
+            !args
+                .windows(2)
+                .any(|args| args == ["--tmpfs", grok.to_str().unwrap()])
+        );
+        for hidden in [".ssh", ".claude"] {
+            assert!(
+                args.windows(2)
+                    .any(|args| args == ["--tmpfs", base.join(hidden).to_str().unwrap()])
+            );
+        }
+
+        // Every other agent's sandbox hides ~/.grok.
+        let other = plan(&[])?;
+        let args = other.get_args().collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|args| args == ["--tmpfs", grok.to_str().unwrap()])
+        );
+        assert!(
+            !args
+                .windows(3)
+                .any(|args| args == ["--bind", grok.to_str().unwrap(), grok.to_str().unwrap()])
+        );
         Ok(())
     }
 

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Small, file-backed translations for roomia's interface text"
+description = "Small translations for roomia's interface text"
 
 [dependencies]
 toml = "1.2"

@@ -135,16 +135,34 @@ impl Stop {
     }
 }
 
-fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
-    let pid = i32::try_from(pid)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group"))?;
-    // killpg(0) would signal the caller's own group.
-    if pid <= 0 {
-        return Err(io::Error::new(
+/// The one guard every group signal goes through. Refuses pid <= 1 and the caller's own or
+/// parent's process group, and says why, so a stale or zero pid can never reach the leader.
+pub(crate) fn checked_group(pid: i64) -> io::Result<libc::pid_t> {
+    let refuse = |why: &str| {
+        Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "process group must be positive",
-        ));
+            format!("refusing to signal process group {pid}: {why}"),
+        ))
+    };
+    if pid <= 1 {
+        return refuse("a process group id must be greater than 1");
     }
+    let Ok(group) = libc::pid_t::try_from(pid) else {
+        return refuse("it does not fit a process id");
+    };
+    // SAFETY: plain system calls without pointers.
+    let (own, parent) = unsafe { (libc::getpgrp(), libc::getpgid(libc::getppid())) };
+    if group == own {
+        return refuse("it is roomia's own process group");
+    }
+    if group == parent {
+        return refuse("it is the parent process's group (the leader's terminal)");
+    }
+    Ok(group)
+}
+
+fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
+    let pid = checked_group(i64::from(pid))?;
     // SAFETY: plain system call.
     if unsafe { libc::killpg(pid, signal) } == 0 {
         Ok(())
@@ -581,6 +599,30 @@ pub(crate) fn open_with(program: &str, target: &OsStr) -> io::Result<()> {
     }
 }
 
+/// Bytes of memory the system can give new work without swapping (`MemAvailable` in
+/// `/proc/meminfo`). `None` where the file is missing (macOS and other Unix systems) or has no
+/// such line.
+pub(crate) fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_mem_available(&fs::read_to_string("/proc/meminfo").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The `MemAvailable:` line of a `/proc/meminfo` text, in bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_mem_available(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -612,6 +654,14 @@ mod tests {
     }
 
     // ---- process ----
+
+    #[test]
+    fn mem_available_is_read_in_bytes() {
+        let text = "MemTotal: 16777216 kB\nMemAvailable:    4096 kB\n";
+        assert_eq!(parse_mem_available(text), Some(4096 * 1024));
+        assert_eq!(parse_mem_available("MemTotal: 1 kB\n"), None);
+        assert_eq!(parse_mem_available("MemAvailable: lots kB\n"), None);
+    }
 
     #[test]
     fn birth_and_identity_follow_a_live_process() {
@@ -801,6 +851,24 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         drop(guard);
         assert_eq!(disposition(libc::SIGPIPE), before);
+    }
+
+    #[test]
+    fn checked_group_refuses_unsafe_groups() {
+        // SAFETY: plain system calls.
+        let own = unsafe { libc::getpgrp() };
+        let parent = unsafe { libc::getpgid(libc::getppid()) };
+        for pid in [-5, 0, 1, i64::from(own), i64::from(parent), i64::MAX] {
+            let error = checked_group(pid).unwrap_err();
+            assert!(error.to_string().contains("refusing"), "{pid}: {error}");
+        }
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let mut child = process::spawn_group(&mut cmd).unwrap();
+        let id = child.child().id();
+        assert_eq!(checked_group(i64::from(id)).unwrap(), id as libc::pid_t);
+        child.child().kill().unwrap();
+        child.child().wait().unwrap();
     }
 
     #[test]

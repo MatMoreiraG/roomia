@@ -5,10 +5,12 @@
 //! checked on the length prefix before the payload is read or allocated.
 //! Decoding also bounds every list and string inside a frame.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -41,14 +43,54 @@ pub const API_VERSION: &str = "0.1.0";
 /// One direction of the protocol and its frame cap.
 pub trait Frame: Serialize + DeserializeOwned {
     const MAX_BYTES: usize;
+
+    fn starts_import(&self) -> bool {
+        false
+    }
+
+    fn is_import_result(&self) -> bool {
+        false
+    }
 }
 
 impl Frame for Request {
     const MAX_BYTES: usize = MAX_REQUEST_FRAME_BYTES;
+
+    fn is_import_result(&self) -> bool {
+        matches!(self, Self::ImportResult(_))
+    }
 }
 
 impl Frame for Response {
     const MAX_BYTES: usize = MAX_RESPONSE_FRAME_BYTES;
+
+    fn starts_import(&self) -> bool {
+        matches!(self, Self::Import(_))
+    }
+}
+
+// The broker handles one import synchronously on the thread that read it.
+// A new read discards any abandoned measurement. Only the next reply can use it.
+thread_local! {
+    static IMPORT_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Measure only a trusted broker prompt or fetch, including its error paths.
+#[must_use]
+pub struct BrokerWait(Instant);
+
+impl BrokerWait {
+    pub fn start() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Drop for BrokerWait {
+    fn drop(&mut self) {
+        if let Some(wait) = IMPORT_WAIT.get() {
+            IMPORT_WAIT.set(wait.checked_add(self.0.elapsed()));
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -56,6 +98,8 @@ pub enum Request {
     Load(Load),
     Call(Call),
     BrokeredLoad(Load),
+    /// On the wire this frame is a tuple of the request and the broker's
+    /// accumulated wait in nanoseconds. The guest cannot supply that field.
     ImportResult(Result<ImportValue, HostError>),
 }
 
@@ -401,6 +445,13 @@ pub enum Limit {
 
 /// Returns `None` only for EOF at a frame boundary.
 pub fn read_frame<T: Frame>(reader: &mut impl Read) -> io::Result<Option<T>> {
+    Ok(read_frame_with_wait(reader)?.map(|(frame, _)| frame))
+}
+
+pub(crate) fn read_frame_with_wait<T: Frame>(
+    reader: &mut impl Read,
+) -> io::Result<Option<(T, Duration)>> {
+    IMPORT_WAIT.set(None);
     let mut header = [0; 4];
     match reader.read_exact(&mut header[..1]) {
         Ok(()) => reader.read_exact(&mut header[1..])?,
@@ -414,14 +465,31 @@ pub fn read_frame<T: Frame>(reader: &mut impl Read) -> io::Result<Option<T>> {
 
     let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes)?;
-    let (value, rest) = postcard::take_from_bytes(&bytes).map_err(invalid_data)?;
+    let (value, rest) = postcard::take_from_bytes::<T>(&bytes).map_err(invalid_data)?;
+    let (wait_ns, rest) = if value.is_import_result() {
+        postcard::take_from_bytes::<u64>(rest).map_err(invalid_data)?
+    } else {
+        (0, rest)
+    };
     if !rest.is_empty() {
         return Err(invalid_data("trailing bytes in frame"));
     }
-    Ok(Some(value))
+    if value.starts_import() {
+        IMPORT_WAIT.set(Some(Duration::ZERO));
+    }
+    Ok(Some((value, Duration::from_nanos(wait_ns))))
 }
 
 pub fn write_frame<T: Frame>(writer: &mut impl Write, value: &T) -> io::Result<()> {
+    let wait = IMPORT_WAIT.take().unwrap_or_default();
+    if value.is_import_result() {
+        let nanos = u64::try_from(wait.as_nanos()).map_err(invalid_data)?;
+        return write_payload::<T>(writer, &(value, nanos));
+    }
+    write_payload::<T>(writer, value)
+}
+
+fn write_payload<T: Frame>(writer: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     let len = postcard::experimental::serialized_size(value).map_err(invalid_data)?;
     if len > T::MAX_BYTES {
         return Err(oversized::<T>());
@@ -652,6 +720,49 @@ mod tests {
         let error = read_frame::<T>(&mut input).unwrap_err();
         assert_eq!(input.position(), 4);
         error
+    }
+
+    #[test]
+    fn broker_wait_accumulates_only_for_the_current_import() {
+        let mut input = Vec::new();
+        write_frame(&mut input, &Response::Import(Import::Jobs(1))).unwrap();
+        let mut input = input.as_slice();
+        read_frame::<Response>(&mut input).unwrap().unwrap();
+        for _ in 0..2 {
+            let _wait = BrokerWait::start();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reply = Request::ImportResult(Err(HostError::Denied(Capability::RoomStatus)));
+        let mut output = Vec::new();
+        write_frame(&mut output, &reply).unwrap();
+        write_frame(&mut output, &reply).unwrap();
+        let mut output = output.as_slice();
+        let (first, wait) = read_frame_with_wait::<Request>(&mut output)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, reply);
+        assert!(wait >= Duration::from_millis(10));
+        assert_eq!(
+            read_frame_with_wait(&mut output).unwrap(),
+            Some((reply, Duration::ZERO))
+        );
+    }
+
+    #[test]
+    fn import_result_requires_exactly_one_wait_duration() {
+        let reply = Request::ImportResult(Ok(ImportValue::Unit));
+        let mut missing = Vec::new();
+        write_payload::<Request>(&mut missing, &reply).unwrap();
+        let mut extra = Vec::new();
+        write_payload::<Request>(&mut extra, &(&reply, 1_u64, 2_u64)).unwrap();
+        for bytes in [missing, extra] {
+            assert_eq!(
+                read_frame::<Request>(&mut bytes.as_slice())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]

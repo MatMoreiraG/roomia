@@ -282,7 +282,7 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
    roomia call auto "summarize the README in one paragraph" --plan none --reason "standalone: first smoke test"
    ```
 
-   or from inside the leader session, ask it to use the roomia tools. `call_agent` needs a `plan`, so a standalone job uses `"plan": "none"` with a reason starting `standalone: <why>`.
+   or from inside the leader session, ask it to use the roomia tools. `call_agent` takes an optional `plan`; a standalone job leaves it out.
 
    `roomia call auto` routes to the best installed agent; name one explicitly (`roomia call claude ...`) to pick. Writing jobs get their own git worktree by default; results go through a merge queue that runs your `[tests]` commands.
 

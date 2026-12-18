@@ -29,7 +29,7 @@ use crate::{
     instances::Instance,
     jobs::{self, Jobs},
     merge_queue::{self, MergeOutcome, PendingMerge},
-    platform::{self, HomeMounts, SandboxHome, SandboxPolicy},
+    platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{self, Budgets, Quota},
     roles::{self, Audit, Resolved},
     room::{CostEntry, Room, atomic_write},
@@ -108,6 +108,9 @@ pub struct Turn {
     pub(crate) cost_note: Option<String>,
     /// How the check gate ended for a job checkout (issue 88).
     pub(crate) check: Option<crate::check::GateOutcome>,
+    /// The shell commands the agent ran, where the adapter's output shows them (#247). `None`
+    /// when the adapter cannot see them: nothing is recorded then.
+    pub(crate) shell_commands: Option<Vec<String>>,
 }
 
 /// The warning stays displayable for the worker while the turn carries a structured outcome.
@@ -167,6 +170,7 @@ impl Turn {
             worktree_merge_blocked: blocked || result["worktree_merge_blocked"] == true,
             cost_note: None,
             check: None,
+            shell_commands: None,
         }
     }
 
@@ -316,7 +320,7 @@ impl std::fmt::Debug for SecretEnv {
 pub struct Config {
     pub home: PathBuf,
     pub role: Option<String>,
-    /// Forbid workspace and room writes for this call while keeping the role's shell policy.
+    /// Forbid workspace and room writes for this call.
     pub read_only: bool,
     pub model: Option<String>,
     pub args: Vec<String>,
@@ -423,6 +427,87 @@ fn primary_env(cmd: &mut Command, adapter: &str, session: Option<PathBuf>) {
     }
 }
 
+/// Variables every spawned process may inherit: lookup paths, locale, terminal, proxy and CA.
+const BASE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "SYSTEMROOT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "COMSPEC",
+];
+
+/// Prefixes of the variables an adapter's own CLI reads (its provider settings and login).
+fn adapter_env_prefixes(adapter: &str) -> Vec<String> {
+    let mut prefixes = vec!["ROOMIA_".to_owned()];
+    let extra: &[&str] = match adapter {
+        "claude" => &["CLAUDE_", "ANTHROPIC_"],
+        "codex" => &["CODEX_", "OPENAI_"],
+        "gemini" | "antigravity" => &["GEMINI_", "GOOGLE_"],
+        "copilot" => &["COPILOT_", "GH_", "GITHUB_"],
+        "opencode" | "local" => &["OPENCODE_", "OPENAI_", "ANTHROPIC_", "LOCAL_"],
+        "cursor" => &["CURSOR_"],
+        "devin" => &["DEVIN_", "WINDSURF_"],
+        _ => &[],
+    };
+    prefixes.extend(extra.iter().map(|prefix| (*prefix).to_owned()));
+    prefixes
+}
+
+/// Restrict the inherited environment of `cmd` to `BASE_ENV` and the variables starting with
+/// one of `prefixes`. Variables already set (or removed) on `cmd` stay as they are.
+pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[String]) {
+    let explicit: std::collections::BTreeSet<std::ffi::OsString> =
+        cmd.get_envs().map(|(key, _)| key.to_owned()).collect();
+    // Removing (not `env_clear`) keeps each removal visible in `get_envs`, which `wrap` copies.
+    for (key, _) in env::vars_os() {
+        let allowed = BASE_ENV.iter().any(|name| key == *name)
+            || key.to_str().is_some_and(|key| {
+                prefixes
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix.as_str()))
+            });
+        if !allowed && !explicit.contains(&key) {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 impl Config {
     pub fn agent<'a>(&'a self, adapter: &'a str) -> &'a str {
         self.instance.as_deref().unwrap_or(adapter)
@@ -479,12 +564,51 @@ impl Config {
     pub fn takes_effort(adapter: &str, model: Option<&str>) -> bool {
         let base = model.map(|model| model.split_once('#').map_or(model, |(base, _)| base));
         match adapter {
-            // OpenCode rejects a variant it does not have (`Variant unavailable`, see its agent
-            // card), so roomia never adds one; an explicit effort is still passed through.
+            // An OpenCode variant is part of the chosen model, never a separate effort.
             "cursor" | "devin" | "local" | "opencode" => false,
-            "agy" => !crate::adapters::agy::model_names_effort(base),
+            "agy" => {
+                base != Some("gemini-pro-orchestrator")
+                    && !crate::adapters::agy::model_names_effort(base)
+            }
             "copilot" => !matches!(base, None | Some("auto")),
             _ => true,
+        }
+    }
+
+    /// Catch incompatible account settings before asking for approval. The command
+    /// builder still checks the actual flags and sandbox immediately before launch.
+    pub fn check_sandbox_settings(
+        &self,
+        adapter: &str,
+        room: &Room,
+        settings: &Settings,
+        policy: &roles::Policy,
+        role: roles::Role,
+    ) -> Result<()> {
+        let mode = settings.sandbox_mode(self.agent(adapter), policy.trusted);
+        if adapter == "agy" && role == roles::Role::Operator {
+            let home = if policy.trusted {
+                crate::call_policy::sandbox_home(room.path())?.0
+            } else {
+                SandboxHome::HideSecrets
+            };
+            crate::adapters::agy::check_tool_role(role, mode, home)?;
+        }
+        // Read-only and deliverables calls force Required in effective_sandbox_mode.
+        let cap = policy.of(role);
+        let effective =
+            if self.read_only || cap.scope() != roles::EditScope::Workspace || !cap.network {
+                SandboxMode::Required
+            } else {
+                mode
+            };
+        if policy.trusted {
+            check_routing_args(adapter, &self.args, effective)?;
+        }
+        match adapter {
+            "cursor" => require_sandbox(adapter, "--trust", effective),
+            "copilot" => require_sandbox(adapter, "--allow-all-tools", effective),
+            _ => Ok(()),
         }
     }
 
@@ -494,16 +618,17 @@ impl Config {
         role: &str,
         capabilities: &roles::Capabilities,
     ) -> Result<()> {
+        let takes_effort = Self::takes_effort(adapter, self.model.as_deref());
+        if !takes_effort {
+            self.effort = None;
+        }
         anyhow::ensure!(
             self.effort
                 .is_none_or(|effort| effort.allowed_by(adapter, capabilities.max_effort)),
             "{role} role caps effort at {}",
             capabilities.max_effort.name()
         );
-        if self.effort.is_none()
-            && capabilities.max_effort < Effort::Max
-            && Self::takes_effort(adapter, self.model.as_deref())
-        {
+        if self.effort.is_none() && capabilities.max_effort < Effort::Max && takes_effort {
             self.effort = Some(capabilities.max_effort);
         }
         anyhow::ensure!(
@@ -533,20 +658,13 @@ impl Config {
         }
     }
 
-    pub fn effective_model(&self, agent: &str) -> Option<String> {
-        let model = self.model.as_ref()?;
-        if matches!(agent, "opencode" | "local")
-            && let Some(effort) = self.effort
-        {
-            let base = model
-                .split_once('#')
-                .map_or(model.as_str(), |(base, _)| base);
-            return Some(format!("{base}#{}", effort.name()));
-        }
-        Some(model.clone())
+    pub fn effective_model(&self, _agent: &str) -> Option<String> {
+        self.model.clone()
     }
 
     pub fn env_args(&self, cmd: &mut Command, adapter: &str) {
+        // Agents get an allow list, never the caller's whole environment (credentials).
+        restrict_env(cmd, &adapter_env_prefixes(adapter));
         for key in &self.env_remove {
             cmd.env_remove(key);
         }
@@ -615,7 +733,7 @@ impl SessionRun {
     }
 
     pub(crate) fn set_observed(&mut self, id: &str) {
-        if self.observed.as_deref() == Some(id) {
+        if id.trim().is_empty() || self.observed.as_deref() == Some(id) {
             return;
         }
         self.observed = Some(id.into());
@@ -1043,8 +1161,15 @@ fn run_call(
         config.role.as_deref(),
         config.role_approved,
     )?;
+    if let Some(reason) = crate::contract::role_refusal(adapter, role.role) {
+        bail!("{reason}");
+    }
     let mut config = config.clone();
     if !role_policy.trusted {
+        // A queued call may have been configured before trust or account state changed.
+        if let Some(dir) = &config.config_dir {
+            crate::instances::require_account_dir(adapter, config.account_name(adapter), dir)?;
+        }
         config.args.clear();
     }
     if config.read_only {
@@ -1271,8 +1396,7 @@ fn run_call(
                 && jobs.cost_matches_account(entry.job.as_deref(), account_dir.as_deref())
         })
     };
-    let mut note = (adapter == "opencode" && config.effort.is_some() && config.model.is_none())
-        .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
+    let mut note: Option<String> = None;
     if resolving {
         note = Some("merge conflict resolution".into());
     } else if revising {
@@ -1499,6 +1623,7 @@ fn run_call(
         let _watch = writes_workspace.then(|| activity::watch_room(run_room));
         let _share = start_watch(quota.as_ref(), quota_checked_at, Instant::now());
         run(run_room, &config, &role, &mut session, &prompt)
+            .map_err(|error| explain_timeout(agent, error))
     };
     let seconds = started.elapsed().as_secs_f64();
     if let Some(mut attempt) = quota_attempt {
@@ -1506,12 +1631,10 @@ fn run_call(
         attempt.finish(&read_quota(finished), finished);
         let _ = jobs.record_quota_attempt(&job, attempt);
     }
-    if result.as_ref().is_err_and(|error| {
-        error.is::<crate::adapters::opencode::FreeLimit>()
-            || error.is::<crate::adapters::devin::QuotaRefused>()
-            || error.is::<crate::adapters::cursor::QuotaRefused>()
-            || error.is::<crate::adapters::claude::QuotaRefused>()
-    }) {
+    if result
+        .as_ref()
+        .is_err_and(|error| provider_refusal(error).is_some())
+    {
         jobs.record_limit_hit(&job)?;
     }
     let report = if let Some((worktree, before)) = worktree.zip(worktree_before.as_ref()) {
@@ -1538,6 +1661,7 @@ fn run_call(
             "the agent did not resume the original job session"
         );
         jobs.save_reply(&job, &turn.text)?;
+        record_shell(&jobs, &job, turn);
         if let Ok(report) = &report {
             turn.warning = report.warning.clone().map(|warning| TurnReport {
                 warning: Some(warning),
@@ -1677,7 +1801,7 @@ fn run_call(
             || result.as_ref().is_err_and(|err| {
                 err.is::<CallTimeout>()
                     || err.is::<crate::share_watch::ShareReached>()
-                    || err.is::<crate::adapters::claude::QuotaRefused>()
+                    || provider_refusal(err).is_some()
             })
         {
             mark_interrupted(room, &marker, id, true)?;
@@ -1789,10 +1913,7 @@ fn run_call(
     }
     if let Err(error) = &result {
         let refused = error.is::<crate::adapters::local::LocalPowerUnavailable>()
-            || error.is::<crate::adapters::agy::QuotaRefused>()
-            || error.is::<crate::adapters::devin::QuotaRefused>()
-            || error.is::<crate::adapters::cursor::QuotaRefused>()
-            || error.is::<crate::adapters::claude::QuotaRefused>();
+            || provider_refusal(error).is_some();
         jobs::update_cli(|cli| {
             let can_retry =
                 if let Some(limit) = error.downcast_ref::<crate::adapters::opencode::FreeLimit>() {
@@ -2010,6 +2131,7 @@ fn check_gate(
             next.add_verification_denials(previous.verification_denials.drain(..));
             let mut usage = previous.usage;
             usage.add(next.usage);
+            // `fix_round` already recorded this round's shell commands on the job.
             let merged = Turn {
                 usage,
                 seconds: previous.seconds + next.seconds,
@@ -2053,6 +2175,7 @@ fn fix_round(
         let _watch = activity::watch_room(call.run_room);
         let _share = (call.watch)();
         run(call.run_room, call.config, role, &mut session, prompt)
+            .map_err(|error| explain_timeout(call.agent, error))
     };
     let seconds = started.elapsed().as_secs_f64();
     let cancelled = if jobs::cancellable() {
@@ -2106,7 +2229,7 @@ fn fix_round(
         || result.as_ref().is_err_and(|error| {
             error.is::<CallTimeout>()
                 || error.is::<crate::share_watch::ShareReached>()
-                || error.is::<crate::adapters::claude::QuotaRefused>()
+                || provider_refusal(error).is_some()
                 || error.is::<roles::HardCapReached>()
         })
     {
@@ -2143,11 +2266,20 @@ fn fix_round(
     }
     let turn = result.context("the check fix round failed")?;
     call.jobs.save_reply(call.job, &turn.text)?;
+    record_shell(call.jobs, call.job, &turn);
     if let Some(error) = session.bookkeeping_error {
         return Err(error);
     }
     jobs::take_log_error()?;
     Ok(turn)
+}
+
+/// Keeps the turn's shell commands outside the job's `expected_shell` on the job (#247). Record
+/// only: a failure to write is dropped and never stops the job.
+pub(crate) fn record_shell(jobs: &Jobs, job: &str, turn: &Turn) {
+    if let Some(commands) = &turn.shell_commands {
+        let _ = jobs.record_shell_commands(job, commands);
+    }
 }
 
 pub(crate) fn json_lines(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
@@ -2156,13 +2288,42 @@ pub(crate) fn json_lines(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
         .filter_map(|line| serde_json::from_slice(line).ok())
 }
 
+/// The provider's own refusal, even when the job added recovery instructions.
+/// Roomia quota gates and token caps have separate retry and recovery rules.
+pub fn provider_refusal(error: &anyhow::Error) -> Option<&(dyn std::error::Error + 'static)> {
+    use crate::adapters::{agy, claude, copilot, cursor, devin, opencode};
+    error.chain().find(|cause| {
+        cause.is::<opencode::FreeLimit>()
+            || cause.is::<claude::QuotaRefused>()
+            || cause.is::<agy::QuotaRefused>()
+            || cause.is::<copilot::QuotaRefused>()
+            || cause.is::<cursor::QuotaRefused>()
+            || cause.is::<devin::QuotaRefused>()
+    })
+}
+
+fn explain_timeout(agent: &str, error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<CallTimeout>() {
+        Some(CallTimeout::Idle(_)) => error.context(format!(
+            "{agent} stalled with no output or watched file changes. Check the job log before raising the idle timeout"
+        )),
+        Some(CallTimeout::Hard(_)) => error.context(format!(
+            "{agent} reached the wall time limit. Split the task before retrying"
+        )),
+        None => error,
+    }
+}
+
 pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> Result<Turn> {
     Ok(Turn {
         session_id: session
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.trim().is_empty())
             .context("CLI did not return a session ID")?
             .into(),
-        text: text.context("CLI did not return a reply")?.into(),
+        text: text
+            .filter(|text| !text.trim().is_empty())
+            .context("CLI did not return a reply")?
+            .into(),
         usage,
         seconds: 0.0,
         metrics: CallMetrics::default(),
@@ -2172,6 +2333,7 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         worktree_merge_blocked: false,
         cost_note: None,
         check: None,
+        shell_commands: None,
     })
 }
 
@@ -2193,6 +2355,19 @@ pub(crate) fn add_draft_dir(cmd: &mut Command, room: &Room, role: Option<&Resolv
     }
 }
 
+/// True when `role_command` runs this call under the enforced sandbox: the mode is `Required`, so
+/// a sandbox that cannot be prepared fails the call instead of falling back to an unsandboxed run.
+pub(crate) fn sandbox_required(
+    agent: &str,
+    config: &Config,
+    room: &Room,
+    role: &Resolved,
+) -> Result<bool> {
+    let settings = Settings::load(room.path())?;
+    let mode = settings.sandbox_mode(config.agent(agent), role.trusted);
+    Ok(platform::effective_sandbox_mode(Some(role), mode) == SandboxMode::Required)
+}
+
 pub(crate) fn role_command(
     cmd: Command,
     agent: &str,
@@ -2202,6 +2377,103 @@ pub(crate) fn role_command(
     writable: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
     role_command_with(cmd, agent, config, room, role, writable, || Ok(Vec::new()))
+}
+
+fn require_sandbox(agent: &str, flag: &str, mode: SandboxMode) -> Result<()> {
+    anyhow::ensure!(
+        mode == SandboxMode::Required,
+        "{agent}: {flag} needs an enforced sandbox. Set sandbox = \"required\" for this account in routing.toml."
+    );
+    Ok(())
+}
+
+fn check_routing_args(agent: &str, extra: &[String], mode: SandboxMode) -> Result<()> {
+    for (index, arg) in extra.iter().enumerate() {
+        let flag = arg.split('=').next().unwrap_or_default();
+        if agent == "codex" {
+            // Codex also accepts feature toggles outside the ordered -c overrides.
+            let value = arg
+                .split_once('=')
+                .map(|(_, v)| v)
+                .or_else(|| extra.get(index + 1).map(String::as_str));
+            anyhow::ensure!(
+                !(flag == "--enable" && value == Some("shell_tool")),
+                "codex: remove --enable shell_tool from routing args. Roomia sets shell access from the role."
+            );
+            if (matches!(flag, "--ask-for-approval" | "-a") && value == Some("never"))
+                || arg == "-anever"
+                || (arg.contains("approval_policy") && arg.contains("never"))
+            {
+                require_sandbox(agent, "approval policy override", mode)?;
+            }
+        }
+        anyhow::ensure!(
+            flag != "--"
+                && !matches!(
+                    (agent, flag),
+                    (
+                        "devin",
+                        "--process-model"
+                            | "--permission-mode"
+                            | "--respect-workspace-trust"
+                            | "--cloud"
+                    ) | ("copilot", "--allow-all" | "--allow-all-tools" | "--yolo")
+                        | ("cursor", "-f" | "--force" | "--trust")
+                ),
+            "{agent}: remove {flag} from routing args. Roomia sets permissions from the role."
+        );
+    }
+    Ok(())
+}
+
+/// Check the final command against the very mode passed to platform::sandbox. An earlier
+/// settings read in a command builder cannot authorize an unsandboxed fallback.
+fn check_permissions(
+    agent: &str,
+    cmd: &Command,
+    extra: &[String],
+    mode: SandboxMode,
+) -> Result<()> {
+    check_routing_args(agent, extra, mode)?;
+    if mode != SandboxMode::Required {
+        let mut args = cmd.get_args().peekable();
+        while let Some(arg) = args.next() {
+            let Some(arg) = arg.to_str() else { continue };
+            let (flag, value) = arg
+                .split_once('=')
+                .map_or((arg, None), |(key, value)| (key, Some(value)));
+            let bypass = flag == "--permission-mode"
+                && !matches!(
+                    value.or_else(|| args.peek().and_then(|arg| arg.to_str())),
+                    Some("normal" | "smart")
+                );
+            if matches!(
+                flag,
+                "--force"
+                    | "-f"
+                    | "--trust"
+                    | "--respect-workspace-trust"
+                    | "--allow-all"
+                    | "--allow-all-tools"
+                    | "--allow-all-paths"
+                    | "--allow-all-urls"
+                    | "--allow-tool"
+                    | "--allowedTools"
+                    | "--allowed-tools"
+                    | "--dangerously-skip-permissions"
+                    | "--dangerously-bypass-approvals-and-sandbox"
+                    | "--yolo"
+                    | "--auto-approve"
+                    | "--full-auto"
+                    | "--dangerously-bypass-hook-trust"
+                    | "--allow-dangerously-skip-permissions"
+            ) || bypass
+            {
+                require_sandbox(agent, flag, mode)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `role_command` plus `additional_writable` directories that stay writable even when the call's
@@ -2239,7 +2511,38 @@ pub(crate) fn role_command_with(
     if !role.trusted {
         mode = SandboxHome::HideSecrets;
     }
-    let hooks = roles::git_hooks(room, &mut cmd, role)?;
+    if agent == "agy" {
+        crate::adapters::agy::check_tool_role(role.role, sandbox, mode)?;
+    }
+    if agent == "devin" {
+        crate::adapters::devin::check_sandbox(sandbox, mode)?;
+    }
+    check_permissions(
+        agent,
+        &cmd,
+        &config.args,
+        platform::effective_sandbox_mode(Some(role), sandbox),
+    )?;
+    let review = agent == "codex" && crate::adapters::Codex::private_review(role);
+    let hooks = roles::git_hooks(room, &mut cmd, role, review)?;
+    #[cfg(target_os = "linux")]
+    if review {
+        // Never consult the optional sandbox mode or the writable provider directories.
+        return platform::linux::codex_review(
+            cmd,
+            room.path(),
+            &workspace,
+            role,
+            &hooks,
+            HomeMounts {
+                home: &config.home,
+                mode,
+                hide: &hide,
+            },
+            &crate::adapters::Codex::account(config),
+        )
+        .context("Codex read-only sandbox unavailable");
+    }
     platform::sandbox(
         cmd,
         room.path(),
@@ -2354,6 +2657,22 @@ pub struct Output {
 }
 
 impl Output {
+    /// Keep a specific failure event. Otherwise a nonzero exit wins over partial text.
+    pub(crate) fn check_exit(
+        &self,
+        cli: &str,
+        parsed: &Result<Turn>,
+        error_prefix: &str,
+    ) -> Result<()> {
+        if parsed
+            .as_ref()
+            .is_err_and(|error| error.to_string().starts_with(error_prefix))
+        {
+            return Ok(());
+        }
+        self.ensure_success(cli)
+    }
+
     /// Fails with the CLI's own error text (last lines of stderr, or stdout if stderr is empty).
     pub fn ensure_success(&self, cli: &str) -> Result<()> {
         if self.status.success() {
@@ -2594,7 +2913,27 @@ pub(crate) fn spawn_checked_observed(
         limits.into(),
         spawned,
         |line| on_line(line).map(|()| false),
+        |_| Ok(()),
         check,
+    )
+    .map(|(output, _)| output)
+}
+
+/// `spawn_checked` that also hands every raw stderr chunk to `on_stderr`; an error from it stops
+/// the process group and fails the call.
+pub(crate) fn spawn_checked_stderr(
+    cmd: Command,
+    limits: impl Into<ProcessLimits>,
+    mut on_line: impl FnMut(&[u8]) -> Result<()>,
+    on_stderr: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Output> {
+    spawn_watched(
+        cmd,
+        limits.into(),
+        |_| {},
+        |line| on_line(line).map(|()| false),
+        on_stderr,
+        || Ok(()),
     )
     .map(|(output, _)| output)
 }
@@ -2609,7 +2948,7 @@ pub(crate) fn spawn_until_final(
     limits: ProcessLimits,
     on_line: impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<(Output, bool)> {
-    spawn_watched(cmd, limits, |_| {}, on_line, || Ok(()))
+    spawn_watched(cmd, limits, |_| {}, on_line, |_| Ok(()), || Ok(()))
 }
 
 fn spawn_watched(
@@ -2617,6 +2956,7 @@ fn spawn_watched(
     limits: ProcessLimits,
     spawned: impl FnOnce(u32),
     mut on_line: impl FnMut(&[u8]) -> Result<bool>,
+    mut on_stderr: impl FnMut(&[u8]) -> Result<()>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<(Output, bool)> {
     cmd.stdin(Stdio::null())
@@ -2826,6 +3166,7 @@ fn spawn_watched(
                     if log_output {
                         jobs::output(&bytes);
                     }
+                    on_stderr(&bytes)?;
                     stderr.extend(bytes);
                 }
                 Ok(Message::StderrDone(result)) => {
@@ -2868,7 +3209,9 @@ fn stop_after_result(
             sys::signal::{Signal, killpg},
             unistd::Pid,
         };
-        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
     }
     terminate(child);
     let status = child.wait()?;
@@ -2898,7 +3241,9 @@ fn terminate(child: &mut Child) -> bool {
             sys::signal::{Signal, killpg},
             unistd::Pid,
         };
-        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -2908,6 +3253,96 @@ fn terminate(child: &mut Child) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_turns_fail_and_timeout_context_keeps_the_error_type() {
+        for blank in ["", "  \n"] {
+            assert!(turn(Some("id"), Some(blank), Usage::default()).is_err());
+            assert!(turn(Some(blank), Some("answer"), Usage::default()).is_err());
+        }
+        for (timeout, hint) in [
+            (CallTimeout::Idle(DEFAULT_TIMEOUT), "stalled"),
+            (CallTimeout::Hard(DEFAULT_TIMEOUT), "wall time"),
+        ] {
+            let error = explain_timeout("chair-2", timeout.into());
+            assert!(error.is::<CallTimeout>());
+            assert!(error.to_string().contains("chair-2"));
+            assert!(error.to_string().contains(hint));
+        }
+    }
+
+    #[test]
+    fn routing_cannot_enable_the_codex_shell_or_skip_approval_outside_isolation() {
+        let check = |args: &[&str], mode| {
+            let extra: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
+            check_permissions("codex", &Command::new("codex"), &extra, mode)
+        };
+        assert!(check(&["--enable", "shell_tool"], SandboxMode::Required).is_err());
+        assert!(check(&["--enable=shell_tool"], SandboxMode::Required).is_err());
+        assert!(check(&["--enable", "fixture"], SandboxMode::Off).is_ok());
+        assert!(check(&["-a", "never"], SandboxMode::Off).is_err());
+        assert!(check(&["--ask-for-approval=never"], SandboxMode::BestEffort).is_err());
+        assert!(check(&["-c", "approval_policy='never'"], SandboxMode::Off).is_err());
+        assert!(check(&["-c", "approval_policy='on-request'"], SandboxMode::Off).is_ok());
+    }
+
+    #[test]
+    fn headless_approval_flags_cannot_survive_a_sandbox_fallback() {
+        for (agent, flag) in [
+            ("copilot", "--allow-all-tools"),
+            ("cursor", "--force"),
+            ("cursor", "--trust"),
+            ("devin", "--respect-workspace-trust"),
+            ("agy", "--dangerously-skip-permissions"),
+            ("claude", "--allowedTools"),
+            ("codex", "--yolo"),
+            ("devin", "--permission-mode=dangerous"),
+        ] {
+            let mut cmd = Command::new(agent);
+            cmd.arg(flag);
+            for mode in [SandboxMode::Off, SandboxMode::BestEffort] {
+                assert!(check_permissions(agent, &cmd, &[], mode).is_err());
+            }
+            assert!(check_permissions(agent, &cmd, &[], SandboxMode::Required).is_ok());
+        }
+        let mut cmd = Command::new("devin");
+        cmd.args(["--permission-mode", "dangerous"]);
+        assert!(check_permissions("devin", &cmd, &[], SandboxMode::Off).is_err());
+        for arg in [
+            "--process-model=daemon",
+            "--permission-mode=dangerous",
+            "--cloud",
+            "--",
+        ] {
+            assert!(
+                check_permissions(
+                    "devin",
+                    &Command::new("devin"),
+                    &[arg.into()],
+                    SandboxMode::Required
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn restrict_env_keeps_only_the_allow_list_and_explicit_values() {
+        let mut cmd = Command::new("true");
+        cmd.env("ROOMIA_TEST_EXPLICIT", "yes");
+        restrict_env(&mut cmd, &["ROOMIA_TEST_PREFIX_".to_owned()]);
+        let envs: std::collections::BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))
+            .collect();
+        assert_eq!(envs.get("ROOMIA_TEST_EXPLICIT"), Some(&true));
+        // Everything inherited and not allowed is removed (`false`), never passed on.
+        assert!(
+            envs.iter()
+                .all(|(key, set)| !*set || key.starts_with("ROOMIA_TEST_")),
+            "{envs:?}"
+        );
+    }
 
     fn intern_effort(
         adapter: &str,
@@ -2958,22 +3393,23 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_effort_on_opencode_keeps_its_behaviour() -> Result<()> {
-        assert_eq!(
-            intern_effort("opencode", Some("example/model"), Some(Effort::Low))?,
-            Some(Effort::Low)
-        );
-        assert_eq!(
-            intern_effort("opencode", Some("example/model"), None)?,
-            None
-        );
-        let error = intern_effort("opencode", Some("example/model"), Some(Effort::High));
-        assert!(
-            error
-                .unwrap_err()
-                .to_string()
-                .contains("caps effort at medium")
-        );
+    fn unsupported_effort_does_not_change_a_model_or_consume_the_role_cap() -> Result<()> {
+        for (agent, model) in [
+            ("opencode", "example/model#low"),
+            ("local", "local/local"),
+            ("agy", "gemini-4-hydrogen-low"),
+            ("copilot", "auto"),
+        ] {
+            let mut config = Config {
+                model: Some(model.into()),
+                effort: Some(Effort::High),
+                ..Config::default()
+            };
+            config.apply_role(agent, "intern", &roles::Role::Viewer.capabilities())?;
+            assert_eq!(config.effort, None);
+            assert_eq!(config.effective_model(agent).as_deref(), Some(model));
+        }
+        assert!(intern_effort("codex", None, Some(Effort::High)).is_err());
         Ok(())
     }
 
@@ -3954,6 +4390,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
     fn cursor_usage_limit_is_a_limit_hit_not_a_plain_failure() -> Result<()> {
         let (temp, room, project) = git_room()?;
         call(

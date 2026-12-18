@@ -576,27 +576,25 @@ pub fn assess(setup: &Setup, rules: &Rules, now: DateTime<Utc>) -> Posture {
             .get(&account.quota.agent)
             .map_or(&[][..], Vec::as_slice);
         if !providers.is_empty() {
-            // OpenCode is available while one provider is: a limit marks that provider only.
+            // OpenCode is available while one provider is: a limit marks that provider only, so
+            // the account is avoided only when every provider row is limited.
             let limited: Vec<_> = providers
                 .iter()
                 .filter(|provider| !provider.availability(now).0)
                 .map(|provider| provider_limit(provider, now))
                 .collect();
-            let zen = full_in(account, rules, now, |window| window.name == "Free");
-            if let Some(zen) = zen
-                && limited.len() == providers.len()
-            {
+            if limited.len() == providers.len() {
                 avoid.push(format!(
-                    "{name} (every provider limited: {}; {zen})",
+                    "{name} (every provider limited: {})",
                     limited.join(", ")
                 ));
-                continue;
-            }
-            if !limited.is_empty() {
-                avoid.push(format!("{name} providers limited: {}", limited.join(", ")));
-            }
-            if account.free {
-                use_first.push(format!("{name} (free)"));
+            } else if account.free {
+                let note = if limited.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", limited.join(", "))
+                };
+                use_first.push(format!("{name} (free{note})"));
             }
             continue;
         }
@@ -1246,29 +1244,36 @@ mod tests {
         };
         let status = |name: &str, state| ProviderStatus::for_test(name, state);
         let mut setup = setup(vec![free_limited()]);
-        setup.providers.insert(
-            "opencode".into(),
-            vec![
-                status(
-                    "nvidia",
-                    ProviderState::Until(now() + TimeDelta::minutes(40)),
-                ),
-                status("groq", ProviderState::Available),
-            ],
-        );
+        // One provider limited, another available: opencode stays usable and is not avoided.
+        let windows = vec![
+            status(
+                "nvidia",
+                ProviderState::Until(now() + TimeDelta::minutes(40)),
+            ),
+            status("groq", ProviderState::Available),
+        ];
+        setup.providers.insert("opencode".into(), windows.clone());
+        setup.accounts[0].quota.windows = windows.iter().map(|p| p.window(now())).collect();
         let posture = assess(&setup, &Rules::default(), now());
+        assert!(posture.avoid.is_empty(), "{:?}", posture.avoid);
         assert_eq!(
-            posture.avoid,
-            ["opencode providers limited: nvidia (resets in 40 min)"]
+            posture.use_first,
+            ["opencode (free; nvidia (resets in 40 min))"]
         );
-        assert_eq!(posture.use_first, ["opencode (free)"]);
+        let text = briefing(&setup, &posture, &Rules::default(), now());
+        assert!(!text.contains("\nAvoid:"), "{text}");
+        assert!(text.contains("nvidia"), "{text}");
+
+        // Every provider limited: opencode is avoided, with the limited provider named.
         setup.providers.insert(
             "opencode".into(),
             vec![status("nvidia", ProviderState::Unavailable)],
         );
         let posture = assess(&setup, &Rules::default(), now());
-        assert_eq!(posture.avoid.len(), 1);
-        assert!(posture.avoid[0].starts_with("opencode (every provider limited: nvidia (limit);"));
+        assert_eq!(
+            posture.avoid,
+            ["opencode (every provider limited: nvidia (limit))"]
+        );
         assert!(posture.use_first.is_empty());
     }
 

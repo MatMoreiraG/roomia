@@ -16,7 +16,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
     ease_in_out, prelude::*, px, size,
 };
-use roomia_plugin::{install::Paths, manifest::Manifest};
+use roomia_plugin::{install::Paths, manifest::Manifest, market::Channel};
 
 use super::{
     RoomiaApp,
@@ -29,7 +29,9 @@ use crate::{
     state::{
         line_input::{self, LineInput, Outcome},
         plugin_approval::{self, Answer, ApprovalSender, Request},
-        plugins::{self, InstallReview, PermissionRow, PluginRow},
+        plugins::{
+            self, InstallReview, Market, MarketRow, PermissionRow, PluginRow, ProblemKind, Status,
+        },
     },
     theme::Theme,
 };
@@ -50,6 +52,19 @@ impl Tab {
             Self::Community => "Community plugins",
             Self::Mine => "My plugins",
         }
+    }
+}
+
+/// Shown above the community feed. The first sentence says what a listing means; the second
+/// is the unverified warning of docs/plugin-design.md section 5 (consent flow, step 2).
+const COMMUNITY_NOTICE: &str = "A listing here means the listing rules were met, not that the \
+    code is safe. No one at roomia has reviewed this code. It runs in a sandbox, but what you \
+    grant it can use.";
+
+fn channel_name(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Verified => "verified",
+        Channel::Community => "community",
     }
 }
 
@@ -132,6 +147,13 @@ pub(super) struct PluginsWindow {
     rows: Vec<PluginRow>,
     busy: bool,
     error: Option<String>,
+    market: Market,
+    market_refreshing: bool,
+    /// Why the market folder could not be used at all.
+    market_error: Option<String>,
+    /// Installed plugins that the last refresh quarantined, each with the signed reason.
+    quarantined: Vec<(String, String)>,
+    quarantine_error: Option<String>,
     import_open: bool,
     import: Import,
     import_error: Option<String>,
@@ -154,7 +176,7 @@ impl PluginsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let (approval_sender, approval_requests) = plugin_approval::channel();
-        Self {
+        let mut window = Self {
             main,
             theme,
             fonts,
@@ -164,6 +186,11 @@ impl PluginsWindow {
             rows: Vec::new(),
             busy: false,
             error: None,
+            market: Market::pending(),
+            market_refreshing: false,
+            market_error: None,
+            quarantined: Vec::new(),
+            quarantine_error: None,
             import_open: false,
             import: Import::Idle,
             import_error: None,
@@ -176,7 +203,59 @@ impl PluginsWindow {
             approval_sender,
             approval_requests,
             approval_dialog: None,
+        };
+        window.refresh_market(cx);
+        window
+    }
+
+    /// Read the cached feeds, then fetch them, both on the background executor. The first call
+    /// (window open) reads the cache first so the rows show while the network is slow.
+    fn refresh_market(&mut self, cx: &mut Context<Self>) {
+        if self.market_refreshing {
+            return;
         }
+        self.market_refreshing = true;
+        self.market_error = None;
+        let preload = self.market.is_pending();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            if preload {
+                let cached = cx
+                    .background_executor()
+                    .spawn(async { plugins::read_user_market() })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    match cached {
+                        Ok(market) => this.market = market,
+                        Err(error) => this.market_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            }
+            let done = cx
+                .background_executor()
+                .spawn(async { plugins::refresh_user_market(Utc::now()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.market_refreshing = false;
+                match done {
+                    Ok((refreshed, rows)) => {
+                        let mut market = refreshed.market;
+                        market.keep_refreshed(&this.market);
+                        this.market = market;
+                        this.quarantined = refreshed.quarantined;
+                        this.quarantine_error = refreshed.quarantine_error;
+                        // The grants of a quarantined plugin changed on disk.
+                        if let Ok(rows) = rows {
+                            this.rows = rows;
+                        }
+                    }
+                    Err(error) => this.market_error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn run_plugin(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) {
@@ -540,6 +619,221 @@ impl PluginsWindow {
             )
     }
 
+    /// One feed: the refresh bar on top and the scrolling list below it.
+    fn market_tab(&self, id: &'static str, channel: Channel, cx: &mut Context<Self>) -> Div {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.market_bar(channel, cx))
+            .child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.market_list(channel, cx)),
+            )
+    }
+
+    fn market_bar(&self, channel: Channel, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let refreshing = self.market_refreshing;
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .pt(px(s.pad_small))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(c.faint))
+                    .child(self.market.listing(channel).refresh_line(refreshing)),
+            )
+            .child(
+                button(
+                    theme,
+                    SharedString::from(format!("refresh-{}", channel_name(channel))),
+                    if refreshing {
+                        "Refreshing…"
+                    } else {
+                        "Refresh"
+                    },
+                    false,
+                )
+                .when(refreshing, |el| {
+                    el.cursor_default().opacity(theme.opacity.stopped)
+                })
+                .when(!refreshing, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| this.refresh_market(cx)))
+                }),
+            )
+    }
+
+    fn market_list(&self, channel: Channel, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let listing = self.market.listing(channel);
+        let status = listing.status(Utc::now());
+        let community = channel == Channel::Community;
+        // A key missing in this build is shown once, as the feed's own state.
+        let revoked = self
+            .market
+            .revoked
+            .as_ref()
+            .filter(|problem| problem.kind != ProblemKind::NoKey)
+            .map(|problem| format!("Revocation list: {}", problem.text));
+        let empty = status.empty_text().map(|text| {
+            let bad = matches!(status, Status::Failed(_));
+            let warn = matches!(status, Status::NoKey(_));
+            (
+                text,
+                if bad {
+                    c.bad
+                } else if warn {
+                    c.warn
+                } else {
+                    c.faint
+                },
+            )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .p(px(s.pad))
+            .gap(px(s.gap))
+            // Keep the last row clear of the import button.
+            .when(community, |el| el.pb(px(s.pad * 2. + s.bar_height)))
+            .when(community, |el| {
+                el.child(
+                    div()
+                        .text_size(px(s.text_label))
+                        .text_color(hsla(c.warn))
+                        .child(COMMUNITY_NOTICE),
+                )
+            })
+            .when_some(self.market_error.clone(), |el, error| {
+                el.child(div().text_color(hsla(c.bad)).child(error))
+            })
+            .when_some(revoked, |el, text| {
+                el.child(div().text_color(hsla(c.bad)).child(text))
+            })
+            .when_some(status.warning(), |el, text| {
+                el.child(div().text_color(hsla(c.warn)).child(text))
+            })
+            .when(status == Status::Pending, |el| {
+                el.child(note(
+                    theme,
+                    if self.market_refreshing {
+                        "Reading the cached index…"
+                    } else {
+                        "Nothing was read yet"
+                    },
+                ))
+            })
+            .when_some(empty, |el, (text, color)| {
+                el.child(div().text_color(hsla(color)).child(text))
+            })
+            .children(
+                listing
+                    .rows
+                    .iter()
+                    .map(|row| self.market_row(channel, row, cx)),
+            )
+    }
+
+    /// One listed plugin. It has a source link and no install button: the source is a
+    /// repository, not an archive.
+    fn market_row(&self, channel: Channel, row: &MarketRow, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let verified = channel == Channel::Verified;
+        let link = row.source.clone();
+        div()
+            .flex()
+            .flex_col()
+            .p(px(s.pad))
+            .gap(px(s.small))
+            .rounded(px(theme.radii.row))
+            .border(px(s.card_border_width))
+            .border_color(hsla(c.line))
+            .bg(hsla(c.card_base))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(s.pad_small))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(s.text_title))
+                            .child(row.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(if verified { c.good } else { c.warn }))
+                            .child(row.label),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(hsla(c.muted))
+                    .child(format!("{} · {}", row.version, row.id)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .text_size(px(s.text_small))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "source-{}-{}",
+                                channel_name(channel),
+                                row.id
+                            )))
+                            .min_w_0()
+                            .truncate()
+                            .cursor_pointer()
+                            .text_color(hsla(c.accent_2))
+                            .hover(|style| style.underline())
+                            .tooltip(tip(
+                                row.source.clone().into(),
+                                self.theme.clone(),
+                                self.fonts.ui.clone(),
+                            ))
+                            .child(row.source_text.clone())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if link.starts_with("https://") {
+                                    cx.open_url(&link);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font(self.fonts.mono.clone())
+                            .text_color(hsla(c.muted))
+                            .child(format!("sha256 {}", row.hash)),
+                    ),
+            )
+    }
+
     fn community(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let s = &theme.sizes;
@@ -548,12 +842,7 @@ impl PluginsWindow {
             .relative()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .id("community-plugin-list")
-                    .size_full()
-                    .overflow_y_scroll(),
-            )
+            .child(self.market_tab("community-plugin-list", Channel::Community, cx))
             .children(self.import_form(window, cx))
             .child(
                 div()
@@ -708,6 +997,14 @@ impl PluginsWindow {
                     .flex_col()
                     .p(px(s.pad))
                     .gap(px(s.gap))
+                    .when_some(plugins::revoked_notice(&self.quarantined), |el, notice| {
+                        el.child(div().text_color(hsla(c.warn)).child(notice))
+                    })
+                    .when_some(self.quarantine_error.clone(), |el, error| {
+                        el.child(div().text_color(hsla(c.bad)).child(format!(
+                            "Could not remove the grants of revoked plugins: {error}"
+                        )))
+                    })
                     .when_some(self.error.clone(), |el, error| {
                         el.child(div().text_color(hsla(c.bad)).child(error))
                     })
@@ -905,11 +1202,9 @@ impl Render for PluginsWindow {
         }
         let content = match self.tab {
             Tab::Marketplace => div()
-                .id("marketplace-plugin-list")
                 .flex_1()
-                .px(px(theme.sizes.pad))
-                .overflow_y_scroll()
-                .child(note(theme, "No verified index yet"))
+                .min_h_0()
+                .child(self.market_tab("marketplace-plugin-list", Channel::Verified, cx))
                 .into_any_element(),
             Tab::Community => self.community(window, cx).into_any_element(),
             Tab::Mine => match &self.activity {

@@ -36,6 +36,7 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".config/gh",
     ".cursor",
     ".config/cursor",
+    ".grok",
     ".local/share/devin",
     ".config/devin",
     ".config/roomia/accounts",
@@ -126,12 +127,53 @@ pub(crate) fn test_fixture_cache(home: &Path) -> PathBuf {
     home.join(".cache/roomia/test-fixtures")
 }
 
+/// Build variables of the toolchains: (marker files, variable, subfolder of the scratch folder).
+/// A variable is exported only when one of its marker files is in the checkout. Another
+/// language is one more row.
+const BUILD_VARS: &[(&[&str], &str, &str)] = &[
+    (&["Cargo.toml"], "CARGO_TARGET_DIR", "cargo-target"),
+    (&["go.mod"], "GOCACHE", "go-cache"),
+    (&["package.json"], "npm_config_cache", "npm-cache"),
+    (&["CMakeLists.txt", "Makefile"], "CCACHE_DIR", "ccache"),
+];
+
+/// The build variables (and their scratch subfolders) of the toolchains `checkout` uses.
+pub(crate) fn build_vars(checkout: &Path) -> Vec<(&'static str, &'static str)> {
+    build_vars_in(BUILD_VARS, checkout)
+}
+
+fn build_vars_in(
+    table: &[(&[&str], &'static str, &'static str)],
+    checkout: &Path,
+) -> Vec<(&'static str, &'static str)> {
+    table
+        .iter()
+        .filter(|(markers, ..)| markers.iter().any(|marker| checkout.join(marker).is_file()))
+        .map(|&(_, var, sub)| (var, sub))
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SandboxPolicy<'a> {
     pub routing: &'a Path,
     pub role: Option<&'a crate::roles::Resolved>,
     pub hooks: Option<&'a Path>,
     pub native: bool,
+}
+
+/// A role that is not a plain workspace editor with network always gets the required sandbox.
+pub(crate) fn effective_sandbox_mode(
+    role: Option<&crate::roles::Resolved>,
+    mode: SandboxMode,
+) -> SandboxMode {
+    if role.is_some_and(|role| {
+        role.capabilities.scope() != crate::roles::EditScope::Workspace
+            || !role.capabilities.network
+    }) {
+        SandboxMode::Required
+    } else {
+        mode
+    }
 }
 
 pub(crate) fn sandbox(
@@ -143,14 +185,7 @@ pub(crate) fn sandbox(
     home: HomeMounts<'_>,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
-    let mode = if policy.role.is_some_and(|role| {
-        role.capabilities.scope() != crate::roles::EditScope::Workspace
-            || !role.capabilities.network
-    }) {
-        SandboxMode::Required
-    } else {
-        mode
-    };
+    let mode = effective_sandbox_mode(policy.role, mode);
     if mode == SandboxMode::Off {
         return Ok(cmd);
     }
@@ -257,6 +292,47 @@ pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn build_vars_follow_the_marker_files_of_the_checkout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(build_vars(dir.path()).is_empty());
+        for (marker, var, sub) in [
+            ("Cargo.toml", "CARGO_TARGET_DIR", "cargo-target"),
+            ("go.mod", "GOCACHE", "go-cache"),
+            ("package.json", "npm_config_cache", "npm-cache"),
+            ("CMakeLists.txt", "CCACHE_DIR", "ccache"),
+            ("Makefile", "CCACHE_DIR", "ccache"),
+        ] {
+            let checkout = tempfile::tempdir()?;
+            std::fs::write(checkout.path().join(marker), "")?;
+            assert_eq!(build_vars(checkout.path()), [(var, sub)], "{marker}");
+        }
+        let both = tempfile::tempdir()?;
+        for marker in ["Cargo.toml", "package.json", "Makefile", "CMakeLists.txt"] {
+            std::fs::write(both.path().join(marker), "")?;
+        }
+        let vars: Vec<_> = build_vars(both.path())
+            .iter()
+            .map(|(var, _)| *var)
+            .collect();
+        assert_eq!(vars, ["CARGO_TARGET_DIR", "npm_config_cache", "CCACHE_DIR"]);
+        // A directory named like a marker is not one.
+        let folder = tempfile::tempdir()?;
+        std::fs::create_dir(folder.path().join("Cargo.toml"))?;
+        assert!(build_vars(folder.path()).is_empty());
+        // Another language is one more row.
+        let table: &[(&[&str], &'static str, &'static str)] = &[
+            (&["Cargo.toml"], "X", "x"),
+            (&["mix.exs"], "MIX_BUILD_PATH", "mix"),
+        ];
+        std::fs::write(folder.path().join("mix.exs"), "")?;
+        assert_eq!(
+            build_vars_in(table, folder.path()),
+            [("MIX_BUILD_PATH", "mix")]
+        );
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

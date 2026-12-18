@@ -2,6 +2,7 @@
 
 use roomia_core::platform::os::fs::FileLock as _;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -22,7 +23,9 @@ use crate::{
     grants::{self, Grants},
     install::{self, Paths},
     manifest::{self, Manifest},
-    net, room_status, secrets,
+    net,
+    revocation::Revocations,
+    room_status, secrets,
     settings::{self, Settings},
     storage::{self, Storage},
 };
@@ -40,6 +43,7 @@ const CAPABILITIES: [Capability; 6] = [
     Capability::Secrets,
     Capability::RoomStatus,
 ];
+const LATEST_SEEN_FILE: &str = "latest-seen";
 const REVOKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TIMERS: usize = 8;
@@ -117,6 +121,24 @@ impl Snapshot {
             self.text = text;
         }
         Ok(())
+    }
+}
+
+/// Why a dangerous capability is denied before the grants are consulted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Revoked,
+    LeaseExpired,
+    ClockBack,
+}
+
+impl Block {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Revoked => "denied: plugin is revoked by the marketplace",
+            Self::LeaseExpired => "denied: lease expired, consent is needed again",
+            Self::ClockBack => "denied: clock moved back, consent is needed again",
+        }
     }
 }
 
@@ -230,6 +252,11 @@ pub struct CommonCapabilities {
     settings: Settings,
     storage: PathBuf,
     room: Option<Room>,
+    /// Greatest clock reading this broker has seen, for the lease clock-regression check.
+    /// The `latest-seen` file next to the grants keeps it across boots and brokers.
+    latest_seen: Cell<Option<chrono::DateTime<Utc>>>,
+    /// The latest verified revocation index, when the host has one. None means no check.
+    revocations: Option<Revocations>,
     #[cfg(test)]
     test_secret: Option<fn() -> secrets::Secret>,
 }
@@ -244,6 +271,7 @@ impl CommonCapabilities {
     }
 
     fn new(paths: &Paths, manifest: Manifest, room: Option<Room>) -> Result<Self> {
+        let revocations = crate::market::client::revocations_for(paths)?;
         let grants = Snapshot::read(paths.grants())?;
         let settings = Settings::new(
             settings::file_path(&paths.config, &manifest),
@@ -255,19 +283,84 @@ impl CommonCapabilities {
             settings,
             storage: paths.storage.clone(),
             room,
+            latest_seen: Cell::new(None),
+            revocations,
             #[cfg(test)]
             test_secret: None,
         })
+    }
+
+    /// Use a verified revocation index for every later dangerous request.
+    pub fn set_revocations(&mut self, revocations: Revocations) {
+        self.revocations = Some(revocations);
     }
 
     pub fn refresh_settings(&mut self) -> Result<bool> {
         self.settings.refresh()
     }
 
+    /// Advance the greatest clock reading seen, from memory and the `latest-seen` file.
+    /// Returns the value from before this reading. Writing is best effort.
+    fn observe(&self, now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+        let path = self.grants.path.with_file_name(LATEST_SEEN_FILE);
+        let stored = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text.trim()).ok())
+            .map(|time| time.with_timezone(&Utc));
+        let latest_seen = [self.latest_seen.get(), stored]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(now);
+        let advanced = latest_seen.max(now);
+        self.latest_seen.set(Some(advanced));
+        if stored != Some(advanced) {
+            let _ = fs::write(&path, advanced.to_rfc3339());
+        }
+        latest_seen
+    }
+
+    /// A dangerous permission is blocked for a revoked plugin, an expired lease or a clock
+    /// that went back. A runtime request cannot ask the user, so it fails closed.
+    fn block(&self, permission: &str) -> Option<Block> {
+        let now = Utc::now();
+        let latest_seen = self.observe(now);
+        if !crate::manifest::DANGEROUS.contains(&permission) {
+            return None;
+        }
+        if self
+            .revocations
+            .as_ref()
+            .is_some_and(|list| list.check(&self.manifest).is_err())
+        {
+            return Some(Block::Revoked);
+        }
+        match crate::lease::check(
+            std::slice::from_ref(&self.manifest),
+            &self.grants.grants,
+            now,
+            latest_seen,
+        ) {
+            crate::lease::Outcome::Valid => None,
+            crate::lease::Outcome::Expired { .. } if now < latest_seen => Some(Block::ClockBack),
+            crate::lease::Outcome::Expired { .. } => Some(Block::LeaseExpired),
+        }
+    }
+
     fn has_grant(&self, permission: &str) -> bool {
-        self.grants
-            .grants
-            .is_granted(&self.manifest, permission, Utc::now())
+        self.block(permission).is_none()
+            && self
+                .grants
+                .grants
+                .is_granted(&self.manifest, permission, Utc::now())
+    }
+
+    /// The error for a refused import. A blocked dangerous capability names its cause.
+    fn denial(&self, capability: Capability) -> HostError {
+        match self.block(capability.permission()) {
+            Some(block) => HostError::DeniedWithReason(block.message().into()),
+            None => HostError::Denied(capability),
+        }
     }
 
     pub fn import(&mut self, call: CommonCall) -> std::result::Result<CommonValue, CommonError> {
@@ -363,7 +456,7 @@ impl Broker {
             return grants;
         }
         let result = if !granted {
-            Err(HostError::Denied(capability))
+            Err(self.common.denial(capability))
         } else if capability == Capability::Timer {
             self.timer(call)
         } else {
@@ -377,7 +470,9 @@ impl Broker {
             }
         };
         match result {
-            Err(HostError::Denied(_)) => self.refuse(name, Decision::Denied, "denied")?,
+            Err(HostError::Denied(_) | HostError::DeniedWithReason(_)) => {
+                self.refuse(name, Decision::Denied, "denied")?
+            }
             Err(HostError::Unavailable(_)) => {
                 self.refuse(name, Decision::Unavailable, "unavailable")?
             }
@@ -460,7 +555,7 @@ impl Broker {
             }
         };
         let result = if !allowed {
-            Err(HostError::Denied(Capability::Net))
+            Err(self.common.denial(Capability::Net))
         } else {
             if approval == Some(ApprovalDecision::AllowForSession) {
                 self.approvals.allow_for_session(plugin_id, permission);
@@ -637,12 +732,15 @@ pub fn run(
     let mut defaults = settings::defaults(&manifest)?;
     defaults.extend(settings);
     let settings = Settings::new(settings::file_path(config, &manifest), defaults);
+    let paths = Paths::user()?;
     let common = CommonCapabilities {
         grants: Snapshot::read(grants_path)?,
         manifest,
         settings,
-        storage: Paths::user()?.storage,
+        storage: paths.storage.clone(),
         room: None,
+        latest_seen: Cell::new(None),
+        revocations: crate::market::client::revocations_for(&paths)?,
         #[cfg(test)]
         test_secret: None,
     };
@@ -966,6 +1064,8 @@ mod tests {
                 ),
                 storage: dir.join("plugin-data"),
                 room: None,
+                latest_seen: Cell::new(None),
+                revocations: None,
                 test_secret: None,
             },
             approvals: Approvals::new(true, None),
@@ -1124,6 +1224,104 @@ mod tests {
             .records;
         assert_eq!(records[0].decision, Some(Decision::AskedSession));
         assert_eq!(records[0].args, POST_SUMMARY);
+    }
+
+    fn revoked_index(dir: &Path) -> Revocations {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let text = "generated = 1\ntimestamp = '2026-12-12T10:04:00Z'\n\
+                    [[revocations]]\nid = 'hello'\nreason = 'withdrawn'\n";
+        crate::revocation::verify(
+            &key.verifying_key(),
+            text.as_bytes(),
+            &key.sign(text.as_bytes()).to_bytes(),
+            crate::market::State::Initialize(&dir.join("revoked-state")),
+        )
+        .unwrap()
+    }
+
+    fn denial_text(reply: Request) -> String {
+        match reply {
+            Request::ImportResult(Err(HostError::DeniedWithReason(text))) => text,
+            other => panic!("expected a denial with a reason, got {other:?}"),
+        }
+    }
+
+    fn recording_approver(broker: &mut Broker) -> Arc<RecordingApprover> {
+        let approver = RecordingApprover::new(ApprovalDecision::Deny);
+        broker.approvals = Approvals::new(false, Some(approver.clone()));
+        approver
+    }
+
+    const TIMER_OK: Request = Request::ImportResult(Ok(ImportValue::Unit));
+
+    #[test]
+    fn healthy_plugin_reaches_the_approval_and_the_clock_is_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = recording_approver(&mut broker);
+        assert_eq!(
+            post(&mut broker),
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
+        );
+        assert_eq!(approver.requests.lock().unwrap().len(), 1);
+        assert_eq!(call(&mut broker, Import::TimerClear(1)), TIMER_OK);
+        let text = fs::read_to_string(dir.path().join(LATEST_SEEN_FILE)).unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(text.trim()).is_ok());
+        broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn revoked_plugin_is_denied_a_dangerous_capability_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = recording_approver(&mut broker);
+        broker.common.set_revocations(revoked_index(dir.path()));
+        assert!(denial_text(post(&mut broker)).contains("revoked"));
+        assert!(approver.requests.lock().unwrap().is_empty());
+        assert_eq!(call(&mut broker, Import::TimerClear(1)), TIMER_OK);
+        broker.log.close().unwrap();
+        let records = show(dir.path(), "hello", &Filter::default())
+            .unwrap()
+            .records;
+        assert_eq!(records[0].decision, Some(Decision::Denied));
+    }
+
+    #[test]
+    fn expired_lease_is_denied_a_dangerous_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = recording_approver(&mut broker);
+        Grants::update(&dir.path().join(grants::FILE_NAME), |grants| {
+            grants.renew(&manifest(), Utc::now() - chrono::TimeDelta::days(10))
+        })
+        .unwrap();
+        assert!(denial_text(post(&mut broker)).contains("lease expired"));
+        assert!(approver.requests.lock().unwrap().is_empty());
+        // Grants::is_granted already denies every permission of an expired lease. This is
+        // unchanged, and it has no reason text.
+        assert_eq!(
+            call(&mut broker, Import::TimerClear(1)),
+            Request::ImportResult(Err(HostError::Denied(Capability::Timer)))
+        );
+        broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn clock_regression_is_denied_a_dangerous_capability_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = recording_approver(&mut broker);
+        // Another boot saw a later clock than this one.
+        fs::write(
+            dir.path().join(LATEST_SEEN_FILE),
+            (Utc::now() + chrono::TimeDelta::days(1)).to_rfc3339(),
+        )
+        .unwrap();
+        assert!(denial_text(post(&mut broker)).contains("clock moved back"));
+        assert!(approver.requests.lock().unwrap().is_empty());
+        assert_eq!(call(&mut broker, Import::TimerClear(1)), TIMER_OK);
+        broker.log.close().unwrap();
     }
 
     #[test]

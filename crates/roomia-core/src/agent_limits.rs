@@ -11,6 +11,7 @@ pub enum Kind {
     Role,
     Effort,
     Model,
+    Sandbox,
 }
 
 /// The values an entry locks.
@@ -25,6 +26,8 @@ pub enum Locked {
     /// On the Free plan, a model `plans::refused_on_plan` refuses (the paid ones the research
     /// lists; a model it does not list goes through).
     PaidModelsOnFree,
+    /// The call runs only with the enforced sandbox.
+    SandboxRequired,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +86,12 @@ pub const LIMITS: &[Limit] = &[
         reason: "The Free plan runs only the free Devin models.",
     },
     Limit {
+        agent: "devin",
+        kind: Kind::Sandbox,
+        locked: Locked::SandboxRequired,
+        reason: "Devin runs with every tool approved, so it only works inside the sandbox.",
+    },
+    Limit {
         agent: "opencode",
         kind: Kind::Effort,
         locked: Locked::AnyEffort,
@@ -122,6 +131,11 @@ pub fn locked_roles(agent: &str) -> Option<(Vec<Role>, &'static str)> {
         .collect();
     let reason = role_lock(agent, *roles.first()?)?.reason;
     Some((roles, reason))
+}
+
+/// The entry that makes `agent` run only inside the enforced sandbox.
+pub fn sandbox_lock(agent: &str) -> Option<&'static Limit> {
+    of(agent, Kind::Sandbox).next()
 }
 
 /// The entry that locks an effort for `agent` with `model`. `plan` is `None` when the plan is
@@ -174,6 +188,16 @@ mod tests {
         assert!(model_lock("devin", "Free", "swe-2-flash").is_none());
         assert!(model_lock("devin", "Free", "claude-sonnet-4").is_some());
         assert!(model_lock("devin", "Pro", "claude-sonnet-4").is_none());
+    }
+
+    #[test]
+    fn devin_requires_the_sandbox_and_the_others_do_not() {
+        let lock = sandbox_lock("devin").unwrap();
+        assert_eq!(lock.locked, Locked::SandboxRequired);
+        assert!(lock.reason.contains("only works inside the sandbox"));
+        for agent in ["agy", "cursor", "codex", "claude", "local"] {
+            assert!(sandbox_lock(agent).is_none(), "{agent}");
+        }
     }
 
     #[test]

@@ -14,13 +14,14 @@ This card gives the standing rules for leading a room.
 - Always pass model, effort, estimate (minutes) and reason. If you leave the default model or effort, say so.
 - `preset` (`roomia call --preset`) sets max_context, reply lines, effort and idle timeout together: `low` (60k, 3, low, 5 min), `standard` (120k, 5, medium, 10 min), `high` (200k, 10, high, 20 min). An effort or timeout passed with it wins. An effort the agent does not support is left out. The preset's effort counts as requested for the account default and the role ceiling.
 - Name the files and lines to read. When you know where to change code, write a surgical prompt: the files and approximate lines, "read only these", wire the option into the CLI, end with `cargo fmt` only. Do not use it for open investigations ("find out why").
-- Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`, or start ready tasks with plan_dispatch. Use `plan: "none"` only for a standalone job, and start `reason` with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`.
+- Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`, or start ready tasks with plan_dispatch. `plan` is optional; leave it out for a standalone job. `reason` is optional too.
 - A cancelled or finished job that is still unread blocks the next call. Read it with job_result and dismiss it with job_dismiss first.
 - Check quota just before the call. A 5 h reading older than the last window reset makes call_agent refuse ("cannot verify cap"): run `quota` with `refresh: true`, then call again.
 - Pick the agent by free quota, reset time and fit, not by habit. Give a risky or high-stakes item the strongest model at high effort.
 - An account may have a default model and effort. A call that differs is refused unless it carries a one-line `reason`.
 - Roles: intern has no shell, effort up to medium, a hard stop near 360k weighted tokens and 15 min; use it for short reads. junior edits its own copy, has no shell and larger caps; use it for a heavy read or a design write-up. senior also builds and tests. A call above the agent's highest role waits 60 s for approval in the app and is refused if nobody answers.
 - `kind: review` forces read-only and blocks writing a report into the room. Do not pass `kind` on a review that writes a report.
+- A senior call names the shell commands it expects in `expected_shell` (prefixes such as `cargo fmt*`), or gives a one-line `shell_free` reason for open investigation. Without either it runs as junior, and `role_downgraded` says so. Commands outside the list show in job_result as `shell_deviations`.
 - The agent has no GitHub login and cannot read issues or the board. Put every decision and fact it needs in the prompt.
 - An agent writes its deliverable under `deliverables/` in its own checkout. Copy it to `.roomia/deliverables/` yourself after the job lands, or from the retained worktree.
 - Pass `paths` naming every new file the job creates. Without it the job ends blocked and the file stays in its worktree.

@@ -249,6 +249,12 @@ fn hang_cause(text: &str) -> String {
 }
 
 fn killed_cause(text: &str) -> String {
+    if let Some(line) = field(text, "likely_cause") {
+        return format!(
+            "The app was killed, most likely by a GPU out-of-memory or driver error: {}",
+            plain(&line)
+        );
+    }
     if text.contains("booted again") {
         "The machine restarted or lost power before the app closed.".to_owned()
     } else {
