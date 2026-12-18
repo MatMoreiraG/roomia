@@ -85,6 +85,18 @@ pub(crate) fn run_outcome(
     run_outcome_with_progress(room, policy, checkout, changed, cancelled, |_| {})
 }
 
+/// The job check gate's result for a job that changed no tracked file: a pass with no command.
+/// Only the gate uses it; `roomia check` by hand keeps the root command fallback of the plan.
+pub(crate) fn nothing_changed(changed: &[PathBuf]) -> Option<TestOutcome> {
+    changed.is_empty().then(|| TestOutcome {
+        state: TestState::Passed,
+        counts: None,
+        excerpt: String::new(),
+        reason: None,
+        commands: Vec::new(),
+    })
+}
+
 pub(crate) fn run_outcome_with_progress(
     room: &Room,
     policy: &RoomPolicy,
@@ -1505,6 +1517,18 @@ mod tests {
             outcome.skipped,
             ["make a: Skipping the slow case", "make c: 1 test skipped"]
         );
+    }
+
+    #[test]
+    fn a_job_that_changed_nothing_runs_no_command_and_does_not_fail() {
+        let run = nothing_changed(&[]).expect("an empty change runs nothing");
+        assert!(run.commands.is_empty());
+        assert!(run.is_passed());
+        assert!(matches!(
+            from_outcome(&run, 3),
+            CheckRun::Passed { commands: 0, .. }
+        ));
+        assert!(nothing_changed(&[PathBuf::from("a.rs")]).is_none());
     }
 
     #[test]
