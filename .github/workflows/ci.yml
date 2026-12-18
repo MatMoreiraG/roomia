@@ -113,8 +113,11 @@ jobs:
         shell: powershell
         run: |
           $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\packaging\windows\install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\packaging\windows\install.ps1", [ref]$null, [ref]$errors)
           if ($errors) { $errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 }
+          # roomwrap is pinned to a commit, never a branch.
+          $pin = ($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'RoomwrapRev' }).DefaultValue.Value
+          if ($pin -cnotmatch '^[0-9a-f]{40}$') { Write-Error "install.ps1 pins roomwrap to '$pin', not a commit"; exit 1 }
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
 
