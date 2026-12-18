@@ -186,7 +186,8 @@ pub fn from_outcome(outcome: &TestOutcome, error_lines: usize) -> CheckRun {
         TestState::Failed if outcome.killed() => CheckRun::Killed(
             "the gate was killed by a signal (SIGKILL) on two runs in a row; most likely memory \
              pressure, not a code failure, so the agent was not asked to fix anything. Run the \
-             check again once memory is free"
+             check again once memory is free. The machine probably ran out of memory (the process \
+             was killed); retrying the job is safe."
                 .into(),
         ),
         TestState::Failed | TestState::TimedOut => CheckRun::Failed {
@@ -1254,6 +1255,13 @@ mod tests {
             outcome.reason
         );
         assert!(outcome.reason.contains("memory"), "{}", outcome.reason);
+        assert!(
+            outcome
+                .reason
+                .contains("The machine probably ran out of memory (the process was killed); retrying the job is safe."),
+            "{}",
+            outcome.reason
+        );
         assert_eq!(
             crate::estimates::dirty_done(&outcome.blocked_text(), ""),
             Some("blocked: gate SIGKILLed")
