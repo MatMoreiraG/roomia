@@ -159,6 +159,8 @@ pub struct Theme {
     pub transparency: Transparency,
     pub motion: Motion,
     pub graph: GraphTheme,
+    /// The chair chat's bubbles.
+    pub chat: ChatTheme,
     /// The Memory Finder's reason tags.
     pub finder: FinderTheme,
     /// Debug switches (Settings, Misc, Debug options).
@@ -707,6 +709,64 @@ impl Default for GraphTheme {
     }
 }
 
+/// The chair chat's bubbles. Their colours come from `colors`; only sizes and times are set here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChatTheme {
+    /// Widest a bubble gets, in pixels.
+    pub bubble_max_width: f32,
+    /// Share of the usable width a bubble may take, above 0 and up to 1.
+    pub bubble_fraction: f32,
+    /// Height of one line of bubble text, in pixels.
+    pub line_height: f32,
+    /// Opacity of `colors.accent_2` over `colors.card_base` in the leader's bubble, 0 to 1.
+    pub leader_fill_alpha: f32,
+    /// One step of the typing dots, in milliseconds.
+    pub dot_ms: u64,
+}
+
+impl Default for ChatTheme {
+    fn default() -> Self {
+        Self {
+            bubble_max_width: 720.0,
+            bubble_fraction: 0.80,
+            line_height: 20.0,
+            leader_fill_alpha: 0.16,
+            dot_ms: 350,
+        }
+    }
+}
+
+impl ChatTheme {
+    /// Width of a bubble in a chat `usable_width` pixels wide.
+    pub fn bubble_width(&self, usable_width: f32) -> f32 {
+        self.bubble_max_width
+            .min(self.bubble_fraction * usable_width)
+    }
+}
+
+impl Theme {
+    /// Fill of the leader's bubble: `accent_2` over `card_base`.
+    pub fn leader_bubble(&self) -> Color {
+        let fill = self
+            .colors
+            .accent_2
+            .alpha(self.chat.leader_fill_alpha)
+            .over(self.colors.card_base);
+        Color::rgb(fill)
+    }
+
+    /// Fill of an agent's bubble.
+    pub fn agent_bubble(&self) -> Color {
+        self.colors.raised
+    }
+
+    /// Text colour inside both bubbles.
+    pub fn bubble_text(&self) -> Color {
+        self.colors.text
+    }
+}
+
 /// The Memory Finder's reason tag, the small word at the right edge of a row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -892,6 +952,7 @@ impl Default for Theme {
             transparency: Transparency::default(),
             motion: Motion::default(),
             graph: GraphTheme::default(),
+            chat: ChatTheme::default(),
             finder: FinderTheme::default(),
             debug: DebugTheme::default(),
             terminal: TerminalTheme::default(),
@@ -1275,6 +1336,30 @@ impl Theme {
             if !(0.0..=1.0).contains(&value) {
                 return Err(format!("graph.{name} must be between 0 and 1, not {value}"));
             }
+        }
+        let chat = &self.chat;
+        for (name, value) in [
+            ("bubble_max_width", chat.bubble_max_width),
+            ("line_height", chat.line_height),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("chat.{name} must be positive, not {value}"));
+            }
+        }
+        if !(chat.bubble_fraction > 0.0 && chat.bubble_fraction <= 1.0) {
+            return Err(format!(
+                "chat.bubble_fraction must be above 0 and at most 1, not {}",
+                chat.bubble_fraction
+            ));
+        }
+        if !(0.0..=1.0).contains(&chat.leader_fill_alpha) {
+            return Err(format!(
+                "chat.leader_fill_alpha must be between 0 and 1, not {}",
+                chat.leader_fill_alpha
+            ));
+        }
+        if chat.dot_ms == 0 {
+            return Err("chat.dot_ms must be positive".into());
         }
         let fd = &self.finder;
         for (name, value) in [
@@ -2057,6 +2142,80 @@ mod tests {
         assert!(Theme::parse("[sizes]\ntext = 0\n").is_err());
         assert!(Theme::parse("[fonts]\nui = []\n").is_err());
         assert!(Theme::parse("[icon]\nbackground = \"#ffffff\"\n").is_err());
+    }
+
+    #[test]
+    fn chat_section_is_optional_and_defaults_apply() {
+        let without = Theme::parse("name = \"Old\"\n[colors]\naccent = \"#ff0000\"\n").unwrap();
+        assert_eq!(without.chat, ChatTheme::default());
+        assert_eq!(without.chat.bubble_max_width, 720.0);
+        assert_eq!(without.chat.bubble_fraction, 0.80);
+        assert_eq!(without.chat.line_height, 20.0);
+        assert_eq!(without.chat.leader_fill_alpha, 0.16);
+        assert_eq!(without.chat.dot_ms, 350);
+        let with = Theme::parse("[chat]\nbubble_max_width = 600\ndot_ms = 200\n").unwrap();
+        assert_eq!(with.chat.bubble_max_width, 600.0);
+        assert_eq!(with.chat.dot_ms, 200);
+        assert_eq!(with.chat.line_height, 20.0);
+        assert!(Theme::parse("[chat]\nbubble_widht = 600\n").is_err());
+    }
+
+    #[test]
+    fn chat_section_round_trips() {
+        let mut theme = Theme::default();
+        theme.chat = ChatTheme {
+            bubble_max_width: 640.0,
+            bubble_fraction: 0.5,
+            line_height: 22.0,
+            leader_fill_alpha: 0.3,
+            dot_ms: 120,
+        };
+        let back = Theme::parse(&theme.to_toml()).unwrap();
+        assert_eq!(back.chat, theme.chat);
+        assert_eq!(
+            Theme::parse(&Theme::default().to_toml()).unwrap().chat,
+            ChatTheme::default()
+        );
+    }
+
+    #[test]
+    fn chat_refuses_bad_values() {
+        for bad in [
+            "bubble_max_width = 0",
+            "bubble_max_width = -5",
+            "bubble_fraction = 0",
+            "bubble_fraction = 1.2",
+            "line_height = 0",
+            "leader_fill_alpha = -0.1",
+            "leader_fill_alpha = 1.5",
+            "dot_ms = 0",
+        ] {
+            let error = Theme::parse(&format!("[chat]\n{bad}\n")).unwrap_err();
+            assert!(error.contains("chat."), "{bad}: {error}");
+        }
+        assert!(Theme::parse("[chat]\nbubble_fraction = 1\nleader_fill_alpha = 0\n").is_ok());
+    }
+
+    #[test]
+    fn bubble_width_is_the_smaller_of_the_cap_and_the_fraction() {
+        let chat = ChatTheme::default();
+        assert_eq!(chat.bubble_width(1120.0), 720.0);
+        assert!((chat.bubble_width(780.0) - 624.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn bubble_colours_come_from_the_palette() {
+        let theme = Theme::default();
+        let leader = theme.leader_bubble().rgb_u32();
+        let near = |got: u32, want: u32, slack: i32| {
+            (0..3).all(|i| {
+                let shift = 8 * i;
+                (((got >> shift) & 0xff) as i32 - ((want >> shift) & 0xff) as i32).abs() <= slack
+            })
+        };
+        assert!(near(leader, 0x2e3354, 2), "{leader:06x}");
+        assert_eq!(theme.agent_bubble(), theme.colors.raised);
+        assert_eq!(theme.bubble_text(), theme.colors.text);
     }
 
     #[test]
