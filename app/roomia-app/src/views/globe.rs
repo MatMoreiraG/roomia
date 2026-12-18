@@ -207,7 +207,7 @@ pub(super) fn visible_this_frame() -> bool {
 }
 
 /// Paints the globe centred at `center` with the given radius. The app's ticker repaints at
-/// 8 fps, and the spin follows the same cadence during redraws from other causes.
+/// 30 fps, and the spin follows the same cadence during redraws from other causes.
 pub(super) fn paint(
     window: &mut Window,
     center: Point<Pixels>,

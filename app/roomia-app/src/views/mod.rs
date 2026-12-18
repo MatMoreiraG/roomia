@@ -230,7 +230,7 @@ impl FilePollWake {
 }
 
 const MOTION_FRAME: Duration = Duration::from_millis(50);
-const GLOBE_FRAME: Duration = Duration::from_millis(125);
+const GLOBE_FRAME: Duration = Duration::from_millis(33);
 
 /// The earliest repaint needed by any marquee or merge pulse painted in the current frame.
 #[derive(Default)]
@@ -1302,7 +1302,7 @@ impl RoomiaApp {
         self.window_active && self.globe_power_allows_spin && motion::moving()
     }
 
-    /// Starts the 8 fps ticker when a globe may be shown. A tick only repaints after a globe
+    /// Starts the 30 fps ticker when a globe may be shown. A tick only repaints after a globe
     /// was painted, and the next render can restart the ticker after it stops.
     fn ensure_globe_ticker(&mut self, cx: &mut Context<Self>) {
         let may_show = self.sidebar_open
