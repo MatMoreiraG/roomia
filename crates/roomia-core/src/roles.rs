@@ -104,7 +104,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # [protect]
 # paths = [".env*", "**/.env*"]
 # [roles]
-# senior = true  # on by default on Linux; on Windows it runs inside roomwrap once you turn it on
+# senior = true  # on by default on Linux; on Windows and macOS it runs inside roomwrap once you turn it on
 #
 # Called roles are fixed in code: intern reads and writes its own report, junior also edits
 # its own copy of the workspace, senior also gets a shell to build and test. No called role
@@ -113,7 +113,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 
 /// Whether called agents may get the senior role when room.toml does not say (#98): on where
 /// roomia's sandbox is tested end to end in CI (bubblewrap on Linux), off elsewhere. Windows
-/// stays off by default until roomwrap's end-to-end test runs in CI without being skipped.
+/// and macOS stay off by default until roomwrap's end-to-end test runs in CI without being skipped.
 pub const SENIOR_DEFAULT: bool = cfg!(target_os = "linux");
 pub const SENIOR_SWITCH: &str = "roles.senior";
 

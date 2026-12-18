@@ -1,10 +1,12 @@
-//! The role and test sandboxes on Windows: roomwrap, which takes bubblewrap's options.
+//! The role and test sandboxes on Windows and macOS: roomwrap, which takes bubblewrap's options.
 //!
-//! roomwrap runs the command in a fresh Windows app container that starts with access to none of
-//! the user's files, apart from Windows' own folders. Where bubblewrap mounts `/` read-only and
-//! hides secrets with empty mounts, the Windows sandbox binds the user's home read-only (or
-//! read-write where the Linux root is read-write) and hides the same secrets inside it. Programs
-//! outside the home and Windows' own folders (`C:\Windows`, `Program Files`) are not visible.
+//! roomwrap runs the command in a sandbox that starts with access to none of the user's files,
+//! apart from the system's own folders: a fresh app container on Windows, a Seatbelt profile on
+//! macOS. Where bubblewrap mounts `/` read-only and hides secrets with empty mounts, this binds the
+//! user's home read-only (or read-write where the Linux root is read-write) and hides the same
+//! secrets inside it. Programs outside the home and the system's own folders (`C:\Windows` and
+//! `Program Files` on Windows; `/usr`, `/opt`, `/Applications` and the like on macOS) are not
+//! visible.
 
 use std::{
     collections::BTreeSet,
@@ -27,38 +29,116 @@ const PROFILE: &str = "roomia";
 /// permissions of every file there once; later runs only check them.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Secrets that only exist under these names on Windows, hidden besides [`super::SECRET_PATHS`].
-const WINDOWS_SECRET_PATHS: &[&str] = &[
-    "_netrc",
-    "AppData/Roaming/GitHub CLI",
-    "AppData/Roaming/gnupg",
-    "AppData/Roaming/gcloud",
-    "AppData/Roaming/Cursor",
-    "AppData/Roaming/Microsoft/Credentials",
-    "AppData/Roaming/Microsoft/Protect",
-    "AppData/Roaming/Microsoft/Vault",
-    "AppData/Local/Microsoft/Credentials",
-    "AppData/Local/Microsoft/Vault",
-];
+/// What differs between Windows and macOS. Unit tests on Linux use the Windows side.
+#[cfg(not(target_os = "macos"))]
+mod os {
+    use std::{path::PathBuf, process::Command};
 
-/// roomwrap.exe next to roomia's own executable, else the first one on `PATH`.
+    pub const BINARY: &str = "roomwrap.exe";
+
+    /// Secrets that only exist under these names on Windows, hidden besides
+    /// [`super::super::SECRET_PATHS`].
+    pub const SECRET_PATHS: &[&str] = &[
+        "AppData/Roaming/GitHub CLI",
+        "_netrc",
+        "AppData/Roaming/gnupg",
+        "AppData/Roaming/gcloud",
+        "AppData/Roaming/Cursor",
+        "AppData/Roaming/Microsoft/Credentials",
+        "AppData/Roaming/Microsoft/Protect",
+        "AppData/Roaming/Microsoft/Vault",
+        "AppData/Local/Microsoft/Credentials",
+        "AppData/Local/Microsoft/Vault",
+    ];
+
+    /// Where programs look for the home; the last is the one Windows programs use.
+    pub const HOME_VARS: &[&str] = &["HOME", "USERPROFILE"];
+
+    /// A command that does nothing, for the probe.
+    pub fn noop() -> Command {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "exit 0"]);
+        cmd
+    }
+
+    /// Windows' own folders, which every app container can already read and roomwrap need not
+    /// (and often may not) grant.
+    pub fn system_dirs() -> Vec<PathBuf> {
+        [
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+        ]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|dir| roomia_platform::fs::canonicalize(PathBuf::from(dir)).ok())
+        .collect()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod os {
+    use std::{path::PathBuf, process::Command};
+
+    pub const BINARY: &str = "roomwrap";
+
+    /// Secrets that only exist under these names on macOS, hidden besides
+    /// [`super::super::SECRET_PATHS`].
+    pub const SECRET_PATHS: &[&str] = &[
+        "Library/Keychains",
+        "Library/Cookies",
+        "Library/Application Support/Cursor",
+        "Library/Application Support/Google/Chrome",
+        "Library/Application Support/Firefox",
+        "Library/Application Support/gcloud",
+    ];
+
+    pub const HOME_VARS: &[&str] = &["HOME"];
+
+    /// A command that does nothing, for the probe.
+    pub fn noop() -> Command {
+        Command::new("/usr/bin/true")
+    }
+
+    /// macOS' own folders, which roomwrap already lets every sandbox read.
+    pub fn system_dirs() -> Vec<PathBuf> {
+        [
+            "/System",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/Library",
+            "/Applications",
+            "/opt",
+        ]
+        .iter()
+        .filter_map(|dir| roomia_platform::fs::canonicalize(dir).ok())
+        .collect()
+    }
+}
+
+/// roomwrap next to roomia's own executable, else the first one on `PATH`.
 pub fn find_roomwrap() -> Option<PathBuf> {
     let beside = std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.join("roomwrap.exe")));
+        .and_then(|exe| Some(exe.parent()?.join(os::BINARY)));
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|path| {
         std::env::split_paths(&path)
             .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join("roomwrap.exe"))
+            .map(|dir| dir.join(os::BINARY))
             .collect::<Vec<_>>()
     });
     beside.into_iter().chain(on_path).find(|bin| bin.is_file())
 }
 
 fn roomwrap() -> Result<PathBuf> {
-    find_roomwrap().context(
-        "roomwrap.exe, the Windows sandbox, was not found next to roomia or on PATH (see INSTALL.md)",
-    )
+    find_roomwrap().with_context(|| {
+        format!(
+            "{}, roomia's sandbox, was not found next to roomia or on PATH (see INSTALL.md)",
+            os::BINARY
+        )
+    })
 }
 
 pub(super) fn prepare_sandbox(
@@ -115,10 +195,12 @@ fn ensure_programs_stay_read_only(roomwrap: &Path, mounts: &Mounts) -> Result<()
 /// Run the sandbox once with the same options before handing it the real command, so a setup
 /// failure (a missing grant, a path roomwrap refuses) shows here.
 fn probe(roomwrap: &Path, mounts: &Mounts) -> Result<()> {
-    let mut probe = Command::new("cmd.exe");
-    probe.args(["/d", "/c", "exit 0"]);
-    crate::adapter::spawn(wrap(roomwrap, mounts, probe), PROBE_TIMEOUT, |_| Ok(()))
-        .and_then(|output| output.ensure_success("roomwrap"))
+    crate::adapter::spawn(
+        wrap(roomwrap, mounts, os::noop()),
+        PROBE_TIMEOUT,
+        |_| Ok(()),
+    )
+    .and_then(|output| output.ensure_success("roomwrap"))
 }
 
 /// roomwrap's options for one sandbox, and the environment the command gets on top of its own.
@@ -153,24 +235,9 @@ impl Mounts {
     }
 }
 
-/// Windows' own folders, which every app container can already read and roomwrap need not
-/// (and often may not) grant.
-fn system_dirs() -> Vec<PathBuf> {
-    [
-        "SystemRoot",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramW6432",
-    ]
-    .iter()
-    .filter_map(std::env::var_os)
-    .filter_map(|dir| roomia_platform::fs::canonicalize(PathBuf::from(dir)).ok())
-    .collect()
-}
-
 /// Folders of programs the sandbox must be able to start that may lie outside every bind: the
 /// command's own program when given by path, and roomia itself, which git hooks call. Not those
-/// in Windows' own folders or under a hidden path.
+/// in the system's own folders or under a hidden path.
 fn program_dirs(mounts: &Mounts, program: &OsStr) -> Vec<PathBuf> {
     let hidden: Vec<&Path> = mounts
         .args
@@ -178,7 +245,7 @@ fn program_dirs(mounts: &Mounts, program: &OsStr) -> Vec<PathBuf> {
         .filter(|pair| pair[0] == "--tmpfs")
         .map(|pair| Path::new(&pair[1]))
         .collect();
-    let system = system_dirs();
+    let system = os::system_dirs();
     let mut dirs = Vec::new();
     let candidates = [Some(PathBuf::from(program)), std::env::current_exe().ok()];
     for program in candidates.into_iter().flatten() {
@@ -254,7 +321,7 @@ fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>) -> Result<(PathBuf, Op
             // An empty home of the run's own, like bubblewrap's tmpfs on HOME.
             let private = private_home()?;
             mounts.bind("--bind", &private);
-            for key in ["HOME", "USERPROFILE"] {
+            for key in os::HOME_VARS {
                 mounts.env.push((key.into(), private.clone().into()));
             }
             Ok((base, Some(private)))
@@ -310,7 +377,7 @@ fn hidden_paths(
     let mut paths = BTreeSet::new();
     for path in super::SECRET_PATHS
         .iter()
-        .chain(WINDOWS_SECRET_PATHS)
+        .chain(os::SECRET_PATHS)
         .map(|path| base.join(path))
         .chain(home.hide.iter().map(|path| match path.strip_prefix("~") {
             Ok(relative) => base.join(relative),
@@ -594,7 +661,7 @@ mod tests {
 
     fn home_with_secrets() -> Result<tempfile::TempDir> {
         let home = tempfile::tempdir()?;
-        for dir in [".ssh", ".codex", "AppData/Roaming/GitHub CLI", "code"] {
+        for dir in [".ssh", ".codex", os::SECRET_PATHS[0], "code"] {
             fs::create_dir_all(home.path().join(dir))?;
         }
         fs::write(home.path().join(".claude.json"), "{}")?;
@@ -618,12 +685,7 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--unshare-net"));
         assert_eq!(rule_at(args, &base.join("notes.txt")), Some("ro"));
         assert_eq!(rule_at(args, &checkout.join("src")), Some("rw"));
-        for secret in [
-            ".ssh",
-            ".codex",
-            ".claude.json",
-            "AppData/Roaming/GitHub CLI",
-        ] {
+        for secret in [".ssh", ".codex", ".claude.json", os::SECRET_PATHS[0]] {
             let path = roomia_platform::fs::canonicalize(base.join(secret))?;
             assert_eq!(rule_at(args, &path), Some("hidden"), "{secret}");
         }
@@ -657,11 +719,12 @@ mod tests {
             },
         )?;
         assert_eq!(rule_at(&private.args, &base.join(".ssh")), None);
+        let home_var = os::HOME_VARS.last().unwrap();
         let (_, dir) = private
             .env
             .iter()
-            .find(|(key, _)| key == "USERPROFILE")
-            .expect("a private USERPROFILE");
+            .find(|(key, _)| key == home_var)
+            .expect("a private home");
         let dir = Path::new(dir);
         assert_eq!(rule_at(&private.args, &dir.join("x")), Some("rw"));
         assert_eq!(fs::read_dir(dir)?.count(), 0);
@@ -707,8 +770,8 @@ mod tests {
         };
         let mut cmd = Command::new("agent");
         cmd.arg("--flag").env("KEY", "value").env_remove("GONE");
-        let wrapped = wrap(Path::new("roomwrap.exe"), &mounts, cmd);
-        assert_eq!(wrapped.get_program(), "roomwrap.exe");
+        let wrapped = wrap(Path::new(os::BINARY), &mounts, cmd);
+        assert_eq!(wrapped.get_program(), os::BINARY);
         let args: Vec<_> = wrapped.get_args().collect();
         // The program's folders come before the role's rules, so those win.
         let profile = args.iter().position(|a| *a == "--profile").unwrap();
@@ -847,6 +910,8 @@ mod tests {
             ".cargo/credentials.toml",
             ".npmrc",
             "AppData/Roaming/Mozilla/Firefox/Profiles/p/logins.json",
+            "Library/LaunchAgents/x.plist",
+            ".zshrc",
         ] {
             assert_ne!(
                 rule_at(&mounts.args, &base.join(path)),
@@ -898,7 +963,15 @@ mod tests {
             },
             &[],
         )?;
-        let (_, private) = mounts.env.iter().find(|(k, _)| k == "USERPROFILE").unwrap();
+        let (_, private) = mounts
+            .env
+            .iter()
+            .find(|(k, _)| {
+                os::HOME_VARS
+                    .last()
+                    .is_some_and(|v| k.as_os_str() == OsStr::new(v))
+            })
+            .unwrap();
         let private = Path::new(private);
         assert_eq!(
             rule_at(&mounts.args, &private.join("x")),
