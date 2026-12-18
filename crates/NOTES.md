@@ -513,7 +513,7 @@ job whose record ended (`finished`) that many days ago without being queued or r
 failed, timed out), through the same `release` checks. Low disk: `workspace::disk_warning` adds a
 warning to a call that uses a worktree when `roomia_platform::fs::available_space` of the
 worktrees folder is below `workspace::LOW_DISK_BYTES` (10 GiB); no value (Windows) means no
-warning.
+warning. Setting the environment variable `ROOMIA_MIN_FREE_DISK=0` turns the warning off; the CLI test fixtures set it because the test disk is smaller than 10 GiB.
 
 Check gate (#88, `roomia-core/src/check.rs`, `adapter.rs` `check_gate` and `fix_round`). With
 `[check] enabled = true`, a job in its own checkout does not go to the merge queue straight
