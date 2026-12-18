@@ -291,17 +291,37 @@ struct PreviewJob {
     log: Option<PathBuf>,
 }
 
-/// One preview per busy chair job, keyed by room and job id.
+/// One preview per busy chair job, keyed by room and job id, plus the session-wide privacy flag.
 #[derive(Default)]
 pub(super) struct PreviewStore {
     entries: HashMap<(PathBuf, String), Preview>,
     next_generation: u64,
+    /// Session-wide Hide content toggle, shared by the open chat and every preview.
+    hide_content: bool,
     /// The driver task is alive.
     running: bool,
     task: Option<Task<()>>,
 }
 
 impl PreviewStore {
+    /// Creates a `ChatState` seeded with the session-wide `hide_content` flag.
+    fn new_state(&self, room: &Path, job_id: &str, origin_tab: &str) -> ChatState {
+        let mut state = ChatState::new(room, job_id, origin_tab);
+        state.hide_content = self.hide_content;
+        state
+    }
+
+    /// Flips the session-wide `hide_content` flag and propagates it to every preview.
+    /// Returns the new value.
+    fn toggle_hide_content(&mut self) -> bool {
+        self.hide_content = !self.hide_content;
+        for preview in self.entries.values_mut() {
+            preview.state.hide_content = self.hide_content;
+            preview.shown = Snapshot::of(&preview.state);
+        }
+        self.hide_content
+    }
+
     /// Makes the entries match `wanted`: new jobs get a reader, the rest are dropped. Returns
     /// whether any preview remains.
     fn sync(&mut self, wanted: &[Wanted]) -> bool {
@@ -316,10 +336,11 @@ impl PreviewStore {
                 continue;
             }
             self.next_generation += 1;
+            let state = self.new_state(&w.room, &w.job_id, "");
             self.entries.insert(
                 key,
                 Preview {
-                    state: ChatState::new(&w.room, &w.job_id, ""),
+                    state,
                     tail: Arc::new(Mutex::new(ChatTail::preview(&w.agent, &w.job_id))),
                     log: None,
                     generation: self.next_generation,
@@ -424,7 +445,6 @@ impl RoomiaApp {
 
     /// The last `n` messages of a busy chair's job for the hover, oldest first. Honours
     /// `hide_content`.
-    #[allow(dead_code)] // read by the chair tile hover
     pub(super) fn chat_recent(&self, room: &Path, job_id: &str, n: usize) -> Vec<(Who, String)> {
         self.chat_source(room, job_id)
             .map(|state| state.recent_messages(n))
@@ -563,7 +583,7 @@ impl RoomiaApp {
         let generation = self.chat_generation;
         let task = self.spawn_chat_task(generation, room.clone(), job_id.clone(), cx);
         self.chat = Some(ChatController {
-            state: ChatState::new(&room, &job_id, origin.name()),
+            state: self.previews.new_state(&room, &job_id, origin.name()),
             generation,
             info: Info::default(),
             started: None,
@@ -778,7 +798,8 @@ impl RoomiaApp {
                 cx.notify();
             }
             ChatEvent::ToggleHideContent => {
-                chat.state.toggle_hide_content();
+                let hide = self.previews.toggle_hide_content();
+                chat.state.hide_content = hide;
                 cx.notify();
             }
             ChatEvent::Scrolled => {
@@ -1056,5 +1077,82 @@ mod tests {
         assert!(out.reset && out.gap_before);
         assert_eq!(out.items.len(), 1);
         assert_eq!(out.items[0].event_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn hide_content_is_shared_by_open_chat_and_previews_across_toggles() {
+        let room = Path::new("/room");
+        let mut store = PreviewStore::default();
+        assert!(!store.hide_content);
+
+        store.sync(&wanted(&["j1"]));
+        let gen1 = generation_of(&store, "j1");
+        let item = |job: &str, text: &str| ReadOutcome {
+            items: vec![ChatItem {
+                job_id: job.into(),
+                offset: 1,
+                event_id: Some(format!("{job}-{text}")),
+                kind: ChatKind::AgentMessage {
+                    text: text.into(),
+                    final_: false,
+                },
+            }],
+            ..ReadOutcome::default()
+        };
+        store.apply(room, "j1", gen1, None, item("j1", "secret"));
+        let preview = store.get(room, "j1").unwrap();
+        assert_eq!(preview.activity_line(40), "secret");
+        assert_eq!(
+            preview.recent_messages(3),
+            vec![(Who::Agent, "secret".to_owned())]
+        );
+
+        let mut chat = store.new_state(room, "j1", Tab::Leader.name());
+        chat.apply(item("j1", "secret"));
+        assert!(!chat.hide_content);
+
+        chat.hide_content = store.toggle_hide_content();
+        assert!(store.hide_content);
+        assert!(chat.hide_content);
+        assert_eq!(chat.activity_line(40), crate::state::chat::MASK);
+        assert_eq!(
+            chat.recent_messages(3),
+            vec![(Who::Agent, crate::state::chat::MASK.to_owned())]
+        );
+        let preview = store.get(room, "j1").unwrap();
+        assert_eq!(preview.activity_line(40), crate::state::chat::MASK);
+        assert_eq!(
+            preview.recent_messages(3),
+            vec![(Who::Agent, crate::state::chat::MASK.to_owned())]
+        );
+
+        // A newly synced preview and a newly opened chat (after Back) inherit the flag.
+        store.sync(&wanted(&["j1", "j2"]));
+        let gen2 = generation_of(&store, "j2");
+        store.apply(room, "j2", gen2, None, item("j2", "other"));
+        let preview2 = store.get(room, "j2").unwrap();
+        assert_eq!(preview2.activity_line(40), crate::state::chat::MASK);
+        assert_eq!(
+            preview2.recent_messages(3),
+            vec![(Who::Agent, crate::state::chat::MASK.to_owned())]
+        );
+        let mut reopened = store.new_state(room, "j2", Tab::Leader.name());
+        reopened.apply(item("j2", "other"));
+        assert!(reopened.hide_content);
+        assert_eq!(
+            reopened.recent_messages(3),
+            vec![(Who::Agent, crate::state::chat::MASK.to_owned())]
+        );
+
+        // Toggling off unmasks existing previews and future chats.
+        reopened.hide_content = store.toggle_hide_content();
+        assert!(!store.hide_content);
+        assert!(!reopened.hide_content);
+        assert_eq!(store.get(room, "j1").unwrap().activity_line(40), "secret");
+        assert_eq!(
+            store.get(room, "j2").unwrap().recent_messages(3),
+            vec![(Who::Agent, "other".to_owned())]
+        );
+        assert!(!store.new_state(room, "j1", Tab::Leader.name()).hide_content);
     }
 }

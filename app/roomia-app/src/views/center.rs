@@ -2442,6 +2442,8 @@ impl RoomiaApp {
     fn gate_row(&self, room: &Path, row: GateRow, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let s = &theme.sizes;
+        let label = row.text();
+        let messages = self.chat_recent(room, row.job_id(), chat_preview::HOVER_MESSAGES);
         let (room, job_id) = (room.to_owned(), row.job_id().to_owned());
         let origin = self.shown_tab();
         div()
@@ -2462,7 +2464,13 @@ impl RoomiaApp {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .child(row.text())
+            .tooltip(chat_preview::balloon(
+                label.clone(),
+                messages,
+                theme.clone(),
+                self.fonts.ui.clone(),
+            ))
+            .child(label)
     }
 
     fn foreign_chair(&self, chair: &BusyChair, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2478,6 +2486,13 @@ impl RoomiaApp {
             name.push_str(&format!(" ({hint})"));
         }
         let label = format!("{name} #{} · {}", chair.number, chair.agent);
+        let identity = format!(
+            "{} #{} · {}",
+            self.short(&chair.room),
+            chair.number,
+            chair.agent
+        );
+        let messages = self.chat_recent(&chair.room, &chair.job_id, chat_preview::HOVER_MESSAGES);
         let (room, job_id) = (chair.room.clone(), chair.job_id.clone());
         let origin = self.shown_tab();
         div()
@@ -2502,17 +2517,11 @@ impl RoomiaApp {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .tooltip(wrapped_tip(
-                format!(
-                    "{} #{} · {}",
-                    self.short(&chair.room),
-                    chair.number,
-                    chair.agent
-                )
-                .into(),
+            .tooltip(chat_preview::balloon(
+                identity,
+                messages,
                 theme.clone(),
                 self.fonts.ui.clone(),
-                s.chair_tooltip_width,
             ))
             .child(label)
     }
@@ -2847,11 +2856,9 @@ impl RoomiaApp {
                     }))
                 },
             )
-            // The last messages come from the chat reader; the controller exposes none for a
-            // chair whose chat is not open, so the balloon holds the identity line only.
             .tooltip(chat_preview::balloon(
                 hover_identity,
-                Vec::new(),
+                self.chat_recent(room, &job.id, chat_preview::HOVER_MESSAGES),
                 theme.clone(),
                 self.fonts.ui.clone(),
             ))
