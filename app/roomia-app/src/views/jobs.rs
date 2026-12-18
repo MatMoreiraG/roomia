@@ -12,7 +12,7 @@ use gpui::{
 use roomia_core::{jobs::Status, models::display_name};
 
 use super::{
-    RoomiaApp,
+    RoomiaApp, Tab,
     widgets::{Icon, button, hsla, note},
 };
 use crate::state::{
@@ -27,6 +27,43 @@ use crate::state::{
     settings::secs,
 };
 use crate::theme::Side;
+
+/// Most lines shown for a job's task or reply in the detail panel before linking to the chat.
+const PREVIEW_LINES: usize = 3;
+/// Most characters shown for a job's task or reply in the detail panel.
+const PREVIEW_CHARS: usize = 240;
+
+/// Returns up to `max_lines` lines and `max_chars` characters of `text`, plus whether it was cut.
+/// Trailing `…` is appended when cut (or when `already_cut` is true).
+fn preview_text(
+    text: &str,
+    max_lines: usize,
+    max_chars: usize,
+    already_cut: bool,
+) -> (String, bool) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (String::new(), already_cut);
+    }
+    let mut lines = trimmed.lines();
+    let kept: Vec<&str> = lines.by_ref().take(max_lines).collect();
+    let mut cut = already_cut || lines.next().is_some();
+    let mut joined = kept.join("\n");
+    if joined.chars().count() > max_chars {
+        cut = true;
+        if max_chars == 0 {
+            joined.clear();
+        } else {
+            joined = joined.chars().take(max_chars).collect();
+            let trimmed_end = joined.trim_end().len();
+            joined.truncate(trimmed_end);
+        }
+    }
+    if cut && !joined.ends_with('…') {
+        joined.push('…');
+    }
+    (joined, cut)
+}
 
 impl RoomiaApp {
     pub(super) fn jobs_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -376,18 +413,22 @@ impl RoomiaApp {
         let id = job.id.clone();
         let cancelling = self.jobs.running.as_deref() == Some(id.as_str());
 
-        let mut actions = div().flex().flex_wrap().gap(px(s.small)).child({
-            let id = id.clone();
-            button(&theme, "job-copy-id", "Copy id", false).on_click(cx.listener(
-                move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id.clone())),
-            ))
-        });
-        if let Some(log) = detail.log.clone() {
-            actions = actions.child(
-                button(&theme, "job-open-log", "Open log", false)
-                    .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&log))),
-            );
-        }
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(s.small))
+            .child({
+                let id = id.clone();
+                button(&theme, "job-open-chat", "Open chat", true)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_job_chat(&id, cx)))
+            })
+            .child({
+                let id = id.clone();
+                button(&theme, "job-copy-id", "Copy id", false).on_click(cx.listener(
+                    move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id.clone())),
+                ))
+            });
         if cancellable(status) {
             let id = id.clone();
             actions = actions.child(
@@ -403,6 +444,34 @@ impl RoomiaApp {
                 )
                 .text_color(hsla(c.bad))
                 .on_click(cx.listener(move |this, _, _, cx| this.cancel_job(&id, cx))),
+            );
+        }
+        if let Some(log) = detail.log.clone() {
+            actions = actions.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.tiny))
+                    .child(
+                        div()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child("Diagnostics:"),
+                    )
+                    .child(
+                        div()
+                            .id("job-open-log")
+                            .flex_none()
+                            .px(px(s.pad_small))
+                            .py(px(s.tiny))
+                            .rounded(px(theme.radii.button))
+                            .cursor_pointer()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.muted))
+                            .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                            .child("Open log")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&log))),
+                    ),
             );
         }
 
@@ -428,6 +497,24 @@ impl RoomiaApp {
             None
         } else {
             job.error.clone()
+        };
+
+        let (task_preview, _) = preview_text(&job.full_task, PREVIEW_LINES, PREVIEW_CHARS, false);
+        let reply_preview = detail
+            .reply
+            .as_deref()
+            .map(|reply| preview_text(reply, PREVIEW_LINES, PREVIEW_CHARS, detail.reply_cut));
+        let chat_link = |link_id: &'static str, job_id: String, cx: &mut Context<Self>| {
+            div().flex().child(
+                div()
+                    .id(link_id)
+                    .cursor_pointer()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.accent_2))
+                    .hover(|style| style.underline())
+                    .child("see the chat")
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_job_chat(&job_id, cx))),
+            )
         };
 
         body.child(field("Agent", agent))
@@ -495,16 +582,12 @@ impl RoomiaApp {
                 }))
             })
             .child(section("Task"))
-            .child(text(job.full_task.clone()))
-            .when_some(detail.reply.clone(), |el, reply| {
+            .child(text(task_preview))
+            .child(chat_link("job-task-chat", id.clone(), cx))
+            .when_some(reply_preview, |el, (reply, _)| {
                 el.child(section("Reply"))
                     .child(text(reply))
-                    .when(detail.reply_cut, |el| {
-                        el.child(note(
-                            &theme,
-                            format!("The reply is longer; the rest is in {}.md.", job.id),
-                        ))
-                    })
+                    .child(chat_link("job-reply-chat", id.clone(), cx))
             })
             .when(detail.reply.is_none() && !status.pending(), |el| {
                 el.child(section("Reply"))
@@ -622,6 +705,13 @@ impl RoomiaApp {
         .detach();
     }
 
+    fn open_job_chat(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        self.open_chat(room, id.to_owned(), Tab::Jobs, cx);
+    }
+
     fn cancel_job(&mut self, id: &str, cx: &mut Context<Self>) {
         self.run_job_command(JobCommand::Cancel, id, cx);
     }
@@ -665,5 +755,46 @@ impl RoomiaApp {
         })
         .detach();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_keeps_short_text_unchanged() {
+        assert_eq!(
+            preview_text("  line one\nline two  ", 3, 240, false),
+            ("line one\nline two".to_owned(), false)
+        );
+        assert_eq!(
+            preview_text("  \n  ", 3, 240, false),
+            (String::new(), false)
+        );
+    }
+
+    #[test]
+    fn preview_cuts_extra_lines_and_appends_ellipsis() {
+        assert_eq!(
+            preview_text("one\ntwo\nthree\nfour", 3, 240, false),
+            ("one\ntwo\nthree…".to_owned(), true)
+        );
+        assert_eq!(
+            preview_text("one\ntwo\nthree…\nfour", 3, 240, false),
+            ("one\ntwo\nthree…".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn preview_cuts_long_lines_on_char_boundaries() {
+        assert_eq!(
+            preview_text("café résumé naïve", 3, 5, false),
+            ("café…".to_owned(), true)
+        );
+        assert_eq!(
+            preview_text("short", 3, 240, true),
+            ("short…".to_owned(), true)
+        );
     }
 }
