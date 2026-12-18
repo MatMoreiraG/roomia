@@ -3241,12 +3241,22 @@ reply_lines = 6
         }
     }
 
+    /// No agent is senior by default, so these tests raise the ceiling in routing.toml.
+    fn senior_settings(dir: &std::path::Path) -> Result<Settings> {
+        Settings::parse_at(
+            "[codex]\nrole = 'senior'\n[claude]\nrole = 'senior'\n[cursor]\nrole = 'senior'\n[devin]\nrole = 'senior'\n",
+            dir,
+        )
+    }
+
     #[test]
     fn a_senior_call_without_expected_shell_runs_as_junior_and_says_so() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let settings = Settings::load(dir.path())?;
-        let roles = roles::Policy::load(&room)?;
+        let settings = senior_settings(dir.path())?;
+        let mut roles = roles::Policy::load(&room)?;
+        // An untrusted folder ignores a ceiling above the built-in one.
+        roles.trusted = true;
         if !roles.senior {
             return Ok(());
         }
@@ -3286,8 +3296,10 @@ reply_lines = 6
     fn a_senior_call_with_a_list_or_shell_free_stays_senior() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let settings = Settings::load(dir.path())?;
-        let roles = roles::Policy::load(&room)?;
+        let settings = senior_settings(dir.path())?;
+        let mut roles = roles::Policy::load(&room)?;
+        // An untrusted folder ignores a ceiling above the built-in one.
+        roles.trusted = true;
         if !roles.senior {
             return Ok(());
         }
@@ -3322,8 +3334,10 @@ reply_lines = 6
     fn a_senior_only_agent_is_not_downgraded_and_the_missing_list_is_noted() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let settings = Settings::load(dir.path())?;
-        let roles = roles::Policy::load(&room)?;
+        let settings = senior_settings(dir.path())?;
+        let mut roles = roles::Policy::load(&room)?;
+        // An untrusted folder ignores a ceiling above the built-in one.
+        roles.trusted = true;
         if !roles.senior {
             return Ok(());
         }

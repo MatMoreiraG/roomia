@@ -66,7 +66,7 @@ tiers = ["light"]
 [cursor]
 # Cursor CLI (`agent`). Routing uses it only while `agent status` says it is logged in.
 # Quota comes from `agent usage` (read by `roomia quota`); until it is read, it is unknown.
-# role = "senior"  # needs senior: the CLI cannot turn its shell off
+# role = "senior"  # needs senior: the CLI cannot turn its shell off; at the junior default every call asks for approval
 # args = []
 # workspace = "exclusive"
 tiers = ["light"]
@@ -77,7 +77,7 @@ tiers = ["light"]
 [devin]
 # Devin CLI (`devin`), headless calls only. Routing uses it only while `devin auth status` says it is logged in.
 # Quota comes from devin's `/usage` screen (read by `roomia quota`); until it is read, it is unknown.
-# role = "senior"  # needs senior: the CLI cannot turn its shell off
+# role = "senior"  # needs senior: the CLI cannot turn its shell off; at the junior default every call asks for approval
 # args = []
 # workspace = "exclusive"
 tiers = ["light"]
@@ -99,7 +99,7 @@ tiers = ["light"]
 
 [codex]
 # limits = { five_hour = 100, weekly = 100 }
-# role = "senior"  # highest role a call gets without asking
+# role = "junior"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -119,7 +119,7 @@ tiers = ["light", "medium", "heavy"]
 
 [claude]
 # limits = { five_hour = 100, weekly = 100 }
-# role = "senior"  # highest role a call gets without asking
+# role = "junior"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -558,9 +558,7 @@ impl Settings {
             {
                 ignored.push(format!("{agent}.sandbox"));
             }
-            if roles::default_role(&entry.adapter) != roles::Role::Operator
-                && entry.workspace == Some(Access::Shared)
-            {
+            if !roles::senior_capable(&entry.adapter) && entry.workspace == Some(Access::Shared) {
                 ignored.push(format!("{agent}.workspace"));
             }
         }
@@ -1318,7 +1316,11 @@ mod tests {
     #[test]
     fn legacy_role_names_in_settings_load_as_canonical_roles() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(state.path().to_path_buf());
         let room = Room::init(dir.path())?;
+        // A folder that is not trusted ignores a ceiling above the built-in one (junior).
+        crate::trust::set(&room.workspace(), true)?;
         fs::write(
             room.path().join("routing.toml"),
             "[intern-call]\nadapter = 'codex'\nrole = 'viewer'\n[junior-call]\nadapter = 'codex'\nrole = 'auto'\nmax_role = 'contributor'\n[senior-call]\nadapter = 'codex'\nroles = ['viewer', 'operator']\n",
@@ -1399,7 +1401,7 @@ mod tests {
         )?;
         let policy = RoomPolicy::load(dir.path())?;
         let settings = Settings::parse(
-            "[opencode]\nworkspace = 'exclusive'\n[codex]\ntiers = ['light']\n[cursor]",
+            "[opencode]\nworkspace = 'exclusive'\n[codex]\ntiers = ['light']\nrole = 'senior'\n[cursor]\nrole = 'senior'\n[claude]\nrole = 'senior'",
         )?;
         assert_eq!(
             settings.workspace_access("codex", &policy),
@@ -1943,7 +1945,10 @@ effort = "max"
         )?;
         assert_eq!(settings.routes("codex"), ["review"]);
         let dir = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(state.path().to_path_buf());
         let room = Room::init(dir.path())?;
+        crate::trust::set(&room.workspace(), true)?;
         let policy = roles::Policy::load(&room)?;
         // The old locked list still loads: its highest role is the ceiling.
         assert_eq!(settings.agent_roles("codex", &policy)?.max_role, "senior");

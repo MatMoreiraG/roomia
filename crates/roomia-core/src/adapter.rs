@@ -4430,11 +4430,18 @@ mod tests {
         ignore = "the role sandbox is Linux-only (bubblewrap) for now"
     )]
     fn cursor_usage_limit_is_a_limit_hit_not_a_plain_failure() -> Result<()> {
+        // Cursor needs senior, which is above its built-in junior: the call names it and the
+        // user approved it.
+        let senior = |temp: &tempfile::TempDir| Config {
+            role: Some("senior".into()),
+            role_approved: true,
+            ..checkout_config(temp)
+        };
         let (temp, room, project) = git_room()?;
         call(
             "cursor",
             &room,
-            &checkout_config(&temp),
+            &senior(&temp),
             "Do the task",
             |run_room, _, _, _, _| {
                 fs::write(run_room.workspace().join("w.rs"), "work\n")?;
@@ -4449,7 +4456,7 @@ mod tests {
         call(
             "cursor",
             &room,
-            &checkout_config(&temp),
+            &senior(&temp),
             "Do the task",
             |_, _, _, _, _| Err(crate::adapters::cursor::QuotaRefused.into()),
         )

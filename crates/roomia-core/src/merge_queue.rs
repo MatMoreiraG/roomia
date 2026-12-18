@@ -3079,6 +3079,11 @@ mod tests {
             "[room]\nchairs = 1\n[merge]\nsandbox_tests = false\nretry_failed_test = false\n\
              {merge_config}\n[tests]\ncommand = '{test_command}'\n"
         ))?;
+        // Cursor needs senior and no agent is senior by default: routing.toml raises it.
+        fs::write(
+            fx.room.path().join("routing.toml"),
+            "[cursor]\nrole = 'senior'\n",
+        )?;
         let calls = std::cell::Cell::new(0);
         let jobs = Jobs::new(&fx.room);
         let (id, outcome, parent) = jobs.run_sync(

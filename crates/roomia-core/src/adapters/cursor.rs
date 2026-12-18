@@ -377,14 +377,10 @@ mod tests {
     fn role(room: &Room, name: Option<&str>) -> Result<Resolved> {
         let mut policy = Policy::load(room)?;
         policy.senior = true;
-        policy.resolve(
-            room,
-            "cursor",
-            "cursor",
-            &Assignment::default(),
-            name,
-            false,
-        )
+        // No agent is senior by default: routing.toml raises the ceiling.
+        policy.trusted = true;
+        let senior = Assignment::take(&mut toml::from_str("role = 'senior'")?)?;
+        policy.resolve(room, "cursor", "cursor", &senior, name, false)
     }
 
     fn args(cmd: &Command) -> Vec<String> {
