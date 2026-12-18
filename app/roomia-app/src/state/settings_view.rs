@@ -59,7 +59,6 @@ use crate::{theme::Theme, watch::FileWatch};
 pub enum Page {
     General,
     Room,
-    Rooms,
     Models,
     Appearance,
     Performance,
@@ -69,10 +68,9 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 8] = [
+    pub const ALL: [Page; 7] = [
         Page::General,
         Page::Room,
-        Page::Rooms,
         Page::Models,
         Page::Appearance,
         Page::Performance,
@@ -84,12 +82,241 @@ impl Page {
         match self {
             Page::General => "General",
             Page::Room => "Room",
-            Page::Rooms => "Rooms",
             Page::Models => settings_models::text::page_title(),
             Page::Appearance => "Appearance",
             Page::Performance => "Performance",
             Page::Misc => "Misc",
             Page::About => "About",
+        }
+    }
+}
+
+/// User-facing strings for the Settings tabs and sub-tabs, routed through `roomia_i18n::t`.
+pub mod text {
+    use roomia_i18n::t;
+
+    pub fn general() -> &'static str {
+        t("settings.tab.general", "General")
+    }
+    pub fn room() -> &'static str {
+        t("settings.tab.room", "Room")
+    }
+    pub fn agents() -> &'static str {
+        t("settings.tab.agents", "Agents")
+    }
+    pub fn appearance() -> &'static str {
+        t("settings.tab.appearance", "Appearance")
+    }
+    pub fn performance() -> &'static str {
+        t("settings.tab.performance", "Performance")
+    }
+    pub fn misc() -> &'static str {
+        t("settings.tab.misc", "Misc")
+    }
+    pub fn about() -> &'static str {
+        t("settings.tab.about", "About")
+    }
+    pub fn app_and_rooms() -> &'static str {
+        t("settings.sub.app_and_rooms", "App and rooms")
+    }
+    pub fn this_room() -> &'static str {
+        t("settings.sub.this_room", "This room")
+    }
+    pub fn agent_routing() -> &'static str {
+        t("settings.sub.agent_routing", "Agent routing")
+    }
+    pub fn profile_file() -> &'static str {
+        t("settings.sub.profile_file", "Profile file")
+    }
+    pub fn accounts() -> &'static str {
+        t("settings.sub.accounts", "Accounts")
+    }
+    pub fn theme_selection() -> &'static str {
+        t("settings.sub.theme_selection", "Theme selection")
+    }
+    pub fn selected_theme() -> &'static str {
+        t("settings.sub.selected_theme", "Selected theme")
+    }
+    pub fn graphics_card() -> &'static str {
+        t("settings.sub.graphics_card", "Graphics card")
+    }
+    pub fn hardware() -> &'static str {
+        t("settings.sub.hardware", "Hardware")
+    }
+    pub fn budgets() -> &'static str {
+        t("settings.sub.budgets", "Budgets")
+    }
+    pub fn trusted_folders() -> &'static str {
+        t("settings.sub.trusted_folders", "Trusted folders")
+    }
+    pub fn diagnostics() -> &'static str {
+        t("settings.sub.diagnostics", "Diagnostics")
+    }
+}
+
+/// The top tabs of the Settings window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    General,
+    Room,
+    Agents,
+    Appearance,
+    Performance,
+    Misc,
+    About,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 7] = [
+        Tab::General,
+        Tab::Room,
+        Tab::Agents,
+        Tab::Appearance,
+        Tab::Performance,
+        Tab::Misc,
+        Tab::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::General => text::general(),
+            Tab::Room => text::room(),
+            Tab::Agents => text::agents(),
+            Tab::Appearance => text::appearance(),
+            Tab::Performance => text::performance(),
+            Tab::Misc => text::misc(),
+            Tab::About => text::about(),
+        }
+    }
+
+    /// The tab's sub-tabs in order; the first is the default.
+    pub fn subs(self) -> &'static [SubTab] {
+        match self {
+            Tab::General => &[SubTab::AppAndRooms],
+            Tab::Room => &[SubTab::ThisRoom, SubTab::AgentRouting, SubTab::ProfileFile],
+            Tab::Agents => &[SubTab::Models, SubTab::Accounts],
+            Tab::Appearance => &[SubTab::ThemeSelection, SubTab::SelectedTheme],
+            Tab::Performance => &[SubTab::GraphicsCard, SubTab::Hardware],
+            Tab::Misc => &[SubTab::Budgets, SubTab::TrustedFolders, SubTab::Diagnostics],
+            Tab::About => &[SubTab::About],
+        }
+    }
+
+    pub fn default_sub(self) -> SubTab {
+        self.subs()[0]
+    }
+
+    /// The sub-tab strip shows only when there is more than one to pick.
+    pub fn has_strip(self) -> bool {
+        self.subs().len() > 1
+    }
+}
+
+/// One sub-tab: a slice of an old [`Page`] (and of its [`MiscTab`] for the Misc page's files).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubTab {
+    /// The General rows plus the hidden-rooms list. The notification and terminal rows are not a
+    /// separate group in `settings::FIELDS`, so they stay here.
+    AppAndRooms,
+    /// The room's rows (room.toml).
+    ThisRoom,
+    /// routing.toml (the old Misc page's Routing file).
+    AgentRouting,
+    /// The room's profile bar: the profile, Reset all and Save as profile.
+    ProfileFile,
+    Models,
+    /// The registered accounts (the old Misc page's Accounts file).
+    Accounts,
+    /// The theme file row.
+    ThemeSelection,
+    /// The theme file's other rows.
+    SelectedTheme,
+    /// The Graphics card row.
+    GraphicsCard,
+    /// The hardware.toml rows.
+    Hardware,
+    /// Usage: budgets.toml.
+    Budgets,
+    TrustedFolders,
+    Diagnostics,
+    About,
+}
+
+impl SubTab {
+    pub const ALL: [SubTab; 14] = [
+        SubTab::AppAndRooms,
+        SubTab::ThisRoom,
+        SubTab::AgentRouting,
+        SubTab::ProfileFile,
+        SubTab::Models,
+        SubTab::Accounts,
+        SubTab::ThemeSelection,
+        SubTab::SelectedTheme,
+        SubTab::GraphicsCard,
+        SubTab::Hardware,
+        SubTab::Budgets,
+        SubTab::TrustedFolders,
+        SubTab::Diagnostics,
+        SubTab::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubTab::AppAndRooms => text::app_and_rooms(),
+            SubTab::ThisRoom => text::this_room(),
+            SubTab::AgentRouting => text::agent_routing(),
+            SubTab::ProfileFile => text::profile_file(),
+            SubTab::Models => settings_models::text::page_title(),
+            SubTab::Accounts => text::accounts(),
+            SubTab::ThemeSelection => text::theme_selection(),
+            SubTab::SelectedTheme => text::selected_theme(),
+            SubTab::GraphicsCard => text::graphics_card(),
+            SubTab::Hardware => text::hardware(),
+            SubTab::Budgets => text::budgets(),
+            SubTab::TrustedFolders => text::trusted_folders(),
+            SubTab::Diagnostics => text::diagnostics(),
+            SubTab::About => text::about(),
+        }
+    }
+
+    pub fn tab(self) -> Tab {
+        match self {
+            SubTab::AppAndRooms => Tab::General,
+            SubTab::ThisRoom | SubTab::AgentRouting | SubTab::ProfileFile => Tab::Room,
+            SubTab::Models | SubTab::Accounts => Tab::Agents,
+            SubTab::ThemeSelection | SubTab::SelectedTheme => Tab::Appearance,
+            SubTab::GraphicsCard | SubTab::Hardware => Tab::Performance,
+            SubTab::Budgets | SubTab::TrustedFolders | SubTab::Diagnostics => Tab::Misc,
+            SubTab::About => Tab::About,
+        }
+    }
+
+    /// The old page whose file, reload, save and watcher this sub-tab uses.
+    pub fn page(self) -> Page {
+        match self {
+            SubTab::AppAndRooms => Page::General,
+            SubTab::ThisRoom | SubTab::ProfileFile => Page::Room,
+            SubTab::Models => Page::Models,
+            SubTab::ThemeSelection | SubTab::SelectedTheme => Page::Appearance,
+            SubTab::GraphicsCard | SubTab::Hardware => Page::Performance,
+            SubTab::AgentRouting
+            | SubTab::Accounts
+            | SubTab::Budgets
+            | SubTab::TrustedFolders
+            | SubTab::Diagnostics => Page::Misc,
+            SubTab::About => Page::About,
+        }
+    }
+
+    /// Which of the Misc page's files this sub-tab shows, when its page is Misc.
+    pub fn misc_tab(self) -> Option<MiscTab> {
+        match self {
+            SubTab::AgentRouting => Some(MiscTab::Routing),
+            SubTab::Accounts => Some(MiscTab::Accounts),
+            SubTab::Budgets => Some(MiscTab::Budgets),
+            SubTab::TrustedFolders => Some(MiscTab::Trust),
+            SubTab::Diagnostics => Some(MiscTab::Debug),
+            _ => None,
         }
     }
 }
@@ -495,6 +722,11 @@ pub enum Status {
 #[derive(Debug)]
 pub struct SettingsView {
     pub page: Page,
+    /// The open tab and sub-tab; `page` is always `sub.page()`.
+    pub tab: Tab,
+    pub sub: SubTab,
+    /// The sub-tab last open in each tab (in `Tab::ALL` order), kept while the window is open.
+    remembered: [SubTab; 7],
     /// The row whose text input is open, and its text.
     pub editing: Option<(String, LineInput)>,
     pub status: Option<Status>,
@@ -514,6 +746,9 @@ impl SettingsView {
     pub fn new() -> Self {
         Self {
             page: Page::General,
+            tab: Tab::General,
+            sub: SubTab::AppAndRooms,
+            remembered: Tab::ALL.map(Tab::default_sub),
             editing: None,
             status: None,
             busy: false,
@@ -530,6 +765,34 @@ impl SettingsView {
             self.status = None;
             self.switch_to = None;
         }
+    }
+
+    /// Opens a tab on the sub-tab last open in it.
+    pub fn show_tab(&mut self, tab: Tab) {
+        self.show_sub(self.remembered_sub(tab));
+    }
+
+    /// The sub-tab last open in `tab`, or its default.
+    pub fn remembered_sub(&self, tab: Tab) -> SubTab {
+        let index = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
+        self.remembered[index]
+    }
+
+    /// Opens a sub-tab and remembers it for its tab. Another file's edit and status do not carry
+    /// over.
+    pub fn show_sub(&mut self, sub: SubTab) {
+        let tab = sub.tab();
+        if let Some(index) = Tab::ALL.iter().position(|t| *t == tab) {
+            self.remembered[index] = sub;
+        }
+        if self.sub != sub {
+            self.sub = sub;
+            self.tab = tab;
+            self.editing = None;
+            self.status = None;
+            self.switch_to = None;
+        }
+        self.show(sub.page());
     }
 
     /// Picking an invalid profile reports its reason and leaves the switch dialog closed.
@@ -568,7 +831,7 @@ pub fn find_row(page: Page, key: &str) -> Option<Row> {
             .chain(std::iter::once(gpu_row()))
             .find(|row| row.key == key),
         Page::Room => fields::room_field(key).map(room_row),
-        Page::Rooms | Page::Models | Page::Misc | Page::About => None,
+        Page::Models | Page::Misc | Page::About => None,
     }
 }
 
@@ -2138,6 +2401,72 @@ mod tests {
 
     use super::*;
     use crate::state::model_rows::RowEdit;
+
+    #[test]
+    fn every_sub_tab_belongs_to_one_tab_and_maps_to_one_page() {
+        let listed: Vec<SubTab> = Tab::ALL
+            .iter()
+            .flat_map(|tab| tab.subs().to_vec())
+            .collect();
+        assert_eq!(listed.len(), SubTab::ALL.len());
+        for sub in SubTab::ALL {
+            assert_eq!(listed.iter().filter(|s| **s == sub).count(), 1, "{sub:?}");
+            assert!(sub.tab().subs().contains(&sub), "{sub:?}");
+            assert!(!sub.label().is_empty());
+            // A Misc-page sub-tab names its file; no other sub-tab does.
+            assert_eq!(
+                sub.misc_tab().is_some(),
+                sub.page() == Page::Misc,
+                "{sub:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_old_page_or_misc_file_is_lost() {
+        for page in Page::ALL {
+            assert!(
+                SubTab::ALL.iter().any(|sub| sub.page() == page),
+                "{page:?} has no sub-tab"
+            );
+        }
+        for tab in MiscTab::ALL {
+            assert!(
+                SubTab::ALL.iter().any(|sub| sub.misc_tab() == Some(tab)),
+                "{tab:?} has no sub-tab"
+            );
+        }
+    }
+
+    #[test]
+    fn default_sub_tab_is_the_first_and_strips_show_for_several() {
+        assert_eq!(Tab::General.default_sub(), SubTab::AppAndRooms);
+        assert_eq!(Tab::Room.default_sub(), SubTab::ThisRoom);
+        assert_eq!(Tab::Agents.default_sub(), SubTab::Models);
+        assert_eq!(Tab::Appearance.default_sub(), SubTab::ThemeSelection);
+        assert_eq!(Tab::Performance.default_sub(), SubTab::GraphicsCard);
+        assert_eq!(Tab::Misc.default_sub(), SubTab::Budgets);
+        assert_eq!(Tab::Misc.default_sub().misc_tab(), Some(MiscTab::default()));
+        assert_eq!(Tab::About.default_sub(), SubTab::About);
+        assert!(!Tab::About.has_strip() && !Tab::General.has_strip());
+        assert!(Tab::Room.has_strip() && Tab::Misc.has_strip());
+        assert_eq!(SettingsView::new().sub, Tab::General.default_sub());
+    }
+
+    #[test]
+    fn each_tab_remembers_its_sub_tab() {
+        let mut view = SettingsView::new();
+        view.show_sub(SubTab::ProfileFile);
+        assert_eq!((view.tab, view.page), (Tab::Room, Page::Room));
+        view.show_tab(Tab::Appearance);
+        assert_eq!(view.sub, SubTab::ThemeSelection);
+        view.show_sub(SubTab::SelectedTheme);
+        view.show_tab(Tab::Room);
+        assert_eq!(view.sub, SubTab::ProfileFile);
+        view.show_tab(Tab::Appearance);
+        assert_eq!(view.sub, SubTab::SelectedTheme);
+        assert_eq!(view.page, Page::Appearance);
+    }
 
     #[test]
     fn misc_field_lists_cover_budget_windows_and_applicable_routing_options() {

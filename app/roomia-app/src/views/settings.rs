@@ -45,8 +45,8 @@ use crate::{
         settings_view::{
             self, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
             PROFILE_MENU, Page, PendingEdit, RoomAction, RoomPage, SAVE_AS, SeniorPrompt,
-            SettingsView, Status, Value, marker, performance_value, room_folder, room_row,
-            room_value, run_senior, senior_gate, senior_stamp,
+            SettingsView, Status, SubTab, Tab, Value, marker, performance_value, room_folder,
+            room_row, room_value, run_senior, senior_gate, senior_stamp,
         },
         updates::{self, Curl, Outcome as UpdateOutcome},
     },
@@ -259,7 +259,7 @@ impl SettingsWindow {
         ];
         let main_rooms = start.main.upgrade().map(|main| {
             cx.observe(&main, |settings, _, cx| {
-                if settings.view.page == Page::Rooms {
+                if settings.view.sub == SubTab::AppAndRooms {
                     cx.notify();
                 }
             })
@@ -1038,7 +1038,29 @@ impl SettingsWindow {
         crate::state::room::short_path(path, self.home.as_deref())
     }
 
-    /// The window's content: the page tabs and a close button over the open page.
+    /// Opens a sub-tab, reading what its file needs the way the old page tabs did.
+    fn open_sub(&mut self, sub: SubTab, cx: &mut Context<Self>) {
+        let old_page = self.view.page;
+        let old_misc = self.misc_tab;
+        self.view.show_sub(sub);
+        self.dropdown.close();
+        let page = sub.page();
+        if let Some(misc) = sub.misc_tab() {
+            self.misc_tab = misc;
+        }
+        if page == Page::Room {
+            self.read_room_page(false, cx);
+        } else if page == Page::Models && (old_page != page || self.models_ui.catalogs.is_none()) {
+            self.read_models_page(false, cx);
+        } else if page == Page::Appearance {
+            self.refresh_theme_files(cx);
+        } else if page == Page::Misc && (old_page != page || old_misc != self.misc_tab) {
+            self.read_misc(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// The window's content: the tabs and a close button over the open sub-tab.
     fn page_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -1053,13 +1075,10 @@ impl SettingsWindow {
             .bg(hsla(theme.backdrop(c.bar)))
             .border_b_1()
             .border_color(hsla(c.line))
-            .children(Page::ALL.into_iter().map(|page| {
-                let active = page == self.view.page;
+            .children(Tab::ALL.into_iter().map(|tab| {
+                let active = tab == self.view.tab;
                 div()
-                    .id(SharedString::from(format!(
-                        "settings-page-{}",
-                        page.label()
-                    )))
+                    .id(SharedString::from(format!("settings-page-{}", tab.label())))
                     .h(px(s.row_height))
                     .px(px(s.pad_small + s.tiny))
                     .rounded(px(theme.radii.row))
@@ -1072,23 +1091,10 @@ impl SettingsWindow {
                     .when(!active, |el| {
                         el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
                     })
-                    .child(page.label())
+                    .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let old = this.view.page;
-                        this.view.show(page);
-                        this.dropdown.close();
-                        if page == Page::Room {
-                            this.read_room_page(false, cx);
-                        } else if page == Page::Models
-                            && (old != page || this.models_ui.catalogs.is_none())
-                        {
-                            this.read_models_page(false, cx);
-                        } else if page == Page::Appearance {
-                            this.refresh_theme_files(cx);
-                        } else if page == Page::Misc && old != page {
-                            this.read_misc(false, cx);
-                        }
-                        cx.notify();
+                        let sub = this.view.remembered_sub(tab);
+                        this.open_sub(sub, cx);
                     }))
             }))
             .child(div().flex_1())
@@ -1106,22 +1112,49 @@ impl SettingsWindow {
                 self.icon_button("close-settings", Icon::Close, cx)
                     .on_click(cx.listener(|_, _, window, _| window.remove_window())),
             );
-        let body = match self.view.page {
-            Page::General => self.file_page(Page::General, cx),
-            Page::Models => self.models_page(cx),
-            Page::Appearance => self.file_page(Page::Appearance, cx),
-            Page::Performance => self.performance_page(cx),
-            Page::Room => self.room_page_view(cx),
-            Page::Rooms => div()
-                .id("settings-hidden-rooms")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(px(s.pad))
-                .child(self.hidden_rooms_section(cx))
-                .into_any_element(),
-            Page::Misc => self.misc_page(cx),
-            Page::About => self.about_page(cx),
+        let strip = self.view.tab.has_strip().then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(s.tiny))
+                .px(px(s.pad_small))
+                .h(px(s.bar_height))
+                .bg(hsla(theme.backdrop(c.bar)))
+                .border_b_1()
+                .border_color(hsla(c.line_soft))
+                .children(self.view.tab.subs().iter().copied().map(|sub| {
+                    let active = sub == self.view.sub;
+                    div()
+                        .id(SharedString::from(format!("settings-sub-{:?}", sub)))
+                        .h(px(s.row_height))
+                        .px(px(s.pad_small + s.tiny))
+                        .rounded(px(theme.radii.row))
+                        .flex()
+                        .items_center()
+                        .text_size(px(s.text_label))
+                        .cursor_pointer()
+                        .text_color(hsla(if active { c.text } else { c.faint }))
+                        .when(active, |el| el.bg(hsla(c.raised)))
+                        .when(!active, |el| {
+                            el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                        })
+                        .child(sub.label())
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_sub(sub, cx)))
+                }))
+        });
+        let body = match self.view.sub {
+            SubTab::AppAndRooms => self.file_page(self.view.sub, cx),
+            SubTab::Models => self.models_page(cx),
+            SubTab::ThemeSelection | SubTab::SelectedTheme => self.file_page(self.view.sub, cx),
+            SubTab::GraphicsCard | SubTab::Hardware => self.performance_page(self.view.sub, cx),
+            SubTab::ThisRoom | SubTab::ProfileFile => self.room_page_view(self.view.sub, cx),
+            SubTab::AgentRouting
+            | SubTab::Accounts
+            | SubTab::Budgets
+            | SubTab::TrustedFolders
+            | SubTab::Diagnostics => self.misc_page(cx),
+            SubTab::About => self.about_page(cx),
         };
         div()
             .flex_1()
@@ -1129,6 +1162,7 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .child(bar)
+            .children(strip)
             .child(body)
             .into_any_element()
     }
@@ -1234,41 +1268,6 @@ impl SettingsWindow {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
-        let strip = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(s.tiny))
-            .px(px(s.pad_small))
-            .h(px(s.bar_height))
-            .bg(hsla(theme.backdrop(c.bar)))
-            .border_b_1()
-            .border_color(hsla(c.line_soft))
-            .children(MiscTab::ALL.into_iter().map(|tab| {
-                let active = self.misc_tab == tab;
-                div()
-                    .id(SharedString::from(format!("misc-tab-{}", tab.label())))
-                    .h(px(s.row_height))
-                    .px(px(s.pad_small + s.tiny))
-                    .rounded(px(theme.radii.row))
-                    .flex()
-                    .items_center()
-                    .text_size(px(s.text_label))
-                    .cursor_pointer()
-                    .text_color(hsla(if active { c.text } else { c.faint }))
-                    .when(active, |el| el.bg(hsla(c.raised)))
-                    .when(!active, |el| {
-                        el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                    })
-                    .child(tab.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.misc_tab != tab {
-                            this.misc_tab = tab;
-                            this.read_misc(false, cx);
-                            cx.notify();
-                        }
-                    }))
-            }));
         let mut list = div()
             .id(SharedString::from(format!(
                 "misc-rows-{}",
@@ -1404,7 +1403,6 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
-            .child(strip)
             .child(self.file_header(Page::Misc, cx))
             .when_some(agent_strip, |el, strip| el.child(strip))
             .when_some(command, |el, command| {
@@ -1973,15 +1971,25 @@ impl SettingsWindow {
     }
 
     /// A page for one file: its title and header, then a row per setting.
-    fn file_page(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+    fn file_page(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
+        let page = sub.page();
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let rows: Vec<Row> = match page {
+        // The index stays the row's place in the whole page, so a split keeps every row's id.
+        let rows: Vec<(usize, Row)> = match page {
             Page::General => settings_view::general_rows(self.settings_file.as_ref()),
             _ => settings_view::appearance_rows(self.appearance_file.as_ref()),
-        };
-        let list = div()
+        }
+        .into_iter()
+        .enumerate()
+        .filter(|(_, row)| match sub {
+            SubTab::ThemeSelection => row.key == THEME_FILE_KEY,
+            SubTab::SelectedTheme => row.key != THEME_FILE_KEY,
+            _ => true,
+        })
+        .collect();
+        let mut list = div()
             .id(SharedString::from(format!(
                 "settings-rows-{}",
                 page.label()
@@ -1993,9 +2001,12 @@ impl SettingsWindow {
             .pb(px(s.pad))
             .children(
                 rows.into_iter()
-                    .enumerate()
                     .map(|(index, row)| self.setting_row(page, index, row, cx)),
             );
+        // The rooms hidden from the sidebar used to be the Rooms tab; they live under App and rooms.
+        if sub == SubTab::AppAndRooms {
+            list = list.child(self.hidden_rooms_section(cx));
+        }
         div()
             .flex_1()
             .min_h_0()
@@ -2010,7 +2021,7 @@ impl SettingsWindow {
                     .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child(page.label()),
+                    .child(sub.label()),
             )
             .child(self.file_header(page, cx))
             .child(list)
@@ -2019,7 +2030,7 @@ impl SettingsWindow {
 
     /// The Performance page: `level` of hardware.toml, the Graphics card row (a settings.json
     /// key), then the `[custom]` knob pins under a Custom header.
-    fn performance_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn performance_page(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -2035,6 +2046,9 @@ impl SettingsWindow {
             .into_iter()
             .enumerate()
         {
+            if (row.key == settings_view::GPU_KEY) != (sub == SubTab::GraphicsCard) {
+                continue;
+            }
             if row.key.starts_with("custom.") && !custom_header_shown {
                 custom_header_shown = true;
                 list = list.child(self.settings_section_header("Custom overrides"));
@@ -2047,7 +2061,7 @@ impl SettingsWindow {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        if !status.is_empty() {
+        if !status.is_empty() && sub == SubTab::Hardware {
             list = list.child(
                 div()
                     .text_size(px(s.text_small))
@@ -2069,7 +2083,7 @@ impl SettingsWindow {
                     .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child(Page::Performance.label()),
+                    .child(sub.label()),
             )
             .child(self.file_header(Page::Performance, cx))
             .child(list)
@@ -2086,7 +2100,7 @@ impl SettingsWindow {
                 _ => None,
             },
             Page::Misc => self.misc_read.as_ref()?.path.clone(),
-            Page::Rooms | Page::About => None,
+            Page::About => None,
         }
     }
 
@@ -2281,7 +2295,7 @@ impl SettingsWindow {
                 _ => None,
             },
             Page::Misc => self.misc_read.as_ref()?.data.as_ref().err().cloned(),
-            Page::Rooms | Page::About => None,
+            Page::About => None,
         }
     }
 
@@ -2447,7 +2461,7 @@ impl SettingsWindow {
     }
 
     /// The Room page: the room's file header, its profile bar and a row per setting.
-    fn room_page_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn room_page_view(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let waiting = if self.room.is_none() {
             "No room is selected in the main window. Select one, then click the gear again."
@@ -2462,10 +2476,10 @@ impl SettingsWindow {
             .bg(hsla(theme.backdrop(theme.colors.base)))
             .child(self.file_header(Page::Room, cx));
         let page = match &self.room_page {
-            Some(Ok(room)) => page
+            Some(Ok(room)) if sub == SubTab::ProfileFile => page
                 .child(self.room_bar(room, cx))
-                .children(self.switch_dialog(room, cx))
-                .child(self.room_rows(room, cx)),
+                .children(self.switch_dialog(room, cx)),
+            Some(Ok(room)) => page.child(self.room_rows(room, cx)),
             // The header says why.
             Some(Err(_)) => page,
             None => page.child(later(&theme, waiting)),
@@ -3413,7 +3427,7 @@ impl SettingsWindow {
                 self.run_room_action(action, keep_mine, cx);
                 return;
             }
-            Page::Rooms | Page::Models | Page::Misc | Page::About => return,
+            Page::Models | Page::Misc | Page::About => return,
         };
         self.view.busy = true;
         cx.notify();
@@ -3512,12 +3526,7 @@ impl SettingsWindow {
                             TomlFile::load(&path).ok(),
                             crate::state::hardware::load(&path),
                         ),
-                        Page::Appearance
-                        | Page::Room
-                        | Page::Rooms
-                        | Page::Models
-                        | Page::Misc
-                        | Page::About => {
+                        Page::Appearance | Page::Room | Page::Models | Page::Misc | Page::About => {
                             unreachable!("handled above")
                         }
                     }
