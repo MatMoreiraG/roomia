@@ -470,6 +470,28 @@ const BASE_ENV: &[&str] = &[
     "LOCALAPPDATA",
     "PATHEXT",
     "COMSPEC",
+    // Where Windows and its programs find the system, shared program folders and the user's
+    // name; none of them holds a secret.
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "NUMBER_OF_PROCESSORS",
 ];
 
 /// Prefixes of the variables an adapter's own CLI reads (its provider settings and login).
@@ -492,20 +514,46 @@ fn adapter_env_prefixes(adapter: &str) -> Vec<String> {
 /// Restrict the inherited environment of `cmd` to `BASE_ENV` and the variables starting with
 /// one of `prefixes`. Variables already set (or removed) on `cmd` stay as they are.
 pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[String]) {
-    let explicit: std::collections::BTreeSet<std::ffi::OsString> =
-        cmd.get_envs().map(|(key, _)| key.to_owned()).collect();
+    let explicit: Vec<std::ffi::OsString> = cmd.get_envs().map(|(key, _)| key.to_owned()).collect();
     // Removing (not `env_clear`) keeps each removal visible in `get_envs`, which `wrap` copies.
     for (key, _) in env::vars_os() {
-        let allowed = BASE_ENV.iter().any(|name| key == *name)
-            || key.to_str().is_some_and(|key| {
-                prefixes
-                    .iter()
-                    .any(|prefix| key.starts_with(prefix.as_str()))
-            });
-        if !allowed && !explicit.contains(&key) {
+        if !env_allowed(&key, prefixes, &explicit, cfg!(windows)) {
             cmd.env_remove(key);
         }
     }
+}
+
+/// Whether the inherited variable `key` may stay: it is on `BASE_ENV`, starts with one of
+/// `prefixes` or was set on the command. Windows ignores case in variable names (its own are
+/// spelled `Path` and `SystemRoot`), so there the names compare without it: removing `Path`
+/// would remove an explicit `PATH` too.
+fn env_allowed(
+    key: &std::ffi::OsStr,
+    prefixes: &[String],
+    explicit: &[std::ffi::OsString],
+    windows: bool,
+) -> bool {
+    let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+        if windows {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    BASE_ENV
+        .iter()
+        .any(|name| same(key, std::ffi::OsStr::new(name)))
+        || key.to_str().is_some_and(|key| {
+            prefixes.iter().any(|prefix| {
+                if windows {
+                    key.get(..prefix.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                } else {
+                    key.starts_with(prefix.as_str())
+                }
+            })
+        })
+        || explicit.iter().any(|name| same(key, name))
 }
 
 impl Config {
@@ -3357,6 +3405,57 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn windows_variable_names_compare_without_case() {
+        let os = |name: &str| std::ffi::OsString::from(name);
+        let prefixes = ["CLAUDE_".to_owned()];
+        let explicit = [os("PATH")];
+        for (key, windows, allowed) in [
+            ("Path", true, true),
+            ("SystemRoot", true, true),
+            ("ComSpec", true, true),
+            ("claude_config_dir", true, true),
+            ("path", true, true),
+            ("GH_TOKEN", true, false),
+            ("Gh_Token", true, false),
+            ("SystemRoot", false, false),
+            ("claude_config_dir", false, false),
+            ("path", false, false),
+            ("PATH", false, true),
+        ] {
+            assert_eq!(
+                env_allowed(std::ffi::OsStr::new(key), &prefixes, &explicit, windows),
+                allowed,
+                "{key} on windows={windows}"
+            );
+        }
+    }
+
+    /// On Windows the system's own variables (spelled `Path`, `SystemRoot`) must survive, or
+    /// nothing the agent starts finds a program or the network stack.
+    #[cfg(windows)]
+    #[test]
+    fn restrict_env_keeps_the_windows_system_variables_in_any_case() {
+        let mut cmd = Command::new("cmd.exe");
+        restrict_env(&mut cmd, &[]);
+        for (key, value) in cmd.get_envs() {
+            let key = key.to_string_lossy().to_ascii_uppercase();
+            assert!(
+                value.is_some() || !["PATH", "SYSTEMROOT", "COMSPEC", "WINDIR"].contains(&&*key),
+                "{key} was removed"
+            );
+        }
+        let output = cmd
+            .args(["/d", "/c", "echo %SystemRoot%;%Path%"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !out.contains("%SystemRoot%") && !out.contains("%Path%"),
+            "{out}"
+        );
     }
 
     #[test]

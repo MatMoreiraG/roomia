@@ -278,6 +278,10 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
         wrapper.arg("--ro-bind-try").arg(&dir).arg(&dir);
     }
     wrapper.args(&mounts.args);
+    // roomwrap hands its whole environment to the command, and the wrapper would inherit all of
+    // roomia's (provider keys, tokens): as with bubblewrap on Linux, only the base allow list,
+    // the sandbox's own variables and what the command sets explicitly go through.
+    crate::adapter::restrict_env(&mut wrapper, &[]);
     for (key, value) in &mounts.env {
         wrapper.env(key, value);
     }
@@ -798,6 +802,15 @@ mod tests {
         assert_eq!(envs[OsStr::new("HOME")], Some(OsStr::new("h")));
         assert_eq!(envs[OsStr::new("KEY")], Some(OsStr::new("value")));
         assert_eq!(envs[OsStr::new("GONE")], None);
+        // Inherited variables off the allow list never reach roomwrap or the command, even when
+        // the caller left them in place; cargo sets this one for every test.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        assert_eq!(envs[OsStr::new("CARGO_MANIFEST_DIR")], None);
+        assert!(
+            !envs
+                .iter()
+                .any(|(key, value)| value.is_none() && key.eq_ignore_ascii_case("PATH"))
+        );
     }
 
     #[test]
