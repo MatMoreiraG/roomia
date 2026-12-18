@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`pty`], [`desktop`], [`memory`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`desktop`], [`memory`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -988,6 +988,119 @@ pub mod shell {
     }
 }
 
+/// Programs roomia runs itself, outside any sandbox, found by a fixed search rather than the
+/// first match on `PATH`.
+///
+/// A sandboxed agent can write some folders (its workspace, its provider's state). If such a
+/// folder were on `PATH` before Git's own, a `git` the agent put there would run unsandboxed the
+/// next time roomia calls Git. So the search looks in folders outside the home first (where
+/// system installs live: `/usr/bin`, `/opt/homebrew/bin`, `C:\Program Files\Git\cmd`), and in
+/// the home only when nothing outside has it; the sandbox checks that none of the folders the
+/// search looked in is writable from inside (see `searched`).
+pub mod programs {
+    use std::{
+        ffi::OsStr,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::OnceLock,
+    };
+
+    /// Where a search found a program, and every folder it looked in up to and including that
+    /// one, in order.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Found {
+        pub path: Option<PathBuf>,
+        pub searched: Vec<PathBuf>,
+    }
+
+    /// The file name of `name` on this system: `git.exe` on Windows. Only that name is tried,
+    /// never a `.bat` or `.cmd` of the same stem.
+    pub fn file_name(name: &str) -> String {
+        if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// Search `path` (a `PATH` value) for the file `file`: absolute folders outside `home`
+    /// first, in their order, then those inside it. Folders are compared by their real path;
+    /// relative or missing ones are skipped.
+    pub fn search(file: &str, path: &OsStr, home: Option<&Path>) -> Found {
+        let home = home.and_then(|home| crate::fs::canonicalize(home).ok());
+        let mut outside = Vec::new();
+        let mut inside = Vec::new();
+        for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
+            // A folder that doesn't exist yet still counts: whoever can create it can put a
+            // program in it.
+            let Some(dir) = real_path(&dir) else {
+                continue;
+            };
+            if outside.contains(&dir) || inside.contains(&dir) {
+                continue;
+            }
+            if home.as_ref().is_some_and(|home| dir.starts_with(home)) {
+                inside.push(dir);
+            } else {
+                outside.push(dir);
+            }
+        }
+        let mut found = Found::default();
+        for dir in outside.into_iter().chain(inside) {
+            let candidate =
+                crate::fs::program_in(&dir, OsStr::new(file)).filter(|program| program.is_file());
+            found.searched.push(dir);
+            if let Some(program) = candidate {
+                found.path = Some(crate::fs::canonicalize(&program).unwrap_or(program));
+                return found;
+            }
+        }
+        found
+    }
+
+    /// `path` with its longest existing start resolved to its real path and the rest kept
+    /// as written; `None` where no part of it resolves or the rest climbs with `..`.
+    fn real_path(path: &Path) -> Option<PathBuf> {
+        let mut rest = Vec::new();
+        for start in path.ancestors() {
+            if let Ok(real) = crate::fs::canonicalize(start) {
+                let mut real = real;
+                for part in rest.iter().rev() {
+                    real.push(part);
+                }
+                return Some(real);
+            }
+            let name = start.file_name()?;
+            if name == ".." {
+                return None;
+            }
+            rest.push(name.to_owned());
+        }
+        None
+    }
+
+    /// [`search`] over this process's `PATH` and home.
+    pub fn find(name: &str) -> Found {
+        search(
+            &file_name(name),
+            &std::env::var_os("PATH").unwrap_or_default(),
+            crate::dirs::home().as_deref(),
+        )
+    }
+
+    /// Git, searched once per process.
+    pub fn git_search() -> &'static Found {
+        static GIT: OnceLock<Found> = OnceLock::new();
+        GIT.get_or_init(|| find("git"))
+    }
+
+    /// A command running Git by the path [`git_search`] found, or `git` (which then fails to
+    /// start, or is found by the system) where none was.
+    pub fn git() -> Command {
+        Command::new(git_search().path.as_deref().unwrap_or(Path::new("git")))
+    }
+}
+
 /// Random bytes from the operating system.
 pub mod random {
     use std::io;
@@ -1099,6 +1212,46 @@ pub(crate) fn find_in_paths(name: &str, paths: &std::ffi::OsStr) -> Option<std::
 #[cfg(test)]
 mod tests {
     use std::{ffi::OsString, path::Path};
+
+    /// An executable file named `name` in `dir`.
+    fn program(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn programs_are_searched_outside_the_home_first_and_missing_folders_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        let planted = home.join("work/bin");
+        let system = root.join("usr/bin");
+        let missing = root.join("not-yet/bin");
+        let file = programs::file_name("git");
+        program(&planted, &file);
+        program(&system, &file);
+        let path =
+            std::env::join_paths([planted.clone(), missing.clone(), system.clone()]).unwrap();
+        let found = programs::search(&file, &path, Some(&home));
+        // The folder in the home comes first on PATH, but the one outside it wins.
+        assert_eq!(found.path, Some(system.join(&file)));
+        assert_eq!(found.searched, [missing.clone(), system.clone()]);
+        // Only in the home: found there, after every folder outside it was searched.
+        let path = std::env::join_paths([planted.clone(), missing.clone()]).unwrap();
+        let found = programs::search(&file, &path, Some(&home));
+        assert_eq!(found.path, Some(planted.join(&file)));
+        assert_eq!(found.searched, [missing.clone(), planted.clone()]);
+        // Relative folders and `..` are never searched.
+        let path = std::env::join_paths(["bin", "/nope/../x"]).unwrap();
+        let found = programs::search(&file, &path, Some(&home));
+        assert_eq!(found, programs::Found::default());
+    }
 
     use super::*;
 

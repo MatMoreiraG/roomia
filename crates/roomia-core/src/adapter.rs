@@ -787,7 +787,7 @@ fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
         #[cfg(test)]
         let mut command = crate::test_git(&project);
         #[cfg(not(test))]
-        let mut command = Command::new("git");
+        let mut command = roomia_platform::programs::git();
         command
             .current_dir(&project)
             .stdin(Stdio::null())

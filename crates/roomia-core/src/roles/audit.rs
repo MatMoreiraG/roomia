@@ -240,7 +240,7 @@ fn git_output(
     #[cfg(test)]
     let mut command = crate::test_git(workspace);
     #[cfg(not(test))]
-    let mut command = Command::new("git");
+    let mut command = roomia_platform::programs::git();
     let result = command
         .args(args)
         .current_dir(workspace)

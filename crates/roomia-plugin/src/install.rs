@@ -503,7 +503,7 @@ fn copy_folder(source: &Path, stage: &Path) -> Result<Option<String>> {
     if manifest.build.is_some() || has_pin {
         return Ok(None);
     }
-    let output = Command::new("git")
+    let output = roomia_core::platform::os::programs::git()
         .arg("-C")
         .arg(source)
         .args(["rev-parse", "--verify", "HEAD^{commit}"])
