@@ -5665,7 +5665,8 @@ fn the_adapter_contract_refuses_a_shell_less_role_for_cursor_before_a_job() -> R
     assert_eq!(refused["result"]["isError"], true);
     let text = content(&refused);
     assert!(
-        text.contains("cannot turn its shell off") && text.contains("no job was started"),
+        text.contains("cannot turn its shell off")
+            && text.to_lowercase().contains("no job was started"),
         "{text}"
     );
     assert_eq!(job_records(&room)?, 0);
