@@ -88,7 +88,7 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`). For the CLI alone you can run `cargo install --path crates/roomia-cli` instead and let cargo place it.
+   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` instead; cargo places it in `~/.cargo/bin`, which must be on your PATH too.
 
 8. Check that it works:
 
@@ -179,7 +179,7 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`; open a new login shell if the folder was just created). For the CLI alone you can run `cargo install --path crates/roomia-cli` instead and let cargo place it.
+   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`; open a new login shell if the folder was just created); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` instead; cargo places it in `~/.cargo/bin`, which must be on your PATH too.
 
 9. Check that it works:
 
@@ -189,6 +189,15 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    ```
 
 10. Install and sign in to at least one agent CLI (see "The agent CLIs"), then go to "First run".
+
+## Other distributions
+
+The build steps are the ones in Path B, from step 3 on: rustup, clone, `cargo build --release`, put the binaries on PATH. The AppArmor setting in step 2 of Path B is for Ubuntu 24.04. The packages CI installs are:
+
+- Debian stable: `sudo apt-get install -y git bubblewrap curl ca-certificates build-essential procps`.
+- Fedora: `sudo dnf install -y git bubblewrap curl gcc make tar gzip procps-ng /usr/bin/script`. The last entry is a file path; dnf installs the package that owns it (`util-linux`).
+
+For the desktop app, Debian uses the same development libraries as Ubuntu (step 6 of Path B). CI does not build the app on other systems.
 
 ## Path C: Windows
 
@@ -243,11 +252,13 @@ roomia drives the official CLIs with your own logins. It finds each one on `PATH
 | `copilot` | `copilot` | `copilot -p` |
 | `cursor` | `agent` (`cursor-agent` is the same program) | `agent -p` |
 | `devin` | `devin` | `devin -p` |
-| `local` | `opencode` plus `llm-local` | a local model through OpenCode |
+| `local` | `opencode`, plus an optional helper | a local model through OpenCode |
 
 Install and sign in to each CLI the way its own docs say. roomia never reads their credential files.
 
-You need at least one leader CLI to do anything useful: `claude`, `codex`, `agy`, `opencode` or `copilot` can all lead a room through `roomia lead`. `cursor` and `devin` only take delegated calls and cannot lead. `local` needs a running `llm-local` server (`llm-local ok` / `http://127.0.0.1:8085/health`); override the helper with `ROOMIA_LOCAL_CTL`.
+You need at least one leader CLI to do anything useful: `claude`, `codex`, `agy`, `opencode` or `copilot` can all lead a room through `roomia lead`. `cursor` and `devin` only take delegated calls and cannot lead.
+
+The `local` agent is optional; skip it unless you want to run a model on your own machine. It drives OpenCode against a local server you set up yourself; [docs/local-models.md](docs/local-models.md) has the steps and what roomia checks. roomia can also use a control command that starts and stops the server (`llm-local` by default, `ROOMIA_LOCAL_CTL` to name another). That command is not part of roomia; it is the project's own setup. Without it, roomia never starts or stops a server.
 
 Cursor and Devin count as installed only when their CLI is on PATH and logged in (`agent status` / `devin auth status` exit 0).
 
