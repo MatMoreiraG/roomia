@@ -22,6 +22,7 @@ use roomia_core::{
         custom::{self, Seen},
         fields::RoomFieldValue,
     },
+    roles::Role,
     settings::{
         ICONS_KEY, Row, RowKind, SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
     },
@@ -41,7 +42,7 @@ use crate::{
         room_actions::text as room_text,
         settings::{SettingsSource, ms},
         settings_models::ModelsUiState,
-        settings_roles::{Outcome as SeniorOutcome, SeniorWithoutSandbox, Step},
+        settings_roles::{self, Outcome as SeniorOutcome, RoleSummary, SeniorWithoutSandbox, Step},
         settings_view::{
             self, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
             PROFILE_MENU, Page, PendingEdit, RoomAction, RoomPage, SAVE_AS, SeniorPrompt,
@@ -1530,13 +1531,51 @@ impl SettingsWindow {
                     .child(error.clone()),
             );
         }
+        if let Some(menu) = &row.role {
+            if let Some(reason) = &menu.row.lowered_reason {
+                text = text.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(reason.clone()),
+                );
+            }
+            if !menu.row.senior_on && menu.row.effective == Role::Operator {
+                text = text.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(format!(
+                            "{} {}.",
+                            settings_roles::text::senior_off_note(),
+                            settings_roles::text::role_name(menu.row.default_role)
+                        )),
+                );
+            }
+            for restriction in &menu.row.restrictions {
+                text = text.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(restriction.clone()),
+                );
+            }
+        }
         if let Some(editor) = &row.rows {
             return self.model_rows(index, text, editor, row.editable, cx);
         }
         let control = if row.editable {
             let target = ControlKey::Misc(row.key.clone(), index);
-            match (&row.effort, ModelMenu::new(&row.models, &row.value)) {
-                (Some(menu), _) => {
+            match (
+                &row.role,
+                &row.effort,
+                ModelMenu::new(&row.models, &row.value),
+            ) {
+                (Some(menu), _, _) => {
+                    let shown = menu.shown_label();
+                    self.choice_control(&target, &shown, menu.current_value(), menu.choices(), cx)
+                }
+                (_, Some(menu), _) => {
                     let shown = if row.value.is_empty() {
                         "no default"
                     } else {
@@ -1546,7 +1585,7 @@ impl SettingsWindow {
                     self.choice_control(&target, shown, &row.value, choices, cx)
                 }
                 // A plan that lists models: a dropdown. No list: the text field, as before.
-                (None, Some(menu)) if row.field.key == "call_defaults.model" => {
+                (_, None, Some(menu)) if row.field.key == "call_defaults.model" => {
                     self.model_control(target, row, menu, cx)
                 }
                 _ => self.control(target, row.field, &row.value, cx),
@@ -1570,7 +1609,57 @@ impl SettingsWindow {
                     this.run_misc_action(action.clone(), false, cx);
                 }))
         });
-        self.row_frame(index, text, reset, control)
+        let frame = self.row_frame(index, text, reset, control);
+        if let Some(menu) = &row.role {
+            return div()
+                .flex()
+                .flex_col()
+                .child(frame)
+                .child(self.role_summaries_card(&menu.row.agent))
+                .into_any_element();
+        }
+        frame
+    }
+
+    /// The three fixed role descriptions (Intern, Junior, Senior) under an agent's role dropdown.
+    fn role_summaries_card(&self, agent: &str) -> AnyElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .id(SharedString::from(format!("role-summaries-{agent}")))
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .mb(px(12.0))
+            .p(px(s.pad_small))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.line_soft))
+            .bg(hsla(c.raised))
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.muted))
+                    .child(settings_roles::text::role_descriptions_heading()),
+            )
+            .children(RoleSummary::all().into_iter().map(|summary| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(px(s.small))
+                    .text_size(px(s.text_small))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.text))
+                            .child(settings_roles::text::role_name(summary.role)),
+                    )
+                    .child(div().text_color(hsla(c.muted)).child(summary.description()))
+            }))
+            .into_any_element()
     }
 
     /// OpenCode's Default models: the setting's text, one line per model, and Add row.

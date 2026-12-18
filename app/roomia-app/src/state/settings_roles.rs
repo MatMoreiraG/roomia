@@ -3,9 +3,112 @@
 //! The core keeps `default_role`, `Assignment`, `senior_capable` and `SandboxMode` crate-private,
 //! so this file mirrors them and names the source of each copy. Only `roles::Role` and
 //! `agent_limits` are read from the core.
-#![allow(dead_code)]
-
 use roomia_core::{agent_limits, roles::Role};
+
+/// User-facing strings for the role dropdown and fixed role summaries, routed through
+/// `roomia_i18n::t`.
+pub mod text {
+    use roomia_core::roles::Role;
+    use roomia_i18n::t;
+
+    use super::EditAccess;
+
+    pub fn highest_role_label() -> &'static str {
+        t(
+            "settings.routing.highest_role",
+            "Highest role without approval",
+        )
+    }
+
+    pub fn highest_role_help() -> &'static str {
+        t(
+            "settings.routing.highest_role_help",
+            "A call asking for a higher role waits for your approval in the app.",
+        )
+    }
+
+    pub fn role_name(role: Role) -> &'static str {
+        match role {
+            Role::Viewer => t("settings.roles.intern", "Intern"),
+            Role::Contributor => t("settings.roles.junior", "Junior"),
+            Role::Operator => t("settings.roles.senior", "Senior"),
+        }
+    }
+
+    pub fn default_tag() -> &'static str {
+        t("settings.roles.default_tag", "default")
+    }
+
+    pub fn role_descriptions_heading() -> &'static str {
+        t("settings.roles.heading", "Roles (fixed)")
+    }
+
+    pub fn edit_access(access: EditAccess) -> &'static str {
+        match access {
+            EditAccess::DeliverablesOnly => t(
+                "settings.roles.edits.deliverables",
+                "Edits deliverables/ only",
+            ),
+            EditAccess::OwnCopy => t(
+                "settings.roles.edits.own_copy",
+                "Edits its own copy of the workspace",
+            ),
+        }
+    }
+
+    pub fn shell_access(shell: bool) -> &'static str {
+        if shell {
+            t("settings.roles.shell.on", "shell access")
+        } else {
+            t("settings.roles.shell.off", "no shell")
+        }
+    }
+
+    pub fn minutes_unit() -> &'static str {
+        t("settings.roles.minutes_unit", "min")
+    }
+
+    pub fn max_effort_prefix() -> &'static str {
+        t("settings.roles.max_effort_prefix", "max effort")
+    }
+
+    pub fn token_warning_label() -> &'static str {
+        t("settings.roles.token_warning", "warning")
+    }
+
+    pub fn token_hard_cap_label() -> &'static str {
+        t("settings.roles.token_hard_cap", "hard cap tokens")
+    }
+
+    pub fn senior_off_note() -> &'static str {
+        t(
+            "settings.roles.senior_off_note",
+            "Senior is off for this room; calls default to",
+        )
+    }
+
+    pub fn cannot_run_as() -> &'static str {
+        t("settings.roles.cannot_run_as", "Cannot run as")
+    }
+
+    pub fn or_joiner() -> &'static str {
+        t("settings.roles.or_joiner", " or ")
+    }
+
+    pub fn needs_sandbox_required() -> &'static str {
+        t(
+            "settings.roles.needs_sandbox_required",
+            "Needs the sandbox required.",
+        )
+    }
+
+    pub fn agy_senior_restriction() -> &'static str {
+        t(
+            "settings.roles.agy_senior_restriction",
+            "As senior it needs the sandbox required and the sandbox home set to hide-secrets or private.",
+        )
+    }
+}
 
 /// What a role may do, as the Settings page shows it. Numbers copied from
 /// `Role::capabilities` (crates/roomia-core/src/roles.rs, `max_time`, `max_effort`, `max_tokens`,
@@ -49,6 +152,33 @@ impl RoleSummary {
 
     pub fn all() -> [Self; 3] {
         Role::ALL.map(Self::of)
+    }
+
+    /// Read-only description of this role's access and numeric limits.
+    pub fn description(&self) -> String {
+        format!(
+            "{} · {} · {} {} · {} {} · {} {} / {} {}",
+            text::edit_access(self.edits),
+            text::shell_access(self.shell),
+            self.minutes,
+            text::minutes_unit(),
+            text::max_effort_prefix(),
+            self.max_effort,
+            format_tokens(self.warning_tokens),
+            text::token_warning_label(),
+            format_tokens(self.hard_cap_tokens),
+            text::token_hard_cap_label(),
+        )
+    }
+}
+
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
+        format!("{}M", tokens / 1_000_000)
+    } else if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
+        format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -144,16 +274,22 @@ pub fn agent_role_row(agent: &AgentRoleInput, policy: RolesPolicy, trusted: bool
     let mut restrictions = Vec::new();
     if let Some((roles, reason)) = agent_limits::locked_roles(agent.adapter) {
         let names: Vec<_> = roles.iter().map(|r| r.name()).collect();
-        restrictions.push(format!("Cannot run as {}. {reason}", names.join(" or ")));
+        restrictions.push(format!(
+            "{} {}. {reason}",
+            text::cannot_run_as(),
+            names.join(text::or_joiner())
+        ));
     }
     if let Some(limit) = agent_limits::sandbox_lock(agent.adapter) {
-        restrictions.push(format!("Needs the sandbox required. {}", limit.reason));
+        restrictions.push(format!(
+            "{} {}",
+            text::needs_sandbox_required(),
+            limit.reason
+        ));
     }
     // adapters/agy.rs `check_tool_role`: agy as senior needs the sandbox on and a hidden home.
     if agent.adapter == "agy" {
-        restrictions.push(
-            "As senior it needs the sandbox required and the sandbox home set to hide-secrets or private.".into(),
-        );
+        restrictions.push(text::agy_senior_restriction().to_owned());
     }
     AgentRoleRow {
         agent: agent.agent.to_owned(),
@@ -167,7 +303,76 @@ pub fn agent_role_row(agent: &AgentRoleInput, policy: RolesPolicy, trusted: bool
     }
 }
 
+/// The roles `adapter` can run, lowest first (excluding roles locked by `agent_limits`).
+pub fn allowed_roles(adapter: &str) -> Vec<Role> {
+    Role::ALL
+        .into_iter()
+        .filter(|&role| agent_limits::role_lock(adapter, role).is_none())
+        .collect()
+}
+
+fn role_label(role: Role, is_default: bool) -> String {
+    if is_default {
+        format!("{} ({})", text::role_name(role), text::default_tag())
+    } else {
+        text::role_name(role).to_owned()
+    }
+}
+
+/// One selectable entry in an agent's "Highest role without approval" dropdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleOption {
+    pub role: Role,
+    pub label: String,
+}
+
+impl RoleOption {
+    /// Value written to `routing.toml` (`"intern"`, `"junior"`, or `"senior"`).
+    pub fn value(&self) -> &'static str {
+        self.role.name()
+    }
+}
+
+/// Presentation state for one agent's "Highest role without approval" dropdown and notes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleMenu {
+    pub row: AgentRoleRow,
+    pub options: Vec<RoleOption>,
+}
+
+impl RoleMenu {
+    pub fn new(input: &AgentRoleInput, policy: RolesPolicy, trusted: bool) -> Self {
+        let row = agent_role_row(input, policy, trusted);
+        let options = allowed_roles(input.adapter)
+            .into_iter()
+            .map(|role| RoleOption {
+                role,
+                label: role_label(role, role == row.built_in),
+            })
+            .collect();
+        Self { row, options }
+    }
+
+    /// Value currently represented by the dropdown (`"intern"`, `"junior"`, or `"senior"`).
+    pub fn current_value(&self) -> &'static str {
+        self.row.configured.unwrap_or(self.row.built_in).name()
+    }
+
+    /// Label shown on the closed dropdown button.
+    pub fn shown_label(&self) -> String {
+        let current = self.row.configured.unwrap_or(self.row.built_in);
+        role_label(current, current == self.row.built_in)
+    }
+
+    pub fn choices(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.options
+            .iter()
+            .map(|option| (option.label.as_str(), option.value()))
+    }
+}
+
 /// Mirror of the crate-private `platform::SandboxMode`.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxMode {
     Required,
@@ -176,6 +381,7 @@ pub enum SandboxMode {
 }
 
 /// True only when senior is being turned on for an agent whose sandbox is not required.
+#[allow(dead_code)]
 pub fn senior_needs_confirmation(sandbox: SandboxMode, senior_on: bool) -> bool {
     senior_on && sandbox != SandboxMode::Required
 }
@@ -472,5 +678,73 @@ mod tests {
         c.confirm_second(false);
         assert_eq!(c.step, Step::Done(Outcome::Cancelled));
         assert!(!c.needs_second_confirmation());
+    }
+
+    #[test]
+    fn role_menu_filters_locked_roles_and_marks_built_in_default() {
+        let codex = RoleMenu::new(&input("codex", "codex", Default::default()), ON, true);
+        assert_eq!(
+            codex.choices().collect::<Vec<_>>(),
+            [
+                ("Intern", "intern"),
+                ("Junior (default)", "junior"),
+                ("Senior", "senior"),
+            ]
+        );
+        assert_eq!(codex.current_value(), "junior");
+        assert_eq!(codex.shown_label(), "Junior (default)");
+        assert!(codex.row.restrictions.is_empty());
+
+        let agy = RoleMenu::new(&input("agy", "agy", Default::default()), ON, true);
+        assert_eq!(
+            agy.choices().collect::<Vec<_>>(),
+            [("Intern (default)", "intern"), ("Senior", "senior")]
+        );
+        assert_eq!(agy.current_value(), "intern");
+        assert_eq!(agy.shown_label(), "Intern (default)");
+        assert!(
+            agy.row
+                .restrictions
+                .iter()
+                .any(|r| r.starts_with("Cannot run as junior"))
+        );
+
+        let local = RoleMenu::new(&input("local", "local", Default::default()), ON, true);
+        assert_eq!(
+            local.choices().collect::<Vec<_>>(),
+            [("Intern (default)", "intern")]
+        );
+
+        let cursor = RoleMenu::new(&input("cursor", "cursor", Default::default()), ON, true);
+        assert_eq!(cursor.choices().collect::<Vec<_>>(), [("Senior", "senior")]);
+        assert_eq!(cursor.current_value(), "junior");
+        assert_eq!(cursor.shown_label(), "Junior (default)");
+
+        let cursor_senior = RoleMenu::new(&input("cursor", "cursor", role("senior")), ON, true);
+        assert_eq!(cursor_senior.current_value(), "senior");
+        assert_eq!(cursor_senior.shown_label(), "Senior");
+    }
+
+    #[test]
+    fn role_summaries_render_limits_for_all_three_roles() {
+        let [intern, junior, senior] = RoleSummary::all();
+        let i = intern.description();
+        assert!(i.contains("deliverables/") && i.contains("no shell"));
+        assert!(
+            i.contains("15 min")
+                && i.contains("medium")
+                && i.contains("120k")
+                && i.contains("360k")
+        );
+        let j = junior.description();
+        assert!(j.contains("own copy") && j.contains("no shell"));
+        assert!(
+            j.contains("60 min") && j.contains("max") && j.contains("300k") && j.contains("3M")
+        );
+        let s = senior.description();
+        assert!(s.contains("own copy") && s.contains("shell access"));
+        assert!(
+            s.contains("60 min") && s.contains("max") && s.contains("300k") && s.contains("3M")
+        );
     }
 }

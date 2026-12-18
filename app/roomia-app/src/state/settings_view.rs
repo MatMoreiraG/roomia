@@ -51,7 +51,9 @@ use super::{
     model_rows::ModelRows,
     plan_label,
     settings_models::{self, ModelAction},
-    settings_roles::{Outcome, SeniorConfirmation},
+    settings_roles::{
+        self, AgentRoleInput, AgentRoleSetting, Outcome, RoleMenu, RolesPolicy, SeniorConfirmation,
+    },
 };
 use crate::{theme::Theme, watch::FileWatch};
 
@@ -1406,6 +1408,8 @@ pub struct MiscRow {
     pub default: Option<toml::Value>,
     /// On OpenCode's Default models row: the rows editor, drawn in place of a control.
     pub rows: Option<ModelRows>,
+    /// On an agent's `role` row: its "Highest role without approval" dropdown and restrictions.
+    pub role: Option<RoleMenu>,
 }
 
 /// OpenCode's Default models row: the ordered list in place of the one model dropdown.
@@ -1441,6 +1445,7 @@ impl MiscRow {
             effort: None,
             default: None,
             rows: None,
+            role: None,
         }
     }
 }
@@ -1776,6 +1781,31 @@ fn routing_default(key: &str, adapter: &str, policy: Option<&RoomPolicy>) -> Opt
     }
 }
 
+fn agent_role_setting(fields: Option<&toml::Table>) -> AgentRoleSetting {
+    let text = |key: &str| {
+        fields
+            .and_then(|table| table.get(key))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+    };
+    let roles = fields
+        .and_then(|table| table.get("roles"))
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    AgentRoleSetting {
+        role: text("role"),
+        default_role: text("default_role"),
+        max_role: text("max_role"),
+        roles,
+    }
+}
+
 fn read_routing_with(
     room: Option<&Path>,
     settings_path: Option<&Path>,
@@ -1849,6 +1879,15 @@ fn read_routing_with(
     }
 
     let policy = room.and_then(|room| RoomPolicy::load(room).ok());
+    let role_policy = room
+        .and_then(|room| Room::open(room).ok())
+        .and_then(|opened| roles::Policy::load(&opened).ok());
+    let roles_policy = RolesPolicy {
+        senior: role_policy
+            .as_ref()
+            .map_or(roles::SENIOR_DEFAULT, |policy| policy.senior),
+    };
+    let trusted = role_policy.as_ref().is_some_and(|policy| policy.trusted);
     let groups = accounts
         .into_iter()
         .map(|name| {
@@ -1989,6 +2028,27 @@ fn read_routing_with(
                                     .map_or_else(String::new, |(_, _, weight)| weight.to_string()),
                                 _ => String::new(),
                             };
+                            let (field, role_menu) = if field.key == "role" {
+                                let menu = RoleMenu::new(
+                                    &AgentRoleInput {
+                                        agent: &name,
+                                        adapter: adapter.unwrap_or(&name),
+                                        setting: agent_role_setting(fields),
+                                    },
+                                    roles_policy,
+                                    trusted,
+                                );
+                                (
+                                    Row {
+                                        label: settings_roles::text::highest_role_label(),
+                                        help: settings_roles::text::highest_role_help(),
+                                        ..field
+                                    },
+                                    Some(menu),
+                                )
+                            } else {
+                                (field, None)
+                            };
                             Some(MiscRow {
                                 marker,
                                 default: field
@@ -2001,6 +2061,7 @@ fn read_routing_with(
                                         )
                                     })
                                     .flatten(),
+                                role: role_menu,
                                 ..MiscRow::plain(
                                     field,
                                     key,
@@ -4091,6 +4152,67 @@ mod tests {
             run_senior(dir.path(), Some(seen), &prompt, Outcome::SeniorWithSandbox).unwrap_err();
         assert!(custom::changed_on_disk(&error), "{error:#}");
         assert_eq!(fs::read_to_string(dir.path().join("routing.toml"))?, text);
+        Ok(())
+    }
+
+    #[test]
+    fn routing_role_dropdown_options_and_saved_key() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        standard_room(dir.path())?;
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+
+        let codex = routing_row(&page, "routing.codex.role").expect("codex role row");
+        assert_eq!(codex.field.label, "Highest role without approval");
+        let codex_menu = codex.role.as_ref().expect("codex role dropdown");
+        assert_eq!(
+            codex_menu.choices().collect::<Vec<_>>(),
+            [
+                ("Intern", "intern"),
+                ("Junior (default)", "junior"),
+                ("Senior", "senior"),
+            ]
+        );
+        assert_eq!(codex_menu.current_value(), "junior");
+
+        let agy = routing_row(&page, "routing.agy.role").expect("agy role row");
+        let agy_menu = agy.role.as_ref().expect("agy role dropdown");
+        assert_eq!(
+            agy_menu.choices().collect::<Vec<_>>(),
+            [("Intern (default)", "intern"), ("Senior", "senior")]
+        );
+        assert!(
+            agy_menu
+                .row
+                .restrictions
+                .iter()
+                .any(|line| line.starts_with("Cannot run as junior"))
+        );
+
+        // Picking a role writes the existing `routing.<agent>.role` key in routing.toml.
+        let save_intern = MiscAction {
+            key: codex.key.clone(),
+            value: Some("intern".into()),
+        };
+        save_intern.run(&page, false)?;
+        let saved: toml::Table =
+            toml::from_str(&fs::read_to_string(dir.path().join("routing.toml"))?)?;
+        assert_eq!(saved["codex"]["role"].as_str(), Some("intern"));
+
+        let reread = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        let codex_after = routing_row(&reread, "routing.codex.role").unwrap();
+        let after_menu = codex_after.role.as_ref().unwrap();
+        assert_eq!(after_menu.current_value(), "intern");
+        assert_eq!(after_menu.shown_label(), "Intern");
+
+        // Picking senior still enters the senior-without-sandbox gate for that agent.
+        let pick_senior = PendingEdit::Routing(MiscAction {
+            key: codex.key.clone(),
+            value: Some("senior".into()),
+        });
+        assert_eq!(
+            pick_senior.senior_scope(),
+            Some(SeniorScope::Agent("codex".into()))
+        );
         Ok(())
     }
 }
