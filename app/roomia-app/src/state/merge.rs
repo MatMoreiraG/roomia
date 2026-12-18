@@ -568,6 +568,9 @@ pub(crate) mod tests {
                 .collect(),
             landed_outside: Vec::new(),
             acknowledged_outside: Vec::new(),
+            landed_outside_count: 0,
+            job_records: 0,
+            landed_outside_share: None,
             entries: entries
                 .iter()
                 .map(|(id, room, state)| QueuedMerge {

@@ -719,6 +719,7 @@ mod tests {
             json!({
                 "length": 1, "testing": {"id": "testing", "room": room.path()},
                 "parked": [{"id": "parked", "reason": "dirty checkout"}],
+                "landed_outside_count": 0, "job_records": 5, "landed_outside_share": 0.0,
             })
         );
         let queue = view.merge_queue.as_ref().unwrap();

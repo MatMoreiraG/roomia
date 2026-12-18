@@ -2047,7 +2047,11 @@ mod tests {
                         call_tool(&room, &params, &connection, &|_| {}, "1", &mut None).unwrap();
                     assert_eq!(
                         status["merge_queue"],
-                        json!({"length": 0, "testing": null, "parked": []})
+                        json!({
+                            "length": 0, "testing": null, "parked": [],
+                            "landed_outside_count": 0, "job_records": 0,
+                            "landed_outside_share": null,
+                        })
                     );
                     assert!(!home.join("state/roomia/workspaces").exists());
                 }

@@ -100,7 +100,10 @@
       "merge_queue": {
         "length": 0,
         "parked": [],
-        "testing": null
+        "testing": null,
+        "landed_outside_count": 0,
+        "job_records": 0,
+        "landed_outside_share": null
       },
       "profile": null,
       "quotas": [
@@ -354,6 +357,9 @@
       ],
       "installed_agents": ["codex", "review"],
       "merge_queue": {
+        "landed_outside_count": 0,
+        "job_records": 6,
+        "landed_outside_share": 0.0,
         "length": 0,
         "parked": [
           {
