@@ -7,7 +7,10 @@ use roomia_core::{
     adapter::{Config, Effort},
     adapters::opencode,
     call_approval,
-    call_policy::{CallPreset, Continue, Mode, PresetOverrides, RoomPolicy, Runner},
+    call_policy::{
+        CallDefaultDiff, CallPreset, CallVerdict, Continue, Mode, PresetOverrides, RoomPolicy, Runner,
+        check_call_default, model_verdict,
+    },
     instances::{self, Instance},
     jobs::{self, Jobs, Submission},
     merge_queue,
@@ -16,6 +19,7 @@ use roomia_core::{
     roles::{self, EditScope, Role},
     room::Room,
     route::{Settings, Tier, infer_tier},
+    settings::{CallDefault, Settings as GeneralSettings, SettingsFile},
     workspace::{self, LeftoverState},
 };
 use serde_json::{Value, json};
@@ -871,6 +875,8 @@ struct CallContext<'a> {
     room: &'a Room,
     task: &'a str,
     settings: Settings,
+    /// One settings.json snapshot for defaults, permissions and subscription plans.
+    settings_file: Option<SettingsFile>,
     policy: RoomPolicy,
     roles: roles::Policy,
     jobs: Jobs,
@@ -908,6 +914,7 @@ impl<'a> CallContext<'a> {
             room,
             task,
             settings,
+            settings_file: SettingsFile::load_default().ok(),
             policy,
             roles,
             jobs,
@@ -1052,6 +1059,24 @@ struct PlannedAttempts {
     shell: ShellNote,
 }
 
+/// Only an Ask override needs a model_reason and an approval card.
+fn check_model_permissions(
+    settings: &GeneralSettings,
+    account: &str,
+    default: Option<&CallDefault>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    model_reason: Option<&str>,
+) -> Result<Option<CallDefaultDiff>> {
+    match model_verdict(settings, account, default, model, effort) {
+        CallVerdict::Refuse { reason } => anyhow::bail!(reason),
+        CallVerdict::Direct => Ok(None),
+        // The user already chose the default. With no defaults or marks, Ask has
+        // nothing to compare against, so previously accepted calls still pass.
+        CallVerdict::Ask { .. } => check_call_default(account, default, model, effort, model_reason),
+    }
+}
+
 /// Build one attempt per agent that may take the call. The primary's refusals are the call's;
 /// a fallback that does not qualify is left out.
 fn plan_attempts(
@@ -1096,9 +1121,15 @@ fn plan_attempts(
     let mut primary_shell = ShellNote::default();
     let mut ordinary = 0;
     let model_reason = options.model_reason.as_deref().and_then(clean_model_reason);
-    let call_defaults = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
-        .unwrap_or_default();
+    let fallback;
+    let general = match &cx.settings_file {
+        Some(file) => file.settings(),
+        None => {
+            fallback = GeneralSettings::default();
+            &fallback
+        }
+    };
+    let call_defaults = &general.call_defaults;
     for (index, instance) in agents.iter().enumerate() {
         let (mut config, mode) = config(
             instance.name(),
@@ -1106,40 +1137,32 @@ fn plan_attempts(
             options,
             settings,
             policy,
-            &call_defaults,
+            call_defaults,
         );
         instance.configure(&mut config);
-        let preferred = choose_model_row(
+        let mut default = choose_model_row(
             &mut config,
             instance,
             options.model.as_deref(),
             auto,
-            &call_defaults,
-        );
+            call_defaults,
+        )
+        .or_else(|| call_defaults.get(instance.account_name()).cloned());
         let adapter = instance.adapter().name();
         if !Config::takes_effort(adapter, config.model.as_deref()) {
             config.effort = None;
+            // The verdict must not restore an effort this adapter ignores.
+            if let Some(default) = &mut default {
+                default.effort = None;
+            }
         }
         let preset_effort = apply_preset(&mut config, instance, settings, options);
-        if index == 0 {
-            primary_quota = (checked || read_ahead(instance)).then(|| {
-                instance.quota_for_call(
-                    room.path(),
-                    settings,
-                    budgets,
-                    quota_mode,
-                    config.model.as_deref(),
-                )
-            });
-        }
-        // Only `model_reason` satisfies the per-account `call_defaults` check; `reason` does not.
-        let call_default_diff = match roomia_core::call_policy::check_call_default(
+        let call_default_diff = match check_model_permissions(
+            general,
             instance.account_name(),
-            preferred
-                .as_ref()
-                .or_else(|| call_defaults.get(instance.account_name())),
+            default.as_ref(),
             options.model.as_deref(),
-            // A preset's effort is a requested one: it needs a reason like any other.
+            // A preset's effort counts as a requested level.
             options
                 .effort
                 .as_deref()
@@ -1159,6 +1182,17 @@ fn plan_attempts(
                 None
             }
         };
+        if index == 0 {
+            primary_quota = (checked || read_ahead(instance)).then(|| {
+                instance.quota_for_call(
+                    room.path(),
+                    settings,
+                    budgets,
+                    quota_mode,
+                    config.model.as_deref(),
+                )
+            });
+        }
         let (shell, role) = shell_role(settings, &cx.roles, options, instance.name(), adapter);
         if index == 0 {
             if let Some(dry) = dry.as_mut() {
@@ -1290,7 +1324,7 @@ fn authorize_attempt(
         let adapter = instance.adapter().name();
         let plan = DryRun::check(
             preview.as_deref_mut(),
-            refuse_model_above_plan(instance, config.model.as_deref()),
+            refuse_model_above_plan(cx.settings_file.as_ref(), instance, config.model.as_deref()),
         )?;
         let choices = Choices::load(instance, settings);
         let model = DryRun::check(
@@ -2034,12 +2068,12 @@ fn approve_role(
     }
 }
 
-/// An override of an account's `call_defaults` with a `model_reason` opens an approval card in the
+/// An Ask override of an account's `call_defaults` with a `model_reason` opens an approval card in the
 /// app for up to 60 s. No answer approves automatically; an explicit denial cancels the call.
 fn approve_call_default(
     room: &Room,
     instance: &Instance,
-    diff: &roomia_core::call_policy::CallDefaultDiff,
+    diff: &CallDefaultDiff,
     model_reason: &str,
     task: &str,
     options: &Options,
@@ -2548,16 +2582,17 @@ fn refuse_locked_role(adapter: &str, grant: &roles::Grant) -> Result<()> {
 
 /// Refuses a model the account's plan cannot use, before a chair or a worktree is taken. The
 /// rule is `plans::refused_on_plan`: a model the research does not list goes through.
-fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<()> {
-    let Some(model) = model else {
+fn refuse_model_above_plan(
+    settings: Option<&SettingsFile>,
+    instance: &Instance,
+    model: Option<&str>,
+) -> Result<()> {
+    let (Some(settings), Some(model)) = (settings, model) else {
         return Ok(());
     };
     let account = instance.account_name();
     let adapter = instance.adapter().name();
-    let Ok(settings) = roomia_core::settings::SettingsFile::load_default() else {
-        return Ok(());
-    };
-    let plan = roomia_core::plans::plan_label_in(&settings, account, Some(adapter));
+    let plan = roomia_core::plans::plan_label_in(settings, account, Some(adapter));
     if let Some(plan) =
         plan.filter(|plan| roomia_core::plans::refused_on_plan(plan, adapter, model))
     {
