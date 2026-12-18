@@ -79,7 +79,7 @@ Each agent has one setting, its highest role (`role` in `routing.toml`). The def
 
 A call can ask for a role above the agent's highest one. That call waits for your approval in the app, the same dialog and the same 60 seconds as the quota ask level. roomia never quietly picks a lower role or another agent instead.
 
-`[roles] senior = false` in `room.toml` turns the senior role off for every agent in the room. It is on by default on Linux (bubblewrap), where roomia's sandbox is tested end to end, and off elsewhere. On Windows and macOS, `[roles] senior = true` runs it inside [roomwrap](https://github.com/MatMoreiraG/roomwrap); roomwrap must sit next to roomia or on PATH. It stays off by default there until roomwrap's end-to-end test runs in CI. Only you change it. The leader can't.
+`[roles] senior = false` in `room.toml` turns the senior role off for every agent in the room. It is on by default on Linux (bubblewrap), where roomia's sandbox is tested end to end, and off elsewhere. On Windows, `[roles] senior = true` runs it inside [roomwrap](https://github.com/MatMoreiraG/roomwrap); roomwrap must sit next to roomia or on PATH. It stays off by default there until roomwrap's end-to-end test runs in CI. Only you change it. The leader can't.
 
 The leader itself is not one of these roles. It keeps the permissions of the CLI you run it in, because you watch it live.
 
@@ -172,7 +172,7 @@ The Cursor CLI is now Grok Build. Its Free plan reports one usage percent from `
 
 When OpenCode, agy or Devin answers that it hit a usage limit, roomia counts that as a limit and not as a failure, and an automatic call moves to the next agent. Cursor works the same way: a usage-limit failure is recorded as a limit, and its quota reads as limited until the saved reset.
 
-The local model runs from the backlog. `roomia backlog add "task" --agent local --repeat` queues a task, and a background worker feeds approved tasks to the model one at a time. Before every job roomia asks your control command (`llm-local ok`) whether the machine may run it, and that is where your power and temperature checks live. Attach a verify command (`backlog add --verify`): a local model on a narrow task is fine most of the time, and once it wrote the wrong output file.
+The local model runs from the backlog. `roomia backlog add "task" --agent local --repeat` queues a task, and a background worker feeds approved tasks to the model one at a time. Before every job roomia checks whether the machine may run it. A control command can decide (`llm-local ok`, optional; it is where power and temperature checks live). Without one, roomia runs the checks in [local models](docs/local-models.md) and never starts or stops the server itself. Attach a verify command (`backlog add --verify`): a local model on a narrow task is fine most of the time, and once it wrote the wrong output file.
 
 ## Dry prompts
 
@@ -186,7 +186,7 @@ The settings behind this live under `[calls]` in `room.toml`: `session = "fresh"
 
 Early. The core and the CLI work on Linux. The desktop app is being built: the leader terminal, the Jobs, Memory and Project tabs and the approval dialog exist, and it is not ready for everyday use yet.
 
-Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy) and other distributions should work, but they have had much less use, so expect rough edges and please report them. macOS and Windows are not supported yet.
+Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy) and other distributions should work, but they have had much less use, so expect rough edges and please report them. Windows works through an installer script, new and checked only in CI so far (see "Install" below). macOS builds and its tests run in CI, but it is not supported yet.
 
 ## Install
 
@@ -409,4 +409,4 @@ Platform-specific code lives behind `crates/roomia-core/src/platform/`.
 ## Notes
 
 - `crates/NOTES.md` has setup and adapter details. `REFERENCES.md` lists the projects this learned from.
-- Linux only for now. Bubblewrap is required (roomia looks for it at `/usr/bin/bwrap`). systemd is optional but recommended.
+- Linux is the main platform. Bubblewrap is required (roomia looks for it at `/usr/bin/bwrap`). Windows builds and installs through a script, new and checked only in CI. macOS is not supported yet.
