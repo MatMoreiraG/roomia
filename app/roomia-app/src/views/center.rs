@@ -18,6 +18,8 @@ use gpui::{
     prelude::*, pulsating_between, px, relative, size,
 };
 
+mod chat_preview;
+
 use roomia_core::models::display_name;
 
 use super::{
@@ -118,8 +120,31 @@ struct LayoutSave {
 #[derive(PartialEq, Eq)]
 struct BusyChair {
     room: PathBuf,
+    job_id: String,
     number: usize,
     agent: String,
+}
+
+/// A chair-less row of the Chairs card; the job id stays so the row can open the job's chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GateRow {
+    Testing { job_id: String, minutes: i64 },
+    Blocked { job_id: String },
+}
+
+impl GateRow {
+    fn job_id(&self) -> &str {
+        match self {
+            Self::Testing { job_id, .. } | Self::Blocked { job_id } => job_id,
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Testing { job_id, minutes } => format!("gate: {job_id} testing {minutes}m"),
+            Self::Blocked { job_id } => format!("blocked: {job_id}"),
+        }
+    }
 }
 
 impl Center {
@@ -614,6 +639,7 @@ impl RoomiaApp {
                                 }
                                 Some(BusyChair {
                                     room: room.clone(),
+                                    job_id: job.id,
                                     number,
                                     agent: job.agent,
                                 })
@@ -2339,20 +2365,15 @@ impl RoomiaApp {
                     .busy_elsewhere
                     .iter()
                     .filter(|chair| chair.room != details.room);
-                let gate_rows: Vec<String> = details
+                let gate_rows: Vec<GateRow> = details
                     .gate_jobs()
-                    .map(|job| {
-                        format!(
-                            "gate: {} testing {}m",
-                            job.id,
-                            job.elapsed_seconds.max(0) / 60
-                        )
+                    .map(|job| GateRow::Testing {
+                        job_id: job.id.clone(),
+                        minutes: job.elapsed_seconds.max(0) / 60,
                     })
-                    .chain(
-                        details
-                            .blocked_merges()
-                            .map(|entry| format!("blocked: {}", entry.id)),
-                    )
+                    .chain(details.blocked_merges().map(|entry| GateRow::Blocked {
+                        job_id: entry.id.clone(),
+                    }))
                     .collect();
                 let tile_count = details.chairs.len() + foreign.clone().count() + gate_rows.len();
                 let body = if tile_count == 0 {
@@ -2385,13 +2406,12 @@ impl RoomiaApp {
                                     tile().child(self.chair(&details.room, chair, cx))
                                 }))
                                 .children(
-                                    foreign.map(|chair| tile().child(self.foreign_chair(chair))),
+                                    foreign
+                                        .map(|chair| tile().child(self.foreign_chair(chair, cx))),
                                 )
-                                .children(
-                                    gate_rows
-                                        .into_iter()
-                                        .map(|text| tile().child(self.gate_row(text))),
-                                ),
+                                .children(gate_rows.into_iter().map(|row| {
+                                    tile().child(self.gate_row(&details.room, row, cx))
+                                })),
                         )
                         .into_any_element()
                 };
@@ -2419,10 +2439,17 @@ impl RoomiaApp {
     }
 
     /// A chair-less row: a job in the check gate, or a merge blocked until a retry.
-    fn gate_row(&self, text: String) -> Div {
+    fn gate_row(&self, room: &Path, row: GateRow, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let s = &theme.sizes;
+        let (room, job_id) = (room.to_owned(), row.job_id().to_owned());
+        let origin = self.shown_tab();
         div()
+            .id(SharedString::from(format!("gate-row-{job_id}")))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_chat(room.clone(), job_id.clone(), origin, cx);
+            }))
             .h(px(s.free_chair_height()))
             .px(px(s.pad_small))
             .rounded(px(theme.radii.chair))
@@ -2435,10 +2462,10 @@ impl RoomiaApp {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .child(text)
+            .child(row.text())
     }
 
-    fn foreign_chair(&self, chair: &BusyChair) -> impl IntoElement {
+    fn foreign_chair(&self, chair: &BusyChair, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let s = &theme.sizes;
         let mut name = self.room_name(&chair.room);
@@ -2451,12 +2478,18 @@ impl RoomiaApp {
             name.push_str(&format!(" ({hint})"));
         }
         let label = format!("{name} #{} · {}", chair.number, chair.agent);
+        let (room, job_id) = (chair.room.clone(), chair.job_id.clone());
+        let origin = self.shown_tab();
         div()
             .id(SharedString::from(format!(
                 "foreign-chair-{}-{}",
                 chair.room.display(),
                 chair.number
             )))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_chat(room.clone(), job_id.clone(), origin, cx);
+            }))
             .h(px(s.free_chair_height()))
             .px(px(s.pad_small))
             .rounded(px(theme.radii.chair))
@@ -2494,7 +2527,7 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn chair(&self, room: &Path, chair: &Chair, cx: &mut Context<Self>) -> Div {
+    fn chair(&self, room: &Path, chair: &Chair, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -2543,7 +2576,8 @@ impl RoomiaApp {
                                 .text_color(hsla(c.faint))
                                 .child("free"),
                         ),
-                );
+                )
+                .into_any_element();
         };
         let (fg, _) = state_colors(theme, job.state);
         let chair_group = SharedString::from(format!("chair-{}", chair.number));
@@ -2577,6 +2611,24 @@ impl RoomiaApp {
                 detail.push(' ');
             }
             detail.push_str(&format!("({role})"));
+        }
+        // Model, effort and role move to the hover once the job has something to show live.
+        let hover_identity = chat_preview::identity(job, job.model.as_deref().map(display_name));
+        if !finished {
+            if merging {
+                // Review, gate and blocked phases stay visible even when the agent is silent.
+                if let Some(phase) = job.phase.as_deref().filter(|phase| !phase.is_empty()) {
+                    detail = phase.to_owned();
+                }
+            } else {
+                let indent =
+                    2.0 * s.pad_small + s.icon_small + s.icon_gap + 2.0 * s.card_border_width;
+                let chars = chat_preview::activity_chars(s.chair_min_width, s.text_small, indent);
+                let activity = self.chat_activity(room, &job.id, chars);
+                if !activity.is_empty() {
+                    detail = activity;
+                }
+            }
         }
         let focused = self.shell.selected() == Some(room);
         let running = focused && self.jobs.running.as_deref() == Some(job.id.as_str());
@@ -2627,6 +2679,8 @@ impl RoomiaApp {
                 ))
                 .child(icon(Icon::Close, s.icon_small * 0.8, c.muted))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    // The tile under it opens the chat; this click is only the cancel.
+                    cx.stop_propagation();
                     if this.shell.selected() == Some(room.as_path())
                         && let Some(command) = this.chair_prompt.press(&id, state)
                     {
@@ -2780,6 +2834,28 @@ impl RoomiaApp {
                         })))
                     }),
             )
+            .id(SharedString::from(format!("chair-tile-{}", job.id)))
+            .cursor_pointer()
+            // While the cancel question shows, a click on the tile must not open the chat.
+            .when_some(
+                chat_preview::opens_chat(Some(job)).filter(|_| !asking),
+                |el, job_id| {
+                    let (room, job_id) = (room.to_owned(), job_id.to_owned());
+                    let origin = self.shown_tab();
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_chat(room.clone(), job_id.clone(), origin, cx);
+                    }))
+                },
+            )
+            // The last messages come from the chat reader; the controller exposes none for a
+            // chair whose chat is not open, so the balloon holds the identity line only.
+            .tooltip(chat_preview::balloon(
+                hover_identity,
+                Vec::new(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+            ))
+            .into_any_element()
     }
 }
 
