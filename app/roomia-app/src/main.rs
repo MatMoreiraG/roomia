@@ -175,10 +175,13 @@ fn gpu_probe() -> ExitCode {
                 focus: false,
                 ..Default::default()
             },
-            |window, cx| {
+            |window, _cx| -> gpui::Entity<ProbeView> {
                 let name = window.gpu_specs().map(|specs| specs.device_name);
                 println!("GPU_PROBE={}", name.as_deref().unwrap_or("none"));
-                cx.new(|_| ProbeView)
+                // `cx.quit()` does not end the process on every platform, so the child ends
+                // itself here once the line is out.
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                std::process::exit(0)
             },
         );
         flag.set(window.is_ok());
@@ -560,6 +563,28 @@ mod gpu {
         )
     }
 
+    /// The vendor's short name, for messages.
+    fn vendor_name(vendor: u32) -> String {
+        match vendor {
+            INTEL => "Intel".into(),
+            NVIDIA => "NVIDIA".into(),
+            AMD => "AMD".into(),
+            other => format!("{other:04x}"),
+        }
+    }
+
+    /// Whether the adapter that answered belongs to the vendor of the card that was asked for.
+    /// Matches the name case-insensitively; an unknown vendor accepts any name.
+    pub fn adapter_matches(vendor: u32, adapter: &str) -> bool {
+        let name = adapter.to_lowercase();
+        match vendor {
+            NVIDIA => name.contains("nvidia"),
+            INTEL => name.contains("intel"),
+            AMD => name.contains("amd") || name.contains("radeon"),
+            _ => true,
+        }
+    }
+
     type Wanted<'a> = &'a dyn Fn(&Card, Preference) -> Vec<(&'static str, String)>;
 
     fn decide(
@@ -581,11 +606,14 @@ mod gpu {
             _ => {}
         }
         let choice = apply(cards, preference, wanted, vars);
-        let (Preference::Discrete, Some(_), Some(probe)) = (preference, &choice.card, probe) else {
+        let (Preference::Discrete, Some(card), Some(probe)) = (preference, &choice.card, probe)
+        else {
             return choice;
         };
-        let Err(reason) = probe() else {
-            return choice;
+        let reason = match probe() {
+            Ok(adapter) if adapter_matches(card.vendor, &adapter) => return choice,
+            Ok(adapter) => format!("asked {}, got {adapter}", vendor_name(card.vendor)),
+            Err(reason) => reason,
         };
         eprintln!(
             "render.gpu={}: discrete probe failed ({reason}), falling back to integrated",
@@ -894,7 +922,39 @@ mod gpu {
         }
 
         fn works() -> Result<String, String> {
-            Ok("NVIDIA".into())
+            Ok("NVIDIA GeForce RTX 5060 Laptop GPU".into())
+        }
+
+        fn answered_by_intel() -> Result<String, String> {
+            Ok("Intel(R) Graphics (RPL-P)".into())
+        }
+
+        #[test]
+        fn adapter_must_belong_to_the_asked_vendor() {
+            assert!(adapter_matches(NVIDIA, "NVIDIA GeForce RTX 5060"));
+            assert!(!adapter_matches(NVIDIA, "Intel(R) Graphics (RPL-P)"));
+            assert!(adapter_matches(INTEL, "Intel(R) Graphics (RPL-P)"));
+            assert!(adapter_matches(AMD, "AMD Radeon Graphics"));
+            assert!(adapter_matches(AMD, "Radeon RX 7600"));
+            assert!(!adapter_matches(AMD, "NVIDIA GeForce"));
+            assert!(adapter_matches(0x1234, "Anything"));
+        }
+
+        #[test]
+        fn probe_answered_by_another_vendor_falls_back() {
+            let mut vars = FakeVars::default();
+            let (choice, _) = run(
+                Preference::Discrete,
+                Power::Mains,
+                &mut vars,
+                &answered_by_intel,
+            );
+            assert!(choice.probe_failed);
+            assert_eq!(choice.preference, Preference::Integrated);
+            assert_eq!(
+                vars.0.get("ZED_DEVICE_ID").map(String::as_str),
+                Some("a7ab")
+            );
         }
 
         #[test]
