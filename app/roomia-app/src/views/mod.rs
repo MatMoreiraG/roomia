@@ -459,6 +459,7 @@ impl RoomiaApp {
             ),
             Self::watch_approvals(cx),
             Self::watch_login_start(window, cx),
+            Self::watch_model_catalogs(cx),
         ];
         if let Some(delay) = options.exit_after {
             let start = Instant::now();
@@ -696,6 +697,47 @@ impl RoomiaApp {
                     break;
                 };
                 cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
+    /// Refreshes CLI model catalogs at app start and at most once an hour while the app runs.
+    fn watch_model_catalogs(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((room, settings)) = this.read_with(cx, |app, _| {
+                    (
+                        app.shell
+                            .selected()
+                            .map(crate::state::settings_view::room_folder),
+                        (*app.settings).clone(),
+                    )
+                }) else {
+                    break;
+                };
+                let refreshed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::state::settings_models::refresh_catalogs_if_due(
+                            room.as_deref(),
+                            &settings,
+                        )
+                    })
+                    .await;
+                if let Some(catalogs) = refreshed {
+                    let alive = this.update(cx, |app, cx| {
+                        if let Some(window) = app.settings_window {
+                            let _ = window.update(cx, |settings, _, cx| {
+                                settings.sync_model_catalogs(catalogs, cx);
+                            });
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+                let wait = crate::state::settings_models::next_refresh_delay();
+                cx.background_executor().timer(wait).await;
             }
         })
     }

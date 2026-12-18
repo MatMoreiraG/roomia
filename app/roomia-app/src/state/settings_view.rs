@@ -19,10 +19,7 @@ use chrono::Utc;
 use roomia_core::{
     accounts::{self, account_dir},
     adapter::Config,
-    adapters::{
-        cursor,
-        opencode::{self, ListedModel},
-    },
+    adapters::opencode::{self, ListedModel},
     call_policy::{OnMaxContext, RoomPolicy},
     instances,
     models::{self, Catalog, ModelChoice, ModelState, display_name, fit_effort},
@@ -748,6 +745,7 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new() -> Self {
+        settings_models::spawn_refresh_if_stale();
         Self {
             page: Page::General,
             tab: Tab::General,
@@ -1781,15 +1779,10 @@ fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
     let catalog = if cfg!(test) {
         Catalog::default()
     } else {
-        Catalog::load(program, &config)
+        Catalog::cached(program, &config)
     };
     let plan_name = plan.as_deref().unwrap_or_default();
-    let models = if program == "cursor" && !cfg!(test) {
-        let listed = cursor::models(&config.home).unwrap_or_default();
-        models::models_for_listed(program, plan_name, &listed)
-    } else {
-        catalog.choices(program, plan_name)
-    };
+    let models = catalog.choices(program, plan_name);
     AccountModels {
         models,
         plan,
@@ -3877,7 +3870,7 @@ mod tests {
         )?;
         let bin = PathBuf::from(env::var_os("PATH").unwrap());
         fs::create_dir(&bin)?;
-        let cursor = bin.join(cursor::CLI);
+        let cursor = bin.join(roomia_core::adapters::cursor::CLI);
         fs::write(&cursor, "#!/bin/sh\nexit 1\n")?;
         fs::set_permissions(&cursor, fs::Permissions::from_mode(0o755))?;
         let cache = PathBuf::from(env::var_os("XDG_CACHE_HOME").unwrap());

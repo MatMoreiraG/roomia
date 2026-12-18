@@ -9,16 +9,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
+    sync::{Condvar, Mutex, OnceLock},
+    time::Duration,
 };
 
+use chrono::{DateTime, Utc};
 use roomia_core::{
     accounts,
     adapter::{Config, Effort},
-    adapters::cursor,
-    models::{self, Catalog, ModelChoice, display_name},
+    models::{self, CATALOG_REFRESH_INTERVAL, Catalog, CatalogSnapshot, ModelChoice, display_name},
     route,
     settings::{
-        ModelPermission, OPENCODE_MODELS_KEY, SaveError, Settings, SettingsFile,
+        self, ModelPermission, OPENCODE_MODELS_KEY, SaveError, Settings, SettingsFile,
         builtin_model_mark, valid_model_row,
     },
 };
@@ -107,6 +109,38 @@ pub mod text {
             "No config folder to save settings in.",
         )
     }
+
+    pub fn updated_just_now() -> &'static str {
+        t("settings.models.updated_just_now", "Updated just now")
+    }
+
+    pub fn updated_prefix() -> &'static str {
+        t("settings.models.updated_prefix", "Updated")
+    }
+
+    pub fn could_not_update_prefix() -> &'static str {
+        t("settings.models.could_not_update", "Could not update:")
+    }
+
+    pub fn age_min_ago() -> &'static str {
+        t("settings.models.age.min_ago", "min ago")
+    }
+
+    pub fn age_hr_ago() -> &'static str {
+        t("settings.models.age.hr_ago", "h ago")
+    }
+
+    pub fn age_day_ago() -> &'static str {
+        t("settings.models.age.day_ago", "d ago")
+    }
+
+    pub fn not_updated_yet() -> &'static str {
+        t("settings.models.not_updated_yet", "Not updated yet")
+    }
+
+    pub fn builtin_list() -> &'static str {
+        t("settings.models.builtin_list", "Built-in list")
+    }
 }
 
 /// Canonical display order of known effort levels.
@@ -125,12 +159,20 @@ pub struct CatalogEntry {
     pub label: String,
 }
 
-/// The refreshed catalog snapshot for one account: callable models and supported efforts.
+/// The catalog snapshot for one account: callable models, supported efforts, freshness, and error.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountCatalog {
     pub program: String,
     pub models: Vec<CatalogEntry>,
     pub efforts: Vec<String>,
+    /// Timestamp of the last successful refresh.
+    pub updated_at: Option<DateTime<Utc>>,
+    /// Timestamp of the last refresh attempt (success or failure).
+    pub attempted_at: Option<DateTime<Utc>>,
+    /// Error text from the latest failed or empty refresh attempt.
+    pub error: Option<String>,
+    /// True only when the latest refresh for this agent succeeded with a non-empty list.
+    pub refreshed: bool,
 }
 
 /// One model or effort row inside an account block.
@@ -172,6 +214,8 @@ pub struct AccountModelsBlock {
     pub program: String,
     pub models: Vec<PermissionRow>,
     pub efforts: Vec<PermissionRow>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
 }
 
 impl AccountModelsBlock {
@@ -195,6 +239,51 @@ impl AccountModelsBlock {
             (None, None) => self.account.clone(),
         }
     }
+
+    /// One short status line showing the age of the catalog or the last refresh error.
+    pub fn catalog_status(&self, now: DateTime<Utc>) -> String {
+        format_catalog_status(&self.program, self.updated_at, self.error.as_deref(), now)
+    }
+}
+
+/// Formats one short line per account describing when its catalog was last updated or why the
+/// latest refresh failed (keeping the age of the old list when one exists).
+pub fn format_catalog_status(
+    program: &str,
+    updated_at: Option<DateTime<Utc>>,
+    error: Option<&str>,
+    now: DateTime<Utc>,
+) -> String {
+    match (error, updated_at) {
+        (Some(err), Some(at)) => {
+            let age = format_updated_age(at, now);
+            format!("{} {err} ({age})", text::could_not_update_prefix())
+        }
+        (Some(err), None) => format!("{} {err}", text::could_not_update_prefix()),
+        (None, Some(at)) => format_updated_age(at, now),
+        (None, None) => {
+            if models::has_real_list(program) {
+                text::not_updated_yet().to_owned()
+            } else {
+                text::builtin_list().to_owned()
+            }
+        }
+    }
+}
+
+fn format_updated_age(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - updated_at).num_seconds().max(0);
+    if secs < 60 {
+        return text::updated_just_now().to_owned();
+    }
+    let unit_text = if secs < 3600 {
+        format!("{} {}", secs / 60, text::age_min_ago())
+    } else if secs < 86_400 {
+        format!("{} {}", secs / 3600, text::age_hr_ago())
+    } else {
+        format!("{} {}", secs / 86_400, text::age_day_ago())
+    };
+    format!("{} {unit_text}", text::updated_prefix())
 }
 
 /// All expandable account blocks, ordered alphabetically.
@@ -510,8 +599,11 @@ pub fn supported_efforts(program: &str, catalog: &Catalog, choices: &[ModelChoic
     ordered
 }
 
-/// Refreshes or reads the catalog for one account. Unit tests never spawn a CLI.
-pub fn catalog_for_account(account: &str, registered: &[accounts::Account]) -> AccountCatalog {
+fn catalog_for_account_mode(
+    account: &str,
+    registered: &[accounts::Account],
+    refresh: bool,
+) -> AccountCatalog {
     let reg = registered.iter().find(|entry| entry.name == account);
     let program = reg.map_or_else(|| models::program_of(account), |a| a.service.as_str());
     let plan = plan_label::plan_label(account, Some(program));
@@ -519,22 +611,176 @@ pub fn catalog_for_account(account: &str, registered: &[accounts::Account]) -> A
         config_dir: reg.map(|entry| entry.dir.clone()),
         ..Config::default()
     };
-    let catalog = if cfg!(test) {
-        Catalog::default()
+    let snapshot = if cfg!(test) {
+        CatalogSnapshot::default()
+    } else if refresh {
+        Catalog::load_snapshot(program, &config)
     } else {
-        Catalog::load(program, &config)
+        Catalog::cached_snapshot(program, &config)
     };
     let plan_name = plan.as_deref().unwrap_or_default();
-    let choices = if program == "cursor" && !cfg!(test) {
-        let listed = cursor::models(&config.home).unwrap_or_default();
-        models::models_for_listed(program, plan_name, &listed)
-    } else {
-        catalog.choices(program, plan_name)
-    };
+    let choices = snapshot.catalog.choices(program, plan_name);
+    let entries = catalog_entries(&choices);
+    let refreshed = snapshot.refreshed && !entries.is_empty();
     AccountCatalog {
         program: program.to_owned(),
-        models: catalog_entries(&choices),
-        efforts: supported_efforts(program, &catalog, &choices),
+        models: entries,
+        efforts: supported_efforts(program, &snapshot.catalog, &choices),
+        updated_at: snapshot.updated_at,
+        attempted_at: snapshot.attempted_at,
+        error: snapshot.error,
+        refreshed,
+    }
+}
+
+/// Merges a newly fetched account catalog into the previous one, keeping the last good list
+/// whenever the refresh fails or returns an empty list.
+pub fn merge_account_catalog(
+    previous: Option<&AccountCatalog>,
+    mut incoming: AccountCatalog,
+) -> AccountCatalog {
+    let has_models = !incoming.models.is_empty();
+    if incoming.refreshed && has_models {
+        incoming.error = None;
+        return incoming;
+    }
+    let empty_list_error = incoming.refreshed && !has_models;
+    let error = incoming
+        .error
+        .or_else(|| empty_list_error.then(|| "returned no models".to_owned()));
+    if let Some(prev) = previous
+        && !prev.models.is_empty()
+        && (error.is_some() || !has_models)
+    {
+        return AccountCatalog {
+            program: incoming.program,
+            models: prev.models.clone(),
+            efforts: prev.efforts.clone(),
+            updated_at: prev.updated_at.or(incoming.updated_at),
+            attempted_at: incoming.attempted_at.or(prev.attempted_at),
+            error,
+            refreshed: false,
+        };
+    }
+    AccountCatalog {
+        refreshed: false,
+        error,
+        ..incoming
+    }
+}
+
+/// Single-flight and hourly-throttle state for background catalog refreshes.
+#[derive(Clone, Debug, Default)]
+pub struct CatalogRefreshGate {
+    in_flight: bool,
+    last_attempt: Option<DateTime<Utc>>,
+    catalogs: Option<BTreeMap<String, AccountCatalog>>,
+}
+
+impl CatalogRefreshGate {
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    pub fn is_stale(&self, now: DateTime<Utc>) -> bool {
+        !self
+            .last_attempt
+            .is_some_and(|at| at <= now && now - at < CATALOG_REFRESH_INTERVAL)
+    }
+
+    /// Claims the right to run a refresh if none is in flight and the last attempt is older than
+    /// [`CATALOG_REFRESH_INTERVAL`].
+    pub fn try_begin(&mut self, now: DateTime<Utc>) -> bool {
+        if self.in_flight || !self.is_stale(now) {
+            return false;
+        }
+        self.in_flight = true;
+        true
+    }
+
+    /// Records the result of a refresh pass, preserving the last good list per account.
+    pub fn finish(
+        &mut self,
+        now: DateTime<Utc>,
+        incoming: BTreeMap<String, AccountCatalog>,
+    ) -> BTreeMap<String, AccountCatalog> {
+        let previous = self.catalogs.as_ref();
+        let mut merged = BTreeMap::new();
+        if let Some(prev) = previous {
+            for (account, catalog) in prev {
+                merged.insert(account.clone(), catalog.clone());
+            }
+        }
+        for (account, catalog) in incoming {
+            let prev = previous.and_then(|map| map.get(&account));
+            merged.insert(account, merge_account_catalog(prev, catalog));
+        }
+        let cutoff = now - CATALOG_REFRESH_INTERVAL;
+        let effective_attempt = merged
+            .values()
+            .filter(|cat| models::has_real_list(&cat.program))
+            .filter_map(|cat| cat.attempted_at)
+            .filter(|at| *at > cutoff && *at <= now)
+            .min()
+            .unwrap_or(now);
+        self.in_flight = false;
+        self.last_attempt = Some(effective_attempt);
+        self.catalogs = Some(merged.clone());
+        merged
+    }
+
+    pub fn abort(&mut self) {
+        self.in_flight = false;
+    }
+
+    pub fn snapshot(&self) -> Option<BTreeMap<String, AccountCatalog>> {
+        self.catalogs.clone()
+    }
+
+    /// How long until the next refresh will be allowed (zero if due now).
+    pub fn next_refresh_in(&self, now: DateTime<Utc>) -> Duration {
+        let Some(at) = self.last_attempt else {
+            return Duration::ZERO;
+        };
+        if at > now {
+            return Duration::ZERO;
+        }
+        let remaining = CATALOG_REFRESH_INTERVAL - (now - at);
+        remaining.to_std().unwrap_or(Duration::ZERO)
+    }
+}
+
+struct RefreshCoordinator {
+    state: Mutex<CatalogRefreshGate>,
+    done: Condvar,
+}
+
+fn coordinator() -> &'static RefreshCoordinator {
+    static COORDINATOR: OnceLock<RefreshCoordinator> = OnceLock::new();
+    COORDINATOR.get_or_init(|| RefreshCoordinator {
+        state: Mutex::new(CatalogRefreshGate::default()),
+        done: Condvar::new(),
+    })
+}
+
+struct InFlightGuard {
+    finished: bool,
+}
+
+impl InFlightGuard {
+    fn disarm(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let coord = coordinator();
+            let mut gate = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            gate.abort();
+            coord.done.notify_all();
+        }
     }
 }
 
@@ -561,17 +807,144 @@ pub fn discover_accounts(
     names.into_iter().collect()
 }
 
-/// Loads catalogs for all discovered accounts (call off the UI thread).
-pub fn load_catalogs(room: Option<&Path>, settings: &Settings) -> BTreeMap<String, AccountCatalog> {
+fn load_catalogs_with_refresh(
+    room: Option<&Path>,
+    settings: &Settings,
+    refresh: bool,
+) -> BTreeMap<String, AccountCatalog> {
     let registered = accounts::all();
     let accounts = discover_accounts(room, settings, &registered);
     accounts
         .into_iter()
         .map(|account| {
-            let catalog = catalog_for_account(&account, &registered);
+            let catalog = catalog_for_account_mode(&account, &registered, refresh);
             (account, catalog)
         })
         .collect()
+}
+
+/// Reads cached catalogs for all discovered accounts without spawning any CLI.
+pub fn cached_catalogs(
+    room: Option<&Path>,
+    settings: &Settings,
+) -> BTreeMap<String, AccountCatalog> {
+    let in_memory = {
+        let gate = coordinator()
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gate.snapshot()
+    };
+    let registered = accounts::all();
+    let accounts = discover_accounts(room, settings, &registered);
+    accounts
+        .into_iter()
+        .map(|account| {
+            let catalog = in_memory
+                .as_ref()
+                .and_then(|map| map.get(&account))
+                .cloned()
+                .unwrap_or_else(|| catalog_for_account_mode(&account, &registered, false));
+            (account, catalog)
+        })
+        .collect()
+}
+
+/// Runs one background catalog refresh if none is in flight and the cached list is older than an
+/// hour. Call off the UI thread.
+pub fn refresh_catalogs_if_due(
+    room: Option<&Path>,
+    settings: &Settings,
+) -> Option<BTreeMap<String, AccountCatalog>> {
+    let coord = coordinator();
+    {
+        let mut gate = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !gate.try_begin(Utc::now()) {
+            return None;
+        }
+    }
+    let guard = InFlightGuard { finished: false };
+    let fresh = load_catalogs_with_refresh(room, settings, true);
+    let merged = {
+        let mut gate = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        let merged = gate.finish(Utc::now(), fresh);
+        guard.disarm();
+        coord.done.notify_all();
+        merged
+    };
+    Some(merged)
+}
+
+/// If a refresh is due, runs it; if one is already running on another worker thread, waits for it
+/// and returns the resulting cached catalogs. Returns `None` when the cache is already fresh and
+/// no refresh is running. Call off the UI thread.
+pub fn wait_or_refresh_catalogs(
+    room: Option<&Path>,
+    settings: &Settings,
+) -> Option<BTreeMap<String, AccountCatalog>> {
+    if let Some(refreshed) = refresh_catalogs_if_due(room, settings) {
+        return Some(refreshed);
+    }
+    let coord = coordinator();
+    let mut gate = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !gate.is_in_flight() {
+        return None;
+    }
+    while gate.is_in_flight() {
+        gate = coord.done.wait(gate).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(gate);
+    Some(cached_catalogs(room, settings))
+}
+
+/// Spawns one worker thread to refresh the catalog when Settings opens and the cached list is
+/// older than an hour. Never blocks the UI thread and never starts a second concurrent refresh.
+pub fn spawn_refresh_if_stale() {
+    if cfg!(test) {
+        return;
+    }
+    let coord = coordinator();
+    {
+        let mut gate = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !gate.try_begin(Utc::now()) {
+            return;
+        }
+    }
+    let guard = InFlightGuard { finished: false };
+    let spawned = std::thread::Builder::new()
+        .name("catalog-refresh".into())
+        .spawn(move || {
+            let settings = settings::path()
+                .and_then(|path| SettingsFile::load(&path).ok())
+                .map(|file| file.settings().clone())
+                .unwrap_or_default();
+            let fresh = load_catalogs_with_refresh(None, &settings, true);
+            let mut gate = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = gate.finish(Utc::now(), fresh);
+            guard.disarm();
+            coord.done.notify_all();
+        });
+    if spawned.is_err() {
+        // `guard` was moved into the closure only when `spawn` took ownership; if `Builder::spawn`
+        // failed, it returns `Err` after dropping the closure and its `InFlightGuard`, which aborts
+        // `in_flight` automatically.
+    }
+}
+
+/// How long the background refresh loop should sleep before its next pass.
+pub fn next_refresh_delay() -> Duration {
+    let delay = {
+        let gate = coordinator()
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gate.next_refresh_in(Utc::now())
+    };
+    let floor = Duration::from_secs(60);
+    let max = CATALOG_REFRESH_INTERVAL
+        .to_std()
+        .unwrap_or(Duration::from_secs(3600));
+    delay.clamp(floor, max)
 }
 
 /// Builds the page state from loaded catalogs and current settings. Any account added to
@@ -594,8 +967,7 @@ pub fn build_page_from_catalogs(
             .cloned()
             .unwrap_or_else(|| AccountCatalog {
                 program: models::program_of(account).to_owned(),
-                models: Vec::new(),
-                efforts: Vec::new(),
+                ..AccountCatalog::default()
             })
     })
 }
@@ -611,6 +983,9 @@ pub fn build_page(
         .into_iter()
         .map(|account| {
             let catalog = catalog_for(account);
+            // A model is Unavailable only when the refresh for its agent succeeded and the model
+            // is missing from it.
+            let mark_unavailable = catalog.refreshed && !catalog.models.is_empty();
             let perms = settings.model_permissions.get(account);
             let default = settings.call_defaults.get(account);
             let default_model = default.and_then(|entry| entry.first_model());
@@ -665,7 +1040,7 @@ pub fn build_page(
                     builtin,
                     effective,
                     starred,
-                    unavailable: true,
+                    unavailable: mark_unavailable,
                 });
             }
 
@@ -716,7 +1091,7 @@ pub fn build_page(
                     builtin,
                     effective,
                     starred,
-                    unavailable: true,
+                    unavailable: mark_unavailable,
                 });
             }
 
@@ -725,6 +1100,8 @@ pub fn build_page(
                 program: catalog.program,
                 models,
                 efforts,
+                updated_at: catalog.updated_at,
+                error: catalog.error,
             }
         })
         .collect();
@@ -760,6 +1137,7 @@ pub fn run_action_on_disk(
 mod tests {
     use std::fs;
 
+    use chrono::TimeDelta;
     use roomia_core::settings::{AccountPermissions, CallDefault};
     use serde_json::json;
 
@@ -772,6 +1150,10 @@ mod tests {
             program: program.to_owned(),
             models: catalog_entries(&choices),
             efforts: supported_efforts(program, &Catalog::default(), &choices),
+            updated_at: None,
+            attempted_at: None,
+            error: None,
+            refreshed: true,
         }
     }
 
@@ -1164,5 +1546,182 @@ mod tests {
             saved.settings().model_mark("claude", "claude-opus-5-5"),
             ModelPermission::Direct
         );
+    }
+
+    fn codex_catalog(
+        ids: &[&str],
+        updated_at: Option<DateTime<Utc>>,
+        attempted_at: Option<DateTime<Utc>>,
+        error: Option<&str>,
+        refreshed: bool,
+    ) -> AccountCatalog {
+        AccountCatalog {
+            program: "codex".into(),
+            models: ids
+                .iter()
+                .map(|id| CatalogEntry {
+                    id: (*id).to_owned(),
+                    label: display_name(id),
+                })
+                .collect(),
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+            updated_at,
+            attempted_at,
+            error: error.map(str::to_owned),
+            refreshed,
+        }
+    }
+
+    #[test]
+    fn failed_refresh_keeps_previous_list_and_does_not_mark_unavailable() {
+        let t0 = Utc::now() - TimeDelta::hours(2);
+        let t1 = t0 + TimeDelta::hours(1);
+        let mut gate = CatalogRefreshGate::default();
+        assert!(gate.try_begin(t0));
+        let first = BTreeMap::from([(
+            "codex".into(),
+            codex_catalog(
+                &["gpt-6-sol", "gpt-6.2-sol"],
+                Some(t0),
+                Some(t0),
+                None,
+                true,
+            ),
+        )]);
+        gate.finish(t0, first);
+
+        assert!(gate.try_begin(t1));
+        let failed = BTreeMap::from([(
+            "codex".into(),
+            codex_catalog(&[], None, Some(t1), Some("network timeout"), false),
+        )]);
+        let merged = gate.finish(t1, failed);
+        let codex = &merged["codex"];
+        let ids: Vec<&str> = codex.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gpt-6-sol", "gpt-6.2-sol"]);
+        assert_eq!(codex.updated_at, Some(t0));
+        assert_eq!(codex.error.as_deref(), Some("network timeout"));
+        assert!(!codex.refreshed);
+
+        let mut settings = Settings::default();
+        settings.model_permissions.insert(
+            "codex".into(),
+            AccountPermissions {
+                models: BTreeMap::from([
+                    ("gpt-6-sol".into(), ModelPermission::Direct),
+                    ("gpt-5-retired".into(), ModelPermission::Blocked),
+                ]),
+                efforts: BTreeMap::new(),
+            },
+        );
+        let page = build_page_from_catalogs(&merged, &settings);
+        let block = &page.accounts[0];
+        assert!(block.models.iter().all(|row| !row.unavailable));
+        assert_eq!(
+            block.catalog_status(t0 + TimeDelta::minutes(12)),
+            "Could not update: network timeout (Updated 12 min ago)"
+        );
+    }
+
+    #[test]
+    fn empty_list_does_not_mark_everything_unavailable() {
+        let t0 = Utc::now() - TimeDelta::hours(1);
+        let mut settings = Settings::default();
+        settings.model_permissions.insert(
+            "codex".into(),
+            AccountPermissions {
+                models: BTreeMap::from([
+                    ("gpt-6-sol".into(), ModelPermission::Direct),
+                    ("gpt-6.2-sol".into(), ModelPermission::Ask),
+                ]),
+                efforts: BTreeMap::from([("high".into(), ModelPermission::Direct)]),
+            },
+        );
+
+        // Even if a caller passes an empty list with `refreshed: true`, nothing becomes
+        // Unavailable and merging keeps a previous good list.
+        let empty = codex_catalog(&[], None, Some(t0), None, true);
+        let page = build_page(&["codex".into()], &settings, |_| empty.clone());
+        let block = &page.accounts[0];
+        assert!(block.models.iter().all(|row| !row.unavailable));
+        assert!(block.efforts.iter().all(|row| !row.unavailable));
+
+        let prev = codex_catalog(
+            &["gpt-6-sol", "gpt-6.2-sol"],
+            Some(t0 - TimeDelta::hours(1)),
+            Some(t0 - TimeDelta::hours(1)),
+            None,
+            true,
+        );
+        let merged = merge_account_catalog(Some(&prev), empty);
+        assert_eq!(merged.models.len(), 2);
+        assert!(!merged.refreshed);
+        assert_eq!(merged.error.as_deref(), Some("returned no models"));
+    }
+
+    #[test]
+    fn successful_refresh_without_a_model_marks_it_unavailable() {
+        let t0 = Utc::now() - TimeDelta::minutes(12);
+        let mut settings = Settings::default();
+        settings.model_permissions.insert(
+            "codex".into(),
+            AccountPermissions {
+                models: BTreeMap::from([
+                    ("gpt-6-sol".into(), ModelPermission::Blocked),
+                    ("gpt-6.2-sol".into(), ModelPermission::Direct),
+                ]),
+                efforts: BTreeMap::new(),
+            },
+        );
+        let refreshed = BTreeMap::from([(
+            "codex".into(),
+            codex_catalog(&["gpt-6.2-sol"], Some(t0), Some(t0), None, true),
+        )]);
+        let page = build_page_from_catalogs(&refreshed, &settings);
+        let block = &page.accounts[0];
+        let kept = block.models.iter().find(|r| r.id == "gpt-6.2-sol").unwrap();
+        let vanished = block.models.iter().find(|r| r.id == "gpt-6-sol").unwrap();
+        assert!(!kept.unavailable);
+        assert!(vanished.unavailable);
+        assert_eq!(
+            block.catalog_status(t0 + TimeDelta::minutes(12)),
+            "Updated 12 min ago"
+        );
+    }
+
+    #[test]
+    fn hourly_throttle_and_single_flight_gate() {
+        let t0 = Utc::now();
+        let mut gate = CatalogRefreshGate::default();
+        assert!(gate.try_begin(t0));
+        // At most one refresh at a time.
+        assert!(!gate.try_begin(t0));
+        assert!(!gate.try_begin(t0 + TimeDelta::hours(2)));
+
+        let pass = BTreeMap::from([(
+            "codex".into(),
+            codex_catalog(&["gpt-6-sol"], Some(t0), Some(t0), None, true),
+        )]);
+        gate.finish(t0, pass);
+
+        // Throttled for one hour after completion.
+        assert!(!gate.try_begin(t0 + TimeDelta::minutes(59)));
+        assert!(gate.next_refresh_in(t0 + TimeDelta::minutes(59)) >= Duration::from_secs(60));
+        // Allowed once an hour has elapsed.
+        assert!(gate.try_begin(t0 + TimeDelta::hours(1)));
+        gate.abort();
+        assert!(!gate.is_in_flight());
+
+        // If startup reused a 50-minute-old disk cache, the next refresh is due in 10 minutes.
+        let mut warm_gate = CatalogRefreshGate::default();
+        assert!(warm_gate.try_begin(t0));
+        let disk_ts = t0 - TimeDelta::minutes(50);
+        let warm = BTreeMap::from([(
+            "codex".into(),
+            codex_catalog(&["gpt-6-sol"], Some(disk_ts), Some(disk_ts), None, true),
+        )]);
+        warm_gate.finish(t0, warm);
+        assert!(!warm_gate.try_begin(t0 + TimeDelta::minutes(9)));
+        assert!(warm_gate.try_begin(t0 + TimeDelta::minutes(10)));
     }
 }

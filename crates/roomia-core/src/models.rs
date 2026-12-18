@@ -1,8 +1,9 @@
 //! The models the Settings "Default model" dropdown knows for an account, and what is known about
 //! the account's access to each ([`ModelState`]).
 //!
-//! Settings refreshes the CLI catalogs at most once a day. Picker lookups use the resulting
-//! snapshot or the static tables when data is unavailable.
+//! Roomia refreshes the CLI catalogs at most once an hour. Picker lookups use the resulting
+//! snapshot (keeping the last good list when a refresh fails) or the static tables when data is
+//! unavailable.
 
 use roomia_platform::fs::FileLock as _;
 use std::{
@@ -17,10 +18,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     adapter::{self, Config, Effort},
-    adapters::{codex, devin, opencode},
+    adapters::{codex, cursor, devin, opencode},
     plans::{self, CODEX_INCLUDED, OPENCODE_FREE},
     quota::cache_dir,
 };
+
+/// How often a CLI model catalog is refreshed.
+pub const CATALOG_REFRESH_INTERVAL: TimeDelta = TimeDelta::hours(1);
 
 /// What is known about the account's access to a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,7 +247,7 @@ fn lists_the_account(program: &str) -> bool {
 
 /// Whether a list the caller read overrides the fallback: only for agents whose CLI or cache
 /// gives a real list.
-fn has_real_list(program: &str) -> bool {
+pub fn has_real_list(program: &str) -> bool {
     matches!(program, "agy" | "codex" | "cursor" | "devin" | "opencode")
 }
 
@@ -425,12 +429,36 @@ pub fn models_for_listed(agent: &str, plan: &str, listed: &[String]) -> Vec<Mode
 }
 
 /// A snapshot of the models and efforts reported by a CLI.
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Catalog {
     entries: Vec<CatalogModel>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+/// One account's catalog together with its freshness and the last refresh error, if any.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogSnapshot {
+    pub catalog: Catalog,
+    /// Timestamp of the last successful refresh.
+    pub updated_at: Option<DateTime<Utc>>,
+    /// Timestamp of the last refresh attempt (success or failure), used for the hourly throttle.
+    pub attempted_at: Option<DateTime<Utc>>,
+    /// Error text from the latest failed or empty refresh attempt.
+    pub error: Option<String>,
+    /// True only when the latest refresh for this agent succeeded with a non-empty list.
+    pub refreshed: bool,
+}
+
+impl CatalogSnapshot {
+    /// True when no refresh attempt has happened within [`CATALOG_REFRESH_INTERVAL`].
+    pub fn is_stale(&self, now: DateTime<Utc>) -> bool {
+        !self
+            .attempted_at
+            .or(self.updated_at)
+            .is_some_and(|at| at <= now && now - at < CATALOG_REFRESH_INTERVAL)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct CatalogModel {
     pub id: String,
     pub label: Option<String>,
@@ -447,8 +475,26 @@ impl Catalog {
         (!entries.is_empty()).then_some(Self { entries })
     }
 
-    /// Refresh a supported account's picker catalog if the cached attempt is a day old.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Refresh a supported account's picker catalog if the cached attempt is an hour old.
     pub fn load(program: &str, config: &Config) -> Self {
+        Self::load_snapshot(program, config).catalog
+    }
+
+    /// Read the account catalog without running a CLI.
+    pub fn cached(program: &str, config: &Config) -> Self {
+        if cfg!(test) {
+            return Self::default();
+        }
+        Self::cached_snapshot(program, config).catalog
+    }
+
+    /// Refresh a supported account's picker catalog if the cached attempt is an hour old,
+    /// returning the last good list along with its update timestamp and any refresh error.
+    pub fn load_snapshot(program: &str, config: &Config) -> CatalogSnapshot {
         match program {
             "agy" | "codex" => {
                 let mut cmd = catalog_command(program, config);
@@ -460,32 +506,67 @@ impl Catalog {
                     codex::parse_debug_models
                 };
                 update_cache::<CatalogCache<Self>>(&catalog_path(program, config), |cache| {
-                    cache.refresh(Utc::now(), || capture_catalog(cmd, parse, CATALOG_TIMEOUT))
+                    cache.refresh_result(Utc::now(), || {
+                        capture_catalog_result(cmd, parse, CATALOG_TIMEOUT)
+                    })
                 })
-                .current()
-                .cloned()
+                .into_snapshot(Clone::clone)
             }
-            "devin" => devin::picker_catalog(&config.home, true),
-            "opencode" => opencode::picker_catalog(config, true),
-            _ => None,
+            "cursor" => {
+                let path = cache_dir(&config.home).join("cursor-models.json");
+                let mut cmd = Command::new(cursor::CLI);
+                cmd.arg("--list-models")
+                    .env("NO_COLOR", "1")
+                    .env_remove("CURSOR_API_KEY");
+                update_cache::<CatalogCache<Vec<String>>>(&path, |cache| {
+                    cache.refresh_result(Utc::now(), || {
+                        capture_catalog_result(cmd, parse_cursor, CATALOG_TIMEOUT)
+                    })
+                })
+                .into_snapshot(|ids| catalog_from_ids(ids))
+            }
+            "devin" => {
+                let catalog = devin::picker_catalog(&config.home, true).unwrap_or_default();
+                let meta: CatalogMeta =
+                    read_cache(&cache_dir(&config.home).join("devin-models.json"));
+                meta.into_snapshot(catalog)
+            }
+            "opencode" => {
+                let catalog = opencode::picker_catalog(config, true).unwrap_or_default();
+                let path = account_cache(&config.home, config.config_dir.as_deref())
+                    .join("opencode-models.json");
+                let meta: OpencodeCatalogMeta = read_cache(&path);
+                meta.picker.into_snapshot(catalog)
+            }
+            _ => CatalogSnapshot::default(),
         }
-        .unwrap_or_default()
     }
 
-    /// Read the account catalog without running a CLI.
-    pub fn cached(program: &str, config: &Config) -> Self {
-        if cfg!(test) {
-            return Self::default();
-        }
+    /// Read the account's cached catalog snapshot without running a CLI.
+    pub fn cached_snapshot(program: &str, config: &Config) -> CatalogSnapshot {
         match program {
             "agy" | "codex" => read_cache::<CatalogCache<Self>>(&catalog_path(program, config))
-                .current()
-                .cloned(),
-            "devin" => devin::picker_catalog(&config.home, false),
-            "opencode" => opencode::picker_catalog(config, false),
-            _ => None,
+                .into_snapshot(Clone::clone),
+            "cursor" => {
+                let path = cache_dir(&config.home).join("cursor-models.json");
+                read_cache::<CatalogCache<Vec<String>>>(&path)
+                    .into_snapshot(|ids| catalog_from_ids(ids))
+            }
+            "devin" => {
+                let catalog = devin::picker_catalog(&config.home, false).unwrap_or_default();
+                let meta: CatalogMeta =
+                    read_cache(&cache_dir(&config.home).join("devin-models.json"));
+                meta.into_snapshot(catalog)
+            }
+            "opencode" => {
+                let catalog = opencode::picker_catalog(config, false).unwrap_or_default();
+                let path = account_cache(&config.home, config.config_dir.as_deref())
+                    .join("opencode-models.json");
+                let meta: OpencodeCatalogMeta = read_cache(&path);
+                meta.picker.into_snapshot(catalog)
+            }
+            _ => CatalogSnapshot::default(),
         }
-        .unwrap_or_default()
     }
 
     pub fn choices(&self, program: &str, plan: &str) -> Vec<ModelChoice> {
@@ -680,51 +761,211 @@ pub(crate) fn capture_catalog<T>(
     parse: impl FnOnce(&str) -> Option<T>,
     timeout: Duration,
 ) -> Option<T> {
-    let output = adapter::capture_model_catalog(cmd, timeout).ok()?;
+    capture_catalog_result(cmd, parse, timeout).ok()
+}
+
+pub(crate) fn capture_catalog_result<T>(
+    cmd: Command,
+    parse: impl FnOnce(&str) -> Option<T>,
+    timeout: Duration,
+) -> Result<T, String> {
+    let output =
+        adapter::capture_model_catalog(cmd, timeout).map_err(|error| format!("{error:#}"))?;
     if !output.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.lines().map(str::trim).find(|line| !line.is_empty());
+        return Err(match (detail, output.status.code()) {
+            (Some(line), _) => line.to_owned(),
+            (None, Some(code)) => format!("exited with status {code}"),
+            (None, None) => "command failed".to_owned(),
+        });
     }
-    parse(std::str::from_utf8(&output.stdout).ok()?)
+    let stdout =
+        std::str::from_utf8(&output.stdout).map_err(|_| "invalid UTF-8 output".to_owned())?;
+    parse(stdout).ok_or_else(|| "returned no models".to_owned())
+}
+
+fn parse_cursor(text: &str) -> Option<Vec<String>> {
+    let mut models = Vec::new();
+    for line in text.lines() {
+        let Some((id, _)) = line.trim().split_once(" - ") else {
+            continue;
+        };
+        let id = id.trim();
+        if !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+            && !models.iter().any(|known| known == id)
+        {
+            models.push(id.to_owned());
+        }
+    }
+    (!models.is_empty()).then_some(models)
+}
+
+fn catalog_from_ids(ids: &[String]) -> Catalog {
+    let entries = ids
+        .iter()
+        .map(|id| CatalogModel {
+            id: id.clone(),
+            ..CatalogModel::default()
+        })
+        .collect();
+    Catalog::from_entries(entries).unwrap_or_default()
+}
+
+pub(crate) trait CatalogData {
+    fn is_empty_data(&self) -> bool;
+}
+
+impl CatalogData for Catalog {
+    fn is_empty_data(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl<E> CatalogData for Vec<E> {
+    fn is_empty_data(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CatalogMeta {
+    read_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    failed: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl CatalogMeta {
+    fn into_snapshot(self, catalog: Catalog) -> CatalogSnapshot {
+        let has_models = !catalog.is_empty();
+        let updated_at = self.updated_at.or_else(|| {
+            (!self.failed && has_models)
+                .then_some(self.read_at)
+                .flatten()
+        });
+        let error = self.failed.then(|| {
+            self.error
+                .unwrap_or_else(|| "could not read models".to_owned())
+        });
+        CatalogSnapshot {
+            catalog,
+            updated_at,
+            attempted_at: self.read_at,
+            error,
+            refreshed: !self.failed && has_models,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct OpencodeCatalogMeta {
+    #[serde(default)]
+    picker: CatalogMeta,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct CatalogCache<T> {
     read_at: Option<DateTime<Utc>>,
     #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub models: T,
     #[serde(default)]
     failed: bool,
+    #[serde(default)]
+    error: Option<String>,
 }
 
-impl<T: Default> CatalogCache<T> {
+impl<T: Default + CatalogData> CatalogCache<T> {
     pub fn refresh(&mut self, now: DateTime<Utc>, fetch: impl FnOnce() -> Option<T>) -> bool {
+        self.refresh_result(now, || {
+            fetch().ok_or_else(|| "could not read models".to_owned())
+        })
+    }
+
+    pub fn refresh_result(
+        &mut self,
+        now: DateTime<Utc>,
+        fetch: impl FnOnce() -> Result<T, String>,
+    ) -> bool {
         if self
             .read_at
-            .is_some_and(|at| at <= now && now - at < TimeDelta::days(1))
+            .is_some_and(|at| at <= now && now - at < CATALOG_REFRESH_INTERVAL)
         {
             return false;
         }
+        // Preserve the successful timestamp for cache files written before `updated_at` existed.
+        if self.updated_at.is_none() && !self.failed && !self.models.is_empty_data() {
+            self.updated_at = self.read_at;
+        }
         match fetch() {
-            Some(models) => {
+            Ok(models) if !models.is_empty_data() => {
                 self.models = models;
+                self.updated_at = Some(now);
                 self.failed = false;
+                self.error = None;
             }
-            None => self.failed = true,
+            Ok(_) => {
+                self.failed = true;
+                self.error = Some("returned no models".to_owned());
+            }
+            Err(error) => {
+                self.failed = true;
+                self.error = Some(error);
+            }
         }
         self.read_at = Some(now);
         true
     }
 
+    /// Returns the last good list whenever one is present, even if a later refresh failed.
     pub fn current(&self) -> Option<&T> {
-        (!self.failed).then_some(&self.models)
+        (!self.models.is_empty_data()).then_some(&self.models)
     }
 
-    /// A cache filled by a read made elsewhere, so its next refresh is a day away.
+    pub fn updated_at(&self) -> Option<DateTime<Utc>> {
+        self.updated_at.or_else(|| {
+            (!self.failed && !self.models.is_empty_data())
+                .then_some(self.read_at)
+                .flatten()
+        })
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.failed
+            .then(|| self.error.as_deref().unwrap_or("could not read models"))
+    }
+
+    pub(crate) fn into_snapshot(self, to_catalog: impl FnOnce(&T) -> Catalog) -> CatalogSnapshot {
+        let catalog = self.current().map(to_catalog).unwrap_or_default();
+        let has_models = !catalog.is_empty();
+        let updated_at = self.updated_at();
+        let error = self.last_error().map(str::to_owned);
+        CatalogSnapshot {
+            catalog,
+            updated_at,
+            attempted_at: self.read_at,
+            error,
+            refreshed: !self.failed && has_models,
+        }
+    }
+
+    /// A cache filled by a read made elsewhere, so its next refresh is an hour away.
     pub fn fetched(now: DateTime<Utc>, models: T) -> Self {
+        let has_models = !models.is_empty_data();
         Self {
             read_at: Some(now),
+            updated_at: has_models.then_some(now),
             models,
-            failed: false,
+            failed: !has_models,
+            error: (!has_models).then(|| "returned no models".to_owned()),
         }
     }
 
@@ -871,18 +1112,24 @@ mod tests {
     }
 
     #[test]
-    fn failed_catalog_command_falls_back_and_is_cached_for_a_day() -> anyhow::Result<()> {
+    fn failed_and_empty_catalog_refreshes_keep_previous_list_and_throttle_hourly()
+    -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("agy-models.json");
         let now = Utc::now();
         let mut cmd = Command::new("sh");
         cmd.args([
             "-c",
-            "printf 'gemini-5-argon-high\\tGemini 5 Argon (High)\\n'; exit 1",
+            "printf 'gemini-5-argon-high\\tGemini 5 Argon (High)\\n'; echo 'auth failed' >&2; exit 1",
         ]);
         let cache = update_cache::<CatalogCache<Catalog>>(&path, |cache| {
-            cache.refresh(now, || capture_catalog(cmd, parse_agy, CATALOG_TIMEOUT))
+            cache.refresh_result(now, || {
+                capture_catalog_result(cmd, parse_agy, CATALOG_TIMEOUT)
+            })
         });
+        assert!(cache.current().is_none());
+        assert_eq!(cache.updated_at(), None);
+        assert_eq!(cache.last_error(), Some("auth failed"));
         let catalog = cache.current().cloned().unwrap_or_default();
         assert_eq!(
             catalog.choices("agy", "AI Pro"),
@@ -892,12 +1139,17 @@ mod tests {
             catalog.efforts_for("agy", "gemini-4-carbon"),
             ["low", "medium", "high"]
         );
+
+        // Throttled within an hour.
         let cache = update_cache::<CatalogCache<Catalog>>(&path, |cache| {
-            cache.refresh(now + TimeDelta::hours(1), || panic!("retried too early"))
+            cache.refresh(now + TimeDelta::minutes(59), || panic!("retried too early"))
         });
         assert!(cache.current().is_none());
+
+        // Allowed after an hour; succeeds and records updated_at.
+        let ok_at = now + TimeDelta::hours(1);
         let cache = update_cache::<CatalogCache<Catalog>>(&path, |cache| {
-            cache.refresh(now + TimeDelta::days(1), || {
+            cache.refresh(ok_at, || {
                 parse_agy("gemini-5-argon-high\tGemini 5 Argon (High)")
             })
         });
@@ -908,14 +1160,41 @@ mod tests {
                 .efforts_for("agy", "gemini-5-argon"),
             ["high"]
         );
+        assert_eq!(cache.updated_at(), Some(ok_at));
+        assert_eq!(cache.last_error(), None);
+
+        // Subsequent failed refresh keeps the previous good list, keeps updated_at, and stores the
+        // error while marking the snapshot as not refreshed.
+        let fail_at = ok_at + TimeDelta::hours(1);
         let cache = update_cache::<CatalogCache<Catalog>>(&path, |cache| {
-            cache.refresh(now + TimeDelta::days(2), || None)
+            cache.refresh_result(fail_at, || Err("network down".to_owned()))
         });
-        assert!(cache.current().is_none());
         assert_eq!(
-            cache.models.choices("agy", "AI Pro")[0].id,
+            cache.current().unwrap().choices("agy", "AI Pro")[0].id,
             "gemini-5-argon"
         );
+        assert_eq!(cache.updated_at(), Some(ok_at));
+        assert_eq!(cache.last_error(), Some("network down"));
+        let snap = cache.into_snapshot(Clone::clone);
+        assert!(!snap.refreshed);
+        assert_eq!(snap.updated_at, Some(ok_at));
+        assert_eq!(snap.error.as_deref(), Some("network down"));
+
+        // Empty list after another hour also keeps the previous good list and does not count as a
+        // successful refresh.
+        let empty_at = fail_at + TimeDelta::hours(1);
+        let cache = update_cache::<CatalogCache<Catalog>>(&path, |cache| {
+            cache.refresh_result(empty_at, || Ok(Catalog::default()))
+        });
+        assert_eq!(
+            cache.current().unwrap().choices("agy", "AI Pro")[0].id,
+            "gemini-5-argon"
+        );
+        assert_eq!(cache.updated_at(), Some(ok_at));
+        assert_eq!(cache.last_error(), Some("returned no models"));
+        let snap = cache.into_snapshot(Clone::clone);
+        assert!(!snap.refreshed);
+        assert_eq!(snap.updated_at, Some(ok_at));
         Ok(())
     }
 

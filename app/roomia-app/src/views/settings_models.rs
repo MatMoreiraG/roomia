@@ -2,6 +2,9 @@
 //!
 //! Thin rendering and async save/load glue on top of `state::settings_models`.
 
+use std::collections::BTreeMap;
+
+use chrono::Utc;
 use gpui::{
     AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled, div, prelude::*, px,
@@ -15,33 +18,48 @@ use super::{
 };
 use crate::state::{
     settings_models::{
-        self, AccountModelsBlock, ModelAction, PermissionRow, build_page_from_catalogs, text,
+        self, AccountCatalog, AccountModelsBlock, ModelAction, PermissionRow,
+        build_page_from_catalogs, text,
     },
     settings_view::{Page, Status, room_folder},
 };
 
 impl SettingsWindow {
-    /// Loads the account catalogs (and optionally re-reads `settings.json`) off the UI thread.
+    /// Applies a freshly completed background catalog refresh from the main window.
+    pub(super) fn sync_model_catalogs(
+        &mut self,
+        catalogs: BTreeMap<String, AccountCatalog>,
+        cx: &mut Context<Self>,
+    ) {
+        self.models_ui.catalogs = Some(catalogs);
+        cx.notify();
+    }
+
+    /// Loads the cached account catalogs (and optionally re-reads `settings.json`) off the UI
+    /// thread, then triggers or awaits at most one background refresh when the cache is older than
+    /// an hour.
     pub(super) fn read_models_page(&mut self, reloaded: bool, cx: &mut Context<Self>) {
         let room = self.room.as_deref().map(room_folder);
         let settings = (*self.settings).clone();
         let settings_path = reloaded.then(|| self.settings_path.clone()).flatten();
         cx.spawn(async move |this, cx| {
-            let (reread, catalogs) = cx
+            let room_for_cached = room.clone();
+            let (reread, catalogs, latest_settings) = cx
                 .background_executor()
                 .spawn(async move {
                     let reread = settings_path
                         .as_deref()
                         .map(settings_models::load_settings_file);
                     let latest = match &reread {
-                        Some(Ok(file)) => file.settings(),
-                        _ => &settings,
+                        Some(Ok(file)) => file.settings().clone(),
+                        _ => settings,
                     };
-                    let catalogs = settings_models::load_catalogs(room.as_deref(), latest);
-                    (reread, catalogs)
+                    let catalogs =
+                        settings_models::cached_catalogs(room_for_cached.as_deref(), &latest);
+                    (reread, catalogs, latest)
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| {
+            let alive = this.update(cx, |app, cx| {
                 if let Some(read) = reread {
                     app.apply_settings(read);
                 }
@@ -51,6 +69,21 @@ impl SettingsWindow {
                 }
                 cx.notify();
             });
+            if alive.is_err() {
+                return;
+            }
+            let updated = cx
+                .background_executor()
+                .spawn(async move {
+                    settings_models::wait_or_refresh_catalogs(room.as_deref(), &latest_settings)
+                })
+                .await;
+            if let Some(catalogs) = updated {
+                let _ = this.update(cx, |app, cx| {
+                    app.models_ui.catalogs = Some(catalogs);
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -199,6 +232,30 @@ impl SettingsWindow {
             },
         );
 
+        let status_line = block.catalog_status(Utc::now());
+        let has_error = block.error.is_some();
+        let mut status_el = div()
+            .id(ElementId::NamedInteger(
+                "models-account-status".into(),
+                index as u64,
+            ))
+            .pl(px(s.pad))
+            .pb(px(2.0))
+            .text_size(px(s.text_small))
+            .text_color(hsla(if has_error { c.warn } else { c.faint }))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(status_line.clone());
+        if has_error {
+            status_el = status_el.tooltip(wrapped_tip(
+                status_line.into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                320.,
+            ));
+        }
+
         let mut container = div()
             .flex()
             .flex_col()
@@ -208,7 +265,8 @@ impl SettingsWindow {
             .border_1()
             .border_color(hsla(c.line_soft))
             .bg(hsla(c.raised.alpha(0.35)))
-            .child(header);
+            .child(header)
+            .child(status_el);
 
         if expanded {
             let mut body = div()
