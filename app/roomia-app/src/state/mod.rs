@@ -71,6 +71,7 @@ pub mod rooms;
 pub mod settings;
 pub mod settings_budgets;
 pub mod settings_controls;
+pub mod settings_models;
 pub mod settings_roles;
 pub mod settings_view;
 pub mod sysload;

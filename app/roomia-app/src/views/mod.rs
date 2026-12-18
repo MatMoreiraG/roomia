@@ -27,6 +27,7 @@ mod quota;
 mod room_menu;
 mod settings;
 pub mod settings_controls;
+mod settings_models;
 mod sidebar;
 mod terminal;
 mod widgets;

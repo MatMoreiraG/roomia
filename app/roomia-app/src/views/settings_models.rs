@@ -1,0 +1,495 @@
+//! GPUI view for the Settings "Models and defaults" page.
+//!
+//! Thin rendering and async save/load glue on top of `state::settings_models`.
+
+use gpui::{
+    AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Styled, div, prelude::*, px,
+};
+use roomia_core::settings::{ModelPermission, SaveError};
+
+use super::{
+    settings::{FILE_PAGE_INSET, SettingsWindow},
+    settings_controls::{self, GroupEvent},
+    widgets::{hsla, wrapped_tip},
+};
+use crate::state::{
+    settings_models::{
+        self, AccountModelsBlock, ModelAction, PermissionRow, build_page_from_catalogs, text,
+    },
+    settings_view::{Page, Status, room_folder},
+};
+
+impl SettingsWindow {
+    /// Loads the account catalogs (and optionally re-reads `settings.json`) off the UI thread.
+    pub(super) fn read_models_page(&mut self, reloaded: bool, cx: &mut Context<Self>) {
+        let room = self.room.as_deref().map(room_folder);
+        let settings = (*self.settings).clone();
+        let settings_path = reloaded.then(|| self.settings_path.clone()).flatten();
+        cx.spawn(async move |this, cx| {
+            let (reread, catalogs) = cx
+                .background_executor()
+                .spawn(async move {
+                    let reread = settings_path
+                        .as_deref()
+                        .map(settings_models::load_settings_file);
+                    let latest = match &reread {
+                        Some(Ok(file)) => file.settings(),
+                        _ => &settings,
+                    };
+                    let catalogs = settings_models::load_catalogs(room.as_deref(), latest);
+                    (reread, catalogs)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(read) = reread {
+                    app.apply_settings(read);
+                }
+                app.models_ui.catalogs = Some(catalogs);
+                if reloaded && app.view.page == Page::Models {
+                    app.view.status = Some(Status::Reloaded);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Saves one model/effort mark or default star change to `settings.json` off the UI thread.
+    pub(super) fn run_model_action(
+        &mut self,
+        action: ModelAction,
+        keep_mine: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view.busy {
+            return;
+        }
+        let current = self.settings_file.clone();
+        let path = self.settings_path.clone();
+        self.view.busy = true;
+        self.view.status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let job = action.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    settings_models::run_action_on_disk(
+                        current.as_ref(),
+                        path.as_deref(),
+                        &job,
+                        keep_mine,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.view.busy = false;
+                match result {
+                    Ok((file, changed)) => {
+                        app.apply_settings(Ok(file));
+                        if changed && app.view.page == Page::Models {
+                            app.view.status = Some(Status::Done(action.label()));
+                        }
+                    }
+                    Err(SaveError::ChangedOnDisk) => {
+                        if app.view.page == Page::Models {
+                            app.view.status = Some(Status::ModelsConflict(action));
+                        }
+                    }
+                    Err(error) => {
+                        if app.view.page == Page::Models {
+                            app.view.status =
+                                Some(Status::Problem(format!("{}: {error}", action.label())));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The "Models and defaults" page: title, file header, and one expandable block per account.
+    pub(super) fn models_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+
+        let mut list = div()
+            .id("settings-rows-Models")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(FILE_PAGE_INSET))
+            .py(px(s.pad_small))
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .pb(px(s.tiny))
+                    .child(text::page_help()),
+            );
+
+        match &self.models_ui.catalogs {
+            None => {
+                list = list.child(
+                    div()
+                        .text_size(px(s.text_label))
+                        .text_color(hsla(c.faint))
+                        .child(text::loading()),
+                );
+            }
+            Some(catalogs) => {
+                let page = build_page_from_catalogs(catalogs, &self.settings);
+                for (index, block) in page.accounts.iter().enumerate() {
+                    list = list.child(self.account_block(index, block, cx));
+                }
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(hsla(theme.backdrop(c.base)))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(FILE_PAGE_INSET))
+                    .pt(px(s.pad_small))
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .child(text::page_title()),
+            )
+            .child(self.file_header(Page::Models, cx))
+            .child(list)
+            .into_any_element()
+    }
+
+    /// One collapsible account block using `settings_controls::group_header`.
+    fn account_block(
+        &self,
+        index: usize,
+        block: &AccountModelsBlock,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let expanded = self.models_ui.is_expanded(&block.account);
+        let entity = cx.entity().downgrade();
+        let account_name = block.account.clone();
+        let header = settings_controls::group_header(
+            &theme,
+            ElementId::NamedInteger("models-account-header".into(), index as u64),
+            &block.header_title(),
+            None,
+            expanded,
+            move |GroupEvent::Toggled, _, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.models_ui.toggle(&account_name);
+                    cx.notify();
+                });
+            },
+        );
+
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .px(px(s.pad_small))
+            .py(px(s.tiny))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.line_soft))
+            .bg(hsla(c.raised.alpha(0.35)))
+            .child(header);
+
+        if expanded {
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap(px(s.tiny))
+                .pl(px(s.pad))
+                .pt(px(s.tiny))
+                .pb(px(s.small));
+
+            body = body.child(self.sub_heading(text::models_heading()));
+            if block.models.is_empty() {
+                body = body.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(text::no_models()),
+                );
+            } else {
+                for row in &block.models {
+                    body = body.child(self.permission_row(&block.account, false, row, cx));
+                }
+            }
+
+            if !block.efforts.is_empty() {
+                body = body.child(
+                    div()
+                        .pt(px(s.small))
+                        .child(self.sub_heading(text::efforts_heading())),
+                );
+                for row in &block.efforts {
+                    body = body.child(self.permission_row(&block.account, true, row, cx));
+                }
+            }
+
+            container = container.child(body);
+        }
+
+        container.into_any_element()
+    }
+
+    fn sub_heading(&self, label: &'static str) -> gpui::Div {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        div()
+            .text_size(px(s.text_small))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(c.muted))
+            .pb(px(2.0))
+            .child(label)
+    }
+
+    /// One model or effort row: star button, name (+ Unavailable pill + id), and 3-way control.
+    fn permission_row(
+        &self,
+        account: &str,
+        is_effort: bool,
+        row: &PermissionRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let kind = if is_effort { "effort" } else { "model" };
+
+        let star = self.star_button(account, is_effort, row, cx);
+        let three_way = self.three_way_control(account, is_effort, row, cx);
+
+        let show_id = !is_effort && row.label != row.id;
+        let title_line = div()
+            .flex()
+            .items_center()
+            .gap(px(s.small))
+            .child(
+                div()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(if row.unavailable { c.muted } else { c.text }))
+                    .child(row.label.clone()),
+            )
+            .when(row.unavailable, |el| {
+                el.child(
+                    div()
+                        .px(px(s.tiny))
+                        .rounded(px(theme.radii.button))
+                        .border_1()
+                        .border_color(hsla(c.warn.alpha(0.5)))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(text::unavailable()),
+                )
+            });
+
+        let name_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(title_line)
+            .when(show_id, |el| {
+                el.child(
+                    div()
+                        .font(self.fonts.mono.clone())
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(row.id.clone()),
+                )
+            });
+
+        div()
+            .id(SharedString::from(format!(
+                "models-row-{account}-{kind}-{}",
+                row.id
+            )))
+            .flex()
+            .items_center()
+            .gap(px(s.small))
+            .py(px(4.0))
+            .border_t_1()
+            .border_color(hsla(c.line_soft))
+            .child(star)
+            .child(name_col)
+            .child(three_way)
+            .into_any_element()
+    }
+
+    fn star_button(
+        &self,
+        account: &str,
+        is_effort: bool,
+        row: &PermissionRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let kind = if is_effort { "effort" } else { "model" };
+        let can_star = row.can_star();
+        let tip_text = if !can_star {
+            if is_effort {
+                text::star_blocked_effort_tip()
+            } else {
+                text::star_blocked_model_tip()
+            }
+        } else if row.starred {
+            text::star_default_tip()
+        } else {
+            text::star_set_tip()
+        };
+        let color = if row.starred {
+            c.warn
+        } else if can_star {
+            c.faint
+        } else {
+            c.faint.fade(0.4)
+        };
+        let glyph = if row.starred { "★" } else { "☆" };
+        let action = if is_effort {
+            ModelAction::StarEffort {
+                account: account.to_owned(),
+                effort: row.id.clone(),
+            }
+        } else {
+            ModelAction::StarModel {
+                account: account.to_owned(),
+                model: row.id.clone(),
+            }
+        };
+
+        div()
+            .id(SharedString::from(format!(
+                "models-star-{account}-{kind}-{}",
+                row.id
+            )))
+            .flex_none()
+            .size(px(s.button))
+            .rounded(px(theme.radii.button))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(s.text_label))
+            .text_color(hsla(color))
+            .tooltip(wrapped_tip(
+                tip_text.into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                260.,
+            ))
+            .when(can_star, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.warn)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_model_action(action.clone(), false, cx);
+                    }))
+            })
+            .child(glyph)
+            .into_any_element()
+    }
+
+    fn three_way_control(
+        &self,
+        account: &str,
+        is_effort: bool,
+        row: &PermissionRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let kind = if is_effort { "effort" } else { "model" };
+
+        let mut group = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(c.line))
+            .overflow_hidden();
+
+        for (seg_idx, mark) in ModelPermission::ALL.into_iter().enumerate() {
+            let active = row.effective == mark;
+            let explicit = row.explicit == Some(mark);
+            let placeholder = active && row.is_placeholder();
+            let tint = match mark {
+                ModelPermission::Blocked => c.bad,
+                ModelPermission::Ask => c.warn,
+                ModelPermission::Direct => c.good,
+            };
+            let action = if is_effort {
+                ModelAction::SetEffortMark {
+                    account: account.to_owned(),
+                    effort: row.id.clone(),
+                    mark,
+                }
+            } else {
+                ModelAction::SetModelMark {
+                    account: account.to_owned(),
+                    model: row.id.clone(),
+                    mark,
+                }
+            };
+            let segment = div()
+                .id(SharedString::from(format!(
+                    "models-mark-{account}-{kind}-{}-{}",
+                    row.id,
+                    mark.as_str()
+                )))
+                .px(px(s.pad_small))
+                .py(px(s.tiny))
+                .cursor_pointer()
+                .text_size(px(s.text_small))
+                .when(seg_idx > 0, |el| el.border_l_1().border_color(hsla(c.line)))
+                .map(|el| {
+                    if explicit {
+                        el.bg(hsla(tint.alpha(0.22)))
+                            .text_color(hsla(tint))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    } else if placeholder {
+                        el.bg(hsla(c.raised))
+                            .text_color(hsla(c.muted))
+                            .tooltip(wrapped_tip(
+                                text::builtin_placeholder_tip().into(),
+                                theme.clone(),
+                                self.fonts.ui.clone(),
+                                260.,
+                            ))
+                    } else {
+                        el.text_color(hsla(c.faint))
+                            .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_model_action(action.clone(), false, cx);
+                }))
+                .child(text::permission_label(mark));
+            group = group.child(segment);
+        }
+
+        group.into_any_element()
+    }
+}

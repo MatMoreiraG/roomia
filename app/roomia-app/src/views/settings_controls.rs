@@ -10,8 +10,6 @@
 //! Shift+Down move the focused item; Delete or Backspace removes it. Key handlers sit on the
 //! control's own element, so the caller must give that element keyboard focus to receive keys.
 
-#![allow(dead_code)]
-
 use std::rc::Rc;
 
 use gpui::{
@@ -43,6 +41,7 @@ pub fn is_activate_key(key: &str) -> bool {
 }
 
 /// A switch was flipped.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwitchEvent {
     Toggled,
@@ -55,6 +54,7 @@ pub enum GroupEvent {
 }
 
 /// What happened in a dropdown with an Other entry.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropdownEvent {
     /// The button was activated: open or close the menu.
@@ -68,6 +68,7 @@ pub enum DropdownEvent {
 }
 
 /// What happened in a checkbox group.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckboxEvent {
     /// The row at this index (in `CheckboxState::rows`) was toggled.
@@ -75,6 +76,7 @@ pub enum CheckboxEvent {
 }
 
 /// What happened in an ordered list.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderedListEvent {
     MovedUp(usize),
@@ -85,6 +87,7 @@ pub enum OrderedListEvent {
 }
 
 /// What happened in a number field.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumberEvent {
     /// The minus button: one less in the shown unit.
@@ -97,6 +100,7 @@ pub enum NumberEvent {
 
 /// The ordered-list event a key press means for the item at `index` of `len`, or `None`.
 /// Plain arrows move the focus, Shift+arrows move the item, Delete and Backspace remove it.
+#[allow(dead_code)]
 pub fn list_key_event(
     key: &str,
     shift: bool,
@@ -117,6 +121,7 @@ pub fn list_key_event(
 }
 
 /// `1 minute`, `5 minutes`: the unit label made singular when the count is one.
+#[allow(dead_code)]
 pub fn number_label(count: u64, unit: Unit) -> String {
     let label = unit.label();
     if count == 1 {
@@ -157,6 +162,7 @@ fn activatable<E: Clone + 'static>(
 }
 
 /// A small square glyph button (the steppers and the list's up, down and remove).
+#[allow(dead_code)]
 fn icon_button(
     theme: &Theme,
     id: impl Into<ElementId>,
@@ -184,6 +190,7 @@ fn icon_button(
 }
 
 /// A text box that shows `text` (or a faint placeholder), with the accent border while editing.
+#[allow(dead_code)]
 fn text_box(theme: &Theme, id: impl Into<ElementId>, text: &str, editing: bool) -> Stateful<Div> {
     let c = &theme.colors;
     let s = &theme.sizes;
@@ -209,6 +216,7 @@ fn text_box(theme: &Theme, id: impl Into<ElementId>, text: &str, editing: bool) 
 }
 
 /// A checkbox square, filled with the accent and a tick when `checked`.
+#[allow(dead_code)]
 fn check_box(theme: &Theme, checked: bool) -> Div {
     let c = &theme.colors;
     let s = &theme.sizes;
@@ -228,6 +236,7 @@ fn check_box(theme: &Theme, checked: bool) -> Div {
 }
 
 /// One row of a dropdown menu, accent-colored when selected.
+#[allow(dead_code)]
 fn menu_row(theme: &Theme, id: impl Into<ElementId>, label: &str, selected: bool) -> Stateful<Div> {
     let c = &theme.colors;
     let s = &theme.sizes;
@@ -247,6 +256,7 @@ fn menu_row(theme: &Theme, id: impl Into<ElementId>, label: &str, selected: bool
 // ---------------------------------------------------------------------------------------------
 
 /// A switch for a bool. Click, Enter or Space reports `SwitchEvent::Toggled`.
+#[allow(dead_code)]
 pub fn switch_control(
     theme: &Theme,
     id: impl Into<ElementId>,
@@ -293,6 +303,7 @@ pub fn group_header(
 /// current choice (or "Other..."); the menu lists the available choices and Other; when Other is
 /// picked a text box with the saved text shows under the button (`editing` gives it the accent
 /// border).
+#[allow(dead_code)]
 pub fn dropdown_other(
     theme: &Theme,
     id: &str,
@@ -384,6 +395,7 @@ pub fn dropdown_other(
 
 /// A checkbox group under a collapsible header. Rows that cannot be picked now are dimmed and
 /// ignore clicks unless already checked (so a missing saved choice can still be unticked).
+#[allow(dead_code)]
 pub fn checkbox_group(
     theme: &Theme,
     id: &str,
@@ -442,6 +454,7 @@ pub fn checkbox_group(
 
 /// An ordered list, most preferred first, with move up, move down and remove buttons per item.
 /// `focused` is the item the keyboard is on. Keys follow `list_key_event`.
+#[allow(dead_code)]
 pub fn ordered_list(
     theme: &Theme,
     id: &str,
@@ -535,6 +548,7 @@ pub fn ordered_list(
 /// `editing` gives the value the accent border; clicking it reports `NumberEvent::FocusText`.
 /// The minus button is dimmed at the minimum and the plus button at the maximum, which the
 /// caller says through `can_decrement` and `can_increment`.
+#[allow(dead_code)]
 pub fn number_field(
     theme: &Theme,
     id: &str,

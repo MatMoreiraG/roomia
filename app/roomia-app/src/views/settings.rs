@@ -40,6 +40,7 @@ use crate::{
         model_rows::{ModelRows, RowEdit, parts},
         room_actions::text as room_text,
         settings::{SettingsSource, ms},
+        settings_models::ModelsUiState,
         settings_roles::{Outcome as SeniorOutcome, SeniorWithoutSandbox, Step},
         settings_view::{
             self, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
@@ -52,7 +53,7 @@ use crate::{
     theme::{self, Problem, Theme},
 };
 
-const FILE_PAGE_INSET: f32 = 24.0;
+pub(super) const FILE_PAGE_INSET: f32 = 24.0;
 const DEFAULT_THEME_LABEL: &str = "Default (theme.toml)";
 
 /// What a background save gives back.
@@ -172,18 +173,18 @@ pub struct SettingsWindowStart {
 
 /// The Settings window's root view: the page state plus the file state it edits.
 pub struct SettingsWindow {
-    view: SettingsView,
+    pub(super) view: SettingsView,
     /// The main window's view, where the Accounts button opens Sign in.
     main: gpui::WeakEntity<RoomiaApp>,
-    theme: Arc<Theme>,
+    pub(super) theme: Arc<Theme>,
     theme_note: ThemeNote,
     /// The settings in use: the last good read of settings.json, else the defaults.
-    settings: Arc<Settings>,
+    pub(super) settings: Arc<Settings>,
     /// The file as last read, for the saves; `None` when it is unreadable.
-    settings_file: Option<SettingsFile>,
+    pub(super) settings_file: Option<SettingsFile>,
     /// Why settings.json is not applied (bad JSON or value); the last good settings stay.
     settings_problem: Option<String>,
-    settings_path: Option<PathBuf>,
+    pub(super) settings_path: Option<PathBuf>,
     /// The theme file as text, for the Appearance page's saves; `None` when it is not TOML.
     appearance_file: Option<TomlFile>,
     /// The theme file Appearance edits, whether or not it exists.
@@ -202,9 +203,11 @@ pub struct SettingsWindow {
     auto_status: Arc<Mutex<String>>,
     /// The room selected in the main window when the gear was last clicked (its project folder
     /// or room folder, as the sidebar has it).
-    room: Option<PathBuf>,
+    pub(super) room: Option<PathBuf>,
     /// The Room page as last read, or why the room cannot be read; `None` before the first read.
     room_page: Option<Result<RoomPage, String>>,
+    /// Expand/collapse and loaded catalogs for the Models and defaults page.
+    pub(super) models_ui: ModelsUiState,
     misc_tab: MiscTab,
     /// The agent shown on the Routing sub-tab (the first one when unset or gone).
     misc_agent: Option<String>,
@@ -217,7 +220,7 @@ pub struct SettingsWindow {
     update_check: Option<UpdateOutcome>,
     /// An update check is running.
     checking_updates: bool,
-    fonts: Fonts,
+    pub(super) fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     dropdown: Dropdown,
     /// The line the arrow keys are on while the Default model list is open.
@@ -282,6 +285,7 @@ impl SettingsWindow {
             hardware_file,
             room: start.room,
             room_page: None,
+            models_ui: ModelsUiState::default(),
             misc_tab: MiscTab::default(),
             misc_agent: None,
             misc_read: None,
@@ -538,6 +542,9 @@ impl SettingsWindow {
         }
         if self.view.page == Page::Misc && misc != self.misc_source() {
             self.read_misc(false, cx);
+        }
+        if self.view.page == Page::Models {
+            self.read_models_page(false, cx);
         }
         cx.notify();
     }
@@ -937,7 +944,7 @@ impl SettingsWindow {
     }
 
     /// A new read of settings.json. A bad file keeps the settings in use and shows why.
-    fn apply_settings(&mut self, read: Result<SettingsFile, String>) {
+    pub(super) fn apply_settings(&mut self, read: Result<SettingsFile, String>) {
         let file = match read {
             Ok(file) => file,
             Err(problem) => {
@@ -1072,6 +1079,10 @@ impl SettingsWindow {
                         this.dropdown.close();
                         if page == Page::Room {
                             this.read_room_page(false, cx);
+                        } else if page == Page::Models
+                            && (old != page || this.models_ui.catalogs.is_none())
+                        {
+                            this.read_models_page(false, cx);
                         } else if page == Page::Appearance {
                             this.refresh_theme_files(cx);
                         } else if page == Page::Misc && old != page {
@@ -1097,6 +1108,7 @@ impl SettingsWindow {
             );
         let body = match self.view.page {
             Page::General => self.file_page(Page::General, cx),
+            Page::Models => self.models_page(cx),
             Page::Appearance => self.file_page(Page::Appearance, cx),
             Page::Performance => self.performance_page(cx),
             Page::Room => self.room_page_view(cx),
@@ -2066,7 +2078,7 @@ impl SettingsWindow {
 
     fn page_path(&self, page: Page) -> Option<PathBuf> {
         match page {
-            Page::General => self.settings_path.clone(),
+            Page::General | Page::Models => self.settings_path.clone(),
             Page::Appearance => self.theme_path.clone(),
             Page::Performance => self.hardware_path.clone(),
             Page::Room => match &self.room_page {
@@ -2080,7 +2092,7 @@ impl SettingsWindow {
 
     /// Path, Open in editor, Reload and a status line (saved, changed on disk, or why the file is
     /// not applied).
-    fn file_header(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn file_header(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -2111,7 +2123,7 @@ impl SettingsWindow {
                 Some("The room's files changed on disk since they were read.".into()),
                 c.warn,
             ),
-            Some(Status::MiscConflict(_)) => (
+            Some(Status::MiscConflict(_) | Status::ModelsConflict(_)) => (
                 Some("The settings changed on disk since they were read.".into()),
                 c.warn,
             ),
@@ -2119,10 +2131,15 @@ impl SettingsWindow {
         };
         let conflict = matches!(
             self.view.status,
-            Some(Status::Conflict { .. } | Status::RoomConflict(_) | Status::MiscConflict(_))
+            Some(
+                Status::Conflict { .. }
+                    | Status::RoomConflict(_)
+                    | Status::MiscConflict(_)
+                    | Status::ModelsConflict(_)
+            )
         );
         let note = match page {
-            Page::General => self
+            Page::General | Page::Models => self
                 .settings_file
                 .as_ref()
                 .filter(|file| !file.unknown().is_empty())
@@ -2145,7 +2162,10 @@ impl SettingsWindow {
             missing.then(|| "No file yet: the first save creates it.".to_owned())
         });
         let open_path = path.clone();
-        let titled = matches!(page, Page::General | Page::Appearance | Page::Performance);
+        let titled = matches!(
+            page,
+            Page::General | Page::Models | Page::Appearance | Page::Performance
+        );
         let header_pad_y = s.pad_small + s.tiny;
         div()
             .flex_none()
@@ -2249,7 +2269,7 @@ impl SettingsWindow {
     /// Why the page's file is not in use, when it is not.
     fn file_problem(&self, page: Page) -> Option<String> {
         match page {
-            Page::General => self
+            Page::General | Page::Models => self
                 .settings_problem
                 .as_ref()
                 .map(|problem| format!("Not applied, the last good settings stay: {problem}")),
@@ -3393,7 +3413,7 @@ impl SettingsWindow {
                 self.run_room_action(action, keep_mine, cx);
                 return;
             }
-            Page::Rooms | Page::Misc | Page::About => return,
+            Page::Rooms | Page::Models | Page::Misc | Page::About => return,
         };
         self.view.busy = true;
         cx.notify();
@@ -3445,6 +3465,7 @@ impl SettingsWindow {
             }
             Some(Status::RoomConflict(action)) => self.run_room_action(action, true, cx),
             Some(Status::MiscConflict(action)) => self.run_misc_action(action, true, cx),
+            Some(Status::ModelsConflict(action)) => self.run_model_action(action, true, cx),
             _ => {}
         }
     }
@@ -3463,6 +3484,10 @@ impl SettingsWindow {
         }
         if page == Page::Room {
             self.read_room_page(true, cx);
+            return;
+        }
+        if page == Page::Models {
+            self.read_models_page(true, cx);
             return;
         }
         if page == Page::Appearance {
@@ -3487,7 +3512,12 @@ impl SettingsWindow {
                             TomlFile::load(&path).ok(),
                             crate::state::hardware::load(&path),
                         ),
-                        Page::Appearance | Page::Room | Page::Rooms | Page::Misc | Page::About => {
+                        Page::Appearance
+                        | Page::Room
+                        | Page::Rooms
+                        | Page::Models
+                        | Page::Misc
+                        | Page::About => {
                             unreachable!("handled above")
                         }
                     }

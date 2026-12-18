@@ -109,6 +109,18 @@ pub enum ModelPermission {
     Direct,
 }
 
+impl ModelPermission {
+    pub const ALL: [Self; 3] = [Self::Blocked, Self::Ask, Self::Direct];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::Ask => "ask",
+            Self::Direct => "direct",
+        }
+    }
+}
+
 /// The marks of one account, keyed by exact model id or effort id.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2083,6 +2095,79 @@ impl SettingsFile {
         self.save(root)
     }
 
+    /// Sets or removes `model_permissions.accounts.<account>.models.<model>` and saves.
+    /// Inserts directly by object key so model ids containing `.` stay intact.
+    pub fn set_model_permission(
+        &mut self,
+        account: &str,
+        model: &str,
+        permission: Option<ModelPermission>,
+    ) -> Result<(), SaveError> {
+        self.set_permission(account, "models", model, permission)
+    }
+
+    /// Sets or removes `model_permissions.accounts.<account>.efforts.<effort>` and saves.
+    pub fn set_effort_permission(
+        &mut self,
+        account: &str,
+        effort: &str,
+        permission: Option<ModelPermission>,
+    ) -> Result<(), SaveError> {
+        self.set_permission(account, "efforts", effort, permission)
+    }
+
+    fn set_permission(
+        &mut self,
+        account: &str,
+        kind: &str,
+        id: &str,
+        permission: Option<ModelPermission>,
+    ) -> Result<(), SaveError> {
+        if account.trim().is_empty() || id.trim().is_empty() {
+            return Err(SaveError::Invalid(format!(
+                "model_permissions.accounts.{account}.{kind}.{id} must not be empty"
+            )));
+        }
+        let mut root = self.root.clone();
+        match permission {
+            Some(mark) => {
+                fn object_mut<'a>(
+                    map: &'a mut Map<String, Value>,
+                    key: &str,
+                    path: &str,
+                ) -> Result<&'a mut Map<String, Value>, SaveError> {
+                    map.entry(key.to_owned())
+                        .or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut()
+                        .ok_or_else(|| {
+                            SaveError::Invalid(format!("{path} must be an object ({{ ... }})"))
+                        })
+                }
+                let perms = object_mut(&mut root, "model_permissions", "model_permissions")?;
+                let accounts = object_mut(perms, "accounts", "model_permissions.accounts")?;
+                let entry = object_mut(
+                    accounts,
+                    account,
+                    &format!("model_permissions.accounts.{account}"),
+                )?;
+                let table = object_mut(
+                    entry,
+                    kind,
+                    &format!("model_permissions.accounts.{account}.{kind}"),
+                )?;
+                table.insert(id.to_owned(), Value::String(mark.as_str().to_owned()));
+                self.save(root)
+            }
+            None => {
+                let removed = remove_permission(&mut root, account, kind, id);
+                if !removed {
+                    return Ok(());
+                }
+                self.save(root)
+            }
+        }
+    }
+
     /// One of the file's sections as a TOML table, when the file has it. JSON `null` has no TOML
     /// form and is left out.
     pub fn section_toml(&self, name: &str) -> Option<toml::Table> {
@@ -2507,6 +2592,39 @@ fn remove(root: &mut Map<String, Value>, key: &str) {
             }
         }
     }
+}
+
+/// Removes `model_permissions.accounts.<account>.<kind>.<id>` without splitting on `.`,
+/// pruning any tables left empty.
+fn remove_permission(root: &mut Map<String, Value>, account: &str, kind: &str, id: &str) -> bool {
+    let Some(Value::Object(perms)) = root.get_mut("model_permissions") else {
+        return false;
+    };
+    let Some(Value::Object(accounts)) = perms.get_mut("accounts") else {
+        return false;
+    };
+    let Some(Value::Object(entry)) = accounts.get_mut(account) else {
+        return false;
+    };
+    let Some(Value::Object(table)) = entry.get_mut(kind) else {
+        return false;
+    };
+    if table.remove(id).is_none() {
+        return false;
+    }
+    if table.is_empty() {
+        entry.remove(kind);
+    }
+    if entry.is_empty() {
+        accounts.remove(account);
+    }
+    if accounts.is_empty() {
+        perms.remove("accounts");
+    }
+    if perms.is_empty() {
+        root.remove("model_permissions");
+    }
+    true
 }
 
 fn to_toml(value: &Value) -> Option<toml::Value> {
@@ -3215,5 +3333,53 @@ report = false
         assert_eq!(file.settings().render.gpu, "auto");
         assert!(file.set("render.gpu", json!("fastest")).is_err());
         assert_eq!(field("render.gpu").unwrap().applies, Applies::Restart);
+    }
+
+    #[test]
+    fn model_and_effort_permissions_save_preserve_dots_unknowns_and_refuse_stale() {
+        let (_dir, path) = file(r#"{"future": {"keep": 1}}"#);
+        let mut file = SettingsFile::load(&path).unwrap();
+        file.set_model_permission("codex", "gpt-6.3-astra", Some(ModelPermission::Ask))
+            .unwrap();
+        file.set_model_permission(
+            "opencode",
+            "opencode/big-pickle",
+            Some(ModelPermission::Direct),
+        )
+        .unwrap();
+        file.set_effort_permission("codex", "max", Some(ModelPermission::Blocked))
+            .unwrap();
+        let reloaded = SettingsFile::load(&path).unwrap();
+        assert_eq!(
+            reloaded.settings().model_mark("codex", "gpt-6.3-astra"),
+            ModelPermission::Ask
+        );
+        assert_eq!(
+            reloaded
+                .settings()
+                .model_mark("opencode", "opencode/big-pickle"),
+            ModelPermission::Direct
+        );
+        assert_eq!(
+            reloaded.settings().effort_mark("codex", "max"),
+            ModelPermission::Blocked
+        );
+        assert_eq!(reloaded.explicit("future.keep"), Some(&json!(1)));
+
+        // Stale edit is refused.
+        let mut stale = reloaded.clone();
+        file.set_model_permission("codex", "gpt-6.3-astra", None)
+            .unwrap();
+        assert_eq!(
+            stale.set_effort_permission("codex", "high", Some(ModelPermission::Direct)),
+            Err(SaveError::ChangedOnDisk)
+        );
+
+        // Removing the remaining marks cleans up empty tables cleanly.
+        file.set_model_permission("opencode", "opencode/big-pickle", None)
+            .unwrap();
+        file.set_effort_permission("codex", "max", None).unwrap();
+        let back: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back, json!({"future": {"keep": 1}}));
     }
 }

@@ -4454,6 +4454,7 @@ dependencies = [
  "gpui_platform",
  "libc",
  "roomia-core",
+ "roomia-i18n",
  "roomia-platform",
  "roomia-plugin",
  "roomia-term",
@@ -4484,6 +4485,13 @@ dependencies = [
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",
+]
+
+[[package]]
+name = "roomia-i18n"
+version = "3.10.0-prototype"
+dependencies = [
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

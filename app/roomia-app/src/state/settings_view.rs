@@ -50,6 +50,7 @@ use super::{
     model_menu::{EffortMenu, EffortRow, selected_effort},
     model_rows::ModelRows,
     plan_label,
+    settings_models::{self, ModelAction},
     settings_roles::{Outcome, SeniorConfirmation},
 };
 use crate::{theme::Theme, watch::FileWatch};
@@ -59,6 +60,7 @@ pub enum Page {
     General,
     Room,
     Rooms,
+    Models,
     Appearance,
     Performance,
     Misc,
@@ -67,10 +69,11 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::General,
         Page::Room,
         Page::Rooms,
+        Page::Models,
         Page::Appearance,
         Page::Performance,
         Page::Misc,
@@ -82,6 +85,7 @@ impl Page {
             Page::General => "General",
             Page::Room => "Room",
             Page::Rooms => "Rooms",
+            Page::Models => settings_models::text::page_title(),
             Page::Appearance => "Appearance",
             Page::Performance => "Performance",
             Page::Misc => "Misc",
@@ -483,6 +487,7 @@ pub enum Status {
     /// The same for a Room page change: room.toml or routing.toml changed on disk.
     RoomConflict(RoomAction),
     MiscConflict(MiscAction),
+    ModelsConflict(ModelAction),
     Problem(String),
     Reloaded,
 }
@@ -563,7 +568,7 @@ pub fn find_row(page: Page, key: &str) -> Option<Row> {
             .chain(std::iter::once(gpu_row()))
             .find(|row| row.key == key),
         Page::Room => fields::room_field(key).map(room_row),
-        Page::Rooms | Page::Misc | Page::About => None,
+        Page::Rooms | Page::Models | Page::Misc | Page::About => None,
     }
 }
 
