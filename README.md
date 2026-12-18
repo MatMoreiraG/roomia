@@ -187,6 +187,14 @@ Early. The core and the CLI work on Linux. The desktop app is being built: the l
 
 Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy) and other distributions should work, but they have had much less use, so expect rough edges and please report them. Windows works through an installer script, new and checked only in CI so far (see "Install" below). macOS builds and its tests run in CI, but it is not supported yet.
 
+The app has a Settings window with top tabs (General, Room, Agents, Appearance, Performance, Misc, About) and sub-tabs. Agents > Models marks each model and effort as Blocked, Ask or Direct and sets a default with a star. Room > Agent routing sets the highest role an agent may take without your approval. Misc > Budgets sets a cap and an ask level per account and period. Clicking a chair opens that job's chat in the centre panel; Back or Esc returns. `crates/NOTES.md` describes each page, and `docs/themes.md` covers the `[chat]` section of a theme.
+
+Some defaults: `close.cancel_wait_s` is 35, `garden.max_parallel` 1, `posture.remind_minutes` 0, `statusline.icons` `text`, `on_finish.channel` false, `poll.files_ms` 2000 and `poll.memory_ms` 5000. `quota.near_cap_points` has no effect.
+
+If a senior agent would run without a required sandbox, `roomia sandbox status` lists it and `roomia sandbox confirm AGENT` confirms it from a terminal. The app asks the same question in a dialog.
+
+Versions are plain semantic versions, 0.y.z, while the project is in the Prototype stage. The stage (Prototype, Alpha, Beta or Full) is a label next to the number and is not part of it. No version tag exists yet.
+
 ## Install
 
 Linux first, and early. On Windows, use the installer script instead ([INSTALL.md](INSTALL.md), "Path C: Windows").
