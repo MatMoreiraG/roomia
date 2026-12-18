@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::{
     accounts,
-    adapter::Effort,
+    adapter::{Effort, Usage},
     adapters::local::{Local, LocalSetup, LocalStatus},
     call_policy::RoomPolicy,
     instances::{self, Agent, Instance},
@@ -167,6 +167,30 @@ pub struct JobView {
     /// are not seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_deviations: Option<crate::expected_shell::ShellDeviations>,
+}
+
+/// One job of a conversation: a session continued over several jobs reads as one history.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryEntry {
+    pub job_id: String,
+    /// The original task, before workspace instructions are appended (`JobView::full_task`).
+    pub task: String,
+    /// The job's log; it may not exist yet.
+    pub log_path: PathBuf,
+    pub started: DateTime<Utc>,
+    pub finished: Option<DateTime<Utc>>,
+    /// Tokens of the job's recorded calls. A Codex call counts what it added to the session.
+    pub usage: Usage,
+    pub revisions: Vec<Revision>,
+}
+
+/// A review send-back, which resumes the session and appends to the same log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Revision {
+    pub at: DateTime<Utc>,
+    /// The log's byte length when the revision began, when it was recorded.
+    pub at_offset: Option<u64>,
+    pub reason: String,
 }
 
 /// One adapter attempt of a job with the account-wide usage read before and after it.
@@ -458,6 +482,12 @@ pub fn job_view(room: &Room, id: &str, now: DateTime<Utc>) -> Result<JobView> {
     let records = Jobs::new(room);
     let job = records.projected(id, now)?;
     Ok(records.view_job(room, job, &Names::load(), &history_options(now)))
+}
+
+/// Every job of the selected job's exact session up to it, oldest first. A job with no session
+/// (or an empty id) returns only itself. Read-only.
+pub fn session_history(room: &Room, job_id: &str) -> Result<Vec<HistoryEntry>> {
+    Jobs::new(room).session_history(room, job_id)
 }
 
 /// The path of a job's file with this extension (`md` for the final reply, `log` for the raw
