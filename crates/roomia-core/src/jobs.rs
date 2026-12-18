@@ -167,6 +167,9 @@ struct ReviewVerdict {
     action: ReviewAction,
     reason: String,
     at: DateTime<Utc>,
+    /// The job log's byte length when a send-back resumed the session into the same log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_offset: Option<u64>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -3506,6 +3509,86 @@ impl Jobs {
         })
     }
 
+    /// Every job of the selected job's exact session up to and including it, oldest first:
+    /// same agent, account (resolved as [`session_owner`] does), configuration directory and
+    /// a non-empty session id. Read-only: takes no lock and touches no unread state.
+    pub(crate) fn session_history(
+        &self,
+        room: &Room,
+        selector: &str,
+    ) -> Result<Vec<crate::view::HistoryEntry>> {
+        let costs = room.costs().unwrap_or_default();
+        let mut accounts: HashMap<&str, &str> = HashMap::new();
+        for entry in &costs {
+            if let (Some(job), Some(account)) = (entry.job.as_deref(), entry.account.as_deref()) {
+                accounts.insert(job, account);
+            }
+        }
+        let owned = |job: Job| {
+            let account = accounts.get(job.id.as_str()).copied();
+            session_owner(job, account)
+        };
+        let id = self.resolve_id(selector)?;
+        let selected = owned(self.read(&id)?);
+        let key = |job: &Job| {
+            let session = job
+                .session
+                .as_deref()
+                .filter(|session| !session.is_empty())?;
+            Some((
+                job.agent.clone(),
+                job.account.clone().unwrap_or_else(|| job.agent.clone()),
+                job.config_dir.clone(),
+                session.to_owned(),
+            ))
+        };
+        let mut chain = match key(&selected) {
+            Some(wanted) => self
+                .records()?
+                .into_iter()
+                .map(owned)
+                .filter(|job| {
+                    key(job).as_ref() == Some(&wanted)
+                        && (job.started, &job.id) <= (selected.started, &selected.id)
+                })
+                .collect(),
+            None => vec![selected],
+        };
+        chain.sort_by(|a, b| a.started.cmp(&b.started).then_with(|| a.id.cmp(&b.id)));
+        chain
+            .into_iter()
+            .map(|job| {
+                let mut usage = Usage::default();
+                for entry in costs
+                    .iter()
+                    .filter(|entry| entry.job.as_deref() == Some(&job.id))
+                {
+                    usage.add(entry.usage());
+                }
+                let revisions = job
+                    .reviews
+                    .iter()
+                    .filter_map(|review| review.verdict.as_ref())
+                    .filter(|verdict| verdict.action == ReviewAction::SentBack)
+                    .map(|verdict| crate::view::Revision {
+                        at: verdict.at,
+                        at_offset: verdict.log_offset,
+                        reason: verdict.reason.clone(),
+                    })
+                    .collect();
+                Ok(crate::view::HistoryEntry {
+                    log_path: self.path(&job.id, "log")?,
+                    started: job.started,
+                    finished: job.finished,
+                    task: job.task,
+                    job_id: job.id,
+                    usage,
+                    revisions,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn conflict_author(&self, id: &str) -> Result<(String, Config)> {
         let job = self.read(id)?;
         Ok((
@@ -5239,7 +5322,7 @@ impl Jobs {
         note: &str,
         run: impl FnOnce(&str) -> Result<Value>,
     ) -> Result<Value> {
-        let verdict = review_verdict(ReviewAction::SentBack, note)?;
+        let mut verdict = review_verdict(ReviewAction::SentBack, note)?;
         let (id, log) = {
             let _lock = self.lock()?;
             let mut job = self.review_job(selector)?;
@@ -5252,6 +5335,7 @@ impl Jobs {
             let log = OpenOptions::new()
                 .append(true)
                 .open(self.path(&job.id, "log")?)?;
+            verdict.log_offset = log.metadata().ok().map(|meta| meta.len());
             let review = job.reviews.last_mut().context("missing review request")?;
             review.receipt = None;
             review.verdict = Some(verdict);
@@ -5732,6 +5816,7 @@ fn review_verdict(action: ReviewAction, reason: &str) -> Result<ReviewVerdict> {
         action,
         reason: reason.into(),
         at: Utc::now(),
+        log_offset: None,
     })
 }
 
@@ -6679,6 +6764,95 @@ mod tests {
             redact_secrets(b"nothing here"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    fn history_job(
+        jobs: &Jobs,
+        id: &str,
+        account: Option<&str>,
+        session: Option<&str>,
+        minute: i64,
+    ) -> Result<()> {
+        let mut job = Job::running(id.into(), "claude", &Config::default(), id, u32::MAX);
+        job.status = Status::Done;
+        job.account = account.map(str::to_owned);
+        job.session = session.map(str::to_owned);
+        job.started = Utc::now() - chrono::Duration::minutes(100 - minute);
+        job.finished = Some(job.started + chrono::Duration::minutes(1));
+        jobs.save(&job)
+    }
+
+    #[test]
+    fn session_history_groups_only_the_exact_session() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        history_job(&jobs, "h0001", Some("work"), Some("s1"), 1)?;
+        history_job(&jobs, "h0002", Some("work"), Some("s1"), 2)?;
+        history_job(&jobs, "h0003", Some("other"), Some("s1"), 3)?;
+        history_job(&jobs, "h0004", Some("work"), Some("s2"), 4)?;
+        history_job(&jobs, "h0005", Some("work"), Some("s1"), 5)?;
+        history_job(&jobs, "h0006", Some("work"), Some(""), 6)?;
+        history_job(&jobs, "h0007", Some("work"), Some(""), 7)?;
+        history_job(&jobs, "h0008", Some("work"), None, 8)?;
+        let ids = |id: &str| -> Result<Vec<String>> {
+            Ok(jobs
+                .session_history(&room, id)?
+                .into_iter()
+                .map(|entry| entry.job_id)
+                .collect())
+        };
+        assert_eq!(ids("h0005")?, ["h0001", "h0002", "h0005"]);
+        assert_eq!(ids("h0002")?, ["h0001", "h0002"]);
+        assert_eq!(ids("h0003")?, ["h0003"]);
+        assert_eq!(ids("h0006")?, ["h0006"]);
+        assert_eq!(ids("h0007")?, ["h0007"]);
+        assert_eq!(ids("h0008")?, ["h0008"]);
+        let entry = jobs.session_history(&room, "h0004")?.remove(0);
+        assert_eq!(entry.task, "h0004");
+        assert_eq!(entry.log_path, jobs.path("h0004", "log")?);
+        Ok(())
+    }
+
+    #[test]
+    fn session_history_sums_costs_and_attaches_revisions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        history_job(&jobs, "h0001", Some("work"), Some("s1"), 1)?;
+        let mut job = jobs.read("h0001")?;
+        let mut verdict = review_verdict(ReviewAction::SentBack, "tighten it")?;
+        verdict.log_offset = Some(42);
+        job.reviews.push(ReviewRequest {
+            base: "base".into(),
+            commit: "commit".into(),
+            requested: Utc::now(),
+            receipt: None,
+            verdict: Some(verdict),
+        });
+        jobs.save(&job)?;
+        for tokens in [10, 5] {
+            room.log_cost(serde_json::from_value(json!({
+                "time": Utc::now(), "agent": "claude", "account": "work", "model": null,
+                "effort": null, "input_tokens": tokens, "cached_tokens": 1,
+                "output_tokens": 2, "seconds": 1.0, "session": "s1", "job": "h0001",
+            }))?)?;
+        }
+        let entry = jobs.session_history(&room, "h0001")?.remove(0);
+        assert_eq!(
+            entry.usage,
+            Usage {
+                input_tokens: 15,
+                cached_tokens: 2,
+                output_tokens: 4
+            }
+        );
+        assert_eq!(entry.revisions.len(), 1);
+        assert_eq!(entry.revisions[0].reason, "tighten it");
+        assert_eq!(entry.revisions[0].at_offset, Some(42));
+        Ok(())
     }
 
     #[test]
@@ -7812,6 +7986,7 @@ mod tests {
                 action: ReviewAction::Rejected,
                 reason: "no".into(),
                 at: Utc::now(),
+                log_offset: None,
             }),
         });
         assert!(!refused.holds_merge_chair());
