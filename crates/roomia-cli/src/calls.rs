@@ -8,8 +8,8 @@ use roomia_core::{
     adapters::opencode,
     call_approval,
     call_policy::{
-        CallDefaultDiff, CallPreset, CallVerdict, Continue, Mode, PresetOverrides, RoomPolicy, Runner,
-        check_call_default, model_verdict,
+        CallDefaultDiff, CallPreset, CallVerdict, Continue, Mode, PresetOverrides, RoomPolicy,
+        Runner, check_call_default, model_verdict,
     },
     instances::{self, Instance},
     jobs::{self, Jobs, Submission},
@@ -1073,7 +1073,9 @@ fn check_model_permissions(
         CallVerdict::Direct => Ok(None),
         // The user already chose the default. With no defaults or marks, Ask has
         // nothing to compare against, so previously accepted calls still pass.
-        CallVerdict::Ask { .. } => check_call_default(account, default, model, effort, model_reason),
+        CallVerdict::Ask { .. } => {
+            check_call_default(account, default, model, effort, model_reason)
+        }
     }
 }
 
@@ -3401,5 +3403,323 @@ reply_lines = 6
         assert!(ignores_effort("copilot", Some("auto"), "high"));
         assert!(!ignores_effort("copilot", Some("gpt"), "high"));
         assert!(!ignores_effort("codex", None, "high"));
+    }
+
+    fn load_general_settings(dir: &tempfile::TempDir, text: &str) -> Result<SettingsFile> {
+        let path = dir.path().join("settings.json");
+        fs::write(&path, text)?;
+        SettingsFile::load(&path)
+    }
+
+    fn test_call_context<'a>(
+        room: &'a Room,
+        settings: Settings,
+        settings_file: SettingsFile,
+    ) -> Result<CallContext<'a>> {
+        Ok(CallContext {
+            room,
+            task: "Check model permissions",
+            settings,
+            settings_file: Some(settings_file),
+            policy: RoomPolicy::load(room.path())?,
+            roles: roles::Policy::load(room)?,
+            jobs: Jobs::new(room),
+            test_request: None,
+            detached: false,
+            strict: false,
+            auto: false,
+            tier: Tier::Light,
+        })
+    }
+
+    #[test]
+    fn model_permissions_refuse_blocked_model_and_blocked_effort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = load_general_settings(
+            &dir,
+            r#"{
+                "model_permissions": {
+                    "accounts": {
+                        "claude": {
+                            "models": { "opus": "blocked", "sonnet": "direct" },
+                            "efforts": { "max": "blocked" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let settings = file.settings();
+
+        let err = check_model_permissions(settings, "claude", None, Some("opus"), None, None)
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("claude") && text.contains("opus"), "{text}");
+        assert_eq!(text, "The model opus is blocked for claude.");
+
+        let err =
+            check_model_permissions(settings, "claude", None, Some("sonnet"), Some("max"), None)
+                .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("claude") && text.contains("max"), "{text}");
+        assert_eq!(text, "The effort max is blocked for claude.");
+        Ok(())
+    }
+
+    #[test]
+    fn model_permissions_direct_passes_without_reason_even_when_differing_from_default()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "claude": { "model": "sonnet", "effort": "medium" }
+                },
+                "model_permissions": {
+                    "accounts": {
+                        "claude": {
+                            "models": { "opus": "direct" },
+                            "efforts": { "high": "direct" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let settings = file.settings();
+        let default = settings.call_defaults.get("claude");
+        assert!(
+            check_model_permissions(
+                settings,
+                "claude",
+                default,
+                Some("opus"),
+                Some("high"),
+                None
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn model_permissions_ask_on_differing_model_requires_reason_and_returns_diff() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "claude": { "model": "sonnet" }
+                },
+                "model_permissions": {
+                    "accounts": {
+                        "claude": {
+                            "models": { "opus": "ask" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let settings = file.settings();
+        let default = settings.call_defaults.get("claude");
+
+        let err = check_model_permissions(settings, "claude", default, Some("opus"), None, None)
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "claude defaults to sonnet in call_defaults. To call opus, add a model_reason with one or two lines explaining why this model is needed."
+        );
+
+        let diff = check_model_permissions(
+            settings,
+            "claude",
+            default,
+            Some("opus"),
+            None,
+            Some("Needs deeper reasoning"),
+        )?
+        .unwrap();
+        assert_eq!(
+            diff,
+            CallDefaultDiff {
+                default_model: Some("sonnet".into()),
+                requested_model: Some("opus".into()),
+                default_effort: None,
+                requested_effort: None,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn model_permissions_default_ask_passes_default_blocked_refuses_and_empty_passes() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "claude": { "model": "sonnet" },
+                    "codex": { "model": "gpt-5" }
+                },
+                "model_permissions": {
+                    "accounts": {
+                        "claude": { "models": { "sonnet": "ask" } },
+                        "codex": { "models": { "gpt-5": "blocked" } }
+                    }
+                }
+            }"#,
+        )?;
+        let settings = file.settings();
+
+        // Naming nothing with an Ask default passes without a reason.
+        assert!(
+            check_model_permissions(
+                settings,
+                "claude",
+                settings.call_defaults.get("claude"),
+                None,
+                None,
+                None,
+            )?
+            .is_none()
+        );
+
+        // Naming nothing with a Blocked default refuses.
+        let err = check_model_permissions(
+            settings,
+            "codex",
+            settings.call_defaults.get("codex"),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("codex") && text.contains("gpt-5"), "{text}");
+        assert_eq!(
+            text,
+            "The default model gpt-5 of codex is blocked. Pick another default model for codex in Settings."
+        );
+
+        // No call_defaults entry and no marks is accepted as before.
+        let empty_dir = tempfile::tempdir()?;
+        let empty = load_general_settings(&empty_dir, "{}")?;
+        assert!(
+            check_model_permissions(empty.settings(), "claude", None, None, None, None)?.is_none()
+        );
+        assert!(
+            check_model_permissions(
+                empty.settings(),
+                "claude",
+                None,
+                Some("opus"),
+                Some("high"),
+                None,
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_attempts_clears_blocked_default_effort_for_adapter_ignoring_effort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "local")?;
+        let settings_file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "local": { "model": "llama", "effort": "high" }
+                },
+                "model_permissions": {
+                    "accounts": {
+                        "local": {
+                            "models": { "llama": "direct" },
+                            "efforts": { "high": "blocked" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let cx = test_call_context(&room, settings, settings_file)?;
+        let options = Options {
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        };
+        let planned = plan_attempts(
+            &cx,
+            &[instance],
+            &options,
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut None,
+        )?;
+        assert_eq!(planned.attempts.len(), 1);
+        assert_eq!(planned.attempts[0].config.model.as_deref(), Some("llama"));
+        assert_eq!(planned.attempts[0].config.effort, None);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_attempts_dry_run_refuses_blocked_model_with_same_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "local")?;
+        let settings_file = load_general_settings(
+            &dir,
+            r#"{
+                "model_permissions": {
+                    "accounts": {
+                        "local": {
+                            "models": { "blocked-model": "blocked" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let cx = test_call_context(&room, settings, settings_file)?;
+        let options = Options {
+            model: Some("blocked-model".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        };
+        let agents = [instance];
+        let err = plan_attempts(
+            &cx,
+            &agents,
+            &options,
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut None,
+        )
+        .err()
+        .expect("blocked model should refuse");
+        let refusal = format!("{err:#}");
+        assert_eq!(refusal, "The model blocked-model is blocked for local.");
+
+        let mut dry = Some(DryRun::default());
+        let planned = plan_attempts(
+            &cx,
+            &agents,
+            &options,
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut dry,
+        )?;
+        let preview = dry.unwrap().result(
+            &planned.attempts,
+            Vec::new(),
+            None,
+            planned.background,
+            Vec::new(),
+        );
+        assert_eq!(preview["would_start"], false);
+        assert_eq!(preview["refusals"], json!([refusal]));
+        Ok(())
     }
 }
