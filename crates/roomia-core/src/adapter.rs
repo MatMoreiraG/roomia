@@ -513,47 +513,61 @@ fn adapter_env_prefixes(adapter: &str) -> Vec<String> {
 
 /// Restrict the inherited environment of `cmd` to `BASE_ENV` and the variables starting with
 /// one of `prefixes`. Variables already set (or removed) on `cmd` stay as they are.
+///
+/// The variables kept by a prefix are set on `cmd` explicitly, so a sandbox that wraps it (which
+/// passes on only `BASE_ENV` and what the command sets) hands them on too.
 pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[String]) {
+    let windows = cfg!(windows);
     let explicit: Vec<std::ffi::OsString> = cmd.get_envs().map(|(key, _)| key.to_owned()).collect();
     // Removing (not `env_clear`) keeps each removal visible in `get_envs`, which `wrap` copies.
-    for (key, _) in env::vars_os() {
-        if !env_allowed(&key, prefixes, &explicit, cfg!(windows)) {
+    for (key, value) in env::vars_os() {
+        if env_allowed(&key, &[], &explicit, windows) {
+            continue;
+        }
+        if env_allowed(&key, prefixes, &[], windows) {
+            cmd.env(key, value);
+        } else {
             cmd.env_remove(key);
         }
     }
 }
 
+/// Whether `a` and `b` name the same variable. Windows ignores case in variable names (its own
+/// are spelled `Path` and `SystemRoot`), so there removing `Path` would remove an explicit `PATH`.
+fn same_var(a: &std::ffi::OsStr, b: &std::ffi::OsStr, windows: bool) -> bool {
+    if windows {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 /// Whether the inherited variable `key` may stay: it is on `BASE_ENV`, starts with one of
-/// `prefixes` or was set on the command. Windows ignores case in variable names (its own are
-/// spelled `Path` and `SystemRoot`), so there the names compare without it: removing `Path`
-/// would remove an explicit `PATH` too.
+/// `prefixes` (an empty one matches nothing) or was set on the command. On Windows names compare
+/// without case.
 fn env_allowed(
     key: &std::ffi::OsStr,
     prefixes: &[String],
     explicit: &[std::ffi::OsString],
     windows: bool,
 ) -> bool {
-    let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
-        if windows {
-            a.eq_ignore_ascii_case(b)
-        } else {
-            a == b
-        }
-    };
     BASE_ENV
         .iter()
-        .any(|name| same(key, std::ffi::OsStr::new(name)))
+        .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
         || key.to_str().is_some_and(|key| {
-            prefixes.iter().any(|prefix| {
-                if windows {
-                    key.get(..prefix.len())
-                        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-                } else {
-                    key.starts_with(prefix.as_str())
-                }
-            })
+            prefixes
+                .iter()
+                .filter(|prefix| !prefix.is_empty())
+                .any(|prefix| {
+                    if windows {
+                        key.get(..prefix.len())
+                            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                    } else {
+                        key.starts_with(prefix.as_str())
+                    }
+                })
         })
-        || explicit.iter().any(|name| same(key, name))
+        || explicit.iter().any(|name| same_var(key, name, windows))
 }
 
 impl Config {
@@ -3431,6 +3445,37 @@ mod tests {
                 "{key} on windows={windows}"
             );
         }
+        // An empty prefix matches nothing.
+        assert!(!env_allowed(
+            std::ffi::OsStr::new("GH_TOKEN"),
+            &[String::new()],
+            &[],
+            false
+        ));
+    }
+
+    /// cargo sets `CARGO_PKG_NAME` for every test: kept by a prefix, it must be set on the
+    /// command explicitly, so a sandbox wrapping it (which keeps only what is set) passes it on.
+    #[test]
+    fn variables_kept_by_a_prefix_are_set_explicitly() {
+        let inherited = std::env::var_os("CARGO_PKG_NAME").unwrap();
+        let mut cmd = Command::new("true");
+        restrict_env(&mut cmd, &["CARGO_PKG_".to_owned()]);
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs[std::ffi::OsStr::new("CARGO_PKG_NAME")],
+            Some(inherited.as_os_str())
+        );
+        assert_eq!(envs[std::ffi::OsStr::new("CARGO_MANIFEST_DIR")], None);
+        // A value the caller set wins over the inherited one.
+        let mut cmd = Command::new("true");
+        cmd.env("CARGO_PKG_NAME", "mine");
+        restrict_env(&mut cmd, &["CARGO_PKG_".to_owned()]);
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs[std::ffi::OsStr::new("CARGO_PKG_NAME")],
+            Some(std::ffi::OsStr::new("mine"))
+        );
     }
 
     /// On Windows the system's own variables (spelled `Path`, `SystemRoot`) must survive, or
