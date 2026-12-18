@@ -1943,6 +1943,15 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
             "{} ({}/{} chairs busy)",
             view.project, view.chairs.busy, view.chairs.total
         );
+        if let Ok(queue) = &view.merge_queue {
+            let share = queue
+                .landed_outside_share
+                .map_or("n/a".to_owned(), |share| format!("{share:.1}%"));
+            println!(
+                "Landed outside the queue: {} of {} job records ({share})",
+                queue.landed_outside_count, queue.job_records
+            );
+        }
         for (id, reason) in view.outside_plan_reasons {
             println!("Job {id} is outside a plan. {reason}");
         }

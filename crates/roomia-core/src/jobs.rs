@@ -4366,6 +4366,7 @@ impl Jobs {
         outside.sort_unstable_by_key(|(job, _)| (std::cmp::Reverse(job.finished), &job.id));
         crate::merge_queue::MergeRecords {
             parked: Self::parked_from(jobs),
+            jobs: jobs.len(),
             outside: outside
                 .into_iter()
                 .map(|(job, landing)| crate::merge_queue::OutsideMerge {

@@ -283,6 +283,14 @@ pub struct MergeQueueView {
     /// path: left out of `landed_outside`, kept for `roomia status --all`.
     #[serde(skip)]
     pub acknowledged_outside: Vec<OutsideMerge>,
+    /// Every landing outside the queue of this room's jobs: `landed_outside` and
+    /// `acknowledged_outside` together.
+    pub landed_outside_count: usize,
+    /// Every job record of the room, the denominator of `landed_outside_share`.
+    pub job_records: usize,
+    /// `landed_outside_count` over `job_records` in percent, rounded to one decimal; `None`
+    /// when the room has no job records.
+    pub landed_outside_share: Option<f64>,
     /// Every entry of the workspace queue, first in line first, for in-process readers (the
     /// app's Merge queue card). Not part of the JSON output.
     #[serde(skip)]
@@ -326,6 +334,8 @@ pub struct OutsideMerge {
 pub(crate) struct MergeRecords {
     pub parked: Vec<ParkedMerge>,
     pub outside: Vec<OutsideMerge>,
+    /// Every job record of the room, read with the merges.
+    pub jobs: usize,
 }
 
 /// One entry of the workspace merge queue as a reader sees it.
@@ -379,6 +389,7 @@ pub(crate) fn snapshot_with_records(
     let queue = Queue {
         dir: snapshot_dir(room)?,
     };
+    let job_records = records.jobs;
     let mut outside = records.outside;
     let mut length = 0;
     let mut testing = None;
@@ -441,6 +452,7 @@ pub(crate) fn snapshot_with_records(
         .iter()
         .cloned()
         .partition(|known| known.outside.acknowledged.is_some());
+    let landed_outside_count = outside.len();
     Ok(MergeQueueView {
         length,
         testing,
@@ -451,6 +463,9 @@ pub(crate) fn snapshot_with_records(
             .collect(),
         landed_outside,
         acknowledged_outside,
+        landed_outside_count,
+        job_records,
+        landed_outside_share: landed_outside::share_percent(landed_outside_count, job_records),
         entries,
         branch: checkout_branch(&room.workspace()),
     })
@@ -3509,6 +3524,7 @@ mod tests {
             json!({
                 "length": 2, "testing": {"id": "other", "room": other_room.path()},
                 "parked": [{"id": id, "reason": parked.reason}],
+                "landed_outside_count": 0, "job_records": 1, "landed_outside_share": 0.0,
             })
         );
         queue.remove(&testing)?;
@@ -3522,7 +3538,10 @@ mod tests {
         assert_eq!(jobs.status(Some(&selector))?["status"], "done");
         assert_eq!(
             status(&fx.room)?,
-            json!({"length": 0, "testing": null, "parked": []})
+            json!({
+                "length": 0, "testing": null, "parked": [],
+                "landed_outside_count": 0, "job_records": 1, "landed_outside_share": 0.0,
+            })
         );
         let result = jobs.result(&selector)?;
         assert_eq!(result["merge"]["state"], "accepted_unverified");
@@ -3674,6 +3693,9 @@ mod tests {
             panic!("{view:?}");
         };
         assert_eq!(found.id, id);
+        assert_eq!(view.landed_outside_count, 1);
+        assert_eq!(view.job_records, 1);
+        assert_eq!(view.landed_outside_share, Some(100.0));
         assert_eq!(found.outside.commit, merged);
         assert_eq!(found.outside.how, Some(Holds::Commits));
         assert!(found.outside.gate_skipped);
