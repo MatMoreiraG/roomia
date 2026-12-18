@@ -90,9 +90,59 @@ pub struct Settings {
     /// Per account: the model and effort its calls are expected to use. See
     /// [`CALL_DEFAULTS_HELP`].
     pub call_defaults: BTreeMap<String, CallDefault>,
+    /// Per account id: the permission marks of models and efforts. Stored as
+    /// `{"model_permissions": {"accounts": {...}}}`; nothing reads it for decisions yet.
+    #[serde(with = "accounts_wrapper")]
+    pub model_permissions: BTreeMap<String, AccountPermissions>,
     pub statusline: StatuslineSettings,
     pub on_finish: OnFinishSettings,
     pub garden: Garden,
+}
+
+/// What a model or effort may do when a call names it. A missing mark is `Ask`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelPermission {
+    Blocked,
+    #[default]
+    Ask,
+    Direct,
+}
+
+/// The marks of one account, keyed by exact model id or effort id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountPermissions {
+    pub models: BTreeMap<String, ModelPermission>,
+    pub efforts: BTreeMap<String, ModelPermission>,
+}
+
+/// Serde for `model_permissions`: the accounts map lives under an `accounts` key in the file.
+mod accounts_wrapper {
+    use super::AccountPermissions;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    type Accounts = BTreeMap<String, AccountPermissions>;
+
+    #[derive(Serialize)]
+    struct Out<'a> {
+        accounts: &'a Accounts,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct In {
+        accounts: Accounts,
+    }
+
+    pub fn serialize<S: Serializer>(accounts: &Accounts, serializer: S) -> Result<S::Ok, S::Error> {
+        Out { accounts }.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Accounts, D::Error> {
+        Ok(In::deserialize(deserializer)?.accounts)
+    }
 }
 
 /// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
@@ -1779,6 +1829,24 @@ pub fn listing(all: bool) -> Vec<Listed> {
 }
 
 impl Settings {
+    /// The mark of `model` (exact id) for `account`; `Ask` when missing.
+    pub fn model_mark(&self, account: &str, model: &str) -> ModelPermission {
+        self.model_permissions
+            .get(account)
+            .and_then(|entry| entry.models.get(model))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The mark of `effort` (exact id) for `account`; `Ask` when missing.
+    pub fn effort_mark(&self, account: &str, effort: &str) -> ModelPermission {
+        self.model_permissions
+            .get(account)
+            .and_then(|entry| entry.efforts.get(effort))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// The default of one setting, as it would appear in the file.
     pub fn default_value(key: &str) -> Option<Value> {
         let defaults = serde_json::to_value(Self::default()).ok()?;
@@ -2182,6 +2250,9 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
             }
         }
     }
+    if let Some(permissions) = root.get("model_permissions") {
+        check_model_permissions(permissions)?;
+    }
     if let Some(models) = get(root, "statusline.default_models") {
         let Some(table) = models.as_object() else {
             return Err("statusline.default_models must be an object ({ ... })".into());
@@ -2199,7 +2270,10 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
         serde_json::from_value(Value::Object(root.clone())).map_err(|error| error.to_string())?;
     let mut unknown = Vec::new();
     for (key, value) in root {
-        if key == "chairs" || key == "call_defaults" || FIELDS.iter().any(|field| field.key == key)
+        if key == "chairs"
+            || key == "call_defaults"
+            || key == "model_permissions"
+            || FIELDS.iter().any(|field| field.key == key)
         {
             continue;
         }
@@ -2214,6 +2288,40 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
         }
     }
     Ok((settings, unknown))
+}
+
+fn check_model_permissions(value: &Value) -> Result<(), String> {
+    let Some(table) = value.as_object() else {
+        return Err("model_permissions must be an object ({ ... })".into());
+    };
+    if let Some(key) = table.keys().find(|key| *key != "accounts") {
+        return Err(format!("model_permissions.{key} is not a setting"));
+    }
+    let Some(accounts) = table.get("accounts").and_then(Value::as_object) else {
+        return Err("model_permissions.accounts must be an object ({ ... })".into());
+    };
+    for (account, entry) in accounts {
+        let path = format!("model_permissions.accounts.{account}");
+        let Some(entry) = entry.as_object() else {
+            return Err(format!("{path} must be an object"));
+        };
+        for (key, marks) in entry {
+            if key != "models" && key != "efforts" {
+                return Err(format!("{path}.{key} is not a setting"));
+            }
+            let Some(marks) = marks.as_object() else {
+                return Err(format!("{path}.{key} must be an object"));
+            };
+            for (id, mark) in marks {
+                if !matches!(mark.as_str(), Some("blocked" | "ask" | "direct")) {
+                    return Err(format!(
+                        "{path}.{key}.{id} must be \"blocked\", \"ask\" or \"direct\""
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_value(field: &Field, value: &Value) -> Result<(), String> {
@@ -2961,7 +3069,7 @@ report = false
         assert_eq!(parsed, Settings::default());
         assert!(unknown.is_empty(), "{unknown:?}");
         for (key, value) in root {
-            if key == "chairs" || key == "call_defaults" {
+            if key == "chairs" || key == "call_defaults" || key == "model_permissions" {
                 continue;
             }
             match value {

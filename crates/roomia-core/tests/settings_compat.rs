@@ -2,7 +2,7 @@
 //!
 //! Each test works in its own temp dir, never the real config folder.
 
-use roomia_core::settings::SettingsFile;
+use roomia_core::settings::{ModelPermission, SettingsFile};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
@@ -33,17 +33,66 @@ fn disk_value(path: &PathBuf) -> anyhow::Result<Value> {
 }
 
 #[test]
-fn unknown_top_level_key_loads_and_is_listed() -> anyhow::Result<()> {
+fn model_permissions_is_known_and_read() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = write_settings(&dir, MODEL_PERMISSIONS)?;
 
     let file = SettingsFile::load(&path).expect("settings with model_permissions should load");
 
     assert!(
-        file.unknown().iter().any(|key| key == "model_permissions"),
-        "unknown() should list model_permissions, got {:?}",
+        !file.unknown().iter().any(|key| key == "model_permissions"),
+        "unknown() should not list model_permissions, got {:?}",
         file.unknown()
     );
+    let settings = file.settings();
+    assert_eq!(
+        settings.model_mark("claude", "claude-sonnet-5-5"),
+        ModelPermission::Direct
+    );
+    assert_eq!(settings.effort_mark("claude", "high"), ModelPermission::Ask);
+    assert_eq!(
+        settings.model_mark("claude", "other-model"),
+        ModelPermission::Ask
+    );
+    assert_eq!(
+        settings.model_mark("claude", "Claude-Sonnet-5-5"),
+        ModelPermission::Ask
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_mark_fails_to_load() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = write_settings(
+        &dir,
+        r#"{"model_permissions": {"accounts": {"claude": {"models": {"m": "maybe"}}}}}"#,
+    )?;
+
+    let Err(error) = SettingsFile::load(&path) else {
+        panic!("a mark of maybe should not load");
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("model_permissions.accounts.claude.models.m"),
+        "error should name the path, got: {text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_account_is_ask_and_blocked_is_blocked() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = write_settings(
+        &dir,
+        r#"{"model_permissions": {"accounts": {"claude": {"models": {"m": "blocked"}}}}}"#,
+    )?;
+
+    let file = SettingsFile::load(&path).expect("settings should load");
+    let settings = file.settings();
+    assert_eq!(settings.model_mark("claude", "m"), ModelPermission::Blocked);
+    assert_eq!(settings.model_mark("codex", "m"), ModelPermission::Ask);
+    assert_eq!(settings.effort_mark("codex", "high"), ModelPermission::Ask);
     Ok(())
 }
 
