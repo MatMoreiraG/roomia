@@ -906,6 +906,8 @@ mod tests {
             ".cargo/credentials.toml",
             ".npmrc",
             "AppData/Roaming/Mozilla/Firefox/Profiles/p/logins.json",
+            "Library/LaunchAgents/x.plist",
+            ".zshrc",
         ] {
             assert_ne!(
                 rule_at(&mounts.args, &base.join(path)),
@@ -957,7 +959,15 @@ mod tests {
             },
             &[],
         )?;
-        let (_, private) = mounts.env.iter().find(|(k, _)| k == "USERPROFILE").unwrap();
+        let (_, private) = mounts
+            .env
+            .iter()
+            .find(|(k, _)| {
+                os::HOME_VARS
+                    .last()
+                    .is_some_and(|v| k.as_os_str() == OsStr::new(v))
+            })
+            .unwrap();
         let private = Path::new(private);
         assert_eq!(
             rule_at(&mounts.args, &private.join("x")),
