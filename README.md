@@ -190,7 +190,7 @@ Tested on Arch Linux with Hyprland, and about 90% of the testing has been done w
 
 ## Install
 
-Linux only for now, and early.
+Linux first, and early. On Windows, use the installer script instead ([INSTALL.md](INSTALL.md), "Path C: Windows").
 
 1. Install Rust 1.89 or newer. The workspace uses edition 2024 and `rust-version = "1.89"` in `Cargo.toml`. CI builds on the stable toolchain.
 
