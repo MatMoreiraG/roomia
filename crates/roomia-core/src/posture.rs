@@ -1313,7 +1313,10 @@ mod tests {
 
     #[test]
     fn reminds_on_a_change_or_after_a_while_in_one_line() {
-        let rules = Rules::default();
+        // The default (0) repeats only on a change; a repeat needs an explicit interval.
+        assert_eq!(Rules::default().remind_minutes, 0);
+        let mut rules = Rules::default();
+        rules.apply("[posture]\nremind_minutes = 30\n");
         let tight = assess(
             &setup(vec![leader(85.0, 40.0, TimeDelta::days(3))]),
             &rules,
