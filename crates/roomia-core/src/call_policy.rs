@@ -98,6 +98,74 @@ pub fn check_call_default(
     }))
 }
 
+/// What the model and effort marks of an account say about one call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallVerdict {
+    /// Both marks are Direct: the call may run without asking.
+    Direct,
+    /// The call needs approval; `reason` says why.
+    Ask { reason: String },
+    /// The call must not run; `reason` says what is blocked.
+    Refuse { reason: String },
+}
+
+/// Judge a call by the `model_permissions` marks of `account`. A model or effort the call leaves
+/// out falls back to the account's `call_defaults` (the "star"). The stricter mark wins: any
+/// Blocked refuses, Direct needs both Direct, anything else asks. An effort that is neither named
+/// nor defaulted counts as Direct; a model that is neither named nor defaulted asks.
+pub fn model_verdict(
+    settings: &crate::settings::Settings,
+    account: &str,
+    default: Option<&crate::settings::CallDefault>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> CallVerdict {
+    use crate::settings::ModelPermission;
+
+    let star_model = model.is_none();
+    let Some(model) = model.or_else(|| default.and_then(|default| default.first_model())) else {
+        return CallVerdict::Ask {
+            reason: format!("No model is set for {account}, so the call needs approval."),
+        };
+    };
+    let star_effort = effort.is_none();
+    let effort = effort.or_else(|| default.and_then(|default| default.effort.as_deref()));
+
+    let model_mark = settings.model_mark(account, model);
+    let effort_mark = effort.map(|effort| settings.effort_mark(account, effort));
+
+    for (kind, name, mark, star) in [
+        ("model", Some(model), Some(model_mark), star_model),
+        ("effort", effort, effort_mark, star_effort),
+    ] {
+        if let (Some(name), Some(ModelPermission::Blocked)) = (name, mark) {
+            let reason = if star {
+                format!(
+                    "The default {kind} {name} of {account} is blocked. Pick another default {kind} for {account} in Settings."
+                )
+            } else {
+                format!("The {kind} {name} is blocked for {account}.")
+            };
+            return CallVerdict::Refuse { reason };
+        }
+    }
+
+    let model_direct = model_mark == ModelPermission::Direct;
+    let effort_direct = effort_mark.is_none_or(|mark| mark == ModelPermission::Direct);
+    if model_direct && effort_direct {
+        return CallVerdict::Direct;
+    }
+    let reason = match (model_direct, effort) {
+        (false, Some(effort)) if !effort_direct => {
+            format!("The model {model} and the effort {effort} need approval for {account}.")
+        }
+        (false, _) => format!("The model {model} needs approval for {account}."),
+        (true, Some(effort)) => format!("The effort {effort} needs approval for {account}."),
+        (true, None) => unreachable!("effort_direct is true without an effort"),
+    };
+    CallVerdict::Ask { reason }
+}
+
 /// Check the optional reason of a call outside a plan: any non-empty text is accepted and
 /// returned trimmed.
 pub fn validate_outside_plan_reason(reason: &str) -> Result<&str> {
@@ -1166,6 +1234,159 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(diff.detail(), "effort low (default high)");
+    }
+
+    fn marked(
+        models: &[(&str, crate::settings::ModelPermission)],
+        efforts: &[(&str, crate::settings::ModelPermission)],
+    ) -> crate::settings::Settings {
+        let mut settings = crate::settings::Settings::default();
+        let account = settings
+            .model_permissions
+            .entry("claude2".into())
+            .or_default();
+        for (id, mark) in models {
+            account.models.insert((*id).into(), *mark);
+        }
+        for (id, mark) in efforts {
+            account.efforts.insert((*id).into(), *mark);
+        }
+        settings
+    }
+
+    fn refusal(verdict: CallVerdict) -> String {
+        match verdict {
+            CallVerdict::Refuse { reason } => reason,
+            other => panic!("expected Refuse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn model_verdict_combines_model_and_effort_marks() {
+        use crate::settings::ModelPermission::{Ask, Blocked, Direct};
+        let verdict = |settings: &crate::settings::Settings, model, effort| {
+            model_verdict(settings, "claude2", None, model, effort)
+        };
+        let both = marked(&[("opus", Direct)], &[("high", Direct)]);
+        assert_eq!(
+            verdict(&both, Some("opus"), Some("high")),
+            CallVerdict::Direct
+        );
+        // An effort with no name and no default does not weaken the verdict.
+        assert_eq!(verdict(&both, Some("opus"), None), CallVerdict::Direct);
+
+        let model_ask = marked(&[("opus", Ask)], &[("high", Direct)]);
+        let CallVerdict::Ask { reason } = verdict(&model_ask, Some("opus"), Some("high")) else {
+            panic!("expected Ask");
+        };
+        assert!(
+            reason.contains("opus") && reason.contains("claude2"),
+            "{reason}"
+        );
+
+        let effort_blocked = marked(&[("opus", Direct)], &[("max", Blocked)]);
+        let reason = refusal(verdict(&effort_blocked, Some("opus"), Some("max")));
+        assert!(
+            reason.contains("effort max") && reason.contains("claude2"),
+            "{reason}"
+        );
+
+        let model_blocked = marked(&[("opus", Blocked)], &[("max", Ask)]);
+        let reason = refusal(verdict(&model_blocked, Some("opus"), Some("max")));
+        assert!(reason.contains("model opus"), "{reason}");
+    }
+
+    #[test]
+    fn model_verdict_uses_the_star_when_the_call_names_nothing() {
+        use crate::settings::ModelPermission::{Blocked, Direct};
+        let settings = marked(
+            &[("sonnet", Direct), ("opus", Blocked)],
+            &[("high", Direct), ("max", Blocked)],
+        );
+        let star = default_of(Some("sonnet"), Some("high"));
+        // Nothing named: the star is used.
+        assert_eq!(
+            model_verdict(&settings, "claude2", Some(&star), None, None),
+            CallVerdict::Direct
+        );
+        // No model named and no default model: Ask.
+        for default in [None, Some(&default_of(None, Some("high")))] {
+            let CallVerdict::Ask { reason } =
+                model_verdict(&settings, "claude2", default, None, None)
+            else {
+                panic!("expected Ask");
+            };
+            assert!(reason.contains("No model is set"), "{reason}");
+        }
+        // A blocked star used by a call that names nothing points to Settings.
+        let blocked = default_of(Some("opus"), Some("high"));
+        let reason = refusal(model_verdict(
+            &settings,
+            "claude2",
+            Some(&blocked),
+            None,
+            None,
+        ));
+        assert!(
+            reason.contains("Settings") && reason.contains("opus"),
+            "{reason}"
+        );
+        let blocked = default_of(Some("sonnet"), Some("max"));
+        let reason = refusal(model_verdict(
+            &settings,
+            "claude2",
+            Some(&blocked),
+            None,
+            None,
+        ));
+        assert!(
+            reason.contains("Settings") && reason.contains("max"),
+            "{reason}"
+        );
+        // A named model overrides a blocked star; a named effort overrides a blocked star effort.
+        assert_eq!(
+            model_verdict(&settings, "claude2", Some(&blocked), None, Some("high")),
+            CallVerdict::Direct
+        );
+        let blocked_model = default_of(Some("opus"), None);
+        assert_eq!(
+            model_verdict(
+                &settings,
+                "claude2",
+                Some(&blocked_model),
+                Some("sonnet"),
+                None
+            ),
+            CallVerdict::Direct
+        );
+        // A named blocked model is refused without the Settings hint.
+        let reason = refusal(model_verdict(
+            &settings,
+            "claude2",
+            Some(&star),
+            Some("opus"),
+            None,
+        ));
+        assert!(!reason.contains("Settings"), "{reason}");
+        // An unlisted model asks; ids are matched exactly, so case matters.
+        assert!(matches!(
+            model_verdict(&settings, "claude2", Some(&star), Some("haiku"), None),
+            CallVerdict::Ask { .. }
+        ));
+        assert!(matches!(
+            model_verdict(&settings, "claude2", Some(&star), Some("Sonnet"), None),
+            CallVerdict::Ask { .. }
+        ));
+        assert!(matches!(
+            model_verdict(
+                &settings,
+                "claude2",
+                Some(&star),
+                Some("sonnet"),
+                Some("HIGH")
+            ),
+            CallVerdict::Ask { .. }
+        ));
     }
 
     #[test]
