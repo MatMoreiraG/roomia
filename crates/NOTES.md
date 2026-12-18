@@ -1136,6 +1136,9 @@ the test fixtures pass the variable through their cleared environment.
 - `[room] min_free_mem = "4G"`: a queued job takes a chair only while `MemAvailable` is at least that,
   unless no job runs. A gate command killed by SIGKILL reads `oom:` in the merge reason, not
   "a test command failed".
+- `[merge] max_parallel_gates = 2` (at least 1; 0 is refused) caps gates running at once, counting the
+  integration checkout. A gate at the cap waits ("waiting for a gate slot") with no time limit; the
+  `MEM_HOLD_MAX` bound applies to the memory wait only. With no gate running it always starts.
 
 ### Stop at a limit and hand back (comms revamp C13)
 

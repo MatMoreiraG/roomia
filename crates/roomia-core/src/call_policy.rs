@@ -524,6 +524,14 @@ pub struct MergePolicy {
     pub excerpt_lines: usize,
     pub land_when_dirty: LandWhenDirty,
     pub sandbox_tests: bool,
+    /// `[merge] max_parallel_gates`: most gates that run at once, counting the integration
+    /// checkout (issue 245). At least 1.
+    #[serde(default = "default_max_parallel_gates")]
+    pub max_parallel_gates: usize,
+}
+
+fn default_max_parallel_gates() -> usize {
+    2
 }
 
 impl Default for MergePolicy {
@@ -538,6 +546,7 @@ impl Default for MergePolicy {
             excerpt_lines: 40,
             land_when_dirty: LandWhenDirty::IfDisjoint,
             sandbox_tests: true,
+            max_parallel_gates: default_max_parallel_gates(),
         }
     }
 }
@@ -556,6 +565,12 @@ impl MergePolicy {
         policy.land_when_dirty =
             parsed(table, "land_when_dirty")?.unwrap_or(policy.land_when_dirty);
         policy.sandbox_tests = field(table, "sandbox_tests")?.unwrap_or(policy.sandbox_tests);
+        policy.max_parallel_gates =
+            field(table, "max_parallel_gates")?.unwrap_or(policy.max_parallel_gates);
+        ensure!(
+            policy.max_parallel_gates > 0,
+            "[merge].max_parallel_gates must be at least 1 (it counts gates running at once, including the integration checkout)"
+        );
         ensure!(
             policy.on_conflict != OnConflict::Resolver || !policy.resolver_agent.trim().is_empty(),
             "[merge].resolver_agent must be non-empty when on_conflict = \"resolver\""
