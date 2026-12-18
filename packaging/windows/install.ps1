@@ -36,7 +36,7 @@ Do not run the administrator step.
 #>
 [CmdletBinding()]
 param(
-    [string]$RoomwrapRev = 'd555d1eff065158d2f55be1bcc5e24287a4418c0',
+    [string]$RoomwrapRev = '0f79a0390c6ad51ee96f33b83a6ee85972e34256',
     [switch]$SkipLoopback
 )
 
