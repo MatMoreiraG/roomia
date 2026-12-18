@@ -1019,7 +1019,7 @@ fn vault_garden_runs_two_batches_at_once_when_two_chairs_are_free() -> Result<()
             "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
             project.path().display().to_string()
         ),
-        None,
+        Some(r#"{"garden": {"max_parallel": 2}}"#),
         GARDEN_FAKE_SLOW,
     )?;
     let output = project.roomia_env(

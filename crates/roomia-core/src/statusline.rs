@@ -70,11 +70,11 @@ impl Default for Config {
         Self {
             keep_prompts: 5,
             keep_minutes: 15.0,
-            text_icons: false,
+            text_icons: true,
             leader_dismiss: false,
             leader_grace_minutes: 120.0,
             on_finish_report: true,
-            on_finish_channel: true,
+            on_finish_channel: false,
             leave_after_read_minutes: 2.0,
             show_quota: true,
             show_role: true,

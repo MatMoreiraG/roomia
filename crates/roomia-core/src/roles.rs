@@ -96,9 +96,9 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # [statusline]
 # keep_prompts = 5
 # keep_minutes = 15
-# icons = "nerd"
+# icons = "text"  # text | nerd
 # [on_finish]
-# channel = true  # send job completion notices to a Claude Code leader
+# channel = false  # set true to send job completion notices to a Claude Code leader
 # [sandbox]
 # home = "hide-secrets"
 # hide = []

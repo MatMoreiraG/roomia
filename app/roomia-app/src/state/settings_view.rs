@@ -3612,9 +3612,9 @@ mod tests {
     #[test]
     fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General: 46 rows, 25 of them advanced; `render.gpu` lives on Performance.
-        assert_eq!(every_general_row().len(), 46);
-        assert_eq!(general_rows(None).len(), 21);
+        // General: 45 rows, 25 of them advanced; `render.gpu` lives on Performance.
+        assert_eq!(every_general_row().len(), 45);
+        assert_eq!(general_rows(None).len(), 20);
         // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
         assert_eq!(APPEARANCE.len(), 18);
         assert_eq!(appearance_rows(None).len(), 16);

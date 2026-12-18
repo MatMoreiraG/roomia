@@ -68,14 +68,12 @@ pub fn secs(value: u64) -> Duration {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoomRead {
     pub progress_bytes: usize,
-    pub near_cap_points: f32,
 }
 
 impl RoomRead {
     pub fn of(settings: &Settings) -> Self {
         Self {
             progress_bytes: usize::try_from(settings.jobs.progress_bytes).unwrap_or(usize::MAX),
-            near_cap_points: settings.quota.near_cap_points as f32,
         }
     }
 }
@@ -257,12 +255,10 @@ mod tests {
     fn room_read_takes_its_numbers_from_the_settings() {
         let mut settings = Settings::default();
         settings.jobs.progress_bytes = 4096;
-        settings.quota.near_cap_points = 9;
         assert_eq!(
             RoomRead::of(&settings),
             RoomRead {
-                progress_bytes: 4096,
-                near_cap_points: 9.0
+                progress_bytes: 4096
             }
         );
         assert_eq!(RoomRead::default().progress_bytes, 2048);

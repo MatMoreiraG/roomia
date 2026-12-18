@@ -458,8 +458,8 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         label: "Claude finish notices",
         kind: FieldKind::Bool,
         applies: Applies::Live,
-        default: DefaultValue::Bool(true),
-        help: "Send background-job completion notices over the Claude Code channel.",
+        default: DefaultValue::Bool(false),
+        help: "Send background-job completion notices over the Claude Code channel (off by default).",
     },
     RoomField {
         key: "on_finish.report",
@@ -521,8 +521,8 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         label: "Status line icons",
         kind: FieldKind::Choice(&["nerd", "text"]),
         applies: Applies::Live,
-        default: DefaultValue::Text("nerd"),
-        help: "Use Nerd Font glyphs or plain text labels.",
+        default: DefaultValue::Text("text"),
+        help: "Use plain text labels (the default) or Nerd Font glyphs.",
     },
     RoomField {
         key: "sandbox.home",
