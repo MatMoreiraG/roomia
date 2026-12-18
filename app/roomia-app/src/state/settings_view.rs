@@ -153,6 +153,22 @@ pub mod text {
     pub fn diagnostics() -> &'static str {
         t("settings.sub.diagnostics", "Diagnostics")
     }
+    pub fn app_name() -> &'static str {
+        t("settings.about.app_name", "Roomia")
+    }
+    pub fn stage_label(stage: roomia_core::stage::Stage) -> &'static str {
+        match stage {
+            roomia_core::stage::Stage::Prototype => {
+                t("settings.about.stage.prototype", stage.label())
+            }
+            roomia_core::stage::Stage::Alpha => t("settings.about.stage.alpha", stage.label()),
+            roomia_core::stage::Stage::Beta => t("settings.about.stage.beta", stage.label()),
+            roomia_core::stage::Stage::Full => t("settings.about.stage.full", stage.label()),
+        }
+    }
+    pub fn about_version(version: &str) -> String {
+        format!("{} {version}", app_name())
+    }
 }
 
 /// The top tabs of the Settings window.
@@ -2585,6 +2601,22 @@ mod tests {
         assert!(!Tab::About.has_strip() && !Tab::General.has_strip());
         assert!(Tab::Room.has_strip() && Tab::Misc.has_strip());
         assert_eq!(SettingsView::new().sub, Tab::General.default_sub());
+    }
+
+    #[test]
+    fn about_version_and_stage_labels_match_core_stage() {
+        assert_eq!(text::about_version("0.13.0"), "Roomia 0.13.0");
+        assert_eq!(
+            text::stage_label(roomia_core::stage::Stage::Prototype),
+            "Prototype"
+        );
+        assert_eq!(text::stage_label(roomia_core::stage::Stage::Alpha), "Alpha");
+        assert_eq!(text::stage_label(roomia_core::stage::Stage::Beta), "Beta");
+        assert_eq!(text::stage_label(roomia_core::stage::Stage::Full), "Full");
+        assert_eq!(
+            text::stage_label(roomia_core::stage::CURRENT),
+            roomia_core::stage::CURRENT.label()
+        );
     }
 
     #[test]

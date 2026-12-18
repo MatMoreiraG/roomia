@@ -13,8 +13,13 @@ fn cli_version_has_prototype_label_and_short_hash_when_available() -> Result<()>
     assert_eq!(long.stdout, short.stdout);
     let version = String::from_utf8(long.stdout)?;
     let version = version.trim();
+    let expected = format!(
+        "roomia {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        roomia_core::stage::CURRENT.label()
+    );
     let suffix = version
-        .strip_prefix("roomia V2p.4.12 (prototype)")
+        .strip_prefix(&expected)
         .expect("the CLI prints the requested version");
     if !suffix.is_empty() {
         assert_eq!(suffix.split_whitespace().count(), 1);

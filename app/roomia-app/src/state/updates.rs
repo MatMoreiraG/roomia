@@ -178,8 +178,8 @@ mod tests {
     use super::*;
 
     const BUILT: Build = Build {
-        version: "3.10.0",
-        tag: "v3.10.0",
+        version: "0.13.0",
+        tag: "v0.13.0",
         commit: "abc1234",
         date: "2026-12-10T12:00:00+01:00",
     };
@@ -203,23 +203,23 @@ mod tests {
 
     #[test]
     fn the_build_tag_is_up_to_date() {
-        let text = reply("v3.10.0", "2026-12-11T00:00:00Z");
+        let text = reply("v0.13.0", "2026-12-11T00:00:00Z");
         assert_eq!(run(&text, &BUILT), Outcome::UpToDate);
     }
 
     #[test]
     fn a_release_older_than_the_commit_is_up_to_date() {
-        let text = reply("v3.9.0", "2026-12-10T10:59:59Z");
+        let text = reply("v0.12.0", "2026-12-10T10:59:59Z");
         assert_eq!(run(&text, &BUILT), Outcome::UpToDate);
     }
 
     #[test]
     fn a_later_release_is_newer() {
-        let text = reply("v3.11.0", "2026-12-10T11:00:01Z");
-        assert_eq!(run(&text, &BUILT), Outcome::Newer("v3.11.0".into()));
+        let text = reply("v0.14.0", "2026-12-10T11:00:01Z");
+        assert_eq!(run(&text, &BUILT), Outcome::Newer("v0.14.0".into()));
         assert_eq!(
-            Outcome::Newer("v3.11.0".into()).text(),
-            "New build available: v3.11.0"
+            Outcome::Newer("v0.14.0".into()).text(),
+            "New build available: v0.14.0"
         );
     }
 
@@ -249,12 +249,12 @@ mod tests {
             run(no_tag, &BUILT),
             Outcome::Failed("the release has no tag_name".into())
         );
-        let no_date = r#"[{"tag_name":"v3.11.0"}]"#;
+        let no_date = r#"[{"tag_name":"v0.14.0"}]"#;
         assert_eq!(
             run(no_date, &BUILT),
             Outcome::Failed("the release has no published_at".into())
         );
-        let bad_date = reply("v3.11.0", "yesterday");
+        let bad_date = reply("v0.14.0", "yesterday");
         assert!(matches!(run(&bad_date, &BUILT), Outcome::Failed(_)));
     }
 
@@ -269,7 +269,7 @@ mod tests {
             run(&unknown_release, &untagged),
             Outcome::Newer(UNKNOWN.into())
         );
-        let older = reply("v3.9.0", "2026-12-01T00:00:00Z");
+        let older = reply("v0.12.0", "2026-12-01T00:00:00Z");
         assert_eq!(run(&older, &untagged), Outcome::UpToDate);
         // Neither tag nor date known: a release is reported, never hidden.
         let blind = Build {
@@ -277,14 +277,14 @@ mod tests {
             date: UNKNOWN,
             ..BUILT
         };
-        assert_eq!(run(&older, &blind), Outcome::Newer("v3.9.0".into()));
+        assert_eq!(run(&older, &blind), Outcome::Newer("v0.12.0".into()));
     }
 
     #[test]
     fn the_build_line_names_every_fact() {
         assert_eq!(
             BUILT.line(),
-            "Version 3.10.0, tag v3.10.0, commit abc1234, 2026-12-10T12:00:00+01:00"
+            "Version 0.13.0, tag v0.13.0, commit abc1234, 2026-12-10T12:00:00+01:00"
         );
     }
 

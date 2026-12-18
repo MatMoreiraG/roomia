@@ -1244,7 +1244,34 @@ impl SettingsWindow {
                     .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child(Page::About.label()),
+                    .child(settings_view::text::about()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.small))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.text))
+                            .child(settings_view::text::about_version(updates::BUILD.version)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(s.small))
+                            .py(px(1.0))
+                            .rounded(px(theme.radii.button))
+                            .border_1()
+                            .border_color(hsla(c.line))
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.muted))
+                            .child(settings_view::text::stage_label(
+                                roomia_core::stage::CURRENT,
+                            )),
+                    ),
             )
             .child(
                 div()

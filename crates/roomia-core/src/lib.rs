@@ -51,6 +51,7 @@ pub mod scaffold;
 pub mod settings;
 pub mod share_watch;
 pub mod spend;
+pub mod stage;
 mod state;
 pub mod statusline;
 pub mod test_output;
