@@ -22,9 +22,11 @@ use roomia_core::{
         custom::{self, Seen},
         fields::RoomFieldValue,
     },
+    quota::Period,
     roles::Role,
     settings::{
-        ICONS_KEY, Row, RowKind, SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
+        BUDGET_FIELDS, ICONS_KEY, Row, RowKind, SaveError, Settings, SettingsFile, THEME_FILE_KEY,
+        TomlFile,
     },
 };
 
@@ -41,6 +43,7 @@ use crate::{
         model_rows::{ModelRows, RowEdit, parts},
         room_actions::text as room_text,
         settings::{SettingsSource, ms},
+        settings_budgets::{self, BudgetDraft, BudgetRow},
         settings_models::ModelsUiState,
         settings_roles::{self, Outcome as SeniorOutcome, RoleSummary, SeniorWithoutSandbox, Step},
         settings_view::{
@@ -215,6 +218,8 @@ pub struct SettingsWindow {
     misc_read: Option<Arc<MiscRead>>,
     misc_read_id: u64,
     misc_error: Option<(String, String)>,
+    /// Cap and ask typed on one Budgets window and not saved yet.
+    budget_draft: Option<BudgetDraft>,
     /// The effort row's key and what to say after a model change reset its effort.
     effort_note: Option<(String, String)>,
     /// The About page's last update check; `None` before the first one.
@@ -292,6 +297,7 @@ impl SettingsWindow {
             misc_read: None,
             misc_read_id: 0,
             misc_error: None,
+            budget_draft: None,
             effort_note: None,
             update_check: None,
             checking_updates: false,
@@ -1312,6 +1318,10 @@ impl SettingsWindow {
                         list = list.child(self.misc_row(index, row, cx));
                         index += 1;
                     }
+                    for window in &group.windows {
+                        list = list.child(self.budget_window(index, window, cx));
+                        index += 1;
+                    }
                     if routing
                         && let Some((roles, reason)) =
                             roomia_core::agent_limits::locked_roles(&group.name)
@@ -1323,6 +1333,18 @@ impl SettingsWindow {
                     {
                         list = list.child(self.sandbox_required_row(&group.name, limit.reason));
                     }
+                }
+                if !page.notices.is_empty() {
+                    list = list
+                        .child(
+                            self.settings_section_header(settings_budgets::text::notices_heading()),
+                        )
+                        .children(page.notices.iter().map(|notice| {
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(notice.clone())
+                        }));
                 }
             }
             Some(Ok(MiscData::Entries(entries))) => {
@@ -1485,6 +1507,213 @@ impl SettingsWindow {
                 360.,
             ))
             .into_any_element()
+    }
+
+    /// One budget window of an account: cap and ask threshold as a pair with one Save, and the
+    /// line that says where the effective value comes from.
+    fn budget_window(&self, index: usize, row: &BudgetRow, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        let (account, period) = (row.account.clone(), row.period);
+        let window_key = format!("{account}.{}", period.key());
+        let draft = self
+            .budget_draft
+            .as_ref()
+            .filter(|draft| draft.is(&account, period));
+        let mut field = |ask: bool| {
+            let key = format!("{window_key}_{}", if ask { "ask" } else { "cap" });
+            let field = BUDGET_FIELDS.iter().find(|field| {
+                field.key == format!("{}_{}", period.key(), if ask { "ask" } else { "cap" })
+            });
+            let saved = if ask { row.ask } else { row.cap };
+            let typed = draft.and_then(|draft| match ask {
+                true => draft.ask.clone(),
+                false => draft.cap.clone(),
+            });
+            let value = typed.unwrap_or_else(|| saved.map(|v| v.to_string()).unwrap_or_default());
+            let label = if ask {
+                settings_budgets::text::ask_label()
+            } else {
+                settings_budgets::text::cap_label()
+            };
+            let control = field.map(|field| {
+                let field = Row {
+                    unit: "%",
+                    ..*field
+                };
+                self.control(ControlKey::Misc(key.clone(), index), field, &value, cx)
+            });
+            div()
+                .flex_none()
+                .w(px(150.0))
+                .flex()
+                .flex_col()
+                .gap(px(s.tiny))
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(label),
+                )
+                .children(control)
+        };
+        let cap = field(false);
+        let ask = field(true);
+        let effective = match row.effective {
+            Some(value) => format!(
+                "{} {}%{}",
+                settings_budgets::text::effective(),
+                value.cap,
+                value
+                    .ask
+                    .map_or(String::new(), |ask| format!(" · ask {ask}%"))
+            ),
+            None => settings_budgets::text::none().to_owned(),
+        };
+        let provenance = row.provenance.text();
+        let ignored = matches!(
+            row.provenance,
+            settings_budgets::Provenance::IgnoredUntrusted { .. }
+        );
+        let error = self
+            .misc_error
+            .as_ref()
+            .filter(|(key, _)| *key == window_key)
+            .map(|(_, error)| error.clone());
+        let save = draft.is_some().then(|| {
+            let (account, window_key) = (account.clone(), window_key.clone());
+            button(
+                &self.theme,
+                ElementId::NamedInteger("budget-save".into(), index as u64),
+                settings_budgets::text::save(),
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.save_budget_pair(&account, period, &window_key, cx)
+            }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .py(px(s.pad_small))
+            .when(index > 0, |el| {
+                el.border_t_1().border_color(hsla(c.line_soft))
+            })
+            .child(
+                div()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(c.text))
+                    .child(format!("{account} · {}", period.label())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(s.pad_small))
+                    .child(cap)
+                    .child(ask)
+                    .children(save),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("budget-source-{window_key}")))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(if ignored { c.warn } else { c.muted }))
+                    .child(format!("{effective} · {provenance}"))
+                    .tooltip(wrapped_tip(
+                        row.explanation.clone().into(),
+                        self.theme.clone(),
+                        self.fonts.ui.clone(),
+                        360.,
+                    )),
+            )
+            .children(error.map(|error| {
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.bad))
+                    .child(error)
+            }))
+            .into_any_element()
+    }
+
+    /// Keeps a typed cap or ask in the draft of its window; nothing is written until Save.
+    fn draft_budget_field(&mut self, key: &str, text: String) -> bool {
+        let Some((account, field)) = key.split_once('.') else {
+            return false;
+        };
+        let Some((period, ask)) = settings_view::budget_field(field) else {
+            return false;
+        };
+        let draft = self
+            .budget_draft
+            .take()
+            .filter(|draft| draft.is(account, period))
+            .unwrap_or(BudgetDraft {
+                account: account.to_owned(),
+                period,
+                cap: None,
+                ask: None,
+            });
+        let mut draft = draft;
+        if ask {
+            draft.ask = Some(text);
+        } else {
+            draft.cap = Some(text);
+        }
+        self.budget_draft = Some(draft);
+        self.misc_error = None;
+        true
+    }
+
+    /// Saves cap and ask of one window together. A pair `validate_pair` refuses is not written;
+    /// the message shows under the window.
+    fn save_budget_pair(
+        &mut self,
+        account: &str,
+        period: Period,
+        window_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self
+            .budget_draft
+            .clone()
+            .filter(|draft| draft.is(account, period))
+        else {
+            return;
+        };
+        let saved = match &self.misc_read.as_ref().map(|read| &read.data) {
+            Some(Ok(MiscData::Editable(page))) => page
+                .groups
+                .iter()
+                .filter(|group| group.name == account)
+                .flat_map(|group| &group.windows)
+                .find(|row| row.period == period)
+                .map(|row| (row.cap, row.ask)),
+            _ => None,
+        };
+        let (saved_cap, saved_ask) = saved.unwrap_or_default();
+        let text = |typed: Option<String>, saved: Option<u8>| {
+            typed.unwrap_or_else(|| saved.map(|v| v.to_string()).unwrap_or_default())
+        };
+        let pair = settings_budgets::parse_percent(&text(draft.cap, saved_cap))
+            .and_then(|cap| {
+                settings_budgets::parse_percent(&text(draft.ask, saved_ask)).map(|ask| (cap, ask))
+            })
+            .and_then(|(cap, ask)| {
+                settings_budgets::validate_pair(period, cap, ask)?;
+                Ok((cap, ask))
+            });
+        match pair {
+            Ok((cap, ask)) => {
+                let action = MiscAction::budget_pair(account, period, cap, ask);
+                self.run_misc_action(action, false, cx);
+            }
+            Err(message) => {
+                self.misc_error = Some((window_key.to_owned(), message));
+                cx.notify();
+            }
+        }
     }
 
     fn misc_row(&self, index: usize, row: &MiscRow, cx: &mut Context<Self>) -> AnyElement {
@@ -1966,6 +2195,11 @@ impl SettingsWindow {
                 if app.view.page == Page::Misc && app.misc_read_id == read_id {
                     match result {
                         Ok(()) => {
+                            if app.budget_draft.as_ref().is_some_and(|draft| {
+                                action.key == format!("{}.{}", draft.account, draft.period.key())
+                            }) {
+                                app.budget_draft = None;
+                            }
                             app.misc_read = read;
                             app.effort_note = reset.map(|reset| {
                                 let note = reset.note();
@@ -3320,6 +3554,11 @@ impl SettingsWindow {
                     if !name.is_empty() {
                         self.run_room_action(RoomAction::SaveAs(name), false, cx);
                     }
+                } else if let ControlKey::Misc(key, _) = target
+                    && self.misc_tab == MiscTab::Budgets
+                {
+                    // Cap and ask are saved as a pair with the window's Save button.
+                    self.draft_budget_field(key, text.trim().to_owned());
                 } else if let ControlKey::Misc(key, _) = target {
                     match MiscAction::from_text(self.misc_tab, key, row, &text) {
                         Ok(action) => self.run_misc_action(action, false, cx),
