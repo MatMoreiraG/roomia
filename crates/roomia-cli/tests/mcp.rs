@@ -213,6 +213,60 @@ fn trust_fixture(room: &Room, fixture: &Path) -> Result<()> {
     Ok(())
 }
 
+const CONFIRM_ROOM: &str = "ROOMIA_TEST_CONFIRM_ROOM";
+
+/// Use the fixture user's HOME for ~/account paths and the same isolated state as the CLI.
+/// The parent test process may itself be running under a Roomia leader or job.
+fn confirm_fixture_senior(room: &Room, fixture: &Path) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let output = fixture_command(exe.to_str().context("test executable path")?, fixture)
+        .args(["--exact", "senior_confirmation_is_shared_across_processes"])
+        .env(CONFIRM_ROOM, room.path())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    anyhow::ensure!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn senior_confirmation_is_shared_across_processes() -> Result<()> {
+    use roomia_core::{roles::Policy, route::Settings, sandbox_ack};
+
+    if let Some(path) = std::env::var_os(CONFIRM_ROOM) {
+        let fixture = roomia_core::platform::os::fs::canonicalize(".")?;
+        let _state = TestStateHome::set(fixture.join("state"));
+        let room = Room::open(path)?;
+        assert!(room.path().starts_with(&fixture));
+        let routing = Settings::load(room.path())?;
+        let policy = Policy::load(&room)?;
+        assert!(policy.trusted);
+        for agent in sandbox_ack::senior_without_sandbox(&routing, &policy, policy.trusted) {
+            sandbox_ack::confirm(&agent, &room, &routing, &policy)?;
+        }
+        return Ok(());
+    }
+
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(room.path().join("room.toml"), "[roles]\nsenior = true\n")?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[claude]\nrole = 'senior'\nsandbox = 'best-effort'\n",
+    )?;
+    let routing = Settings::load(room.path())?;
+    let policy = Policy::load(&room)?;
+    let needs = || sandbox_ack::needs_confirmation("claude", &room, &routing, &policy);
+    assert!(needs()?);
+    confirm_fixture_senior(&room, dir.path())?;
+    assert!(!needs()?);
+    Ok(())
+}
+
 fn response(output: &mut impl BufRead) -> Result<Value> {
     let mut line = String::new();
     output.read_line(&mut line)?;
@@ -3830,6 +3884,9 @@ impl WorktreeFixture {
         }
         fs::write(fixture.room.path().join("routing.toml"), routing)?;
         trust_fixture(&fixture.room, fixture.root.path())?;
+        if sandbox != "required" {
+            confirm_fixture_senior(&fixture.room, fixture.root.path())?;
+        }
         roomia_core::link_test_program(
             fixture.root.path(),
             "git",
@@ -6764,6 +6821,7 @@ fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
         "[codex2]\nadapter = 'codex'\nconfig_dir = '~/codex2'\nsandbox = 'off'\nrole = 'senior'\n\
          [codex3]\nadapter = 'codex'\nconfig_dir = '~/codex3'\nsandbox = 'off'\nrole = 'senior'\n",
     )?;
+    confirm_fixture_senior(&room, home)?;
     write_call_defaults(home, json!({"codex2": {"model": "second-model"}}))?;
     let fake = home.join("codex");
     fs::write(
@@ -7503,6 +7561,7 @@ fn an_senior_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<
         room.path().join("room.toml"),
         "[workspace]\nworktrees = false\n",
     )?;
+    confirm_fixture_senior(&room, dir.path())?;
     roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     let git = |args: &[&str]| -> Result<String> {
         let output = fixture_git(room.path()).args(args).output()?;

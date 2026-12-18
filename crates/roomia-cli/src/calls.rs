@@ -1358,6 +1358,17 @@ fn authorize_attempt(
             config.check_sandbox_settings(adapter, cx.room, settings, roles, grant.role),
         )?
         .is_some();
+        valid &= DryRun::check(
+            preview.as_deref_mut(),
+            roomia_core::sandbox_ack::check_call(
+                instance.name(),
+                cx.room,
+                settings,
+                roles,
+                grant.role,
+            ),
+        )?
+        .is_some();
         // A fallback must already qualify for the requested role. Ask only for the primary.
         ensure!(
             index == 0 || grant.above.is_none(),
