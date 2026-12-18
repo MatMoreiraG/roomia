@@ -68,6 +68,7 @@ pub mod room_actions;
 pub mod room_usage;
 pub mod rooms;
 pub mod settings;
+pub mod settings_controls;
 pub mod settings_view;
 pub mod sysload;
 pub mod updates;
