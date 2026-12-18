@@ -608,6 +608,14 @@ impl Config {
         match adapter {
             "cursor" => require_sandbox(adapter, "--trust", effective),
             "copilot" => require_sandbox(adapter, "--allow-all-tools", effective),
+            "devin" => {
+                let home = if policy.trusted {
+                    crate::call_policy::sandbox_home(room.path())?.0
+                } else {
+                    SandboxHome::HideSecrets
+                };
+                crate::adapters::devin::check_sandbox(effective, home)
+            }
             _ => Ok(()),
         }
     }
@@ -3284,6 +3292,31 @@ mod tests {
         assert!(check(&["--ask-for-approval=never"], SandboxMode::BestEffort).is_err());
         assert!(check(&["-c", "approval_policy='never'"], SandboxMode::Off).is_err());
         assert!(check(&["-c", "approval_policy='on-request'"], SandboxMode::Off).is_ok());
+    }
+
+    #[test]
+    fn devin_without_a_required_sandbox_is_refused_before_approval() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let policy = crate::roles::Policy::from_table(toml::Table::new(), true)?;
+        let config = Config::default();
+        let settings = |sandbox: &str| {
+            Settings::parse_at(
+                &format!("[devin]\nadapter = \"devin\"\nsandbox = \"{sandbox}\"\n"),
+                room.path(),
+            )
+        };
+        let role = crate::roles::Role::Operator;
+        let error = config
+            .check_sandbox_settings("devin", &room, &settings("off")?, &policy, role)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("devin runs with every tool approved")
+        );
+        config.check_sandbox_settings("devin", &room, &settings("required")?, &policy, role)?;
+        Ok(())
     }
 
     #[test]
