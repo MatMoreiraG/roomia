@@ -129,7 +129,10 @@ fn setup(
     // providers instead of marking the whole account limited.
     for account in &mut accounts {
         if let Some(found) = providers.get(&account.quota.agent) {
-            account.quota.windows = found.iter().map(|provider| provider.window(now)).collect();
+            account.quota.windows = found
+                .iter()
+                .map(|provider| provider.briefing_window(now))
+                .collect();
         }
     }
     let history = home

@@ -473,7 +473,7 @@ impl Stop {
 }
 
 /// `3.0M`, `360k`, `950`.
-fn tokens_short(tokens: u64) -> String {
+pub(crate) fn tokens_short(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
     } else if tokens >= 1_000 {

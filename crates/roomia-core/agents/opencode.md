@@ -7,3 +7,4 @@ summary: Free model (DeepSeek flash); surprisingly good at critical code review;
 - Runs inside the bwrap sandbox. Check the room's sandbox policy.
 - The free tier can change or run out. A call then fails with `Free usage limit reached`. Keep another agent ready.
 - A senior call needs `expected_shell` or `shell_free`, or it runs as junior. Its shell commands are not recorded.
+- The room note lists each OpenCode provider; pick one by passing `provider/model` as the model.

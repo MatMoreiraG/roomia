@@ -15,6 +15,7 @@ use super::{Quota, Reading, Window, cache_dir, quota};
 use crate::{
     adapter::{Config, capture},
     adapters::opencode::{self, CAPACITY_SAMPLES, ProviderClass, ProviderOverrides},
+    jobs::tokens_short,
     room::CostEntry,
     state::{edit_json, read_json},
 };
@@ -427,6 +428,17 @@ impl ProviderStatus {
             read_at: None,
             credits: None,
         }
+    }
+
+    /// The briefing's window: `window`, with `<tokens> today` added to the name when the provider
+    /// is available and handled tokens today. OpenCode gives no percentage, so the tokens are the
+    /// only reading there is. Quota displays keep `window`.
+    pub fn briefing_window(&self, now: DateTime<Utc>) -> Window {
+        let mut window = self.window(now);
+        if self.availability(now).0 && self.tokens > 0 {
+            window.name = format!("{} {} today", window.name, tokens_short(self.tokens));
+        }
+        window
     }
 }
 
@@ -1462,5 +1474,30 @@ mod tests {
             ProviderStatus::for_test("nvidia", Until(now - TimeDelta::minutes(1))).window(now);
         assert_eq!(back.used, Reading::Unknown);
         assert_eq!(back.resets_at, None);
+    }
+
+    #[test]
+    fn a_briefing_window_names_the_tokens_an_available_provider_handled_today() {
+        use ProviderState::{Available, Until};
+        let now = at("2026-12-13T10:00:00Z");
+        let mut nvidia = ProviderStatus::for_test("nvidia", Available);
+        nvidia.tokens = 1_200_000;
+        let window = nvidia.briefing_window(now);
+        assert_eq!(window.name, "Free (nvidia) 1.2M today");
+        assert_eq!(window.used, Reading::Unknown);
+
+        // No tokens today: the name stays bare, as `window` gives it.
+        let quiet = ProviderStatus::for_test("groq", Available).briefing_window(now);
+        assert_eq!(quiet.name, "Free (groq)");
+
+        // A limited provider reads as limited, with no tokens in the name.
+        let mut limited = ProviderStatus::for_test("nvidia", Until(now + TimeDelta::minutes(40)));
+        limited.tokens = 1_200_000;
+        let limited = limited.briefing_window(now);
+        assert_eq!(limited.name, "Free (nvidia)");
+        assert_eq!(limited.used, Reading::Limited);
+
+        // `window`, which quota displays use, never carries the tokens.
+        assert_eq!(nvidia.window(now).name, "Free (nvidia)");
     }
 }
