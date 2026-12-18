@@ -208,7 +208,7 @@ impl Default for Rules {
             spare_within: 0.15,
             avoid_used: 90.0,
             stale_minutes: 30,
-            remind_minutes: 30,
+            remind_minutes: 0,
             texts: Default::default(),
         }
     }

@@ -258,7 +258,6 @@ pub struct Poll {
 pub struct Quota {
     pub refresh_timeout_s: u64,
     pub error_visible_s: u64,
-    pub near_cap_points: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,7 +359,7 @@ pub struct StatuslineSettings {
     /// `auto`, `always` or `never`.
     pub model: String,
     pub default_models: BTreeMap<String, String>,
-    /// `nerd` or `text`.
+    /// `text` (the default) or `nerd`.
     pub icons: String,
 }
 
@@ -400,9 +399,9 @@ impl Default for Poll {
         Self {
             registry_ms: 3000,
             room_ms: 1000,
-            files_ms: 1000,
+            files_ms: 2000,
             jobs_ms: 2000,
-            memory_ms: 2000,
+            memory_ms: 5000,
             activity_ms: 800,
         }
     }
@@ -413,7 +412,6 @@ impl Default for Quota {
         Self {
             refresh_timeout_s: 60,
             error_visible_s: 6,
-            near_cap_points: 5,
         }
     }
 }
@@ -433,7 +431,7 @@ impl Default for Close {
     fn default() -> Self {
         Self {
             confirm_running: true,
-            cancel_wait_s: 10,
+            cancel_wait_s: 35,
         }
     }
 }
@@ -481,7 +479,7 @@ impl Default for PostureSettings {
             spare_within: 0.15,
             avoid_used: 90.0,
             stale_minutes: 30,
-            remind_minutes: 30,
+            remind_minutes: 0,
             conserve: String::new(),
             balanced: String::new(),
             spend: String::new(),
@@ -504,7 +502,7 @@ impl Default for StatuslineSettings {
             account: true,
             model: "auto".into(),
             default_models: BTreeMap::new(),
-            icons: "nerd".into(),
+            icons: "text".into(),
         }
     }
 }
@@ -513,7 +511,7 @@ impl Default for OnFinishSettings {
     fn default() -> Self {
         Self {
             report: true,
-            channel: true,
+            channel: false,
             leave_after: 2.0,
         }
     }
@@ -521,7 +519,7 @@ impl Default for OnFinishSettings {
 
 impl Default for Garden {
     fn default() -> Self {
-        Self { max_parallel: 2 }
+        Self { max_parallel: 1 }
     }
 }
 
@@ -653,7 +651,7 @@ pub const FIELDS: &[Field] = &[
         label: "Settings and theme files checked every",
         kind: number(200, 600_000, "ms"),
         applies: Applies::Live,
-        help: "Sets how often the app checks the settings and theme files for edits made outside the app; the Room page also uses this interval to notice file changes. Shorter intervals show edits sooner but check more often; the default is `1000` ms.",
+        help: "Sets how often the app checks the settings and theme files for edits made outside the app; the Room page also uses this interval to notice file changes. Shorter intervals show edits sooner but check more often; the default is `2000` ms.",
         advanced: true,
     },
     Field {
@@ -669,7 +667,7 @@ pub const FIELDS: &[Field] = &[
         label: "Memory tab read every",
         kind: number(500, 600_000, "ms"),
         applies: Applies::Live,
-        help: "Sets how often the app refreshes the selected room's memory while the Memory tab is open. Shorter intervals show changes sooner but read the memory more often; the default is `2000` ms.",
+        help: "Sets how often the app refreshes the selected room's memory while the Memory tab is open. Shorter intervals show changes sooner but read the memory more often; the default is `5000` ms.",
         advanced: true,
     },
     Field {
@@ -695,14 +693,6 @@ pub const FIELDS: &[Field] = &[
         applies: Applies::Live,
         help: "Controls how long a failed quota refresh stays visible. Increase it if the message disappears too quickly; the default is `6` seconds.",
         advanced: true,
-    },
-    Field {
-        key: "quota.near_cap_points",
-        label: "Quota bar turns amber within",
-        kind: number(0, 50, "points"),
-        applies: Applies::Live,
-        help: "Percentage points below an account's cap.",
-        advanced: false,
     },
     Field {
         key: "jobs.cancel_error_visible_s",
@@ -749,7 +739,7 @@ pub const FIELDS: &[Field] = &[
         label: "Close waits for cancels",
         kind: number(1, 120, "s"),
         applies: Applies::Live,
-        help: "When closing jobs from the close dialog, this is how long the app waits for cancellation before closing the window anyway. Increase it for slow cancellations; the default is `10` seconds.",
+        help: "When closing jobs from the close dialog, this is how long the app waits for cancellation before closing the window anyway. Increase it for slow cancellations; the default is `35` seconds (30 s per-job cancellation plus a final check).",
         advanced: true,
     },
     Field {
@@ -829,7 +819,7 @@ pub const FIELDS: &[Field] = &[
         label: "Posture reminder interval",
         kind: number(0, 43_200, "min"),
         applies: Applies::Live,
-        help: "Repeat the posture reminder after this many minutes. The default is `30`; set it to `0` to repeat only when the stance changes.",
+        help: "Repeat the posture reminder after this many minutes. The default is `0`, which repeats only when the stance changes; set a number of minutes to repeat it as well.",
         advanced: true,
     },
     Field {
@@ -933,7 +923,7 @@ pub const FIELDS: &[Field] = &[
         label: "Status line icons",
         kind: Kind::Choice(&["nerd", "text"]),
         applies: Applies::Live,
-        help: "Chooses `nerd` symbols that need a compatible font or `text` labels such as `cl` for Claude; the default is `nerd`. Use `text` if the symbols show incorrectly.",
+        help: "Chooses `text` labels such as `cl` for Claude or `nerd` symbols that need a compatible font; the default is `text`. Use `text` if the symbols show incorrectly.",
         advanced: false,
     },
     Field {
@@ -949,7 +939,7 @@ pub const FIELDS: &[Field] = &[
         label: "Claude Code job notices",
         kind: Kind::Bool,
         applies: Applies::Live,
-        help: "Controls whether a Claude Code leader receives completion notices for background jobs; the default is `true`. Turn it off with `false` if those notices are unwanted.",
+        help: "Controls whether a Claude Code leader receives completion notices for background jobs; the default is `false`. Turn it on with `true` to receive those notices.",
         advanced: false,
     },
     Field {
@@ -957,7 +947,7 @@ pub const FIELDS: &[Field] = &[
         label: "Garden batches at once",
         kind: number(1, 8, ""),
         applies: Applies::Live,
-        help: "Sets how many `roomia vault garden --apply` batches may call their gardeners at the same time; the room's free chairs still apply. The default is `2`.",
+        help: "Sets how many `roomia vault garden --apply` batches may call their gardeners at the same time; the room's free chairs still apply. The default is `1`, which runs batches one after another.",
         advanced: true,
     },
 ];
@@ -1047,8 +1037,15 @@ fn call_default_problem(key: &str, field: &str) -> String {
     }
 }
 
+/// Keys that older files may still hold. They are read without an error and are not reported as
+/// unknown, but they have no default, no help and no row in the settings listing.
+/// `quota.near_cap_points` is ignored since the quota bar colours use fixed 50, 80 and 95%
+/// thresholds.
+pub const RETIRED_KEYS: &[&str] = &["quota.near_cap_points"];
+
 fn is_known_key(key: &str) -> bool {
-    field(key).is_some()
+    RETIRED_KEYS.contains(&key)
+        || field(key).is_some()
         || float_field(key).is_some()
         || key == "statusline.default_models"
         || key == HIDDEN_ROOMS_KEY
@@ -3103,12 +3100,12 @@ report = false
         assert_eq!(file.settings().poll.room_ms, 1500);
         assert!(!file.settings().close.confirm_running);
         assert_eq!(file.settings().poll.jobs_ms, Poll::default().jobs_ms);
-        file.set("quota.near_cap_points", json!(10)).unwrap();
+        file.set("quota.error_visible_s", json!(10)).unwrap();
         let back: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back["future"], json!({"a": 1}));
         assert_eq!(back["poll"], json!({"room_ms": 1500, "later_ms": 4}));
         assert_eq!(back["posture"], json!({"mode": "auto"}));
-        assert_eq!(back["quota"], json!({"near_cap_points": 10}));
+        assert_eq!(back["quota"], json!({"error_visible_s": 10}));
         assert_eq!(back["close"], json!({"confirm_running": false}));
     }
 

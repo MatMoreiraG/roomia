@@ -785,10 +785,11 @@ mod tests {
     #[test]
     fn uses_agent_icons_and_the_configured_local_backend() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let nerd = Config::default();
-        let text = Config {
-            text_icons: true,
-            ..nerd.clone()
+        let text = Config::default();
+        assert!(text.text_icons);
+        let nerd = Config {
+            text_icons: false,
+            ..text.clone()
         };
         let settings = Settings::default();
         assert_eq!(agent_icon("local", &text, &settings), "ll");

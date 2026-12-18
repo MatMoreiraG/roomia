@@ -2994,7 +2994,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
         process.stdin.take().unwrap().write_all(b"{}")?;
         let output = process.wait_with_output()?;
         let text = String::from_utf8(output.stdout)?;
-        assert!(text.starts_with(&format!("\x1b[38;5;{color}m\u{f02ad}\x1b[0m")));
+        assert!(text.starts_with(&format!("\x1b[38;5;{color}mgm\x1b[0m")));
         assert!(text.contains(if color == 75 { "handoff" } else { "done" }));
         assert!(!text.contains(id));
         Ok(())
