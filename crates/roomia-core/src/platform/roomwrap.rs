@@ -163,6 +163,7 @@ pub(super) fn prepare_sandbox(
     keep_programs_read_only(
         &program_dirs_outside(&roomwrap, searched),
         &std::env::var_os("PATH").unwrap_or_default(),
+        &[room, workspace],
         &mut mounts,
     )?;
     probe(&roomwrap, &mounts)?;
@@ -178,6 +179,7 @@ pub(super) fn prepare_test_sandbox(
     keep_programs_read_only(
         &program_dirs_outside(&roomwrap, searched),
         &std::env::var_os("PATH").unwrap_or_default(),
+        &[checkout],
         &mut mounts,
     )?;
     probe(&roomwrap, &mounts)?;
@@ -272,7 +274,20 @@ fn protected_dirs(dirs: &[PathBuf], path: &OsStr) -> Vec<PathBuf> {
 /// they are; a missing one is made first, as the command could make it. Refused when that would
 /// take writes from a folder the command must write, when a file stands where a folder should
 /// be, or when `PATH` has an entry that names no fixed folder.
-fn keep_programs_read_only(dirs: &[PathBuf], path: &OsStr, mounts: &mut Mounts) -> Result<()> {
+///
+/// A folder inside the project (`room`, `workspace`, a test checkout) is refused too: a program
+/// there, such as a virtual environment's `python` or a `node_modules/.bin` script, loads code
+/// from the rest of the project, which the call writes.
+fn keep_programs_read_only(
+    dirs: &[PathBuf],
+    path: &OsStr,
+    project: &[&Path],
+    mounts: &mut Mounts,
+) -> Result<()> {
+    let project: Vec<PathBuf> = project
+        .iter()
+        .map(|dir| roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+        .collect();
     let relative = roomia_platform::programs::relative_entries(path);
     ensure!(
         relative.is_empty(),
@@ -310,10 +325,18 @@ fn keep_programs_read_only(dirs: &[PathBuf], path: &OsStr, mounts: &mut Mounts) 
             continue;
         }
         ensure!(
+            !project.iter().any(|project| dir.starts_with(project)),
+            "{} is on PATH (or holds a program or link found there) inside the project, which \
+             the call can write; programs there (a virtual environment, node_modules/.bin) load \
+             code from the project, which would then run outside the sandbox when roomia or Git \
+             start them. Take it off PATH before running roomia",
+            dir.display()
+        );
+        ensure!(
             !writable.contains(&dir),
-            "{} is on PATH or holds a program roomia runs, and the call must write it, so a \
-             program put there could run outside the sandbox on the next call; move it off PATH \
-             or run roomia from a folder the call can't write",
+            "{} is on PATH (or holds a program or link found there), and the call must write it, \
+             so a program put there could run outside the sandbox on the next call; move it off \
+             PATH or run roomia from a folder the call can't write",
             dir.display()
         );
         ensure!(
@@ -944,6 +967,7 @@ mod tests {
         keep_programs_read_only(
             &[local.clone(), tools.clone(), root.join("usr/bin")],
             &path,
+            &[],
             &mut mounts,
         )?;
         assert!(local.is_dir() && tools.is_dir());
@@ -958,13 +982,13 @@ mod tests {
         assert_eq!(rule_at(&mounts.args, &keys), Some("hidden"));
         // Refused where that would take writes from the workspace or the provider's state.
         for dir in [&workspace, &state] {
-            let error =
-                keep_programs_read_only(std::slice::from_ref(dir), &path, &mut base()).unwrap_err();
+            let error = keep_programs_read_only(std::slice::from_ref(dir), &path, &[], &mut base())
+                .unwrap_err();
             assert!(error.to_string().contains("must write it"), "{error}");
         }
         // And when PATH has a relative entry.
         let path = std::env::join_paths(["bin", root.to_str().unwrap()])?;
-        let error = keep_programs_read_only(&[], &path, &mut base()).unwrap_err();
+        let error = keep_programs_read_only(&[], &path, &[], &mut base()).unwrap_err();
         assert!(
             error.to_string().contains("name no fixed folder"),
             "{error}"
@@ -1010,7 +1034,7 @@ mod tests {
         let path = std::env::join_paths([workspace.join("tools/sub/.."), bin.clone()])?;
         let dirs = roomia_platform::programs::path_dirs(&path);
         let mut mounts = base();
-        let error = keep_programs_read_only(&dirs, &path, &mut mounts).unwrap_err();
+        let error = keep_programs_read_only(&dirs, &path, &[], &mut mounts).unwrap_err();
         // The link `work/tools` sits in the workspace itself, which the call must write.
         assert!(error.to_string().contains("must write it"), "{error}");
         // In a folder below the workspace, the link's folder is kept read-only instead.
@@ -1018,7 +1042,10 @@ mod tests {
         std::os::unix::fs::symlink(&usr, workspace.join("nm/bin"))?;
         let path = std::env::join_paths([workspace.join("nm/bin"), bin.clone()])?;
         let dirs = roomia_platform::programs::path_dirs(&path);
-        keep_programs_read_only(&dirs, &path, &mut mounts)?;
+        // A folder inside the project itself is refused: what its programs load stays writable.
+        let error = keep_programs_read_only(&dirs, &path, &[&workspace], &mut base()).unwrap_err();
+        assert!(error.to_string().contains("inside the project"), "{error}");
+        keep_programs_read_only(&dirs, &path, &[], &mut mounts)?;
         assert_eq!(rule_at(&mounts.args, &workspace.join("nm/bin")), Some("ro"));
         assert_eq!(rule_at(&mounts.args, &workspace.join("src")), Some("rw"));
         // Devin's link and the folder of its program are read-only; the rest of its state isn't.
@@ -1031,7 +1058,7 @@ mod tests {
         // A file where a PATH folder should be.
         let path = std::env::join_paths([workspace.join("file")])?;
         let dirs = roomia_platform::programs::path_dirs(&path);
-        let error = keep_programs_read_only(&dirs, &path, &mut base()).unwrap_err();
+        let error = keep_programs_read_only(&dirs, &path, &[], &mut base()).unwrap_err();
         assert!(error.to_string().contains("not a folder"), "{error}");
         Ok(())
     }
