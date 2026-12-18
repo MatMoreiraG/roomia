@@ -1,7 +1,7 @@
 //! Data behind the chair chat view: the items of one job's session, scroll and follow state,
 //! expanded rows, grouping for display, the one-line activity of a chair tile and the balloon
 //! messages. Plain data with no GPUI types.
-// The chat view that uses this lands in a later job.
+// The balloon messages and `scrolled_up` are used by the chair tiles, which land in a later job.
 #![allow(dead_code)]
 
 use std::{
