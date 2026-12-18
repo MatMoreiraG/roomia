@@ -508,6 +508,12 @@ deleted after it; the result goes to `jobs/ID.merge.log` (`build cache: ...`), a
 stderr, and never fails the caller. `roomia worktrees --clean` first runs `build_cache::sweep`
 over the room's job checkouts (for checkouts left by earlier versions). The integration
 checkout's build is kept. Sources, commits, saved work and the job record stay.
+Retention: `[workspace] build_retention_days` (default 7, 0 is off) lets `sweep` also release a
+job whose record ended (`finished`) that many days ago without being queued or running (blocked,
+failed, timed out), through the same `release` checks. Low disk: `workspace::disk_warning` adds a
+warning to a call that uses a worktree when `roomia_platform::fs::available_space` of the
+worktrees folder is below `workspace::LOW_DISK_BYTES` (10 GiB); no value (Windows) means no
+warning.
 
 Check gate (#88, `roomia-core/src/check.rs`, `adapter.rs` `check_gate` and `fix_round`). With
 `[check] enabled = true`, a job in its own checkout does not go to the merge queue straight

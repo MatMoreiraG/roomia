@@ -551,6 +551,22 @@ pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
 }
 
+/// Bytes a non-root user can still write on the volume holding `path`; `None` when unknown.
+pub(crate) fn available_space(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` is a valid out pointer; it is read only
+    // after statvfs returns 0, which initializes it.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)
+}
+
 pub(crate) fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
     Cow::Borrowed(Path::new(OsStr::from_bytes(bytes)))
 }
@@ -1127,6 +1143,13 @@ mod tests {
         pfs::replace(&tmp, &dest).unwrap();
         assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn available_space_reads_an_existing_folder_only() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(available_space(temp.path()).is_some());
+        assert_eq!(available_space(&temp.path().join("missing")), None);
     }
 
     #[test]

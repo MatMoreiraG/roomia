@@ -818,6 +818,12 @@ pub mod fs {
         imp::replace(tmp, dest)
     }
 
+    /// Bytes still available to this user on the volume holding `path`; `None` when unknown
+    /// (always on Windows).
+    pub fn available_space(path: &Path) -> Option<u64> {
+        imp::available_space(path)
+    }
+
     /// The canonical path, without the `\\?\` prefix on Windows.
     pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
         imp::canonicalize(path.as_ref())

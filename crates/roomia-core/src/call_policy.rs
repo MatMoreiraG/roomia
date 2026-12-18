@@ -21,6 +21,9 @@ pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const DEFAULT_PROGRESS_CHARS: usize = 400;
 /// Writing jobs run in their own Git checkout unless the room turns it off (issue 72).
 pub const DEFAULT_WORKTREES: bool = true;
+/// Days a blocked, failed or cancelled job keeps its build folders after its record ended
+/// (#232); `[workspace] build_retention_days = 0` keeps them until the job is dismissed.
+pub const DEFAULT_BUILD_RETENTION_DAYS: u32 = 7;
 /// The leader must have read an agent's card within this many minutes to call it (issue 142).
 pub const DEFAULT_CARD_READ_MINUTES: u64 = 30;
 
@@ -770,6 +773,8 @@ pub struct RoomPolicy {
     pub default_senior: Access,
     /// `[workspace] worktrees`; `None` when room.toml leaves it out (see [`Self::worktrees`]).
     pub worktrees: Option<bool>,
+    /// `[workspace] build_retention_days`: see [`DEFAULT_BUILD_RETENTION_DAYS`]; 0 is off.
+    pub build_retention_days: u32,
     pub merge: MergePolicy,
     pub tests: TestPolicy,
     pub check: CheckPolicy,
@@ -797,6 +802,7 @@ impl Default for RoomPolicy {
             default_junior: Access::Exclusive,
             default_senior: Access::Shared,
             worktrees: None,
+            build_retention_days: DEFAULT_BUILD_RETENTION_DAYS,
             merge: MergePolicy::default(),
             tests: TestPolicy::default(),
             check: CheckPolicy::default(),
@@ -892,6 +898,8 @@ impl RoomPolicy {
             policy.default_senior =
                 field(&mut workspace, "default_senior")?.unwrap_or(policy.default_senior);
             policy.worktrees = field(&mut workspace, "worktrees")?;
+            policy.build_retention_days = field(&mut workspace, "build_retention_days")?
+                .unwrap_or(policy.build_retention_days);
             known_fields(&workspace, "workspace")?;
         }
         let mut merge = field(&mut root, "merge")?.unwrap_or_default();
@@ -1358,6 +1366,18 @@ hide = [
             Some(true)
         );
         assert!(error("[workspace]\nworktrees = \"no\"").contains("worktrees"));
+        Ok(())
+    }
+
+    #[test]
+    fn build_retention_days_default_seven_and_zero_turns_it_off() -> Result<()> {
+        assert_eq!(RoomPolicy::default().build_retention_days, 7);
+        assert_eq!(RoomPolicy::parse("")?.build_retention_days, 7);
+        let set = RoomPolicy::parse("[workspace]\nbuild_retention_days = 3")?;
+        assert_eq!(set.build_retention_days, 3);
+        let off = RoomPolicy::parse("[workspace]\nbuild_retention_days = 0")?;
+        assert_eq!(off.build_retention_days, 0);
+        assert!(error("[workspace]\nbuild_retention_days = -1").contains("build_retention_days"));
         Ok(())
     }
 

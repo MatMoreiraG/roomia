@@ -561,6 +561,11 @@ pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
+/// Free space is not read on Windows; callers show no low-space warning.
+pub(crate) fn available_space(_path: &Path) -> Option<u64> {
+    None
+}
+
 pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
         .map(|path| crate::fs::strip_verbatim(&path))

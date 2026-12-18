@@ -107,6 +107,8 @@ fn fixture_command(program: &str, fixture: &Path) -> Command {
         .env("TMPDIR", fixture)
         .env("PATH", fixture)
         .env("TZ", "UTC")
+        // The test disk may be small (tmpfs); the low-disk warning is tested in roomia-core.
+        .env("ROOMIA_MIN_FREE_DISK", "0")
         // The suite runs both ways: `ROOMIA_CALLS_RUNNER=detached cargo test` (comms C11).
         .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
         .stdin(Stdio::null())

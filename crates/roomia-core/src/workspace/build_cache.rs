@@ -1,11 +1,14 @@
 //! Build output of job checkouts (#232). A job checkout keeps the build folders its agent made
 //! (a Cargo `target/` is often several GiB) only while the job may still return to its session
 //! there: queued, working, in the gate, blocked, or failed and waiting for a retry. Once it
-//! cannot ([`crate::jobs::Jobs::when_session_ended`]: landed, done, cancelled with no session,
+//! cannot ([`crate::jobs::Jobs::when_session_ended_or_old`]: landed, done, cancelled with no session,
 //! or dismissed after ending), [`release`] deletes them. Sources, commits, saved work and the
 //! job record stay. `roomia worktrees --clean` runs [`sweep`] over checkouts left by earlier
 //! versions. Only this job's own checkout under the worktrees folder is touched, so the merge
 //! queue's integration checkout (`<key>.integration`) keeps its build for later merges.
+//! [`sweep`] also frees a job that ended blocked, failed or cancelled more than `[workspace]
+//! build_retention_days` days ago (default 7, 0 is off) and is not queued or running; it goes
+//! through the same [`release`] checks.
 //!
 //! Safety: the checkout must be the one derived from the room and the job id, inside the
 //! worktrees folder, with no symlink on the way; symlinks are never followed; a folder is build
@@ -54,11 +57,22 @@ pub struct Release {
 /// Deletes the build folders of job `id`'s checkout when the job can no longer return to its
 /// session. Never fails: problems are logged and returned.
 pub fn release(room: &Room, id: &str) -> Release {
+    release_after(room, id, 0, Utc::now())
+}
+
+/// [`release`], which also frees a job that ended more than `retention_days` days before `now`
+/// without being queued or running (`build_retention_days`; 0 is off). Same safety checks.
+fn release_after(
+    room: &Room,
+    id: &str,
+    retention_days: u32,
+    now: chrono::DateTime<Utc>,
+) -> Release {
     let mut release = Release {
         id: id.into(),
         ..Release::default()
     };
-    if let Err(error) = release_into(room, id, &mut release) {
+    if let Err(error) = release_into(room, id, retention_days, now, &mut release) {
         release.error = Some(format!("{error:#}"));
     }
     log(room, &release);
@@ -73,8 +87,15 @@ pub(crate) fn release_at(room: &Path, id: &str) {
 }
 
 /// Runs [`release`] for every job checkout of this room in the worktrees folder (the one-time
-/// sweep of `roomia worktrees --clean`). Jobs that may still return are left as they are.
+/// sweep of `roomia worktrees --clean`). Jobs that may still return are left as they are,
+/// except those whose record ended more than the room's `[workspace] build_retention_days`
+/// ago (default 7, 0 is off) and are not queued or running.
 pub fn sweep(room: &Room) -> Result<Vec<Release>> {
+    let days = crate::call_policy::RoomPolicy::load(room.path())?.build_retention_days;
+    sweep_after(room, days, Utc::now())
+}
+
+fn sweep_after(room: &Room, days: u32, now: chrono::DateTime<Utc>) -> Result<Vec<Release>> {
     let prefix = format!(
         "{}-",
         crate::registry::storage_key(&crate::registry::directory()?, room)?
@@ -89,7 +110,7 @@ pub fn sweep(room: &Room) -> Result<Vec<Release>> {
             continue;
         };
         if valid_id(id) {
-            released.push(release(room, id));
+            released.push(release_after(room, id, days, now));
         }
     }
     Ok(released)
@@ -99,7 +120,13 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn release_into(room: &Room, id: &str, release: &mut Release) -> Result<()> {
+fn release_into(
+    room: &Room,
+    id: &str,
+    retention_days: u32,
+    now: chrono::DateTime<Utc>,
+    release: &mut Release,
+) -> Result<()> {
     ensure!(valid_id(id), "invalid job id {id:?}");
     // A job that kept no checkout (shared workspace, read-only role, already removed) has no
     // build output of its own. This lookup creates nothing and runs no Git.
@@ -129,9 +156,10 @@ fn release_into(room: &Room, id: &str, release: &mut Release) -> Result<()> {
                 "the job checkout path {} was redirected",
                 checkout.display()
             );
-            let outcome = Jobs::new(room).when_session_ended(id, || {
-                move_out(room, id, &checkout, &job_dir, release, &mut failures)
-            })?;
+            let outcome =
+                Jobs::new(room).when_session_ended_or_old(id, retention_days, now, || {
+                    move_out(room, id, &checkout, &job_dir, release, &mut failures)
+                })?;
             match outcome {
                 Ok(moved) => moved,
                 Err(reason) => {
@@ -535,6 +563,51 @@ mod tests {
         Jobs::new(&room).dismiss(&format!("id {}", job.id()))?;
         assert!(!target.exists());
         assert!(job.path.join("seed").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_blocked_job_ended_long_ago_is_released_after_the_retention_days() -> Result<()> {
+        let (_dir, room) = project()?;
+        let job = job(&room, Some("blocked"))?;
+        let target = build(&job.path, "target")?;
+        let now = Utc::now();
+        let days = |n: i64| now + chrono::Duration::days(n);
+
+        // Ended 2 days ago: kept. Retention off: kept however old.
+        let young = release_after(&room, job.id(), 7, days(2));
+        assert!(
+            young.deleted.is_empty() && young.error.is_none(),
+            "{young:?}"
+        );
+        let off = release_after(&room, job.id(), 0, days(400));
+        assert!(off.deleted.is_empty() && off.error.is_none(), "{off:?}");
+        assert!(target.join("debug/deps/libbig.rlib").is_file());
+
+        // Ended 8 days ago with the default: released, sources stay.
+        let old = release_after(&room, job.id(), 7, days(8));
+        assert_eq!(old.error, None, "{old:?}");
+        assert_eq!(deleted(&old), ["target"]);
+        assert!(!target.exists());
+        assert!(job.path.join("seed").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_applies_the_room_retention_and_never_frees_a_running_job() -> Result<()> {
+        let (_dir, room) = project()?;
+        let job = job(&room, Some("blocked"))?;
+        let target = build(&job.path, "target")?;
+        let later = Utc::now() + chrono::Duration::days(8);
+        sweep_after(&room, 0, later)?;
+        assert!(target.exists());
+        let released = sweep_after(&room, 7, later)?;
+        assert!(
+            released
+                .iter()
+                .any(|r| r.id == job.id() && !r.deleted.is_empty())
+        );
+        assert!(!target.exists());
         Ok(())
     }
 
