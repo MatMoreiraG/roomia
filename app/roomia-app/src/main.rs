@@ -56,6 +56,8 @@ struct Args {
     print_theme: bool,
     list_rooms: bool,
     all: bool,
+    /// Hidden: open one invisible window, print the card and quit (see `gpu::probe`).
+    gpu_probe: bool,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -69,6 +71,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         print_theme: false,
         list_rooms: false,
         all: false,
+        gpu_probe: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -87,6 +90,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--print-theme" => parsed.print_theme = true,
             "--list-rooms" => parsed.list_rooms = true,
             "--all" => parsed.all = true,
+            "--gpu-probe" => parsed.gpu_probe = true,
             "-h" | "--help" => return Err(String::new()),
             _ => return Err(format!("unknown argument {flag}")),
         }
@@ -141,6 +145,52 @@ fn check_theme(path: &Path) -> u8 {
     }
 }
 
+/// The empty content of the probe window.
+struct ProbeView;
+
+impl gpui::Render for ProbeView {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::div()
+    }
+}
+
+/// `--gpu-probe`: the child of the start-up probe. Prepares the card as usual (without probing
+/// again), opens one hidden window, prints `GPU_PROBE=<device name>` (or `none`) and quits. It
+/// never writes settings and never touches the room.
+fn gpu_probe() -> ExitCode {
+    let preference = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().render.gpu.clone())
+        .unwrap_or_else(|_| roomia_core::settings::Render::default().gpu);
+    gpu::prepare(&preference, None);
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = opened.clone();
+    gpui_platform::application().run(move |cx| {
+        let window = cx.open_window(
+            WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            |window, cx| {
+                let name = window.gpu_specs().map(|specs| specs.device_name);
+                println!("GPU_PROBE={}", name.as_deref().unwrap_or("none"));
+                cx.new(|_| ProbeView)
+            },
+        );
+        flag.set(window.is_ok());
+        cx.quit();
+    });
+    if opened.get() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
@@ -153,6 +203,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.gpu_probe {
+        return gpu_probe();
+    }
     if let Some(path) = &args.check {
         return ExitCode::from(check_theme(path));
     }
@@ -197,7 +250,7 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|file| file.settings().render.gpu.clone())
         .unwrap_or_else(|_| roomia_core::settings::Render::default().gpu);
-    let gpu_choice = gpu::prepare(&preference);
+    let gpu_choice = gpu::prepare(&preference, Some(&gpu::run_probe));
     // After `gpu::prepare`: it needs a single-threaded process, and this starts threads.
     crash::init();
     let options = views::Options {
@@ -287,13 +340,19 @@ fn main() -> ExitCode {
 /// - `__EGL_VENDOR_LIBRARY_FILENAMES`, the EGL vendor manifests without NVIDIA's, for the GL
 ///   fallback.
 ///
-/// `discrete` sets only `ZED_DEVICE_ID`. At startup, `auto` uses `integrated` on battery
+/// `discrete` sets only `ZED_DEVICE_ID`, then probes the card: a child process runs
+/// `roomia-app --gpu-probe` (one hidden window, three second limit). If the child fails, times
+/// out or reports no GPU, the app prints one line, undoes the variables it set and goes on with
+/// `integrated`; the `GPU=` line then says `probe failed`. At startup, `auto` uses `integrated` on battery
 /// and selects a discrete card on mains when one is available. In other cases the renderer
 /// chooses the card.
 mod gpu {
     use std::{
         env, fs,
+        io::Read,
         path::{Path, PathBuf},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
     };
 
     const INTEL: u32 = 0x8086;
@@ -367,6 +426,8 @@ mod gpu {
         /// Variables set for the renderer, and ones the user had already set.
         set: Vec<&'static str>,
         kept: Vec<&'static str>,
+        /// The discrete probe failed and the integrated card was chosen instead.
+        probe_failed: bool,
     }
 
     impl Choice {
@@ -386,21 +447,130 @@ mod gpu {
             if !self.kept.is_empty() {
                 line.push_str(&format!(", kept the user's {}", self.kept.join(" ")));
             }
+            if self.probe_failed {
+                line.push_str(", probe failed");
+            }
             line.push(')');
             line
         }
     }
 
+    /// The process environment as `prepare` uses it; tests pass a fake.
+    pub trait Vars {
+        fn is_set(&self, name: &str) -> bool;
+        fn set(&mut self, name: &'static str, value: &str);
+        fn remove(&mut self, name: &str);
+    }
+
+    struct ProcessVars;
+
+    impl Vars for ProcessVars {
+        fn is_set(&self, name: &str) -> bool {
+            env::var_os(name).is_some()
+        }
+
+        fn set(&mut self, name: &'static str, value: &str) {
+            // SAFETY: called from `main` before GPUI or anything else has started a thread,
+            // so nothing can read the environment concurrently. The probe child is spawned
+            // from this same single-threaded process.
+            unsafe { env::set_var(name, value) };
+        }
+
+        fn remove(&mut self, name: &str) {
+            // SAFETY: as in `set`, still single-threaded.
+            unsafe { env::remove_var(name) };
+        }
+    }
+
+    /// Longest the probe child may take.
+    const PROBE_LIMIT: Duration = Duration::from_secs(3);
+
+    /// Runs `roomia-app --gpu-probe` with this process's environment and returns the device name
+    /// it printed. Kills the child after three seconds.
+    pub fn run_probe() -> Result<String, String> {
+        let exe = env::current_exe().map_err(|error| format!("no executable path: {error}"))?;
+        let mut child = Command::new(exe)
+            .arg("--gpu-probe")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("could not start: {error}"))?;
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if start.elapsed() >= PROBE_LIMIT => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timed out after 3 seconds".into());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("could not wait: {error}"));
+                }
+            }
+        };
+        let mut output = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut output);
+        }
+        if !status.success() {
+            return Err(format!("probe {status}"));
+        }
+        parse_probe(&output)
+    }
+
+    /// The device name from the probe's `GPU_PROBE=` line; `none` is a failure.
+    pub fn parse_probe(output: &str) -> Result<String, String> {
+        match output
+            .lines()
+            .find_map(|line| line.strip_prefix("GPU_PROBE="))
+        {
+            Some("none") => Err("no GPU specs".into()),
+            Some(name) => Ok(name.trim().to_owned()),
+            None => Err("no GPU_PROBE line".into()),
+        }
+    }
+
+    pub type Probe<'a> = Option<&'a dyn Fn() -> Result<String, String>>;
+
     /// Lists the cards, decides, and sets the renderer's variables. Call before any thread
-    /// starts.
-    pub fn prepare(preference: &str) -> Choice {
-        let requested = Preference::parse(preference);
+    /// starts. `probe` tests the discrete card in a child process before the app commits to it;
+    /// the child itself passes `None`.
+    pub fn prepare(preference: &str, probe: Probe) -> Choice {
         let cards = cards(Path::new("/sys/bus/pci/devices"));
-        let preference = effective(
-            requested,
+        let power = power_source(Path::new("/sys/class/power_supply"));
+        let wanted = |card: &Card, preference: Preference| {
+            environment(
+                card,
+                preference,
+                &manifests(&vulkan_dirs()),
+                &manifests(&egl_dirs()),
+            )
+        };
+        decide(
+            Preference::parse(preference),
             &cards,
-            power_source(Path::new("/sys/class/power_supply")),
-        );
+            power,
+            &wanted,
+            &mut ProcessVars,
+            probe,
+        )
+    }
+
+    type Wanted<'a> = &'a dyn Fn(&Card, Preference) -> Vec<(&'static str, String)>;
+
+    fn decide(
+        requested: Preference,
+        cards: &[Card],
+        power: Power,
+        wanted: Wanted,
+        vars: &mut dyn Vars,
+        probe: Probe,
+    ) -> Choice {
+        let preference = effective(requested, cards, power);
         match (requested, preference) {
             (Preference::Auto, Preference::Integrated) => {
                 eprintln!("render.gpu=auto: on battery power, using integrated");
@@ -410,30 +580,49 @@ mod gpu {
             }
             _ => {}
         }
-        let card = pick(&cards, preference).cloned();
+        let choice = apply(cards, preference, wanted, vars);
+        let (Preference::Discrete, Some(_), Some(probe)) = (preference, &choice.card, probe) else {
+            return choice;
+        };
+        let Err(reason) = probe() else {
+            return choice;
+        };
+        eprintln!(
+            "render.gpu={}: discrete probe failed ({reason}), falling back to integrated",
+            requested.name()
+        );
+        for name in &choice.set {
+            vars.remove(name);
+        }
+        let mut choice = apply(cards, Preference::Integrated, wanted, vars);
+        choice.probe_failed = true;
+        choice
+    }
+
+    /// Picks the card for `preference` and sets the variables the user has not set.
+    fn apply(
+        cards: &[Card],
+        preference: Preference,
+        wanted: Wanted,
+        vars: &mut dyn Vars,
+    ) -> Choice {
+        let card = pick(cards, preference).cloned();
         let mut choice = Choice {
             preference,
             card: card.clone(),
             set: Vec::new(),
             kept: Vec::new(),
+            probe_failed: false,
         };
         let Some(card) = card else {
             return choice;
         };
-        let wanted = environment(
-            &card,
-            preference,
-            &manifests(&vulkan_dirs()),
-            &manifests(&egl_dirs()),
-        );
-        for (name, value) in wanted {
-            if env::var_os(name).is_some() {
+        for (name, value) in wanted(&card, preference) {
+            if vars.is_set(name) {
                 choice.kept.push(name);
                 continue;
             }
-            // SAFETY: called from `main` before GPUI or anything else has started a thread,
-            // so nothing can read the environment concurrently.
-            unsafe { env::set_var(name, &value) };
+            vars.set(name, &value);
             choice.set.push(name);
         }
         choice
@@ -661,6 +850,123 @@ mod gpu {
                 device,
                 boot_vga,
             }
+        }
+
+        #[derive(Default)]
+        struct FakeVars(std::collections::BTreeMap<String, String>);
+
+        impl Vars for FakeVars {
+            fn is_set(&self, name: &str) -> bool {
+                self.0.contains_key(name)
+            }
+            fn set(&mut self, name: &'static str, value: &str) {
+                self.0.insert(name.into(), value.into());
+            }
+            fn remove(&mut self, name: &str) {
+                self.0.remove(name);
+            }
+        }
+
+        fn run(
+            requested: Preference,
+            power: Power,
+            vars: &mut FakeVars,
+            probe: &dyn Fn() -> Result<String, String>,
+        ) -> (Choice, usize) {
+            let cards = [
+                card("0000:00:02.0", INTEL, 0xa7ab, true),
+                card("0000:01:00.0", NVIDIA, 0x2d98, false),
+            ];
+            let wanted = |card: &Card, _: Preference| {
+                vec![("ZED_DEVICE_ID", format!("{:04x}", card.device))]
+            };
+            let calls = std::cell::Cell::new(0);
+            let counted = || {
+                calls.set(calls.get() + 1);
+                probe()
+            };
+            let choice = decide(requested, &cards, power, &wanted, vars, Some(&counted));
+            (choice, calls.get())
+        }
+
+        fn fails() -> Result<String, String> {
+            Err("timed out".into())
+        }
+
+        fn works() -> Result<String, String> {
+            Ok("NVIDIA".into())
+        }
+
+        #[test]
+        fn probe_is_skipped_for_integrated_and_for_auto_on_battery() {
+            let mut vars = FakeVars::default();
+            let (choice, calls) = run(Preference::Integrated, Power::Mains, &mut vars, &fails);
+            assert_eq!((calls, choice.probe_failed), (0, false));
+            let (choice, calls) = run(Preference::Auto, Power::Battery, &mut vars, &fails);
+            assert_eq!((calls, choice.probe_failed), (0, false));
+        }
+
+        #[test]
+        fn probe_runs_for_discrete_and_for_auto_on_mains() {
+            let (_, calls) = run(
+                Preference::Discrete,
+                Power::Battery,
+                &mut FakeVars::default(),
+                &works,
+            );
+            assert_eq!(calls, 1);
+            let (_, calls) = run(
+                Preference::Auto,
+                Power::Mains,
+                &mut FakeVars::default(),
+                &works,
+            );
+            assert_eq!(calls, 1);
+        }
+
+        #[test]
+        fn failed_probe_falls_back_to_integrated_and_removes_its_variables() {
+            let mut vars = FakeVars::default();
+            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &fails);
+            assert!(choice.probe_failed);
+            assert_eq!(choice.preference, Preference::Integrated);
+            assert_eq!(choice.card.as_ref().map(|card| card.vendor), Some(INTEL));
+            assert_eq!(
+                vars.0.get("ZED_DEVICE_ID").map(String::as_str),
+                Some("a7ab")
+            );
+            assert!(choice.report(None).contains("probe failed"));
+        }
+
+        #[test]
+        fn failed_probe_leaves_the_users_own_variables() {
+            let mut vars = FakeVars::default();
+            vars.set("ZED_DEVICE_ID", "beef");
+            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &fails);
+            assert!(choice.probe_failed);
+            assert_eq!(
+                vars.0.get("ZED_DEVICE_ID").map(String::as_str),
+                Some("beef")
+            );
+        }
+
+        #[test]
+        fn passing_probe_keeps_the_discrete_choice() {
+            let mut vars = FakeVars::default();
+            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &works);
+            assert!(!choice.probe_failed);
+            assert_eq!(choice.preference, Preference::Discrete);
+            assert_eq!(
+                vars.0.get("ZED_DEVICE_ID").map(String::as_str),
+                Some("2d98")
+            );
+        }
+
+        #[test]
+        fn probe_output_parses() {
+            assert_eq!(parse_probe("GPU_PROBE=Foo Bar\n"), Ok("Foo Bar".into()));
+            assert!(parse_probe("GPU_PROBE=none\n").is_err());
+            assert!(parse_probe("").is_err());
         }
 
         #[test]
