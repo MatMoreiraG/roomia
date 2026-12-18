@@ -112,7 +112,7 @@ pub enum CallVerdict {
 /// Judge a call by the `model_permissions` marks of `account`. A model or effort the call leaves
 /// out falls back to the account's `call_defaults` (the "star"). The stricter mark wins: any
 /// Blocked refuses, Direct needs both Direct, anything else asks. An effort that is neither named
-/// nor defaulted counts as Direct; a model that is neither named nor defaulted asks.
+/// nor defaulted counts as Direct; a missing model asks unless the effort is blocked.
 pub fn model_verdict(
     settings: &crate::settings::Settings,
     account: &str,
@@ -123,19 +123,15 @@ pub fn model_verdict(
     use crate::settings::ModelPermission;
 
     let star_model = model.is_none();
-    let Some(model) = model.or_else(|| default.and_then(|default| default.first_model())) else {
-        return CallVerdict::Ask {
-            reason: format!("No model is set for {account}, so the call needs approval."),
-        };
-    };
+    let model = model.or_else(|| default.and_then(|default| default.first_model()));
     let star_effort = effort.is_none();
     let effort = effort.or_else(|| default.and_then(|default| default.effort.as_deref()));
 
-    let model_mark = settings.model_mark(account, model);
+    let model_mark = model.map(|model| settings.model_mark(account, model));
     let effort_mark = effort.map(|effort| settings.effort_mark(account, effort));
 
     for (kind, name, mark, star) in [
-        ("model", Some(model), Some(model_mark), star_model),
+        ("model", model, model_mark, star_model),
         ("effort", effort, effort_mark, star_effort),
     ] {
         if let (Some(name), Some(ModelPermission::Blocked)) = (name, mark) {
@@ -150,7 +146,12 @@ pub fn model_verdict(
         }
     }
 
-    let model_direct = model_mark == ModelPermission::Direct;
+    let Some(model) = model else {
+        return CallVerdict::Ask {
+            reason: format!("No model is set for {account}, so the call needs approval."),
+        };
+    };
+    let model_direct = model_mark == Some(ModelPermission::Direct);
     let effort_direct = effort_mark.is_none_or(|mark| mark == ModelPermission::Direct);
     if model_direct && effort_direct {
         return CallVerdict::Direct;
