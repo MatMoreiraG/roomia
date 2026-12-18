@@ -486,7 +486,7 @@ mod gpu {
     }
 
     /// Longest the probe child may take.
-    const PROBE_LIMIT: Duration = Duration::from_secs(3);
+    const PROBE_LIMIT: Duration = Duration::from_secs(8);
 
     /// Runs `roomia-app --gpu-probe` with this process's environment and returns the device name
     /// it printed. Kills the child after three seconds.
@@ -505,7 +505,7 @@ mod gpu {
                 Ok(None) if start.elapsed() >= PROBE_LIMIT => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("timed out after 3 seconds".into());
+                    return Err("timed out after 8 seconds".into());
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Err(error) => {

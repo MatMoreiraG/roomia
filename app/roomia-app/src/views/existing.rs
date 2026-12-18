@@ -494,9 +494,14 @@ impl RoomiaApp {
                                         .text_color(hsla(c.faint))
                                         .child("started by the old leader:"),
                                 )
-                                .children(leftovers.remaining.iter().map(|process| {
-                                    div().child(format!("{} (PID {})", process.name, process.pid))
-                                }))
+                                .children(
+                                    leftovers.remaining.iter().map(|process| {
+                                        div().child(format!(
+                                            "{} (PID {})",
+                                            process.name, process.pid
+                                        ))
+                                    }),
+                                )
                             })
                             .when(!leftovers.jobs.is_empty(), |el| {
                                 el.child(
