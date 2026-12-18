@@ -1828,13 +1828,27 @@ pub fn listing(all: bool) -> Vec<Listed> {
     rows
 }
 
+/// The built-in starting mark of `model` for `account`, if it has one. It applies only while the
+/// settings file has no mark for that model.
+pub fn builtin_model_mark(account: &str, model: &str) -> Option<ModelPermission> {
+    let direct = match crate::models::program_of(account) {
+        "codex" => model == "gpt-6.3-astra",
+        "claude" => matches!(model, "claude-sonnet-5-5" | "claude-haiku-5-5"),
+        "agy" => model == "gemini-4-neon" || model.starts_with("gemini-4-neon-"),
+        _ => false,
+    };
+    direct.then_some(ModelPermission::Direct)
+}
+
 impl Settings {
-    /// The mark of `model` (exact id) for `account`; `Ask` when missing.
+    /// The mark of `model` (exact id) for `account`. A mark in the file wins, an explicit `Ask`
+    /// included; otherwise the built-in mark, else `Ask`.
     pub fn model_mark(&self, account: &str, model: &str) -> ModelPermission {
         self.model_permissions
             .get(account)
             .and_then(|entry| entry.models.get(model))
             .copied()
+            .or_else(|| builtin_model_mark(account, model))
             .unwrap_or_default()
     }
 
@@ -2537,6 +2551,53 @@ fn from_toml(value: toml::Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn builtin_model_marks() {
+        let mut settings = Settings::default();
+        for (account, model) in [
+            ("codex", "gpt-6.3-astra"),
+            ("claude", "claude-sonnet-5-5"),
+            ("claude", "claude-haiku-5-5"),
+            ("claude3", "claude-sonnet-5-5"),
+            ("claude2", "claude-haiku-5-5"),
+            ("agy", "gemini-4-neon"),
+            ("agy", "gemini-4-neon-high"),
+        ] {
+            assert_eq!(settings.model_mark(account, model), ModelPermission::Direct);
+            assert_eq!(
+                builtin_model_mark(account, model),
+                Some(ModelPermission::Direct)
+            );
+        }
+        for (account, model) in [
+            ("codex", "gpt-6.3"),
+            ("claude", "claude-opus-5-5"),
+            ("agy", "gemini-4-carbon"),
+            ("agy", "gemini-4-neonx"),
+            ("cursor", "claude-sonnet-5-5"),
+        ] {
+            assert_eq!(settings.model_mark(account, model), ModelPermission::Ask);
+            assert_eq!(builtin_model_mark(account, model), None);
+        }
+        assert_eq!(settings.effort_mark("claude", "high"), ModelPermission::Ask);
+        for (mark, wanted) in [
+            (ModelPermission::Ask, ModelPermission::Ask),
+            (ModelPermission::Blocked, ModelPermission::Blocked),
+        ] {
+            let entry = settings
+                .model_permissions
+                .entry("claude".into())
+                .or_default();
+            entry.models.insert("claude-sonnet-5-5".into(), mark);
+            assert_eq!(settings.model_mark("claude", "claude-sonnet-5-5"), wanted);
+            // Another model of the same account still gets its built-in mark.
+            assert_eq!(
+                settings.model_mark("claude", "claude-haiku-5-5"),
+                ModelPermission::Direct
+            );
+        }
+    }
+
     use serde_json::json;
 
     use super::*;
