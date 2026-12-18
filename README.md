@@ -273,7 +273,7 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 
 A `roomia call` or MCP `call_agent` may name the plan it belongs to. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
 
-Without `plan`, the call is standalone. A `--reason` is optional. A reason that starts with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>` is still recorded and shows in room status under `outside_plan_reasons`, keyed by job ID.
+The `plan` field is no longer needed. A `--reason` is optional: any single line is recorded and shows in room status under `outside_plan_reasons`, keyed by job ID.
 
 ## What else it does
 
