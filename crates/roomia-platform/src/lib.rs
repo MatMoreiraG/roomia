@@ -1030,15 +1030,9 @@ pub mod programs {
         let home = home.and_then(|home| crate::fs::canonicalize(home).ok());
         let mut outside = Vec::new();
         let mut inside = Vec::new();
-        for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
-            // A folder that doesn't exist yet still counts: whoever can create it can put a
-            // program in it.
-            let Some(dir) = real_path(&dir) else {
-                continue;
-            };
-            if outside.contains(&dir) || inside.contains(&dir) {
-                continue;
-            }
+        // A folder that doesn't exist yet still counts: whoever can create it can put a program
+        // in it.
+        for dir in path_dirs(path) {
             if home.as_ref().is_some_and(|home| dir.starts_with(home)) {
                 inside.push(dir);
             } else {
@@ -1058,25 +1052,81 @@ pub mod programs {
         found
     }
 
-    /// `path` with its longest existing start resolved to its real path and the rest kept
-    /// as written; `None` where no part of it resolves or the rest climbs with `..`.
-    fn real_path(path: &Path) -> Option<PathBuf> {
-        let mut rest = Vec::new();
+    /// `path` as it resolves once the folders that don't exist yet are made: its longest
+    /// existing start resolved to its real path and the rest kept as written. A dangling link is
+    /// followed to where it points. Past a `..` that follows a missing folder, nothing can be
+    /// known yet, so it is the deepest existing folder above it, which holds whatever the rest
+    /// becomes. `None` where nothing resolves or links loop.
+    pub fn real_path(path: &Path) -> Option<PathBuf> {
+        real_path_within(path, 0)
+    }
+
+    fn real_path_within(path: &Path, hops: u32) -> Option<PathBuf> {
+        if hops > 40 {
+            return None;
+        }
+        let mut rest: Vec<std::ffi::OsString> = Vec::new();
+        let mut climbed = false;
         for start in path.ancestors() {
-            if let Ok(real) = crate::fs::canonicalize(start) {
-                let mut real = real;
-                for part in rest.iter().rev() {
-                    real.push(part);
+            if let Ok(mut real) = crate::fs::canonicalize(start) {
+                if !climbed {
+                    for part in rest.iter().rev() {
+                        real.push(part);
+                    }
                 }
                 return Some(real);
             }
-            let name = start.file_name()?;
-            if name == ".." {
-                return None;
+            if !climbed
+                && std::fs::symlink_metadata(start).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                let target = std::fs::read_link(start).ok()?;
+                let mut full = if target.is_absolute() {
+                    target
+                } else {
+                    start.parent()?.join(target)
+                };
+                for part in rest.iter().rev() {
+                    full.push(part);
+                }
+                return real_path_within(&full, hops + 1);
             }
-            rest.push(name.to_owned());
+            match start.file_name() {
+                Some(name) => rest.push(name.to_owned()),
+                None => climbed = true,
+            }
         }
         None
+    }
+
+    /// Every absolute folder on `path`, as [`real_path`] resolves it, in order.
+    pub fn path_dirs(path: &OsStr) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
+            if let Some(dir) = real_path(&dir)
+                && !dirs.contains(&dir)
+            {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+
+    /// The entries of `path` that name no fixed folder: relative ones, and on Unix empty ones,
+    /// which mean the current folder. A program started outside the sandbox in a workspace would
+    /// look there. Windows' trailing `;` (an empty entry) is common and ignored there.
+    pub fn relative_entries(path: &OsStr) -> Vec<PathBuf> {
+        if path.is_empty() {
+            return Vec::new();
+        }
+        std::env::split_paths(path)
+            .filter(|dir| {
+                if dir.as_os_str().is_empty() {
+                    !cfg!(windows)
+                } else {
+                    !dir.is_absolute()
+                }
+            })
+            .collect()
     }
 
     /// [`search`] over this process's `PATH` and home.
@@ -1094,10 +1144,16 @@ pub mod programs {
         GIT.get_or_init(|| find("git"))
     }
 
-    /// A command running Git by the path [`git_search`] found, or `git` (which then fails to
-    /// start, or is found by the system) where none was.
+    /// A command running Git by the path [`git_search`] found. Where none was, a path that
+    /// doesn't exist, so starting it fails rather than finding a `git` by a relative `PATH`
+    /// entry in the folder it runs in.
     pub fn git() -> Command {
-        Command::new(git_search().path.as_deref().unwrap_or(Path::new("git")))
+        let missing = if cfg!(windows) {
+            Path::new(r"C:\git-not-found-on-PATH\git.exe")
+        } else {
+            Path::new("/git-not-found-on-PATH/git")
+        };
+        Command::new(git_search().path.as_deref().unwrap_or(missing))
     }
 }
 
@@ -1247,10 +1303,42 @@ mod tests {
         let found = programs::search(&file, &path, Some(&home));
         assert_eq!(found.path, Some(planted.join(&file)));
         assert_eq!(found.searched, [missing.clone(), planted.clone()]);
-        // Relative folders and `..` are never searched.
-        let path = std::env::join_paths(["bin", "/nope/../x"]).unwrap();
+        // Relative folders are never searched, but they are reported.
+        let path = std::env::join_paths(["bin", ""]).unwrap();
         let found = programs::search(&file, &path, Some(&home));
         assert_eq!(found, programs::Found::default());
+        let relative = programs::relative_entries(&path);
+        assert_eq!(relative.len(), if cfg!(windows) { 1 } else { 2 });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_paths_follow_dangling_links_and_stop_at_a_climb_past_a_missing_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        // A link on PATH to a folder the agent may make later is checked where it points.
+        std::fs::create_dir_all(root.join("opt/tools")).unwrap();
+        std::os::unix::fs::symlink(root.join("work/.bin"), root.join("opt/tools/bin")).unwrap();
+        std::fs::create_dir(root.join("work")).unwrap();
+        assert_eq!(
+            programs::real_path(&root.join("opt/tools/bin")),
+            Some(root.join("work/.bin"))
+        );
+        // A relative link resolves from its own folder.
+        std::os::unix::fs::symlink("../../work/x", root.join("opt/tools/rel")).unwrap();
+        assert_eq!(
+            programs::real_path(&root.join("opt/tools/rel/bin")),
+            Some(root.join("work/x/bin"))
+        );
+        // `missing/../x` is the deepest folder that exists above it.
+        assert_eq!(
+            programs::real_path(&root.join("work/missing/../x")),
+            Some(root.join("work"))
+        );
+        // Links that loop resolve to nothing.
+        std::os::unix::fs::symlink(root.join("loop-b"), root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(root.join("loop-a"), root.join("loop-b")).unwrap();
+        assert_eq!(programs::real_path(&root.join("loop-a/bin")), None);
     }
 
     use super::*;

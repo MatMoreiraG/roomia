@@ -159,8 +159,12 @@ pub(super) fn prepare_sandbox(
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
     let (roomwrap, searched) = roomwrap()?;
-    let mounts = sandbox_args(room, workspace, policy, home, &writable_dirs()?)?;
-    ensure_programs_stay_read_only(&program_dirs_outside(&roomwrap, searched), &mounts)?;
+    let mut mounts = sandbox_args(room, workspace, policy, home, &writable_dirs()?)?;
+    keep_programs_read_only(
+        &program_dirs_outside(&roomwrap, searched),
+        &std::env::var_os("PATH").unwrap_or_default(),
+        &mut mounts,
+    )?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd| wrap(&roomwrap, &mounts, cmd))
 }
@@ -170,8 +174,12 @@ pub(super) fn prepare_test_sandbox(
     home: HomeMounts<'_>,
 ) -> Result<impl Fn(Command) -> Command + use<>> {
     let (roomwrap, searched) = roomwrap()?;
-    let mounts = test_sandbox_args(checkout, home)?;
-    ensure_programs_stay_read_only(&program_dirs_outside(&roomwrap, searched), &mounts)?;
+    let mut mounts = test_sandbox_args(checkout, home)?;
+    keep_programs_read_only(
+        &program_dirs_outside(&roomwrap, searched),
+        &std::env::var_os("PATH").unwrap_or_default(),
+        &mut mounts,
+    )?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd: Command| {
         let mut mounts = mounts.clone();
@@ -185,12 +193,16 @@ pub(super) fn prepare_test_sandbox(
 
 /// The folders roomia runs programs from outside the sandbox: its own (Windows looks there first
 /// for every program started by name), roomwrap's, Git's and the POSIX shell's, and every folder
-/// searched before them on `PATH`, where a program put there would be found first next time.
+/// on `PATH`: Git and the other programs roomia starts by name (and the ones they start, such as
+/// a Git LFS filter) look in all of them.
 fn program_dirs_outside(roomwrap: &Path, roomwrap_searched: Vec<PathBuf>) -> Vec<PathBuf> {
     let git = roomia_platform::programs::git_search();
     let shell = roomia_platform::shell::posix();
     let mut dirs = roomwrap_searched;
     dirs.extend(git.searched.iter().cloned());
+    dirs.extend(roomia_platform::programs::path_dirs(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
     for program in [
         std::env::current_exe().ok(),
         Some(roomwrap.to_owned()),
@@ -213,17 +225,57 @@ fn program_dirs_outside(roomwrap: &Path, roomwrap_searched: Vec<PathBuf>) -> Vec
     dirs
 }
 
-/// None of `dirs` may be writable from inside: a program put there would run outside the
-/// sandbox on the next call.
-fn ensure_programs_stay_read_only(dirs: &[PathBuf], mounts: &Mounts) -> Result<()> {
+/// Keep every folder in `dirs` read-only inside the sandbox: a program put there would run
+/// outside it on the next call. One the rules would leave writable is bound read-only again at
+/// the end (made first if it doesn't exist yet, as the command could make it). Refused when that
+/// would take writes from a folder the command must write, or when `PATH` has an entry that
+/// names no fixed folder.
+fn keep_programs_read_only(dirs: &[PathBuf], path: &OsStr, mounts: &mut Mounts) -> Result<()> {
+    let relative = roomia_platform::programs::relative_entries(path);
+    ensure!(
+        relative.is_empty(),
+        "PATH has entries that name no fixed folder ({}), so programs roomia runs outside the \
+         sandbox would look in the folder they run in, which the call can write; remove them \
+         from PATH",
+        relative
+            .iter()
+            .map(|dir| format!("{:?}", dir.display().to_string()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let writable: Vec<PathBuf> = {
+        let mut targets = Vec::new();
+        let mut iter = mounts.args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.to_str() {
+                Some("--bind") => {
+                    iter.next();
+                    targets.extend(iter.next().map(PathBuf::from));
+                }
+                Some("--ro-bind" | "--ro-bind-try") => {
+                    iter.nth(1);
+                }
+                Some("--profile" | "--chdir" | "--tmpfs") => {
+                    iter.next();
+                }
+                _ => {}
+            }
+        }
+        targets
+    };
     for dir in dirs {
+        if rule_at(&mounts.args, dir) != Some("rw") {
+            continue;
+        }
         ensure!(
-            rule_at(&mounts.args, dir) != Some("rw"),
-            "{} would be writable inside the sandbox, and roomia runs programs from it (itself, \
-             roomwrap, git or sh), so a program put there could run outside the sandbox on the \
+            !writable.iter().any(|target| target.starts_with(dir)),
+            "{} is on PATH or holds a program roomia runs (itself, roomwrap, git or sh), and the \
+             call must write it, so a program put there could run outside the sandbox on the \
              next call; move it off PATH or run roomia from a folder the call can't write",
             dir.display()
         );
+        fs::create_dir_all(dir)?;
+        mounts.bind("--ro-bind", dir);
     }
     Ok(())
 }
@@ -799,29 +851,57 @@ mod tests {
     }
 
     #[test]
-    fn a_program_folder_writable_inside_the_sandbox_is_refused() -> Result<()> {
+    fn program_folders_stay_read_only_inside_the_sandbox() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = roomia_platform::fs::canonicalize(temp.path())?;
         let workspace = root.join("work");
-        let mut mounts = Mounts::new();
-        mounts.bind("--ro-bind", &root);
-        mounts.bind("--bind", &workspace);
-        mounts.bind("--ro-bind", &workspace.join("tools"));
-        // A folder on PATH inside the writable workspace, even one that doesn't exist yet.
-        let error = ensure_programs_stay_read_only(&[workspace.join("bin")], &mounts).unwrap_err();
+        let state = root.join("home/.claude");
+        fs::create_dir_all(&state)?;
+        let base = || {
+            let mut mounts = Mounts::new();
+            mounts.bind("--ro-bind", &root);
+            mounts.bind("--bind", &workspace);
+            mounts.bind("--bind", &state);
+            mounts
+        };
+        let path = OsString::new();
+        // A folder on PATH inside a writable one, even one that doesn't exist yet, is made and
+        // bound read-only at the end; a read-only one is left alone.
+        let local = state.join("local");
+        let tools = workspace.join("node_modules/.bin");
+        let mut mounts = base();
+        keep_programs_read_only(
+            &[local.clone(), tools.clone(), root.join("usr/bin")],
+            &path,
+            &mut mounts,
+        )?;
+        assert!(local.is_dir() && tools.is_dir());
+        for dir in [&local, &tools] {
+            assert_eq!(rule_at(&mounts.args, dir), Some("ro"), "{}", dir.display());
+            assert_eq!(rule_at(&mounts.args, &dir.join("git.exe")), Some("ro"));
+        }
+        assert_eq!(rule_at(&mounts.args, &workspace.join("src")), Some("rw"));
+        assert_eq!(rule_at(&mounts.args, &state.join("auth.json")), Some("rw"));
+        assert_eq!(rule_at(&mounts.args, &root.join("usr/bin")), Some("ro"));
+        // Refused where that would take writes from the workspace or the provider's state.
+        for dir in [&workspace, &state] {
+            let error =
+                keep_programs_read_only(std::slice::from_ref(dir), &path, &mut base()).unwrap_err();
+            assert!(error.to_string().contains("must write it"), "{error}");
+        }
+        // And when PATH has a relative entry.
+        let path = std::env::join_paths(["bin", root.to_str().unwrap()])?;
+        let error = keep_programs_read_only(&[], &path, &mut base()).unwrap_err();
         assert!(
-            error.to_string().contains("writable inside the sandbox"),
+            error.to_string().contains("name no fixed folder"),
             "{error}"
         );
-        // Read-only ones, including one under the workspace bound read-only again, pass.
-        ensure_programs_stay_read_only(
-            &[root.join("usr/bin"), workspace.join("tools/bin")],
-            &mounts,
-        )?;
-        // Every folder searched for Git before its own is among those checked.
+        // Every folder on PATH is among those kept read-only.
         let dirs = program_dirs_outside(Path::new("/opt/roomwrap/roomwrap"), vec![]);
-        for dir in &roomia_platform::programs::git_search().searched {
-            assert!(dirs.contains(dir), "{}", dir.display());
+        for dir in
+            roomia_platform::programs::path_dirs(&std::env::var_os("PATH").unwrap_or_default())
+        {
+            assert!(dirs.contains(&dir), "{}", dir.display());
         }
         Ok(())
     }
