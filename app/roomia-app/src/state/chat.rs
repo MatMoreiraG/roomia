@@ -1,0 +1,968 @@
+//! Data behind the chair chat view: the items of one job's session, scroll and follow state,
+//! expanded rows, grouping for display, the one-line activity of a chair tile and the balloon
+//! messages. Plain data with no GPUI types.
+// The chat view that uses this lands in a later job.
+#![allow(dead_code)]
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+
+use roomia_core::{
+    chat::{ChatItem, ChatKind, CommandStatus, FileOp},
+    view::HistoryEntry,
+};
+
+use super::job_read::{ReadOutcome, retain_items};
+
+/// Shown instead of prompts, replies, commands and paths while `hide_content` is on.
+pub const MASK: &str = "•••";
+/// Longest line of a balloon message, in chars.
+pub const BALLOON_LINE_CHARS: usize = 70;
+/// Most lines of a balloon message.
+pub const BALLOON_LINES: usize = 2;
+
+/// The author of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    Leader,
+    Agent,
+}
+
+/// One row of the chat as displayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatRow {
+    /// A single item. `id` is the key for [`ChatState::toggle`].
+    Item { id: String, item: ChatItem },
+    /// Two or more consecutive commands and file changes folded together. The view draws
+    /// `items` under the summary only when `expanded`.
+    Summary {
+        id: String,
+        commands: usize,
+        files: usize,
+        expanded: bool,
+        items: Vec<ChatItem>,
+    },
+}
+
+impl ChatRow {
+    /// "3 commands, 2 files" for a summary, `None` for an item.
+    pub fn label(&self) -> Option<String> {
+        match self {
+            ChatRow::Summary {
+                commands, files, ..
+            } => Some(summary_label(*commands, *files)),
+            ChatRow::Item { .. } => None,
+        }
+    }
+}
+
+fn summary_label(commands: usize, files: usize) -> String {
+    let mut parts = Vec::new();
+    if commands > 0 {
+        parts.push(format!(
+            "{commands} command{}",
+            if commands == 1 { "" } else { "s" }
+        ));
+    }
+    if files > 0 {
+        parts.push(format!("{files} file{}", if files == 1 { "" } else { "s" }));
+    }
+    parts.join(", ")
+}
+
+/// The chat of one job.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatState {
+    pub room: PathBuf,
+    pub job_id: String,
+    /// The tab Back returns to.
+    pub origin_tab: String,
+    /// Scroll position in pixels from the top, as last reported by the view.
+    pub scroll: f32,
+    /// True until the user scrolls up.
+    pub follow_tail: bool,
+    /// Items arrived while not following.
+    pub new_messages: bool,
+    /// Session-only privacy toggle.
+    pub hide_content: bool,
+    /// Log content before the first item was skipped.
+    pub earlier_history: bool,
+    /// Items read from the log, capped by `retain_items`.
+    items: Vec<ChatItem>,
+    /// Jobs of the session: tasks and revisions.
+    history: Vec<HistoryEntry>,
+    expanded: HashSet<String>,
+}
+
+impl ChatState {
+    pub fn new(room: impl Into<PathBuf>, job_id: impl Into<String>, origin_tab: &str) -> Self {
+        Self {
+            room: room.into(),
+            job_id: job_id.into(),
+            origin_tab: origin_tab.to_owned(),
+            scroll: 0.0,
+            follow_tail: true,
+            new_messages: false,
+            hide_content: false,
+            earlier_history: false,
+            items: Vec::new(),
+            history: Vec::new(),
+            expanded: HashSet::new(),
+        }
+    }
+
+    pub fn key(&self) -> (&Path, &str) {
+        (&self.room, &self.job_id)
+    }
+
+    /// Applies one read of the log. Returns whether anything changed.
+    pub fn apply(&mut self, outcome: ReadOutcome) -> bool {
+        let mut changed = false;
+        if outcome.reset {
+            changed = !self.items.is_empty() || self.earlier_history;
+            self.items.clear();
+            self.earlier_history = false;
+        }
+        if outcome.gap_before && !self.earlier_history {
+            self.earlier_history = true;
+            changed = true;
+        }
+        if !outcome.items.is_empty() {
+            retain_items(&mut self.items, outcome.items);
+            changed = true;
+            if !self.follow_tail {
+                self.new_messages = true;
+            }
+        }
+        changed
+    }
+
+    /// Sets the jobs and revisions of the session.
+    pub fn set_history(&mut self, entries: Vec<HistoryEntry>) {
+        self.history = entries;
+    }
+
+    /// The view reports its scroll position; `at_bottom` tells whether it shows the end.
+    pub fn set_scroll(&mut self, position: f32, at_bottom: bool) {
+        self.scroll = position;
+        self.follow_tail = at_bottom;
+        if at_bottom {
+            self.new_messages = false;
+        }
+    }
+
+    /// The user scrolled up: stop following.
+    pub fn scrolled_up(&mut self) {
+        self.follow_tail = false;
+    }
+
+    /// Jump to the end and follow again.
+    pub fn follow(&mut self) {
+        self.follow_tail = true;
+        self.new_messages = false;
+    }
+
+    pub fn toggle(&mut self, id: &str) {
+        if !self.expanded.remove(id) {
+            self.expanded.insert(id.to_owned());
+        }
+    }
+
+    pub fn is_expanded(&self, id: &str) -> bool {
+        self.expanded.contains(id)
+    }
+
+    pub fn toggle_hide_content(&mut self) {
+        self.hide_content = !self.hide_content;
+    }
+
+    /// True while the newest item that is visible is a thinking marker.
+    pub fn is_thinking(&self) -> bool {
+        self.items
+            .iter()
+            .rev()
+            .find(|item| !matches!(item.kind, ChatKind::Usage { .. }))
+            .is_some_and(|item| matches!(item.kind, ChatKind::Thinking))
+    }
+
+    /// All items in order, with history tasks and revisions merged in. Not masked.
+    fn merged(&self) -> Vec<ChatItem> {
+        if self.history.is_empty() {
+            return self.items.clone();
+        }
+        let mut out = Vec::with_capacity(self.items.len() + self.history.len());
+        let mut used = vec![false; self.items.len()];
+        for entry in &self.history {
+            out.push(leader_item(
+                &entry.job_id,
+                0,
+                format!("task-{}", entry.job_id),
+                entry.task.clone(),
+            ));
+            let mine: Vec<usize> = (0..self.items.len())
+                .filter(|&i| self.items[i].job_id == entry.job_id)
+                .collect();
+            let mut revisions: Vec<_> = entry.revisions.iter().enumerate().collect();
+            // Known offsets go in place; the rest go after the job's items.
+            revisions.sort_by_key(|(i, r)| (r.at_offset.is_none(), r.at_offset, r.at, *i));
+            let mut pending = revisions.into_iter().peekable();
+            for &i in &mine {
+                while let Some((n, rev)) =
+                    pending.next_if(|(_, r)| r.at_offset.is_some_and(|o| o <= self.items[i].offset))
+                {
+                    out.push(revision_item(entry, n, rev.reason.clone(), rev.at_offset));
+                }
+                used[i] = true;
+                out.push(self.items[i].clone());
+            }
+            for (n, rev) in pending {
+                out.push(revision_item(entry, n, rev.reason.clone(), rev.at_offset));
+            }
+        }
+        for (i, item) in self.items.iter().enumerate() {
+            if !used[i] {
+                out.push(item.clone());
+            }
+        }
+        out
+    }
+
+    /// The items to show, masked when `hide_content` is on.
+    pub fn display_items(&self) -> Vec<ChatItem> {
+        let items = self.merged();
+        if self.hide_content {
+            items.iter().map(mask_item).collect()
+        } else {
+            items
+        }
+    }
+
+    /// The rows to show: consecutive commands and file changes fold into one summary until
+    /// expanded. A deviation or a denied command is never folded.
+    pub fn rows(&self) -> Vec<ChatRow> {
+        let mut rows = Vec::new();
+        let mut run: Vec<ChatItem> = Vec::new();
+        for item in self.display_items() {
+            if foldable(&item) {
+                run.push(item);
+            } else {
+                self.flush(&mut run, &mut rows);
+                rows.push(ChatRow::Item {
+                    id: row_id(&item),
+                    item,
+                });
+            }
+        }
+        self.flush(&mut run, &mut rows);
+        rows
+    }
+
+    fn flush(&self, run: &mut Vec<ChatItem>, rows: &mut Vec<ChatRow>) {
+        match run.len() {
+            0 => {}
+            1 => {
+                let item = run.pop().expect("one item");
+                rows.push(ChatRow::Item {
+                    id: row_id(&item),
+                    item,
+                });
+            }
+            _ => {
+                let commands = run
+                    .iter()
+                    .filter(|i| matches!(i.kind, ChatKind::Command { .. }))
+                    .count();
+                let files = run.len() - commands;
+                let id = format!("group:{}", row_id(&run[0]));
+                rows.push(ChatRow::Summary {
+                    expanded: self.is_expanded(&id),
+                    id,
+                    commands,
+                    files,
+                    items: std::mem::take(run),
+                });
+            }
+        }
+    }
+
+    /// One line for a chair tile: the newest meaningful item as verb and object, at most
+    /// `width_chars` chars. Empty when there is nothing yet. Objects show as [`MASK`] while
+    /// `hide_content` is on.
+    pub fn activity_line(&self, width_chars: usize) -> String {
+        let Some(item) = self
+            .items
+            .iter()
+            .rev()
+            .find(|item| !matches!(item.kind, ChatKind::Usage { .. }))
+        else {
+            return String::new();
+        };
+        let hide = self.hide_content;
+        let object = |text: String| if hide { MASK.to_owned() } else { text };
+        let line = match &item.kind {
+            ChatKind::Thinking => "thinking •••".to_owned(),
+            ChatKind::FileChange { path, op, .. } => {
+                let verb = match op {
+                    FileOp::Add => "Creating",
+                    FileOp::Modify => "Editing",
+                    FileOp::Delete => "Deleting",
+                };
+                format!("{verb} {}", object(base_name(path)))
+            }
+            ChatKind::Command {
+                command, status, ..
+            } => {
+                let (verb, text) = describe_command(command);
+                let text = object(text);
+                match status {
+                    CommandStatus::Denied => format!("Denied: {}", object(clean_command(command))),
+                    CommandStatus::Failed => format!("Failed: {verb} {text}").trim_end().to_owned(),
+                    _ => format!("{verb} {text}").trim_end().to_owned(),
+                }
+            }
+            ChatKind::AgentMessage { text, .. } | ChatKind::LeaderMessage { text } => {
+                object(first_line(text))
+            }
+            ChatKind::Usage { .. } => String::new(),
+        };
+        ellipsize(&line, width_chars)
+    }
+
+    /// The last `n` messages, each cut to two lines of 70 chars, oldest first.
+    pub fn recent_messages(&self, n: usize) -> Vec<(Who, String)> {
+        let mut out: Vec<(Who, String)> = self
+            .merged()
+            .into_iter()
+            .rev()
+            .filter_map(|item| match item.kind {
+                ChatKind::LeaderMessage { text } => Some((Who::Leader, text)),
+                ChatKind::AgentMessage { text, .. } => Some((Who::Agent, text)),
+                _ => None,
+            })
+            .take(n)
+            .map(|(who, text)| {
+                let text = if self.hide_content {
+                    MASK.to_owned()
+                } else {
+                    balloon_text(&text)
+                };
+                (who, text)
+            })
+            .collect();
+        out.reverse();
+        out
+    }
+}
+
+fn leader_item(job_id: &str, offset: u64, id: String, text: String) -> ChatItem {
+    ChatItem {
+        job_id: job_id.to_owned(),
+        offset,
+        event_id: Some(id),
+        kind: ChatKind::LeaderMessage { text },
+    }
+}
+
+fn revision_item(entry: &HistoryEntry, n: usize, reason: String, at: Option<u64>) -> ChatItem {
+    leader_item(
+        &entry.job_id,
+        at.unwrap_or(u64::MAX),
+        format!("revision-{}-{n}", entry.job_id),
+        reason,
+    )
+}
+
+/// The key of an item for expanding it.
+pub fn row_id(item: &ChatItem) -> String {
+    item.event_id
+        .clone()
+        .unwrap_or_else(|| format!("{}:{}", item.job_id, item.offset))
+}
+
+fn foldable(item: &ChatItem) -> bool {
+    match &item.kind {
+        ChatKind::Command {
+            status, deviation, ..
+        } => !*deviation && *status != CommandStatus::Denied,
+        ChatKind::FileChange { .. } => true,
+        _ => false,
+    }
+}
+
+/// Replaces prompts, replies, commands and paths with [`MASK`]. Roles, statuses, exit codes
+/// and counts stay.
+pub fn mask_item(item: &ChatItem) -> ChatItem {
+    let kind = match &item.kind {
+        ChatKind::LeaderMessage { .. } => ChatKind::LeaderMessage { text: MASK.into() },
+        ChatKind::AgentMessage { final_, .. } => ChatKind::AgentMessage {
+            text: MASK.into(),
+            final_: *final_,
+        },
+        ChatKind::Command {
+            status,
+            exit_code,
+            deviation,
+            ..
+        } => ChatKind::Command {
+            command: MASK.into(),
+            status: *status,
+            exit_code: *exit_code,
+            deviation: *deviation,
+        },
+        ChatKind::FileChange {
+            op,
+            additions,
+            deletions,
+            ..
+        } => ChatKind::FileChange {
+            path: MASK.into(),
+            op: *op,
+            additions: *additions,
+            deletions: *deletions,
+        },
+        other => other.clone(),
+    };
+    ChatItem {
+        kind,
+        ..item.clone()
+    }
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn balloon_text(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let more = lines.len() > BALLOON_LINES;
+    let mut cut: Vec<String> = lines
+        .iter()
+        .take(BALLOON_LINES)
+        .map(|l| ellipsize(l, BALLOON_LINE_CHARS))
+        .collect();
+    if more
+        && let Some(last) = cut.last_mut()
+        && !last.ends_with('…')
+    {
+        *last = ellipsize(&format!("{last}…"), BALLOON_LINE_CHARS);
+    }
+    cut.join("\n")
+}
+
+/// Cuts `text` to `width` chars, ending in `…` when it was cut. Works on char boundaries.
+pub fn ellipsize(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(width - 1).collect();
+    out.push('…');
+    out
+}
+
+fn base_name(path: &str) -> String {
+    let path = path.trim().trim_matches(['"', '\'']);
+    path.trim_end_matches('/')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_owned()
+}
+
+/// The command a shell wrapper runs, else the command itself.
+fn unwrap_shell(command: &str) -> String {
+    let mut rest = command.trim();
+    loop {
+        let mut words = rest.splitn(2, char::is_whitespace);
+        let program = base_name(words.next().unwrap_or(""));
+        let tail = words.next().unwrap_or("").trim_start();
+        if !matches!(program.as_str(), "bash" | "sh" | "zsh" | "fish" | "dash") {
+            return rest.to_owned();
+        }
+        // Skip flags up to the one that carries the script (`-c`, `-lc`, `-ic`).
+        let mut args = tail;
+        let mut found = false;
+        while args.starts_with('-') {
+            let mut parts = args.splitn(2, char::is_whitespace);
+            let flag = parts.next().unwrap_or("");
+            args = parts.next().unwrap_or("").trim_start();
+            if !flag.starts_with("--") && flag.contains('c') {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return rest.to_owned();
+        }
+        let script = args.trim();
+        let inner = ['"', '\'']
+            .iter()
+            .find_map(|q| script.strip_prefix(*q).and_then(|s| s.strip_suffix(*q)))
+            .unwrap_or(script);
+        if inner.trim().is_empty() {
+            return command.trim().to_owned();
+        }
+        rest = inner.trim();
+    }
+}
+
+/// Tokens of the first real step of a command: wrappers removed, `cd x &&` skipped, env
+/// assignments dropped. Flags stay for the callers to read.
+fn command_tokens(command: &str) -> Vec<String> {
+    let script = unwrap_shell(command);
+    let step = script
+        .split("&&")
+        .flat_map(|s| s.split(';'))
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with("cd ") && *s != "cd")
+        .unwrap_or("");
+    let step = step.split('|').next().unwrap_or("");
+    step.split_whitespace()
+        .map(|t| t.trim_matches(['"', '\'']).to_owned())
+        .skip_while(|t| t.contains('=') && !t.starts_with('-') && !t.contains('/'))
+        .collect()
+}
+
+/// Program and arguments with directories and flags stripped.
+fn clean_command(command: &str) -> String {
+    let tokens = command_tokens(command);
+    let out: Vec<String> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| *i == 0 || !t.starts_with('-'))
+        .map(|(_, t)| base_name(t))
+        .collect();
+    let line = out.join(" ");
+    if line.is_empty() {
+        first_line(command)
+    } else {
+        line
+    }
+}
+
+/// Verb and object for a command, e.g. `("Building", "roomia-core")`.
+fn describe_command(command: &str) -> (String, String) {
+    let tokens = command_tokens(command);
+    let Some(program) = tokens.first().map(|t| base_name(t)) else {
+        return ("Running".into(), first_line(command));
+    };
+    let args = &tokens[1..];
+    let positional: Vec<String> = args
+        .iter()
+        .filter(|t| !t.starts_with('-'))
+        .map(|t| base_name(t))
+        .collect();
+    let first = positional.first().cloned().unwrap_or_default();
+    let last = positional.last().cloned().unwrap_or_default();
+    let (verb, object): (&str, String) = match program.as_str() {
+        "cargo" => {
+            let package = args
+                .iter()
+                .position(|t| t == "-p" || t == "--package")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .or_else(|| {
+                    args.iter()
+                        .find_map(|t| t.strip_prefix("--package=").map(str::to_owned))
+                });
+            let verb = match first.as_str() {
+                "build" | "b" => "Building",
+                "check" | "c" => "Checking",
+                "test" | "t" | "nextest" => "Testing",
+                "clippy" => "Linting",
+                "fmt" => "Formatting",
+                "run" | "r" => "Running",
+                "doc" => "Documenting",
+                _ => "Running cargo",
+            };
+            let object = package.unwrap_or_else(|| {
+                if verb == "Running cargo" {
+                    first.clone()
+                } else {
+                    String::new()
+                }
+            });
+            (verb, object)
+        }
+        "cat" | "head" | "tail" | "less" | "more" | "bat" | "nl" | "sed" | "awk" => {
+            ("Reading", last)
+        }
+        "grep" | "rg" | "ag" | "ack" => ("Searching", first),
+        "ls" | "tree" | "find" | "fd" => ("Listing", last),
+        "rm" => ("Removing", last),
+        "mv" => ("Moving", last),
+        "cp" => ("Copying", last),
+        "mkdir" => ("Creating", last),
+        "git" => ("Git", first),
+        "npm" | "pnpm" | "yarn" | "make" | "just" => ("Running", positional.join(" ")),
+        other => ("Running", other.to_owned()),
+    };
+    (verb.to_owned(), object)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use roomia_core::{
+        adapter::Usage,
+        view::{HistoryEntry, Revision},
+    };
+
+    use super::*;
+
+    fn cmd(id: &str, command: &str, status: CommandStatus, deviation: bool) -> ChatItem {
+        ChatItem {
+            job_id: "j1".into(),
+            offset: 0,
+            event_id: Some(id.into()),
+            kind: ChatKind::Command {
+                command: command.into(),
+                status,
+                exit_code: None,
+                deviation,
+            },
+        }
+    }
+
+    fn file(id: &str, path: &str, op: FileOp) -> ChatItem {
+        ChatItem {
+            job_id: "j1".into(),
+            offset: 0,
+            event_id: Some(id.into()),
+            kind: ChatKind::FileChange {
+                path: path.into(),
+                op,
+                additions: None,
+                deletions: None,
+            },
+        }
+    }
+
+    fn agent(id: &str, text: &str) -> ChatItem {
+        ChatItem {
+            job_id: "j1".into(),
+            offset: 0,
+            event_id: Some(id.into()),
+            kind: ChatKind::AgentMessage {
+                text: text.into(),
+                final_: false,
+            },
+        }
+    }
+
+    fn plain(kind: ChatKind) -> ChatItem {
+        ChatItem {
+            job_id: "j1".into(),
+            offset: 0,
+            event_id: None,
+            kind,
+        }
+    }
+
+    fn usage() -> ChatItem {
+        plain(ChatKind::Usage {
+            input: None,
+            cached: None,
+            output: None,
+        })
+    }
+
+    fn read(items: Vec<ChatItem>) -> ReadOutcome {
+        ReadOutcome {
+            items,
+            ..ReadOutcome::default()
+        }
+    }
+
+    fn state() -> ChatState {
+        ChatState::new("/room", "j1", "chairs")
+    }
+
+    fn running(command: &str) -> ChatItem {
+        cmd("c", command, CommandStatus::Running, false)
+    }
+
+    fn line_of(item: ChatItem, width: usize) -> String {
+        let mut s = state();
+        s.apply(read(vec![item]));
+        s.activity_line(width)
+    }
+
+    #[test]
+    fn merges_in_place_by_event_id_and_reset_clears() {
+        let mut s = state();
+        s.apply(read(vec![
+            cmd("c1", "ls", CommandStatus::Requested, false),
+            agent("a1", "hi"),
+        ]));
+        s.apply(read(vec![cmd("c1", "ls", CommandStatus::Completed, false)]));
+        let items = s.display_items();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            items[0].kind,
+            ChatKind::Command {
+                status: CommandStatus::Completed,
+                ..
+            }
+        ));
+        s.apply(ReadOutcome {
+            items: vec![agent("a2", "new")],
+            reset: true,
+            gap_before: true,
+        });
+        assert_eq!(s.display_items().len(), 1);
+        assert!(s.earlier_history);
+        s.apply(ReadOutcome {
+            reset: true,
+            ..ReadOutcome::default()
+        });
+        assert!(s.display_items().is_empty());
+        assert!(!s.earlier_history);
+    }
+
+    #[test]
+    fn keeps_the_item_and_byte_caps() {
+        let mut s = state();
+        let many = (0..600).map(|i| agent(&format!("a{i}"), "x")).collect();
+        s.apply(read(many));
+        assert_eq!(s.display_items().len(), 500);
+        let big = "y".repeat(1024 * 1024);
+        s.apply(read(vec![
+            agent("b1", &big),
+            agent("b2", &big),
+            agent("b3", &big),
+        ]));
+        let items = s.display_items();
+        assert!(items.len() < 500);
+        assert_eq!(row_id(items.last().unwrap()), "b3");
+    }
+
+    #[test]
+    fn summary_groups_runs_and_keeps_deviations_and_denials_visible() {
+        let mut s = state();
+        s.apply(read(vec![
+            cmd("c1", "ls", CommandStatus::Completed, false),
+            cmd("c2", "ls", CommandStatus::Completed, false),
+            file("f1", "/a/b.rs", FileOp::Modify),
+            cmd("c3", "curl x", CommandStatus::Completed, true),
+            cmd("c4", "rm x", CommandStatus::Denied, false),
+            cmd("c5", "ls", CommandStatus::Completed, false),
+            agent("a1", "done"),
+        ]));
+        let rows = s.rows();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].label().as_deref(), Some("2 commands, 1 file"));
+        assert!(matches!(&rows[1], ChatRow::Item { id, .. } if id == "c3"));
+        assert!(matches!(&rows[2], ChatRow::Item { id, .. } if id == "c4"));
+        assert!(matches!(&rows[3], ChatRow::Item { id, .. } if id == "c5"));
+        s.toggle("group:c1");
+        assert!(matches!(
+            &s.rows()[0],
+            ChatRow::Summary { expanded: true, items, .. } if items.len() == 3
+        ));
+        s.toggle("group:c1");
+        assert!(!s.is_expanded("group:c1"));
+    }
+
+    fn history() -> Vec<HistoryEntry> {
+        let rev = |offset, reason: &str| Revision {
+            at: Utc::now(),
+            at_offset: offset,
+            reason: reason.into(),
+        };
+        let entry = |job: &str, task: &str, revisions| HistoryEntry {
+            job_id: job.into(),
+            task: task.into(),
+            log_path: "/log".into(),
+            started: Utc::now(),
+            finished: None,
+            usage: Usage::default(),
+            revisions,
+        };
+        vec![
+            entry("j0", "first task", vec![]),
+            entry(
+                "j1",
+                "second task",
+                vec![rev(None, "late"), rev(Some(100), "fix it")],
+            ),
+        ]
+    }
+
+    #[test]
+    fn history_prepends_tasks_and_places_revisions() {
+        let mut s = state();
+        let mut a = agent("a1", "one");
+        a.offset = 50;
+        let mut b = agent("a2", "two");
+        b.offset = 150;
+        s.apply(read(vec![a, b]));
+        s.set_history(history());
+        let texts: Vec<String> = s
+            .display_items()
+            .iter()
+            .map(|i| match &i.kind {
+                ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => {
+                    text.clone()
+                }
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["first task", "second task", "one", "fix it", "two", "late"]
+        );
+        let recent = s.recent_messages(2);
+        assert_eq!(recent[0].0, Who::Agent);
+        assert_eq!(recent[1], (Who::Leader, "late".into()));
+    }
+
+    #[test]
+    fn activity_line_per_kind() {
+        assert_eq!(state().activity_line(40), "");
+        assert_eq!(
+            line_of(file("f", "/x/src/center.rs", FileOp::Modify), 40),
+            "Editing center.rs"
+        );
+        assert_eq!(
+            line_of(file("f", "a/new.rs", FileOp::Add), 40),
+            "Creating new.rs"
+        );
+        assert_eq!(
+            line_of(
+                running("bash -lc 'cargo build -p roomia-core --release'"),
+                40
+            ),
+            "Building roomia-core"
+        );
+        assert_eq!(
+            line_of(running("sh -c \"cd /x && cat -n /a/b/jobs.rs\""), 40),
+            "Reading jobs.rs"
+        );
+        assert_eq!(line_of(plain(ChatKind::Thinking), 40), "thinking •••");
+        assert_eq!(
+            line_of(
+                cmd("c", "/usr/bin/rm -rf /x/y", CommandStatus::Denied, false),
+                40
+            ),
+            "Denied: rm y"
+        );
+        assert_eq!(
+            line_of(
+                cmd("c", "cargo test -p core", CommandStatus::Failed, false),
+                40
+            ),
+            "Failed: Testing core"
+        );
+        assert_eq!(line_of(agent("a", "\nAll done.\nmore"), 40), "All done.");
+    }
+
+    #[test]
+    fn activity_line_skips_usage_and_truncates_on_chars() {
+        let mut s = state();
+        s.apply(read(vec![
+            file("f", "weird_ñame_ñame.rs", FileOp::Modify),
+            usage(),
+        ]));
+        assert_eq!(s.activity_line(40), "Editing weird_ñame_ñame.rs");
+        assert_eq!(s.activity_line(10), "Editing w…");
+        assert_eq!(s.activity_line(0), "");
+        s.apply(read(vec![cmd(
+            "d",
+            "rm -rf build",
+            CommandStatus::Denied,
+            false,
+        )]));
+        assert!(s.activity_line(9).starts_with("Denied: "));
+    }
+
+    #[test]
+    fn is_thinking_until_something_visible_follows() {
+        let mut s = state();
+        assert!(!s.is_thinking());
+        s.apply(read(vec![plain(ChatKind::Thinking)]));
+        assert!(s.is_thinking());
+        s.apply(read(vec![usage()]));
+        assert!(s.is_thinking());
+        s.apply(read(vec![agent("a", "hi")]));
+        assert!(!s.is_thinking());
+    }
+
+    #[test]
+    fn balloon_trims_to_two_lines_of_70_chars() {
+        let mut s = state();
+        let long = "z".repeat(100);
+        s.apply(read(vec![
+            agent("a", "old"),
+            agent("b", &format!("{long}\nsecond\nthird")),
+        ]));
+        let got = s.recent_messages(1);
+        assert_eq!(got.len(), 1);
+        let lines: Vec<&str> = got[0].1.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].chars().count(), 70);
+        assert!(lines[1].ends_with('…'));
+        assert_eq!(s.recent_messages(5).len(), 2);
+    }
+
+    #[test]
+    fn masking_hides_content_and_keeps_roles_and_statuses() {
+        let mut s = state();
+        s.apply(read(vec![
+            agent("a", "secret reply"),
+            cmd("c", "cat secrets", CommandStatus::Failed, false),
+            file("f", "/etc/passwd", FileOp::Delete),
+        ]));
+        s.toggle_hide_content();
+        let items = s.display_items();
+        assert!(matches!(&items[0].kind, ChatKind::AgentMessage { text, .. } if text == MASK));
+        assert!(matches!(
+            &items[1].kind,
+            ChatKind::Command { command, status: CommandStatus::Failed, .. } if command == MASK
+        ));
+        assert!(matches!(
+            &items[2].kind,
+            ChatKind::FileChange { path, op: FileOp::Delete, .. } if path == MASK
+        ));
+        assert_eq!(s.activity_line(40), "Deleting •••");
+        assert_eq!(s.recent_messages(1)[0].1, MASK);
+        s.toggle_hide_content();
+        assert!(matches!(
+            &s.display_items()[0].kind,
+            ChatKind::AgentMessage { text, .. } if text == "secret reply"
+        ));
+    }
+
+    #[test]
+    fn follow_tail_and_new_messages() {
+        let mut s = state();
+        assert!(s.follow_tail && !s.new_messages);
+        s.apply(read(vec![agent("a", "1")]));
+        assert!(!s.new_messages);
+        s.scrolled_up();
+        assert!(!s.follow_tail);
+        s.apply(read(vec![agent("b", "2")]));
+        assert!(s.new_messages);
+        s.set_scroll(10.0, false);
+        assert!(s.new_messages);
+        s.set_scroll(99.0, true);
+        assert!(s.follow_tail && !s.new_messages);
+        s.scrolled_up();
+        s.apply(read(vec![agent("c", "3")]));
+        s.follow();
+        assert!(s.follow_tail && !s.new_messages);
+        assert_eq!(s.key(), (Path::new("/room"), "j1"));
+    }
+}
