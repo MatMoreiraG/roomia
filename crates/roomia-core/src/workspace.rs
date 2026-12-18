@@ -2713,9 +2713,16 @@ fn low_disk_warning(free: Option<u64>) -> Option<String> {
 }
 
 /// A warning when the worktrees volume is low on space; `None` when it is fine or unknown.
+/// `ROOMIA_MIN_FREE_DISK=0` turns the warning off (the CLI test fixtures run on a small tmpfs).
 pub fn disk_warning() -> Option<String> {
-    let worktrees = state::directory("worktrees").ok()?;
-    low_disk_warning(roomia_platform::fs::available_space(&worktrees))
+    if std::env::var("ROOMIA_MIN_FREE_DISK").is_ok_and(|value| value.trim() == "0") {
+        return None;
+    }
+    // Creates nothing: a call that ends up on the shared checkout leaves no worktrees folder.
+    // The volume is the one of the nearest folder that exists.
+    let worktrees = state::base_path().ok()?.join("worktrees");
+    let existing = worktrees.ancestors().find(|path| path.is_dir())?;
+    low_disk_warning(roomia_platform::fs::available_space(existing))
 }
 
 /// A detached checkout per workspace, reused across merges, where candidates are tested
