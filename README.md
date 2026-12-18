@@ -71,9 +71,8 @@ Each agent has one setting, its highest role (`role` in `routing.toml`). The def
 
 | Agent | Highest role by default |
 | --- | --- |
-| Claude Code, Codex | `senior` |
-| Cursor, Devin | `senior`, because their CLIs cannot turn the shell off in a headless call |
-| OpenCode, Copilot | `junior` |
+| Claude Code, Codex, OpenCode, Copilot | `junior` |
+| Cursor, Devin | `junior`, but their CLIs cannot turn the shell off in a headless call, so every call asks for approval until you set `role = "senior"` (or `max_role`) in `routing.toml` |
 | Local model | `intern` |
 | agy | `intern`; `senior` runs tools headless with `--dangerously-skip-permissions`, only inside the sandbox, and `junior` is refused |
 
@@ -367,8 +366,8 @@ Roles are separate from routing tiers:
 
 | Role | What it can do | Highest role by default for |
 | --- | --- | --- |
-| `senior` | Edit its own copy of the workspace and run a shell to build and test | Claude, Codex, Cursor, Devin |
-| `junior` | Edit its own copy of the workspace, including dependency files; no shell | OpenCode, Copilot |
+| `senior` | Edit its own copy of the workspace and run a shell to build and test | none; raise it with `role` in `routing.toml` |
+| `junior` | Edit its own copy of the workspace, including dependency files; no shell | Claude, Codex, Cursor, Devin, OpenCode, Copilot |
 | `intern` | Read the workspace and write its report under `deliverables/`; no shell, no room writes, no session continuation | local, agy |
 
 No role commits, pushes or lands. Set an agent's highest role with `role` in `routing.toml`. A call above it needs your approval in the app. `[protect].paths` in `room.toml` lists globs no called agent may change; `.env*` is protected by default.

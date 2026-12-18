@@ -188,6 +188,21 @@ fn fixture_git(workspace: &Path) -> Command {
     command
 }
 
+/// No agent is senior by default: this raises `agent`'s highest role to senior in routing.toml.
+/// The room must be trusted, or the ceiling is ignored.
+fn raise_to_senior(room: &Room, agent: &str) -> Result<()> {
+    let path = room.path().join("routing.toml");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let header = format!("[{agent}]\n");
+    let text = if text.contains(&header) {
+        text.replacen(&header, &format!("{header}role = \"senior\"\n"), 1)
+    } else {
+        format!("{text}\n[{agent}]\nrole = \"senior\"\n")
+    };
+    fs::write(path, text)?;
+    Ok(())
+}
+
 fn trust_fixture(room: &Room, fixture: &Path) -> Result<()> {
     let output = cli(room, fixture).arg("trust").output()?;
     anyhow::ensure!(
@@ -770,8 +785,11 @@ fn room_chairs_queue_in_order_and_reuse_the_lowest_free_seat() -> Result<()> {
     )?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nchairs = 1\n[codex2]\nadapter = 'codex'\n[codex3]\nadapter = 'codex'\n[codex4]\nadapter = 'codex'\n[codex5]\nadapter = 'codex'\n[codex6]\nadapter = 'codex'\n",
+        // The fake CLI writes into the room, so these calls are senior, which routing.toml has to
+        // ask for in a trusted room.
+        "[codex]\nchairs = 1\nrole = 'senior'\n[codex2]\nadapter = 'codex'\nrole = 'senior'\n[codex3]\nadapter = 'codex'\nrole = 'senior'\n[codex4]\nadapter = 'codex'\nrole = 'senior'\n[codex5]\nadapter = 'codex'\nrole = 'senior'\n[codex6]\nadapter = 'codex'\nrole = 'senior'\n",
     )?;
+    trust_fixture(&room, fixture)?;
     let fake = fixture.join("codex");
     fs::write(
         &fake,
@@ -1185,7 +1203,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
-        ["codex", "(senior)", "28", "6", "16", "-", "-"]
+        ["codex", "(junior)", "28", "6", "16", "-", "-"]
     );
     assert_eq!(room.session("codex").as_deref(), Some("test-thread"));
     let invocation = room.path().join("invocation");
@@ -1272,8 +1290,9 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
     assert_eq!(ok["refusals"], json!([]));
     assert_eq!(ok["agent"], "codex");
     assert_eq!(ok["contract"]["agent"], "codex");
-    assert_eq!(ok["contract"]["role"], "senior");
-    assert_eq!(ok["contract"]["shell"], true);
+    // No agent is senior by default.
+    assert_eq!(ok["contract"]["role"], "junior");
+    assert_eq!(ok["contract"]["shell"], false);
     let installed = ok["preflight"]
         .as_array()
         .unwrap()
@@ -1641,7 +1660,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     assert_eq!(rows.len(), 3);
     assert_eq!(
         rows[1].split_whitespace().collect::<Vec<_>>(),
-        ["codex", "(senior)", "1000", "120", "28", "100->150", "8"]
+        ["codex", "(junior)", "1000", "120", "28", "100->150", "8"]
     );
     assert_eq!(
         rows[2].split_whitespace().collect::<Vec<_>>(),
@@ -6576,6 +6595,9 @@ fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
         b.path().join("routing.toml"),
         "[opencode]\nsandbox = 'off'\n",
     )?;
+    // Senior codex calls share the workspace lock, which this test tracks.
+    raise_to_senior(&a, "codex")?;
+    raise_to_senior(&b, "codex")?;
     let codex = dir.path().join("codex");
     fs::write(
         &codex,
@@ -6738,8 +6760,9 @@ fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
     }
     fs::write(
         room.path().join("routing.toml"),
-        "[codex2]\nadapter = 'codex'\nconfig_dir = '~/codex2'\nsandbox = 'off'\n\
-         [codex3]\nadapter = 'codex'\nconfig_dir = '~/codex3'\nsandbox = 'off'\n",
+        // Senior calls share the workspace lock by default, and these two must run together.
+        "[codex2]\nadapter = 'codex'\nconfig_dir = '~/codex2'\nsandbox = 'off'\nrole = 'senior'\n\
+         [codex3]\nadapter = 'codex'\nconfig_dir = '~/codex3'\nsandbox = 'off'\nrole = 'senior'\n",
     )?;
     write_call_defaults(home, json!({"codex2": {"model": "second-model"}}))?;
     let fake = home.join("codex");
@@ -7288,7 +7311,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         json!(["intern", "junior"])
     );
     assert_eq!(status["agents"][3]["approval_roles"], json!(["senior"]));
-    assert_eq!(data(&replies[1])["role"], "senior");
+    assert_eq!(data(&replies[1])["role"], "junior");
     assert!(
         data(&replies[1])["trust_notice"]
             .as_str()
@@ -7448,7 +7471,7 @@ fn a_disabled_senior_role_is_refused_without_asking() -> Result<()> {
     )?;
     let status = data(&replies[0]);
     assert_eq!(status["senior_enabled"], false);
-    assert_eq!(status["agents"][0]["max_role"], "senior");
+    assert_eq!(status["agents"][0]["max_role"], "junior");
     assert_eq!(status["agents"][0]["default_role"], "junior");
     assert_eq!(status["agents"][0]["disabled_roles"], json!(["senior"]));
     assert_eq!(replies[1]["result"]["isError"], true);
@@ -9357,8 +9380,9 @@ fn native_workspace_role_cannot_write_roomia_config() -> Result<()> {
     write_quota_fixture(&room, home, 40)?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nsandbox = 'required'\n",
+        "[codex]\nsandbox = 'required'\nrole = 'senior'\n",
     )?;
+    trust_fixture(&room, home)?;
     let xdg = home.join("custom-config");
     fs::create_dir_all(xdg.join("roomia"))?;
     let row = "codex 50 70 50 70\n";
@@ -9657,7 +9681,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     assert_eq!(added["entry"]["job"], job);
     assert_eq!(added["entry"]["model"], "fixture");
     assert_eq!(added["entry"]["effort"], "high");
-    assert_eq!(added["entry"]["role"], "senior");
+    assert_eq!(added["entry"]["role"], "junior");
     assert!(added["entry"]["seconds"].is_number());
     assert_eq!(added["entry"]["input_tokens"], 300_000);
     assert_eq!(added["entry"]["cached_tokens"], 75_000);
@@ -10599,6 +10623,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         ),
     )?;
     trust_fixture(&room, root.path())?;
+    raise_to_senior(&room, "cursor")?;
     write_fixture_script(&root.path().join("agent"), FAKE_CURSOR)?;
     let call = |args: &[&str]| {
         cli(&room, root.path())
@@ -10725,6 +10750,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
 )]
 fn a_writing_cursor_call_works_in_the_job_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
+    raise_to_senior(&fixture.room, "cursor")?;
     let project = fixture.room.workspace();
     let home = fixture.root.path();
     write_fixture_script(&home.join("agent"), FAKE_CURSOR)?;
@@ -10851,6 +10877,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         ),
     )?;
     trust_fixture(&room, root.path())?;
+    raise_to_senior(&room, "devin")?;
     write_fixture_script(&root.path().join("devin"), FAKE_DEVIN)?;
     let call = |args: &[&str]| {
         cli(&room, root.path())
@@ -10985,6 +11012,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
 )]
 fn a_writing_devin_call_works_in_the_job_checkout() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
+    raise_to_senior(&fixture.room, "devin")?;
     let project = fixture.room.workspace();
     let home = fixture.root.path();
     write_fixture_script(&home.join("devin"), FAKE_DEVIN)?;
@@ -11146,6 +11174,9 @@ mod compatibility {
             let dir = fixture_dir()?;
             let room = Room::init(dir.path().join("room"))?;
             trust_fixture(&room, dir.path())?;
+            // Cursor and Devin need senior, and no agent is senior by default.
+            raise_to_senior(&room, "cursor")?;
+            raise_to_senior(&room, "devin")?;
             Ok(Self { dir, room })
         }
 

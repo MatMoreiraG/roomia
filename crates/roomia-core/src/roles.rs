@@ -419,16 +419,21 @@ impl Assignment {
     }
 }
 
-/// The highest role an agent gets without asking when routing.toml does not set one. Cursor and
-/// Devin cannot turn their shell off in a headless call, so they need senior to run at all. A
-/// headless agy call can use tools under a senior role, but only inside the sandbox, so it stays at
-/// intern unless routing.toml asks for more.
+/// The highest role an agent gets without asking when routing.toml does not set one. No agent
+/// comes with senior by default; the owner raises it in routing.toml (`role` / `max_role`). Cursor
+/// and Devin cannot turn their shell off in a headless call, so at junior every call to them asks
+/// for approval until the ceiling is raised. A headless agy call can use tools under a senior
+/// role, but only inside the sandbox, so it stays at intern unless routing.toml asks for more.
 pub(crate) fn default_role(adapter: &str) -> Role {
     match adapter {
-        "codex" | "claude" | "cursor" | "devin" => Role::Operator,
-        "opencode" | "copilot" => Role::Contributor,
+        "codex" | "claude" | "cursor" | "devin" | "opencode" | "copilot" => Role::Contributor,
         _ => Role::Viewer,
     }
+}
+
+/// Whether the adapter's CLI can run under the senior role at all. This is not the default.
+pub(crate) fn senior_capable(adapter: &str) -> bool {
+    matches!(adapter, "codex" | "claude" | "cursor" | "devin")
 }
 
 pub struct Policy {
@@ -1029,7 +1034,7 @@ mod tests {
             }
         );
         let rules = policy.agent("codex", &none)?;
-        assert_eq!(rules.max_role, "senior");
+        assert_eq!(rules.max_role, "junior");
         assert_eq!(rules.default_role, "junior");
         assert_eq!(rules.allowed_roles, ["intern", "junior"]);
         assert!(rules.approval_roles.is_empty());
@@ -1050,9 +1055,10 @@ mod tests {
                 above: Some(Role::Contributor)
             }
         );
-        // An agent whose ceiling is senior gets it without asking.
+        // An agent whose ceiling is senior (routing.toml raised it) gets it without asking.
+        let raised = assignment("role = 'senior'")?;
         assert_eq!(
-            policy.grant("codex", "codex", &none, Some("senior"))?,
+            policy.grant("codex", "codex", &raised, Some("senior"))?,
             Grant {
                 role: Role::Operator,
                 above: None
@@ -1129,18 +1135,29 @@ mod tests {
 
     #[test]
     fn built_in_ceilings_follow_what_each_cli_can_enforce() {
-        // Cursor and Devin cannot run without a shell, so their built-in ceiling is senior.
+        // No agent gets senior by default. Cursor and Devin cannot run without a shell, so every
+        // call to them asks for approval until routing.toml raises the ceiling.
         for (adapter, ceiling) in [
-            ("codex", Role::Operator),
-            ("claude", Role::Operator),
+            ("codex", Role::Contributor),
+            ("claude", Role::Contributor),
             ("agy", Role::Viewer),
-            ("cursor", Role::Operator),
-            ("devin", Role::Operator),
+            ("cursor", Role::Contributor),
+            ("devin", Role::Contributor),
             ("opencode", Role::Contributor),
             ("copilot", Role::Contributor),
             ("local", Role::Viewer),
         ] {
             assert_eq!(default_role(adapter), ceiling, "{adapter}");
+        }
+    }
+
+    #[test]
+    fn senior_capable_names_the_adapters_that_can_run_senior() {
+        for adapter in ["codex", "claude", "cursor", "devin"] {
+            assert!(senior_capable(adapter), "{adapter}");
+        }
+        for adapter in ["agy", "opencode", "copilot", "local", "other"] {
+            assert!(!senior_capable(adapter), "{adapter}");
         }
     }
 }
