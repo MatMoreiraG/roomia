@@ -150,6 +150,7 @@ pub(super) fn prepare_sandbox(
 ) -> Result<impl FnOnce(Command) -> Command> {
     let roomwrap = roomwrap()?;
     let mounts = sandbox_args(room, workspace, policy, home, &writable_dirs()?)?;
+    ensure_programs_stay_read_only(&roomwrap, &mounts)?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd| wrap(&roomwrap, &mounts, cmd))
 }
@@ -169,6 +170,26 @@ pub(super) fn prepare_test_sandbox(
         }
         wrap(&roomwrap, &mounts, cmd)
     })
+}
+
+/// roomia's own folder and roomwrap's must not be writable from inside: a program put there would
+/// run outside the sandbox on the next call (roomwrap.exe and git.exe are looked up next to
+/// roomia first).
+fn ensure_programs_stay_read_only(roomwrap: &Path, mounts: &Mounts) -> Result<()> {
+    let own = std::env::current_exe()?;
+    for program in [own.as_path(), roomwrap] {
+        let Some(dir) = program.parent() else {
+            continue;
+        };
+        let dir = roomia_platform::fs::canonicalize(dir)?;
+        ensure!(
+            rule_at(&mounts.args, &dir) != Some("rw"),
+            "{} would be writable inside the sandbox, so a program put there could run outside it \
+             on the next call; run roomia from a folder the call can't write",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// Run the sandbox once with the same options before handing it the real command, so a setup
@@ -290,9 +311,9 @@ fn canonical(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-/// The home as the sandbox sees it. Returns the canonical home when it is bound, so later rules
-/// can skip what it already covers.
-fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>, writable: bool) -> Result<PathBuf> {
+/// The home as the sandbox sees it. Returns the canonical real home and, in private mode, the
+/// run's own empty home.
+fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>) -> Result<(PathBuf, Option<PathBuf>)> {
     let base = roomia_platform::fs::canonicalize(home.home)?;
     valid_mount(&base)?;
     match home.mode {
@@ -303,19 +324,26 @@ fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>, writable: bool) -> Res
             for key in os::HOME_VARS {
                 mounts.env.push((key.into(), private.clone().into()));
             }
+            Ok((base, Some(private)))
         }
         SandboxHome::HideSecrets | SandboxHome::Real => {
-            mounts.bind(if writable { "--bind" } else { "--ro-bind" }, &base);
+            mounts.bind("--ro-bind", &base);
+            Ok((base, None))
         }
     }
-    Ok(base)
+}
+
+/// Where private homes live: under roomia's state.
+fn private_homes_root() -> Result<PathBuf> {
+    let root = crate::state::base()?.join("private-homes");
+    fs::create_dir_all(&root)?;
+    Ok(roomia_platform::fs::canonicalize(&root)?)
 }
 
 /// A fresh empty directory under roomia's state for a private home. Homes older than a week are
 /// removed first: a run never lasts that long.
 fn private_home() -> Result<PathBuf> {
-    let root = crate::state::base()?.join("private-homes");
-    fs::create_dir_all(&root)?;
+    let root = private_homes_root()?;
     if let Ok(entries) = fs::read_dir(&root) {
         for entry in entries.flatten() {
             let old = entry
@@ -387,7 +415,7 @@ pub(crate) fn test_sandbox_args(checkout: &Path, home: HomeMounts<'_>) -> Result
     valid_mount(checkout)?;
     let mut mounts = Mounts::new();
     mounts.flag("--unshare-net");
-    let base = mount_home(&mut mounts, &home, false)?;
+    let (base, _) = mount_home(&mut mounts, &home)?;
     if home.mode == SandboxHome::Private {
         ensure!(
             !base.starts_with(checkout),
@@ -416,17 +444,14 @@ pub(crate) fn sandbox_args(
     let isolated = policy
         .role
         .and_then(|role| role.protection.isolated.as_ref());
-    // Where Linux binds `/` read-write for the provider's own sandbox, bind the home read-write.
-    let native_workspace = policy.native
-        && isolated.is_none()
-        && policy
-            .role
-            .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
     let mut mounts = Mounts::new();
     if policy.role.is_some_and(|role| !role.capabilities.network) {
         mounts.flag("--unshare-net");
     }
-    let base = mount_home(&mut mounts, &home, native_workspace)?;
+    // Where Linux binds `/` read-write for the provider's own sandbox, the home stays read-only:
+    // Windows and macOS have no provider sandbox inside this one, and a writable home would let
+    // the command change what runs outside it (startup items, git config, roomia's own folder).
+    let (base, own_home) = mount_home(&mut mounts, &home)?;
     let private = home.mode == SandboxHome::Private;
     if private {
         let real = base.as_path();
@@ -434,6 +459,13 @@ pub(crate) fn sandbox_args(
             real != room && real != workspace,
             "private home cannot also be the room or workspace"
         );
+    }
+    // The order follows `linux::sandbox_command`: roomwrap applies rules as bwrap does, so a
+    // later rule covers every earlier one on the same path or below it.
+    if isolated.is_some() {
+        let state = crate::state::base()?;
+        valid_mount(&state)?;
+        mounts.bind("--ro-bind", &state);
     }
 
     let dirs = [room, workspace].into_iter().collect::<BTreeSet<_>>();
@@ -451,16 +483,14 @@ pub(crate) fn sandbox_args(
         valid_mount(dir)?;
         mounts.bind(mount(dir), dir);
     }
-    if isolated.is_some() || policy.hooks.is_some() {
-        let state = crate::state::base()?;
-        valid_mount(&state)?;
-        mounts.bind("--ro-bind", &state);
-    }
 
-    let mut role_config = BTreeSet::new();
+    // roomia's configuration read-only before the hides and the provider's own folders, so
+    // neither is undone by it; only the budgets are bound again at the very end.
+    let mut budgets = BTreeSet::new();
     if policy.role.is_some() {
         let mut paths = vec![home.home.join(".config/roomia")];
         paths.extend(crate::quota::config_root());
+        let mut config = BTreeSet::new();
         for path in paths {
             fs::create_dir_all(&path)?;
             let Some(root) = canonical(&path)? else {
@@ -474,10 +504,13 @@ pub(crate) fn sandbox_args(
             );
             for name in ["budgets.toml", "budgets"] {
                 if let Some(path) = canonical(&root.join(name))? {
-                    role_config.insert(path);
+                    budgets.insert(path);
                 }
             }
-            role_config.insert(root);
+            config.insert(root);
+        }
+        for root in config {
+            mounts.bind("--ro-bind", &root);
         }
     }
 
@@ -570,9 +603,20 @@ pub(crate) fn sandbox_args(
     }
     if let Some(path) = policy.hooks {
         valid_mount(path)?;
+        if isolated.is_none() {
+            let state = crate::state::base()?;
+            valid_mount(&state)?;
+            mounts.bind("--ro-bind", &state);
+        }
         mounts.bind("--ro-bind", path);
     }
-    for path in role_config {
+    // A private home lives under roomia's state, which is read-only by now: hide every run's
+    // private home and give this run its own again, writable.
+    if let Some(own) = &own_home {
+        mounts.hide(&private_homes_root()?);
+        mounts.bind("--bind", own);
+    }
+    for path in budgets {
         if !covered(&path) {
             mounts.bind("--ro-bind", &path);
         }
@@ -584,21 +628,23 @@ pub(crate) fn sandbox_args(
 }
 
 /// The rule roomwrap applies at `path`, by the options in `args`: the last bind or hide that
-/// covers it, as in bwrap. For tests.
-#[cfg(test)]
+/// covers it, as in bwrap.
 fn rule_at(args: &[OsString], path: &Path) -> Option<&'static str> {
     let mut rule: Option<&'static str> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        let (flag, target): (&'static str, &OsStr) = match arg.to_str() {
-            Some("--bind") => ("rw", iter.nth(1).unwrap()),
-            Some("--ro-bind") => ("ro", iter.nth(1).unwrap()),
-            Some("--tmpfs") => ("hidden", iter.next().unwrap()),
+        let (flag, target): (&'static str, Option<&OsString>) = match arg.to_str() {
+            Some("--bind") => ("rw", iter.nth(1)),
+            Some("--ro-bind") => ("ro", iter.nth(1)),
+            Some("--tmpfs") => ("hidden", iter.next()),
             Some("--profile" | "--chdir") => {
                 iter.next();
                 continue;
             }
             _ => continue,
+        };
+        let Some(target) = target else {
+            break;
         };
         if path.starts_with(Path::new(target)) {
             rule = Some(flag);
@@ -752,6 +798,179 @@ mod tests {
         assert_eq!(envs[OsStr::new("HOME")], Some(OsStr::new("h")));
         assert_eq!(envs[OsStr::new("KEY")], Some(OsStr::new("value")));
         assert_eq!(envs[OsStr::new("GONE")], None);
+    }
+
+    #[test]
+    fn other_accounts_stay_hidden_and_the_calls_own_stays_writable() -> Result<()> {
+        use crate::{room::Room, route::Settings};
+
+        let fixture = crate::sandbox_fixture_dir()?;
+        let home = fixture.path().join("home");
+        let accounts = home.join(".config/roomia/accounts");
+        fs::create_dir_all(accounts.join("claude2"))?;
+        fs::write(accounts.join("claude2/.credentials.json"), "token")?;
+        fs::create_dir_all(accounts.join("codex2"))?;
+        let state = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(state.path().to_path_buf());
+
+        let project = home.join("code/project");
+        fs::create_dir_all(&project)?;
+        let room = Room::init(&project)?;
+        let settings = Settings::load(room.path())?;
+        let policy = crate::roles::Policy::load(&room)?;
+        let role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "codex",
+            "codex",
+            Some("senior"),
+            true,
+        )?;
+        let workspace = roomia_platform::fs::canonicalize(&project)?;
+        let own = roomia_platform::fs::canonicalize(accounts.join("codex2"))?;
+        let mounts = sandbox_args(
+            room.path(),
+            &workspace,
+            SandboxPolicy {
+                routing: &room.path().join("routing.toml"),
+                role: Some(&role),
+                hooks: None,
+                native: true,
+            },
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: &[accounts.join("claude2")],
+            },
+            std::slice::from_ref(&own),
+        )?;
+        let secret = roomia_platform::fs::canonicalize(accounts.join("claude2/.credentials.json"))?;
+        assert_eq!(
+            rule_at(&mounts.args, &secret),
+            Some("hidden"),
+            "other account readable"
+        );
+        assert_eq!(
+            rule_at(&mounts.args, &own.join("auth.json")),
+            Some("rw"),
+            "own account read-only"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_native_call_without_a_worktree_keeps_the_home_read_only() -> Result<()> {
+        use crate::{room::Room, route::Settings};
+
+        let fixture = crate::sandbox_fixture_dir()?;
+        let home = fixture.path().join("home");
+        fs::create_dir_all(home.join(".cargo/bin"))?;
+        let state = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(state.path().to_path_buf());
+        let project = home.join("code/project");
+        fs::create_dir_all(&project)?;
+        let room = Room::init(&project)?;
+        let settings = Settings::load(room.path())?;
+        let policy = crate::roles::Policy::load(&room)?;
+        let role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "claude",
+            "claude",
+            Some("senior"),
+            true,
+        )?;
+        let workspace = roomia_platform::fs::canonicalize(&project)?;
+        let base = roomia_platform::fs::canonicalize(&home)?;
+        let mounts = sandbox_args(
+            room.path(),
+            &workspace,
+            SandboxPolicy {
+                routing: &room.path().join("routing.toml"),
+                role: Some(&role),
+                hooks: None,
+                native: true,
+            },
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: &[],
+            },
+            &[],
+        )?;
+        for path in [
+            "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x.bat",
+            ".gitconfig",
+            ".cargo/bin/roomwrap.exe",
+            ".cargo/bin/git.exe",
+            ".cargo/credentials.toml",
+            ".npmrc",
+            "AppData/Roaming/Mozilla/Firefox/Profiles/p/logins.json",
+        ] {
+            assert_ne!(
+                rule_at(&mounts.args, &base.join(path)),
+                Some("rw"),
+                "{path} writable"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_private_home_stays_writable_and_others_stay_hidden() -> Result<()> {
+        use crate::{room::Room, route::Settings};
+
+        let fixture = crate::sandbox_fixture_dir()?;
+        let home = fixture.path().join("home");
+        fs::create_dir_all(&home)?;
+        let state = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(state.path().to_path_buf());
+        let project = fixture.path().join("project");
+        fs::create_dir_all(&project)?;
+        let room = Room::init(&project)?;
+        let settings = Settings::load(room.path())?;
+        let policy = crate::roles::Policy::load(&room)?;
+        let role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "opencode",
+            "opencode",
+            Some("junior"),
+            true,
+        )?;
+        let workspace = roomia_platform::fs::canonicalize(&project)?;
+        let hooks = state.path().join("hooks");
+        fs::create_dir_all(&hooks)?;
+        let mounts = sandbox_args(
+            room.path(),
+            &workspace,
+            SandboxPolicy {
+                routing: &room.path().join("routing.toml"),
+                role: Some(&role),
+                hooks: Some(&hooks),
+                native: false,
+            },
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::Private,
+                hide: &[],
+            },
+            &[],
+        )?;
+        let (_, private) = mounts.env.iter().find(|(k, _)| k == "USERPROFILE").unwrap();
+        let private = Path::new(private);
+        assert_eq!(
+            rule_at(&mounts.args, &private.join("x")),
+            Some("rw"),
+            "private home not writable"
+        );
+        let other = private.parent().unwrap().join("another-run");
+        assert_eq!(
+            rule_at(&mounts.args, &other),
+            Some("hidden"),
+            "another run's home readable"
+        );
+        Ok(())
     }
 }
 
