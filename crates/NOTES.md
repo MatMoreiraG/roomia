@@ -190,6 +190,8 @@ Init writes a commented `routing.toml` and preserves edits. Rooms without it use
 
 Calls use the explicit model first, then the account's `call_defaults` model in `settings.json`, then the adapter default. Route output shows the default model for each candidate when configured. Legacy `model` keys in old `routing.toml` files are ignored.
 
+Model permissions live in `crates/roomia-core/src/settings.rs` as `ModelPermission` (`Blocked`, `Ask`, `Direct`), `AccountPermissions` (`models` and `efforts` maps keyed by exact id), and the top-level `Settings.model_permissions` field (stored as `{"model_permissions": {"accounts": {...}}}`, so older versions accept it as an unknown key). `Settings::model_mark` checks the file first, then `builtin_model_mark` (`Direct` for `gpt-6.3-astra` on codex, `claude-sonnet-5-5` and `claude-haiku-5-5` on claude, and `gemini-4-neon` or `gemini-4-neon-*` on agy), and falls back to `Ask`; `Settings::effort_mark` checks the file and falls back to `Ask`. In `crates/roomia-core/src/call_policy.rs`, `model_verdict` returns a `CallVerdict` (`Direct`, `Ask`, `Refuse`) by taking the stricter of the model and effort marks: any `Blocked` refuses, `Direct` needs both marks to be `Direct` (an effort that is neither named nor defaulted counts as `Direct`), and anything else asks (including when no model is named or defaulted). When a call omits model or effort, `model_verdict` falls back to the account's `call_defaults` (the star). This verdict is not wired into `roomia-cli/src/calls.rs` yet.
+
 Set `args = ["--search"]` or `effort = "high"` under an agent in `routing.toml`. Trusted rooms
 pass extra arguments to both headless calls and `open`. The CLI `--effort` and MCP `effort` override
 the agent setting. Roomia supports `low`, `medium`, `high`, `xhigh`, and `max`, subject to the
@@ -415,6 +417,8 @@ roles that need approval, and the default role's Git and edit actions. Set the c
 Calls above the ceiling need per-call approval in the app. Calls that ask for senior while
 `roles.senior` is off are refused immediately.
 
+`default_role` in `crates/roomia-core/src/roles.rs` now gives `codex`, `claude`, `cursor` and `devin` the `junior` (`Role::Contributor`) ceiling by default, alongside `opencode` and `copilot` (`agy` and `local` stay `intern`), so no adapter gets `senior` by default. `senior_capable` in `roles.rs` still names `codex`, `claude`, `cursor` and `devin`, which keeps the `workspace = shared` handling in `crates/roomia-core/src/route.rs` unchanged.
+
 Init fills new configuration files with commented defaults. `roomia trust [PATH]`, `untrust [PATH]`
 and `trust --list` use canonical workspace paths in the external state directory. For `init`, a terminal can
 answer the trust prompt. MCP uses form elicitation when the client declares support. A status query
@@ -470,6 +474,8 @@ meets uncommitted edits to the same paths ends `blocked`, and its checkout stays
 checkout.
 
 `[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. The resolver runs in the chair the job still holds, lent for the call and handed back before it ends, so it never waits for a free chair.
+
+`[merge] max_parallel_gates` (`crates/roomia-core/src/call_policy.rs`, `crates/roomia-core/src/merge_queue.rs`) limits how many test gates run at once, counting the integration checkout. It defaults to 2 and refuses 0 (must be at least 1); when that many gates are already running, `hold_gate_slot` waits in phase `waiting for a gate slot`.
 
 Set `worktrees = false` under `[workspace]` in `room.toml` to turn this off for a room; writing
 jobs then share the workspace under the locks below, as before. MCP `call_agent {worktree}` and
@@ -544,7 +550,7 @@ On a pass, the queue skips its tests when the candidate is a fast-forward to the
 (`PendingMerge::checked`); a merge commit is tested as before. `roomia check [--dir DIR]
 [--base REV]` runs the plan for the paths changed in DIR (default the workspace) and exits 0
 passed, 1 failed, 2 did not run. Fix rounds run under the same quota share watch as the first round (`GateCall::watch`). Left open: shared
-checkout jobs (`worktrees = false`) are not gated. Progress shows as the job's phase (`testing ...`, `fixing round N`).
+checkout jobs (`worktrees = false`) are not gated. Progress shows as the job's phase (`testing ...`, `fixing round N`). A job that changed no tracked file passes the check gate with 0 commands (`nothing_changed` in `crates/roomia-core/src/check.rs`); `roomia check` run by hand still keeps the root command fallback.
 
 ## Goal plans
 
@@ -844,6 +850,8 @@ Poll every five seconds for runner exits, changes to the worker lock and nested 
 rollouts. Rebuild periodically, every 30 to 60 seconds, for unread expiry, quota resets
 and stale readings. The status line reads job files through `statusline_jobs` and
 registers pending jobs through `register_pending`.
+
+Chair chat transcript modules (#266) are in place but not wired into any screen yet. `crates/roomia-core/src/chat.rs` parses saved job stream logs line by line into `ChatItem`s with `ChatFamily` parsers for Claude, Codex, agy, Copilot, Cursor and OpenCode/local (plus plain-text fallback), tracks command lifecycle (`Requested`, `Running`, `Completed`, `Failed`, `Denied`, and `Unknown` via `finish` for open commands when the log ends) by updating items that share an `event_id`, reduces thinking blocks to a bare `Thinking` marker, and flags out-of-scope commands with `mark_deviations`. `view::session_history` in `crates/roomia-core/src/view.rs` returns the jobs of a job's exact session up to it, oldest first, read-only. On the app side, `app/roomia-app/src/state/job_read/chat_tail.rs` tails a job log incrementally, `app/roomia-app/src/state/chat.rs` holds chat rows, grouping, scroll/follow state and content masking, `app/roomia-app/src/views/widgets/chat.rs` draws the bubbles and rows, and the `[chat]` section (`ChatTheme`) in `app/roomia-app/src/theme.rs` configures bubble width, fraction, line height, leader fill alpha and typing-dot timing.
 
 ## MCP
 
@@ -1295,6 +1303,10 @@ A job is parked instead of queued for landing only when `vault::session::declare
 ## Translations
 
 `crates/roomia-i18n` keeps roomia's interface text in English where it is shown: `t(key, english)` returns `english` unless a language was selected for the process and its file has `key`. A language is one flat TOML file of `"key" = "text"` pairs under `lang/`, embedded with `include_str!`; adding one is a new file plus one line in `LANGUAGES`. `select(code)` sets the language once per process and falls back to English for an unknown code. `key_report(code, used)` lists the keys a language file is missing and the extra keys it carries. Sample Settings labels live in `lang/pt-BR.toml`.
+
+## Settings controls
+
+`app/roomia-app/src/state/settings_controls.rs` maps setting value types to typed controls (switch, dropdown with an Other text entry, checkboxes, ordered list, number with unit, and plain text as a last resort) and preserves unknown saved values without dropping them. `app/roomia-app/src/views/settings_controls.rs` provides stateless GPUI drawing helpers and keyboard handling for those controls plus collapsible group headers. Neither module is wired into the settings window yet.
 
 ## GPU choice at start-up
 
