@@ -2975,7 +2975,7 @@ mod tests {
             .map(|group| CALL_DEFAULT_FIELDS.len() + routing_fields(&group.name).count())
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
-        assert_eq!(room.rows.len(), 52);
+        assert_eq!(room.rows.len(), 53);
         // 151 before the effort dropdown, which claude and codex now show without the key.
         assert_eq!((before, after), (244, 153));
         // Claude and Codex each previously had 29 routing rows and two call-default rows.

@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -2489,6 +2489,7 @@ mod tests {
 
     use super::*;
     use crate::{adapter::Config, workspace::Holds};
+    use std::time::Instant;
 
     const FLOOR: u64 = test_runner::GATE_MEM_FLOOR;
     const SEC: Duration = Duration::from_secs(1);
