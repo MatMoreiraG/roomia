@@ -330,6 +330,8 @@ pub struct RoomiaApp {
     chat: Option<chat::ChatController>,
     /// Counts chat opens; a read result is only used for the open it started with.
     chat_generation: u64,
+    /// The small readers of the busy chairs on screen (`views::chat`).
+    previews: chat::PreviewStore,
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
@@ -555,6 +557,7 @@ impl RoomiaApp {
             chair_prompt: ChairPrompt::default(),
             chat: None,
             chat_generation: 0,
+            previews: chat::PreviewStore::default(),
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
@@ -1790,6 +1793,7 @@ impl Render for RoomiaApp {
             self.window_active = window_active;
             self.sync_project(cx);
         }
+        self.drive_previews(cx);
         let frame_started = self.fps.is_some().then_some(render_started);
         let level = self.hardware.effective_level();
         motion::apply(
