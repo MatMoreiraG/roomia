@@ -516,6 +516,79 @@ pub fn search(query: &str, notes: &[Candidate], recents: &Recents, limit: usize)
         .collect()
 }
 
+/// A wikilink target this many different notes use, with no note explaining it, is a missing concept.
+pub const MISSING_CONCEPT_MIN_NOTES: usize = 3;
+
+/// A wikilink target that several notes link to and no note explains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingConcept {
+    /// The first spelling seen.
+    pub term: String,
+    /// How many different notes link to it.
+    pub notes: usize,
+}
+
+/// A link's target: the alias after `|` and the heading after `#` dropped, trimmed.
+fn link_term(link: &str) -> &str {
+    let target = link.split('|').next().unwrap_or("");
+    target.split('#').next().unwrap_or("").trim()
+}
+
+/// The wikilink targets at least `min_notes` different notes link to that no note explains (no
+/// note has it, case-insensitively, as title, alias or file stem). Most linked first, then by term.
+pub fn missing_concepts(notes: &[Candidate], min_notes: usize) -> Vec<MissingConcept> {
+    let explained: std::collections::HashSet<String> = notes
+        .iter()
+        .flat_map(|note| {
+            std::iter::once(note.title)
+                .chain(note.aliases.iter().copied())
+                .chain(std::iter::once(note.link_target))
+        })
+        .map(|name| name.trim().to_lowercase())
+        .collect();
+    // lowercase term -> (first spelling, notes)
+    let mut counts: std::collections::HashMap<String, (String, usize)> = Default::default();
+    for note in notes {
+        let mut seen = std::collections::HashSet::new();
+        for link in note.links {
+            let term = link_term(link);
+            if term.is_empty() {
+                continue;
+            }
+            let key = term.to_lowercase();
+            if explained.contains(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            counts.entry(key).or_insert_with(|| (term.to_owned(), 0)).1 += 1;
+        }
+    }
+    let mut missing: Vec<MissingConcept> = counts
+        .into_values()
+        .filter(|(_, count)| *count >= min_notes)
+        .map(|(term, notes)| MissingConcept { term, notes })
+        .collect();
+    missing.sort_by(|a, b| b.notes.cmp(&a.notes).then_with(|| a.term.cmp(&b.term)));
+    missing
+}
+
+/// Up to `limit` missing concepts for the Finder box text: the first ones when it is empty,
+/// otherwise the terms containing it (case-insensitively), prefix matches first.
+pub fn concept_suggestions<'a>(
+    query: &str,
+    missing: &'a [MissingConcept],
+    limit: usize,
+) -> Vec<&'a MissingConcept> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return missing.iter().take(limit).collect();
+    }
+    let (prefix, inside): (Vec<_>, Vec<_>) = missing
+        .iter()
+        .filter(|concept| concept.term.to_lowercase().contains(&query))
+        .partition(|concept| concept.term.to_lowercase().starts_with(&query));
+    prefix.into_iter().chain(inside).take(limit).collect()
+}
+
 /// The row after `current` moving by `step` (`1` down, `-1` up) in a list of `len` rows, wrapping
 /// around. `0` for an empty list.
 pub fn step(current: usize, step: isize, len: usize) -> usize {
@@ -867,5 +940,82 @@ mod tests {
         assert_eq!(step(2, 1, 3), 0);
         assert_eq!(step(1, 1, 3), 2);
         assert_eq!(step(0, 1, 0), 0);
+    }
+
+    fn linking<'a>(path: &'a str, links: &'a [String]) -> Candidate<'a> {
+        Candidate {
+            links,
+            ..note(path, path)
+        }
+    }
+
+    fn links(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn mc(term: &str, notes: usize) -> MissingConcept {
+        MissingConcept {
+            term: term.to_owned(),
+            notes,
+        }
+    }
+
+    #[test]
+    fn missing_concepts_count_distinct_notes_with_normalised_links() {
+        let a = links(&["Idea", "idea", "Idea#Part"]);
+        let b = links(&["idea|shown", " IDEA ", ""]);
+        let c = links(&["Idea#x|y"]);
+        let notes = [linking("a", &a), linking("b", &b), linking("c", &c)];
+        assert_eq!(missing_concepts(&notes, 3), vec![mc("Idea", 3)]);
+        assert!(missing_concepts(&notes, 4).is_empty());
+    }
+
+    #[test]
+    fn explained_targets_are_not_missing() {
+        let l = links(&["Graph View", "Maps", "stem-note", "Nothing"]);
+        let aliases = ["maps"];
+        let mut titled = note("stem-note", "graph view");
+        titled.aliases = &aliases;
+        let notes = [linking("a", &l), linking("b", &l), linking("c", &l), titled];
+        assert_eq!(missing_concepts(&notes, 3), vec![mc("Nothing", 3)]);
+    }
+
+    #[test]
+    fn a_self_link_does_not_count() {
+        let own = links(&["Me"]);
+        let mut me = note("me", "Me");
+        me.links = &own;
+        let other = links(&["Ghost"]);
+        let ghost = links(&["Ghost", "Me"]);
+        let notes = [me, linking("a", &other), linking("b", &ghost)];
+        assert!(missing_concepts(&notes, 1).iter().all(|c| c.term != "Me"));
+        assert_eq!(missing_concepts(&notes, 2), vec![mc("Ghost", 2)]);
+    }
+
+    #[test]
+    fn missing_concepts_sort_by_count_then_term() {
+        let a = links(&["beta", "alpha", "gamma"]);
+        let b = links(&["beta", "alpha"]);
+        let c = links(&["beta"]);
+        let notes = [linking("a", &a), linking("b", &b), linking("c", &c)];
+        assert_eq!(
+            missing_concepts(&notes, 2),
+            vec![mc("beta", 3), mc("alpha", 2)]
+        );
+    }
+
+    #[test]
+    fn concept_suggestions_filter_by_query() {
+        let missing = [mc("Rust", 5), mc("Trust", 4), mc("Rustc", 3), mc("Zed", 2)];
+        let terms = |query, limit| -> Vec<&str> {
+            concept_suggestions(query, &missing, limit)
+                .into_iter()
+                .map(|c| c.term.as_str())
+                .collect()
+        };
+        assert_eq!(terms("", 2), ["Rust", "Trust"]);
+        assert_eq!(terms("RUS", 5), ["Rust", "Rustc", "Trust"]);
+        assert_eq!(terms("rus", 1), ["Rust"]);
+        assert!(terms("nope", 5).is_empty());
     }
 }

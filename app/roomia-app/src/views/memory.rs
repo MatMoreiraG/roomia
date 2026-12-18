@@ -1113,6 +1113,7 @@ impl RoomiaApp {
         let c = &theme.colors;
         let f = &theme.finder;
         let hits = self.memory.finder_hits();
+        let concepts = self.memory.finder_concepts();
         let row = self.memory.finder_row.min(hits.len().saturating_sub(1));
         let heading = if self.memory.finder_query.trim().is_empty() {
             "Recent notes"
@@ -1237,6 +1238,44 @@ impl RoomiaApp {
                         this.open_finder_note(&path, cx);
                     }))
             }))
+            .when(!concepts.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .px(px(s.pad_small))
+                        .pt(px(s.pad_small))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child("Missing notes"),
+                )
+                .children(concepts.into_iter().map(|concept| {
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .px(px(s.pad_small))
+                        .py(px(s.pad_small / 2.0))
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.text))
+                                .child(concept.term),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.faint))
+                                .child(format!(
+                                    "linked from {} notes, no note explains it",
+                                    concept.notes
+                                )),
+                        )
+                }))
+            })
             .into_any_element()
     }
 
