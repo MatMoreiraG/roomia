@@ -15,6 +15,7 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, ensure};
+use chrono::Utc;
 use roomia_core::{
     accounts::{self, account_dir},
     adapter::Config,
@@ -50,6 +51,7 @@ use super::{
     model_menu::{EffortMenu, EffortRow, selected_effort},
     model_rows::ModelRows,
     plan_label,
+    settings_budgets::{self, BudgetInputs, BudgetRow, RoomInput},
     settings_models::{self, ModelAction},
     settings_roles::{
         self, AgentRoleInput, AgentRoleSetting, Outcome, RoleMenu, RolesPolicy, SeniorConfirmation,
@@ -1328,7 +1330,9 @@ fn routing_fields(adapter: &str) -> impl Iterator<Item = Row> + '_ {
         })
 }
 
-fn budget_field(key: &str) -> Option<(Period, bool)> {
+/// The window and side (`true` for the ask threshold) a `<period>_cap` or `<period>_ask` key
+/// names.
+pub fn budget_field(key: &str) -> Option<(Period, bool)> {
     let (period, suffix) = key.rsplit_once('_')?;
     let period = Period::parse(period).ok()?;
     match suffix {
@@ -1372,6 +1376,8 @@ pub enum MiscData {
 
 pub struct MiscEditable {
     pub groups: Vec<MiscGroup>,
+    /// Keys in the budget files that the reader ignores (Budgets page only), read-only.
+    pub notices: Vec<String>,
     file: MiscFile,
 }
 
@@ -1388,6 +1394,8 @@ pub struct MiscGroup {
     pub name: String,
     pub note: Option<String>,
     pub rows: Vec<MiscRow>,
+    /// The Budgets page's window rows of this account, in place of `rows`.
+    pub windows: Vec<BudgetRow>,
 }
 
 pub struct MiscRow {
@@ -1557,7 +1565,9 @@ fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
             name: "Debug options".into(),
             note,
             rows,
+            windows: Vec::new(),
         }],
+        notices: Vec::new(),
         file: MiscFile::Debug(Box::new(file)),
     })
 }
@@ -1620,6 +1630,27 @@ fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable
     for name in file.budgets().accounts().chain(budgets.accounts()) {
         accounts.entry(name.to_owned()).or_default();
     }
+    let room_text = room.and_then(|room| std::fs::read_to_string(room.join("room.toml")).ok());
+    let room_limits = room_text
+        .as_deref()
+        .and_then(|text| text.parse::<toml::Table>().ok());
+    // A room that writes limits and is not trusted has its overrides skipped by the reader.
+    let trusted = room_limits
+        .as_ref()
+        .is_none_or(|table| !table.contains_key("limits"))
+        || room
+            .and_then(|room| Room::open(room).ok())
+            .and_then(|room| trust::is_trusted(&room).ok())
+            .unwrap_or(false);
+    let room_cap = |account: &str, period: Period| -> Option<u8> {
+        let value = room_limits
+            .as_ref()?
+            .get("limits")?
+            .get(account)?
+            .get(format!("{}_cap", period.key()))?
+            .as_integer()?;
+        u8::try_from(value).ok()
+    };
     let groups = accounts
         .into_iter()
         .map(|(name, (adapter, dir))| {
@@ -1633,43 +1664,64 @@ fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable
                 .error(&name)
                 .or_else(|| budgets.warning(&name))
                 .map(str::to_owned);
-            let rows = BUDGET_FIELDS
-                .iter()
-                .copied()
-                .map(|mut field| {
-                    field.unit = "%";
-                    let key = format!("{name}.{}", field.key);
-                    let value =
-                        file.configured(&name, field.key)
-                            .map_or_else(String::new, |value| {
-                                value
-                                    .as_integer()
-                                    .map_or_else(|| value.to_string(), |value| value.to_string())
-                            });
-                    let hint = budget_field(field.key).and_then(|(period, ask)| {
-                        if ask {
-                            return None;
-                        }
-                        let cap = budgets.room_override(&name, period)?;
-                        let applied = limits.as_ref().and_then(|limits| limits.for_period(period));
-                        Some(match applied {
-                            Some(limit) => {
-                                format!("Room override: {cap}% · Effective cap: {}%", limit.cap)
-                            }
-                            None => format!("Room override: {cap}% · Effective cap unavailable"),
-                        })
-                    });
-                    MiscRow {
-                        note: hint,
-                        ..MiscRow::plain(field, key, value, true)
-                    }
+            let periods = if adapter.is_empty() {
+                settings_budgets::PERIODS.to_vec()
+            } else {
+                settings_budgets::periods_for(&adapter)
+            };
+            let windows = periods
+                .into_iter()
+                .map(|period| {
+                    let applied = limits.as_ref().and_then(|limits| limits.for_period(period));
+                    let live = budgets.room_override(&name, period);
+                    let inputs = BudgetInputs {
+                        general_cap: file.budgets().cap(&name, period),
+                        general_ask: file.budgets().ask(&name, period),
+                        room: match live {
+                            Some(cap) => Some(RoomInput {
+                                cap,
+                                until_text: applied.and_then(|limit| limit.until.clone()),
+                                until: None,
+                            }),
+                            // A written override the reader skipped: only an untrusted room
+                            // counts, since an expired one just falls back.
+                            None if !trusted => room_cap(&name, period).map(|cap| RoomInput {
+                                cap,
+                                until_text: None,
+                                until: None,
+                            }),
+                            None => None,
+                        },
+                        trusted: live.is_some() || trusted,
+                        routing_cap: applied
+                            .filter(|limit| limit.routing_cap.is_some())
+                            .map(|limit| limit.cap),
+                    };
+                    BudgetRow::resolve(&name, period, &inputs, Utc::now())
                 })
                 .collect();
-            MiscGroup { name, note, rows }
+            MiscGroup {
+                name,
+                note,
+                rows: Vec::new(),
+                windows,
+            }
         })
         .collect();
+    let budget_text = std::fs::read_to_string(file.path()).unwrap_or_default();
+    let budget_name = file
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("budgets.toml");
+    let mut files = vec![(budget_name, budget_text.as_str())];
+    if let Some(text) = room_text.as_deref() {
+        files.push(("room.toml", text));
+    }
+    let notices = settings_budgets::ignored_key_notices(&files);
     Ok(MiscEditable {
         file: MiscFile::Budgets(Box::new(file)),
+        notices,
         groups,
     })
 }
@@ -2078,10 +2130,12 @@ fn read_routing_with(
                 name,
                 note: None,
                 rows,
+                windows: Vec::new(),
             }
         })
         .collect();
     Ok(MiscEditable {
+        notices: Vec::new(),
         file: MiscFile::Routing {
             room: seen,
             settings_file,
@@ -2132,6 +2186,22 @@ pub struct MiscAction {
 }
 
 impl MiscAction {
+    /// The save of one budget window: cap and ask threshold written together, or the window
+    /// removed when both are empty.
+    pub fn budget_pair(account: &str, period: Period, cap: Option<i64>, ask: Option<i64>) -> Self {
+        let mut table = toml::Table::new();
+        if let Some(cap) = cap {
+            table.insert("cap".into(), toml::Value::Integer(cap));
+        }
+        if let Some(ask) = ask {
+            table.insert("ask".into(), toml::Value::Integer(ask));
+        }
+        Self {
+            key: format!("{account}.{}", period.key()),
+            value: Some(toml::Value::Table(table)),
+        }
+    }
+
     /// The save of OpenCode's Default models after a row edit.
     pub fn rows(rows: &[String]) -> Self {
         Self {
@@ -2431,6 +2501,16 @@ impl MiscAction {
             return Err(SaveError::ChangedOnDisk.into());
         }
         let (account, field) = self.key.split_once('.').context("Missing budget field.")?;
+        // A window key (`account.weekly`) carries both values: one save writes the pair.
+        if let Ok(period) = Period::parse(field) {
+            let table = self
+                .value
+                .as_ref()
+                .and_then(toml::Value::as_table)
+                .context("Missing budget pair.")?;
+            let value = |key| table.get(key).and_then(toml::Value::as_integer);
+            return settings_budgets::save_pair(file, account, period, value("cap"), value("ask"));
+        }
         let (period, editing_ask) = budget_field(field).context("Unknown budget field.")?;
         let percent = |suffix, editing| {
             let key = format!("{}_{suffix}", period.key());
@@ -2617,6 +2697,22 @@ mod tests {
         assert!(cap(101).save_budget(&mut file).is_err());
         assert_eq!(file.budgets().ask("codex", Period::Weekly), Some(69));
         assert_eq!(file.budgets().cap("codex", Period::Weekly), Some(70));
+        Ok(())
+    }
+
+    #[test]
+    fn a_budget_pair_action_writes_both_keys_or_none() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budgets.toml");
+        let mut file = BudgetsFile::load(&path)?;
+        MiscAction::budget_pair("codex", Period::Weekly, Some(80), Some(60))
+            .save_budget(&mut file)?;
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.contains("weekly_cap = 80") && saved.contains("weekly_ask = 60"));
+        let refused = MiscAction::budget_pair("codex", Period::Weekly, Some(50), Some(60))
+            .save_budget(&mut file);
+        assert!(format!("{:#}", refused.unwrap_err()).contains("must be less than"));
+        assert_eq!(fs::read_to_string(&path)?, saved);
         Ok(())
     }
 

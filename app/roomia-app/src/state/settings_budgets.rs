@@ -2,10 +2,120 @@
 //! comes from, paired cap/ask validation and notices for keys the budget reader ignores.
 //! Nothing here touches the disk or GPUI; the rules mirror `roomia_core::quota` (limits.rs
 //! `Budgets::limit`, `validate_window_budget`, and route.rs `account_limits`).
-#![allow(dead_code)]
 
 use chrono::{DateTime, Utc};
-use roomia_core::quota::Period;
+use roomia_core::quota::{BudgetsFile, Period};
+use roomia_i18n::t;
+
+/// User-facing strings of the Budgets page, routed through `roomia_i18n::t` like the Models page.
+pub mod text {
+    use super::t;
+
+    pub fn cap_label() -> &'static str {
+        t("settings.budgets.cap", "Cap")
+    }
+
+    pub fn ask_label() -> &'static str {
+        t("settings.budgets.ask", "Ask at")
+    }
+
+    pub fn save() -> &'static str {
+        t("settings.budgets.save", "Save")
+    }
+
+    pub fn effective() -> &'static str {
+        t("settings.budgets.effective", "Effective")
+    }
+
+    pub fn none() -> &'static str {
+        t("settings.budgets.none", "no budget")
+    }
+
+    pub fn from_global() -> &'static str {
+        t("settings.budgets.from_global", "from budgets.toml")
+    }
+
+    pub fn from_room_expires() -> &'static str {
+        t(
+            "settings.budgets.from_room_expires",
+            "from this room, expires",
+        )
+    }
+
+    pub fn from_room_no_expiry() -> &'static str {
+        t(
+            "settings.budgets.from_room_no_expiry",
+            "from this room, no expiry",
+        )
+    }
+
+    pub fn from_routing() -> &'static str {
+        t("settings.budgets.from_routing", "from routing.toml")
+    }
+
+    pub fn built_in() -> &'static str {
+        t("settings.budgets.built_in", "built-in default: no budget")
+    }
+
+    pub fn ignored_untrusted() -> &'static str {
+        t(
+            "settings.budgets.ignored_untrusted",
+            "ignored: untrusted room",
+        )
+    }
+
+    pub fn notices_heading() -> &'static str {
+        t(
+            "settings.budgets.notices_heading",
+            "Keys the budget reader ignores",
+        )
+    }
+
+    pub fn whole_number() -> &'static str {
+        t("settings.budgets.whole_number", "must be a whole number")
+    }
+}
+
+/// Cap and ask text typed on one window, not saved yet. `None` is a field left alone, which
+/// keeps the value in the file; `Some("")` clears it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BudgetDraft {
+    pub account: String,
+    pub period: Period,
+    pub cap: Option<String>,
+    pub ask: Option<String>,
+}
+
+impl BudgetDraft {
+    pub fn is(&self, account: &str, period: Period) -> bool {
+        self.account == account && self.period == period
+    }
+}
+
+/// One typed percent: empty is no value; anything but a whole number is refused.
+pub fn parse_percent(text: &str) -> Result<Option<i64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse()
+        .map(Some)
+        .map_err(|_| text::whole_number().to_owned())
+}
+
+/// Saves both keys of one window with a single `set_window` call, after `validate_pair` accepts
+/// them. A refused pair leaves the file untouched.
+pub fn save_pair(
+    file: &mut BudgetsFile,
+    account: &str,
+    period: Period,
+    cap: Option<i64>,
+    ask: Option<i64>,
+) -> anyhow::Result<()> {
+    let (cap, ask) = validate_pair(period, cap, ask).map_err(|message| anyhow::anyhow!(message))?;
+    file.set_window(account, period, ask, cap)?;
+    Ok(())
+}
 
 /// The budget windows `limits.rs` knows (`Period::ALL`, which is private there). Monthly does
 /// not exist in the core. Whether an adapter supports a window is `Period::supported`.
@@ -32,6 +142,22 @@ pub enum Provenance {
     BuiltInDefault,
     /// `room.toml` has an override, but the room is not trusted, so the reader skips it.
     IgnoredUntrusted { room_cap: Option<u8> },
+}
+
+impl Provenance {
+    /// The short line that says where the effective value comes from.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Global => text::from_global().to_owned(),
+            Self::RoomOverride { until: Some(until) } => {
+                format!("{} {until}", text::from_room_expires())
+            }
+            Self::RoomOverride { until: None } => text::from_room_no_expiry().to_owned(),
+            Self::RoutingCap => text::from_routing().to_owned(),
+            Self::BuiltInDefault => text::built_in().to_owned(),
+            Self::IgnoredUntrusted { .. } => text::ignored_untrusted().to_owned(),
+        }
+    }
 }
 
 /// Raw inputs for one account and window, as the readers see them.
@@ -452,6 +578,65 @@ mod tests {
                 .unwrap_err()
                 .contains("must be less than")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn provenance_text_names_each_source() {
+        assert_eq!(Provenance::Global.text(), "from budgets.toml");
+        assert_eq!(
+            Provenance::RoomOverride {
+                until: Some("2099-01-01T00:00".into())
+            }
+            .text(),
+            "from this room, expires 2099-01-01T00:00"
+        );
+        assert_eq!(
+            Provenance::RoomOverride { until: None }.text(),
+            "from this room, no expiry"
+        );
+        assert_eq!(Provenance::RoutingCap.text(), "from routing.toml");
+        assert_eq!(
+            Provenance::BuiltInDefault.text(),
+            "built-in default: no budget"
+        );
+        assert_eq!(
+            Provenance::IgnoredUntrusted { room_cap: Some(50) }.text(),
+            "ignored: untrusted room"
+        );
+    }
+
+    #[test]
+    fn a_refused_pair_leaves_the_file_unchanged() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budgets.toml");
+        let mut file = BudgetsFile::load(&path)?;
+        save_pair(&mut file, "codex", Period::Weekly, Some(80), Some(60))?;
+        let before = std::fs::read_to_string(&path)?;
+        for (cap, ask) in [(Some(70), Some(70)), (None, Some(10)), (Some(101), None)] {
+            let error = save_pair(&mut file, "codex", Period::Weekly, cap, ask).unwrap_err();
+            assert!(!error.to_string().is_empty());
+            assert_eq!(std::fs::read_to_string(&path)?, before);
+        }
+        assert_eq!(file.budgets().cap("codex", Period::Weekly), Some(80));
+        Ok(())
+    }
+
+    #[test]
+    fn a_valid_pair_writes_both_keys() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budgets.toml");
+        let mut file = BudgetsFile::load(&path)?;
+        save_pair(&mut file, "codex", Period::FiveHour, Some(90), Some(70))?;
+        let text = std::fs::read_to_string(&path)?;
+        assert!(text.contains("five_hour_cap = 90"), "{text}");
+        assert!(text.contains("five_hour_ask = 70"), "{text}");
+        // Clearing both removes the window.
+        save_pair(&mut file, "codex", Period::FiveHour, None, None)?;
+        assert!(!std::fs::read_to_string(&path)?.contains("five_hour"));
+        assert_eq!(parse_percent(" 7 "), Ok(Some(7)));
+        assert_eq!(parse_percent(""), Ok(None));
+        assert!(parse_percent("x").is_err());
         Ok(())
     }
 
