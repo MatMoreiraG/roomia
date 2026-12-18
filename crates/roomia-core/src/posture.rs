@@ -679,7 +679,7 @@ fn windows(account: &Account, now: DateTime<Utc>) -> String {
             .quota
             .windows
             .iter()
-            .all(|w| w.used == Reading::Unknown)
+            .all(|w| w.used == Reading::Unknown && tokens_today(w).is_none())
     {
         return "free".into();
     }
@@ -688,13 +688,17 @@ fn windows(account: &Account, now: DateTime<Utc>) -> String {
         .windows
         .iter()
         .map(|window| {
-            let mut text = account.quota.limit_for(window).map_or_else(
-                || format!("{} {}", short(window), used(window)),
-                |limit| match limit.room_source() {
-                    Some(source) => format!("{} [{source}]", limit.display(window)),
-                    None => limit.display(window),
-                },
-            );
+            let mut text = if let Some((label, tokens)) = tokens_today(window) {
+                format!("{} {tokens} today", label.to_lowercase())
+            } else {
+                account.quota.limit_for(window).map_or_else(
+                    || format!("{} {}", short(window), used(window)),
+                    |limit| match limit.room_source() {
+                        Some(source) => format!("{} [{source}]", limit.display(window)),
+                        None => limit.display(window),
+                    },
+                )
+            };
             if let Some(reset) = window.resets_at.filter(|reset| *reset > now) {
                 let _ = write!(text, " →{}", reset_time(reset, now));
             }
@@ -710,6 +714,16 @@ fn windows(account: &Account, now: DateTime<Utc>) -> String {
     } else {
         parts.join(", ")
     }
+}
+
+/// A provider window that carries its tokens today in the name (`Free (nvidia) 1.2M today`), as
+/// `briefing_window` builds it: the label and the tokens. OpenCode gives no reading to print.
+fn tokens_today(window: &Window) -> Option<(&str, &str)> {
+    if window.used != Reading::Unknown {
+        return None;
+    }
+    let (label, tokens) = window.name.strip_suffix(" today")?.rsplit_once(' ')?;
+    (!tokens.is_empty()).then_some((label, tokens))
 }
 
 fn used(window: &Window) -> String {
@@ -851,6 +865,26 @@ mod tests {
         let zone = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
         let first: DateTime<Utc> = "2027-01-01T00:00:00Z".parse().unwrap();
         assert_eq!(reset_time_in(first, now(), &zone), "Dec 31");
+    }
+
+    #[test]
+    fn a_free_provider_names_its_tokens_today_instead_of_a_question_mark() {
+        let window = |name: &str| Window {
+            name: name.into(),
+            used: Reading::Unknown,
+            resets_at: None,
+            read_at: None,
+            credits: None,
+        };
+        let mut account = account("opencode", vec![window("Free (nvidia) 1.2M today")], false);
+        account.free = true;
+        assert_eq!(windows(&account, now()), "free (nvidia) 1.2M today");
+        // A provider with no tokens today keeps the `?`, and the plain `free` does not apply.
+        account.quota.windows.push(window("Free (groq)"));
+        assert_eq!(
+            windows(&account, now()),
+            "free (nvidia) 1.2M today, free (groq) ?"
+        );
     }
 
     fn window(name: &str, used: f32, resets_in: TimeDelta) -> Window {
