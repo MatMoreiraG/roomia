@@ -88,6 +88,8 @@ pub const DIFF_LINES: usize = 300;
 pub const SECTION_WORDS: usize = 200;
 /// `[vault] garden_daily_tokens` when unset.
 pub const DEFAULT_DAILY_TOKENS: u64 = 300_000;
+/// Queued notes of one source folder that start a batch for it on the next scheduling pass.
+pub const AUTO_BATCH_NOTES: usize = 8;
 /// What a gardener writes per note, for the estimate before a call.
 const OUTPUT_TOKENS_PER_NOTE: u64 = 700;
 /// Files under this many lines get the tighter file word bounds.
@@ -1679,6 +1681,54 @@ pub fn gardeners(settings: &crate::route::Settings) -> Vec<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// Batches that start by themselves: for each source folder with [`AUTO_BATCH_NOTES`] or more
+/// queued file or module notes, the folder's first batch holding a queued note. At most
+/// `parallel` (`garden.max_parallel`) and `free_chairs` batches start, and their `estimate`s fit
+/// in `tokens_left` of the day's budget ([`DEFAULT_DAILY_TOKENS`] unless set). Stubs nobody
+/// queued do not count.
+pub fn auto_batches(
+    batches: &[Batch],
+    parallel: usize,
+    free_chairs: usize,
+    tokens_left: u64,
+    estimate: &dyn Fn(&Batch) -> u64,
+) -> Vec<Batch> {
+    // Queued file and module notes per source folder, over all batches of that folder.
+    let mut queued: BTreeMap<&str, usize> = BTreeMap::new();
+    for batch in batches {
+        for item in &batch.items {
+            if matches!(item.kind, Kind::File | Kind::Module) && item.priority <= PRIORITY_STUB {
+                *queued.entry(batch.group.as_str()).or_default() += 1;
+            }
+        }
+    }
+    let mut seats = parallel.min(free_chairs);
+    let mut left = tokens_left;
+    let mut started = Vec::new();
+    for (group, count) in queued {
+        if count < AUTO_BATCH_NOTES || seats == 0 {
+            continue;
+        }
+        let Some(batch) = batches.iter().find(|batch| {
+            batch.group == group
+                && batch
+                    .items
+                    .iter()
+                    .any(|item| item.priority <= PRIORITY_STUB)
+        }) else {
+            continue;
+        };
+        let cost = estimate(batch);
+        if cost > left {
+            continue;
+        }
+        left -= cost;
+        seats -= 1;
+        started.push(batch.clone());
+    }
+    started
 }
 
 /// The first `count` notes of `batches` in [`order_notes`] order (by `ages`; with no ages, plan

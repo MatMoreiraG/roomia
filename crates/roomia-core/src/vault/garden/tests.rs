@@ -1497,3 +1497,61 @@ fn a_refresh_within_the_cap_stays_one_chunk() -> Result<()> {
     assert!(!packet.contains("(part 1 of 1)"), "{packet}");
     Ok(())
 }
+
+fn queued_in(folder: &str, count: usize) -> Vec<BatchItem> {
+    (0..count)
+        .map(|n| BatchItem {
+            note: format!("files/{folder}-{n}.rs.md"),
+            title: format!("{folder}-{n}.rs"),
+            kind: Kind::File,
+            source: Some(format!("{folder}/f{n}.rs")),
+            lines: 10,
+            outline: false,
+            priority: PRIORITY_STUB,
+            reason: Some("stale".into()),
+            refresh: true,
+        })
+        .collect()
+}
+
+fn folder_batch(folder: &str, count: usize) -> Batch {
+    Batch {
+        id: folder.into(),
+        group: folder.into(),
+        items: queued_in(folder, count),
+    }
+}
+
+#[test]
+fn seven_queued_notes_of_a_folder_start_no_batch() {
+    let batches = [folder_batch("src", AUTO_BATCH_NOTES - 1)];
+    assert!(auto_batches(&batches, 2, 4, DEFAULT_DAILY_TOKENS, &|_| 1).is_empty());
+}
+
+#[test]
+fn eight_queued_notes_of_a_folder_start_one_batch() {
+    let batches = [folder_batch("src", AUTO_BATCH_NOTES)];
+    let started = auto_batches(&batches, 2, 4, DEFAULT_DAILY_TOKENS, &|_| 1);
+    assert_eq!(started, batches);
+}
+
+#[test]
+fn queued_notes_in_different_folders_do_not_count_together() {
+    let batches = [folder_batch("src", 5), folder_batch("lib", 5)];
+    assert!(auto_batches(&batches, 2, 4, DEFAULT_DAILY_TOKENS, &|_| 1).is_empty());
+}
+
+#[test]
+fn auto_batches_respect_parallel_chairs_and_tokens() {
+    let batches = [
+        folder_batch("a", 8),
+        folder_batch("b", 8),
+        folder_batch("c", 8),
+    ];
+    let free =
+        |parallel, chairs, tokens| auto_batches(&batches, parallel, chairs, tokens, &|_| 100).len();
+    assert_eq!(free(2, 5, 1_000), 2);
+    assert_eq!(free(5, 1, 1_000), 1);
+    assert_eq!(free(5, 5, 250), 2);
+    assert_eq!(free(5, 0, 1_000), 0);
+}

@@ -642,7 +642,10 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   `Vault::garden_refresh`). The batches run side by side on `garden.max_parallel` workers
   (settings.json, default 2, 1-8), never more than the room's free chairs (`Jobs::free_chairs`,
   the `occupies_chair` count of `schedule_with`); a batch that fails does not stop the others.
-  Left open: nothing starts a batch by itself when 8 notes of one folder are queued.
+  Done: `garden::auto_batches` picks a batch by itself for each source folder with
+  `AUTO_BATCH_NOTES` (8) queued file or module notes, within `garden.max_parallel`, the free
+  chairs and the day's tokens; the constant is not a setting yet, and no scheduling pass calls
+  it yet.
   `--count N` keeps the first N notes in `garden::order_notes` order (`garden::take_notes`; each
   batch keeps its id, `Batch::only` when partly taken). The order, shared with reviews: group 1
   (anchored source committed after the note's last write or review, or under `[vault]
