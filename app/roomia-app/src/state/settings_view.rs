@@ -33,8 +33,9 @@ use roomia_core::{
         leader,
     },
     quota::{self, Budgets, BudgetsFile, Period},
+    roles,
     room::Room,
-    route,
+    route, sandbox_ack,
     settings::{
         self, APPEARANCE, Applies, BUDGET_FIELDS, CALL_DEFAULT_FIELDS, DEBUG_FIELDS, ICON_AGENTS,
         ICON_STYLES, ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row, RowKind, SaveError,
@@ -49,6 +50,7 @@ use super::{
     model_menu::{EffortMenu, EffortRow, selected_effort},
     model_rows::ModelRows,
     plan_label,
+    settings_roles::{Outcome, SeniorConfirmation},
 };
 use crate::{theme::Theme, watch::FileWatch};
 
@@ -496,6 +498,11 @@ pub struct SettingsView {
     /// The profile picked in the Room page's dropdown, while the dialog asks whether to keep the
     /// room's values or apply the profile.
     pub switch_to: Option<String>,
+    /// The senior-without-sandbox confirmation that holds an edit, while it asks.
+    pub senior: Option<SeniorPrompt>,
+    /// The files the confirmation was last asked about (room.toml and routing.toml, hashed), so a
+    /// file edit asks once, not on every reload.
+    pub senior_asked: Option<String>,
 }
 
 impl SettingsView {
@@ -506,6 +513,8 @@ impl SettingsView {
             status: None,
             busy: false,
             switch_to: None,
+            senior: None,
+            senior_asked: None,
         }
     }
 
@@ -764,6 +773,228 @@ impl RoomAction {
         }
         Ok(())
     }
+}
+
+/// An edit held back until the user answers the senior-without-sandbox question.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingEdit {
+    Routing(MiscAction),
+    Room(RoomAction),
+    /// routing.toml or room.toml changed outside the app: nothing of the user's to save.
+    Disk,
+}
+
+/// Whose sandbox the edit puts in question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeniorScope {
+    Agent(String),
+    AllAgents,
+}
+
+const ROLE_KEYS: [&str; 4] = ["role", "default_role", "max_role", "roles"];
+
+/// `(agent, key)` of a routing role row (`routing.AGENT.role` and its siblings).
+fn role_row(key: &str) -> Option<(&str, &str)> {
+    let (agent, field) = key.strip_prefix("routing.")?.split_once('.')?;
+    ROLE_KEYS.contains(&field).then_some((agent, field))
+}
+
+impl PendingEdit {
+    /// Which edits can give an agent a senior ceiling: a role row of one agent, the room's
+    /// `[roles] senior` switch turned on, or a change already on disk.
+    pub fn senior_scope(&self) -> Option<SeniorScope> {
+        match self {
+            PendingEdit::Routing(action) => {
+                role_row(&action.key).map(|(agent, _)| SeniorScope::Agent(agent.to_owned()))
+            }
+            PendingEdit::Room(RoomAction::Set(key, toml::Value::Boolean(true)))
+                if *key == roles::SENIOR_SWITCH =>
+            {
+                Some(SeniorScope::AllAgents)
+            }
+            PendingEdit::Disk => Some(SeniorScope::AllAgents),
+            _ => None,
+        }
+    }
+}
+
+/// The question on screen: which agents, where the edit is in the dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeniorPrompt {
+    pub edit: PendingEdit,
+    pub agents: Vec<String>,
+    pub dialog: SeniorConfirmation,
+    /// The room files the edit was made on; the save refuses when they changed since.
+    pub seen: Option<Seen>,
+}
+
+impl SeniorPrompt {
+    pub fn new(edit: PendingEdit, agents: Vec<String>, seen: Option<Seen>) -> Self {
+        Self {
+            edit,
+            agents,
+            dialog: SeniorConfirmation::new(),
+            seen,
+        }
+    }
+}
+
+/// `text` with one routing key set (or removed), read the way the room reads routing.toml.
+fn routing_with(
+    text: &str,
+    agent: &str,
+    field: &str,
+    value: Option<&toml::Value>,
+) -> anyhow::Result<String> {
+    let mut document: toml_edit::DocumentMut = text.parse().context("reading routing.toml")?;
+    roles::canonicalize_routing(document.as_table_mut());
+    let table = document
+        .as_table_mut()
+        .entry(agent)
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .with_context(|| format!("routing.toml: {agent} is not a table"))?;
+    match value {
+        Some(value) => {
+            let value: toml_edit::Value = value.to_string().parse()?;
+            table.insert(field, toml_edit::Item::Value(value));
+        }
+        None => {
+            table.remove(field);
+        }
+    }
+    Ok(document.to_string())
+}
+
+/// The routing and role policy the room would have once `edit` is saved, with the sandbox of
+/// `sandbox_on` agents required.
+fn proposed_state(
+    room: &Path,
+    seen: &Seen,
+    edit: &PendingEdit,
+    sandbox_on: &[String],
+) -> anyhow::Result<(route::Settings, roles::Policy)> {
+    let mut text = seen.routing_text().to_owned();
+    if let PendingEdit::Routing(action) = edit
+        && let Some((agent, field)) = role_row(&action.key)
+    {
+        text = routing_with(&text, agent, field, action.value.as_ref())?;
+    }
+    let required = toml::Value::String("required".into());
+    for agent in sandbox_on {
+        text = routing_with(&text, agent, "sandbox", Some(&required))?;
+    }
+    let routing = route::Settings::parse_at(&text, room)?;
+    let mut policy = roles::Policy::load(&Room::open(room)?)?;
+    if let PendingEdit::Room(RoomAction::Set(_, toml::Value::Boolean(on))) = edit {
+        policy.senior = *on;
+    }
+    Ok((routing, policy))
+}
+
+/// The agents the edit would leave senior without a sandbox and without a recorded
+/// confirmation. Empty: save as usual.
+pub fn senior_gate(room: &Path, seen: &Seen, edit: &PendingEdit) -> anyhow::Result<Vec<String>> {
+    let Some(scope) = edit.senior_scope() else {
+        return Ok(Vec::new());
+    };
+    let (routing, policy) = proposed_state(room, seen, edit, &[])?;
+    let candidates = match scope {
+        SeniorScope::Agent(agent) => vec![agent],
+        SeniorScope::AllAgents => {
+            sandbox_ack::senior_without_sandbox(&routing, &policy, policy.trusted)
+        }
+    };
+    let room = Room::open(room)?;
+    let mut agents = Vec::new();
+    for agent in candidates {
+        if sandbox_ack::needs_confirmation(&agent, &room, &routing, &policy)? {
+            agents.push(agent);
+        }
+    }
+    Ok(agents)
+}
+
+/// A fingerprint of the two room files, to ask about one change once.
+pub fn senior_stamp(room: &Path) -> anyhow::Result<String> {
+    use std::hash::{Hash, Hasher};
+    let seen = Seen::read(room)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (room, seen.room_text(), seen.routing_text()).hash(&mut hasher);
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+fn record_difference(room: &Path) -> anyhow::Result<()> {
+    if let Some(profile) = leader::room_profile_of(room)? {
+        let difference = custom::compare(room, &profile, account_dir)?;
+        custom::record(room, &difference)?;
+    }
+    Ok(())
+}
+
+fn save_pending(room: &Path, seen: &Seen, edit: &PendingEdit) -> anyhow::Result<()> {
+    match edit {
+        PendingEdit::Disk => Ok(()),
+        PendingEdit::Routing(action) => {
+            match &action.value {
+                Some(value) => {
+                    custom::set_one(room, &action.key, value.clone(), seen, custom::BY_APP)?;
+                }
+                None => {
+                    custom::unset_routing(room, &action.key, seen, custom::BY_APP)?;
+                }
+            }
+            Ok(())
+        }
+        PendingEdit::Room(RoomAction::Set(key, value)) => {
+            custom::set_one(room, key, value.clone(), seen, custom::BY_APP)?;
+            Ok(())
+        }
+        PendingEdit::Room(other) => Err(anyhow!("{} waits for no confirmation", other.label())),
+    }
+}
+
+/// Carries out what the dialog decided. `seen` is the room as the edit was made on (`None`: read
+/// it now). Cancelled touches nothing. Turning the sandbox on writes each agent's `sandbox` row
+/// as required, then the held edit, each against files read just before. Continuing without it
+/// records the user's confirmation with core, then saves the held edit.
+pub fn run_senior(
+    room: &Path,
+    seen: Option<Seen>,
+    prompt: &SeniorPrompt,
+    outcome: Outcome,
+) -> anyhow::Result<()> {
+    if outcome == Outcome::Cancelled {
+        return Ok(());
+    }
+    let mut first = seen;
+    let mut next = || -> anyhow::Result<Seen> {
+        match first.take() {
+            Some(seen) => Ok(seen),
+            None => Seen::read(room),
+        }
+    };
+    match outcome {
+        Outcome::Cancelled => {}
+        Outcome::SeniorWithSandbox => {
+            let required = toml::Value::String("required".into());
+            for agent in &prompt.agents {
+                let key = format!("routing.{agent}.sandbox");
+                custom::set_one(room, &key, required.clone(), &next()?, custom::BY_APP)?;
+            }
+            save_pending(room, &next()?, &prompt.edit)?;
+        }
+        Outcome::SeniorWithoutSandbox => {
+            let seen = next()?;
+            let (routing, policy) = proposed_state(room, &seen, &prompt.edit, &[])?;
+            let opened = Room::open(room)?;
+            for agent in &prompt.agents {
+                sandbox_ack::confirm(agent, &opened, &routing, &policy)?;
+            }
+            save_pending(room, &seen, &prompt.edit)?;
+        }
+    }
+    record_difference(room)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1696,6 +1927,34 @@ impl MiscAction {
         Ok(())
     }
 
+    /// The agents this edit would leave senior without a sandbox and without a recorded
+    /// confirmation, with the room files the edit was made on (`None`: read them at the save).
+    /// `None` when the edit is no role edit or nothing needs asking.
+    pub fn senior_gate(
+        &self,
+        page: &MiscEditable,
+        keep_mine: bool,
+    ) -> anyhow::Result<Option<(Vec<String>, Option<Seen>)>> {
+        let edit = PendingEdit::Routing(self.clone());
+        let MiscFile::Routing {
+            room: Some((room, seen)),
+            ..
+        } = &page.file
+        else {
+            return Ok(None);
+        };
+        if edit.senior_scope().is_none() {
+            return Ok(None);
+        }
+        let seen = if keep_mine { None } else { Some(seen.clone()) };
+        let read = match &seen {
+            Some(seen) => seen.clone(),
+            None => Seen::read(room)?,
+        };
+        let agents = senior_gate(room, &read, &edit)?;
+        Ok((!agents.is_empty()).then_some((agents, seen)))
+    }
+
     /// Saves the edit. Clearing an advanced row writes its default and keeps the key, so the row
     /// does not disappear; where there is no default to write, clearing is refused.
     pub fn run(&self, page: &MiscEditable, keep_mine: bool) -> anyhow::Result<()> {
@@ -1869,6 +2128,7 @@ fn budget_percent(key: &str, value: Option<i64>) -> anyhow::Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::settings_roles::{SeniorWithoutSandbox, Step};
     use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
 
     use super::*;
@@ -3390,5 +3650,113 @@ mod tests {
             performance_value(&config, "custom.graph.label_limit"),
             "300"
         );
+    }
+
+    fn role_edit(key: &str, value: &str) -> PendingEdit {
+        PendingEdit::Routing(MiscAction {
+            key: key.into(),
+            value: Some(value.into()),
+        })
+    }
+
+    #[test]
+    fn only_role_rows_and_the_senior_switch_ask() {
+        for field in ["role", "default_role", "max_role", "roles"] {
+            let edit = role_edit(&format!("routing.codex.{field}"), "senior");
+            assert_eq!(
+                edit.senior_scope(),
+                Some(SeniorScope::Agent("codex".into()))
+            );
+        }
+        assert_eq!(role_edit("routing.codex.weight", "3").senior_scope(), None);
+        assert_eq!(
+            role_edit("routing.codex.sandbox", "off").senior_scope(),
+            None
+        );
+        let switch = |on: bool| PendingEdit::Room(RoomAction::Set(roles::SENIOR_SWITCH, on.into()));
+        assert_eq!(switch(true).senior_scope(), Some(SeniorScope::AllAgents));
+        assert_eq!(switch(false).senior_scope(), None);
+        let chairs = PendingEdit::Room(RoomAction::Set("room.chairs", 7.into()));
+        assert_eq!(chairs.senior_scope(), None);
+        assert_eq!(PendingEdit::Room(RoomAction::ResetAll).senior_scope(), None);
+    }
+
+    #[test]
+    fn the_proposed_routing_has_the_edit_and_leaves_the_file_alone() -> anyhow::Result<()> {
+        let text = "[codex]\nweight = 2\n";
+        let with = routing_with(text, "codex", "role", Some(&"senior".into()))?;
+        let table: toml::Table = toml::from_str(&with)?;
+        assert_eq!(table["codex"]["role"].as_str(), Some("senior"));
+        assert_eq!(table["codex"]["weight"].as_integer(), Some(2));
+        let without = routing_with(&with, "codex", "role", None)?;
+        assert!(!without.contains("role"));
+        Ok(())
+    }
+
+    fn senior_room() -> anyhow::Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        let profile = Profile::load(profile::STANDARD)?;
+        let rendered = profile.render(dir.path(), |_| Ok(None))?;
+        fs::write(dir.path().join("room.toml"), rendered.room)?;
+        fs::write(dir.path().join("routing.toml"), rendered.routing)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn cancel_saves_nothing() -> anyhow::Result<()> {
+        let dir = senior_room()?;
+        let before = Seen::read(dir.path())?;
+        let mut prompt = SeniorPrompt::new(
+            role_edit("routing.codex.role", "senior"),
+            vec!["codex".into()],
+            Some(before.clone()),
+        );
+        prompt
+            .dialog
+            .choose(SeniorWithoutSandbox::ContinueWithoutSandbox);
+        assert!(prompt.dialog.needs_second_confirmation());
+        prompt.dialog.confirm_second(false);
+        let Step::Done(outcome) = prompt.dialog.step else {
+            panic!("the dialog decided");
+        };
+        assert_eq!(outcome, Outcome::Cancelled);
+        run_senior(dir.path(), Some(before.clone()), &prompt, outcome)?;
+        assert_eq!(Seen::read(dir.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn turning_the_sandbox_on_saves_it_with_the_role() -> anyhow::Result<()> {
+        let dir = senior_room()?;
+        let seen = Seen::read(dir.path())?;
+        let prompt = SeniorPrompt::new(
+            role_edit("routing.codex.role", "senior"),
+            vec!["codex".into()],
+            Some(seen.clone()),
+        );
+        run_senior(dir.path(), Some(seen), &prompt, Outcome::SeniorWithSandbox)?;
+        let saved: toml::Table = toml::from_str(Seen::read(dir.path())?.routing_text())?;
+        assert_eq!(saved["codex"]["sandbox"].as_str(), Some("required"));
+        assert_eq!(saved["codex"]["role"].as_str(), Some("senior"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_edit_is_refused_before_anything_is_written() -> anyhow::Result<()> {
+        let dir = senior_room()?;
+        let seen = Seen::read(dir.path())?;
+        let mut text = fs::read_to_string(dir.path().join("routing.toml"))?;
+        text.push_str("\n# edited outside\n");
+        fs::write(dir.path().join("routing.toml"), &text)?;
+        let prompt = SeniorPrompt::new(
+            role_edit("routing.codex.role", "senior"),
+            vec!["codex".into()],
+            Some(seen.clone()),
+        );
+        let error =
+            run_senior(dir.path(), Some(seen), &prompt, Outcome::SeniorWithSandbox).unwrap_err();
+        assert!(custom::changed_on_disk(&error), "{error:#}");
+        assert_eq!(fs::read_to_string(dir.path().join("routing.toml"))?, text);
+        Ok(())
     }
 }
