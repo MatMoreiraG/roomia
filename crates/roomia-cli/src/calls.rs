@@ -1609,6 +1609,11 @@ fn collect_notices(
         .any(|attempt| uses_worktree(roles, policy, &attempt.config))
         .then(|| workspace::first_checkout_notice(room).ok().flatten())
         .flatten();
+    let disk_warning = attempts
+        .iter()
+        .any(|attempt| uses_worktree(roles, policy, &attempt.config))
+        .then(workspace::disk_warning)
+        .flatten();
     let mut displayed_warnings = Vec::new();
     if options.mcp {
         background |= policy.max_block.is_some_and(|limit| total > limit);
@@ -1662,6 +1667,7 @@ fn collect_notices(
         )
         .chain(quota_warnings)
         .chain(checkout_notice)
+        .chain(disk_warning)
         .chain(
             attempts
                 .first()

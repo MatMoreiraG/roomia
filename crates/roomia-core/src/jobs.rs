@@ -711,6 +711,16 @@ impl Job {
             || (self.dismissed.is_some() && !self.status.pending())
     }
 
+    /// Whether the record ended (not queued, running, in the gate) more than `days` days before
+    /// `now`. Always false for `days == 0`.
+    fn ended_before_retention(&self, days: u32, now: DateTime<Utc>) -> bool {
+        days > 0
+            && !self.status.pending()
+            && self
+                .finished
+                .is_some_and(|finished| now - finished > chrono::Duration::days(days.into()))
+    }
+
     fn running(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
         Self {
             id,
@@ -4426,15 +4436,19 @@ impl Jobs {
     }
 
     /// Runs `act` under the jobs lock when job `id` can no longer return to its session
-    /// ([`Job::session_ended`]; a job with no record has none). Otherwise returns why not.
-    pub(crate) fn when_session_ended<T>(
+    /// ([`Job::session_ended`]; a job with no record has none), or ended more than
+    /// `retention_days` days before `now` without being queued or running (0: never). Otherwise
+    /// returns why not.
+    pub(crate) fn when_session_ended_or_old<T>(
         &self,
         id: &str,
+        retention_days: u32,
+        now: DateTime<Utc>,
         act: impl FnOnce() -> Result<T>,
     ) -> Result<Result<T, String>> {
         let _lock = self.lock()?;
         match self.read(id) {
-            Ok(job) if !job.session_ended() => {
+            Ok(job) if !job.session_ended() && !job.ended_before_retention(retention_days, now) => {
                 return Ok(Err(format!(
                     "job {id} is {} and may still return to its checkout",
                     format!("{:?}", job.status).to_lowercase()
