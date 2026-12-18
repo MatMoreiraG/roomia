@@ -2072,18 +2072,20 @@ fn check_gate(
                 Ok(changed) => changed,
                 Err(error) => return crate::check::CheckRun::Skipped(format!("{error:#}")),
             };
-            let run = crate::check::run_outcome_with_progress(
-                call.room,
-                call.policy,
-                &call.worktree.path,
-                &changed,
-                cancelled,
-                |cmd| {
-                    let _ = call
-                        .jobs
-                        .set_phase(call.job, &merge_queue::testing_phase(cmd));
-                },
-            );
+            let run = crate::check::nothing_changed(&changed).unwrap_or_else(|| {
+                crate::check::run_outcome_with_progress(
+                    call.room,
+                    call.policy,
+                    &call.worktree.path,
+                    &changed,
+                    cancelled,
+                    |cmd| {
+                        let _ = call
+                            .jobs
+                            .set_phase(call.job, &merge_queue::testing_phase(cmd));
+                    },
+                )
+            });
             // The checkout was sealed before the check, so whatever is dirty now is the
             // check's own output; it must not be committed with the job.
             match call.worktree.discard_check_leftovers() {
