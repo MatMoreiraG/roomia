@@ -25,6 +25,7 @@ mod project_preview;
 mod quota;
 mod room_menu;
 mod settings;
+pub mod settings_controls;
 mod sidebar;
 mod terminal;
 mod widgets;
