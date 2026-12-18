@@ -1098,6 +1098,49 @@ pub mod programs {
         None
     }
 
+    /// Where every link met on the way to `path` sits, by its folder's real path and its own
+    /// name, following each link and the links in its target (at most 40 hops). Whoever can
+    /// write the folder of one can repoint it.
+    pub fn links_on_the_way(path: &Path) -> Vec<PathBuf> {
+        let mut links = Vec::new();
+        links_within(path, 0, &mut links);
+        links
+    }
+
+    fn links_within(path: &Path, hops: u32, links: &mut Vec<PathBuf>) {
+        if hops > 40 {
+            return;
+        }
+        let parts: Vec<_> = path.components().collect();
+        let mut prefix = PathBuf::new();
+        for (index, part) in parts.iter().enumerate() {
+            prefix.push(part);
+            if !std::fs::symlink_metadata(&prefix).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                continue;
+            }
+            let (Some(parent), Some(name)) = (prefix.parent(), prefix.file_name()) else {
+                return;
+            };
+            let parent = real_path(parent).unwrap_or_else(|| parent.to_owned());
+            links.push(parent.join(name));
+            let Ok(target) = std::fs::read_link(&prefix) else {
+                return;
+            };
+            let mut next = if target.is_absolute() {
+                target
+            } else {
+                prefix
+                    .parent()
+                    .map_or(target.clone(), |dir| dir.join(&target))
+            };
+            for rest in &parts[index + 1..] {
+                next.push(rest);
+            }
+            links_within(&next, hops + 1, links);
+            return;
+        }
+    }
+
     /// Every absolute folder on `path`, as [`real_path`] resolves it, in order.
     pub fn path_dirs(path: &OsStr) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
@@ -1335,6 +1378,15 @@ mod tests {
             programs::real_path(&root.join("work/missing/../x")),
             Some(root.join("work"))
         );
+        // Every link on the way is reported where it sits.
+        std::fs::create_dir_all(root.join("work/deep/real/bin")).unwrap();
+        std::os::unix::fs::symlink(root.join("work/deep/real"), root.join("work/nm")).unwrap();
+        std::os::unix::fs::symlink(root.join("work/nm"), root.join("opt/tools/two")).unwrap();
+        assert_eq!(
+            programs::links_on_the_way(&root.join("opt/tools/two/bin")),
+            [root.join("opt/tools/two"), root.join("work/nm")]
+        );
+        assert!(programs::links_on_the_way(&root.join("work/deep/real/bin")).is_empty());
         // Links that loop resolve to nothing.
         std::os::unix::fs::symlink(root.join("loop-b"), root.join("loop-a")).unwrap();
         std::os::unix::fs::symlink(root.join("loop-a"), root.join("loop-b")).unwrap();
