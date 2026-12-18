@@ -117,6 +117,8 @@ pub fn model_is_free(agent: &str, model: &str) -> Option<bool> {
             }
         }
         "opencode" => {
+            // The provider charges for the base model. Keep the variant on the actual call.
+            let model = model.split_once('#').map_or(model, |(base, _)| base);
             let name = model.strip_prefix("opencode/").unwrap_or(model);
             // A provider-prefixed model runs on the user's own key, so the free list does not
             // apply to it.
@@ -160,6 +162,17 @@ pub fn refused_on_plan(plan: &str, agent: &str, model: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_variants_keep_the_base_models_plan_check() {
+        for (model, free) in [
+            ("opencode/deepseek-v4.1-flash-free#low", Some(true)),
+            ("opencode/kimi-k3.1-pro#low", Some(false)),
+            ("groq/openai/gpt-oss-120b#high", None),
+        ] {
+            assert_eq!(model_is_free("opencode", model), free);
+        }
+    }
 
     #[test]
     fn labels_follow_the_research_table() {

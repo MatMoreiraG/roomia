@@ -34,6 +34,11 @@ pub struct TestCmd {
 /// that were filling the memory can finish.
 pub const KILL_PAUSE: Duration = Duration::from_secs(5);
 
+/// Free memory (`MemAvailable`, bytes) under which a gate does not start beside another gate, and
+/// under which a gate command killed by SIGKILL or timed out is reported as out of memory
+/// (issue 245).
+pub const GATE_MEM_FLOOR: u64 = 2 << 30;
+
 /// Per-command execution settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunOpts {
@@ -103,6 +108,9 @@ pub struct TestCommandOutcome {
     /// The command was killed by SIGKILL (comms C12): on a busy machine that is almost always
     /// the kernel's out-of-memory killer, not a failing test.
     pub killed: bool,
+    /// `MemAvailable` was under [`GATE_MEM_FLOOR`] when the command ended (issue 245); read
+    /// only for a command that was killed or timed out.
+    pub low_memory: bool,
     pub retried: bool,
     pub excerpt: String,
     pub counts: Option<TestCounts>,
@@ -146,6 +154,13 @@ impl TestOutcome {
         self.state == TestState::Failed
             && !failed.is_empty()
             && failed.iter().all(|command| command.killed)
+    }
+
+    /// A command was killed by SIGKILL or timed out while memory was under [`GATE_MEM_FLOOR`].
+    pub fn out_of_memory(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|command| (command.killed || command.timed_out) && command.low_memory)
     }
 }
 
@@ -1095,17 +1110,30 @@ fn run_one(
         status: execution.status,
         timed_out: execution.timed_out,
         killed: execution.killed,
+        low_memory: execution.low_memory,
         retried,
         excerpt,
         counts,
     }
 }
 
+/// The first line of every check command's shell (issue 245): on Linux it raises the shell's
+/// `oom_score_adj` to 500, never lowering it, so cargo, rustc and the tests it starts inherit it and
+/// the kernel's OOM killer takes them before the leader's session, its MCP server or the app.
+/// Raising needs no privilege; the shell's own builtin writes it, inside a sandbox too. On other
+/// Unix systems the file is missing and the line does nothing; Windows gets no line.
+#[cfg(unix)]
+const OOM_FIRST: &str = "{ read roomia_oom < /proc/self/oom_score_adj && [ \"$roomia_oom\" -lt 500 ] \
+     && echo 500 > /proc/self/oom_score_adj; } 2>/dev/null; unset roomia_oom\n";
+#[cfg(not(unix))]
+const OOM_FIRST: &str = "";
+
 struct Execution {
     success: bool,
     status: Option<i32>,
     timed_out: bool,
     killed: bool,
+    low_memory: bool,
     tail: String,
     failures: Option<String>,
 }
@@ -1122,9 +1150,17 @@ fn execute(
     // Merge streams before executing so the output tail keeps its original order.
     command
         .arg("-c")
-        .arg(format!("exec 2>&1\n{script}"))
-        .current_dir(dir)
-        .envs(&opts.env);
+        .arg(format!("{OOM_FIRST}exec 2>&1\n{script}"))
+        .current_dir(dir);
+    // Merge tests must not see the caller's credentials: base allow list, the toolchain
+    // variables a build needs, then the room's explicit `opts.env`.
+    crate::adapter::restrict_env(&mut command, &["ROOMIA_".to_owned(), "RUSTUP_".to_owned()]);
+    for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command.envs(&opts.env);
     if let Some(sandbox) = sandbox {
         command = sandbox(command);
     }
@@ -1210,6 +1246,9 @@ fn execute(
     {
         killed = true;
     }
+    // Read as the command ends, before the kill pause lets other gates finish.
+    let low_memory = (killed || timed_out)
+        && roomia_platform::memory::available().is_some_and(|free| free < GATE_MEM_FLOOR);
     if timed_out && tail.trim().is_empty() {
         tail = format!("timed out after {:.3} s\n", opts.timeout.as_secs_f64());
     }
@@ -1237,6 +1276,7 @@ fn execute(
         status,
         timed_out,
         killed,
+        low_memory,
         tail,
         failures,
     }
@@ -1917,6 +1957,31 @@ mod tests {
             &opts(Duration::from_secs(5), false, 40),
         );
         assert!(!failed.commands[0].killed && !failed.killed());
+        Ok(())
+    }
+
+    /// Issue 245: what a gate command starts is the OOM killer's first choice, never lowered.
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "oom_score_adj is Linux only")]
+    fn gate_commands_raise_their_oom_score_adj() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd(
+                "",
+                "cat /proc/self/oom_score_adj; echo \"left:${roomia_oom-unset}\"",
+            )],
+            &opts(Duration::from_secs(5), false, 40),
+        );
+        assert_eq!(outcome.state, TestState::Passed, "{}", outcome.excerpt);
+        let excerpt = &outcome.commands[0].excerpt;
+        let adj: i32 = excerpt.lines().next().unwrap_or("").trim().parse().unwrap();
+        let before: i32 = std::fs::read_to_string("/proc/self/oom_score_adj")?
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(adj, before.max(500), "{excerpt}");
+        assert!(excerpt.contains("left:unset"), "{excerpt}");
         Ok(())
     }
 

@@ -55,7 +55,7 @@ impl Agy {
         }
         cmd.args(&self.0.args);
         self.0.model_arg(&mut cmd, "--model");
-        if !model_names_effort(self.0.model.as_deref()) {
+        if Config::takes_effort("agy", self.0.model.as_deref()) {
             self.0.effort_arg(&mut cmd);
         }
         if let Some(role) = role {
@@ -75,7 +75,7 @@ impl Agy {
                 cmd.args(["--settings", &settings]);
             }
         }
-        cmd.args(["--output-format", "json", "-p", prompt]);
+        cmd.args(["--output-format", "stream-json", "-p", prompt]);
         cmd
     }
 }
@@ -99,7 +99,7 @@ fn check_args(args: &[String]) -> Result<()> {
 /// A role above intern runs agy with `--dangerously-skip-permissions`, which makes its deny
 /// rules unreliable. So it only runs inside the sandbox, and never as junior (no shell is
 /// promised there, and only the deny list would enforce it).
-fn check_tool_role(
+pub(crate) fn check_tool_role(
     role: crate::roles::Role,
     sandbox: SandboxMode,
     home: SandboxHome,
@@ -115,7 +115,7 @@ fn check_tool_role(
             || (sandbox == SandboxMode::Required
                 && matches!(home, SandboxHome::HideSecrets | SandboxHome::Private)),
         "agy as {} skips its permission prompts, so it needs the sandbox on and the sandbox home \
-         set to hide-secrets or private; this call is refused",
+         set to hide-secrets or private. For text only, use role: intern and put the input in the prompt",
         role.name()
     );
     Ok(())
@@ -135,13 +135,6 @@ impl Adapter for Agy {
             &self.0,
             prompt,
             |room, config, role, session, prompt| {
-                let settings = crate::route::Settings::load(room.path())?;
-                let sandbox = settings.sandbox_mode(config.agent(self.name()), role.trusted);
-                let (mut home, _) = crate::call_policy::sandbox_home(room.path())?;
-                if !role.trusted {
-                    home = SandboxHome::HideSecrets;
-                }
-                check_tool_role(role.role, sandbox, home)?;
                 check_args(&config.args)?;
                 let cmd = Self(config.clone()).headless_cmd(
                     room,
@@ -154,22 +147,38 @@ impl Adapter for Agy {
                 })?;
                 let output = spawn(cmd, config.process_limits().for_cli(), |line| {
                     if let Ok(event) = serde_json::from_slice(line) {
-                        session.observe(&event, "conversation_id");
+                        observe(session, &event);
                     }
                     Ok(())
                 });
-                usage = crate::jobs::cli_progress().spawned.then(Usage::default);
+                usage = session
+                    .measured
+                    .map(|sample| sample.usage)
+                    .or_else(|| crate::jobs::cli_progress().spawned.then(Usage::default));
                 let output = output?;
                 let now = Utc::now();
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 // A successful reply can quote an error as ordinary conversation text.
-                let parsed = output.status.success().then(|| parse(&output.stdout));
+                let parsed = output
+                    .status
+                    .success()
+                    .then(|| parse(&output.stdout, role.role));
                 if let Some(Ok(turn)) = parsed {
                     usage = Some(turn.usage);
                     return Ok(turn);
                 }
-                let message = format!("{stderr}\n{stdout}");
+                // A tool's output may itself quote a 429. Only inspect diagnostics and the final envelope.
+                let diagnostics = stdout
+                    .lines()
+                    .filter(|line| {
+                        serde_json::from_str::<Value>(line)
+                            .ok()
+                            .is_none_or(|event| event["event"] != "step_update")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let message = format!("{stderr}\n{diagnostics}");
                 if is_429(&message) {
                     let reset = quota_reset(&message, now);
                     refused = Some(reset);
@@ -222,39 +231,82 @@ impl std::fmt::Display for QuotaRefused {
 
 impl std::error::Error for QuotaRefused {}
 
-pub(crate) fn event_text(event: &Value) -> Option<&str> {
-    (event["conversation_id"].is_string()
-        && event["status"]
-            .as_str()
-            .is_none_or(|status| status.eq_ignore_ascii_case("SUCCESS")))
-    .then(|| event["response"].as_str())
-    .flatten()
+// Streaming reports the conversation at init and nests the final JSON envelope
+// under result. Keep accepting the single envelope from older recordings.
+fn envelope(event: &Value) -> &Value {
+    if event["event"] == "result" {
+        &event["result"]
+    } else {
+        event
+    }
 }
 
-fn parse(bytes: &[u8]) -> Result<Turn> {
-    let response = serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .or_else(|| {
-            json_lines(bytes)
-                .filter(|event| event["conversation_id"].is_string())
-                .last()
-        })
-        .ok_or_else(|| anyhow::anyhow!("agy did not return a JSON reply"))?;
-    ensure!(
-        response["status"]
+fn counts(usage: &Value) -> Usage {
+    Usage {
+        input_tokens: tokens(usage, "input_tokens"),
+        cached_tokens: tokens(usage, "cache_read_tokens"),
+        output_tokens: tokens(usage, "output_tokens"),
+    }
+}
+
+fn observe(session: &mut adapter::SessionRun, event: &Value) {
+    let response = envelope(event);
+    session.observe(response, "conversation_id");
+    if response["usage"].is_object() {
+        session.measured = Some(adapter::MeasuredUsage {
+            usage: counts(&response["usage"]),
+            metrics: Default::default(),
+            totals: None,
+        });
+    }
+}
+
+fn success(response: &Value) -> bool {
+    (response["error"].is_null() || response["error"] == "")
+        && response["status"]
             .as_str()
-            .is_none_or(|status| status.eq_ignore_ascii_case("SUCCESS")),
-        "agy reported a failed turn"
+            .is_none_or(|status| status.eq_ignore_ascii_case("SUCCESS"))
+}
+
+pub(crate) fn event_text(event: &Value) -> Option<&str> {
+    let response = envelope(event);
+    ((event["event"] == "result" || response["conversation_id"].is_string()) && success(response))
+        .then(|| response["response"].as_str())
+        .flatten()
+}
+
+fn parse(bytes: &[u8], role: crate::roles::Role) -> Result<Turn> {
+    let mut initial_id = None;
+    let event = json_lines(bytes)
+        .inspect(|event| {
+            if event["event"] == "init" {
+                initial_id = event["conversation_id"].as_str().map(str::to_owned);
+            }
+        })
+        .filter(|event| {
+            event["event"] == "result"
+                || (event["event"].is_null() && event["conversation_id"].is_string())
+        })
+        .last()
+        .or_else(|| {
+            serde_json::from_slice::<Value>(bytes)
+                .ok()
+                .filter(|event| event["event"].is_null())
+        })
+        .ok_or_else(|| anyhow::anyhow!("agy did not return a final JSON reply"))?;
+    let response = envelope(&event);
+    ensure!(success(response), "agy reported a failed turn");
+    let text = event_text(&event);
+    ensure!(
+        role != crate::roles::Role::Viewer || text.is_some_and(|value| !value.trim().is_empty()),
+        "agy returned an empty reply. Intern cannot use tools. Retry with role: intern and put the input in the prompt."
     );
-    let usage = &response["usage"];
     turn(
-        response["conversation_id"].as_str(),
-        event_text(&response),
-        Usage {
-            input_tokens: tokens(usage, "input_tokens"),
-            cached_tokens: tokens(usage, "cache_read_tokens"),
-            output_tokens: tokens(usage, "output_tokens"),
-        },
+        response["conversation_id"]
+            .as_str()
+            .or(initial_id.as_deref()),
+        text,
+        counts(&response["usage"]),
     )
 }
 
@@ -265,7 +317,10 @@ fn is_429(message: &str) -> bool {
             .any(|key| event[*key].as_u64() == Some(429) || event[*key].as_str() == Some("429"))
     }
     if json_lines(message.as_bytes()).any(|event| {
-        status_429(&event) || status_429(&event["error"]) || status_429(&event["error"]["data"])
+        let response = envelope(&event);
+        status_429(response)
+            || status_429(&response["error"])
+            || status_429(&response["error"]["data"])
     }) {
         return true;
     }
@@ -379,7 +434,7 @@ mod tests {
             "--effort",
             "xhigh",
             "--output-format",
-            "json",
+            "stream-json",
             "-p",
             "prompt",
         ];
@@ -393,6 +448,7 @@ mod tests {
             name: role.name().into(),
             role,
             trusted: true,
+            senior_enabled: true,
             protection: crate::roles::Protection::new(room, &[], &capabilities)?,
             capabilities,
         })
@@ -485,11 +541,55 @@ mod tests {
     }
 
     #[test]
+    fn stream_result_can_use_the_init_id_but_cannot_hide_an_error() -> Result<()> {
+        use crate::roles::Role;
+        let bytes = br#"{"event":"init","conversation_id":"a"}
+{"event":"result","result":{"response":"ok"}}"#;
+        assert_eq!(parse(bytes, Role::Viewer)?.session_id, "a");
+        let error = br#"{"event":"result","result":{"conversation_id":"a","response":"partial","error":{"code":429}}}"#;
+        assert!(parse(error, Role::Operator).is_err());
+        assert!(event_text(&serde_json::from_slice(error)?).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stream_saves_the_id_early_but_only_a_final_answer_can_succeed() -> Result<()> {
+        use crate::roles::Role;
+        let bytes = br#"{"event":"init","conversation_id":"a"}
+{"event":"step_update","step_update":{"text_delta":"partial"}}
+{"event":"result","result":{"conversation_id":"a","response":"answer","status":"SUCCESS","usage":{"input_tokens":9}}}"#;
+        let mut session = adapter::SessionRun::default();
+        let mut events = json_lines(bytes);
+        observe(&mut session, &events.next().unwrap());
+        assert_eq!(session.observed.as_deref(), Some("a"));
+        for event in events {
+            observe(&mut session, &event);
+        }
+        assert_eq!(session.measured.unwrap().usage.input_tokens, 9);
+        assert_eq!(parse(bytes, Role::Viewer)?.text, "answer");
+        assert!(parse(br#"{"event":"init","conversation_id":"a"}"#, Role::Viewer).is_err());
+        let empty = br#"{"event":"result","result":{"conversation_id":"a","response":" "}}"#;
+        assert!(
+            parse(empty, Role::Viewer)
+                .unwrap_err()
+                .to_string()
+                .contains("put the input in the prompt")
+        );
+        assert!(parse(empty, Role::Operator).is_err());
+        assert!(is_429(
+            r#"{"event":"result","result":{"error":{"code":429}}}"#
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn parses_reply_and_quota_error() -> Result<()> {
-        let reply = parse(br#"{"conversation_id":"chat-1","status":"SUCCESS","response":"Done","num_turns":2,"usage":{"input_tokens":14,"cache_read_tokens":3,"output_tokens":8}}"#)?;
+        let reply = parse(br#"{"conversation_id":"chat-1","status":"SUCCESS","response":"Done","num_turns":2,"usage":{"input_tokens":14,"cache_read_tokens":3,"output_tokens":8}}"#, crate::roles::Role::Viewer)?;
         assert_eq!(reply.session_id, "chat-1");
         assert_eq!(reply.text, "Done");
         assert_eq!(reply.metrics, Default::default());
+        // agy's output shows no shell commands: nothing is recorded for its jobs.
+        assert_eq!(reply.shell_commands, None);
         assert_eq!(
             reply.usage,
             Usage {

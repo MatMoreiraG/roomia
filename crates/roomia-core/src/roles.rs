@@ -445,6 +445,7 @@ pub(crate) struct Resolved {
     pub name: String,
     pub role: Role,
     pub trusted: bool,
+    pub senior_enabled: bool,
     pub capabilities: Capabilities,
     pub protection: Protection,
 }
@@ -679,7 +680,11 @@ impl Policy {
         Ok(AgentRoles {
             max_role: ceiling.name().into(),
             default_role: default.name().into(),
-            allowed_roles: names(&|role| role <= ceiling && self.enabled(role)),
+            allowed_roles: names(&|role| {
+                role <= ceiling
+                    && self.enabled(role)
+                    && crate::agent_limits::role_lock(adapter, role).is_none()
+            }),
             approval_roles: names(&|role| {
                 role > ceiling
                     && self.enabled(role)
@@ -756,6 +761,7 @@ impl Policy {
             name: grant.role.name().into(),
             role: grant.role,
             trusted: self.trusted,
+            senior_enabled: self.enabled(Role::Operator),
             capabilities,
             protection,
         })
@@ -979,6 +985,21 @@ mod tests {
             !SENIOR_DEFAULT
         );
         assert!(Policy::from_table(table("[roles]\nsenior = 'yes'")?, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn advertised_roles_exclude_locked_roles_even_under_a_higher_ceiling() -> Result<()> {
+        let policy = policy(true, true);
+        let senior = assignment("role = 'senior'")?;
+        for agent in ["cursor", "devin"] {
+            assert_eq!(policy.agent(agent, &senior)?.allowed_roles, ["senior"]);
+        }
+        assert_eq!(
+            policy.agent("agy", &senior)?.allowed_roles,
+            ["intern", "senior"]
+        );
+        assert_eq!(policy.agent("local", &senior)?.allowed_roles, ["intern"]);
         Ok(())
     }
 

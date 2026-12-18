@@ -186,10 +186,21 @@ impl Quota {
     pub fn check_limited(&self) -> Result<()> {
         for window in &self.windows {
             if window.used == Reading::Limited {
+                // OpenCode's account window (`Free`) is the Zen provider's own; a per-provider
+                // window (`Free (nvidia)`) carries its provider in the name. Every other agent
+                // is its own provider already, so its message stays as it was.
+                let (name, provider) = if self.agent == "opencode" {
+                    let (name, provider) = window.name_and_provider();
+                    (name, Some(provider.unwrap_or("opencode").to_owned()))
+                } else {
+                    (window.name.as_str(), None)
+                };
+                let subject = provider.map_or_else(
+                    || self.agent.clone(),
+                    |provider| format!("{} provider '{provider}'", self.agent),
+                );
                 return Err(LimitReached(format!(
-                    "{} {} quota is {}",
-                    self.agent,
-                    window.name,
+                    "{subject} {name} quota is {}",
                     window.label(&self.agent, Utc::now())
                 ))
                 .into());
@@ -621,6 +632,18 @@ impl Window {
             .or_else(|| self.name.strip_prefix("Weekly "))
     }
 
+    /// The window name without a trailing ` (provider)` suffix, and that provider when present
+    /// (OpenCode provider windows such as `Free (nvidia)`).
+    fn name_and_provider(&self) -> (&str, Option<&str>) {
+        let name = self.name.as_str();
+        if let Some(start) = name.rfind(" (")
+            && name.ends_with(')')
+        {
+            return (&name[..start], Some(&name[start + 2..name.len() - 1]));
+        }
+        (name, None)
+    }
+
     /// A handoff hint when this is agy's weekly window and at least 95% is used.
     pub fn gemini_chat_hint(&self, is_agy: bool) -> Option<&'static str> {
         (is_agy && self.is_weekly() && self.used.minimum_used().is_some_and(|used| used >= 95.0))
@@ -941,6 +964,43 @@ mod tests {
                 .to_string()
                 .contains("claude3 5 h quota is limited until"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn an_opencode_refusal_names_the_provider() {
+        let now = time("2026-12-02T12:00:00Z");
+        let window = |name: &str| Window {
+            name: name.into(),
+            used: Reading::Limited,
+            resets_at: Some(now + chrono::TimeDelta::minutes(60)),
+            read_at: None,
+            credits: None,
+        };
+        let account = quota("opencode", vec![window("Free")], Some("free".into()), None);
+        let error = account.check_limited().unwrap_err().to_string();
+        assert!(
+            error.contains("opencode provider 'opencode' Free quota is limited until"),
+            "{error}"
+        );
+        let provider = quota(
+            "opencode",
+            vec![window("Free (nvidia)")],
+            Some("free".into()),
+            None,
+        );
+        let error = provider.check_limited().unwrap_err().to_string();
+        assert!(
+            error.contains("opencode provider 'nvidia' Free quota is limited until"),
+            "{error}"
+        );
+        // Agents that are their own provider keep the old wording.
+        assert!(
+            five_hour(Reading::Limited, 1, 60, None)
+                .check_limited()
+                .unwrap_err()
+                .to_string()
+                .starts_with("claude3 5 h quota is limited until"),
         );
     }
 

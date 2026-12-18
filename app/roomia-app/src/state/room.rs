@@ -122,11 +122,16 @@ impl JobState {
     }
 
     /// Whether a job in this state, with this phase text, holds its chair: running, waiting, or
-    /// in the merge queue until it is accepted, blocked or failed. As core's
-    /// `holds_merge_chair`, a merging record without phase text is an older one whose chair
-    /// was already released.
+    /// in the merge queue, or blocked or parked waiting for `roomia merge retry`, until its
+    /// work is accepted or refused. As core's `holds_merge_chair`, a merging record without
+    /// phase text is an older one whose chair was already released. Core also needs a
+    /// resumable session for a blocked job; the app cannot see it, and the job line is
+    /// dropped from the chair once the user or leader dismisses it (see `JobLine::holds_chair`).
     pub fn holds_chair(self, phase: Option<&str>) -> bool {
-        self.seated() || self == Self::Review || (self == Self::Merging && phase.is_some())
+        self.seated()
+            || self == Self::Review
+            || (self == Self::Merging && phase.is_some())
+            || self == Self::Finished(Status::Blocked)
     }
 }
 
@@ -158,8 +163,8 @@ pub struct JobLine {
 }
 
 impl JobLine {
-    /// Whether this job holds its chair now (see [`JobState::holds_chair`]). A dismissed job
-    /// never does (issue 102).
+    /// Whether this job holds its chair now (see [`JobState::holds_chair`]), blocked ones
+    /// included. A dismissed job never does (issue 102).
     pub fn holds_chair(&self) -> bool {
         self.chair.is_some() && !self.chair_freed && self.state.holds_chair(self.phase.as_deref())
     }
@@ -215,12 +220,19 @@ impl JobLine {
 /// finished are ignored.
 fn assign_chairs(chairs_total: usize, live: &[JobLine], finished: &[JobLine]) -> Vec<Chair> {
     // A seated job wins over a merging one should both name the same chair.
+    // A blocked job is a finished result that still holds its chair; it yields to a live job.
     let seated = |number: usize| {
         let on = |job: &&JobLine| job.holds_chair() && job.chair == Some(number);
         live.iter()
             .filter(on)
             .find(|job| job.state.seated())
             .or_else(|| live.iter().find(on))
+            .or_else(|| {
+                finished
+                    .iter()
+                    .filter(on)
+                    .max_by(|a, b| a.finished.cmp(&b.finished).then_with(|| a.id.cmp(&b.id)))
+            })
     };
     // A freed result does not bring back an older one, as core's `chair_results` does for a
     // dismissed one.
@@ -738,6 +750,26 @@ fn row_blocks(row: &QuotaRow, named: bool) -> Vec<QuotaBlock> {
 }
 
 impl RoomDetails {
+    /// Jobs the check gate tests that hold no chair: chair-less rows of the Chairs card.
+    pub fn gate_jobs(&self) -> impl Iterator<Item = &JobLine> {
+        self.jobs.iter().filter(|job| {
+            job.state == JobState::Merging
+                && !job.holds_chair()
+                && job
+                    .phase
+                    .as_deref()
+                    .is_some_and(|phase| phase.starts_with("testing"))
+        })
+    }
+
+    /// This room's merges parked until a retry: blocked, holding no chair.
+    pub fn blocked_merges(&self) -> impl Iterator<Item = &super::merge::MergeEntry> {
+        self.merge
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.state, super::merge::QueueState::Parked(_)))
+    }
+
     pub fn from_view(view: &RoomView, now: DateTime<Utc>, near_cap: f32) -> Self {
         let profile = view.profile.as_ref().map(|profile| match profile {
             Ok(profile) => profile.label.clone(),
@@ -756,7 +788,8 @@ impl RoomDetails {
             },
             (None, None) => Leader::None,
         };
-        let mut details = Self::new(
+        let merge = MergeSummary::build(&view.merge_queue, &view.room, &view.jobs);
+        let mut details = Self::new_with_merge(
             view.room.clone(),
             view.project.clone(),
             view.workspace.clone(),
@@ -766,6 +799,7 @@ impl RoomDetails {
             view.chairs.total,
             &view.jobs,
             &view.chair_results,
+            merge,
             now,
         );
         details.account_issues = view
@@ -781,10 +815,10 @@ impl RoomDetails {
         );
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
         details.unread = view.unread.len();
-        details.merge = MergeSummary::build(&view.merge_queue, &view.room, &view.jobs);
         details
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         room: PathBuf,
@@ -798,6 +832,49 @@ impl RoomDetails {
         chair_results: &[JobView],
         now: DateTime<Utc>,
     ) -> Self {
+        Self::new_with_merge(
+            room,
+            name,
+            workspace,
+            trusted,
+            profile,
+            leader,
+            chairs_total,
+            jobs,
+            chair_results,
+            MergeSummary::default(),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_merge(
+        room: PathBuf,
+        name: String,
+        workspace: PathBuf,
+        trusted: bool,
+        profile: Option<String>,
+        leader: Leader,
+        chairs_total: usize,
+        jobs: &[JobView],
+        chair_results: &[JobView],
+        merge: MergeSummary,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let gate_start = |job: &JobView| -> Option<DateTime<Utc>> {
+            if job.status != Status::Merging
+                || !job
+                    .phase
+                    .as_deref()
+                    .is_some_and(|phase| phase.starts_with("testing"))
+            {
+                return None;
+            }
+            merge
+                .head()
+                .filter(|entry| entry.id == job.id)
+                .and_then(|entry| entry.since)
+        };
         // Core's visible list keeps a finished job while it is its chair's latest assignment;
         // `chair_results` adds the latest finish of every chair. Both are only candidates.
         let finished: Vec<JobLine> = jobs
@@ -810,7 +887,11 @@ impl RoomDetails {
             .iter()
             .filter_map(|job| {
                 let state = JobState::of(job.status)?;
-                Some(JobLine::from_view(job, state, &workspace, now))
+                let mut line = JobLine::from_view(job, state, &workspace, now);
+                if let Some(since) = gate_start(job) {
+                    line.elapsed_seconds = (now - since).num_seconds().max(0);
+                }
+                Some(line)
             })
             .collect();
         jobs.sort_by(|a, b| {
@@ -843,7 +924,7 @@ impl RoomDetails {
             lead_choices: Vec::new(),
             existing: Vec::new(),
             last_session: None,
-            merge: MergeSummary::default(),
+            merge,
         }
     }
 }
@@ -966,6 +1047,7 @@ mod tests {
             message: None,
             quota_attempts: Vec::new(),
             landed_outside: None,
+            shell_deviations: None,
         }
     }
 
@@ -1106,6 +1188,46 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_job_holds_its_chair_until_dismissed_and_tests_on_retry() {
+        let now = Utc::now();
+        let build = |jobs: &[JobView], results: &[JobView]| {
+            RoomDetails::new(
+                "/w/p/.roomia".into(),
+                "p".into(),
+                "/w/p".into(),
+                true,
+                None,
+                Leader::None,
+                2,
+                jobs,
+                results,
+                now,
+            )
+        };
+        let blocked = finished("held", Status::Blocked, 1, 3, now);
+        let room = build(&[], std::slice::from_ref(&blocked));
+        assert_eq!(slots(&room), [(1, Some("held")), (2, None)]);
+        let shown = room.chairs[0].job.as_ref().unwrap();
+        assert!(shown.holds_chair());
+        assert_eq!(shown.state_text(), "blocked");
+        assert_eq!(room.chairs_busy, 1);
+        // The retry's gate run shows the same chair as testing.
+        let mut retry = job("held", Status::Merging, Some(1), 3, now);
+        retry.phase = Some("testing crates/core".into());
+        let room = build(&[retry], std::slice::from_ref(&blocked));
+        let shown = room.chairs[0].job.as_ref().unwrap();
+        assert!(shown.testing());
+        assert_eq!(shown.state_text(), "testing");
+        assert_eq!(room.gate_jobs().count(), 0);
+        // Once the user frees the chair, it shows free and no longer counts as busy.
+        let mut freed = blocked;
+        freed.chair_freed = true;
+        let room = build(&[], &[freed]);
+        assert_eq!(slots(&room), [(1, None), (2, None)]);
+        assert_eq!(room.chairs_busy, 0);
+    }
+
+    #[test]
     fn a_freed_chair_shows_free_and_does_not_bring_back_an_older_result() {
         let now = Utc::now();
         let mut freed = finished("freed", Status::Done, 1, 3, now);
@@ -1174,6 +1296,43 @@ mod tests {
         assert_eq!(old.state_text(), "merging");
     }
 
+    #[test]
+    fn a_testing_job_counts_from_the_gate_start() {
+        let now = Utc::now();
+        let mut testing = job("gate", Status::Merging, Some(1), 40, now);
+        testing.phase = Some("testing crates/x".into());
+        testing.merge_started = Some(now - TimeDelta::minutes(2));
+        let merge = MergeSummary::build(
+            &Ok(super::super::merge::tests::queue(
+                &[(
+                    "gate",
+                    "/w/p/.roomia",
+                    roomia_core::view::QueuedState::Testing,
+                )],
+                &[],
+            )),
+            Path::new("/w/p/.roomia"),
+            std::slice::from_ref(&testing),
+        );
+        let room = RoomDetails::new_with_merge(
+            "/w/p/.roomia".into(),
+            "p".into(),
+            "/w/p".into(),
+            true,
+            None,
+            Leader::None,
+            2,
+            std::slice::from_ref(&testing),
+            &[],
+            merge,
+            now,
+        );
+        let shown = room.chairs[0].job.as_ref().unwrap();
+        assert_eq!(shown.state_text(), "testing");
+        assert!((shown.elapsed_seconds - 120).abs() <= 1);
+        assert_eq!(clock(shown.elapsed_seconds), "02:00");
+    }
+
     /// Issue 102: a dismissed job holds no chair card, whatever its state.
     #[test]
     fn a_dismissed_job_holds_no_chair_card() {
@@ -1237,7 +1396,8 @@ mod tests {
                 (5, Some("review"))
             ]
         );
-        assert_eq!(room.chairs_busy, 3);
+        // Running, waiting and review hold a chair, and so does a blocked job (issue 251).
+        assert_eq!(room.chairs_busy, 4);
         assert_eq!(
             room.chairs[4].job.as_ref().unwrap().state_text(),
             "waiting for leader review"

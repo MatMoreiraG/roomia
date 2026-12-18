@@ -2,9 +2,10 @@
 //!
 //! A call runs `devin -p PROMPT --respect-workspace-trust false --permission-mode MODE
 //! --process-model in-process --export FILE` in the call's workdir and reads the reply from
-//! stdout. A read-only call uses `normal`, which auto-approves only read-only tools (a write is
-//! rejected in print mode); a writing call uses `smart`, which also auto-approves the edits and
-//! safe commands a senior needs. `--process-model in-process` keeps the agent loop
+//! stdout. Every call uses `dangerous`, so `check_sandbox` refuses to run outside the enforced
+//! sandbox (the read-only mounts stop a read-only call writing). Repeated confirmation refusals
+//! on stderr fail the call fast.
+//! `--process-model in-process` keeps the agent loop
 //! inside roomia's role sandbox instead of the shared background daemon. The reply's session id
 //! and token totals come from the `--export` file the CLI writes next to its own state. Devin
 //! quota comes from `quota::read_devin` (its `/usage` screen, read on a pseudo-terminal); a
@@ -25,11 +26,13 @@ use serde_json::Value;
 
 use crate::{
     adapter::{
-        self, Adapter, Config, MeasuredUsage, SessionRun, Turn, Usage, command, spawn_checked, turn,
+        self, Adapter, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
+        spawn_checked_stderr, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, catalog_entry, model_id},
+    platform::{SandboxHome, SandboxMode},
     quota::{Quota, Reading, Window, cache_dir},
-    roles::{EditScope, Resolved},
+    roles::Resolved,
     room::Room,
 };
 
@@ -56,18 +59,14 @@ impl Adapter for Devin {
                 // The export must land where the sandbox mounts writable: the CLI's own data
                 // dir, which `state_dirs` below provides.
                 let export = export_path(&config.home);
-                let cmd = headless_cmd(
-                    config,
-                    room,
-                    session.resume.as_deref(),
-                    prompt,
-                    role,
-                    &export,
-                );
+                // `check_sandbox` (run by `role_command` below) fails the call unless the
+                // sandbox is enforced, so `dangerous` never runs outside it.
+                let cmd = headless_cmd(config, room, session.resume.as_deref(), prompt, &export);
                 let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
                     state_dirs(&config.home)
                 })?;
-                let output = spawn_checked(
+                let mut watch = RefusalWatch::default();
+                let output = spawn_checked_stderr(
                     cmd,
                     config.process_limits().for_cli(),
                     |line| {
@@ -76,10 +75,14 @@ impl Adapter for Devin {
                         }
                         Ok(())
                     },
-                    || Ok(()),
-                )?;
+                    |bytes| watch.feed(bytes),
+                );
                 let export = read_export(&export);
-                finish_call(&output, export.as_ref(), session)
+                record_export(export.as_ref(), session);
+                finish_call(
+                    &watch.explain_stall(output, PERMISSION_MODE)?,
+                    export.as_ref(),
+                )
             },
         )
     }
@@ -93,34 +96,28 @@ impl Adapter for Devin {
     }
 }
 
-/// The CLI has no headless switch that keeps the shell tool while turning writes off for every
-/// role, so a role that restricts the shell is refused instead of being run with a shell it does
-/// not allow.
-fn finish_call(
-    output: &crate::adapter::Output,
-    export: Option<&Value>,
-    session: &mut SessionRun,
-) -> Result<Turn> {
-    let parsed = parse(&output.stdout, export);
-    if let Some(usage) = export.and_then(export_usage) {
-        session.measured = Some(MeasuredUsage {
+fn record_export(export: Option<&Value>, session: &mut SessionRun) {
+    if let Some(export) = export {
+        session.observe(export, "session_id");
+        session.measured = export_usage(export).map(|usage| MeasuredUsage {
             usage,
             metrics: Default::default(),
             totals: None,
         });
     }
+}
+
+fn finish_call(output: &crate::adapter::Output, export: Option<&Value>) -> Result<Turn> {
+    let parsed = parse(&output.stdout, export);
     // A read-only run can print progress, write an export and exit zero, then end with the
     // CLI's quota error line; that error still makes the call a limit hit, not a done job.
     if quota_error(&output.stdout, &output.stderr) {
         return Err(QuotaRefused.into());
     }
-    if parsed.is_err() {
-        // A quota refusal is not a generic CLI failure: the router skips the agent.
-        if quota_refusal(&output.stdout, &output.stderr) {
-            return Err(QuotaRefused.into());
-        }
-        output.ensure_success("devin")?;
+    if parsed.is_err() && quota_refusal(&output.stdout, &output.stderr) {
+        return Err(QuotaRefused.into());
     }
+    output.ensure_success("devin")?;
     parsed
 }
 
@@ -128,7 +125,7 @@ fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
         "{}",
-        crate::contract::shell_refusal("devin", &role.name, true)
+        crate::contract::shell_refusal("devin", &role.name)
     );
     Ok(())
 }
@@ -145,12 +142,83 @@ fn export_path(home: &Path) -> PathBuf {
     ))
 }
 
+/// `dangerous` never asks, so it runs only inside the enforced sandbox ([`check_sandbox`]).
+const PERMISSION_MODE: &str = "dangerous";
+
+/// Devin cannot turn its shell off and runs with every tool approved, so the sandbox is the only
+/// limit: it runs only with the sandbox enforced and the sandbox home hiding secrets.
+pub(crate) fn check_sandbox(sandbox: SandboxMode, home: SandboxHome) -> Result<()> {
+    ensure!(
+        sandbox == SandboxMode::Required
+            && matches!(home, SandboxHome::HideSecrets | SandboxHome::Private),
+        "devin runs with every tool approved, so it needs the sandbox on and the sandbox home set \
+         to hide-secrets or private"
+    );
+    Ok(())
+}
+
+const REFUSAL: &str = "rejected a tool call that requires confirmation";
+const REFUSAL_LIMIT: usize = 3;
+const REFUSAL_ERROR: &str = "Devin requires tool approval in non-interactive mode.";
+
+/// Line-buffered view of devin's stderr that fails the call after [`REFUSAL_LIMIT`] confirmation
+/// refusals in a row (any other non-blank line resets the count).
+#[derive(Default)]
+struct RefusalWatch {
+    partial: Vec<u8>,
+    refusals: usize,
+    seen: bool,
+}
+
+impl RefusalWatch {
+    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        self.partial.extend_from_slice(bytes);
+        while let Some(end) = self.partial.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=end).collect();
+            self.line(&line)?;
+        }
+        // A newline-less flood must not grow without bound.
+        if self.partial.len() > 64 * 1024 {
+            self.partial.clear();
+        }
+        Ok(())
+    }
+
+    /// An idle timeout after at least one refusal is the CLI waiting on an approval nobody can
+    /// give, so it reports that instead of the generic stall.
+    fn explain_stall<T>(&self, result: Result<T>, mode: &str) -> Result<T> {
+        result.map_err(|error| {
+            if self.seen
+                && matches!(
+                    error.downcast_ref::<adapter::CallTimeout>(),
+                    Some(adapter::CallTimeout::Idle(_))
+                )
+            {
+                anyhow::anyhow!("{REFUSAL_ERROR} Permission mode used: {mode}.")
+            } else {
+                error
+            }
+        })
+    }
+
+    fn line(&mut self, line: &[u8]) -> Result<()> {
+        let text = String::from_utf8_lossy(line).to_lowercase();
+        if text.contains(REFUSAL) {
+            self.seen = true;
+            self.refusals += 1;
+            ensure!(self.refusals < REFUSAL_LIMIT, "{REFUSAL_ERROR}");
+        } else if !text.trim().is_empty() {
+            self.refusals = 0;
+        }
+        Ok(())
+    }
+}
+
 fn headless_cmd(
     config: &Config,
     room: &Room,
     session: Option<&str>,
     prompt: &str,
-    role: &Resolved,
     export: &Path,
 ) -> Command {
     let mut cmd = command(CLI, &room.workspace());
@@ -163,17 +231,11 @@ fn headless_cmd(
     } else {
         cmd.arg(prompt);
     }
-    // `normal` auto-approves read-only tools only: a write is rejected in print mode (verified).
-    // `smart` also auto-approves workspace edits and the safe commands a writing role needs.
-    let mode = match role.capabilities.scope() {
-        EditScope::ReadOnly => "normal",
-        _ => "smart",
-    };
     cmd.args([
         "--respect-workspace-trust",
         "false",
         "--permission-mode",
-        mode,
+        PERMISSION_MODE,
         // In-process keeps the agent loop inside roomia's sandbox; the shared daemon would run
         // the tools outside it.
         "--process-model",
@@ -454,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn writing_calls_use_smart_mode_and_read_only_calls_use_normal() -> Result<()> {
+    fn calls_pass_dangerous_mode_and_the_trust_flag() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let home = dir.path().join("home");
@@ -463,9 +525,8 @@ mod tests {
             args: vec!["--fixture".into()],
             ..Config::default()
         };
-        let mut role = role(&room, Some("senior"))?;
         let export = export_path(&home);
-        let cmd = headless_cmd(&config, &room, Some("chat-1"), "prompt", &role, &export);
+        let cmd = headless_cmd(&config, &room, Some("chat-1"), "prompt", &export);
         assert_eq!(
             args(&cmd),
             [
@@ -474,7 +535,7 @@ mod tests {
                 "--respect-workspace-trust",
                 "false",
                 "--permission-mode",
-                "smart",
+                "dangerous",
                 "--process-model",
                 "in-process",
                 "--export",
@@ -492,23 +553,80 @@ mod tests {
             cmd.get_envs()
                 .any(|(key, value)| key == "DEVIN_SANDBOX" && value.is_none())
         );
-
-        role.capabilities.restrict_to_read_only();
-        let reading = args(&headless_cmd(
+        let dashed = args(&headless_cmd(
             &Config::default(),
             &room,
             None,
             "-look",
-            &role,
             &export,
         ));
-        let mode = reading
-            .windows(2)
-            .find(|pair| pair[0] == "--permission-mode")
-            .map(|pair| pair[1].as_str());
-        assert_eq!(mode, Some("normal"));
-        assert_eq!(reading[1], " -look");
+        assert_eq!(dashed[1], " -look");
         Ok(())
+    }
+
+    #[test]
+    fn check_sandbox_needs_the_enforced_sandbox_and_a_private_home() {
+        for home in [SandboxHome::HideSecrets, SandboxHome::Private] {
+            assert!(check_sandbox(SandboxMode::Required, home).is_ok());
+        }
+        for sandbox in [SandboxMode::Off, SandboxMode::BestEffort] {
+            let error = check_sandbox(sandbox, SandboxHome::HideSecrets)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("every tool approved"), "{error}");
+        }
+        assert!(check_sandbox(SandboxMode::Required, SandboxHome::Real).is_err());
+    }
+
+    #[test]
+    fn a_stall_after_one_refusal_reports_the_approval_message() {
+        let mut watch = RefusalWatch::default();
+        let line = "rejected a tool call that requires confirmation\n";
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        let idle = || -> Result<()> {
+            Err(adapter::CallTimeout::Idle(std::time::Duration::from_secs(60)).into())
+        };
+        let error = watch.explain_stall(idle(), "normal").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Devin requires tool approval in non-interactive mode. Permission mode used: normal."
+        );
+        let quiet = RefusalWatch::default().explain_stall(idle(), "normal");
+        assert!(quiet.unwrap_err().is::<adapter::CallTimeout>());
+    }
+
+    #[test]
+    fn three_confirmation_refusals_in_a_row_fail_the_call() {
+        let line = "ERROR rejected a tool call that requires confirmation. Running in non-interactive mode\n";
+        let mut watch = RefusalWatch::default();
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        let error = watch.feed(line.as_bytes()).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Devin requires tool approval in non-interactive mode."
+        );
+    }
+
+    #[test]
+    fn refusal_lines_split_across_chunks_are_buffered_and_other_lines_reset() {
+        let line = "rejected a tool call that requires confirmation\n";
+        let mut watch = RefusalWatch::default();
+        for _ in 0..2 {
+            let (a, b) = line.split_at(20);
+            assert!(watch.feed(a.as_bytes()).is_ok());
+            assert!(watch.feed(b.as_bytes()).is_ok());
+        }
+        // An unrelated line and blank lines: the unrelated one resets the count.
+        assert!(watch.feed(b"\nworking on it\n").is_ok());
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        assert!(watch.feed(line.as_bytes()).is_ok());
+        assert!(watch.feed(line.as_bytes()).is_err());
+        // An unfinished line never counts.
+        let mut partial = RefusalWatch::default();
+        for _ in 0..5 {
+            assert!(partial.feed(line.trim_end().as_bytes()).is_ok());
+        }
     }
 
     #[test]
@@ -696,7 +814,8 @@ mod tests {
             }
         });
         let mut session = SessionRun::default();
-        assert!(finish_call(&output, Some(&export), &mut session).is_err());
+        record_export(Some(&export), &mut session);
+        assert!(finish_call(&output, Some(&export)).is_err());
         let measured = session.measured.expect("export usage must be recorded");
         assert_eq!(
             measured.usage,
@@ -730,7 +849,9 @@ mod tests {
             stderr: Vec::new(),
         };
         let mut session = SessionRun::default();
-        let error = finish_call(&output, Some(&export), &mut session).unwrap_err();
+        record_export(Some(&export), &mut session);
+        assert_eq!(session.observed.as_deref(), Some("chat-quota"));
+        let error = finish_call(&output, Some(&export)).unwrap_err();
         assert!(error.is::<QuotaRefused>(), "{error:#}");
         assert!(
             session.measured.is_some(),
@@ -743,9 +864,8 @@ mod tests {
             stdout: b"progress\n".to_vec(),
             stderr: b"Error: Agent error: Your daily usage quota has been exhausted.\n".to_vec(),
         };
-        let mut session = SessionRun::default();
         assert!(
-            finish_call(&failed, Some(&export), &mut session)
+            finish_call(&failed, Some(&export))
                 .unwrap_err()
                 .is::<QuotaRefused>()
         );
@@ -770,8 +890,7 @@ mod tests {
             stdout: reply.as_bytes().to_vec(),
             stderr: b"Quota read a moment ago.\n".to_vec(),
         };
-        let mut session = SessionRun::default();
-        let turn = finish_call(&output, Some(&export), &mut session).unwrap();
+        let turn = finish_call(&output, Some(&export)).unwrap();
         assert_eq!(turn.text, reply);
     }
 }

@@ -3,13 +3,13 @@ use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use roomia_plugin_host::Runtime;
 use roomia_plugin_host::frames::{
-    API_VERSION, Call, Capability, Event, HostError, Import, ImportValue, Limit, Limits, Load,
-    MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, NetResponse, Request, Response, RoomInfo,
-    Secret, Value, read_frame, write_frame,
+    API_VERSION, BrokerWait, Call, Capability, Event, HostError, Import, ImportValue, Limit,
+    Limits, Load, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, NetResponse, Request,
+    Response, RoomInfo, Secret, Value, read_frame, write_frame,
 };
 
 const COMPONENT: &str = r#"
@@ -167,7 +167,8 @@ fn brokered_load_rejects_core_and_component_start_sections() {
         "(start $shutdown) (instance $exports",
         1,
     );
-    for wat in [core_start, component_start] {
+    let nested_start = format!("(component {core_start})");
+    for wat in [core_start, component_start, nested_start] {
         write_component(&path, &wat);
         let mut child = Command::new(env!("CARGO_BIN_EXE_roomia-plugin-host"))
             .stdin(Stdio::piped())
@@ -195,7 +196,15 @@ fn brokered_load_rejects_core_and_component_start_sections() {
 #[test]
 fn component_file_over_eight_mib_is_rejected_before_parsing() {
     let module = tempfile::NamedTempFile::new().unwrap();
-    module.as_file().set_len(8 * 1024 * 1024 + 1).unwrap();
+    let cap = 8 * 1024 * 1024;
+    module.as_file().set_len(cap).unwrap();
+    assert_eq!(
+        roomia_plugin_host::read_component(module.path())
+            .unwrap()
+            .len() as u64,
+        cap
+    );
+    module.as_file().set_len(cap + 1).unwrap();
     let failure = Runtime::load(load_request(module.path().into()))
         .err()
         .unwrap();
@@ -329,11 +338,10 @@ fn declared_timer_without_grant_is_linked_and_denied() {
     assert_eq!(runtime.call(Call::Shutdown).result, Ok(()));
 }
 
-#[test]
-fn denied_storage_get_returns_the_error_and_the_plugin_keeps_running() {
-    let get =
-        format!("(call $storage-get (i32.const 16) (i32.const 3) (i32.const 32)) {EXPECT_DENIED}");
-    let wat = abi_component(
+const STORAGE_GET: &str = "(call $storage-get (i32.const 16) (i32.const 3) (i32.const 32))";
+
+fn storage_component(init: &str, on_event: &str) -> String {
+    abi_component(
         r#"
         (import "roomia:plugin/storage@0.1.0" (instance $storage
             (alias outer 1 $shared-error (type $error))
@@ -351,9 +359,15 @@ fn denied_storage_get_returns_the_error_and_the_plugin_keeps_running() {
             (export "storage-get" (func $storage-get)))
         "#,
         r#"(import "common" "storage-get" (func $storage-get (param i32 i32 i32)))"#,
-        &get,
-        &get,
-    );
+        init,
+        on_event,
+    )
+}
+
+#[test]
+fn denied_storage_get_returns_the_error_and_the_plugin_keeps_running() {
+    let get = format!("{STORAGE_GET} {EXPECT_DENIED}");
+    let wat = storage_component(&get, &get);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("plugin.wasm");
     write_component(&path, &wat);
@@ -374,6 +388,67 @@ fn denied_storage_get_returns_the_error_and_the_plugin_keeps_running() {
         );
     }
     assert_eq!(runtime.call(Call::Shutdown).result, Ok(()));
+}
+
+#[test]
+fn ask_each_time_pauses_the_deadline_but_guest_execution_still_times_out() {
+    let wat = storage_component(
+        &format!("{STORAGE_GET} {STORAGE_GET}"),
+        &format!("{STORAGE_GET} (loop $again (br $again))"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plugin.wasm");
+    write_component(&path, &wat);
+    let mut load = load_request(path);
+    load.declared.insert(Capability::Storage);
+    load.granted.insert(Capability::Storage);
+    load.limits.call_ms = 100;
+    load.limits.fuel_per_call = 100_000_000_000;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roomia-plugin-host"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    write_frame(&mut input, &Request::BrokeredLoad(load)).unwrap();
+    assert!(matches!(
+        read_frame(&mut output).unwrap(),
+        Some(Response::Loaded(Ok(_)))
+    ));
+    for (call, prompts, expected) in [
+        (Call::Init, 2, Ok(())),
+        (
+            Call::OnEvent(Event::RoomChanged),
+            1,
+            Err(HostError::Limit(Limit::Deadline)),
+        ),
+    ] {
+        write_frame(&mut input, &Request::Call(call)).unwrap();
+        for _ in 0..prompts {
+            assert_eq!(
+                read_frame(&mut output).unwrap(),
+                Some(Response::Import(Import::StorageGet("key".into())))
+            );
+            // Simulate the broker asking for approval on each access.
+            {
+                let _wait = BrokerWait::start();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            write_frame(
+                &mut input,
+                &Request::ImportResult(Ok(ImportValue::Bytes(None))),
+            )
+            .unwrap();
+        }
+        let Some(Response::Called(reply)) = read_frame(&mut output).unwrap() else {
+            panic!("expected a call reply");
+        };
+        assert_eq!(reply.result, expected);
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

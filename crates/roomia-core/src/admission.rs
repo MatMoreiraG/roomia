@@ -254,6 +254,19 @@ fn live_entries(
     Ok((reserved_mb, running))
 }
 
+/// How many gate commands run now under the room's ledger (dead entries are cleaned). A ledger
+/// that cannot be used counts as none.
+pub fn running_gates(gate: &Gate) -> usize {
+    let count = || -> io::Result<usize> {
+        fs::create_dir_all(&gate.dir)?;
+        let lock = roomia_platform::fs::open_dir_lock(&gate.dir)?;
+        lock.lock_file()?;
+        let _lock = UnlockOnDrop(lock);
+        Ok(live_entries(&gate.dir, birth)?.1)
+    };
+    count().unwrap_or(0)
+}
+
 /// Reads the ledger, decides and writes this process's entry while holding the ledger lock, so
 /// two gates cannot both pass the check. With no snapshot the command is admitted.
 fn try_admit(

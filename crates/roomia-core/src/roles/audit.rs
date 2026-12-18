@@ -510,7 +510,12 @@ printf 'roomia: role %s does not allow git %s\n' "${ROOMIA_ROLE-unknown}" "$acti
 exit 1
 "#;
 
-pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) -> Result<PathBuf> {
+pub(crate) fn git_hooks(
+    room: &Room,
+    cmd: &mut Command,
+    role: &super::Resolved,
+    harden_git: bool,
+) -> Result<PathBuf> {
     let directory = state::directory(&format!("hooks/{}", state::digest(HOOK.as_bytes())))?;
     state::external(&directory, room)?;
     let lock = roomia_platform::fs::open_dir_lock(&directory)?;
@@ -525,24 +530,21 @@ pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) 
             roomia_platform::fs::set_mode(&path, 0o755)?;
         }
     }
-    let (hook_index, count) = if role.capabilities.unrestricted_shell() {
-        let inherited = std::env::var("GIT_CONFIG_COUNT")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|count| *count < u32::MAX)
-            .unwrap_or_default();
-        (inherited, inherited + 1)
-    } else {
+    // Codex filters KEY from shell environments, leaving indexed Git config incomplete.
+    // Git accepts single-quoted key=value pairs with embedded quotes escaped as '\''.
+    let hooks = roomia_platform::fs::os_str_to_bytes(directory.as_os_str());
+    let mut parameters = b"'core.hooksPath=".to_vec();
+    hooks.replace_into(b"'", br"'\''", &mut parameters);
+    parameters.push(b'\'');
+    if harden_git || !role.capabilities.unrestricted_shell() {
         cmd.env("GIT_EXTERNAL_DIFF", "/bin/false")
             .env("GIT_PAGER", "")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
-            .env("GIT_CONFIG_VALUE_1", "false");
-        (0, 2)
-    };
+            .env_remove("GIT_CONFIG_COUNT");
+        parameters.extend_from_slice(b" 'core.fsmonitor=false'");
+    }
     let can = role
         .capabilities
         .can
@@ -577,9 +579,10 @@ pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) 
                 "0"
             },
         )
-        .env("GIT_CONFIG_COUNT", count.to_string())
-        .env(format!("GIT_CONFIG_KEY_{hook_index}"), "core.hooksPath")
-        .env(format!("GIT_CONFIG_VALUE_{hook_index}"), &directory);
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            roomia_platform::fs::os_str_from_bytes(&parameters),
+        );
     if !role.capabilities.can.contains(&Action::Push) {
         for key in [
             "SSH_AUTH_SOCK",
@@ -625,9 +628,30 @@ mod tests {
             name: role.name().into(),
             role,
             trusted: true,
+            senior_enabled: true,
             protection: Protection::new(room, &["deploy/**".into()], &capabilities)?,
             capabilities,
         })
+    }
+
+    #[test]
+    fn git_review_settings_survive_codex_key_filtering() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let _state = state::test_state::StateHome::set(temp.path().join("user's state"));
+        let room = Room::init(temp.path().join("room"))?;
+        let mut git = crate::test_git(room.path());
+        git.env("GIT_CONFIG_COUNT", "1");
+        let hooks = git_hooks(&room, &mut git, &role(&room, 2)?, true)?;
+        git.env_remove("GIT_CONFIG_KEY_0")
+            .env_remove("GIT_CONFIG_KEY_1");
+        let output = git
+            .args(["config", "--get-regexp", "^core\\.(hookspath|fsmonitor)$"])
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let config = String::from_utf8(output.stdout)?;
+        assert!(config.contains(&format!("core.hookspath {}", hooks.display())));
+        assert!(config.contains("core.fsmonitor false"));
+        Ok(())
     }
 
     struct Job<'a> {

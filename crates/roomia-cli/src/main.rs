@@ -239,6 +239,14 @@ enum Action {
         /// committed only inside these; others hold the merge for your review.
         #[arg(long = "path", value_name = "PATH")]
         paths: Vec<String>,
+        /// For a senior call: a shell command the agent is expected to run, as a prefix with a
+        /// trailing * such as "cargo fmt*". Repeatable. A senior call with neither this nor
+        /// --shell-free runs as junior when the agent accepts junior.
+        #[arg(long = "expected-shell", value_name = "PATTERN")]
+        expected_shell: Vec<String>,
+        /// Instead of --expected-shell: a one-line reason for open investigation with no list.
+        #[arg(long, value_name = "REASON", conflicts_with = "expected_shell")]
+        shell_free: Option<String>,
         /// Return at once and run the call in the background.
         #[arg(long)]
         background: bool,
@@ -252,11 +260,10 @@ enum Action {
         /// Hours the leader expects its session to go on; kept with the job.
         #[arg(long, value_name = "HOURS", value_parser = parse_session_hours)]
         session_hours: Option<f64>,
-        /// Required. Use PLAN_ID:TASK or none. See roomia plan dispatch for ready tasks.
+        /// Optional. Use PLAN_ID:TASK to link the call to a plan task. See roomia plan dispatch.
         #[arg(long, value_name = "PLAN_ID:TASK|none")]
         plan: Option<String>,
-        /// Explain the delegation. With --plan none, start with `standalone: <why>`,
-        /// `follow-up: <job id>` or `outside this goal: <goal name>`.
+        /// Explain the delegation. Optional; kept with the job.
         #[arg(long)]
         reason: Option<String>,
         /// Check the call without starting it and print what would happen as JSON: every
@@ -938,6 +945,28 @@ enum MergeAction {
     Retry {
         /// Job id whose merge to retry.
         id: String,
+    },
+    /// Acknowledge a job whose work landed outside the merge queue, so the app and `roomia
+    /// status` stop listing it (`status --all` still does; MCP `merge_ack`).
+    Ack {
+        /// Job id whose landing outside the queue to acknowledge.
+        id: String,
+        /// A short note: why the landing is fine.
+        #[arg(long)]
+        note: String,
+        /// The job the leader fixed by hand: close it as accepted, with the hand-made diff in
+        /// its note. The landing must be a hand landing.
+        #[arg(long)]
+        job: Option<String>,
+    },
+    /// Close a parked or blocked job as accepted with a reason, without landing anything
+    /// (MCP `merge_close`).
+    Close {
+        /// Job id whose parked or blocked merge to close.
+        id: String,
+        /// Why nothing needs to land.
+        #[arg(long)]
+        reason: String,
     },
     /// Save the work of a job that failed, timed out or hit a limit: seal its kept checkout
     /// and send it through the gate and the merge queue (MCP `job_salvage`).
@@ -1667,6 +1696,8 @@ fn run(
             no_report,
             timeout,
             paths,
+            expected_shell,
+            shell_free,
             background,
             continuation,
             from_saved,
@@ -1690,6 +1721,7 @@ fn run(
             no_report,
             timeout,
             paths,
+            (expected_shell, shell_free),
             background,
             continuation,
             from_saved,
@@ -1792,6 +1824,24 @@ fn run(
             action: MergeAction::Retry { id },
         } => println!("{}", calls::retry_merge(&Room::open(room_path)?, &id)?),
         Action::Merge {
+            action: MergeAction::Close { id, reason },
+        } => {
+            human_command()?;
+            println!(
+                "{}",
+                calls::close_merge(&Room::open(room_path)?, &id, &reason)?
+            );
+        }
+        Action::Merge {
+            action: MergeAction::Ack { id, note, job },
+        } => {
+            human_command()?;
+            println!(
+                "{}",
+                calls::acknowledge_outside(&Room::open(room_path)?, &id, &note, job.as_deref())?
+            );
+        }
+        Action::Merge {
             action: MergeAction::Salvage { id },
         } => println!("{}", calls::salvage(&Room::open(room_path)?, &id)?),
         Action::Route {
@@ -1866,7 +1916,28 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
     if json {
         // The same discovery as `rooms prune` and the app: moved rooms show where they are.
         let rooms = RoomsIndex::read_located(all, &RoomPaths::read())?;
-        println!("{}", serde_json::json!({ "room": view, "rooms": rooms }));
+        let mut room_json = serde_json::json!(view);
+        if all
+            && let Ok(queue) = &view.merge_queue
+            && !queue.acknowledged_outside.is_empty()
+        {
+            // `status --all` keeps the acknowledged landings (each carries `acknowledged`).
+            let mut list = room_json["merge_queue"]["landed_outside"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            list.extend(
+                queue
+                    .acknowledged_outside
+                    .iter()
+                    .map(|entry| serde_json::json!(entry)),
+            );
+            room_json["merge_queue"]["landed_outside"] = list.into();
+        }
+        println!(
+            "{}",
+            serde_json::json!({ "room": room_json, "rooms": rooms })
+        );
     } else {
         println!(
             "{} ({}/{} chairs busy)",
@@ -2433,6 +2504,7 @@ fn job_command(
         "dismiss" => {
             human_command()?;
             let id = target.as_deref().context("missing job id to dismiss")?;
+            calls::close_unchanged(&room, &jobs, id)?;
             println!("{}", jobs.dismiss_as(id, Dismissal::Chair)?);
         }
         "wait" => {
@@ -2800,6 +2872,7 @@ fn call_command(
     no_report: bool,
     timeout: Option<Duration>,
     paths: Vec<String>,
+    (expected_shell, shell_free): (Vec<String>, Option<String>),
     background: bool,
     continuation: Option<Continue>,
     from_saved: Option<String>,
@@ -2857,10 +2930,13 @@ fn call_command(
             background: background.then_some(true),
             continuation,
             from_saved,
-            plan: Some(plan),
+            plan,
             decision,
             interactive: true,
             dry_run,
+            expected_shell,
+            shell_free,
+            shell_rule: true,
             ..Default::default()
         },
     )?;
@@ -2869,6 +2945,11 @@ fn call_command(
     } else if let Some(text) = result["text"].as_str() {
         if let Some(role) = result["role"].as_str() {
             eprintln!("Role: {role}");
+        }
+        for key in ["role_downgraded", "shell_undeclared"] {
+            if let Some(note) = result[key].as_str() {
+                eprintln!("{note}");
+            }
         }
         if let Some(warning) = result["warning"].as_str() {
             eprintln!("Warning: {warning}");
@@ -3105,8 +3186,8 @@ fn quota_command(
         } else {
             format!("{shown} ({})", aliases.join(", "))
         };
-        let mut details = quota
-            .windows
+        let windows = core_instances::account_windows(&quota, &providers, now);
+        let mut details = windows
             .iter()
             .map(|window| {
                 let mut display = quota.display(window, now);

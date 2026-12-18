@@ -1016,6 +1016,11 @@ impl SettingsWindow {
                     {
                         list = list.child(self.locked_role_row(&group.name, &roles, reason));
                     }
+                    if routing
+                        && let Some(limit) = roomia_core::agent_limits::sandbox_lock(&group.name)
+                    {
+                        list = list.child(self.sandbox_required_row(&group.name, limit.reason));
+                    }
                 }
             }
             Some(Ok(MiscData::Entries(entries))) => {
@@ -1148,6 +1153,30 @@ impl SettingsWindow {
             .text_color(hsla(c.faint))
             .child(icon(Icon::Lock, s.text_small, c.faint))
             .child(div().child(format!("Locked roles: {}", names.join(", "))))
+            .tooltip(wrapped_tip(
+                reason.to_owned().into(),
+                self.theme.clone(),
+                self.fonts.ui.clone(),
+                360.,
+            ))
+            .into_any_element()
+    }
+
+    /// "Sandbox: required", read-only, with the reason from `agent_limits` on hover.
+    fn sandbox_required_row(&self, agent: &str, reason: &str) -> AnyElement {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        div()
+            .id(SharedString::from(format!("{agent}-sandbox-locked")))
+            .px(px(s.pad))
+            .py(px(s.tiny))
+            .flex()
+            .gap(px(s.pad_small))
+            .items_center()
+            .text_size(px(s.text_label))
+            .text_color(hsla(c.faint))
+            .child(icon(Icon::Lock, s.text_small, c.faint))
+            .child(div().child("Sandbox: required"))
             .tooltip(wrapped_tip(
                 reason.to_owned().into(),
                 self.theme.clone(),

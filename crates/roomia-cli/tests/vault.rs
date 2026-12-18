@@ -206,11 +206,21 @@ esac
 printf 'fn alpha() {\n    let a = 2;\n}\n' > src/lib.rs
 printf '%s\n' '{"type":"thread.started","thread_id":"fixture-session"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"First reply line.\nSecond reply line."}}'
-"#,
+"#
+            .replace("$TEST_ROOMIA", env!("CARGO_BIN_EXE_roomia")),
         )?;
         roomia_core::make_test_program(&fake)?;
         self.stdout(".", &["trust"])?;
-        let mut args = vec!["call", "vault-chair", draft, "--effort", "high"];
+        // `--shell-free` keeps the senior call senior (#247).
+        let mut args = vec![
+            "call",
+            "vault-chair",
+            draft,
+            "--effort",
+            "high",
+            "--shell-free",
+            "vault fixture work",
+        ];
         if !options.contains(&"--plan") {
             args.extend_from_slice(&[
                 "--plan",

@@ -12,7 +12,7 @@ use crate::{
         self, Adapter, Config, Effort, Turn, Usage, command, json_lines, spawn_checked, turn,
     },
     quota::{
-        LimitReached, Quota,
+        Quota,
         copilot::{self as ledger, CopilotSettings},
     },
     room::Room,
@@ -20,6 +20,23 @@ use crate::{
 };
 
 const ERROR_PREFIX: &str = "Copilot reported an error";
+
+// A provider refusal can arrive after edits. LimitReached is reserved for
+// Roomia's own pre-call checks, which are always safe to retry.
+#[derive(Debug)]
+pub(crate) struct QuotaRefused(pub(crate) String);
+
+impl std::fmt::Display for QuotaRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "copilot: AI credits are spent ({}). Check quota for the monthly reset or choose another agent.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for QuotaRefused {}
 
 #[derive(Default)]
 pub struct Copilot(pub Config);
@@ -71,20 +88,28 @@ impl Adapter for Copilot {
                         Ok(())
                     },
                     || Ok(()),
-                )?;
+                );
+                // Timeouts and cancellations still leave measurable session records.
+                let output = output.inspect_err(|_| {
+                    record_session_usage(&config.home, session, from);
+                })?;
                 let mut parsed = parse(&output.stdout);
+                if let Ok(reply) = &parsed {
+                    session.set_observed(&reply.session_id);
+                }
+                let usage = record_session_usage(&config.home, session, from);
                 if let Ok(reply) = &mut parsed {
-                    let id = if reply.session_id.is_empty() {
-                        session.observed.clone().unwrap_or_default()
-                    } else {
-                        reply.session_id.clone()
-                    };
-                    reply.usage = session_usage(&config.home, &id, from);
+                    reply.usage = usage;
                 }
                 // The result event only says "CLI exited with code N"; the reason is on stderr.
                 let stderr_line = stderr_error(&output.stderr);
-                if let (Err(error), Some(line)) = (&parsed, &stderr_line)
-                    && error.to_string().contains("CLI exited with code")
+                if let Some(line) = &stderr_line
+                    && (!output.status.success() || parsed.is_err())
+                    && !parsed.as_ref().is_err_and(|error| {
+                        let message = error.to_string();
+                        message.starts_with(ERROR_PREFIX)
+                            && !message.contains("CLI exited with code")
+                    })
                 {
                     parsed = Err(anyhow!("{ERROR_PREFIX}: {line}"));
                 }
@@ -105,16 +130,9 @@ impl Adapter for Copilot {
                     let reason = stderr_line
                         .or_else(|| parsed.as_ref().err().map(ToString::to_string))
                         .unwrap_or_else(|| "limit error".into());
-                    return Err(LimitReached(format!(
-                        "copilot: AI credits are spent ({reason}). Auto routing skips copilot until the monthly reset."
-                    ))
-                    .into());
+                    return Err(QuotaRefused(reason).into());
                 }
-                if let Err(error) = &parsed
-                    && !error.to_string().starts_with(ERROR_PREFIX)
-                {
-                    output.ensure_success("copilot")?;
-                }
+                output.check_exit("copilot", &parsed, ERROR_PREFIX)?;
                 parsed
             },
         )
@@ -177,6 +195,23 @@ fn headless_cmd(
         cmd.arg("--deny-tool=write");
     }
     cmd
+}
+
+fn record_session_usage(home: &Path, session: &mut adapter::SessionRun, from: u64) -> Usage {
+    let resume = session.resume.as_deref();
+    let Some(id) = session.observed.as_deref().or(resume) else {
+        return Usage::default();
+    };
+    let offset = if resume == Some(id) { from } else { 0 };
+    let usage = session_usage(home, id, offset);
+    if usage != Usage::default() {
+        session.measured = Some(adapter::MeasuredUsage {
+            usage,
+            metrics: Default::default(),
+            totals: None,
+        });
+    }
+    usage
 }
 
 fn session_file(home: &Path, id: &str) -> PathBuf {
@@ -520,6 +555,16 @@ mod tests {
     }
 
     #[test]
+    fn monthly_credits_are_a_provider_refusal_even_under_context() {
+        let error =
+            anyhow::Error::new(QuotaRefused("monthly allowance".into())).context("work retained");
+        assert!(adapter::provider_refusal(&error).is_some());
+        assert!(!error.is::<crate::quota::LimitReached>());
+        assert!(crate::jobs::is_limit(&error));
+        assert!(format!("{error:#}").contains("monthly reset"));
+    }
+
+    #[test]
     fn reports_model_and_exit_errors() {
         let model = br#"{"type":"model.call_final_result","data":{"result":"error","error":"Model unavailable"}}"#;
         assert!(
@@ -535,6 +580,28 @@ mod tests {
                 .to_string()
                 .contains("Copilot reported")
         );
+    }
+
+    #[test]
+    fn interrupted_calls_count_only_new_records_even_before_the_first_event() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let record = r#"{"type":"session.usage_record","data":{"usage":{"inputTokens":7}}}"#;
+        for id in ["old", "new"] {
+            let file = session_file(home.path(), id);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, format!("{record}\n{record}\n"))?;
+        }
+        let mut session = adapter::SessionRun {
+            resume: Some("old".into()),
+            ..Default::default()
+        };
+        let from = record.len() as u64 + 1;
+        record_session_usage(home.path(), &mut session, from);
+        assert_eq!(session.measured.unwrap().usage.input_tokens, 7);
+        session.set_observed("new");
+        record_session_usage(home.path(), &mut session, from);
+        assert_eq!(session.measured.unwrap().usage.input_tokens, 14);
+        Ok(())
     }
 
     #[test]

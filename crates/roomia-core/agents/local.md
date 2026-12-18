@@ -5,3 +5,4 @@ summary: Local llama.cpp model: unlimited quota, slow, 32k window; good for mech
 - Cost: no quota. Limits are the 32k context window and speed.
 - Use: queue it in the backlog, one chair. Always attach a verify command (`backlog add --verify`): it can write the wrong output file.
 - Do not give it code edits unless a test verifies them.
+- It runs as intern only, so `expected_shell` does not apply.

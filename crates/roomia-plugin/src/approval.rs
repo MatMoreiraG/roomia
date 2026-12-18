@@ -77,6 +77,7 @@ impl Approvals {
     }
 
     fn ask(&mut self, plugin_id: &str, permission: &'static str, summary: &str) -> Decision {
+        let _wait = roomia_plugin_host::frames::BrokerWait::start();
         let Some(approver) = self.approver.clone() else {
             return Decision::Deny;
         };

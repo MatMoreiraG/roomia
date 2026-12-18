@@ -96,19 +96,14 @@ fn finish_call(
     parsed: Result<Turn>,
     record_limit: impl FnOnce() -> Result<()>,
 ) -> Result<Turn> {
-    if parsed.is_err() {
-        // A usage-limit refusal is not a generic CLI failure: the router skips the agent.
-        if quota_refusal(&output.stdout, &output.stderr) {
-            let _ = record_limit();
-            return Err(QuotaRefused.into());
-        }
-        // The result's own message is the most precise; otherwise use the CLI's stderr.
-        if let Err(error) = &parsed
-            && !error.to_string().starts_with(ERROR_PREFIX)
-        {
-            output.ensure_success("cursor")?;
-        }
+    // A partial answer can quote the limit message. Only trust stderr in that case.
+    if (parsed.is_err() && quota_refusal(&output.stdout, &output.stderr))
+        || (!output.status.success() && quota_refusal(b"", &output.stderr))
+    {
+        let _ = record_limit();
+        return Err(QuotaRefused.into());
     }
+    output.check_exit("cursor", &parsed, ERROR_PREFIX)?;
     parsed
 }
 
@@ -143,7 +138,7 @@ fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
         "{}",
-        crate::contract::shell_refusal("cursor", &role.name, false)
+        crate::contract::shell_refusal("cursor", &role.name)
     );
     Ok(())
 }
@@ -184,12 +179,21 @@ fn headless_cmd(
     cmd
 }
 
-/// Writable state for the sandboxed CLI: `~/.cursor` (created when missing) and, when it exists,
-/// `~/.config/cursor`.
-fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
+/// Writable state for the sandboxed CLI: `~/.cursor` and `~/.grok` (both created when missing)
+/// and, when it exists, `~/.config/cursor`.
+///
+/// The CLI is now Grok Build (`agent` points to `~/.grok/bin/agent-host`) and writes its folder
+/// trust, sessions and background-service socket under `~/.grok`. Which subfolders it needs was
+/// not verified, so the whole folder is bound read-write, login file included. Other agents'
+/// sandboxes hide it (`SECRET_PATHS`).
+pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     let home = roomia_platform::fs::canonicalize(home).context("could not resolve Cursor home")?;
     let mut dirs = Vec::new();
-    for (relative, create) in [(".cursor", true), (".config/cursor", false)] {
+    for (relative, create) in [
+        (".cursor", true),
+        (".grok", true),
+        (".config/cursor", false),
+    ] {
         let path = home.join(relative);
         match fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(
@@ -462,6 +466,7 @@ mod tests {
                 error.contains(&format!("{name} role has no shell")),
                 "{error}"
             );
+            assert!(error.contains("senior with read_only: true"));
         }
         Ok(())
     }
@@ -571,11 +576,15 @@ mod tests {
         let home = tempfile::tempdir()?;
         let dirs = state_dirs(home.path())?;
         let base = roomia_platform::fs::canonicalize(home.path())?;
-        assert_eq!(dirs, [base.join(".cursor")]);
+        assert_eq!(dirs, [base.join(".cursor"), base.join(".grok")]);
         fs::create_dir_all(home.path().join(".config/cursor"))?;
         assert_eq!(
             state_dirs(home.path())?,
-            [base.join(".cursor"), base.join(".config/cursor")]
+            [
+                base.join(".cursor"),
+                base.join(".grok"),
+                base.join(".config/cursor")
+            ]
         );
         fs::remove_dir(home.path().join(".cursor"))?;
         fs::write(home.path().join(".cursor"), "")?;
@@ -620,7 +629,12 @@ mod tests {
         let result = format!(
             r#"{{"type":"result","subtype":"error","is_error":true,"result":"{LIMIT_TEXT}","session_id":"chat-4"}}"#
         );
-        for output in [failed(&result, ""), failed("", LIMIT_TEXT)] {
+        let partial = r#"{"type":"result","session_id":"s","result":"partial"}"#;
+        for output in [
+            failed(&result, ""),
+            failed("", LIMIT_TEXT),
+            failed(partial, LIMIT_TEXT),
+        ] {
             let error = finish_call(&output, parse(&output.stdout), record).unwrap_err();
             assert!(error.is::<QuotaRefused>(), "{error:#}");
         }
@@ -636,7 +650,12 @@ mod tests {
         let now = Utc::now();
         let record = || -> Result<()> { panic!("only a usage limit is recorded") };
         let result = r#"{"type":"result","subtype":"error","is_error":true,"result":"Model not available: nope"}"#;
-        for output in [failed(result, ""), failed("", "Error: not logged in")] {
+        let partial = r#"{"type":"result","session_id":"s","result":"You hit your usage limit"}"#;
+        for output in [
+            failed(result, ""),
+            failed("", "Error: not logged in"),
+            failed(partial, "fatal error"),
+        ] {
             let error = finish_call(&output, parse(&output.stdout), record).unwrap_err();
             assert!(!error.is::<QuotaRefused>(), "{error:#}");
         }

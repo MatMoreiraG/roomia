@@ -180,7 +180,7 @@ fn read_marker_at(room: &File) -> Result<Option<RoomId>> {
 }
 
 /// Create (if missing) and open the directory `name` inside the verified directory `parent`.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn open_child_directory(parent: &File, name: &std::ffi::OsStr) -> Result<File> {
     use nix::{
         errno::Errno,
@@ -198,7 +198,7 @@ pub(crate) fn open_child_directory(parent: &File, name: &std::ffi::OsStr) -> Res
     };
     let directory = match open() {
         Err(Errno::ENOENT) => {
-            match mkdirat(parent, name, Mode::from_bits_truncate(0o777)) {
+            match mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
                 Ok(()) | Err(Errno::EEXIST) => {}
                 Err(error) => {
                     return Err(error)

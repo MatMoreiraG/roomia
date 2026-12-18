@@ -22,13 +22,13 @@ impl Elicitation {
         let form = params["capabilities"]["elicitation"]
             .as_object()
             .is_some_and(|spec| spec.is_empty() || spec.get("form").is_some_and(Value::is_object));
-        self.0.lock().unwrap().form = form && matches!(version, "2025-11-25" | "2025-06-18");
+        super::lock(&self.0).form = form && matches!(version, "2025-11-25" | "2025-06-18");
     }
 
     pub(super) fn ask(&self, message: &str, write: &impl Fn(Option<Value>)) -> Option<bool> {
         let (sender, receiver) = mpsc::channel();
         let id = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = super::lock(&self.0);
             if !state.form || state.closed {
                 return None;
             }
@@ -49,7 +49,7 @@ impl Elicitation {
             }
         })));
         let reply = receiver.recv_timeout(Duration::from_secs(120)).ok();
-        self.0.lock().unwrap().pending.remove(&id);
+        super::lock(&self.0).pending.remove(&id);
         let result = &reply?["result"];
         match result["action"].as_str()? {
             "accept" => result["content"]["confirm"].as_bool(),
@@ -61,14 +61,14 @@ impl Elicitation {
     pub(super) fn response(&self, response: Value) {
         if response["jsonrpc"] == "2.0"
             && let Some(id) = response["id"].as_str()
-            && let Some(sender) = self.0.lock().unwrap().pending.remove(id)
+            && let Some(sender) = super::lock(&self.0).pending.remove(id)
         {
             let _ = sender.send(response);
         }
     }
 
     pub(super) fn close(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = super::lock(&self.0);
         state.closed = true;
         state.pending.clear();
     }

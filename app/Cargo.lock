@@ -4449,6 +4449,7 @@ version = "3.10.0-prototype"
 dependencies = [
  "anyhow",
  "chrono",
+ "ed25519-dalek",
  "gpui",
  "gpui_platform",
  "libc",
@@ -4461,6 +4462,7 @@ dependencies = [
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",
+ "url",
 ]
 
 [[package]]

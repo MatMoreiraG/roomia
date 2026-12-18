@@ -23,7 +23,7 @@ You talk to one leader. It hands work to the plans you already pay for, and you 
 1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot or agy. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`).
 2. The leader starts by reading the room: `room_status`, the board, the minutes and a handoff if the last leader left one.
 3. For a goal with several parts, the leader proposes a plan (`roomia plan propose`). A plan is a list of tasks with separate file paths, so the tasks can run at the same time without touching each other.
-4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, a reason and the plan it belongs to (`"plan": {"id": "PLAN_ID", "task": 1}`). A call outside a plan says why: `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. `plan_dispatch` starts every ready task of a plan with its saved prompt.
+4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, and a reason. A call that belongs to a plan can link it (`"plan": {"id": "PLAN_ID", "task": 1}`); the link is optional. `plan_dispatch` starts every ready task of a plan with its saved prompt.
 5. The leader can name the account, or ask roomia to pick one with `roomia call auto` (`roomia route` shows the choice). The `light`, `medium`, and `heavy` routing tiers in `routing.toml` describe task difficulty. Roomia infers light or heavy from the task text. Use `--tier medium` to request medium explicitly. Weights set the order, quota headroom breaks ties, and an agent at or near a known limit is skipped.
 6. The call returns at once. The job runs in the background in a free chair, and the leader keeps working or keeps talking to you. When the job ends, the leader reads the result, runs the checks it trusts and tells you what happened.
 
@@ -168,7 +168,7 @@ Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go 
 | Local model (llama.cpp) | backlog chores, summaries, classification overnight | No quota, only your power bill. A 32k context window and slow. |
 | Devin, free plan | well-scoped edits and reading when the others are busy | A daily and a weekly allowance, read from the CLI's own `/usage` screen. On the free plan only the SWE flash model (`swe-2-flash`) and the CLI default work; the other models answer that they need Pro. |
 
-Cursor has a free plan. roomia reads its usage screen, but a free Cursor plan once showed 0% while real calls were refused, so treat those readings with care. TODO: the real free-tier numbers for Cursor.
+The Cursor CLI is now Grok Build. Its Free plan reports one usage percent from `agent usage` and a monthly reset date. That percent is what is used, measured by making one small call and reading it again (2% became 3%). The Free plan accepts only the model `grok-4.7-medium` and refuses `auto`. roomia reads the usage screen at most every 10 minutes. Cursor publishes no token allowance for the Free plan, so no absolute number is given. A usage-limit failure counts as a limit, as for the other agents.
 
 When OpenCode, agy or Devin answers that it hit a usage limit, roomia counts that as a limit and not as a failure, and an automatic call moves to the next agent. Cursor works the same way: a usage-limit failure is recorded as a limit, and its quota reads as limited until the saved reset.
 
@@ -190,15 +190,49 @@ Tested on Arch Linux with Hyprland, and about 90% of the testing has been done w
 
 ## Install
 
-Linux first, and early. Copy the snippet below and give your agents a room. On Windows, use the installer script instead ([INSTALL.md](INSTALL.md), "Path C: Windows").
+Linux first, and early. On Windows, use the installer script instead ([INSTALL.md](INSTALL.md), "Path C: Windows").
 
-```bash
-git clone https://github.com/MatMoreiraG/roomia.git
-cd roomia
-cargo install --path crates/roomia-cli
-```
+1. Install Rust 1.89 or newer. The workspace uses edition 2024 and `rust-version = "1.89"` in `Cargo.toml`. CI builds on the stable toolchain.
 
-See [INSTALL.md](INSTALL.md) for requirements, building the app and a first run.
+2. Install the system packages. These are the names CI installs on Linux:
+
+   ```bash
+   sudo apt-get install -y git bubblewrap curl build-essential
+   ```
+
+   For the desktop app, also install its development libraries, the list CI uses:
+
+   ```bash
+   sudo apt-get install -y libfontconfig-dev libfreetype-dev libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev
+   ```
+
+3. bubblewrap is required, not optional. Headless calls run inside it, and roomia looks for it at `/usr/bin/bwrap`. On Ubuntu 24.04 it also needs unprivileged user namespaces, which AppArmor blocks by default. This is the setting CI uses. It relaxes a protection for the whole system, not only for roomia; INSTALL.md explains the trade-off and how to undo it:
+
+   ```bash
+   sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+   ```
+
+4. Clone the repository and build:
+
+   ```bash
+   git clone https://github.com/MatMoreiraG/roomia.git
+   cd roomia
+   cargo build --release -p roomia-cli
+   cargo build --release --manifest-path app/Cargo.toml   # optional: the desktop app
+   ```
+
+5. Put the binaries on your PATH by name. The status line, the MCP server and the app all look for `roomia` on PATH:
+
+   ```bash
+   install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
+   ```
+
+   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH.
+
+6. Install and log in to at least one agent CLI, such as Claude Code or Codex, before `roomia call`. With no agent CLI installed or logged in, `roomia call auto` fails.
+
+See [INSTALL.md](INSTALL.md) for the full guide, other distributions and a first run.
 
 ## Why
 
@@ -237,9 +271,9 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 
 `roomia agents --manual [agent]` prints the bundled cards that tell the leader what each agent is good at. Put what you learn about an agent in `~/.config/roomia/agents/<name>.md` and every room shows it.
 
-Every `roomia call` and MCP `call_agent` specifies plan membership. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
+A `roomia call` or MCP `call_agent` may name the plan it belongs to. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
 
-For standalone work, use `--plan none --reason "standalone: investigate a separate report"` or send `"plan": "none", "reason": "standalone: investigate a separate report"` in MCP. The reason must start with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`; several jobs sharing one goal belong in a plan with linked calls. Room status shows these reasons under `outside_plan_reasons`, keyed by job ID, even while a plan has open tasks.
+Without `plan`, the call is standalone. A `--reason` is optional. A reason that starts with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>` is still recorded and shows in room status under `outside_plan_reasons`, keyed by job ID.
 
 ## What else it does
 
@@ -264,7 +298,7 @@ target/release/roomia --room ./room quota
 
 ```bash
 target/release/roomia --room ./room call auto "write unit tests for parse_header in src/header.rs" \
-  --plan none --reason "standalone: standalone test coverage request"
+  --reason "standalone: standalone test coverage request"
 ```
 
 ```bash

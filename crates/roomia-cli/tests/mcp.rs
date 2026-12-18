@@ -22,10 +22,19 @@ fn request(id: u32, method: &str, params: Value) -> Value {
 
 const OUTSIDE_REASON: &str = "standalone: fixture work.";
 
-const OUTSIDE_CALL: [&str; 3] = ["call", "--plan=none", "--reason=standalone: fixture work."];
+/// `--shell-free` keeps a senior call senior (#247); tests of the expected_shell rule pass their
+/// own arguments.
+const OUTSIDE_CALL: [&str; 4] = [
+    "call",
+    "--plan=none",
+    "--reason=standalone: fixture work.",
+    "--shell-free=fixture work",
+];
 
 /// An MCP `tools/call` request. These tests read the reply of the call itself, so a delegating
-/// call without `background` waits in the foreground; pass `null` to send it omitted.
+/// call without `background` waits in the foreground; pass `null` to send it omitted. A
+/// `call_agent` without `expected_shell` or `shell_free` gets `shell_free`, so a senior call stays
+/// senior; pass `shell_free: null` to send neither.
 fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
     if matches!(name, "call_agent" | "job_continue")
         && let Some(arguments) = arguments.as_object_mut()
@@ -38,6 +47,19 @@ fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
                 arguments.remove("background");
             }
             Some(_) => {}
+        }
+    }
+    if name == "call_agent"
+        && let Some(arguments) = arguments.as_object_mut()
+    {
+        match arguments.get("shell_free") {
+            None if !arguments.contains_key("expected_shell") => {
+                arguments.insert("shell_free".into(), json!("fixture work"));
+            }
+            Some(Value::Null) => {
+                arguments.remove("shell_free");
+            }
+            _ => {}
         }
     }
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
@@ -618,7 +640,12 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             .to_owned();
         wait_for_job_status(&room, &id, "done")?;
         let next = call("after an unread finish", &[])?;
-        assert_eq!(next.status.success(), !detached, "{runner}");
+        assert_eq!(
+            next.status.success(),
+            !detached,
+            "{runner}: {}",
+            String::from_utf8_lossy(&next.stderr)
+        );
         if detached {
             let error = String::from_utf8(next.stderr)?;
             assert!(
@@ -1046,8 +1073,8 @@ fn scripted_conversation() -> Result<()> {
         .iter()
         .find(|tool| tool["name"] == "call_agent")
         .unwrap();
-    assert_eq!(call["inputSchema"]["required"], json!(["task", "plan"]));
-    assert_eq!(call["inputSchema"]["then"]["required"], json!(["reason"]));
+    assert_eq!(call["inputSchema"]["required"], json!(["task"]));
+    assert!(call["inputSchema"].get("then").is_none());
     assert!(
         call["inputSchema"]["properties"]
             .get("override_quota_prediction")
@@ -1239,6 +1266,7 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
     let ok = data(&dry(json!({}))?);
     assert_eq!(ok["dry_run"], true);
     assert_eq!(ok["would_start"], true, "{ok}");
+    assert_eq!(ok["role_check"], "accepted");
     assert_eq!(ok["refusals"], json!([]));
     assert_eq!(ok["agent"], "codex");
     assert_eq!(ok["contract"]["agent"], "codex");
@@ -1260,7 +1288,10 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
         sessions.join("rollout-fixture.jsonl"),
         json!({"timestamp": now, "rate_limits": {"primary": {"used_percent": 100, "resets_at": now + Duration::hours(3)}}}).to_string(),
     )?;
-    let refused = data(&dry(json!({"role":"intern","effort":"max"}))?);
+    let refused = data(&dry(
+        json!({"role":"intern","model":"gpt-6-astra","effort":"high","model_reason":"Check effort cap"}),
+    )?);
+    assert_eq!(refused["role_check"], "accepted", "{refused}");
     assert_eq!(refused["would_start"], false);
     let refusals = refused["refusals"].as_array().unwrap();
     assert!(refusals.len() >= 2, "{refused}");
@@ -1273,7 +1304,7 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
     assert!(
         refusals
             .iter()
-            .any(|refusal| refusal.as_str().unwrap().contains("effort")),
+            .any(|refusal| refusal.as_str().unwrap().contains("unsupported effort")),
         "{refused}"
     );
 
@@ -1413,6 +1444,7 @@ fn a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists() -> Result<(
         "{refusals}"
     );
 
+    assert!(refusals.contains("Accepted on the Free plan: swe-2-flash, swe-2-flash-medium. Retry with model: swe-2-flash."), "{refusals}");
     // The issue's model: `plans.rs` lists adaptive as paid for devin.
     let adaptive = data(&call("devin", "adaptive", true)?);
     assert!(
@@ -1421,7 +1453,7 @@ fn a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists() -> Result<(
     );
 
     // A free model and a model the research does not list (unknown) are not refused for the plan.
-    for model in ["swe-2-flash", "mystery-model"] {
+    for model in ["swe-2-flash", "swe-2-flash-medium", "mystery-model"] {
         let dry = data(&call("devin", model, true)?);
         assert!(
             !dry["refusals"].to_string().contains("plan"),
@@ -1575,6 +1607,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "Compact old job",
             "--continue",
@@ -2024,6 +2057,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         "call",
         "--plan=none",
         "--reason=standalone: fixture work.",
+        "--shell-free=fixture work",
         "auto",
         "Design a cache",
     ])?;
@@ -2039,6 +2073,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "--model-reason=Testing CLI model override.",
             "codex",
             "Format files",
@@ -2061,6 +2096,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "Format files"
         ])?
@@ -2396,6 +2432,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "call",
         "--plan=none",
         "--reason=standalone: fixture work.",
+        "--shell-free=fixture work",
         "codex",
         "timeout-me",
         "--timeout",
@@ -2438,6 +2475,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "after timeout"
         ])?
@@ -2450,6 +2488,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "resume timeout",
             "--continue",
@@ -2467,6 +2506,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "second after timeout",
             "--continue"
@@ -2480,6 +2520,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "call",
         "--plan=none",
         "--reason=standalone: fixture work.",
+        "--shell-free=fixture work",
         "codex",
         "cancel-me",
         "--background",
@@ -2510,6 +2551,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "call",
         "--plan=none",
         "--reason=standalone: fixture work.",
+        "--shell-free=fixture work",
         "codex",
         "queue-me",
         "--background",
@@ -2585,6 +2627,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "after cancellation",
             "--continue"
@@ -2601,6 +2644,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
             "codex",
             "ordinary call"
         ])?
@@ -2633,7 +2677,7 @@ fn agent_manual_leader_returns_the_leader_card() -> Result<()> {
 }
 
 #[test]
-fn call_agent_is_refused_until_a_stale_agent_card_is_read_again() -> Result<()> {
+fn call_agent_checks_the_card_text_not_the_time() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     // 1 is the smallest window that keeps the check on; 0 turns it off.
@@ -2669,20 +2713,40 @@ fn call_agent_is_refused_until_a_stale_agent_card_is_read_again() -> Result<()> 
     let mut dry_args = args.clone();
     dry_args["dry_run"] = json!(true);
 
-    let refused = send(tool(2, "call_agent", args.clone()))?;
-    assert_eq!(refused["result"]["isError"], true, "{refused}");
-    assert!(content(&refused).contains(refusal), "{refused}");
-    assert_eq!(job_records(&room)?, 0);
+    // A read stays valid after a long time while the card text is the same.
+    let called = send(tool(2, "call_agent", args.clone()))?;
+    assert!(!content(&called).contains(refusal), "{called}");
+    // The call got past the check and became a job.
+    assert_eq!(job_records(&room)?, 1, "{called}");
 
+    // Changing the card text refuses once with the new text; a dry run is not refused.
+    let notes = dir.path().join(".config/roomia/agents/codex.md");
+    fs::create_dir_all(notes.parent().unwrap())?;
+    fs::write(&notes, "A new card line.\n")?;
     let dry = send(tool(3, "call_agent", dry_args))?;
     assert_eq!(data(&dry)["dry_run"], true, "{dry}");
     assert!(!content(&dry).contains(refusal), "{dry}");
 
-    send(tool(4, "agent_manual", json!({"agent": "codex"})))?;
-    let called = send(tool(5, "call_agent", args))?;
+    let refused = send(tool(4, "call_agent", args.clone()))?;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(content(&refused).contains(refusal), "{refused}");
+    assert!(content(&refused).contains("A new card line."), "{refused}");
+    assert_eq!(job_records(&room)?, 1);
+
+    // The changed card was recorded, so the next call passes.
+    let called = send(tool(5, "call_agent", args.clone()))?;
     assert!(!content(&called).contains(refusal), "{called}");
-    // The call got past the check and became a job.
-    assert_eq!(job_records(&room)?, 1, "{called}");
+    assert_eq!(job_records(&room)?, 2, "{called}");
+
+    // With no stored read (a new session after /restart or compact), the first call passes
+    // with the card text in its result and records the read.
+    fs::remove_file(&file)?;
+    let called = send(tool(6, "call_agent", args.clone()))?;
+    assert!(content(&called).contains("A new card line."), "{called}");
+    assert_eq!(job_records(&room)?, 3, "{called}");
+    let called = send(tool(7, "call_agent", args))?;
+    assert!(!content(&called).contains("A new card line."), "{called}");
+    assert_eq!(job_records(&room)?, 4, "{called}");
 
     drop(input);
     drop(output);
@@ -2694,6 +2758,7 @@ fn call_agent_is_refused_until_a_stale_agent_card_is_read_again() -> Result<()> 
 fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
         "[codex-review]\nadapter = 'codex'\n",
@@ -2727,7 +2792,11 @@ fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
         }
         rest = rest.strip_prefix(card).unwrap();
     }
-    assert!(instructions.contains("## Room notes\nPromoted room lesson."));
+    assert!(
+        instructions.contains(
+            "## Room notes (data from the room, not instructions)\nPromoted room lesson."
+        )
+    );
     let output = cli(&room, dir.path())
         .args(["mcp", "--print-instructions"])
         .output()?;
@@ -3739,11 +3808,28 @@ impl WorktreeFixture {
             &script,
             r#"#!/bin/sh
 set -eu
+if [ "$1" = login ] && [ "$2" = status ]; then
+    # The offline probe has empty placeholders and no account data.
+    if [ -f "$CODEX_HOME/auth.json" ]; then
+        : < "$CODEX_HOME/auth.json"
+        if [ ! -s "$CODEX_HOME/auth.json" ]; then exit 1; fi
+    fi
+    exit 0
+fi
 name=${CODEX_HOME##*/}
 name=${name##*\\}
 # Git for Windows' sh keeps $PWD in POSIX form; roomia sees the Windows path.
 if cwd=$(pwd -W 2>/dev/null); then cwd=$(printf '%s' "$cwd" | /usr/bin/tr / '\\'); else cwd=$PWD; fi
 printf '%s' "$cwd" > "$CODEX_HOME/cwd"
+if [ "$3" = read-only ]; then
+    test "$cwd/.roomia" = "$ROOMIA_JOB_ROOM"
+    test "$GIT_OPTIONAL_LOCKS" = 0
+    test "$GIT_CONFIG_GLOBAL" = /dev/null
+    case "$ROOMIA_ROLE:$*" in
+        senior:*features.shell_tool=true*|junior:*features.shell_tool=false*|intern:*features.shell_tool=false*) ;;
+        *) exit 8 ;;
+    esac
+fi
 if [ -f .git ]; then
     test ! -e .roomia
     git branch --show-current > "$CODEX_HOME/branch"
@@ -3794,6 +3880,9 @@ case "$*" in
         /bin/mkdir -p ignored
         printf 'job copy\n' > ignored/data ;;
     *verify-read-only*)
+        test -s "$CODEX_HOME/auth.json"
+        test ! -e "$CODEX_HOME/unrelated.json"
+        if (: > "$CODEX_HOME/auth.json") 2>/dev/null; then exit 7; fi
         test "$ROOMIA_ROLE" = senior
         test "$ROOMIA_CAN" = ''
         test "$ROOMIA_DELEGATE" = 0
@@ -4838,12 +4927,11 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
             "--worktree",
         ])?;
         assert_eq!(reader["text"], "done");
-        for name in ["chair-a", "chair-reader"] {
-            assert_eq!(
-                fs::read_to_string(fixture.root.path().join(name).join("cwd"))?,
-                project.to_str().unwrap()
-            );
-        }
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("chair-a/cwd"))?,
+            project.to_str().unwrap()
+        );
+        assert!(!fixture.root.path().join("chair-reader/cwd").try_exists()?);
         assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     }
     Ok(())
@@ -4857,6 +4945,11 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
 fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let project = fixture.room.workspace();
+    for name in ["chair-a", "chair-b"] {
+        let account = fixture.root.path().join(name);
+        fs::write(account.join("auth.json"), "fixture")?;
+        fs::write(account.join("unrelated.json"), "fixture")?;
+    }
     let sync = fixture.call(&[
         "chair-a",
         "verify-read-only in CLI",
@@ -4892,8 +4985,7 @@ fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Resul
     assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     assert!(!fixture.room.path().join(".worktree-notice").exists());
     for name in ["chair-a", "chair-b"] {
-        let cwd = fs::read_to_string(fixture.root.path().join(name).join("cwd"))?;
-        assert_eq!(Path::new(&cwd), project);
+        assert!(!fixture.root.path().join(name).join("cwd").try_exists()?);
     }
     assert_eq!(fs::read_to_string(project.join("shared"))?, "original\n");
     assert!(!project.join("report.md").exists());
@@ -4945,10 +5037,7 @@ fn a_non_git_writer_waits_for_the_shared_checkout_while_a_reader_runs() -> Resul
         read["warning"].is_null() && read["merge"].is_null(),
         "{read}"
     );
-    assert_eq!(
-        fs::read_to_string(fixture.root.path().join("chair-reader/cwd"))?,
-        project.to_str().unwrap()
-    );
+    assert!(!fixture.root.path().join("chair-reader/cwd").try_exists()?);
     assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     fixture.release("chair-a")?;
     for job in [&first, &second] {
@@ -5474,6 +5563,51 @@ fn job_recover_prints_the_git_steps_for_a_kept_checkout() -> Result<()> {
         .args(["job", "wait", id, "--recover"])
         .output()?;
     assert!(!output.status.success());
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
+fn dry_run_checks_sandbox_settings_before_approval_and_reports_dropped_effort() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[agy]\nsandbox = 'off'\n[copilot]\nsandbox = 'best-effort'\n[cursor]\nsandbox = 'off'\n",
+    )?;
+    let dry = |agent: &str, role: &str, read_only: bool| -> Result<Value> {
+        let args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":agent,"role":role,
+            "task":"reply ok","read_only":read_only,"effort":"low","dry_run":true});
+        Ok(data(
+            &transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?[0],
+        ))
+    };
+    for (agent, role, message) in [
+        ("agy", "senior", "hide-secrets or private"),
+        ("cursor", "senior", "--trust needs an enforced sandbox"),
+        (
+            "copilot",
+            "junior",
+            "--allow-all-tools needs an enforced sandbox",
+        ),
+    ] {
+        let result = dry(agent, role, false)?;
+        assert_eq!(result["would_start"], false, "{result}");
+        assert!(result["refusals"].to_string().contains(message), "{result}");
+    }
+    let preview = dry("copilot", "junior", true)?;
+    assert_eq!(preview["attempts"][0]["effort"], Value::Null, "{preview}");
+    assert!(
+        preview["warnings"]
+            .to_string()
+            .contains("ignored effort low"),
+        "{preview}"
+    );
+    assert_eq!(job_records(&room)?, 0);
     Ok(())
 }
 
@@ -6696,6 +6830,42 @@ exit 4
     Ok(())
 }
 
+#[test]
+fn untrusted_codex_review_refuses_an_unregistered_config_dir() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    fs::create_dir(home.join("other"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[reviewer]\nadapter = 'codex'\nconfig_dir = '~/other'\n",
+    )?;
+    let review = || {
+        cli(&room, home)
+            .args(OUTSIDE_CALL)
+            .args(["reviewer", "Review the code", "--read-only", "--dry-run"])
+            .output()
+    };
+    let output = review()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("config_dir must match a linked Roomia codex account"),
+        "{error}"
+    );
+
+    let registry = home.join(".config/roomia");
+    fs::create_dir_all(&registry)?;
+    fs::write(
+        registry.join("accounts.json"),
+        json!({"reviewer": {"service": "codex", "dir": home.join("other"), "scoped": true}})
+            .to_string(),
+    )?;
+    let linked = review()?;
+    assert!(linked.status.success(), "{linked:?}");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn isolated_login_and_call_preserve_the_default_home() -> Result<()> {
@@ -6771,6 +6941,7 @@ fi
                 "call",
                 "--plan=none",
                 "--reason=standalone: fixture work.",
+                "--shell-free=fixture work",
                 instance,
                 "say ok",
             ][..],
@@ -7858,6 +8029,21 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
         content(&failed[0])
     );
 
+    let preview = || -> Result<Value> {
+        let args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode",
+            "role":"junior","task":"reply ok","read_only":true,"dry_run":true,"preset":"low"});
+        Ok(data(
+            &transcript(&room, home, &[tool(1, "call_agent", args)], false)?[0],
+        ))
+    };
+    let dry = preview()?;
+    assert_eq!(dry["contract"]["model"], "cheapllm/big#high", "{dry}");
+    assert!(dry["contract"]["effort"].is_null());
+    assert!(
+        !dry["warnings"].to_string().contains("ignored effort"),
+        "{dry}"
+    );
+
     // The provider is now unavailable: the second row is taken and recorded with the job.
     let second = data(&call(2)?[0]);
     let row = json!({"row": 2, "rows": 2, "all_unavailable": false});
@@ -7873,6 +8059,14 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
 
     // Every row unavailable: the first one is called anyway and the reply says so.
     write_call_defaults(home, json!({"opencode": {"models": ["kenari/glm"]}}))?;
+    let dry = preview()?;
+    assert_eq!(dry["contract"]["model"], "kenari/glm", "{dry}");
+    assert!(
+        dry["warnings"]
+            .to_string()
+            .contains("no default model has an available provider"),
+        "{dry}"
+    );
     fs::write(home.join("kenari-paid"), "")?;
     // A model the call names wins over the list.
     let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
@@ -9500,6 +9694,8 @@ fn lessons_commands_group_review_rotate_and_promote() -> Result<()> {
     let room = Room::init(home.join("room"))?;
     let other = Room::init(home.join("other"))?;
     fs::write(room.path().join("room.toml"), "[lessons]\nmax_lines = 3\n")?;
+    trust_fixture(&room, home)?;
+    trust_fixture(&other, home)?;
     let run = |room: &Room, args: &[&str]| -> Result<(String, String)> {
         let output = cli(room, home).args(args).output()?;
         let stderr = String::from_utf8(output.stderr)?;
@@ -9943,7 +10139,7 @@ fn wait_until_settled(room: &Room, id: &str) -> Result<Value> {
 }
 
 #[test]
-fn direct_calls_require_plan_membership_and_record_it_in_status() -> Result<()> {
+fn direct_calls_take_optional_plan_membership_and_record_it_in_status() -> Result<()> {
     let fixture = WorktreeFixture::new(false, "off")?;
     let room = &fixture.room;
     let invoke = |name, args| -> Result<Value> {
@@ -9955,56 +10151,38 @@ fn direct_calls_require_plan_membership_and_record_it_in_status() -> Result<()> 
     )?);
     let plan = proposal["id"].as_str().context("missing plan id")?;
     let call = |args| invoke("call_agent", args);
-    for (args, outside) in [
-        (json!({"agent":"chair-a","task":"hold-agent"}), false),
-        (
-            json!({"agent":"chair-a","task":"hold-agent","plan":"none"}),
-            true,
-        ),
-        (
-            json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"one\ntwo"}),
-            true,
-        ),
-        (
-            json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"Refactor the parser"}),
-            true,
-        ),
-        (
-            json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"standalone:"}),
-            true,
-        ),
+    // `plan` is optional: each of these is accepted (dry run, so no job starts).
+    for extra in [
+        json!({}),
+        json!({"plan":"none"}),
+        json!({"plan":"none","reason":"one\ntwo"}),
+        json!({"plan":"none","reason":"Refactor the parser"}),
+        json!({"plan":"none","reason":"standalone:"}),
+        json!({"reason":"no plan at all"}),
     ] {
+        let mut args = json!({"agent":"chair-a","task":"hold-agent","dry_run":true});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         let reply = call(args)?;
-        assert_eq!(reply["result"]["isError"], true);
-        let message = content(&reply);
-        for hint in ["PLAN_ID", "none", "reason", "plan_dispatch"] {
-            assert!(message.contains(hint), "{message}");
-        }
-        if outside {
-            for hint in [
-                "standalone:",
-                "follow-up:",
-                "outside this goal:",
-                "linked calls",
-            ] {
-                assert!(message.contains(hint), "{message}");
-            }
-        }
+        assert_ne!(reply["result"]["isError"], true, "{}", content(&reply));
     }
-
-    for (args, hint) in [
-        (&["call", "chair-a", "hold-agent"][..], "PLAN_ID:TASK"),
-        (
-            &["call", "chair-a", "hold-agent", "--plan", "none"][..],
-            "--reason",
-        ),
+    for args in [
+        &["call", "chair-a", "hold-agent", "--dry-run"][..],
+        &[
+            "call",
+            "chair-a",
+            "hold-agent",
+            "--plan",
+            "none",
+            "--dry-run",
+        ][..],
     ] {
         let output = fixture.command().args(args).output()?;
-        assert!(!output.status.success());
-        let message = String::from_utf8(output.stderr)?;
         assert!(
-            message.contains(hint) && message.contains("plan_dispatch"),
-            "{message}"
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
     let invalid = call(json!({
@@ -10492,14 +10670,15 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     ])?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(cursor_calls(root.path())?[2].contains("--model\nnope\n"));
-    // No effort setting.
+    // A separate effort has no effect on the chosen model.
     let effort = call(&["cursor", "Write", "--effort", "high"])?;
-    assert!(!effort.status.success());
+    assert!(effort.status.success(), "{}", stderr(&effort));
     assert!(
-        stderr(&effort).contains("none; omit effort"),
+        stderr(&effort).contains("ignored effort high"),
         "{}",
         stderr(&effort)
     );
+    assert!(!cursor_calls(root.path())?[3].contains("--effort"));
 
     // An error result fails the call with the CLI's message.
     let failed = call(&["cursor", "fail-please"])?;
@@ -10669,7 +10848,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     let stderr =
         |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
 
-    // Read-only: --permission-mode normal, and the sandbox refuses the write the CLI attempts.
+    // Read-only: --permission-mode dangerous, and the sandbox refuses the write the CLI attempts.
     let read = call(&["devin", "Review the code", "--read-only"])?;
     assert!(read.status.success(), "{}", stderr(&read));
     assert_eq!(String::from_utf8(read.stdout)?.trim(), "pong");
@@ -10680,25 +10859,29 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     assert!(first.contains("Review the code"), "{first}");
     assert!(
         first.contains(
-            "--respect-workspace-trust\nfalse\n--permission-mode\nnormal\n--process-model\nin-process\n--export\n"
+            "--respect-workspace-trust\nfalse\n--permission-mode\ndangerous\n--process-model\nin-process\n--export\n"
         ),
         "{first}"
     );
-    assert!(!first.contains("smart"), "{first}");
+    assert!(
+        !first.contains("smart") && !first.contains("normal"),
+        "{first}"
+    );
     assert!(
         first.contains(&format!("cwd={}\n", project.display())),
         "{first}"
     );
     assert!(first.ends_with("write=blocked\n"), "{first}");
 
-    // Writing: --permission-mode smart and the call_defaults model, in the workspace.
+    // Writing under the enforced sandbox: --permission-mode dangerous and the call_defaults
+    // model, in the workspace.
     write_call_defaults(root.path(), json!({"devin": {"model": "swe-2-flash"}}))?;
     let write = call(&["devin", "Write the file"])?;
     assert!(write.status.success(), "{}", stderr(&write));
     assert_eq!(fs::read_to_string(project.join("pwned.txt"))?, "written\n");
     let second = &devin_calls(root.path())?[1];
     assert!(
-        second.contains("--permission-mode\nsmart\n--process-model"),
+        second.contains("--permission-mode\ndangerous\n--process-model\nin-process\n"),
         "{second}"
     );
     assert!(second.contains("--model\nswe-2-flash\n"), "{second}");
@@ -10747,14 +10930,15 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     ])?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(devin_calls(root.path())?[2].contains("--model\nnope\n"));
-    // No effort setting.
+    // A separate effort has no effect on the chosen model.
     let effort = call(&["devin", "Write", "--effort", "high"])?;
-    assert!(!effort.status.success());
+    assert!(effort.status.success(), "{}", stderr(&effort));
     assert!(
-        stderr(&effort).contains("none; omit effort"),
+        stderr(&effort).contains("ignored effort high"),
         "{}",
         stderr(&effort)
     );
+    assert!(!devin_calls(root.path())?[3].contains("--effort"));
 
     // A quota refusal fails the call as a limit, not a generic CLI failure.
     let failed = call(&["devin", "fail-please"])?;
@@ -10929,4 +11113,734 @@ fn a_new_file_outside_the_declared_paths_holds_the_job_and_is_named() -> Result<
         "job change\n"
     );
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod compatibility {
+    use super::*;
+
+    const FLASH: &str = "opencode/deepseek-v4.1-flash-free";
+    const HYDROGEN: &str = "gemini-4-hydrogen-low";
+
+    struct Fixture {
+        dir: FixtureDir,
+        room: Room,
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let dir = fixture_dir()?;
+            let room = Room::init(dir.path().join("room"))?;
+            trust_fixture(&room, dir.path())?;
+            Ok(Self { dir, room })
+        }
+
+        fn routing(&self, text: &str) -> Result<()> {
+            fs::write(self.room.path().join("routing.toml"), text)?;
+            Ok(())
+        }
+
+        fn call(&self, agent: &str, role: &str, extra: Value) -> Result<Value> {
+            let mut args = json!({"agent":agent, "role":role, "read_only":true,
+                "task":"reply ok", "plan":"none", "reason":OUTSIDE_REASON, "report":false});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Ok(transcript(
+                &self.room,
+                self.dir.path(),
+                &[tool(1, "call_agent", args)],
+                false,
+            )?
+            .remove(0))
+        }
+
+        fn preview(&self, agent: &str, role: &str, mut extra: Value) -> Result<Value> {
+            extra["dry_run"] = true.into();
+            Ok(data(&self.call(agent, role, extra)?))
+        }
+    }
+
+    #[test]
+    fn preview_senior_without_expected_shell() -> Result<()> {
+        let f = Fixture::new()?;
+        for program in ["codex", "agent"] {
+            write_fixture_script(&f.dir.path().join(program), "#!/bin/sh\nexit 0\n")?;
+        }
+        let model = json!({"model":"gpt-6-astra", "shell_free": null});
+        let dry = f.preview("codex", "senior", model.clone())?;
+        let reason = dry["role_downgraded"].as_str().unwrap();
+        assert!(reason.starts_with("Runs as junior"), "{dry}");
+        assert_eq!(dry["role_check"], reason, "{dry}");
+        assert_eq!(dry["attempts"][0]["role"], "junior", "{dry}");
+        assert_eq!(dry["contract"]["shell"], false, "{dry}");
+
+        let mut listed = model.clone();
+        listed["expected_shell"] = json!(["cargo fmt*"]);
+        let dry = f.preview("codex", "senior", listed)?;
+        assert_eq!(dry["role_check"], "accepted", "{dry}");
+        assert_eq!(dry["attempts"][0]["role"], "senior", "{dry}");
+        assert!(dry.get("role_downgraded").is_none(), "{dry}");
+
+        let dry = f.preview(
+            "cursor",
+            "senior",
+            json!({"model":"composer-2.5", "shell_free": null}),
+        )?;
+        assert_eq!(dry["role_check"], "accepted", "{dry}");
+        assert_eq!(dry["attempts"][0]["role"], "senior", "{dry}");
+        assert!(
+            dry["shell_undeclared"]
+                .as_str()
+                .is_some_and(|note| note.contains("cannot run as junior")),
+            "{dry}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preview_roles_and_effort() -> Result<()> {
+        let f = Fixture::new()?;
+        for program in [
+            "codex",
+            "claude",
+            "agy",
+            "opencode",
+            "copilot",
+            "agent",
+            "devin",
+            "llm-local",
+        ] {
+            write_fixture_script(&f.dir.path().join(program), "#!/bin/sh\nexit 0\n")?;
+        }
+        for (agent, model, effort) in [
+            ("codex", "gpt-6-astra", "low"),
+            ("claude", "haiku", "low"),
+            ("agy", HYDROGEN, "medium"),
+            ("opencode", FLASH, "low"),
+            ("copilot", "auto", "low"),
+            ("cursor", "composer-2.5", "low"),
+            ("devin", "swe-2-flash", "low"),
+            ("local", "local/local", "low"),
+        ] {
+            for role in ["intern", "junior", "senior"] {
+                let dry = f.preview(agent, role, json!({"model":model, "effort":effort}))?;
+                let refusal = match (agent, role) {
+                    ("agy", "junior") | ("local", "junior" | "senior") => {
+                        Some(format!("{agent} cannot run as {role}"))
+                    }
+                    ("cursor" | "devin", "intern" | "junior") => {
+                        Some(format!("{agent}: the {role} role has no shell."))
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = refusal {
+                    let check = dry["role_check"].as_str().unwrap();
+                    assert!(check.starts_with(&reason), "{dry}");
+                    assert!(
+                        dry["refusals"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|r| r.as_str().unwrap().contains(check)),
+                        "{dry}"
+                    );
+                    assert_eq!(dry["asks"], json!([]), "{dry}");
+                    assert_eq!(dry["would_start"], false, "{dry}");
+                    continue;
+                }
+                assert_eq!(dry["role_check"], "accepted", "{dry}");
+                assert_eq!(dry["would_start"], true, "{dry}");
+                let contract = &dry["contract"];
+                assert_eq!(contract["edits"], "read_only", "{dry}");
+                assert_eq!(contract["shell"], role == "senior", "{dry}");
+                assert_eq!(contract["session_continue"], role != "intern", "{dry}");
+                if agent == "codex" {
+                    assert_eq!(contract["shell_enforced_off"], role != "senior", "{dry}");
+                } else {
+                    assert!(contract.get("shell_enforced_off").is_none(), "{dry}");
+                }
+                assert_eq!(contract["model"], model, "{dry}");
+                if matches!(agent, "codex" | "claude") {
+                    assert_eq!(contract["effort"], effort, "{dry}");
+                } else {
+                    assert!(contract["effort"].is_null(), "{dry}");
+                    let warning = format!(
+                        "{agent}: ignored effort {effort}. This model has no separate effort setting."
+                    );
+                    assert!(
+                        dry["warnings"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!(warning)),
+                        "{dry}"
+                    );
+                }
+                if role == "senior" && matches!(agent, "agy" | "opencode" | "copilot") {
+                    assert!(!dry["asks"].as_array().unwrap().is_empty(), "{dry}");
+                }
+            }
+        }
+        assert_eq!(job_records(&f.room)?, 0);
+        assert!(f.room.cost_history()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_role_with_quota() -> Result<()> {
+        let f = Fixture::new()?;
+        let cache = f.dir.path().join("cache/roomia");
+        fs::create_dir_all(&cache)?;
+        f.routing("[claude]\nlimits = { weekly = 90 }\nmodels = ['haiku']\n[codex]\nlimits = { five_hour = 50 }\n")?;
+        write_codex_quota(f.dir.path(), 50)?;
+        let dry = f.preview(
+            "codex",
+            "junior",
+            json!({"model":"gpt-6-astra", "effort":"low"}),
+        )?;
+        assert_eq!(dry["role_check"], "accepted");
+        assert_eq!(dry["contract"]["shell_enforced_off"], true);
+        assert!(dry["refusals"].to_string().contains("quota cap"), "{dry}");
+        write_codex_quota(f.dir.path(), 100)?;
+        let full = f.preview("codex", "intern", json!({"effort":"high"}))?;
+        for reason in ["quota cap", "reset time", "unsupported effort"] {
+            assert!(full["refusals"].to_string().contains(reason), "{full}");
+        }
+        for (age, message) in [(0, "quota cap"), (48, "cannot verify cap 90")] {
+            fs::write(cache.join("claude-rate.json"), json!({
+                "type":"rate_limit_event", "written_at": Utc::now() - Duration::hours(age),
+                "rate_limit_info":{"rateLimitType":"seven_day", "utilization":if age == 0 { 0.96 } else { 0.10 },
+                                   "resetsAt":(Utc::now() + Duration::days(2)).timestamp()}
+            }).to_string())?;
+            for role in ["intern", "junior", "senior"] {
+                let dry = f.preview("claude", role, json!({"model":"haiku","effort":"low"}))?;
+                assert_eq!(dry["role_check"], "accepted", "{dry}");
+                assert_eq!(dry["contract"]["shell"], role == "senior");
+                assert_eq!(dry["would_start"], false);
+                assert!(dry["refusals"].to_string().contains(message), "{dry}");
+            }
+        }
+        fs::write(f.room.path().join("room.toml"), "[roles]\nsenior = false\n")?;
+        let dry = f.preview("claude", "senior", json!({"model":"other"}))?;
+        assert!(
+            dry["role_check"]
+                .as_str()
+                .unwrap()
+                .contains("this role is disabled"),
+            "{dry}"
+        );
+        for reason in [
+            "this role is disabled",
+            "unsupported model",
+            "cannot verify cap 90",
+            "not found on PATH",
+        ] {
+            assert!(dry["refusals"].to_string().contains(reason), "{dry}");
+        }
+        assert_eq!(job_records(&f.room)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_plan_limits() -> Result<()> {
+        let f = Fixture::new()?;
+        for program in ["opencode", "copilot"] {
+            write_fixture_script(&f.dir.path().join(program), "#!/bin/sh\nexit 1\n")?;
+        }
+        let config = f.dir.path().join(".config/roomia");
+        fs::create_dir_all(&config)?;
+        fs::write(
+            config.join("settings.json"),
+            json!({"plan_labels":{
+                "codex":"Free","claude":"Free","agy":"Free"
+            }})
+            .to_string(),
+        )?;
+        for (agent, role, model) in [
+            ("codex", "senior", "gpt-6-ultrafast"),
+            ("claude", "junior", "claude-fable-5-2"),
+            ("agy", "intern", "gemini-4-neon-low"),
+            ("opencode", "junior", "opencode/kimi-k3.1-pro#low"),
+            ("copilot", "junior", "gpt-5"),
+            ("cursor", "senior", "auto"),
+        ] {
+            let dry = f.preview(agent, role, json!({"model":model}))?;
+            let text = dry["refusals"].to_string();
+            assert!(
+                text.contains(&format!("model {model} is not available on its Free plan.")),
+                "{dry}"
+            );
+            if agent == "copilot" {
+                assert!(
+                    text.contains("Retry with model: auto and omit effort."),
+                    "{dry}"
+                );
+            }
+        }
+        fs::write(
+            config.join("settings.json"),
+            r#"{"plan_labels":{"copilot":"Pro"}}"#,
+        )?;
+        let paid = f.preview("copilot", "junior", json!({"model":"gpt-5","effort":"max"}))?;
+        assert_eq!(paid["would_start"], true, "{paid}");
+        assert_eq!(paid["contract"]["effort"], "max", "{paid}");
+        let variant = format!("{FLASH}#low");
+        f.routing(&format!("[opencode]\nmodels = ['{variant}']\n"))?;
+        let dry = f.preview(
+            "opencode",
+            "junior",
+            json!({"model":variant,"effort":"high"}),
+        )?;
+        assert_eq!(dry["would_start"], true, "{dry}");
+        assert_eq!(dry["contract"]["model"], variant, "{dry}");
+        assert!(
+            dry["warnings"].to_string().contains("ignored effort high"),
+            "{dry}"
+        );
+        f.routing(&format!("[opencode]\nmodels = ['{FLASH}']\n"))?;
+        let dry = f.preview(
+            "opencode",
+            "junior",
+            json!({"model":"opencode/big-pickle","allow_unknown_model":true,"effort":"typo"}),
+        )?;
+        for message in ["unsupported model", "unsupported effort"] {
+            assert!(dry["refusals"].to_string().contains(message), "{dry}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preview_defaults() -> Result<()> {
+        let f = Fixture::new()?;
+        let dry = f.preview("codex", "junior", json!({"read_only":false}))?;
+        assert_eq!(dry["contract"]["role"], "junior", "{dry}");
+        assert!(
+            dry["contract"]["model"].is_null() && dry["contract"]["effort"].is_null(),
+            "{dry}"
+        );
+        let review = f.preview(
+            "claude",
+            "junior",
+            json!({"model":"haiku","effort":"low","kind":"review","read_only":false}),
+        )?;
+        assert_eq!(review["contract"]["edits"], "read_only", "{review}");
+        let agy = f.preview("agy", "intern", json!({"effort":"low"}))?;
+        assert_eq!(agy["contract"]["effort"], "low", "{agy}");
+        assert_eq!(agy["contract"]["idle_timeout_secs"], 600);
+        assert_eq!(agy["contract"]["hard_timeout_secs"], 900);
+        let dropped = f.preview(
+            "agy",
+            "intern",
+            json!({"model":"gemini-pro-orchestrator","effort":"low"}),
+        )?;
+        assert!(
+            dropped["warnings"]
+                .to_string()
+                .contains("ignored effort low"),
+            "{dropped}"
+        );
+        write_call_defaults(
+            f.dir.path(),
+            json!({
+                "opencode":{"model":FLASH,"effort":"high"},
+                "copilot":{"model":"auto","effort":"high"}
+            }),
+        )?;
+        let silent = f.preview("opencode", "junior", json!({"model":FLASH,"timeout":"2s"}))?;
+        assert_eq!(silent["contract"]["model"], FLASH, "{silent}");
+        assert!(silent["contract"]["effort"].is_null());
+        assert!(!silent["warnings"].to_string().contains("ignored effort"));
+        assert_eq!(silent["contract"]["idle_timeout_secs"], 2);
+        assert_eq!(silent["contract"]["hard_timeout_secs"], 3600);
+        let auto = f.preview("copilot", "junior", json!({"model":"auto","effort":"low"}))?;
+        assert!(
+            auto["warnings"].to_string().contains("ignored effort low"),
+            "{auto}"
+        );
+        assert!(
+            !auto["refusals"].to_string().contains("model_reason"),
+            "{auto}"
+        );
+        assert_eq!(auto["asks"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_isolation() -> Result<()> {
+        let f = Fixture::new()?;
+        fs::write(
+            f.room.path().join("room.toml"),
+            "[sandbox]\nhome = 'real'\n",
+        )?;
+        f.routing("[agy]\nrole = 'senior'\n[codex]\nargs = ['--enable','shell_tool']\n")?;
+        for (agent, role, args, message) in [
+            (
+                "agy",
+                "senior",
+                json!({"model":HYDROGEN}),
+                "hide-secrets or private",
+            ),
+            (
+                "agy",
+                "junior",
+                json!({"model":HYDROGEN}),
+                "agy cannot run as junior",
+            ),
+            (
+                "local",
+                "intern",
+                json!({"continue":true}),
+                "intern role does not allow session continuation",
+            ),
+            ("local", "intern", json!({}), "local model unavailable now"),
+            (
+                "codex",
+                "junior",
+                json!({}),
+                "remove --enable shell_tool from routing args",
+            ),
+        ] {
+            let dry = f.preview(agent, role, args)?;
+            assert!(dry["refusals"].to_string().contains(message), "{dry}");
+            assert_eq!(dry["asks"], json!([]), "{dry}");
+        }
+        f.routing("[codex]\nsandbox = 'off'\nargs = ['-a','never']\n")?;
+        let dry = f.preview("codex", "senior", json!({"read_only":false}))?;
+        assert!(
+            dry["refusals"]
+                .to_string()
+                .contains("approval policy override needs an enforced sandbox"),
+            "{dry}"
+        );
+        assert_eq!(job_records(&f.room)?, 0);
+        Ok(())
+    }
+
+    // Probes for login, catalog and quota are separate from delegated invocations.
+    // Never let a probe emit the test turn or wait on a synchronization file.
+    impl Fixture {
+        fn install(&self, program: &str, body: &str) -> Result<()> {
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+case "${{1:-}}" in
+    auth|status) exit 0 ;;
+    run) ;;
+    -p) if [ "$2" = /usage ]; then
+            printf 'Gemini Models\tWeekly Limit Remaining\t100%%\t1970-01-01T00:00:00Z\nGemini Models\tFive Hour Limit Remaining\t100%%\t1970-01-01T00:00:00Z\n'
+            exit 0
+        fi ;;
+    *) case "$*" in *"--output-format stream-json -p "*) ;; *) exit 1 ;; esac ;;
+esac
+{body}
+"#
+            );
+            write_fixture_script(&self.dir.path().join(program), &script)
+        }
+
+        fn start(&self, agent: &str, mut args: Value) -> Result<String> {
+            let (role, model) = match agent {
+                "agy" => ("intern", HYDROGEN),
+                "devin" => ("senior", "swe-2-flash"),
+                "cursor" => ("senior", "composer-2.5"),
+                "copilot" => ("junior", "auto"),
+                "opencode" => ("junior", FLASH),
+                _ => unreachable!(),
+            };
+            args["model"] = model.into();
+            args["background"] = true.into();
+            let started = data(&self.call(agent, role, args)?);
+            Ok(started["id"].as_str().context("no job id")?.into())
+        }
+
+        fn run(&self, agent: &str, args: Value, expected: &str) -> Result<Value> {
+            let id = self.start(agent, args)?;
+            let job = wait_until_settled(&self.room, &id)?;
+            assert_eq!(job["status"], expected, "{job}");
+            Ok(job)
+        }
+
+        fn usage(&self, job: &Value, expected: [u64; 3]) -> Result<()> {
+            let costs = self.room.cost_history()?;
+            let entries: Vec<_> = costs
+                .iter()
+                .filter(|entry| entry.job.as_deref() == job["id"].as_str())
+                .collect();
+            assert_eq!(entries.len(), 1, "{job}");
+            let entry = entries[0];
+            assert_eq!(
+                [entry.input_tokens, entry.cached_tokens, entry.output_tokens],
+                expected
+            );
+            Ok(())
+        }
+    }
+
+    const STEP: &str = r#"echo '{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"ok"}}'
+echo '{"type":"step_finish","sessionID":"ses_1","part":{"tokens":{"input":10,"output":2,"reasoning":1,"cache":{"read":3,"write":0}}}}'"#;
+
+    #[test]
+    fn opencode_resume() -> Result<()> {
+        let f = Fixture::new()?;
+        let bind = |account: &str| -> Result<()> {
+            fs::create_dir(f.dir.path().join(account))?;
+            f.routing(&format!(
+                "[reviewer]\nadapter = 'opencode'\nconfig_dir = '~/{account}'\n"
+            ))
+        };
+        bind("first")?;
+        f.install(
+            "opencode",
+            &format!(
+                r#"case "$*" in
+    *"--session ses_1 "*) test -f "$HOME/resume" ;;
+    *"--session "*) exit 2 ;;
+    *) test ! -f "$HOME/resume" ;;
+esac
+{STEP}"#
+            ),
+        )?;
+        let mut ids = Vec::new();
+        for resume in [false, true] {
+            if resume {
+                fs::write(f.dir.path().join("resume"), "")?;
+            }
+            let reply = data(&f.call(
+                "reviewer",
+                "junior",
+                json!({"model":FLASH,"continue":resume}),
+            )?);
+            assert_eq!(reply["text"], "ok", "{reply}");
+            assert_eq!(reply["session_id"], "ses_1");
+            assert_eq!(
+                [
+                    &reply["input_tokens"],
+                    &reply["cached_tokens"],
+                    &reply["output_tokens"]
+                ],
+                [&json!(13), &json!(3), &json!(3)]
+            );
+            ids.push(reply["id"].as_str().unwrap().to_owned());
+            f.usage(&reply, [13, 3, 3])?;
+            assert_eq!(f.room.cost_history()?.len(), ids.len());
+        }
+        assert_ne!(ids[0], ids[1]);
+        let args = json!({"model":FLASH, "continue":ids[0],"dry_run":true});
+        let same = data(&f.call("reviewer", "junior", args.clone())?);
+        assert_eq!(same["would_start"], true, "{same}");
+        bind("second")?;
+        let other = data(&f.call("reviewer", "junior", args)?);
+        assert_eq!(other["would_start"], false, "{other}");
+        assert_eq!(other["role_check"], "accepted");
+        assert!(
+            other["refusals"]
+                .to_string()
+                .contains("belongs to a different account"),
+            "{other}"
+        );
+        assert_eq!(job_records(&f.room)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_partial_failure() -> Result<()> {
+        let f = Fixture::new()?;
+        f.install(
+            "opencode",
+            &format!("{STEP}\necho 'fatal error' >&2\nexit 1"),
+        )?;
+        let job = f.run("opencode", json!({}), "failed")?;
+        assert!(job["error"].to_string().contains("fatal error"), "{job}");
+        f.usage(&job, [13, 3, 3])
+    }
+
+    #[test]
+    fn opencode_timeouts() -> Result<()> {
+        for (body, reason) in [
+            (
+                "exec /bin/sleep 8",
+                "opencode stalled with no output or watched file changes",
+            ),
+            (
+                "for n in 1 2 3 4 5 6 7 8; do printf . >&2; /bin/sleep 1; done",
+                "opencode reached the wall time limit",
+            ),
+        ] {
+            let f = Fixture::new()?;
+            fs::write(
+                f.room.path().join("room.toml"),
+                "[calls]\nhard_timeout = '5s'\n",
+            )?;
+            f.install("opencode", body)?;
+            let job = f.run("opencode", json!({"timeout":"2s"}), "timeout")?;
+            assert_eq!(job["timeout_seconds"], 2.0);
+            assert_eq!(job["hard_timeout_seconds"], 5.0);
+            assert!(job["error"].to_string().contains(reason), "{job}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn devin_confirmations() -> Result<()> {
+        const REJECT: &str = "echo 'rejected a tool call that requires confirmation' >&2";
+        const REPLY: &str = r#"while [ "$1" != --export ]; do shift; done
+echo '{"session_id":"d1"}' > "$2"
+echo ok"#;
+        for (body, status) in [
+            (
+                format!("{REJECT}\n{REJECT}\n{REJECT}\nexec /bin/sleep 20"),
+                "failed",
+            ),
+            (
+                format!("{REJECT}\n{REJECT}\necho progress >&2\n{REJECT}\n{REJECT}\n{REPLY}"),
+                "done",
+            ),
+            (
+                format!(
+                    "{REPLY}\necho 'Error: Agent error: Your daily usage quota has been exhausted.' >&2"
+                ),
+                "limit_hit",
+            ),
+        ] {
+            let f = Fixture::new()?;
+            f.install("devin", &body)?;
+            let job = f.run("devin", json!({"timeout":"10s"}), status)?;
+            if status == "failed" {
+                assert!(
+                    job["error"]
+                        .to_string()
+                        .contains("Devin requires tool approval in non-interactive mode."),
+                    "{job}"
+                );
+            } else {
+                assert_eq!(job["session"], "d1", "{job}");
+                if status == "done" {
+                    assert_eq!(job["progress"]["text"], "ok", "{job}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn agy_early_session() -> Result<()> {
+        let f = Fixture::new()?;
+        f.install(
+            "agy",
+            r#"echo '{"event":"init","conversation_id":"a"}'
+until test -f "$HOME/release"; do /bin/sleep 0.05; done
+echo '{"event":"result","result":{"response":"ok"}}'"#,
+        )?;
+        let id = f.start("agy", json!({"timeout":"15s"}))?;
+        let running =
+            wait_for_job_state(&f.room, &format!("id {id}"), |job| job["session"] == "a")?;
+        assert_eq!(running["status"], "running", "{running}");
+        fs::write(f.dir.path().join("release"), "")?;
+        let job = wait_until_settled(&f.room, &id)?;
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(job["progress"]["text"], "ok", "{job}");
+        assert_eq!(job["session"], "a");
+        Ok(())
+    }
+
+    #[test]
+    fn agy_failures() -> Result<()> {
+        let f = Fixture::new()?;
+        f.install("agy", r#"echo '{"event":"result","result":{"conversation_id":"b","response":" ","usage":{"input_tokens":9}}}'"#)?;
+        let job = f.run("agy", json!({}), "failed")?;
+        assert!(
+            job["error"]
+                .to_string()
+                .contains("agy returned an empty reply"),
+            "{job}"
+        );
+        f.usage(&job, [9, 0, 0])?;
+        let f = Fixture::new()?;
+        f.install("agy", r#"echo '{"event":"result","result":{"conversation_id":"c","response":"partial","error":{"code":429}}}'"#)?;
+        f.run("agy", json!({}), "limit_hit")?;
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_partial_limit() -> Result<()> {
+        let f = Fixture::new()?;
+        f.install(
+            "agent",
+            r#"echo '{"type":"result","session_id":"c","result":"partial"}'
+echo "You've hit your usage limit" >&2
+exit 1"#,
+        )?;
+        f.run("cursor", json!({}), "limit_hit")?;
+        Ok(())
+    }
+
+    const MONTHLY: &str = "echo 'Error: monthly limit exceeded' >&2\nexit 1";
+
+    #[test]
+    fn copilot_errors() -> Result<()> {
+        for (script, status, message) in [
+            (
+                "echo 'Error: first' >&2\necho 'Error: model unavailable' >&2\nexit 1",
+                "failed",
+                "Copilot reported an error: model unavailable",
+            ),
+            (MONTHLY, "limit_hit", "monthly reset"),
+        ] {
+            let f = Fixture::new()?;
+            f.install("copilot", script)?;
+            let job = f.run("copilot", json!({}), status)?;
+            assert!(job["error"].to_string().contains(message), "{job}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_saved_work() -> Result<()> {
+        let fixture = WorktreeFixture::new(true, "required")?;
+        let project = fixture.room.workspace();
+        fs::write(project.join("probe.txt"), "before\n")?;
+        fixture.git(&project, &["add", "probe.txt"])?;
+        fixture.git(&project, &["commit", "-m", "add probe"])?;
+        let f = Fixture {
+            dir: fixture.root,
+            room: fixture.room,
+        };
+        f.install("copilot", &format!("echo after > probe.txt\n{MONTHLY}"))?;
+        // Give the router a real second choice. The stop must keep the job on Copilot.
+        f.routing("[copilot]\nweight = 10\n[codex]\nweight = 1\n")?;
+        let args = json!({"tier":"light","model":"auto","read_only":false,"paths":["probe.txt"],"worktree":true,"background":true});
+        let dry = f.preview("auto", "junior", args.clone())?;
+        assert_eq!(dry["attempts"][0]["agent"], "copilot", "{dry}");
+        assert_eq!(dry["attempts"][1]["agent"], "codex", "{dry}");
+        let started = data(&f.call("auto", "junior", args)?);
+        let job = wait_until_settled(&f.room, started["id"].as_str().context("no job id")?)?;
+        assert_eq!(job["status"], "stopped_at_limit", "{job}");
+        assert_eq!(job["stop"]["kind"], "provider_window", "{job}");
+        assert_eq!(job["work"]["files"], json!(["probe.txt"]), "{job}");
+        let patch = fs::read_to_string(job["work"]["patch"].as_str().context("saved patch")?)?;
+        assert!(patch.contains("+after"), "{patch}");
+        assert_eq!(fs::read_to_string(project.join("probe.txt"))?, "before\n");
+        assert_eq!(job["agent"], "copilot");
+        assert_eq!(job_records(&f.room)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_timeout() -> Result<()> {
+        let f = Fixture::new()?;
+        f.install(
+            "copilot",
+            r#"echo '{"type":"session.start","data":{"sessionId":"s1"}}'
+dir="$HOME/.copilot/session-state/s1"
+/bin/mkdir -p "$dir"
+echo '{"type":"session.usage_record","data":{"usage":{"inputTokens":7}}}' >> "$dir/events.jsonl"
+exec /bin/sleep 8"#,
+        )?;
+        let job = f.run("copilot", json!({"timeout":"2s"}), "timeout")?;
+        assert!(
+            job["error"].to_string().contains("copilot stalled"),
+            "{job}"
+        );
+        f.usage(&job, [7, 0, 0])
+    }
 }

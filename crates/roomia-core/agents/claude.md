@@ -8,3 +8,4 @@ summary: Strongest for ambiguous, architectural or review-heavy work; heavier fi
 - Use `kind` on `call_agent` and `route` to pick agents that list that kind in `routes = [...]` in routing.toml.
 - The quota is usually the leader's own, so every call competes with the leader's turns. Check `quota` before heavy use.
 - The intern role caps effort at medium and turns Bash off.
+- A senior call needs `expected_shell` (such as `cargo fmt*`) or `shell_free`, or it runs as junior. Bash commands outside the list are recorded as `shell_deviations`.

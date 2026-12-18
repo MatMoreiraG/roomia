@@ -273,11 +273,11 @@ pub(crate) fn parse_report(reply: &str) -> Report {
     report
 }
 
-/// What the agent says is still undone, when its reply declares the work unfinished. Cautious on
-/// purpose: most reports list small leftovers under `Left:` (docs, a check not run) and those jobs
-/// are finished. It counts as unfinished only when a line starts with `Blocked:`, when `Left:`
-/// says in words that the task is not finished, or when `Done:` is empty or says nothing while
-/// `Left:` has text. A reply without a recognizable shape counts as finished.
+/// What the agent says is still undone, when its reply declares the work unfinished. `Left:` is
+/// a note and never parks a job on its own (issue 258): most reports list small leftovers there
+/// (docs, a check not run), and an empty `Done:` is no signal either. A reply counts as unfinished
+/// only when a line starts with `Blocked:`, or when `Left:` says in words that the agent could not
+/// finish the task. A reply without a recognizable shape counts as finished.
 pub(crate) fn declared_unfinished(reply: &str) -> Option<String> {
     let report = parse_report(reply);
     if let Some(left) = report.left {
@@ -287,8 +287,8 @@ pub(crate) fn declared_unfinished(reply: &str) -> Option<String> {
         let none = ["nothing", "none", "n/a", "no"]
             .iter()
             .any(|word| lower == *word || lower.starts_with(&format!("{word} ")));
-        if !none {
-            let says_unfinished = [
+        let says_unfinished = !none
+            && [
                 "not finished",
                 "unfinished",
                 "incomplete",
@@ -301,13 +301,8 @@ pub(crate) fn declared_unfinished(reply: &str) -> Option<String> {
             ]
             .iter()
             .any(|phrase| lower.contains(phrase));
-            let done = report.done.as_deref().unwrap_or("").trim().to_lowercase();
-            let done = done.trim_matches(|c: char| !c.is_alphanumeric());
-            let nothing_done = report.state != ReportState::Missing
-                && (done.is_empty() || done == "nothing" || done.starts_with("nothing "));
-            if says_unfinished || nothing_done {
-                return Some(text);
-            }
+        if says_unfinished {
+            return Some(text);
         }
     }
     reply
@@ -1369,11 +1364,9 @@ mod tests {
             unfinished("Done: half.\nLeft: the task is not finished, the retry path is missing"),
             Some("the task is not finished, the retry path is missing".into())
         );
-        // Nothing done and something left.
-        assert_eq!(
-            unfinished("Done: nothing.\nLeft: the whole change"),
-            Some("the whole change".into())
-        );
+        // "Left:" is a note: with nothing under "Done:" it does not park either (issue 258).
+        assert_eq!(unfinished("Done: nothing.\nLeft: the whole change"), None);
+        assert_eq!(unfinished("Done: the fix.\nLeft: follow-up for docs"), None);
         // "Could not" inside a report is not a signal on its own.
         assert_eq!(
             unfinished("Done: the fix.\nWent wrong: could not run the suite.\nLeft: nothing"),

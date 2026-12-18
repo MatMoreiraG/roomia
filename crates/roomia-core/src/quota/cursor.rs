@@ -34,12 +34,12 @@ const WINDOW: &str = "Usage";
 
 /// Whether `Usage: N%` is the share still LEFT (`true`) or the share used (`false`).
 ///
-/// Confirmed 2026-12-13: on the exhausted free plan (calls refused) roomia showed "Usage
-/// 100%", which with this constant means `agent usage` printed `Usage: 0%` — 0% left on an
-/// exhausted plan, so the printed percent is what is LEFT. Read as "used" the same line
-/// would show 0% used, the opposite of the refused calls. If a later reading shows the
-/// other way round, flip this one constant; nothing else depends on it.
-const USAGE_IS_REMAINING: bool = true;
+/// Measured 2026-12-17: after the monthly reset `agent usage` printed `Usage: 2%`, and one
+/// one-word call later it printed `Usage: 3%`. The number rises with use, so it is the share
+/// USED. The 2026-12-13 guess that it was the share left came from a refused call on an
+/// account whose login had just been lost, which was a different cause. If a later reading
+/// shows the other way round, flip this one constant; nothing else depends on it.
+const USAGE_IS_REMAINING: bool = false;
 
 /// Percent used, from the percent `agent usage` printed (see [`USAGE_IS_REMAINING`]).
 fn used_percent(printed: f32, remaining: bool) -> f32 {
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_real_output_as_remaining() {
+    fn parses_the_real_output_as_used() {
         let now = local(2026, 12, 6, 12, 0);
         let usage = parse(FIXTURE, now).unwrap();
         assert_eq!(usage.plan.as_deref(), Some("Free"));
@@ -206,8 +206,8 @@ mod tests {
         assert_eq!(usage.windows.len(), 1);
         let window = &usage.windows[0];
         assert_eq!(window.name, "Usage");
-        // "Usage: 0%" is read as 0% left, so 100% used (see USAGE_IS_REMAINING).
-        assert_eq!(window.used, 100.0);
+        // "Usage: 0%" is 0% used (see USAGE_IS_REMAINING).
+        assert_eq!(window.used, 0.0);
         assert_eq!(window.resets_at, Some(local(2026, 12, 13, 20, 47)));
     }
 
@@ -225,24 +225,22 @@ mod tests {
 
     #[test]
     fn the_exhausted_plan_output_reads_as_fully_used() {
-        // The real output on the exhausted free plan (2026-12-13, calls refused): "Usage: 0%"
-        // is 0% left, so 100% used. The rejected "used" reading would say 0% used.
+        // A fully used allowance prints 100%.
         let now = local(2026, 12, 13, 12, 0);
-        let text = "Plan: Free\nUsage: 0%\nNext reset: December 20, 09:00\n";
+        let text = "Plan: Free\nUsage: 100%\nNext reset: December 20, 09:00\n";
         let usage = parse(text, now).unwrap();
         assert_eq!(usage.windows[0].used, 100.0);
-        assert_eq!(used_percent(0.0, false), 0.0);
+        assert_eq!(used_percent(100.0, true), 0.0);
     }
 
     #[test]
     fn the_fresh_plan_output_reads_as_unused() {
-        // A fresh plan prints the whole allowance left; the rejected "used" reading of the
-        // same line would claim 100% used on a plan that has barely been touched.
+        // Measured 2026-12-17: 2% after the reset, 3% after one call.
         let now = local(2026, 12, 13, 12, 0);
-        let text = "Plan: Free\nUsage: 100%\nNext reset: December 20, 09:00\n";
+        let text = "Plan: Free\nUsage: 2%\nNext reset: December 20, 09:00\n";
         let usage = parse(text, now).unwrap();
-        assert_eq!(usage.windows[0].used, 0.0);
-        assert_eq!(used_percent(100.0, false), 100.0);
+        assert_eq!(usage.windows[0].used, 2.0);
+        assert_eq!(used_percent(2.0, true), 98.0);
     }
 
     #[test]
@@ -271,7 +269,7 @@ mod tests {
         let text = "\u{1b}[1mPlan:\u{1b}[0m Pro\n\u{1b}[32mUsage: 40%\u{1b}[0m\nNext reset: January 1, 00:00\nNote: something else\n";
         let usage = parse(text, now).unwrap();
         assert_eq!(usage.plan.as_deref(), Some("Pro"));
-        assert_eq!(usage.windows[0].used, 60.0);
+        assert_eq!(usage.windows[0].used, 40.0);
         assert_eq!(usage.windows[0].resets_at, Some(local(2027, 1, 1, 0, 0)));
     }
 
@@ -312,7 +310,7 @@ mod tests {
         assert_eq!(quota.agent, "cursor");
         assert_eq!(quota.plan.as_deref(), Some("Free"));
         assert_eq!(quota.windows[0].name, "Usage");
-        assert_eq!(quota.windows[0].used, Reading::Exact(100.0));
+        assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
         assert_eq!(quota.error, None);
     }
 }

@@ -443,6 +443,15 @@ pub fn render_probe(
     out
 }
 
+/// The first kernel log line that reports a GPU out-of-memory or an Xid, trimmed to 300 chars.
+pub fn gpu_cause_line(log: &str) -> Option<String> {
+    log.lines().map(str::trim).find_map(|line| {
+        let nvrm_oom = line.contains("NVRM")
+            && (line.contains("Out of memory") || line.contains("NV_ERR_NO_MEMORY"));
+        (nvrm_oom || line.contains("Xid")).then(|| line.chars().take(300).collect())
+    })
+}
+
 /// Runs a command with a timeout and returns its stdout, or one line saying what went wrong.
 fn run_capped(program: &str, args: &[String], timeout: Duration) -> Result<String, String> {
     let mut child = Command::new(program)
@@ -514,6 +523,23 @@ fn append_journal(stale: &Stale, now: DateTime<Utc>) {
                 kernel.extend(["-b".to_owned(), boot.clone()]);
             }
             kernel.extend(window.iter().cloned());
+            // Only the 60 s before the last heartbeat can name the GPU cause.
+            let mut gpu: Vec<String> = ["-k", "--no-pager", "-q"].map(str::to_owned).to_vec();
+            if let Some(boot) = &stale.other_boot {
+                gpu.extend(["-b".to_owned(), boot.clone()]);
+            }
+            gpu.extend([
+                "--since".to_owned(),
+                format!("@{}", since.timestamp() - 60),
+                "--until".to_owned(),
+                format!("@{}", since.timestamp() + 1),
+            ]);
+            if let Some(line) = run_capped("journalctl", &gpu, PROBE_TIMEOUT)
+                .ok()
+                .and_then(|log| gpu_cause_line(&log))
+            {
+                out.push_str(&format!("\n- likely_cause: {line}\n"));
+            }
             let mut user: Vec<String> = ["--user", "--no-pager", "-q", "-o", "short-iso"]
                 .map(str::to_owned)
                 .to_vec();
@@ -1350,6 +1376,27 @@ mod tests {
         assert!(failed.ends_with("`coredumpctl` failed (exit status: 1): No coredumps found.\n"));
         let empty = render_probe("User journal", "j", &Ok("x\n".into()), &USER_WORDS, 5);
         assert!(empty.contains("(no matching lines)"));
+    }
+
+    #[test]
+    fn gpu_cause_line_matches_nvrm_oom_and_xid_only() {
+        let oom =
+            "  Dec 12 kernel: NVRM: Out of memory (NV_ERR_NO_MEMORY) from _memdescAllocInternal  ";
+        let log = format!("Dec 12 kernel: usb 1-1: reset\n{oom}\nlater");
+        assert_eq!(gpu_cause_line(&log).as_deref(), Some(oom.trim()));
+        assert_eq!(
+            gpu_cause_line("kernel: NVRM: GPU woke\nOut of memory"),
+            None
+        );
+        assert_eq!(gpu_cause_line(""), None);
+        let xid = "kernel: NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus";
+        assert_eq!(gpu_cause_line(xid).as_deref(), Some(xid));
+        assert_eq!(
+            gpu_cause_line(&format!("NVRM Xid {}", "x".repeat(400)))
+                .unwrap()
+                .len(),
+            300
+        );
     }
 
     #[test]

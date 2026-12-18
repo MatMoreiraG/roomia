@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use roomia_core::{
-    adapters::{cursor, devin::QuotaRefused, opencode::FreeLimit},
     call_policy::RoomPolicy,
     events,
     jobs::{Jobs, statusline_jobs},
@@ -270,13 +269,7 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
             }
             Err(error) => {
                 // `calls::call` rechecks the quota at dispatch; a limit hands the task back.
-                let limited = error.is::<FreeLimit>()
-                    || error.is::<QuotaRefused>()
-                    || error.is::<cursor::QuotaRefused>();
-                let mut error: String = format!("{error:#}").chars().take(600).collect();
-                if limited {
-                    error = format!("{agent} is limited, task not started: {error}");
-                }
+                let error = dispatch_error(&agent, &error);
                 dispatch_errors.push((task.n, error.clone()));
                 refused.push(json!({"n": task.n, "agent": agent, "error": error}));
             }
@@ -312,6 +305,26 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
             .into();
     }
     Ok(reply)
+}
+
+fn dispatch_error(agent: &str, error: &anyhow::Error) -> String {
+    let detail: String = format!("{error:#}").chars().take(600).collect();
+    if roomia_core::adapter::provider_refusal(error).is_some() {
+        format!("{agent} is limited: {detail}")
+    } else {
+        detail
+    }
+}
+
+#[test]
+fn dispatch_names_provider_limits_without_claiming_the_call_never_started() {
+    let error =
+        anyhow::Error::new(roomia_core::adapters::cursor::QuotaRefused).context("work saved");
+    assert!(dispatch_error("cursor", &error).starts_with("cursor is limited: work saved"));
+    assert_eq!(
+        dispatch_error("cursor", &anyhow::anyhow!("bad model")),
+        "bad model"
+    );
 }
 
 /// `roomia plan dispatch` and `status` print the summary, then one line per task.

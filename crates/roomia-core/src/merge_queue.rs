@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -34,7 +34,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::{
-    adapter,
+    adapter, admission,
     call_policy::{LandWhenDirty, MergePolicy, OnConflict, ReviewMode, RoomPolicy},
     check::PassedCheck,
     jobs::{self, Jobs},
@@ -56,8 +56,35 @@ pub const EXCERPT_CHARS: usize = 2000;
 const LOG_TAIL_LINES: usize = 5000;
 /// How often a waiting process looks at the queue again.
 const POLL: Duration = Duration::from_millis(50);
+/// How long a gate held for low memory sleeps before it looks again (issue 245).
+const MEM_HOLD_SLEEP: Duration = Duration::from_secs(5);
+/// The longest a gate is held for low memory in total; after that it starts anyway.
+const MEM_HOLD_MAX: Duration = Duration::from_secs(10 * 60);
 /// A dead holder's entry is run again this many times before it is blocked.
 const MAX_RECOVERIES: u32 = 1;
+
+/// Whether a gate about to start waits in the queue (issue 245): free memory is known and under
+/// `floor`, another gate runs and the wait so far is under `max_wait`. The only running gate is
+/// never held, and an unknown amount of memory never holds.
+fn hold_gate(
+    free: Option<u64>,
+    floor: u64,
+    running_gates: usize,
+    waited: Duration,
+    max_wait: Duration,
+) -> bool {
+    free.is_some_and(|free| free < floor) && running_gates > 0 && waited < max_wait
+}
+
+/// The blocked reason of a gate that was killed by SIGKILL or timed out while free memory was
+/// under the floor, in plain words; `None` for any other failure (issue 245).
+fn out_of_memory_reason(run: &TestOutcome, id: &str) -> Option<String> {
+    run.out_of_memory().then(|| {
+        format!(
+            "out of memory while the gate ran; retry with roomia merge retry {id}; nothing landed"
+        )
+    })
+}
 
 /// A sealed job worktree waiting to be merged: the worktree and the head `seal` returned.
 pub struct PendingMerge {
@@ -252,6 +279,10 @@ pub struct MergeQueueView {
     /// This room's jobs whose work reached the branch outside the queue.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub landed_outside: Vec<OutsideMerge>,
+    /// Landings the leader acknowledged (`roomia merge ack`) or made through its own commit
+    /// path: left out of `landed_outside`, kept for `roomia status --all`.
+    #[serde(skip)]
+    pub acknowledged_outside: Vec<OutsideMerge>,
     /// Every entry of the workspace queue, first in line first, for in-process readers (the
     /// app's Merge queue card). Not part of the JSON output.
     #[serde(skip)]
@@ -406,6 +437,10 @@ pub(crate) fn snapshot_with_records(
             });
         }
     }
+    let (acknowledged_outside, landed_outside): (Vec<_>, Vec<_>) = outside
+        .iter()
+        .cloned()
+        .partition(|known| known.outside.acknowledged.is_some());
     Ok(MergeQueueView {
         length,
         testing,
@@ -414,7 +449,8 @@ pub(crate) fn snapshot_with_records(
             .into_iter()
             .filter(|parked| !outside.iter().any(|known| known.id == parked.id))
             .collect(),
-        landed_outside: outside,
+        landed_outside,
+        acknowledged_outside,
         entries,
         branch: checkout_branch(&room.workspace()),
     })
@@ -968,6 +1004,8 @@ enum Tested {
     Nothing,
     /// Tests were not run; the reason says why.
     Unverified(String),
+    /// The test sandbox could not start, so nothing ran: the merge is parked, never landed.
+    SandboxUnavailable(String),
     /// The candidate is the job head the check gate already passed on; nothing ran again.
     Checked(PassedCheck),
     Ran {
@@ -1171,9 +1209,12 @@ impl Step<'_> {
             match platform::test_sandbox(self.room, checkout.path()) {
                 Ok(sandbox) => Some(sandbox),
                 Err(error) => {
-                    let reason = format!("Test sandbox unavailable ({error:#}). Tests skipped.");
+                    let reason = format!(
+                        "Test sandbox unavailable ({error:#}). Tests skipped; the merge is \
+                         parked and nothing landed. Fix the sandbox and run `roomia merge retry`"
+                    );
                     self.log.line(&reason);
-                    return Ok(Tested::Unverified(reason));
+                    return Ok(Tested::SandboxUnavailable(reason));
                 }
             }
         } else {
@@ -1189,13 +1230,17 @@ impl Step<'_> {
                 .map(|note| format!("; {note}"))
                 .unwrap_or_default(),
         ));
+        let admission = policy.admission.gate(self.room.path());
+        if let Some(gate) = &admission {
+            self.hold_for_memory(gate);
+        }
         let opts = RunOpts {
             timeout: policy.merge.test_timeout,
             retry_failed: policy.merge.retry_failed_test,
             kill_pause: test_runner::KILL_PAUSE,
             env: policy.tests.env.clone(),
             tail_lines: LOG_TAIL_LINES,
-            admission: policy.admission.gate(self.room.path()),
+            admission,
         };
         let run = test_runner::run_with_progress(
             checkout.path(),
@@ -1227,6 +1272,29 @@ impl Step<'_> {
             sandboxed: sandbox.is_some() && !run.commands.is_empty(),
             run,
         })
+    }
+
+    /// Holds this gate while free memory is under [`test_runner::GATE_MEM_FLOOR`] and another
+    /// gate runs (issue 245), for at most [`MEM_HOLD_MAX`]; then it starts anyway.
+    fn hold_for_memory(&self, gate: &admission::Gate) {
+        let began = Instant::now();
+        let mut noted = false;
+        while hold_gate(
+            roomia_platform::memory::available(),
+            test_runner::GATE_MEM_FLOOR,
+            admission::running_gates(gate),
+            began.elapsed(),
+            MEM_HOLD_MAX,
+        ) && !self.cancel.requested()
+        {
+            if !noted {
+                noted = true;
+                self.log
+                    .line("holding the gate: low free memory while another gate runs");
+            }
+            self.phase("waiting for memory");
+            thread::sleep(MEM_HOLD_SLEEP);
+        }
     }
 
     /// The outcome fields that come from the test step.
@@ -1280,7 +1348,10 @@ impl Step<'_> {
                 .iter()
                 .map(|command| command.counts.map(|counts| counts.passed + counts.failed))
                 .sum();
-        } else if matches!(tested, Tested::Unverified(_)) {
+        } else if matches!(
+            tested,
+            Tested::Unverified(_) | Tested::SandboxUnavailable(_)
+        ) {
             outcome.tests_run = Some(0);
         }
         if outcome.tests_run == Some(0) {
@@ -1514,10 +1585,18 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             return Ok(review);
         }
         let worktree = &step.pending.worktree;
+        if let Tested::SandboxUnavailable(reason) = &tested {
+            let mut outcome = step.tested(MergeState::Parked, reason.clone(), &tested, &policy);
+            outcome.tested = commit;
+            outcome.retests = retests;
+            return Ok(outcome);
+        }
         if let Tested::Ran { run, .. } = &tested
             && !run.is_passed()
         {
-            let reason = if run.state == TestState::TimedOut {
+            let reason = if let Some(reason) = out_of_memory_reason(run, &step.entry.id) {
+                reason
+            } else if run.state == TestState::TimedOut {
                 format!(
                     "a test command timed out after {} s on the candidate; nothing landed",
                     policy.merge.test_timeout.as_secs()
@@ -1589,7 +1668,10 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         MergeState::Accepted,
                         "the room branch already holds the job's work".to_owned(),
                     ),
-                    Tested::Unverified(reason) => (MergeState::AcceptedUnverified, reason.clone()),
+                    // A sandbox failure was parked above and never reaches the landing.
+                    Tested::Unverified(reason) | Tested::SandboxUnavailable(reason) => {
+                        (MergeState::AcceptedUnverified, reason.clone())
+                    }
                     Tested::Checked(_) => (
                         MergeState::Accepted,
                         "the check gate passed on this commit; landed without running the \
@@ -2212,6 +2294,17 @@ fn project_head(room: &Room) -> Result<String> {
     git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])
 }
 
+/// The job's sealed head changes nothing against the room branch: its tree equals the tree at
+/// the merge base with the room checkout's HEAD (also true when the head is already on it).
+pub fn adds_nothing(room: &Room, id: &str) -> Result<bool> {
+    let pending = PendingMerge::load(room, id)?;
+    let path = pending.worktree.path.as_path();
+    let room_head = project_head(room)?;
+    let base = git_text(path, &["merge-base", &room_head, &pending.head])?;
+    Ok(git_text(path, &["rev-parse", &format!("{base}^{{tree}}")])?
+        == git_text(path, &["rev-parse", &format!("{}^{{tree}}", pending.head)])?)
+}
+
 /// The job head is on the room branch (an ancestor of the room checkout's HEAD).
 fn on_branch(room: &Room, head: &str) -> Result<bool> {
     let project = roomia_platform::fs::canonicalize(room.workspace())?;
@@ -2351,8 +2444,6 @@ fn git(path: &Path) -> Command {
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use std::time::Instant;
-
     use nix::{
         sys::{
             signal::{Signal, kill, killpg},
@@ -2363,6 +2454,89 @@ mod tests {
 
     use super::*;
     use crate::{adapter::Config, workspace::Holds};
+
+    const FLOOR: u64 = test_runner::GATE_MEM_FLOOR;
+    const SEC: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_gate_is_held_only_for_low_memory_beside_another_gate() {
+        let max = MEM_HOLD_MAX;
+        // Low memory and another gate running: hold.
+        assert!(hold_gate(Some(FLOOR - 1), FLOOR, 1, SEC, max));
+        assert!(hold_gate(Some(0), FLOOR, 3, SEC, max));
+        // Never the only running gate.
+        assert!(!hold_gate(Some(0), FLOOR, 0, SEC, max));
+        // Enough memory, exactly the floor, or unknown memory never holds.
+        assert!(!hold_gate(Some(FLOOR), FLOOR, 2, SEC, max));
+        assert!(!hold_gate(Some(FLOOR * 4), FLOOR, 2, SEC, max));
+        assert!(!hold_gate(None, FLOOR, 2, SEC, max));
+    }
+
+    #[test]
+    fn a_held_gate_starts_anyway_after_the_longest_wait() {
+        let max = MEM_HOLD_MAX;
+        assert!(hold_gate(Some(0), FLOOR, 1, max - SEC, max));
+        assert!(!hold_gate(Some(0), FLOOR, 1, max, max));
+        assert!(!hold_gate(Some(0), FLOOR, 1, max + SEC, max));
+    }
+
+    fn run_of(killed: bool, timed_out: bool, low_memory: bool) -> TestOutcome {
+        let state = if timed_out {
+            TestState::TimedOut
+        } else {
+            TestState::Failed
+        };
+        TestOutcome {
+            state,
+            counts: None,
+            excerpt: String::new(),
+            reason: None,
+            commands: vec![test_runner::TestCommandOutcome {
+                folder: PathBuf::new(),
+                command: "cargo test".into(),
+                state,
+                status: None,
+                timed_out,
+                killed,
+                low_memory,
+                retried: false,
+                excerpt: String::new(),
+                counts: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_kill_or_timeout_under_low_memory_blocks_as_out_of_memory() {
+        for (killed, timed_out) in [(true, false), (false, true)] {
+            let reason = out_of_memory_reason(&run_of(killed, timed_out, true), "abc12")
+                .expect("out of memory");
+            assert!(
+                reason.starts_with(
+                    "out of memory while the gate ran; retry with roomia merge retry abc12"
+                ),
+                "{reason}"
+            );
+            assert!(!reason.contains("signal"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_kill_or_timeout_with_enough_memory_or_a_plain_failure_keeps_its_wording() {
+        assert_eq!(
+            out_of_memory_reason(&run_of(true, false, false), "abc12"),
+            None
+        );
+        assert_eq!(
+            out_of_memory_reason(&run_of(false, true, false), "abc12"),
+            None
+        );
+        // Low memory alone, without a kill or timeout, is not an out-of-memory block.
+        assert_eq!(
+            out_of_memory_reason(&run_of(false, false, true), "abc12"),
+            None
+        );
+    }
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -2986,6 +3160,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
     fn resolver_agent_gets_a_fresh_session_in_the_conflicted_checkout() -> Result<()> {
         let (fx, outcome, _, _) = conflict_resolution(
             "on_conflict = 'resolver'\nresolver_agent = 'cursor'",
@@ -3003,6 +3181,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
     fn failed_or_unresolved_calls_park_the_original_job() -> Result<()> {
         for (action, reason) in [
             (FakeResolution::Fail, "fake resolver failed"),
@@ -3030,6 +3212,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
     fn a_failed_gate_parks_the_resolved_checkout() -> Result<()> {
         let (fx, outcome, id, parent) = conflict_resolution(
             "on_conflict = 'resolver'\nresolver_agent = 'cursor'",
@@ -3084,7 +3270,8 @@ mod tests {
         assert!(matches!(entry.candidate, Some(Candidate::FastForward(_))));
         kill(child, Signal::SIGKILL)?;
         assert!(matches!(waitpid(child, None)?, WaitStatus::Signaled(..)));
-        let _ = killpg(Pid::from_raw(shell.unwrap()), Signal::SIGKILL);
+        let group = roomia_platform::process::checked_group(i64::from(shell.unwrap()))?;
+        let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
         assert_eq!(
             fx.head()?,
             fx.base,
@@ -3282,7 +3469,7 @@ mod tests {
                 jobs.finish_merge(id, false, outcome.reason)?;
                 assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "blocked");
                 // A job the check gate blocks never enters the queue, so its record still names
-                // its chair; the retry frees it (issue 108).
+                // its chair; the retry's gate run keeps it (issue 251).
                 let record = fx.room.path().join("jobs").join(format!("{id}.json"));
                 let mut job: Value = serde_json::from_slice(&fs::read(&record)?)?;
                 job["chair"] = json!(1);
@@ -3297,7 +3484,7 @@ mod tests {
         let selector = format!("id {id}");
         let retried = jobs.status(Some(&selector))?;
         assert_eq!(retried["status"], "merging");
-        assert_eq!(retried["chair"], Value::Null);
+        assert_eq!(retried["chair"], 1);
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
         let parked = fx.process(&id, pending);
         assert_eq!(parked.state, MergeState::Parked);
@@ -3344,6 +3531,89 @@ mod tests {
         assert!(result.get("worktree_merge_blocked").is_none());
         assert_eq!(fs::read_to_string(fx.project.join("seed"))?, "job edit\n");
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
+        Ok(())
+    }
+
+    /// A job parked at the merge, with a kept checkout that adds `change` (or nothing).
+    fn parked_job(fx: &Fixture, jobs: &Jobs, change: bool) -> Result<String> {
+        jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = if change {
+                    fx.pending(id, "new", "job work\n")?
+                } else {
+                    let worktree = Worktree::create(&fx.room, id)?;
+                    let head = worktree.seal(id, &[])?;
+                    PendingMerge::new(worktree, head)
+                };
+                jobs.save_reply(id, "Done: x\nLeft: docs")?;
+                jobs.enter_merge(id)?;
+                let outcome = park_unfinished(&fx.room, jobs, id, &pending, "stuck");
+                assert_eq!(outcome.state, MergeState::Parked);
+                jobs.finish_merge(id, false, outcome.reason)?;
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "reply"}),
+        )
+    }
+
+    #[test]
+    fn closing_a_parked_job_records_the_reason_and_needs_one() -> Result<()> {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let id = parked_job(&fx, &jobs, true)?;
+        let selector = format!("id {id}");
+        assert_eq!(jobs.status(Some(&selector))?["status"], "blocked");
+        assert!(jobs.close_merge(&fx.room, &id, "  ", false).is_err());
+        assert_eq!(jobs.status(Some(&selector))?["status"], "blocked");
+        let before = fx.head()?;
+        let closed = jobs.close_merge(&fx.room, &id, "leader landed it elsewhere", false)?;
+        assert_eq!(closed.unwrap()["closed"], true);
+        let view = jobs.status(Some(&selector))?;
+        assert_eq!(view["status"], "done");
+        assert_eq!(view["merge"]["state"], "accepted");
+        assert_eq!(view["merge"]["reason"], "leader landed it elsewhere");
+        assert_eq!(fx.head()?, before);
+        // A closed job has no parked merge left to close or retry.
+        assert!(jobs.close_merge(&fx.room, &id, "again", false).is_err());
+        assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_that_adds_nothing_closes_as_no_changes_and_one_that_adds_work_does_not() -> Result<()>
+    {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let empty = parked_job(&fx, &jobs, false)?;
+        let work = parked_job(&fx, &jobs, true)?;
+        assert!(adds_nothing(&fx.room, &empty)?);
+        assert!(!adds_nothing(&fx.room, &work)?);
+
+        assert!(
+            jobs.close_merge(&fx.room, &work, "no changes", true)?
+                .is_none()
+        );
+        assert_eq!(
+            jobs.status(Some(&format!("id {work}")))?["status"],
+            "blocked"
+        );
+
+        assert!(
+            jobs.close_merge(&fx.room, &empty, "no changes", true)?
+                .is_some()
+        );
+        let view = jobs.status(Some(&format!("id {empty}")))?;
+        assert_eq!(view["status"], "done");
+        assert_eq!(view["merge"]["state"], "accepted");
+        assert_eq!(view["merge"]["reason"], "no changes");
+        // A done job is left alone by the dismissal path.
+        assert!(
+            jobs.close_merge(&fx.room, &empty, "no changes", true)?
+                .is_none()
+        );
         Ok(())
     }
 
@@ -3418,7 +3688,11 @@ mod tests {
                 .was
                 .as_deref()
                 .unwrap()
-                .starts_with("parked: ")
+                .starts_with("landed by hand after: parked: ")
+        );
+        assert_eq!(
+            found.outside.kind,
+            Some(landed_outside::OutsideKind::HandLanding)
         );
         assert_eq!(
             found.outside.files,
@@ -3453,6 +3727,255 @@ mod tests {
         assert!(view.landed_outside[0].recorded);
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
         Ok(())
+    }
+
+    /// A job parked on a dirty checkout whose head the leader then merges by hand: it landed
+    /// outside the queue with no Roomia mark.
+    fn hand_merged_job(fx: &Fixture) -> Result<String> {
+        fx.config("[merge]\nsandbox_tests = false\nland_when_dirty = \"never\"\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let (id, head) = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "feature", "one\ntwo\n")?;
+                let head = pending.head.clone();
+                jobs.save_reply(id, "reply")?;
+                jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+                jobs.enter_merge(id)?;
+                fs::write(fx.project.join("seed"), "dirty\n")?;
+                let outcome = fx.process(id, pending);
+                jobs.finish_merge(id, false, outcome.reason)?;
+                Ok((id.to_owned(), head))
+            },
+            |_| json!({"text": "reply"}),
+        )?;
+        fs::write(fx.project.join("seed"), "seed\n")?;
+        git(
+            &fx.project,
+            &["merge", "--no-ff", "-q", "-m", "merge by hand", &head],
+        )?;
+        Ok(id)
+    }
+
+    /// Acknowledging a landing outside the queue takes it out of the queue view; the view
+    /// keeps it in `acknowledged_outside`, which `roomia status --all` lists.
+    #[test]
+    fn acknowledging_a_landing_outside_hides_it_and_keeps_it_for_all() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let view = snapshot(&fx.room)?;
+        assert_eq!(view.landed_outside.len(), 1, "{view:?}");
+        assert!(view.landed_outside[0].outside.acknowledged.is_none());
+
+        let jobs = Jobs::new(&fx.room);
+        assert!(jobs.acknowledge_outside("nosuch", "x").is_err());
+        let result = jobs.acknowledge_outside(&id, " seen, hand merge ")?;
+        assert_eq!(result["acknowledged"]["note"], "seen, hand merge");
+
+        let view = snapshot(&fx.room)?;
+        assert!(view.landed_outside.is_empty(), "{view:?}");
+        assert!(view.parked.is_empty(), "{view:?}");
+        let [kept] = view.acknowledged_outside.as_slice() else {
+            panic!("{view:?}");
+        };
+        assert_eq!(kept.id, id);
+        let ack = kept.outside.acknowledged.as_ref().expect("acknowledged");
+        assert_eq!(ack.note, "seen, hand merge");
+        assert!(!ack.at.is_empty());
+        // The record still says it landed outside; acknowledging again keeps the first note.
+        let again = jobs.acknowledge_outside(&id, "later")?;
+        assert_eq!(again["acknowledged"]["note"], "seen, hand merge");
+        Ok(())
+    }
+
+    /// A job the queue accepted in the ordinary way.
+    fn accepted_job(fx: &Fixture) -> Result<String> {
+        let jobs = Jobs::new(&fx.room);
+        jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "other", "other\n")?;
+                jobs.save_reply(id, "reply")?;
+                jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+                jobs.enter_merge(id)?;
+                let outcome = fx.process(id, pending);
+                jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "reply"}),
+        )
+    }
+
+    fn reply_of(fx: &Fixture, id: &str) -> Result<String> {
+        Ok(fs::read_to_string(
+            fx.room.path().join("jobs").join(format!("{id}.md")),
+        )?)
+    }
+
+    /// Makes the finished job a background one, whose result the unread list tracks, and marks
+    /// it seen: closing it by hand must bring it back once.
+    fn as_background_seen(fx: &Fixture, id: &str) -> Result<()> {
+        let path = fx.room.path().join("jobs").join(format!("{id}.json"));
+        let mut record: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        record["background"] = true.into();
+        record["seen_at"] = "2026-12-10T11:44:15Z".into();
+        fs::write(&path, serde_json::to_vec(&record)?)?;
+        Ok(())
+    }
+
+    fn unread(fx: &Fixture, id: &str) -> bool {
+        crate::jobs::statusline_jobs(fx.room.path())
+            .iter()
+            .any(|job| job.id == id && job.unread_finish())
+    }
+
+    /// The leader fixed a blocked job by hand and landed it: `merge ack --job` puts the diff in
+    /// its note, closes it as accepted, frees its chair and lists it once as unread.
+    #[test]
+    fn a_job_fixed_by_hand_is_closed_as_accepted_with_its_diff() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        as_background_seen(&fx, &id)?;
+        assert!(!unread(&fx, &id));
+        let result = jobs.acknowledge_hand_fix(&id, "fixed the conflict", Some(&id))?;
+        assert_eq!(result["closed"], id.as_str());
+        assert_eq!(result["acknowledged"]["note"], "fixed the conflict");
+
+        let reply = reply_of(&fx, &id)?;
+        assert!(reply.starts_with("reply\n\n## Fixed by hand"), "{reply}");
+        assert!(reply.contains("fixed by hand by the leader: fixed the conflict"));
+        assert!(reply.contains("feature"), "{reply}");
+        assert!(reply.contains("+two"), "{reply}");
+        assert!(!reply.contains("unavailable"), "{reply}");
+
+        let status = jobs.status(Some(&id))?;
+        assert_eq!(status["status"], "done");
+        assert_eq!(status["merge"]["state"], "accepted");
+        assert!(
+            status["merge"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("fixed by hand by the leader"))
+        );
+        assert!(status["chair"].is_null(), "{status}");
+        assert!(unread(&fx, &id));
+        // The leader reads and dismisses it like any other finished job.
+        jobs.dismiss(&id)?;
+        assert!(!unread(&fx, &id));
+        Ok(())
+    }
+
+    /// Without a readable diff the note says so, and still names the files it changed.
+    #[test]
+    fn a_hand_fix_without_a_diff_says_so() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        jobs.acknowledge_fixed(&id, "fixed it", Some(&id), |_| None)?;
+        let reply = reply_of(&fx, &id)?;
+        assert!(
+            reply.contains("The hand-made diff is unavailable"),
+            "{reply}"
+        );
+        assert!(!reply.contains("```diff"), "{reply}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_hand_diff_is_cut_with_a_marker() {
+        let text: String = (0..250).map(|n| format!("line {n}\n")).collect();
+        let capped = crate::landed_outside::cap_lines(&text, 200);
+        assert_eq!(capped.lines().count(), 201);
+        assert!(capped.ends_with("[diff truncated: 50 more lines not shown]"));
+        assert_eq!(crate::landed_outside::cap_lines("a\nb", 200), "a\nb");
+    }
+
+    #[test]
+    fn an_unknown_dismissed_or_accepted_job_is_refused_and_nothing_changes() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        let before = reply_of(&fx, &id)?;
+        let error = jobs
+            .acknowledge_fixed(&id, "x", Some("zzzzz"), |_| Some("d".into()))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("zzzzz is unknown"),
+            "{error:#}"
+        );
+        assert_eq!(reply_of(&fx, &id)?, before);
+        assert!(!jobs.status(Some(&id))?["merge"]["outside"]["acknowledged"].is_object());
+        assert_eq!(jobs.status(Some(&id))?["merge"]["state"], "landed_outside");
+        assert!(
+            jobs.acknowledge_hand_fix("nosuch", "x", Some("nosuch"))
+                .is_err()
+        );
+
+        // A dismissed job is not closed.
+        jobs.dismiss(&id)?;
+        let error = jobs.acknowledge_hand_fix(&id, "x", Some(&id)).unwrap_err();
+        assert!(format!("{error:#}").contains("dismissed"), "{error:#}");
+        assert_eq!(reply_of(&fx, &id)?, before);
+        assert_eq!(jobs.status(Some(&id))?["merge"]["state"], "landed_outside");
+
+        // A job the queue accepted is already accepted.
+        let other = accepted_job(&fx)?;
+        let error = jobs
+            .acknowledge_hand_fix(&id, "x", Some(&other))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already accepted"),
+            "{error:#}"
+        );
+        let state = jobs.status(Some(&other))?["merge"]["state"].clone();
+        assert!(state.as_str().is_some_and(|s| s.starts_with("accepted")));
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_job_by_hand_twice_changes_nothing() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = hand_merged_job(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        let first = jobs.acknowledge_hand_fix(&id, "first", Some(&id))?;
+        let reply = reply_of(&fx, &id)?;
+        let status = jobs.status(Some(&id))?;
+        let again = jobs.acknowledge_hand_fix(&id, "second", Some(&id))?;
+        assert_eq!(again["already"], true);
+        assert_eq!(again["acknowledged"], first["acknowledged"]);
+        assert_eq!(reply_of(&fx, &id)?, reply);
+        assert_eq!(reply.matches("## Fixed by hand").count(), 1);
+        assert_eq!(jobs.status(Some(&id))?, status);
+        // Even after the leader dismissed the result.
+        jobs.dismiss(&id)?;
+        assert_eq!(
+            jobs.acknowledge_hand_fix(&id, "third", Some(&id))?["already"],
+            true
+        );
+        assert_eq!(reply_of(&fx, &id)?, reply);
+        Ok(())
+    }
+
+    /// A landing carrying the leader's own mark counts as acknowledged at once.
+    #[test]
+    fn a_leader_landing_is_acknowledged_at_once() {
+        let mut landing = OutsideLanding {
+            leader: Some("claude2".into()),
+            at: Some("2026-12-10T11:44:15-03:00".into()),
+            ..OutsideLanding::default()
+        };
+        landing.settle();
+        assert!(landing.acknowledged.is_some());
+        let mut hand = OutsideLanding {
+            by: "Test (no Roomia mark)".into(),
+            ..OutsideLanding::default()
+        };
+        hand.settle();
+        assert!(hand.acknowledged.is_none());
     }
 
     /// Issue 123: a queued job whose same changes reached the branch as a chair commit is
@@ -3802,7 +4325,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_test_sandbox_lands_unverified_and_skips_the_command() -> Result<()> {
+    fn unavailable_test_sandbox_parks_the_merge_and_skips_the_command() -> Result<()> {
         let fx = Fixture::new()?;
         let checkout = workspace::integration_checkout(&fx.room)?;
         let marker = checkout.path().join("ran");
@@ -3813,18 +4336,18 @@ mod tests {
         ))?;
         drop(checkout);
         let pending = fx.pending("a", "a", "a\n")?;
-        let head = pending.head.clone();
+        let before = fx.head()?;
 
         let outcome = fx.process("a", pending);
 
-        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+        assert_eq!(outcome.state, MergeState::Parked, "{outcome:?}");
         assert_eq!(outcome.to_value()["sandboxed"], false);
         assert!(outcome.tests.is_empty());
         assert!(!marker.exists());
-        assert_eq!(fx.head()?, head);
+        assert_eq!(fx.head()?, before);
         let reason = outcome.reason.as_deref().unwrap();
         assert!(reason.contains("Test sandbox unavailable"), "{reason}");
-        assert!(reason.contains("Tests skipped"), "{reason}");
+        assert!(reason.contains("nothing landed"), "{reason}");
         assert!(fx.log("a")?.contains(reason));
         Ok(())
     }
@@ -3868,7 +4391,7 @@ echo built > build-output
 
         let outcome = fx.process("a", PendingMerge::new(worktree, head));
 
-        if outcome.state == MergeState::AcceptedUnverified {
+        if outcome.state == MergeState::Parked {
             let reason = outcome.reason.as_deref().unwrap();
             assert!(reason.contains("Test sandbox unavailable"), "{reason}");
             assert!(!outcome.sandboxed);

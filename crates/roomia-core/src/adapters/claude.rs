@@ -16,10 +16,42 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, SessionRun, Turn, Usage,
         command, json_lines, spawn, tokens, turn,
     },
+    platform,
     quota::{Quota, claude_cache_dir, claude_info, read_claude_account, write_claude_cache},
     roles::{CARGO_VERIFICATION_COMMANDS, EditScope},
     room::Room,
+    settings::BuildScratch,
 };
+
+/// The footer sentence about where to build, from the Performance setting and the build
+/// variables of the toolchains found in the checkout.
+fn build_footer(scratch: BuildScratch, vars: &[&str]) -> String {
+    let names = vars
+        .iter()
+        .map(|var| format!("`{var}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match (scratch, vars.is_empty()) {
+        (BuildScratch::Disk, true) => "Build in the checkout's own default folders, with no \
+             target-dir or cache-dir option: they are disk backed and removed with the \
+             worktree. Never build under /tmp or /var/tmp, because those are RAM backed in the \
+             sandbox. "
+            .to_owned(),
+        (BuildScratch::Disk, false) => format!(
+            "Build in the checkout's own default folders, with no target-dir or cache-dir \
+             option, and leave {names} unset: the defaults are disk backed and removed with \
+             the worktree. Never build under /tmp or /var/tmp, because those are RAM backed in \
+             the sandbox. "
+        ),
+        (BuildScratch::Ram(_), true) => String::new(),
+        (BuildScratch::Ram(mb), false) => format!(
+            "{names} {} already set to a size-capped RAM folder ({mb} MB) in the sandbox: \
+             leave {}, and pass no target-dir or cache-dir option. ",
+            if vars.len() == 1 { "is" } else { "are" },
+            if vars.len() == 1 { "it" } else { "them" },
+        ),
+    }
+}
 
 #[derive(Default)]
 pub struct Claude(pub Config);
@@ -62,6 +94,7 @@ impl Claude {
         session: &SessionRun,
         prompt: &str,
         role: Option<&crate::roles::Resolved>,
+        sandboxed: bool,
     ) -> Command {
         let mut cmd = claude_command(room);
         let mut prompt = prompt.to_owned();
@@ -76,7 +109,7 @@ impl Claude {
             cmd.args(["--autocompact", &limit.to_string()]);
         }
         if let Some(role) = role {
-            if role.preapproves_cargo() {
+            if sandboxed && role.preapproves_cargo() {
                 let allowed = ["", "CARGO_TARGET_DIR=* ", "RUSTFLAGS=* "]
                     .into_iter()
                     .flat_map(|prefix| {
@@ -90,14 +123,18 @@ impl Claude {
                      The working directory is already the checkout root. Use Cargo's \
                      `--manifest-path` option for nested workspaces. \
                      Use no `cd` or `&&`. If you need an environment-variable prefix, use a single \
-                     `CARGO_TARGET_DIR=value` or `RUSTFLAGS=value` assignment. To keep build output \
-                     outside the checkout, pass `--target-dir /var/tmp/<name>` to `cargo test`, `cargo build` \
-                     or `cargo clippy`, for example \
-                     `cargo test --workspace --target-dir /var/tmp/roomia-job-target`. \
+                     `CARGO_TARGET_DIR=value` or `RUSTFLAGS=value` assignment. {}\
                      `cargo fmt` takes no target dir.",
                     CARGO_VERIFICATION_COMMANDS
                         .map(|command| format!("`{command}`"))
                         .join(", "),
+                    build_footer(
+                        BuildScratch::load(&self.0.home),
+                        &platform::build_vars(&room.workspace())
+                            .iter()
+                            .map(|(var, _)| *var)
+                            .collect::<Vec<_>>(),
+                    ),
                 ));
             }
             let mut denied = vec![];
@@ -168,7 +205,9 @@ impl Adapter for Claude {
             prompt,
             |room, config, role, session, prompt| {
                 let cache = claude_cache_dir(&config.home, config.config_dir.as_deref());
-                let cmd = Self(config.clone()).headless_cmd(room, session, prompt, Some(role));
+                let sandboxed = adapter::sandbox_required(self.name(), config, room, role)?;
+                let cmd =
+                    Self(config.clone()).headless_cmd(room, session, prompt, Some(role), sandboxed);
                 let cmd = adapter::role_command_with(
                     cmd,
                     self.name(),
@@ -359,12 +398,26 @@ pub(crate) fn assistant_text(event: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|block| block["text"].as_str())
 }
 
+/// The commands of the Bash tool calls in one stream-json `assistant` event (#247).
+fn bash_commands(event: &Value) -> impl Iterator<Item = &str> {
+    event["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| {
+            event["type"] == "assistant" && block["type"] == "tool_use" && block["name"] == "Bash"
+        })
+        .filter_map(|block| block["input"]["command"].as_str())
+}
+
 fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut session = None;
     let mut result = None;
     let mut requests = Requests::default();
+    let mut shell = Vec::new();
     for event in json_lines(bytes) {
         requests.observe(&event);
+        shell.extend(bash_commands(&event).map(str::to_owned));
         match event["type"].as_str() {
             Some("system") if event["subtype"] == "init" => {
                 session = event["session_id"].as_str().map(str::to_owned);
@@ -387,6 +440,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     )?;
     reply.add_verification_denials(denied_verification(&result).into_iter().map(str::to_owned));
     reply.metrics = requests.metrics;
+    reply.shell_commands = Some(shell);
     Ok(reply)
 }
 
@@ -519,22 +573,16 @@ fn finish_output(
     rejected_five_hour: Option<DateTime<Utc>>,
     stopped_after_result: bool,
 ) -> Result<Turn> {
-    let failed = if stopped_after_result {
-        let turn = parse(&output.stdout);
-        if turn.is_ok() {
-            return turn;
-        }
-        true
-    } else {
-        !output.status.success()
-    };
-    if failed && let Some(resets_at) = rejected_five_hour {
+    let parsed = parse(&output.stdout);
+    if (parsed.is_err() || (!stopped_after_result && !output.status.success()))
+        && let Some(resets_at) = rejected_five_hour
+    {
         return Err(QuotaRefused::five_hour(resets_at).into());
     }
     if !stopped_after_result {
-        output.ensure_success("Claude")?;
+        output.check_exit("Claude", &parsed, "Claude reported a failed turn")?;
     }
-    parse(&output.stdout)
+    parsed
 }
 
 #[derive(Default)]
@@ -707,6 +755,7 @@ mod tests {
                 &SessionRun::default(),
                 "prompt",
                 Some(&role),
+                true,
             );
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
             assert!(!args.contains(&"--allowedTools"), "{name}");
@@ -730,8 +779,17 @@ mod tests {
                 &SessionRun::default(),
                 "prompt",
                 Some(&role),
+                true,
             );
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+            let optional = Claude::default().headless_cmd(
+                &room,
+                &SessionRun::default(),
+                "prompt",
+                Some(&role),
+                false,
+            );
+            assert!(!optional.get_args().any(|arg| arg == "--allowedTools"));
             let allowed = args
                 .windows(2)
                 .find(|pair| pair[0] == "--allowedTools")
@@ -751,13 +809,32 @@ mod tests {
             let prompt = args.last().unwrap();
             assert!(prompt.contains("one per tool call"));
             assert!(prompt.contains("Use no `cd` or `&&`."));
-            assert!(prompt.contains("--target-dir /var/tmp/<name>"));
-            assert!(
-                prompt.contains("cargo test --workspace --target-dir /var/tmp/roomia-job-target")
-            );
+            assert!(prompt.contains("`cargo fmt` takes no target dir."));
+            assert!(!prompt.contains("/var/tmp/<name>"));
+            assert!(!prompt.contains("/var/tmp/roomia-job-target"));
             assert_eq!(cmd.get_current_dir(), Some(room.workspace().as_path()));
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_footer_names_where_to_build_for_each_scratch_setting() {
+        let disk = build_footer(BuildScratch::Disk, &["CARGO_TARGET_DIR", "GOCACHE"]);
+        assert!(disk.contains("checkout's own default folders"));
+        assert!(disk.contains("leave `CARGO_TARGET_DIR`, `GOCACHE` unset"));
+        assert!(disk.contains("Never build under /tmp or /var/tmp"));
+        assert!(!disk.contains("already set"));
+        let none = build_footer(BuildScratch::Disk, &[]);
+        assert!(none.contains("checkout's own default folders"));
+        assert!(!none.contains("unset"));
+
+        let ram = build_footer(BuildScratch::Ram(2048), &["CARGO_TARGET_DIR", "GOCACHE"]);
+        assert!(ram.contains("`CARGO_TARGET_DIR`, `GOCACHE` are already set"));
+        assert!(ram.contains("2048 MB"));
+        assert!(ram.contains("leave them"));
+        assert!(!ram.contains("default folders"));
+        assert!(build_footer(BuildScratch::Ram(1), &["CCACHE_DIR"]).contains("is already set"));
+        assert_eq!(build_footer(BuildScratch::Ram(1), &[]), "");
     }
 
     #[test]
@@ -765,8 +842,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let role = role(&room, "claude", Some("senior"))?;
-        let cmd =
-            Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
+        let cmd = Claude::default().headless_cmd(
+            &room,
+            &SessionRun::default(),
+            "prompt",
+            Some(&role),
+            true,
+        );
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         let allowed = args
             .windows(2)
@@ -800,8 +882,13 @@ mod tests {
         let mut role = role(&room, "claude", None)?;
         assert_eq!(role.name, "senior");
         role.capabilities.restrict_to_read_only();
-        let cmd =
-            Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
+        let cmd = Claude::default().headless_cmd(
+            &room,
+            &SessionRun::default(),
+            "prompt",
+            Some(&role),
+            true,
+        );
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         let denied = args
             .windows(2)
@@ -837,6 +924,7 @@ mod tests {
                 &SessionRun::default(),
                 "prompt",
                 Some(&role),
+                true,
             );
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
             assert!(!args.contains(&"--allowedTools"), "{name}");
@@ -881,6 +969,23 @@ mod tests {
     }
 
     #[test]
+    fn shell_commands_come_from_bash_tool_calls() -> Result<()> {
+        let reply = parse(br#"{"type":"system","subtype":"init","session_id":"session-1"}
+{"type":"assistant","message":{"id":"msg-1","content":[{"type":"text","text":"Formatting"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo fmt --all"}}]}}
+{"type":"assistant","message":{"id":"msg-2","content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"src/lib.rs"}},{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"git push origin main"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Bash ok"}]}}
+{"type":"result","result":"Done","num_turns":2,"usage":{"input_tokens":4,"output_tokens":8}}
+"#)?;
+        let ran = reply.shell_commands.unwrap();
+        assert_eq!(ran, ["cargo fmt --all", "git push origin main"]);
+        let patterns = ["cargo fmt*".to_owned(), "git log*".to_owned()];
+        let found = crate::expected_shell::deviations(&patterns, &ran).unwrap();
+        assert_eq!(found.count, 1);
+        assert_eq!(found.commands, ["git push origin main"]);
+        Ok(())
+    }
+
+    #[test]
     fn counts_distinct_model_messages_with_cached_and_new_input() -> Result<()> {
         let reply = parse(br#"{"type":"system","subtype":"init","session_id":"session-1"}
 {"type":"assistant","message":{"id":"msg-1","usage":{"input_tokens":2,"cache_read_input_tokens":9444,"cache_creation_input_tokens":16763}}}
@@ -917,7 +1022,7 @@ mod tests {
             resume: Some("session".into()),
             ..SessionRun::default()
         };
-        let cmd = Claude(config).headless_cmd(&room, &session, "prompt", None);
+        let cmd = Claude(config).headless_cmd(&room, &session, "prompt", None, true);
         let args: Vec<_> = cmd.get_args().collect();
         let expected = &[
             "--add-dir",

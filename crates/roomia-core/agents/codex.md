@@ -8,3 +8,4 @@ summary: Best tokens-per-task in the bench; solid for multi-file implementation.
 - An intern has no shell for tasks that need Git commands. For those reviews, call Codex as senior with `read_only: true`. A review of 16 commits costs about 350k tokens.
 - Write "no extra files" when you do not want patch or report files under deliverables/.
 - Check `quota` first. The 5 h window fills first on long jobs.
+- A senior call needs `expected_shell` (such as `cargo fmt*`) or `shell_free`, or it runs as junior. Shell commands outside the list are recorded as `shell_deviations`.

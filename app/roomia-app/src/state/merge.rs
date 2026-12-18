@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     jobs::Status,
     room::Room,
-    view::{self, ChangedFile, JobView, MergeQueueView, QueuedState},
+    view::{self, ChangedFile, JobView, MergeQueueView, OutsideKind, QueuedState},
 };
 use serde_json::Value;
 
@@ -28,7 +28,7 @@ pub enum QueueState {
     Parked(String),
     /// The job's work reached the branch by another route (issue 123): the landing's line,
     /// `landed outside the queue in 1a2b3c4d by leader session (claude2) at ...; gate skipped`.
-    LandedOutside(String),
+    LandedOutside(String, Option<OutsideKind>),
 }
 
 impl QueueState {
@@ -38,7 +38,7 @@ impl QueueState {
             Self::Landing => "landing",
             Self::Waiting => "waiting",
             Self::Parked(_) => "parked",
-            Self::LandedOutside(_) => "landed outside",
+            Self::LandedOutside(..) => "landed outside",
         }
     }
 
@@ -54,8 +54,16 @@ impl QueueState {
             Self::Testing | Self::Landing => c.accent_3,
             Self::Waiting => c.muted,
             Self::Parked(_) => c.warn,
-            Self::LandedOutside(_) => c.good,
+            Self::LandedOutside(_, kind) => kind_color(*kind, theme),
         }
+    }
+}
+
+/// A bypass is a warning; a hand landing after a blocked job is only noted.
+pub fn kind_color(kind: Option<OutsideKind>, theme: &Theme) -> Color {
+    match kind {
+        Some(OutsideKind::HandLanding) => theme.colors.muted,
+        _ => theme.colors.warn,
     }
 }
 
@@ -219,7 +227,7 @@ impl MergeSummary {
             diff: Some(Diff::Ready(landed.outside.files.clone())),
             ..entry(
                 &landed.id,
-                QueueState::LandedOutside(landed.outside.line()),
+                QueueState::LandedOutside(landed.outside.line(), landed.outside.kind),
                 landed.head.clone(),
             )
         }));
@@ -258,7 +266,7 @@ impl MergeSummary {
     }
 
     pub fn landed_outside(&self) -> usize {
-        self.count(|state| matches!(state, QueueState::LandedOutside(_)))
+        self.count(|state| matches!(state, QueueState::LandedOutside(..)))
     }
 
     /// Whether the dropdown has anything to list.
@@ -532,6 +540,7 @@ pub(crate) mod tests {
             message: None,
             quota_attempts: Vec::new(),
             landed_outside: None,
+            shell_deviations: None,
         }
     }
 
@@ -558,6 +567,7 @@ pub(crate) mod tests {
                 })
                 .collect(),
             landed_outside: Vec::new(),
+            acknowledged_outside: Vec::new(),
             entries: entries
                 .iter()
                 .map(|(id, room, state)| QueuedMerge {

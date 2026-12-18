@@ -69,7 +69,7 @@ use crate::{
 };
 use project::{ProjectSource, ProjectView};
 use roomia_core::{
-    leader_switch, leaders,
+    leader_switch, leaders, power,
     room::Room,
     settings::{Settings, SettingsFile, TomlFile},
 };
@@ -229,8 +229,43 @@ impl FilePollWake {
     }
 }
 
-/// Time between two repaints the globe ticker asks for: about 30 frames per second.
-const GLOBE_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+const MOTION_FRAME: Duration = Duration::from_millis(50);
+const GLOBE_FRAME: Duration = Duration::from_millis(125);
+
+/// The earliest repaint needed by any marquee or merge pulse painted in the current frame.
+#[derive(Default)]
+struct MotionFrame {
+    deadline: Cell<Option<Instant>>,
+    waiter: Cell<Option<Waker>>,
+}
+
+impl MotionFrame {
+    fn set_deadline(&self, deadline: Option<Instant>) {
+        if self.deadline.replace(deadline) != deadline
+            && let Some(waiter) = self.waiter.take()
+        {
+            waiter.wake();
+        }
+    }
+
+    fn painted(&self, deadline: Instant) {
+        if self.deadline.get().is_none_or(|current| deadline < current) {
+            self.set_deadline(Some(deadline));
+        }
+    }
+
+    async fn changed(&self, deadline: Option<Instant>) {
+        poll_fn(|cx| {
+            if self.deadline.get() != deadline {
+                Poll::Ready(())
+            } else {
+                self.waiter.set(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
 
 pub struct RoomiaApp {
     theme: Arc<Theme>,
@@ -355,6 +390,8 @@ pub struct RoomiaApp {
     /// The debug FPS overlay's numbers while it is on (`fps_overlay`); `None` costs nothing.
     fps: Option<crate::state::frame_stats::FrameStats>,
     fps_epoch: Instant,
+    motion_frame: Rc<MotionFrame>,
+    globe_power_allows_spin: bool,
     /// Whether the globe ticker runs (see `ensure_globe_ticker`).
     globe_ticking: bool,
     /// `debug.fps_overlay` as the theme last said, so only a change of it flips the overlay.
@@ -394,7 +431,9 @@ impl RoomiaApp {
             .map_or_else(|_| String::new(), |file| file.settings().theme_file.clone());
         let hardware_path = hardware_source.path().map(Path::to_owned);
         let sidebar_open = theme.layout.sidebar_open;
+        let motion_frame = Rc::new(MotionFrame::default());
         let mut tasks = vec![
+            Self::watch_motion(motion_frame.clone(), cx),
             Self::watch_rooms(cx),
             Self::watch_room_usage(cx),
             Self::watch_selected_room(window, cx),
@@ -549,6 +588,8 @@ impl RoomiaApp {
             focus_pending: false,
             fps: fps_on.then(Default::default),
             fps_epoch: Instant::now(),
+            motion_frame,
+            globe_power_allows_spin: false,
             globe_ticking: false,
             fps_theme,
             _tasks: tasks,
@@ -1087,7 +1128,7 @@ impl RoomiaApp {
         cx.spawn(async move |this, cx| {
             loop {
                 let force = wake.pending.take();
-                let (back, loaded, settings_read, hardware_read, sample) = cx
+                let (back, loaded, settings_read, hardware_read, sample, power_source) = cx
                     .background_executor()
                     .spawn(async move {
                         if force {
@@ -1103,7 +1144,7 @@ impl RoomiaApp {
                             (loaded, path, file)
                         });
                         let hardware_read = hardware.poll();
-                        // The load sample rides this poll: no timer of its own.
+                        // Load and power share the existing hardware poll.
                         let sample = sampler.sample();
                         (
                             (theme, settings, hardware, sampler, theme_choice),
@@ -1111,6 +1152,7 @@ impl RoomiaApp {
                             read,
                             hardware_read,
                             sample,
+                            power::current(),
                         )
                     })
                     .await;
@@ -1136,6 +1178,11 @@ impl RoomiaApp {
                     }
                     if let Some(config) = hardware_read {
                         app.apply_hardware(config, cx);
+                        cx.notify();
+                    }
+                    let globe_power_allows_spin = power_source != power::Power::Battery;
+                    if app.globe_power_allows_spin != globe_power_allows_spin {
+                        app.globe_power_allows_spin = globe_power_allows_spin;
                         cx.notify();
                     }
                     crate::crash::tick();
@@ -1222,31 +1269,62 @@ impl RoomiaApp {
         }
     }
 
-    /// Starts the globe ticker when motion is on and a globe may be on screen (the sidebar card
-    /// or the Memory graph). The ticker repaints about every [`GLOBE_FRAME`] (15 frames per
-    /// second) and ends as soon as a tick finds no globe was painted or motion is off, so no
-    /// timer runs while no globe shows; the next render starts it again.
+    /// Waits for paint to arm the timer, then asks for one repaint at the next deadline.
+    fn watch_motion(frame: Rc<MotionFrame>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let mut last_tick = None::<Instant>;
+            loop {
+                let deadline = frame.deadline.get();
+                if let Some(at) = deadline {
+                    let at = last_tick.map_or(at, |last| at.max(last + MOTION_FRAME));
+                    let delay = at.saturating_duration_since(Instant::now());
+                    if delay.is_zero() {
+                        frame.set_deadline(None);
+                        last_tick = Some(Instant::now());
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    } else {
+                        let _ = frame
+                            .changed(deadline)
+                            .with_timeout(delay, cx.background_executor())
+                            .await;
+                        frame.waiter.take();
+                    }
+                } else {
+                    frame.changed(None).await;
+                }
+            }
+        })
+    }
+
+    fn globe_can_spin(&self) -> bool {
+        self.window_active && self.globe_power_allows_spin && motion::moving()
+    }
+
+    /// Starts the 8 fps ticker when a globe may be shown. A tick only repaints after a globe
+    /// was painted, and the next render can restart the ticker after it stops.
     fn ensure_globe_ticker(&mut self, cx: &mut Context<Self>) {
         let may_show = self.sidebar_open
             || (self.shown_tab() == Tab::Memory && self.memory.view == MemoryView::Graph);
-        if self.globe_ticking || !may_show || !motion::moving() {
+        if self.globe_ticking || !may_show || !self.globe_can_spin() {
             return;
         }
         self.globe_ticking = true;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(GLOBE_FRAME).await;
-                let go = motion::moving() && globe::visible_this_frame();
-                let alive = this
-                    .update(cx, |app, cx| {
-                        if go {
-                            cx.notify();
-                        } else {
-                            app.globe_ticking = false;
-                        }
-                    })
-                    .is_ok();
-                if !go || !alive {
+                let painted = globe::visible_this_frame();
+                let alive = this.update(cx, |app, cx| {
+                    let go = painted && app.globe_can_spin();
+                    if go {
+                        cx.notify();
+                    } else {
+                        app.globe_ticking = false;
+                    }
+                    go
+                });
+                if !matches!(alive, Ok(true)) {
                     break;
                 }
             }
@@ -1709,6 +1787,8 @@ impl Render for RoomiaApp {
             level,
             self.window_active,
         );
+        self.motion_frame.set_deadline(None);
+        globe::set_spinning(self.globe_can_spin());
         let appearance =
             if motion::transparency_allowed(self.auto.knobs(), self.theme.transparency.enabled) {
                 WindowBackgroundAppearance::Transparent

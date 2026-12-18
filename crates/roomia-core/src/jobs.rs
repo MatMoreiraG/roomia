@@ -20,14 +20,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    adapter::{Config, Effort, ModelRow, Usage},
-    adapters::{agy, claude, codex, cursor, devin, opencode},
+    adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
+    adapters::{agy, claude, codex, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     cost_summary::{self, Comparison},
     estimates::{Estimates, History, dirty_done},
     events,
     lessons::{self, Entry, JobContext},
-    merge_queue::{MergeOutcome, MergeState, PendingMerge},
+    merge_queue::{self, MergeOutcome, MergeState, PendingMerge},
     names::Names,
     plan::{Plan, TaskRef},
     registry,
@@ -283,6 +283,9 @@ pub(crate) struct Job {
     plan_task: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outside_plan_reason: Option<String>,
+    /// The leader's acknowledgement of this job's landing outside the queue (`merge ack`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outside_ack: Option<crate::landed_outside::Acknowledgement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_reason: Option<String>,
     /// The row of the account's default model list this call took, naming no model.
@@ -342,6 +345,21 @@ pub(crate) struct Job {
     /// The `from_saved` jobs before this one, oldest first; its depth is the length.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     chain: Vec<String>,
+    /// The shell command patterns a senior call expects to run (#247).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    expected_shell: Vec<String>,
+    /// The reason of a senior call that declared open investigation instead of a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell_free: Option<String>,
+    /// Why a senior call without a list ran as junior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_downgraded: Option<String>,
+    /// A senior call without a list on an agent that cannot run as junior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell_undeclared: Option<String>,
+    /// Shell commands the agent ran outside `expected_shell`, where the adapter sees them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell_deviations: Option<crate::expected_shell::ShellDeviations>,
 }
 
 // C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
@@ -431,23 +449,8 @@ impl Stop {
                         BeforeOrAfter::After
                     },
                 )
-            } else if did_work
-                && (error.is::<claude::QuotaRefused>()
-                    || error.is::<devin::QuotaRefused>()
-                    || error.is::<cursor::QuotaRefused>()
-                    || error.is::<agy::QuotaRefused>()
-                    || error.is::<opencode::FreeLimit>())
-            {
-                let reading = error
-                    .chain()
-                    .find(|cause| {
-                        cause.is::<claude::QuotaRefused>()
-                            || cause.is::<devin::QuotaRefused>()
-                            || cause.is::<cursor::QuotaRefused>()
-                            || cause.is::<agy::QuotaRefused>()
-                            || cause.is::<opencode::FreeLimit>()
-                    })
-                    .map_or_else(|| format!("{error}"), ToString::to_string);
+            } else if did_work && let Some(refusal) = provider_refusal(error) {
+                let reading = refusal.to_string();
                 (
                     StopKind::ProviderWindow,
                     "provider usage window".to_owned(),
@@ -662,9 +665,22 @@ impl Job {
 
     /// The merge outcome says the work landed outside the queue (issue 123).
     fn landed_outside(&self) -> Option<crate::landed_outside::OutsideLanding> {
-        self.merge
+        let mut landing = self
+            .merge
             .as_ref()
-            .and_then(crate::landed_outside::recorded)
+            .and_then(crate::landed_outside::recorded)?;
+        landing.settle_kind();
+        Some(landing)
+    }
+
+    /// The leader fixed this job by hand and closed it as accepted (`merge ack --job`).
+    fn hand_fixed(&self) -> bool {
+        self.merge.as_ref().is_some_and(|merge| {
+            merge["state"] == MergeState::Accepted.as_str()
+                && merge["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with(crate::landed_outside::HAND_FIX_MARK))
+        })
     }
 
     fn merge_landed(&self) -> bool {
@@ -737,6 +753,7 @@ impl Job {
             plan_id: None,
             plan_task: None,
             outside_plan_reason: None,
+            outside_ack: None,
             model_reason: None,
             model_row: config.model_row,
             parent_session: None,
@@ -756,6 +773,11 @@ impl Job {
             work: None,
             from_saved: None,
             chain: Vec::new(),
+            expected_shell: Vec::new(),
+            shell_free: None,
+            role_downgraded: None,
+            shell_undeclared: None,
+            shell_deviations: None,
         }
     }
 
@@ -769,11 +791,29 @@ impl Job {
         self.status.seated() || self.holds_merge_chair() || self.stopping
     }
 
+    /// The job keeps its chair while its work is not yet accepted or refused: in review or the
+    /// merge queue (including a retry's gate run), and after it ended blocked or parked while
+    /// its session can still be resumed and nobody dismissed it or freed the chair.
     fn holds_merge_chair(&self) -> bool {
+        self.holds_gate_chair() || self.holds_blocked_chair()
+    }
+
+    fn holds_gate_chair(&self) -> bool {
         // Older merging records could still name a chair that had already been released.
         matches!(self.status, Status::Review | Status::Merging)
             && self.chair.is_some()
             && self.phase.is_some()
+    }
+
+    /// Blocked covers both a blocked and a parked merge (`MergeState::Parked` is a merge
+    /// state; the job's status is `Blocked`).
+    fn holds_blocked_chair(&self) -> bool {
+        self.status == Status::Blocked
+            && self.chair.is_some()
+            && self.session.is_some()
+            && self.dismissed.is_none()
+            && self.chair_freed.is_none()
+            && !self.session_ended()
     }
 
     pub(crate) fn has_seat(&self) -> bool {
@@ -880,7 +920,7 @@ impl Job {
 
     fn registry_event(&self) -> registry::Event<'_> {
         // Keep reporting the seat while a cancelled adapter exits or the merge queue works.
-        let status = if self.stopping || self.holds_merge_chair() {
+        let status = if self.stopping || self.holds_gate_chair() {
             Status::Running
         } else {
             self.status
@@ -1395,6 +1435,8 @@ pub struct Submission {
     pub paths: Vec<String>,
     pub max_unread: Option<usize>,
     pub decision: Option<Value>,
+    /// What a senior call declared about its shell use (#247).
+    pub shell: crate::expected_shell::ShellDeclaration,
 }
 
 struct PlanLink {
@@ -1608,7 +1650,8 @@ impl Jobs {
         {
             return crate::room::open_child_directory(&handle, name);
         }
-        fs::create_dir_all(&self.0)?;
+        // The job logs hold raw provider output: the folder is private to the user.
+        roomia_platform::fs::create_private_dir(&self.0)?;
         Ok(roomia_platform::fs::open_dir_lock(&self.0)?)
     }
 
@@ -2571,7 +2614,7 @@ impl Jobs {
         } else {
             Some(registry::lock_chairs()?)
         };
-        let mut jobs = self.records()?;
+        let mut jobs = self.records_cached()?;
         let mut occupied = HashSet::new();
         let mut active_agents = HashMap::new();
         for job in &mut jobs {
@@ -2686,10 +2729,10 @@ impl Jobs {
             if self.path(&id, "json")?.try_exists()? {
                 continue;
             }
-            match OpenOptions::new()
-                .append(true)
-                .create_new(true)
-                .open(self.path(&id, "log")?)
+            match roomia_platform::fs::create_private(
+                OpenOptions::new().append(true).create_new(true),
+            )
+            .open(self.path(&id, "log")?)
             {
                 Ok(log) => return Ok((id, log)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -2758,6 +2801,7 @@ impl Jobs {
             plan_id: None,
             plan_task: None,
             outside_plan_reason: None,
+            outside_ack: None,
             model_reason: None,
             model_row: None,
             parent_session: None,
@@ -2777,6 +2821,11 @@ impl Jobs {
             work: None,
             from_saved: None,
             chain: Vec::new(),
+            expected_shell: Vec::new(),
+            shell_free: None,
+            role_downgraded: None,
+            shell_undeclared: None,
+            shell_deviations: None,
         })?;
         Ok(instruction)
     }
@@ -2868,6 +2917,10 @@ impl Jobs {
         job.outside_plan_reason = submission.outside_plan_reason;
         job.model_reason = submission.model_reason;
         job.warnings = submission.warnings;
+        job.expected_shell = submission.shell.expected_shell;
+        job.shell_free = submission.shell.shell_free;
+        job.role_downgraded = submission.shell.role_downgraded;
+        job.shell_undeclared = submission.shell.shell_undeclared;
         if let Some(link) = link {
             let task = &link.plan.tasks[link.task_index];
             job.plan_id = Some(link.plan.id.clone());
@@ -3192,10 +3245,7 @@ impl Jobs {
                 !error.is::<crate::adapter::CallTimeout>()
                     && !error.is::<crate::adapter::WorktreeSealFailed>()
                     && !error.is::<crate::adapter::CheckBlocked>()
-                    && !error.is::<crate::adapters::opencode::FreeLimit>()
-                    && !error.is::<crate::adapters::devin::QuotaRefused>()
-                    && !error.is::<crate::adapters::cursor::QuotaRefused>()
-                    && !error.is::<crate::adapters::claude::QuotaRefused>()
+                    && provider_refusal(error).is_none()
                     && !error.is::<crate::quota::LimitReached>()
             })
             .and_then(|error| Some((self.late_output(&job)?, *error)));
@@ -3790,6 +3840,23 @@ impl Jobs {
         ))
     }
 
+    /// Compares the shell commands the adapter saw with the job's `expected_shell` and keeps
+    /// the ones outside it (#247). Only for a job with a list; record only, never a refusal.
+    pub(crate) fn record_shell_commands(&self, id: &str, ran: &[String]) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        let Some(found) = crate::expected_shell::deviations(&job.expected_shell, ran)
+            .filter(|_| !job.expected_shell.is_empty())
+        else {
+            return Ok(());
+        };
+        match &mut job.shell_deviations {
+            Some(existing) => existing.merge(found),
+            None => job.shell_deviations = Some(found),
+        }
+        self.save(&job)
+    }
+
     pub(crate) fn record_limit_hit(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
@@ -3892,7 +3959,7 @@ impl Jobs {
     }
 
     fn refreshed(&self) -> Result<Vec<Job>> {
-        let mut jobs = self.records()?;
+        let mut jobs = self.records_cached()?;
         for job in &mut jobs {
             self.refresh_at(job, Utc::now())?;
         }
@@ -4000,6 +4067,7 @@ impl Jobs {
             unread: job.unread_at(options.now),
             chair_freed: job.chair_freed.is_some(),
             landed_outside: job.landed_outside(),
+            shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
                 .quota_attempts
                 .iter()
@@ -4128,6 +4196,156 @@ impl Jobs {
         Ok(())
     }
 
+    /// `roomia merge ack` / MCP `merge_ack`: the leader has seen that job `id` landed outside
+    /// the queue, so the app and `roomia status` stop listing it. Acknowledging twice keeps the
+    /// first time and note.
+    pub fn acknowledge_outside(&self, id: &str, note: &str) -> Result<Value> {
+        self.acknowledge_fixed(id, note, None, |_| None)
+    }
+
+    /// [`Self::acknowledge_fixed`] with the hand-made diff read from the room workspace.
+    pub fn acknowledge_hand_fix(&self, id: &str, note: &str, fixed: Option<&str>) -> Result<Value> {
+        let workspace = self
+            .0
+            .parent()
+            .and_then(|room| Room::open(room).ok())
+            .map(|room| room.workspace());
+        self.acknowledge_fixed(id, note, fixed, |landing| {
+            crate::landed_outside::hand_diff(workspace.as_deref()?, landing)
+        })
+    }
+
+    /// [`Self::acknowledge_outside`], and with `fixed` (`--job`) also closes that job as fixed by
+    /// hand: the landing `id` must be a hand landing. The job's reply, which is its note in the
+    /// project log, gets the leader's note and the hand-made diff from `diff_of` (a clear mark
+    /// when it returns `None`); its merge state becomes `accepted`, its chair is freed and it is
+    /// unread again, so it shows once in the finished list. An unknown, dismissed or already
+    /// accepted job is an error and nothing changes. Closing a job twice changes nothing.
+    pub fn acknowledge_fixed(
+        &self,
+        id: &str,
+        note: &str,
+        fixed: Option<&str>,
+        diff_of: impl FnOnce(&crate::landed_outside::OutsideLanding) -> Option<String>,
+    ) -> Result<Value> {
+        use crate::landed_outside::{OutsideKind, hand_fix_note};
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.status == Status::Blocked {
+            self.refresh(&mut job)?;
+        }
+        let mut target = match fixed {
+            Some(fixed) if fixed != id => {
+                let mut other = self
+                    .read(fixed)
+                    .with_context(|| format!("job {fixed} is unknown"))?;
+                if other.status == Status::Blocked {
+                    self.refresh(&mut other)?;
+                }
+                Some(other)
+            }
+            _ => None,
+        };
+        let closing = fixed.map(|_| target.as_ref().unwrap_or(&job));
+        if closing.is_some_and(Job::hand_fixed) {
+            let ack = job.outside_ack.clone();
+            return Ok(
+                json!({"id": job.id, "acknowledged": ack, "closed": fixed, "already": true}),
+            );
+        }
+        let landing = job.landed_outside();
+        ensure!(
+            landing.is_some(),
+            "job {id} did not land outside the merge queue; there is nothing to acknowledge"
+        );
+        if let (Some(fixed), Some(closing)) = (fixed, closing) {
+            ensure!(
+                landing.as_ref().and_then(|landing| landing.kind) == Some(OutsideKind::HandLanding),
+                "job {id} did not land by hand (it is a bypass), so job {fixed} cannot be closed as fixed by hand"
+            );
+            ensure!(
+                closing.dismissed.is_none(),
+                "job {fixed} was dismissed; it cannot be closed as fixed by hand"
+            );
+            ensure!(
+                !closing.status.pending(),
+                "job {fixed} is still {}; wait for it to finish or cancel it first",
+                format!("{:?}", closing.status).to_lowercase()
+            );
+            ensure!(
+                !(closing.merge_landed() && closing.landed_outside().is_none()),
+                "job {fixed} is already accepted"
+            );
+        }
+        let ack = job
+            .outside_ack
+            .get_or_insert_with(|| crate::landed_outside::Acknowledgement {
+                at: Utc::now().to_rfc3339(),
+                note: note.trim().to_owned(),
+            })
+            .clone();
+        let Some((fixed, landing)) = fixed.zip(landing) else {
+            self.save(&job)?;
+            return Ok(json!({"id": job.id, "acknowledged": ack}));
+        };
+        let text = hand_fix_note(note, &landing, diff_of(&landing).as_deref());
+        if target.is_some() {
+            self.save(&job)?;
+        }
+        let closed = target.as_mut().unwrap_or(&mut job);
+        self.close_by_hand(closed, &landing, &text)?;
+        self.save(closed)?;
+        self.note_completion_facts(closed, None);
+        self.note_vault_completion(closed);
+        Ok(json!({"id": id, "acknowledged": ack, "closed": fixed}))
+    }
+
+    /// Closes `job` as accepted after the leader fixed it by hand: `text` joins its reply, its
+    /// merge outcome is `accepted`, it frees its chair and shows once more as an unread result.
+    fn close_by_hand(
+        &self,
+        job: &mut Job,
+        landing: &crate::landed_outside::OutsideLanding,
+        text: &str,
+    ) -> Result<()> {
+        let reply_path = self.path(&job.id, "md")?;
+        let reply = fs::read_to_string(&reply_path).unwrap_or_default();
+        if !reply.contains(crate::landed_outside::HAND_FIX_HEADING) {
+            let text = format!("{}\n\n{text}\n", reply.trim_end());
+            atomic_write(&reply_path, text.trim_start().as_bytes())?;
+        }
+        let head = job
+            .merge
+            .as_ref()
+            .and_then(|merge| merge["head"].as_str())
+            .map(str::to_owned);
+        job.merge = Some(
+            MergeOutcome {
+                state: MergeState::Accepted,
+                reason: Some(format!(
+                    "{}: {}",
+                    crate::landed_outside::HAND_FIX_MARK,
+                    landing.line()
+                )),
+                head,
+                to: landing.commit_known.then(|| landing.commit.clone()),
+                ..MergeOutcome::default()
+            }
+            .to_value(),
+        );
+        job.status = Status::Done;
+        job.error = None;
+        job.plan = None;
+        job.phase = None;
+        job.stale = false;
+        job.finished.get_or_insert_with(Utc::now);
+        job.seen_at = None;
+        if let Some(chair) = job.chair.take() {
+            job.vacated_chairs.insert(chair, job.started);
+        }
+        Ok(())
+    }
+
     /// The job's last merge outcome, as recorded.
     pub(crate) fn merge_value(&self, id: &str) -> Option<Value> {
         self.read(id).ok()?.merge
@@ -4137,7 +4355,11 @@ impl Jobs {
         let mut outside: Vec<_> = jobs
             .iter()
             .filter_map(|job| {
-                let landing = job.landed_outside()?;
+                let mut landing = job.landed_outside()?;
+                if job.outside_ack.is_some() {
+                    landing.acknowledged.clone_from(&job.outside_ack);
+                }
+                landing.settle();
                 Some((job, landing))
             })
             .collect();
@@ -4733,6 +4955,9 @@ impl Jobs {
             self.save(job)?;
         }
         if let Ok(result) = &mut result {
+            if let Some(deviations) = &job.shell_deviations {
+                result["shell_deviations"] = json!(deviations);
+            }
             if let Some(overrun) = &job.overrun {
                 result["overrun"] = overrun.clone();
                 result["overrun_note"] = overrun_line(overrun).into();
@@ -5176,6 +5401,31 @@ impl Jobs {
         }))
     }
 
+    /// The chair a retried merge runs on, under the jobs lock: the job's own chair while no
+    /// other job holds or was seated on it, else any free chair, else none.
+    fn retry_chair(&self, job: &Job) -> Result<Option<usize>> {
+        let room = self.0.parent().context("missing room")?;
+        let capacity = RoomPolicy::load(room)?.chairs;
+        let mut others = self.records()?;
+        others.retain(|other| other.id != job.id);
+        let mut occupied = HashSet::new();
+        for other in &mut others {
+            self.refresh(other)?;
+            if other.occupies_chair() {
+                occupied.extend(other.chair);
+            }
+        }
+        let current = job.chair.filter(|chair| {
+            *chair <= capacity
+                && !occupied.contains(chair)
+                && others.iter().all(|other| {
+                    // A job seated there since the chair was released has taken it over.
+                    other.chair != Some(*chair) || other.started < job.started
+                })
+        });
+        Ok(current.or_else(|| (1..=capacity).find(|chair| !occupied.contains(chair))))
+    }
+
     /// Reattaches to the kept worktree of a finished job and moves the job to `Merging`, under
     /// the jobs lock, so only one caller can claim it. `check` runs before the worktree is
     /// sealed (committed), `prepare` after.
@@ -5194,11 +5444,17 @@ impl Jobs {
             .with_context(|| format!("{} has no kept checkout to merge", job.label()))?;
         prepare(&mut job)?;
         let now = Utc::now();
-        // A retry runs after the job already released its chair. Record the old assignment
-        // before shifting the start below so a job seated there since keeps it.
-        if let Some(chair) = job.chair.take() {
+        // A blocked or parked job holds its chair, so the retry's gate run keeps the same one.
+        // On an older record that lost it (another job was seated there since) the retry takes
+        // any free chair; with none free it waits as a queued gate run with no chair. Record
+        // the old assignment before shifting the start below so a job seated there keeps it.
+        let own = self.retry_chair(&job)?;
+        if let Some(chair) = job.chair.take()
+            && own != Some(chair)
+        {
             job.vacated_chairs.insert(chair, job.started);
         }
+        job.chair = own;
         if let Some(finished) = job.finished.take() {
             job.started += (now - finished).max(chrono::Duration::zero());
         }
@@ -5295,6 +5551,65 @@ impl Jobs {
         self.note_overrun(job);
     }
 
+    /// `roomia merge close` and the no-changes dismissal: closes a parked or blocked job as
+    /// accepted with `reason` recorded in its merge outcome. Nothing landed, so the kept checkout
+    /// stays. With `only_unchanged` a job whose branch adds something is left alone (`Ok(None)`);
+    /// otherwise it is an error when the job is not parked or blocked.
+    pub fn close_merge(
+        &self,
+        room: &Room,
+        id: &str,
+        reason: &str,
+        only_unchanged: bool,
+    ) -> Result<Option<Value>> {
+        let reason = reason.trim();
+        ensure!(!reason.is_empty(), "closing a merge needs a reason");
+        let _lock = self.lock()?;
+        let id = self.resolve_id(id)?;
+        let mut job = self.read(&id)?;
+        if job.status == Status::Blocked {
+            self.refresh(&mut job)?;
+        }
+        let open = job.status == Status::Blocked && !job.merge_landed();
+        if only_unchanged && !open {
+            return Ok(None);
+        }
+        ensure!(open, "job {} has no parked or blocked merge", job.id);
+        if only_unchanged && !merge_queue::adds_nothing(room, &id).unwrap_or(false) {
+            return Ok(None);
+        }
+        let head = job
+            .merge
+            .as_ref()
+            .and_then(|merge| merge["head"].as_str())
+            .map(str::to_owned);
+        job.merge = Some(
+            MergeOutcome {
+                state: MergeState::Accepted,
+                reason: Some(reason.to_owned()),
+                head,
+                ..MergeOutcome::default()
+            }
+            .to_value(),
+        );
+        job.status = Status::Done;
+        job.error = None;
+        job.plan = None;
+        job.phase = None;
+        job.stale = false;
+        job.finished.get_or_insert_with(Utc::now);
+        job.seen_at = None;
+        if let Some(chair) = job.chair.take() {
+            job.vacated_chairs.insert(chair, job.started);
+        }
+        self.save(&job)?;
+        self.note_completion_facts(&job, None);
+        self.note_vault_completion(&mut job);
+        Ok(Some(
+            json!({"id": job.id, "closed": true, "reason": reason}),
+        ))
+    }
+
     /// Clear a finished job from unread results and hide its job line in leader dismiss mode.
     pub fn dismiss(&self, id: &str) -> Result<Value> {
         self.dismiss_as(id, Dismissal::Result)
@@ -5386,6 +5701,9 @@ impl Jobs {
         }
         if let Some(row) = job.model_row {
             view["model_row"] = json!(row);
+        }
+        if let Some(deviations) = &job.shell_deviations {
+            view["shell_deviations"] = json!(deviations);
         }
         add_stop_facts(&mut view, job);
         Ok(view)
@@ -5597,11 +5915,7 @@ fn has_retained_worktree(job: &Job) -> bool {
 /// The limit errors: a refusal or stop for quota, a cap or the hard token cap. Without a `stop`
 /// record (refused before any work) the job ends `limit_hit`.
 pub(crate) fn is_limit(error: &anyhow::Error) -> bool {
-    error.is::<opencode::FreeLimit>()
-        || error.is::<devin::QuotaRefused>()
-        || error.is::<cursor::QuotaRefused>()
-        || error.is::<claude::QuotaRefused>()
-        || error.is::<agy::QuotaRefused>()
+    provider_refusal(error).is_some()
         || error.is::<crate::quota::LimitReached>()
         || error.is::<crate::share_watch::ShareReached>()
         || error.is::<crate::roles::HardCapReached>()
@@ -5612,11 +5926,7 @@ fn stop_lesson(error: &anyhow::Error) -> Option<&'static str> {
         Some("Agent stopped at the timeout.")
     } else if error.is::<crate::quota::LimitReached>()
         || error.is::<crate::share_watch::ShareReached>()
-        || error.is::<opencode::FreeLimit>()
-        || error.is::<devin::QuotaRefused>()
-        || error.is::<cursor::QuotaRefused>()
-        || error.is::<agy::QuotaRefused>()
-        || error.is::<claude::QuotaRefused>()
+        || provider_refusal(error).is_some()
     {
         Some("Agent stopped for quota.")
     } else {
@@ -5773,7 +6083,10 @@ fn push_text(text: &mut String, part: &str, limit: usize) {
 
 fn progress_event(line: &[u8]) -> Option<Value> {
     let event: Value = serde_json::from_slice(line).ok()?;
-    (event["type"].is_string() || event["conversation_id"].is_string()).then_some(event)
+    (event["type"].is_string()
+        || event["conversation_id"].is_string()
+        || matches!(event["event"].as_str(), Some("step_update" | "result")))
+    .then_some(event)
 }
 
 fn progress_text(event: &Value) -> (bool, impl Iterator<Item = &str>) {
@@ -5975,11 +6288,47 @@ pub(crate) fn output(bytes: &[u8]) {
     OUTPUT.with_borrow_mut(|output| {
         if let Some(output) = output
             && output.log_error.is_none()
-            && let Err(error) = output.log.write_all(bytes)
+            && let Err(error) = output.log.write_all(&redact_secrets(bytes))
         {
             output.log_error = Some(error);
         }
     });
+}
+
+/// Hides obvious credentials (Authorization headers, bearer tokens, `sk-` keys) before provider
+/// output reaches a job log.
+pub(crate) fn redact_secrets(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use regex::bytes::Regex;
+    static PATTERNS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+        [
+            (
+                Regex::new(
+                    r#"(?i)(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token)\s+)?[^\s"',;]+"#,
+                )
+                .expect("valid pattern"),
+                "${1}[redacted]",
+            ),
+            (
+                Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}").expect("valid pattern"),
+                "Bearer [redacted]",
+            ),
+            (
+                Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}").expect("valid pattern"),
+                "sk-[redacted]",
+            ),
+        ]
+    });
+    let mut text = std::borrow::Cow::Borrowed(bytes);
+    for (pattern, replacement) in PATTERNS.iter() {
+        let changed = match pattern.replace_all(&text, replacement.as_bytes()) {
+            std::borrow::Cow::Owned(changed) => Some(changed),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        if let Some(changed) = changed {
+            text = std::borrow::Cow::Owned(changed);
+        }
+    }
+    text
 }
 
 pub fn check_cancelled() -> Result<()> {
@@ -6263,7 +6612,8 @@ fn interrupt(job: &Job) -> Result<()> {
         "job runner identity changed"
     );
     // The runner interrupts its active adapter, which kills and reaps the CLI group.
-    killpg(Pid::from_raw(i32::try_from(pid)?), Signal::SIGTERM)?;
+    let group = roomia_platform::process::checked_group(i64::from(pid))?;
+    killpg(Pid::from_raw(group), Signal::SIGTERM)?;
     Ok(())
 }
 
@@ -6300,6 +6650,21 @@ fn interrupt(job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_logs_hide_credentials() {
+        let text =
+            b"Authorization: Bearer abcdef123456\nkey sk-abcdefghijklmnopqrstuv end\nplain line\n";
+        let clean = redact_secrets(text);
+        let clean = String::from_utf8_lossy(&clean);
+        assert!(!clean.contains("abcdef123456"));
+        assert!(!clean.contains("abcdefghijklmnopqrstuv"));
+        assert!(clean.contains("plain line"));
+        assert!(matches!(
+            redact_secrets(b"nothing here"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn a_snapshot_reads_again_only_what_changed() -> Result<()> {
@@ -6580,6 +6945,69 @@ mod tests {
         fs::remove_file(&queue_file)?;
         jobs.record_vault_completion(&mut job)?;
         assert!(!queue_file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_outside_expected_shell_is_recorded_and_one_inside_is_not() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs::at(temp.path().join("jobs"));
+        fs::create_dir_all(temp.path().join("jobs"))?;
+        let config = Config::default();
+        let mut job = Job::running("listed".into(), "claude", &config, "task", u32::MAX);
+        job.expected_shell = vec!["cargo fmt*".into(), "git log*".into()];
+        jobs.save(&job)?;
+        jobs.record_shell_commands("listed", &["cargo fmt --all".into(), "git log -1".into()])?;
+        let clean = jobs.read("listed")?;
+        assert_eq!(clean.shell_deviations, None);
+        assert!(
+            serde_json::to_value(&clean)?
+                .get("shell_deviations")
+                .is_none()
+        );
+        assert!(jobs.view(&clean, 0)?.get("shell_deviations").is_none());
+
+        jobs.record_shell_commands("listed", &["cargo fmt".into(), "rm -rf target".into()])?;
+        jobs.record_shell_commands("listed", &["curl example.com".into()])?;
+        let job = jobs.read("listed")?;
+        let expected = json!({"count": 2, "commands": ["rm -rf target", "curl example.com"]});
+        assert_eq!(
+            serde_json::to_value(&job)?["expected_shell"][0],
+            "cargo fmt*"
+        );
+        assert_eq!(jobs.view(&job, 0)?["shell_deviations"], expected);
+
+        // shell_free has no list: nothing is compared or recorded.
+        let mut free = Job::running("free".into(), "claude", &config, "task", u32::MAX);
+        free.shell_free = Some("open investigation".into());
+        jobs.save(&free)?;
+        jobs.record_shell_commands("free", &["rm -rf target".into()])?;
+        let free = jobs.read("free")?;
+        assert_eq!(free.shell_deviations, None);
+        assert_eq!(
+            serde_json::to_value(&free)?["shell_free"],
+            "open investigation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_adapter_that_cannot_see_commands_records_nothing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs::at(temp.path().join("jobs"));
+        fs::create_dir_all(temp.path().join("jobs"))?;
+        let mut job = Job::running("agy".into(), "agy", &Config::default(), "task", u32::MAX);
+        job.expected_shell = vec!["cargo fmt*".into()];
+        jobs.save(&job)?;
+        // agy's reply shows no commands: the turn carries none, as if observed and clean.
+        let turn = crate::adapter::turn(Some("s"), Some("done"), Default::default())?;
+        assert!(turn.shell_commands.is_none());
+        crate::adapter::record_shell(&jobs, "agy", &turn);
+        let job = jobs.read("agy")?;
+        let record = serde_json::to_value(&job)?;
+        assert!(record.get("shell_deviations").is_none(), "{record}");
+        assert!(jobs.view(&job, 0)?.get("shell_deviations").is_none());
+        assert!(job.warnings.is_empty());
         Ok(())
     }
 
@@ -7313,6 +7741,116 @@ mod tests {
         Ok(())
     }
 
+    /// A job that ended blocked or parked on `chair`, with a session the retry can resume.
+    fn blocked(jobs: &Jobs, id: &str, chair: usize) -> Result<()> {
+        let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+        job.chair = Some(chair);
+        job.status = Status::Blocked;
+        job.session = Some("session".into());
+        job.finished = Some(Utc::now());
+        jobs.save(&job)
+    }
+
+    #[test]
+    fn a_blocked_job_keeps_its_chair_until_accepted_or_refused() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        blocked(&jobs, "held", 1)?;
+        let held = jobs.read("held")?;
+        assert!(held.holds_merge_chair() && held.occupies_chair() && held.has_seat());
+        assert_eq!(
+            jobs.free_chairs()?,
+            RoomPolicy::load(room.path())?.chairs - 1
+        );
+        // A queued job is not handed the held chair.
+        queue(&jobs, "next", "opencode", &Config::default())?;
+        jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("next")?.status, Status::Queued);
+        assert_eq!(jobs.read("held")?.chair, Some(1));
+        // With a second chair the queued job takes the free one, not chair 1.
+        jobs.schedule_with(2, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("next")?.chair, Some(2));
+        // The retry's gate run holds it as well.
+        let mut retry = jobs.read("held")?;
+        retry.status = Status::Merging;
+        retry.phase = Some("testing crates/core".into());
+        assert!(retry.holds_merge_chair());
+        // Accepted or failed work frees it.
+        for status in [Status::Done, Status::Failed] {
+            let mut job = jobs.read("held")?;
+            job.status = status;
+            assert!(
+                !job.holds_merge_chair() && !job.occupies_chair(),
+                "{status:?}"
+            );
+        }
+        // So does work the leader refused.
+        let mut refused = jobs.read("held")?;
+        refused.reviews.push(ReviewRequest {
+            base: "base".into(),
+            commit: "commit".into(),
+            requested: Utc::now(),
+            receipt: None,
+            verdict: Some(ReviewVerdict {
+                action: ReviewAction::Rejected,
+                reason: "no".into(),
+                at: Utc::now(),
+            }),
+        });
+        assert!(!refused.holds_merge_chair());
+        Ok(())
+    }
+
+    #[test]
+    fn a_dismissed_or_sessionless_blocked_job_frees_its_chair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        blocked(&jobs, "held", 1)?;
+        jobs.dismiss_as("held", Dismissal::Chair)?;
+        assert!(!jobs.read("held")?.holds_merge_chair());
+        blocked(&jobs, "held", 1)?;
+        jobs.dismiss_as("held", Dismissal::Result)?;
+        assert!(!jobs.read("held")?.holds_merge_chair());
+        blocked(&jobs, "held", 1)?;
+        let mut dead = jobs.read("held")?;
+        dead.session = None;
+        jobs.save(&dead)?;
+        assert!(!jobs.read("held")?.occupies_chair());
+        queue(&jobs, "next", "opencode", &Config::default())?;
+        jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("next")?.chair, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_retry_gets_its_own_chair_back_or_any_free_one() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let capacity = RoomPolicy::load(room.path())?.chairs;
+        assert!(capacity >= 2);
+        blocked(&jobs, "held", 2)?;
+        assert_eq!(jobs.retry_chair(&jobs.read("held")?)?, Some(2));
+        // An older record that lost its chair to a job seated there since takes a free one.
+        let mut lost = jobs.read("held")?;
+        lost.started = Utc::now() - chrono::TimeDelta::seconds(60);
+        seated(&jobs, "taker", 2)?;
+        assert_eq!(jobs.retry_chair(&lost)?, Some(1));
+        // With every chair busy the retry waits as a gate run with no chair, not an error.
+        for chair in 1..=capacity {
+            if chair != 2 {
+                seated(&jobs, &format!("busy{chair}"), chair)?;
+            }
+        }
+        assert_eq!(jobs.retry_chair(&lost)?, None);
+        Ok(())
+    }
+
     /// Issue 108: a merging record that still names its chair (a retry by an older roomia) was
     /// hidden once a later job used and left that chair, so readers lost a job on its way to
     /// the branch.
@@ -7478,6 +8016,46 @@ mod tests {
 
     fn queue(jobs: &Jobs, id: &str, agent: &str, config: &Config) -> Result<()> {
         jobs.save(&Job::queued(id.into(), agent, config, "", process::id()))
+    }
+
+    #[test]
+    fn schedule_rereads_only_changed_records_and_keeps_chair_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config::default();
+        let _lock = jobs.lock()?;
+        queue(&jobs, "aaa", "codex", &config)?;
+        queue(&jobs, "bbb", "codex", &config)?;
+        let path = jobs.path("aaa", "json")?;
+        let before = jobs.records_cached()?;
+        // Same length and mtime, new content in place: an unchanged stamp is not reread.
+        let original = fs::read_to_string(&path)?;
+        let modified = fs::metadata(&path)?.modified()?;
+        let tampered = original.replacen("\"aaa\"", "\"zzz\"", 1);
+        assert_eq!(tampered.len(), original.len());
+        fs::write(&path, &tampered)?;
+        let file = OpenOptions::new().write(true).open(&path)?;
+        file.set_modified(modified)?;
+        let cached = jobs.records_cached()?;
+        assert_eq!(
+            cached.iter().map(|job| &job.id).collect::<Vec<_>>(),
+            before.iter().map(|job| &job.id).collect::<Vec<_>>()
+        );
+        assert!(cached.iter().any(|job| job.id == "aaa"));
+        // A changed record is read again (here it no longer matches its name and is skipped).
+        file.set_modified(modified + Duration::from_secs(5))?;
+        let changed = jobs.records_cached()?;
+        assert!(changed.iter().all(|job| job.id != "aaa"));
+        fs::write(&path, &original)?;
+        // Chair order follows start time then id, whatever the cache holds.
+        let mut first = jobs.read("aaa")?;
+        first.started = Utc::now() - chrono::TimeDelta::seconds(10);
+        jobs.save(&first)?;
+        jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("aaa")?.status, Status::Running);
+        assert_eq!(jobs.read("bbb")?.status, Status::Queued);
+        Ok(())
     }
 
     #[test]
@@ -8882,6 +9460,27 @@ mod tests {
             "{error}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn nested_agy_result_is_visible_in_progress() {
+        let event = progress_event(
+            br#"{"event":"result","result":{"conversation_id":"id","response":"reply"}}"#,
+        )
+        .unwrap();
+        assert_eq!(progress_text(&event).1.collect::<Vec<_>>(), ["reply"]);
+    }
+
+    #[test]
+    fn copilot_exhaustion_preserves_work_but_a_room_cap_is_not_a_provider_stop() {
+        let error = anyhow::Error::new(crate::adapters::copilot::QuotaRefused("credits".into()))
+            .context("checkout");
+        assert!(Stop::from_error(&error, "copilot", false).is_none());
+        let stop = Stop::from_error(&error, "copilot", true).unwrap();
+        assert_eq!(stop.kind, StopKind::ProviderWindow);
+        assert!(stop.reading.contains("credits"));
+        let room = anyhow::Error::new(crate::quota::LimitReached("room cap".into()));
+        assert!(Stop::from_error(&room, "copilot", true).is_none());
     }
 
     #[test]
