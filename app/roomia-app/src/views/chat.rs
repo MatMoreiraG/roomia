@@ -4,6 +4,7 @@
 //! its result is dropped unless the chat it was started for is still the open one.
 
 use std::{
+    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
@@ -29,7 +30,8 @@ use super::{
     widgets::chat::{ChatCtx, ChatEvent, Emit, HeaderInfo, chat_body, chat_header, report_scroll},
 };
 use crate::state::{
-    chat::ChatState,
+    Details,
+    chat::{ChatState, Who},
     job_read::{ChatTail, ReadOutcome},
 };
 
@@ -39,6 +41,12 @@ const CHAT_POLL_MS: u64 = 250;
 const STATUS_EVERY: u32 = 8;
 /// Most reads of the log in one beat while each one still finds something.
 const READS_PER_BEAT: usize = 8;
+/// Base beat of the preview reads of the chair tiles, before the hardware throttling.
+const PREVIEW_POLL_MS: u64 = 1000;
+/// Width the preview's activity line is cut to when checking for a visible change.
+const PREVIEW_CHARS: usize = 80;
+/// Messages kept in the change check; the hover shows at most this many.
+const PREVIEW_MESSAGES: usize = 4;
 /// How far the chat travels when it slides in, in pixels.
 const SLIDE_PX: f32 = 48.0;
 /// How long a toast stays.
@@ -239,6 +247,155 @@ fn beat(tail: &Mutex<ChatTail>, log: &Path, room_path: &Path, job_id: &str, chec
     }
 }
 
+/// What a chair tile shows of a preview: the activity line and the last messages.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Snapshot {
+    activity: String,
+    messages: Vec<(Who, String)>,
+}
+
+impl Snapshot {
+    fn of(state: &ChatState) -> Self {
+        Self {
+            activity: state.activity_line(PREVIEW_CHARS),
+            messages: state.recent_messages(PREVIEW_MESSAGES),
+        }
+    }
+}
+
+/// A busy chair job whose tile wants a preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Wanted {
+    room: PathBuf,
+    job_id: String,
+    agent: String,
+}
+
+/// The small reader of one busy chair job.
+struct Preview {
+    state: ChatState,
+    tail: Arc<Mutex<ChatTail>>,
+    /// The job's log, found by the first read.
+    log: Option<PathBuf>,
+    /// Tells this entry apart from an earlier one of the same job.
+    generation: u64,
+    shown: Snapshot,
+}
+
+/// One entry in the work list of a beat of the preview driver.
+struct PreviewJob {
+    room: PathBuf,
+    job_id: String,
+    generation: u64,
+    tail: Arc<Mutex<ChatTail>>,
+    log: Option<PathBuf>,
+}
+
+/// One preview per busy chair job, keyed by room and job id.
+#[derive(Default)]
+pub(super) struct PreviewStore {
+    entries: HashMap<(PathBuf, String), Preview>,
+    next_generation: u64,
+    /// The driver task is alive.
+    running: bool,
+    task: Option<Task<()>>,
+}
+
+impl PreviewStore {
+    /// Makes the entries match `wanted`: new jobs get a reader, the rest are dropped. Returns
+    /// whether any preview remains.
+    fn sync(&mut self, wanted: &[Wanted]) -> bool {
+        self.entries.retain(|(room, job_id), _| {
+            wanted
+                .iter()
+                .any(|w| w.room == *room && w.job_id == *job_id)
+        });
+        for w in wanted {
+            let key = (w.room.clone(), w.job_id.clone());
+            if self.entries.contains_key(&key) {
+                continue;
+            }
+            self.next_generation += 1;
+            self.entries.insert(
+                key,
+                Preview {
+                    state: ChatState::new(&w.room, &w.job_id, ""),
+                    tail: Arc::new(Mutex::new(ChatTail::preview(&w.agent, &w.job_id))),
+                    log: None,
+                    generation: self.next_generation,
+                    shown: Snapshot::default(),
+                },
+            );
+        }
+        !self.entries.is_empty()
+    }
+
+    fn jobs(&self) -> Vec<PreviewJob> {
+        self.entries
+            .iter()
+            .map(|((room, job_id), p)| PreviewJob {
+                room: room.clone(),
+                job_id: job_id.clone(),
+                generation: p.generation,
+                tail: p.tail.clone(),
+                log: p.log.clone(),
+            })
+            .collect()
+    }
+
+    /// Applies one read. `None` when the entry is gone or is a newer one of the same job;
+    /// otherwise whether what the tile shows changed.
+    fn apply(
+        &mut self,
+        room: &Path,
+        job_id: &str,
+        generation: u64,
+        log: Option<PathBuf>,
+        outcome: ReadOutcome,
+    ) -> Option<bool> {
+        let preview = self
+            .entries
+            .get_mut(&(room.to_path_buf(), job_id.to_owned()))
+            .filter(|p| p.generation == generation)?;
+        preview.log = log;
+        preview.state.apply(outcome);
+        let now = Snapshot::of(&preview.state);
+        Some(std::mem::replace(&mut preview.shown, now.clone()) != now)
+    }
+
+    fn get(&self, room: &Path, job_id: &str) -> Option<&ChatState> {
+        self.entries
+            .get(&(room.to_path_buf(), job_id.to_owned()))
+            .map(|p| &p.state)
+    }
+}
+
+/// Blocking: one beat of a preview. Finds the log on the first call, then reads what was appended.
+fn read_preview(
+    tail: &Mutex<ChatTail>,
+    log: Option<PathBuf>,
+    room_path: &Path,
+    job_id: &str,
+) -> (Option<PathBuf>, ReadOutcome) {
+    let log = log.or_else(|| {
+        let room = crate::state::read::open_room(room_path, &RoomPaths::read()).ok()?;
+        view::job_file(&room, job_id, "log").ok()
+    });
+    let mut outcome = ReadOutcome::default();
+    if let Some(path) = &log {
+        let mut tail = tail.lock().unwrap_or_else(|poison| poison.into_inner());
+        for _ in 0..READS_PER_BEAT {
+            let next = tail.read_new(path);
+            let more = !next.items.is_empty();
+            merge(&mut outcome, next);
+            if !more {
+                break;
+            }
+        }
+    }
+    (log, outcome)
+}
+
 impl RoomiaApp {
     /// The open chat's room and job.
     #[allow(dead_code)] // read by the chair tiles
@@ -248,15 +405,121 @@ impl RoomiaApp {
             .map(|chat| (chat.state.room.as_path(), chat.state.job_id.as_str()))
     }
 
-    /// The one-line activity of the open chat's job, cut to `width` chars; empty when that job is
-    /// not the open chat or nothing was read yet.
-    #[allow(dead_code)] // read by the chair tiles
-    pub(super) fn chat_activity(&self, room: &Path, job_id: &str, width: usize) -> String {
+    /// The state whose text a chair tile shows: the open chat's, else the preview's.
+    fn chat_source(&self, room: &Path, job_id: &str) -> Option<&ChatState> {
         self.chat
             .as_ref()
-            .filter(|chat| chat.state.key() == (room, job_id))
-            .map(|chat| chat.state.activity_line(width))
+            .map(|chat| &chat.state)
+            .filter(|state| state.key() == (room, job_id))
+            .or_else(|| self.previews.get(room, job_id))
+    }
+
+    /// The one-line activity of a busy chair's job, cut to `width` chars; empty when nothing was
+    /// read yet. Honours `hide_content`.
+    pub(super) fn chat_activity(&self, room: &Path, job_id: &str, width: usize) -> String {
+        self.chat_source(room, job_id)
+            .map(|state| state.activity_line(width))
             .unwrap_or_default()
+    }
+
+    /// The last `n` messages of a busy chair's job for the hover, oldest first. Honours
+    /// `hide_content`.
+    #[allow(dead_code)] // read by the chair tile hover
+    pub(super) fn chat_recent(&self, room: &Path, job_id: &str, n: usize) -> Vec<(Who, String)> {
+        self.chat_source(room, job_id)
+            .map(|state| state.recent_messages(n))
+            .unwrap_or_default()
+    }
+
+    /// The busy chairs whose tiles are on screen: those of the selected room on the Leader tab,
+    /// while no chat covers them and the window is active.
+    fn wanted_previews(&self) -> Vec<Wanted> {
+        if !self.window_active || self.chat.is_some() || self.shown_tab() != Tab::Leader {
+            return Vec::new();
+        }
+        let Some(room) = self.shell.selected() else {
+            return Vec::new();
+        };
+        let Some(Details::Ready(details)) = self.shell.details() else {
+            return Vec::new();
+        };
+        details
+            .jobs
+            .iter()
+            .filter(|job| job.holds_chair())
+            .map(|job| Wanted {
+                room: room.to_path_buf(),
+                job_id: job.id.clone(),
+                agent: job.agent.clone(),
+            })
+            .collect()
+    }
+
+    /// Matches the previews to the busy chairs on screen. Returns whether any remains.
+    fn refresh_previews(&mut self) -> bool {
+        let wanted = self.wanted_previews();
+        self.previews.sync(&wanted)
+    }
+
+    /// Starts the preview driver when a busy chair is on screen and none runs. Called on render;
+    /// with no busy chair nothing runs and nothing polls.
+    pub(super) fn drive_previews(&mut self, cx: &mut Context<Self>) {
+        let any = self.refresh_previews();
+        if !any || self.previews.running {
+            return;
+        }
+        self.previews.running = true;
+        self.previews.task = Some(cx.spawn(async move |this, cx| {
+            let mut first = true;
+            loop {
+                if !first {
+                    let Ok(every) = this.read_with(cx, |app, _| app.poll_every(PREVIEW_POLL_MS))
+                    else {
+                        return;
+                    };
+                    cx.background_executor().timer(every).await;
+                }
+                first = false;
+                let jobs = this.update(cx, |app, _| {
+                    if app.refresh_previews() {
+                        app.previews.jobs()
+                    } else {
+                        app.previews.running = false;
+                        Vec::new()
+                    }
+                });
+                let Ok(jobs) = jobs else {
+                    return;
+                };
+                if jobs.is_empty() {
+                    return;
+                }
+                for job in jobs {
+                    let PreviewJob {
+                        room,
+                        job_id,
+                        generation,
+                        tail,
+                        log,
+                    } = job;
+                    let (log, outcome) = {
+                        let (room, job_id) = (room.clone(), job_id.clone());
+                        cx.background_executor()
+                            .spawn(async move { read_preview(&tail, log, &room, &job_id) })
+                            .await
+                    };
+                    let applied = this.update(cx, |app, cx| {
+                        let changed = app.previews.apply(&room, &job_id, generation, log, outcome);
+                        if changed == Some(true) {
+                            cx.notify();
+                        }
+                    });
+                    if applied.is_err() {
+                        return;
+                    }
+                }
+            }
+        }));
     }
 
     fn chat_accepts(&self, room: &Path, job_id: &str, generation: u64) -> bool {
@@ -680,6 +943,67 @@ mod tests {
         assert!(!accepts(open, room, "j2", 3));
         assert!(!accepts(open, Path::new("/other"), "j1", 3));
         assert!(!accepts(None, room, "j1", 3));
+    }
+
+    fn wanted(ids: &[&str]) -> Vec<Wanted> {
+        ids.iter()
+            .map(|id| Wanted {
+                room: "/room".into(),
+                job_id: (*id).into(),
+                agent: "a".into(),
+            })
+            .collect()
+    }
+
+    fn generation_of(store: &PreviewStore, id: &str) -> u64 {
+        store.entries[&(PathBuf::from("/room"), id.to_owned())].generation
+    }
+
+    #[test]
+    fn previews_follow_the_busy_chairs() {
+        let mut store = PreviewStore::default();
+        assert!(!store.sync(&[]));
+        assert!(store.sync(&wanted(&["j1", "j2"])));
+        let first = generation_of(&store, "j1");
+        assert!(store.sync(&wanted(&["j1"])));
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(generation_of(&store, "j1"), first);
+        assert!(!store.sync(&[]));
+        // A job that comes back is a new entry.
+        store.sync(&wanted(&["j1"]));
+        assert!(generation_of(&store, "j1") > first);
+    }
+
+    #[test]
+    fn a_stale_preview_read_is_rejected_and_only_a_visible_change_notifies() {
+        let room = Path::new("/room");
+        let mut store = PreviewStore::default();
+        store.sync(&wanted(&["j1"]));
+        let generation = generation_of(&store, "j1");
+        let message = |text: &str| ReadOutcome {
+            items: vec![ChatItem {
+                job_id: "j1".into(),
+                offset: 1,
+                event_id: Some(text.into()),
+                kind: ChatKind::AgentMessage {
+                    text: text.into(),
+                    final_: false,
+                },
+            }],
+            ..ReadOutcome::default()
+        };
+        let stale = store.apply(room, "j1", generation + 1, None, message("x"));
+        assert_eq!(stale, None);
+        assert_eq!(
+            store.apply(room, "gone", generation, None, message("x")),
+            None
+        );
+        let first = store.apply(room, "j1", generation, None, message("hello"));
+        assert_eq!(first, Some(true));
+        let empty = store.apply(room, "j1", generation, None, ReadOutcome::default());
+        assert_eq!(empty, Some(false));
+        let line = store.get(room, "j1").unwrap().activity_line(40);
+        assert!(line.contains("hello"));
     }
 
     #[test]
