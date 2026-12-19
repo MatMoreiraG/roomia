@@ -49,7 +49,7 @@ use crate::{
 };
 
 mod elicitation;
-mod server_log;
+pub(crate) mod server_log;
 use elicitation::Elicitation;
 
 /// Lock a mutex even after a request thread panicked while holding it: the guarded data are

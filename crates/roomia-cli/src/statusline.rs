@@ -18,6 +18,8 @@ use roomia_core::{
     statusline::{Config, PromptHistory, overdue, visible_jobs},
 };
 
+use crate::mcp::server_log;
+
 pub fn standalone(room: &Path, no_color: bool) -> Result<()> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let settings = Settings::load(room)?;
@@ -128,7 +130,12 @@ pub(crate) fn print(
     } else {
         String::new()
     };
-    let line = [jobs, unread, quota]
+    let down = if server_log::killed(room) {
+        "roomia tools down, run /mcp".to_owned()
+    } else {
+        String::new()
+    };
+    let line = [jobs, unread, down, quota]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
