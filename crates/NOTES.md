@@ -360,6 +360,7 @@ only `inbox` moves the cursor, so each new connection (a reconnect or a restarte
 every unacknowledged unread finish again, once per connection. Use `job_result` to read the results.
 Notices are off by default: set `channel = true` under `[on_finish]` in `room.toml` to turn them on,
 or pass `roomia lead ACCOUNT --no-job-notifications` to switch them off for one launch. This setting applies at startup.
+`[on_finish] verbosity` (`short`, `normal` default, or `full`) sets notice detail (`short` is one line with job ID and state; `full` adds diff stat and check counts); `[on_finish] phone` (bool, default `false`) is reserved for phone delivery in a later slice (#180).
 [Claude Code channels](https://code.claude.com/docs/en/channels-reference#test-during-the-research-preview)
 
 Portable leader identity: any MCP client can name its account with `ROOMIA_LEADER=NAME` in the

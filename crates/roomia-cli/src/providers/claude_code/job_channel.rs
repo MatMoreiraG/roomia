@@ -22,9 +22,11 @@ use std::{
 
 use roomia_core::{
     adapter::capture,
+    events::Event,
     jobs::{InboxPoll, Jobs},
     leader_mail, leader_switch,
     room::Room,
+    statusline::{Config as StatuslineConfig, NoticeVerbosity},
 };
 use serde_json::{Value, json};
 
@@ -683,6 +685,54 @@ pub(crate) fn first_line<'a>(stderr: &'a str, stdout: &'a str) -> &'a str {
         .unwrap_or("no output")
 }
 
+fn short_event_label(event: &Event) -> String {
+    let state = event.status.as_deref().unwrap_or_else(|| event.kind.name());
+    match event.job.as_deref() {
+        Some(id) => format!("{id} {state}"),
+        None => state.to_owned(),
+    }
+}
+
+pub(crate) fn compose_notice(
+    jobs: &Jobs,
+    room: &Path,
+    ready: &[&Event],
+    verbosity: NoticeVerbosity,
+) -> String {
+    if verbosity == NoticeVerbosity::Short {
+        return ready
+            .iter()
+            .map(|event| short_event_label(event))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    let mut content = String::from("Background jobs finished:");
+    for event in ready {
+        content.push('\n');
+        content.push_str(&event.line);
+        if verbosity == NoticeVerbosity::Full
+            && let Some(id) = event.job.as_deref()
+        {
+            let (diff_stat, check_counts) = jobs.notice_details(id);
+            let mut details = Vec::new();
+            if let Some(stat) = diff_stat {
+                details.push(format!("diff: {stat}"));
+            }
+            if let Some(counts) = check_counts {
+                details.push(format!("checks: {counts}"));
+            }
+            if !details.is_empty() {
+                content.push_str(&format!("\n  {}", details.join(", ")));
+            }
+        }
+    }
+    // The mailbox message that carries these events: the leader runs readmail.
+    let newest = ready.iter().map(|event| event.seq).max().unwrap_or(0);
+    if let Some(mail) = leader_mail::mail_for(room, newest) {
+        content.push_str(&format!("\nmail {mail}"));
+    }
+    content
+}
 /// Sends the leader the job events of the room's event log it has not acknowledged: those after
 /// the leader cursor (moved only by MCP `inbox`) whose result it has not read, as `Jobs::inbox`
 /// lists them. A channel notice delivers but does not acknowledge, so the cursor stays and a new
@@ -690,6 +740,7 @@ pub(crate) fn first_line<'a>(stderr: &'a str, stdout: &'a str) -> &'a str {
 /// one connection an event is sent once: `sent` is the highest `seq` whose notice was written.
 /// A job someone is actively waiting on is left to that wait.
 pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Value>) -> bool) {
+    let home = env::var_os("HOME").map(PathBuf::from);
     // `roomia lead` sets the variable empty for the plugin when no app record is in use.
     let _channel = env::var_os("ROOMIA_APP_RECORD")
         .filter(|path| !path.is_empty())
@@ -733,16 +784,9 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
                 deadline = None;
                 // Use the latest inbox so jobs read or dismissed during the batch disappear.
                 if !ready.is_empty() && !closed.load(Ordering::Relaxed) {
-                    let mut content = String::from("Background jobs finished:");
-                    for event in &ready {
-                        content.push('\n');
-                        content.push_str(&event.line);
-                    }
-                    // The mailbox message that carries these events: the leader runs readmail.
-                    let newest = ready.iter().map(|event| event.seq).max().unwrap_or(0);
-                    if let Some(mail) = leader_mail::mail_for(room.path(), newest) {
-                        content.push_str(&format!("\nmail {mail}"));
-                    }
+                    let verbosity =
+                        StatuslineConfig::load(home.as_deref(), room.path()).on_finish_verbosity;
+                    let content = compose_notice(&jobs, room.path(), &ready, verbosity);
                     let delivered = write(Some(json!({
                         "jsonrpc": "2.0",
                         "method": "notifications/claude/channel",
@@ -857,5 +901,68 @@ mod tests {
             http.config(),
             Some(json!({"type": "http", "url": "https://x/mcp"}))
         );
+    }
+
+    #[test]
+    fn compose_notice_formats_short_normal_and_full() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        std::fs::create_dir_all(room.path().join("jobs"))?;
+        std::fs::write(
+            room.path().join("jobs/j1.json"),
+            serde_json::to_vec(&json!({
+                "id": "j1",
+                "agent": "codex",
+                "task": "fix bug",
+                "started": "2026-01-01T00:00:00Z",
+                "finished": "2026-01-01T00:01:00Z",
+                "status": "done",
+                "pid": 1,
+                "work": {
+                    "base": "abc1234",
+                    "worktree": "/tmp/wt",
+                    "diff_stat": "+12 -3"
+                },
+                "merge": {
+                    "state": "landed",
+                    "counts": "7 passed, 0 failed"
+                }
+            }))?,
+        )?;
+        let event = Event {
+            seq: 1,
+            at: chrono::Utc::now(),
+            kind: roomia_core::events::Kind::Finished,
+            key: "job:j1@2026-01-01T00:01:00Z".into(),
+            job: Some("j1".into()),
+            finished: None,
+            agent: Some("codex".into()),
+            chair: Some(1),
+            status: Some("done".into()),
+            line: "j1 chair 1 (done): fix bug".into(),
+            text: None,
+        };
+        let ready = [&event];
+
+        let short = compose_notice(&jobs, room.path(), &ready, NoticeVerbosity::Short);
+        assert_eq!(short, "j1 done");
+
+        let normal = compose_notice(&jobs, room.path(), &ready, NoticeVerbosity::Normal);
+        assert_eq!(
+            normal,
+            "Background jobs finished:\nj1 chair 1 (done): fix bug"
+        );
+        assert_eq!(
+            compose_notice(&jobs, room.path(), &ready, NoticeVerbosity::default()),
+            normal
+        );
+
+        let full = compose_notice(&jobs, room.path(), &ready, NoticeVerbosity::Full);
+        assert_eq!(
+            full,
+            "Background jobs finished:\nj1 chair 1 (done): fix bug\n  diff: +12 -3, checks: 7 passed, 0 failed"
+        );
+        Ok(())
     }
 }

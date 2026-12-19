@@ -1601,6 +1601,34 @@ impl Jobs {
         Self(room.path().join("jobs"), room.fence())
     }
 
+    /// Diff stat and merge check counts for a finished job, used by full-verbosity notices.
+    pub fn notice_details(&self, id: &str) -> (Option<String>, Option<String>) {
+        let Ok(job) = self.read(id) else {
+            return (None, None);
+        };
+        let diff_stat = job
+            .work
+            .as_ref()
+            .map(|work| work.diff_stat.trim())
+            .filter(|stat| !stat.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                job.changes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|changes| !changes.is_empty())
+                    .map(|changes| events::first_line(changes, 120))
+            });
+        let check_counts = job
+            .merge
+            .as_ref()
+            .and_then(|value| {
+                serde_json::from_value::<crate::merge_queue::MergeOutcome>(value.clone()).ok()
+            })
+            .and_then(|outcome| outcome.counts);
+        (diff_stat, check_counts)
+    }
+
     /// An unfenced handle on a jobs directory the caller has just resolved, for short reads
     /// that hold no path across a move, and for tests that have no room.
     fn at(path: PathBuf) -> Self {
