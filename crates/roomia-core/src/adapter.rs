@@ -1444,11 +1444,6 @@ fn run_call(
         policy.notes_path.as_deref(),
         report.is_some(),
     )?;
-    if config.read_only {
-        prompt
-            .to_mut()
-            .push_str("\n\nThis call is read-only. Return your findings in your reply.");
-    }
     if worktree.is_some() && !resolving {
         prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared. Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
         if vault.exists() && !config.read_only {
@@ -1584,6 +1579,13 @@ fn run_call(
             .to_mut()
             .push_str(&form.suffix(config.prompt.reply_lines));
     }
+    prompt.to_mut().push_str("\n\n");
+    prompt.to_mut().push_str(&capabilities_footer(
+        &role.name,
+        writes_workspace,
+        worktree.is_some(),
+        report.is_some(),
+    ));
     jobs::update_cli(|cli| *cli = Default::default());
     let before = Audit::capture(&role)?;
     let read_only_call = (!writes_workspace)
@@ -2590,6 +2592,16 @@ pub(crate) fn role_command_with(
 fn report_form(config: &Config, policy: &RoomPolicy, vault: &Vault) -> Option<ReportForm> {
     (config.prompt.report && vault.exists() && vault.report())
         .then(|| policy.report_form(config.estimate))
+}
+
+/// One-line summary of the call's resolved capabilities, placed at the end of every worker prompt.
+fn capabilities_footer(role: &str, writable: bool, own_checkout: bool, report: bool) -> String {
+    let scope = if writable { "writable" } else { "read-only" };
+    let checkout = if own_checkout { "own" } else { "shared" };
+    let report = if report { "on" } else { "off" };
+    format!(
+        "Role {role}. Scope {scope}. Checkout {checkout}. Report {report}. If already satisfied, say so and stop without changes."
+    )
 }
 
 fn workspace_prompt<'a>(
@@ -3750,14 +3762,18 @@ mod tests {
 
         // Long form: an estimate at or past `report_after_minutes`. `{n}` is reply_lines + 3.
         let (long, note) = fake_call(true, room_toml, reply_lines(5), Some(10.0), FULL_REPORT)?;
+        let cap_on = "Role junior. Scope writable. Checkout shared. Report on. If already satisfied, say so and stop without changes.";
         assert_eq!(
             ending(&long),
-            "Your final reply is your report. Roomia files it as this job's note in the project log, and the leader reads it. If the task asks for an answer in a set format, give that answer first, then the report. Write plain sentences, at most 8 lines, and leave out a label with nothing under it. Name files, commands and concepts exactly as in the code; roomia links them.\n\
-             Done: what you changed or found, and why. Name each file.\n\
-             Went wrong: errors, dead ends, your own mistakes, and any verification step you could not run, with what blocked it.\n\
-             Learned: one line per fact the code does not show, as `name: fact`. If a vault note is wrong, `name: wrong: what is true`.\n\
-             Decisions: a choice you made and the alternative you rejected.\n\
-             Left: what is unfinished or should be checked; \"nothing\" if nothing.",
+            format!(
+                "Your final reply is your report. Roomia files it as this job's note in the project log, and the leader reads it. If the task asks for an answer in a set format, give that answer first, then the report. Write plain sentences, at most 8 lines, and leave out a label with nothing under it. Name files, commands and concepts exactly as in the code; roomia links them.\n\
+                 Done: what you changed or found, and why. Name each file.\n\
+                 Went wrong: errors, dead ends, your own mistakes, and any verification step you could not run, with what blocked it.\n\
+                 Learned: one line per fact the code does not show, as `name: fact`. If a vault note is wrong, `name: wrong: what is true`.\n\
+                 Decisions: a choice you made and the alternative you rejected.\n\
+                 Left: what is unfinished or should be checked; \"nothing\" if nothing.\n\n\
+                 {cap_on}"
+            ),
             "{long}"
         );
         // A fake agent's report gives a `report: full` session note.
@@ -3781,7 +3797,10 @@ mod tests {
             let (short, _) = fake_call(true, room_toml, reply_lines(5), estimate, "x")?;
             assert_eq!(
                 ending(&short),
-                "Your final reply is your report, in two lines: `Done: ...` and `Left: ...` (\"nothing\" is fine). Add `Went wrong:` or `Learned: name: fact` only if there is one. If the task asks for an answer in a set format, give it first.",
+                format!(
+                    "Your final reply is your report, in two lines: `Done: ...` and `Left: ...` (\"nothing\" is fine). Add `Went wrong:` or `Learned: name: fact` only if there is one. If the task asks for an answer in a set format, give it first.\n\n\
+                     {cap_on}"
+                ),
                 "{short}"
             );
         }
@@ -3797,10 +3816,12 @@ mod tests {
 
     #[test]
     fn report_off_keeps_the_draft_line_and_footer() -> Result<()> {
+        let cap_off = "Role junior. Scope writable. Checkout shared. Report off. If already satisfied, say so and stop without changes.";
         let old = |draft: &str| {
             format!(
                 "If you cannot run a verification step requested in the task, name it in your reply and say what blocked it.\n\n\
-                 Reply in at most 5 lines; put details in files.{draft}"
+                 Reply in at most 5 lines; put details in files.{draft}\n\n\
+                 {cap_off}"
             )
         };
         let draft = |id: &str| {
@@ -3844,6 +3865,68 @@ mod tests {
         let (prompt, note) = fake_call(false, "", PromptOptions::default(), None, FULL_REPORT)?;
         assert_eq!(ending(&prompt), old(""), "{prompt}");
         assert!(note.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_prompt_ends_with_resolved_capabilities_footer() -> Result<()> {
+        // Junior read-only shared call with report off.
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path().join(".roomia"))?;
+        let junior = Config {
+            home: temp.path().to_path_buf(),
+            role: Some("junior".into()),
+            read_only: true,
+            worktree: Some(false),
+            prompt: PromptOptions {
+                report: false,
+                ..PromptOptions::default()
+            },
+            ..Config::default()
+        };
+        let mut seen = String::new();
+        call("codex", &room, &junior, "Inspect", |_, _, _, _, prompt| {
+            seen = prompt.to_owned();
+            turn(Some("sess-ro"), Some("ok"), Usage::default())
+        })?;
+        assert!(
+            seen.ends_with(
+                "\n\nRole junior. Scope read-only. Checkout shared. Report off. If already satisfied, say so and stop without changes."
+            ),
+            "{seen}"
+        );
+        assert!(!seen.contains("This call is read-only."), "{seen}");
+
+        // Senior writable own-checkout call with report on.
+        let (temp, room, project) = git_room()?;
+        Vault::init(room.path(), &project)?;
+        let senior = Config {
+            role: Some("senior".into()),
+            role_approved: true,
+            ..checkout_config(&temp)
+        };
+        let mut seen = String::new();
+        call(
+            "codex",
+            &room,
+            &senior,
+            "Implement",
+            |_, _, _, _, prompt| {
+                seen = prompt.to_owned();
+                turn(Some("sess-sr"), Some(FULL_REPORT), Usage::default())
+            },
+        )?;
+        assert!(
+            seen.ends_with(
+                "\n\nRole senior. Scope writable. Checkout own. Report on. If already satisfied, say so and stop without changes."
+            ),
+            "{seen}"
+        );
+        assert!(
+            seen.contains("This checkout is reserved for your chair."),
+            "{seen}"
+        );
+        assert!(seen.contains("Your final reply is your report"), "{seen}");
         Ok(())
     }
 
