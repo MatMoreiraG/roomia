@@ -154,6 +154,21 @@ pub mod text {
     pub fn diagnostics() -> &'static str {
         t("settings.sub.diagnostics", "Diagnostics")
     }
+    pub fn notifications_and_terminal() -> &'static str {
+        t(
+            "settings.sub.notifications_and_terminal",
+            "Notifications and terminal",
+        )
+    }
+    pub fn advanced_app_settings() -> &'static str {
+        t(
+            "settings.sub.advanced_app_settings",
+            "Advanced app settings",
+        )
+    }
+    pub fn display_names() -> &'static str {
+        t("settings.sub.display_names", "Display names")
+    }
     pub fn app_name() -> &'static str {
         t("settings.about.app_name", "Roomia")
     }
@@ -210,12 +225,17 @@ impl Tab {
     /// The tab's sub-tabs in order; the first is the default.
     pub fn subs(self) -> &'static [SubTab] {
         match self {
-            Tab::General => &[SubTab::AppAndRooms],
+            Tab::General => &[SubTab::AppAndRooms, SubTab::NotificationsAndTerminal],
             Tab::Room => &[SubTab::ThisRoom, SubTab::AgentRouting, SubTab::ProfileFile],
-            Tab::Agents => &[SubTab::Models, SubTab::Accounts],
+            Tab::Agents => &[SubTab::Models, SubTab::Accounts, SubTab::DisplayNames],
             Tab::Appearance => &[SubTab::ThemeSelection, SubTab::SelectedTheme],
             Tab::Performance => &[SubTab::GraphicsCard, SubTab::Hardware],
-            Tab::Misc => &[SubTab::Budgets, SubTab::TrustedFolders, SubTab::Diagnostics],
+            Tab::Misc => &[
+                SubTab::Budgets,
+                SubTab::AdvancedAppSettings,
+                SubTab::TrustedFolders,
+                SubTab::Diagnostics,
+            ],
             Tab::About => &[SubTab::About],
         }
     }
@@ -233,9 +253,12 @@ impl Tab {
 /// One sub-tab: a slice of an old [`Page`] (and of its [`MiscTab`] for the Misc page's files).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubTab {
-    /// The General rows plus the hidden-rooms list. The notification and terminal rows are not a
-    /// separate group in `settings::FIELDS`, so they stay here.
+    /// The General rows for the app and the rooms, plus the hidden-rooms list. The
+    /// notification, status-line and remaining app rows are their own sub-tabs
+    /// ([`settings_key_sub_tab`]).
     AppAndRooms,
+    /// The `on_finish` and `statusline` rows of settings.json.
+    NotificationsAndTerminal,
     /// The room's rows (room.toml).
     ThisRoom,
     /// routing.toml (the old Misc page's Routing file).
@@ -245,6 +268,8 @@ pub enum SubTab {
     Models,
     /// The registered accounts (the old Misc page's Accounts file).
     Accounts,
+    /// The display names of the installed agents and registered accounts (names.json).
+    DisplayNames,
     /// The theme file row.
     ThemeSelection,
     /// The theme file's other rows.
@@ -255,24 +280,29 @@ pub enum SubTab {
     Hardware,
     /// Usage: budgets.toml.
     Budgets,
+    /// The settings.json rows no other sub-tab claims.
+    AdvancedAppSettings,
     TrustedFolders,
     Diagnostics,
     About,
 }
 
 impl SubTab {
-    pub const ALL: [SubTab; 14] = [
+    pub const ALL: [SubTab; 17] = [
         SubTab::AppAndRooms,
+        SubTab::NotificationsAndTerminal,
         SubTab::ThisRoom,
         SubTab::AgentRouting,
         SubTab::ProfileFile,
         SubTab::Models,
         SubTab::Accounts,
+        SubTab::DisplayNames,
         SubTab::ThemeSelection,
         SubTab::SelectedTheme,
         SubTab::GraphicsCard,
         SubTab::Hardware,
         SubTab::Budgets,
+        SubTab::AdvancedAppSettings,
         SubTab::TrustedFolders,
         SubTab::Diagnostics,
         SubTab::About,
@@ -281,16 +311,19 @@ impl SubTab {
     pub fn label(self) -> &'static str {
         match self {
             SubTab::AppAndRooms => text::app_and_rooms(),
+            SubTab::NotificationsAndTerminal => text::notifications_and_terminal(),
             SubTab::ThisRoom => text::this_room(),
             SubTab::AgentRouting => text::agent_routing(),
             SubTab::ProfileFile => text::profile_file(),
             SubTab::Models => settings_models::text::page_title(),
             SubTab::Accounts => text::accounts(),
+            SubTab::DisplayNames => text::display_names(),
             SubTab::ThemeSelection => text::theme_selection(),
             SubTab::SelectedTheme => text::selected_theme(),
             SubTab::GraphicsCard => text::graphics_card(),
             SubTab::Hardware => text::hardware(),
             SubTab::Budgets => text::budgets(),
+            SubTab::AdvancedAppSettings => text::advanced_app_settings(),
             SubTab::TrustedFolders => text::trusted_folders(),
             SubTab::Diagnostics => text::diagnostics(),
             SubTab::About => text::about(),
@@ -299,12 +332,15 @@ impl SubTab {
 
     pub fn tab(self) -> Tab {
         match self {
-            SubTab::AppAndRooms => Tab::General,
+            SubTab::AppAndRooms | SubTab::NotificationsAndTerminal => Tab::General,
             SubTab::ThisRoom | SubTab::AgentRouting | SubTab::ProfileFile => Tab::Room,
-            SubTab::Models | SubTab::Accounts => Tab::Agents,
+            SubTab::Models | SubTab::Accounts | SubTab::DisplayNames => Tab::Agents,
             SubTab::ThemeSelection | SubTab::SelectedTheme => Tab::Appearance,
             SubTab::GraphicsCard | SubTab::Hardware => Tab::Performance,
-            SubTab::Budgets | SubTab::TrustedFolders | SubTab::Diagnostics => Tab::Misc,
+            SubTab::Budgets
+            | SubTab::AdvancedAppSettings
+            | SubTab::TrustedFolders
+            | SubTab::Diagnostics => Tab::Misc,
             SubTab::About => Tab::About,
         }
     }
@@ -312,13 +348,16 @@ impl SubTab {
     /// The old page whose file, reload, save and watcher this sub-tab uses.
     pub fn page(self) -> Page {
         match self {
-            SubTab::AppAndRooms => Page::General,
+            SubTab::AppAndRooms
+            | SubTab::NotificationsAndTerminal
+            | SubTab::AdvancedAppSettings => Page::General,
             SubTab::ThisRoom | SubTab::ProfileFile => Page::Room,
             SubTab::Models => Page::Models,
             SubTab::ThemeSelection | SubTab::SelectedTheme => Page::Appearance,
             SubTab::GraphicsCard | SubTab::Hardware => Page::Performance,
             SubTab::AgentRouting
             | SubTab::Accounts
+            | SubTab::DisplayNames
             | SubTab::Budgets
             | SubTab::TrustedFolders
             | SubTab::Diagnostics => Page::Misc,
@@ -331,11 +370,35 @@ impl SubTab {
         match self {
             SubTab::AgentRouting => Some(MiscTab::Routing),
             SubTab::Accounts => Some(MiscTab::Accounts),
+            SubTab::DisplayNames => Some(MiscTab::Names),
             SubTab::Budgets => Some(MiscTab::Budgets),
             SubTab::TrustedFolders => Some(MiscTab::Trust),
             SubTab::Diagnostics => Some(MiscTab::Debug),
             _ => None,
         }
+    }
+}
+
+/// The one sub-tab that lists a settings.json key, by key prefix rather than row position, so a
+/// new field lands in exactly one place. `theme_file` and `render.gpu` belong to the Appearance
+/// and Performance sub-tabs that own them; `on_finish` and `statusline` are the notifications
+/// and terminal rows; the app-and-rooms keys are the startup, sidebar, close, editor and
+/// profile rows; every other settings.json key is an advanced app setting.
+pub fn settings_key_sub_tab(key: &str) -> SubTab {
+    if key == THEME_FILE_KEY {
+        SubTab::ThemeSelection
+    } else if key == GPU_KEY {
+        SubTab::GraphicsCard
+    } else if key.starts_with("on_finish.") || key.starts_with("statusline.") {
+        SubTab::NotificationsAndTerminal
+    } else if key.starts_with("startup.")
+        || key.starts_with("sidebar.")
+        || key.starts_with("close.")
+        || matches!(key, "profile.default" | "editor.command" | "project_editor")
+    {
+        SubTab::AppAndRooms
+    } else {
+        SubTab::AdvancedAppSettings
     }
 }
 
@@ -1400,16 +1463,19 @@ pub enum MiscTab {
     Budgets,
     Routing,
     Accounts,
+    /// The display names of the installed agents and registered accounts (names.json).
+    Names,
     Trust,
     /// The home of every debug switch (saved in the theme file's `[debug]` table).
     Debug,
 }
 
 impl MiscTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Budgets,
         Self::Routing,
         Self::Accounts,
+        Self::Names,
         Self::Trust,
         Self::Debug,
     ];
@@ -1419,6 +1485,7 @@ impl MiscTab {
             Self::Budgets => "Budgets",
             Self::Routing => "Routing",
             Self::Accounts => "Accounts",
+            Self::Names => "Display names",
             Self::Trust => "Trust",
             Self::Debug => "Debug",
         }
@@ -1435,6 +1502,9 @@ impl MiscTab {
                 .map(|room| room.join("routing.toml"))
                 .or_else(settings::path),
             Self::Accounts => Some(accounts::store()?),
+            Self::Names => {
+                Some(roomia_core::names::path().context("HOME or XDG_CONFIG_HOME is required")?)
+            }
             Self::Trust => Some(trust::path()?),
             // The theme file's path is the app's choice (`--theme`): `MiscSource::theme`.
             Self::Debug => None,
@@ -1509,6 +1579,7 @@ pub struct MiscEditable {
 enum MiscFile {
     Budgets(Box<BudgetsFile>),
     Debug(Box<settings::TomlFile>),
+    Names,
     Routing {
         room: Option<(PathBuf, Seen)>,
         settings_file: Option<Box<settings::SettingsFile>>,
@@ -1609,6 +1680,12 @@ impl MiscSource {
                 }
             }
         }
+        // The Display names rows come from the account registry too, so a change there rereads.
+        if self.tab == MiscTab::Names
+            && let Ok(path) = accounts::store()
+        {
+            watch(path);
+        }
         if matches!(self.tab, MiscTab::Budgets | MiscTab::Routing) {
             if let Ok(path) = accounts::store() {
                 watch(path);
@@ -1644,6 +1721,7 @@ impl MiscSource {
                     read_debug(path.as_deref().context("No theme path.")?).map(MiscData::Editable)
                 }
                 MiscTab::Accounts => read_accounts().map(MiscData::Entries),
+                MiscTab::Names => read_names().map(MiscData::Editable),
                 MiscTab::Trust => Ok(MiscData::Entries(
                     trust::entries()?
                         .into_iter()
@@ -1718,6 +1796,77 @@ fn read_accounts() -> anyhow::Result<Vec<(String, String)>> {
             (label, detail)
         })
         .collect())
+}
+
+/// The row every Display names entry shares; the account id is the row's key.
+const NAME_ROW: Row = Row {
+    key: "name",
+    label: "Display name",
+    kind: RowKind::Text,
+    restart: false,
+    help: "Shown instead of the account id in every room. Empty shows the id again.",
+    advanced: false,
+    default: "",
+    unit: "",
+};
+
+fn read_names() -> anyhow::Result<MiscEditable> {
+    let names = Names::load();
+    let rows = name_rows(&name_row_ids(), &names);
+    let note = rows
+        .is_empty()
+        .then(|| "No agent is installed and no account is registered.".to_owned());
+    Ok(MiscEditable {
+        groups: vec![MiscGroup {
+            name: "Agents and accounts".into(),
+            note,
+            rows,
+            windows: Vec::new(),
+        }],
+        notices: Vec::new(),
+        file: MiscFile::Names,
+    })
+}
+
+/// One editable row per account id, showing the name `names` gives it (the id itself when the
+/// account was never renamed).
+fn name_rows(ids: &[String], names: &Names) -> Vec<MiscRow> {
+    ids.iter()
+        .map(|id| MiscRow::plain(NAME_ROW, id.clone(), names.show(id).to_owned(), true))
+        .collect()
+}
+
+/// The account ids a display name can be set for, in `roomia account` order: the installed
+/// built-in agents, then the registered accounts.
+fn name_row_ids() -> Vec<String> {
+    installed_agents()
+        .into_iter()
+        .chain(accounts::all().into_iter().map(|account| account.name))
+        .collect()
+}
+
+/// Every id `roomia account rename` accepts: all built-in agents, installed or not, and the
+/// registered accounts.
+fn account_ids() -> Vec<String> {
+    route::Settings::default()
+        .agents()
+        .map(str::to_owned)
+        .chain(accounts::all().into_iter().map(|account| account.name))
+        .collect()
+}
+
+/// The built-in agents whose commands are on PATH.
+fn installed_agents() -> Vec<String> {
+    let settings = route::Settings::default();
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    settings
+        .agents()
+        .filter(|name| {
+            instances::Instance::resolve_at(&workspace, &settings, name)
+                .is_ok_and(|instance| instance.commands_found(&workspace))
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable> {
@@ -2515,6 +2664,17 @@ impl MiscAction {
                 }?;
                 Ok(())
             }
+            MiscFile::Names => {
+                // The row's key is the account id; an empty name shows the id again, which is
+                // what `roomia account rename` writes for it.
+                let name = self
+                    .value
+                    .as_ref()
+                    .map(|value| value.as_str().context("Display name must be text."))
+                    .transpose()?
+                    .unwrap_or(self.key.as_str());
+                roomia_core::names::rename(&self.key, name, &account_ids())
+            }
             MiscFile::Budgets(file) => {
                 let mut file = if keep_mine {
                     BudgetsFile::load(file.path())?
@@ -2784,9 +2944,86 @@ mod tests {
         assert_eq!(Tab::Misc.default_sub(), SubTab::Budgets);
         assert_eq!(Tab::Misc.default_sub().misc_tab(), Some(MiscTab::default()));
         assert_eq!(Tab::About.default_sub(), SubTab::About);
-        assert!(!Tab::About.has_strip() && !Tab::General.has_strip());
-        assert!(Tab::Room.has_strip() && Tab::Misc.has_strip());
+        assert!(!Tab::About.has_strip());
+        assert!(Tab::General.has_strip() && Tab::Room.has_strip() && Tab::Misc.has_strip());
         assert_eq!(SettingsView::new().sub, Tab::General.default_sub());
+    }
+
+    #[test]
+    fn the_settings_json_rows_split_by_key_into_their_sub_tabs() {
+        // The split is by key prefix (`settings_key_sub_tab`), never row position.
+        assert_eq!(
+            settings_key_sub_tab("on_finish.report"),
+            SubTab::NotificationsAndTerminal
+        );
+        assert_eq!(
+            settings_key_sub_tab("statusline.icons"),
+            SubTab::NotificationsAndTerminal
+        );
+        assert_eq!(settings_key_sub_tab("startup.room"), SubTab::AppAndRooms);
+        assert_eq!(
+            settings_key_sub_tab("close.cancel_wait_s"),
+            SubTab::AppAndRooms
+        );
+        assert_eq!(settings_key_sub_tab(THEME_FILE_KEY), SubTab::ThemeSelection);
+        assert_eq!(settings_key_sub_tab(GPU_KEY), SubTab::GraphicsCard);
+        for key in [
+            "poll.room_ms",
+            "posture.mode",
+            "quota.refresh_timeout_s",
+            "terminal.quit_grace_ms",
+            "garden.max_parallel",
+        ] {
+            assert_eq!(
+                settings_key_sub_tab(key),
+                SubTab::AdvancedAppSettings,
+                "{key}"
+            );
+        }
+    }
+
+    /// Whether `sub` lists a settings.json key, mirroring the row filters of the file pages.
+    fn sub_tab_shows_key(sub: SubTab, key: &str) -> bool {
+        match sub {
+            SubTab::ThemeSelection => key == THEME_FILE_KEY,
+            SubTab::GraphicsCard => key == GPU_KEY,
+            SubTab::AppAndRooms
+            | SubTab::NotificationsAndTerminal
+            | SubTab::AdvancedAppSettings => {
+                key != THEME_FILE_KEY && key != GPU_KEY && settings_key_sub_tab(key) == sub
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn every_settings_field_is_claimed_by_exactly_one_sub_tab() {
+        for field in settings::FIELDS {
+            let subs: Vec<SubTab> = SubTab::ALL
+                .into_iter()
+                .filter(|sub| sub_tab_shows_key(*sub, field.key))
+                .collect();
+            assert_eq!(subs, [settings_key_sub_tab(field.key)], "{}", field.key);
+        }
+    }
+
+    #[test]
+    fn display_name_rows_show_the_name_each_id_resolves_to() {
+        let ids = vec!["claude".to_owned(), "claude2".to_owned()];
+        let names = Names::from_pairs([("claude2", "work")]);
+        let rows = name_rows(&ids, &names);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.editable));
+        assert_eq!(rows[0].key, "claude");
+        assert_eq!(rows[0].value, "claude");
+        assert_eq!(rows[1].key, "claude2");
+        assert_eq!(rows[1].value, "work");
+        // An empty field clears the name: the action saves no value.
+        let action = MiscAction::from_text(MiscTab::Names, "claude2", NAME_ROW, "").unwrap();
+        assert_eq!(action.key, "claude2");
+        assert_eq!(action.value, None);
+        let action = MiscAction::from_text(MiscTab::Names, "claude2", NAME_ROW, "dayjob").unwrap();
+        assert_eq!(action.value, Some(toml::Value::String("dayjob".into())));
     }
 
     #[test]
