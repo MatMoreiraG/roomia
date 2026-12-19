@@ -1146,6 +1146,15 @@ pub(crate) fn restrict_build_env(command: &mut Command) {
         "RUSTUP_TOOLCHAIN",
         "RUSTUP_DIST_SERVER",
         "RUSTUP_UPDATE_ROOT",
+        // Other toolchains' homes, so a room's Java, Go, Python or Node tests still build.
+        "JAVA_HOME",
+        "GOPATH",
+        "GOROOT",
+        "GOFLAGS",
+        "GOMODCACHE",
+        "VIRTUAL_ENV",
+        "NVM_DIR",
+        "PYENV_ROOT",
     ]
     .iter()
     .chain(crate::adapter::ROOMIA_VARS)

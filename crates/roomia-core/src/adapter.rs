@@ -367,7 +367,8 @@ pub struct ModelRow {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            home: env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
+            // `HOME`, or `USERPROFILE` on Windows, where `HOME` is usually unset.
+            home: roomia_platform::dirs::home().unwrap_or_default(),
             role: None,
             read_only: false,
             model: None,
@@ -527,7 +528,7 @@ pub(crate) fn adapter_env_allow(
     let prefixes: &[&str] = match adapter {
         "claude" => &["CLAUDE_", "ANTHROPIC_"],
         "codex" => &["CODEX_", "OPENAI_"],
-        "gemini" | "antigravity" => &["GEMINI_", "GOOGLE_"],
+        "agy" | "gemini" | "antigravity" => &["GEMINI_", "GOOGLE_"],
         "copilot" => &["COPILOT_", "GH_", "GITHUB_"],
         "opencode" => &["OPENCODE_", "OPENAI_", "ANTHROPIC_", "LOCAL_"],
         "local" => &["LOCAL_"],
@@ -546,7 +547,7 @@ pub(crate) fn adapter_env_allow(
     (prefixes, names)
 }
 
-/// Proxy variables, whose URL may carry a user name and password.
+/// Proxy variables, which may hold a URL without a scheme (`user:pass@host:port`).
 const PROXY_VARS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
 
 /// `url` without the user name and password before its host, or `None` when it has none.
@@ -560,10 +561,30 @@ fn without_userinfo(url: &str) -> Option<String> {
     Some(format!("{scheme}{}{}", &rest[at + 1..end], &rest[end..]))
 }
 
+/// What a passed variable's value becomes: a URL (any value with `://`, and every proxy
+/// variable) loses the user name and password before its host, and fails closed when an `@`
+/// is still left (a password with an unencoded `/`, `?` or `#`). `None` drops the variable;
+/// `Some(None)` keeps the value as it is.
+fn passed_value(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> Option<Option<String>> {
+    let proxy = PROXY_VARS.iter().any(|name| key.eq_ignore_ascii_case(name));
+    let Some(text) = value.to_str() else {
+        return if proxy { None } else { Some(None) };
+    };
+    if !proxy && !text.contains("://") {
+        return Some(None);
+    }
+    let clean = without_userinfo(text);
+    match clean {
+        Some(clean) if !clean.contains('@') => Some(Some(clean)),
+        None if !text.contains('@') => Some(None),
+        _ => None,
+    }
+}
+
 /// Restrict the inherited environment of `cmd` to `BASE_ENV`, the variables starting with one of
 /// `prefixes` and those named in `names`. Variables already set (or removed) on `cmd` stay as they
-/// are. A proxy URL keeps its host but loses any user name and password; one that isn't text,
-/// or still holds an `@` after that, is dropped.
+/// are. A URL among them keeps its host but loses any user name and password, see
+/// [`passed_value`].
 ///
 /// The variables kept by a prefix or a name are set on `cmd` explicitly, so a sandbox that wraps
 /// it (which passes on only `BASE_ENV` and what the command sets) hands them on too.
@@ -575,32 +596,22 @@ pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[&str], names: &[&str])
         if explicit.iter().any(|name| same_var(&key, name, windows)) {
             continue;
         }
-        let proxy = PROXY_VARS.iter().any(|name| key.eq_ignore_ascii_case(name));
-        if proxy {
-            // Fail closed: an `@` left after cleaning may still be a login (a password with an
-            // unencoded `/`, `?` or `#`), so such a value is dropped.
-            match value
-                .to_str()
-                .map(|url| without_userinfo(url).unwrap_or(url.to_owned()))
-            {
-                Some(clean) if !clean.contains('@') => {
-                    if clean.as_str() != value {
-                        cmd.env(key, clean);
-                    }
-                }
-                _ => {
-                    cmd.env_remove(key);
-                }
-            }
-            continue;
-        }
-        if env_allowed(&key, &[], &[], &[], windows) {
-            continue;
-        }
-        if env_allowed(&key, prefixes, names, &[], windows) {
-            cmd.env(key, value);
-        } else {
+        let base = env_allowed(&key, &[], &[], &[], windows);
+        if !base && !env_allowed(&key, prefixes, names, &[], windows) {
             cmd.env_remove(key);
+            continue;
+        }
+        match passed_value(&key, &value) {
+            None => {
+                cmd.env_remove(key);
+            }
+            Some(Some(clean)) => {
+                cmd.env(key, clean);
+            }
+            Some(None) if !base => {
+                cmd.env(key, value);
+            }
+            Some(None) => {}
         }
     }
 }
@@ -3613,6 +3624,30 @@ mod tests {
         ] {
             assert_eq!(without_userinfo(url).as_deref(), clean, "{url}");
         }
+        let os = std::ffi::OsStr::new;
+        for (key, value, passed) in [
+            (
+                "ANTHROPIC_BASE_URL",
+                "https://u:p@api.invalid/v1",
+                Some(Some("https://api.invalid/v1")),
+            ),
+            ("RUSTUP_DIST_SERVER", "https://mirror.invalid", Some(None)),
+            (
+                "HTTPS_PROXY",
+                "user:pass@proxy:3128",
+                Some(Some("proxy:3128")),
+            ),
+            ("http_proxy", "http://bob:s3/cr@proxy:8080", None),
+            ("ALL_PROXY", "socks5://bob:s#cr@proxy:1080", None),
+            ("OPENAI_BASE_URL", "https://api.invalid/x@y", None),
+            ("GIT_REMOTE", "git@github.com:a/b", Some(None)),
+        ] {
+            assert_eq!(
+                passed_value(os(key), os(value)),
+                passed.map(|clean| clean.map(str::to_owned)),
+                "{key}={value}"
+            );
+        }
     }
 
     /// A Claude Code session's variables, in any case on Windows.
@@ -3656,6 +3691,7 @@ mod tests {
         let secrets = [
             ("GH_TOKEN", "secret-gh"),
             ("GITHUB_TOKEN", "secret-github"),
+            ("GITHUB_PAT", "secret-pat"),
             ("AWS_SECRET_ACCESS_KEY", "secret-aws"),
             ("ROOMIA_TOKEN", "secret-roomia"),
             ("RUSTUP_TOKEN", "secret-rustup"),
@@ -3723,9 +3759,7 @@ mod tests {
         instance.env_args(&mut claude, "claude");
         let mut copilot = printer();
         Config::default().env_args(&mut copilot, "copilot");
-        for key in crate::roles::NO_PUSH_VARS {
-            copilot.env_remove(key);
-        }
+        crate::roles::remove_push_access(&mut copilot);
         // A merge test or the worker's verify script.
         let mut build = printer();
         crate::test_runner::restrict_build_env(&mut build);
