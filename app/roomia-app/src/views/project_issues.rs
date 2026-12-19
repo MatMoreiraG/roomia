@@ -35,6 +35,112 @@ use crate::{
     theme::Theme,
 };
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn could_not_run_gh(error: &str) -> String {
+        t(
+            "project_issues.could_not_run_gh",
+            "Could not run gh: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn gh_not_installed() -> &'static str {
+        t(
+            "project_issues.gh_not_installed",
+            "gh is not installed or not on PATH. Install the GitHub CLI to list issues.",
+        )
+    }
+    pub fn gh_timeout() -> &'static str {
+        t(
+            "project_issues.gh_timeout",
+            "GitHub did not answer in time. Check the network and press Refresh.",
+        )
+    }
+    pub fn choice_all() -> &'static str {
+        t("project_issues.choice_all", "all")
+    }
+    pub fn select_room() -> &'static str {
+        t(
+            "project_issues.select_room",
+            "Select a room to see its issues.",
+        )
+    }
+    pub fn reading_room() -> &'static str {
+        t("project_issues.reading_room", "Reading the room…")
+    }
+    pub fn unavailable() -> &'static str {
+        t(
+            "project_issues.unavailable",
+            "Could not read the room's workspace.",
+        )
+    }
+    pub fn git_failed(error: &str) -> String {
+        t(
+            "project_issues.git_failed",
+            "Work state unknown, git failed: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn showing_newest(limit: usize) -> String {
+        t(
+            "project_issues.showing_newest",
+            "Showing the newest {limit} issues.",
+        )
+        .replace("{limit}", &limit.to_string())
+    }
+    pub fn loading() -> &'static str {
+        t("project_issues.loading", "Loading issues…")
+    }
+    pub fn empty() -> &'static str {
+        t("project_issues.empty", "This repository has no issues.")
+    }
+    pub fn no_matches() -> &'static str {
+        t("project_issues.no_matches", "No issue matches the filters.")
+    }
+    pub fn filter_placeholder() -> &'static str {
+        t("project_issues.filter_placeholder", "Filter by title")
+    }
+    pub fn count_of(shown: usize, total: usize) -> String {
+        t("project_issues.count_of", "{shown} of {total}")
+            .replace("{shown}", &shown.to_string())
+            .replace("{total}", &total.to_string())
+    }
+    pub fn refreshing() -> &'static str {
+        t("project_issues.refreshing", "Refreshing…")
+    }
+    pub fn refresh() -> &'static str {
+        t("project_issues.refresh", "Refresh")
+    }
+    pub fn filter_state() -> &'static str {
+        t("project_issues.filter_state", "State")
+    }
+    pub fn filter_category() -> &'static str {
+        t("project_issues.filter_category", "Category")
+    }
+    pub fn filter_work() -> &'static str {
+        t("project_issues.filter_work", "Work")
+    }
+    pub fn opened_date(date: &str) -> String {
+        t("project_issues.opened_date", "opened {date}").replace("{date}", date)
+    }
+    pub fn closed_date(date: &str) -> String {
+        t("project_issues.closed_date", "closed {date}").replace("{date}", date)
+    }
+    pub fn reading_detail() -> &'static str {
+        t("project_issues.reading_detail", "Reading issue…")
+    }
+    pub fn no_description() -> &'static str {
+        t("project_issues.no_description", "No description.")
+    }
+    pub fn open_in_browser() -> &'static str {
+        t("project_issues.open_in_browser", "Open in browser")
+    }
+    pub fn close() -> &'static str {
+        t("project_issues.close", "Close")
+    }
+}
+
 /// A `gh` call that takes longer is stopped.
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -49,7 +155,7 @@ const MAIN_REFS: [&str; 4] = [
 /// Runs `command`, a `gh` call. Its output goes to temporary files, so a long list cannot fill a
 /// pipe while the time limit is watched. A failure is the one line to show.
 fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
-    let failed = |error: std::io::Error| format!("Could not run gh: {error}");
+    let failed = |error: std::io::Error| words::could_not_run_gh(&error.to_string());
     let mut out = tempfile::tempfile().map_err(failed)?;
     let mut err = tempfile::tempfile().map_err(failed)?;
     let mut child = command
@@ -58,10 +164,7 @@ fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
         .stderr(err.try_clone().map_err(failed)?)
         .spawn()
         .map_err(|error| match error.kind() {
-            ErrorKind::NotFound => {
-                "gh is not installed or not on PATH. Install the GitHub CLI to list issues."
-                    .to_owned()
-            }
+            ErrorKind::NotFound => words::gh_not_installed().to_owned(),
             _ => failed(error),
         })?;
     let started = Instant::now();
@@ -72,10 +175,7 @@ fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(
-                    "GitHub did not answer in time. Check the network and press Refresh."
-                        .to_owned(),
-                );
+                return Err(words::gh_timeout().to_owned());
             }
         }
     };
@@ -196,9 +296,13 @@ enum Choice {
 impl Choice {
     fn label(&self) -> String {
         match self {
-            Self::State(state) => state.map_or("all", IssueState::label).to_owned(),
-            Self::Category(label) => label.clone().unwrap_or_else(|| "all".to_owned()),
-            Self::Work(work) => work.map_or("all", Work::choice).to_owned(),
+            Self::State(state) => state
+                .map_or_else(words::choice_all, IssueState::label)
+                .to_owned(),
+            Self::Category(label) => label
+                .clone()
+                .unwrap_or_else(|| words::choice_all().to_owned()),
+            Self::Work(work) => work.map_or_else(words::choice_all, Work::choice).to_owned(),
         }
     }
 
@@ -437,11 +541,11 @@ impl ProjectIssues {
             .flex_col();
         match source {
             ProjectSource::NoRoom => {
-                return pane.child(message("Select a room to see its issues.".into()));
+                return pane.child(message(words::select_room().into()));
             }
-            ProjectSource::Loading => return pane.child(message("Reading the room…".into())),
+            ProjectSource::Loading => return pane.child(message(words::reading_room().into())),
             ProjectSource::Unavailable => {
-                return pane.child(message("Could not read the room's workspace.".into()));
+                return pane.child(message(words::unavailable().into()));
             }
             ProjectSource::Workspace(_) => {}
         }
@@ -452,21 +556,19 @@ impl ProjectIssues {
             .children(self.error.clone().map(warning))
             .children(
                 data.and_then(|data| data.git_error.as_ref())
-                    .map(|error| warning(format!("Work state unknown, git failed: {error}"))),
+                    .map(|error| warning(words::git_failed(error))),
             )
             .when(data.is_some_and(|data| data.issues.len() >= LIMIT), |el| {
-                el.child(message(
-                    format!("Showing the newest {LIMIT} issues.").into(),
-                ))
+                el.child(message(words::showing_newest(LIMIT).into()))
             });
         let list = match data {
-            None if self.loading.is_some() => message("Loading issues…".into()).into_any_element(),
+            None if self.loading.is_some() => message(words::loading().into()).into_any_element(),
             None => div().into_any_element(),
             Some(data) if data.issues.is_empty() => {
-                message("This repository has no issues.".into()).into_any_element()
+                message(words::empty().into()).into_any_element()
             }
             Some(_) if self.visible.is_empty() => {
-                message("No issue matches the filters.".into()).into_any_element()
+                message(words::no_matches().into()).into_any_element()
             }
             Some(_) => {
                 let theme = theme.clone();
@@ -530,7 +632,8 @@ impl ProjectIssues {
             .text_size(px(s.text_label))
             .map(|el| {
                 if empty {
-                    el.text_color(hsla(c.faint)).child("Filter by title")
+                    el.text_color(hsla(c.faint))
+                        .child(words::filter_placeholder())
                 } else {
                     el.child(before)
                         .child(div().text_color(hsla(c.accent)).child("▏"))
@@ -575,7 +678,7 @@ impl ProjectIssues {
                         .flex_none()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
-                        .child(format!("{} of {total}", self.visible.len())),
+                        .child(words::count_of(self.visible.len(), total)),
                 )
             })
             .child(
@@ -583,9 +686,9 @@ impl ProjectIssues {
                     theme,
                     "issues-refresh",
                     if self.loading.is_some() {
-                        "Refreshing…"
+                        words::refreshing()
                     } else {
-                        "Refresh"
+                        words::refresh()
                     },
                     false,
                 )
@@ -621,9 +724,9 @@ impl ProjectIssues {
         let s = &theme.sizes;
         let c = &theme.colors;
         let (name, id) = match menu {
-            Menu::State => ("State", "issues-state"),
-            Menu::Category => ("Category", "issues-category"),
-            Menu::Work => ("Work", "issues-work"),
+            Menu::State => (words::filter_state(), "issues-state"),
+            Menu::Category => (words::filter_category(), "issues-category"),
+            Menu::Work => (words::filter_work(), "issues-work"),
         };
         let choices = self.choices(menu);
         let value = choices
@@ -831,10 +934,10 @@ impl ProjectIssues {
         let c = &theme.colors;
         let mut facts = vec![
             issue.state.label().to_owned(),
-            format!("opened {}", day(&issue.created_at)),
+            words::opened_date(day(&issue.created_at)),
         ];
         if let Some(closed) = &issue.closed_at {
-            facts.push(format!("closed {}", day(closed)));
+            facts.push(words::closed_date(day(closed)));
         }
         if issue.state == IssueState::Open {
             facts.push(Work::of(issue, &data.cited).label().to_owned());
@@ -868,11 +971,11 @@ impl ProjectIssues {
             )
             .child(small(facts.join(" · ")));
         let body = match &self.detail {
-            None => body.child(small("Reading issue…".to_owned())),
+            None => body.child(small(words::reading_detail().to_owned())),
             Some(Err(error)) => body.child(block().text_color(hsla(c.warn)).child(error.clone())),
             Some(Ok(detail)) => body
                 .child(if detail.body.is_empty() {
-                    small("No description.".to_owned())
+                    small(words::no_description().to_owned())
                 } else {
                     block().child(detail.body.clone())
                 })
@@ -920,7 +1023,7 @@ impl ProjectIssues {
                                 .flex()
                                 .gap(px(s.pad_small))
                                 .child(
-                                    button(theme, "issue-browser", "Open in browser", false)
+                                    button(theme, "issue-browser", words::open_in_browser(), false)
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             if url.starts_with("https://") {
                                                 cx.open_url(&url);
@@ -928,13 +1031,12 @@ impl ProjectIssues {
                                         })),
                                 )
                                 .child(
-                                    button(theme, "issue-close-detail", "Close", false).on_click(
-                                        cx.listener(|view, _, window, cx| {
+                                    button(theme, "issue-close-detail", words::close(), false)
+                                        .on_click(cx.listener(|view, _, window, cx| {
                                             view.focus(window, cx);
                                             view.issues.close_detail();
                                             cx.notify();
-                                        }),
-                                    ),
+                                        })),
                                 ),
                         ),
                 )
