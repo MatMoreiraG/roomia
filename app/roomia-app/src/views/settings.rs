@@ -65,6 +65,317 @@ use crate::{
 
 pub(super) const FILE_PAGE_INSET: f32 = 24.0;
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn window_title() -> &'static str {
+        t("settings_window.window_title", "Settings")
+    }
+    pub fn not_saved(error: &str) -> String {
+        t("settings_window.not_saved", "Not saved: {error}").replace("{error}", error)
+    }
+    pub fn sandbox_for_senior_agents() -> &'static str {
+        t(
+            "settings_window.sandbox_for_senior_agents",
+            "Sandbox for senior agents",
+        )
+    }
+    pub fn no_cancel() -> &'static str {
+        t("settings_window.no_cancel", "No, cancel")
+    }
+    pub fn yes_continue_without_sandbox() -> &'static str {
+        t(
+            "settings_window.yes_continue_without_sandbox",
+            "Yes, continue without sandbox",
+        )
+    }
+    pub fn senior_confirm_body(agents: &str) -> String {
+        t(
+            "settings_window.senior_confirm_body",
+            "Are you sure? {agents} will run commands on your computer with no sandbox until you turn the sandbox on.",
+        )
+        .replace("{agents}", agents)
+    }
+    pub fn turn_sandbox_on() -> &'static str {
+        t(
+            "settings_window.turn_sandbox_on",
+            "Turn the sandbox on and continue",
+        )
+    }
+    pub fn continue_without_sandbox() -> &'static str {
+        t(
+            "settings_window.continue_without_sandbox",
+            "Continue without sandbox",
+        )
+    }
+    pub fn cancel() -> &'static str {
+        t("settings_window.cancel", "Cancel")
+    }
+    pub fn agents_list(agents: &str) -> String {
+        t("settings_window.agents_list", "Agents: {agents}").replace("{agents}", agents)
+    }
+    pub fn accounts() -> &'static str {
+        t("settings_window.accounts", "Accounts")
+    }
+    pub fn check_for_updates() -> &'static str {
+        t("settings_window.check_for_updates", "Check for updates")
+    }
+    pub fn update() -> &'static str {
+        t("settings_window.update", "Update")
+    }
+    pub fn checking() -> &'static str {
+        t("settings_window.checking", "Checking...")
+    }
+    pub fn no_registered_accounts() -> &'static str {
+        t(
+            "settings_window.no_registered_accounts",
+            "No registered accounts.",
+        )
+    }
+    pub fn no_trusted_workspaces() -> &'static str {
+        t(
+            "settings_window.no_trusted_workspaces",
+            "No trusted workspaces.",
+        )
+    }
+    pub fn reading() -> &'static str {
+        t("settings_window.reading", "Reading…")
+    }
+    pub fn copy() -> &'static str {
+        t("settings_window.copy", "Copy")
+    }
+    pub fn locked_roles(roles: &str) -> String {
+        t("settings_window.locked_roles", "Locked roles: {roles}").replace("{roles}", roles)
+    }
+    pub fn sandbox_required() -> &'static str {
+        t("settings_window.sandbox_required", "Sandbox: required")
+    }
+    pub fn budget_ask_percent(ask: &str) -> String {
+        t("settings_window.budget_ask_percent", " · ask {ask}%").replace("{ask}", ask)
+    }
+    pub fn add_row() -> &'static str {
+        t("settings_window.add_row", "Add row")
+    }
+    pub fn no_default() -> &'static str {
+        t("settings_window.no_default", "no default")
+    }
+    pub fn default() -> &'static str {
+        t("settings_window.default", "default")
+    }
+    pub fn free() -> &'static str {
+        t("settings_window.free", "free")
+    }
+    pub fn remove() -> &'static str {
+        t("settings_window.remove", "Remove")
+    }
+    pub fn custom_overrides() -> &'static str {
+        t("settings_window.custom_overrides", "Custom overrides")
+    }
+    pub fn no_room_selected() -> &'static str {
+        t(
+            "settings_window.no_room_selected",
+            "no room selected in the main window",
+        )
+    }
+    pub fn no_config_folder_env() -> &'static str {
+        t(
+            "settings_window.no_config_folder_env",
+            "no config folder (HOME or XDG_CONFIG_HOME is not set)",
+        )
+    }
+    pub fn saved(label: &str) -> String {
+        t("settings_window.saved", "Saved: {label}.").replace("{label}", label)
+    }
+    pub fn read_again() -> &'static str {
+        t("settings_window.read_again", "Read again from disk.")
+    }
+    pub fn file_changed_on_disk() -> &'static str {
+        t(
+            "settings_window.file_changed_on_disk",
+            "The file changed on disk since it was read.",
+        )
+    }
+    pub fn room_files_changed_on_disk() -> &'static str {
+        t(
+            "settings_window.room_files_changed_on_disk",
+            "The room's files changed on disk since they were read.",
+        )
+    }
+    pub fn settings_changed_on_disk() -> &'static str {
+        t(
+            "settings_window.settings_changed_on_disk",
+            "The settings changed on disk since they were read.",
+        )
+    }
+    pub fn kept_as_written(keys: &str) -> String {
+        t(
+            "settings_window.kept_as_written",
+            "Kept as written, not read: {keys}.",
+        )
+        .replace("{keys}", keys)
+    }
+    pub fn no_file_yet() -> &'static str {
+        t(
+            "settings_window.no_file_yet",
+            "No file yet: the first save creates it.",
+        )
+    }
+    pub fn open_in_editor() -> &'static str {
+        t("settings_window.open_in_editor", "Open in editor")
+    }
+    pub fn reload() -> &'static str {
+        t("settings_window.reload", "Reload")
+    }
+    pub fn keep_mine() -> &'static str {
+        t("settings_window.keep_mine", "Keep mine")
+    }
+    pub fn not_applied(problem: &str) -> String {
+        t(
+            "settings_window.not_applied",
+            "Not applied, the last good settings stay: {problem}",
+        )
+        .replace("{problem}", problem)
+    }
+    pub fn theme_overridden() -> &'static str {
+        t(
+            "settings_window.theme_overridden",
+            "The app is using the theme passed with --theme.",
+        )
+    }
+    pub fn applies_after_restart() -> &'static str {
+        t(
+            "settings_window.applies_after_restart",
+            "applies after restart",
+        )
+    }
+    pub fn reset() -> &'static str {
+        t("settings_window.reset", "Reset")
+    }
+    pub fn room_none_selected() -> &'static str {
+        t(
+            "settings_window.room_none_selected",
+            "No room is selected in the main window. Select one, then click the gear again.",
+        )
+    }
+    pub fn reading_room() -> &'static str {
+        t("settings_window.reading_room", "Reading the room…")
+    }
+    pub fn no_profile() -> &'static str {
+        t("settings_window.no_profile", "no profile")
+    }
+    pub fn reset_all() -> &'static str {
+        t("settings_window.reset_all", "Reset all")
+    }
+    pub fn save_as_profile_ellipsis() -> &'static str {
+        t(
+            "settings_window.save_as_profile_ellipsis",
+            "Save as profile…",
+        )
+    }
+    pub fn profile_invalid(name: &str) -> String {
+        t("settings_window.profile_invalid", "{name} (invalid)").replace("{name}", name)
+    }
+    pub fn switch_move_profile(current: &str, name: &str) -> String {
+        t(
+            "settings_window.switch_move_profile",
+            "Move this room from profile {current} to {name}?",
+        )
+        .replace("{current}", current)
+        .replace("{name}", name)
+    }
+    pub fn switch_put_profile(name: &str) -> String {
+        t(
+            "settings_window.switch_put_profile",
+            "Put this room on profile {name}?",
+        )
+        .replace("{name}", name)
+    }
+    pub fn keep_room_values() -> &'static str {
+        t(
+            "settings_window.keep_room_values",
+            "Keep this room's values",
+        )
+    }
+    pub fn apply_profile(name: &str) -> String {
+        t("settings_window.apply_profile", "Apply profile {name}").replace("{name}", name)
+    }
+    pub fn switch_help() -> &'static str {
+        t(
+            "settings_window.switch_help",
+            "Keep: the room's settings stay as they are, and those that differ from the new profile show as custom. Apply: every setting takes the new profile's value.",
+        )
+    }
+    pub fn no_profile_to_compare() -> &'static str {
+        t(
+            "settings_window.no_profile_to_compare",
+            "No profile to compare with.",
+        )
+    }
+    pub fn profile_does_not_set(name: &str) -> String {
+        t(
+            "settings_window.profile_does_not_set",
+            "Profile {name} does not set it.",
+        )
+        .replace("{name}", name)
+    }
+    pub fn profile_empty(name: &str) -> String {
+        t("settings_window.profile_empty", "Profile {name}: (empty)").replace("{name}", name)
+    }
+    pub fn profile_value(name: &str, text: &str) -> String {
+        t("settings_window.profile_value", "Profile {name}: {text}")
+            .replace("{name}", name)
+            .replace("{text}", text)
+    }
+    pub fn profile_leader_may_change() -> &'static str {
+        t(
+            "settings_window.profile_leader_may_change",
+            "The profile lets the leader change it.",
+        )
+    }
+    pub fn last_change(change: &str) -> String {
+        t("settings_window.last_change", "Last change: {change}").replace("{change}", change)
+    }
+    pub fn empty() -> &'static str {
+        t("settings_window.empty", "(empty)")
+    }
+    pub fn no_default_cap() -> &'static str {
+        t("settings_window.no_default_cap", "No default")
+    }
+    pub fn other_ellipsis() -> &'static str {
+        t("settings_window.other_ellipsis", "Other...")
+    }
+    pub fn type_model_id() -> &'static str {
+        t("settings_window.type_model_id", "type a model id")
+    }
+    pub fn unconfirmed() -> &'static str {
+        t("settings_window.unconfirmed", "unconfirmed")
+    }
+    pub fn no_config_folder_settings() -> &'static str {
+        t(
+            "settings_window.no_config_folder_settings",
+            "No config folder to save settings in.",
+        )
+    }
+    pub fn no_config_folder_theme() -> &'static str {
+        t(
+            "settings_window.no_config_folder_theme",
+            "No config folder to save the theme in.",
+        )
+    }
+    pub fn agent_icons_invalid() -> &'static str {
+        t(
+            "settings_window.agent_icons_invalid",
+            "Agent icons must be one of cli, ai.",
+        )
+    }
+    pub fn no_config_folder_hardware() -> &'static str {
+        t(
+            "settings_window.no_config_folder_hardware",
+            "No config folder to save hardware.toml in.",
+        )
+    }
+}
+
 /// What a background save gives back.
 #[allow(clippy::large_enum_variant)]
 enum Saved {
@@ -136,7 +447,7 @@ impl RoomiaApp {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(520.), px(440.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Settings")),
+                    title: Some(SharedString::from(words::window_title())),
                     ..Default::default()
                 }),
                 // Floating makes GPUI parent the window to the focused one on Wayland, which is
@@ -668,7 +979,7 @@ impl SettingsWindow {
                             Err(error) if custom::changed_on_disk(&error) => {
                                 Status::RoomConflict(action)
                             }
-                            Err(error) => Status::Problem(format!("Not saved: {error:#}")),
+                            Err(error) => Status::Problem(words::not_saved(&format!("{error:#}"))),
                         });
                     }
                 }
@@ -750,7 +1061,7 @@ impl SettingsWindow {
         let label = match &prompt.edit {
             PendingEdit::Routing(action) => action.key.clone(),
             PendingEdit::Room(action) => action.label(),
-            PendingEdit::Disk => "Sandbox for senior agents".to_owned(),
+            PendingEdit::Disk => words::sandbox_for_senior_agents().to_owned(),
         };
         cx.spawn(async move |this, cx| {
             let folder = room_folder(&room);
@@ -772,7 +1083,7 @@ impl SettingsWindow {
                     }
                     app.view.status = Some(match ran {
                         Ok(()) => Status::Done(label),
-                        Err(error) => Status::Problem(format!("Not saved: {error:#}")),
+                        Err(error) => Status::Problem(words::not_saved(&format!("{error:#}"))),
                     });
                 }
                 cx.notify();
@@ -857,36 +1168,39 @@ impl SettingsWindow {
                     .child(SeniorWithoutSandbox::confirmation_text()),
             );
         if second {
-            let no = button(&theme, "senior-no", "No, cancel", false)
+            let no = button(&theme, "senior-no", words::no_cancel(), false)
                 .on_click(cx.listener(|this, _, _, cx| this.senior_second(false, cx)));
-            let yes = button(&theme, "senior-yes", "Yes, continue without sandbox", false)
-                .on_click(cx.listener(|this, _, _, cx| this.senior_second(true, cx)));
+            let yes = button(
+                &theme,
+                "senior-yes",
+                words::yes_continue_without_sandbox(),
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.senior_second(true, cx)));
             card = card
                 .child(
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
-                        .child(format!(
-                            "Are you sure? {agents} will run commands on your computer with no \
-                         sandbox until you turn the sandbox on."
-                        )),
+                        .child(words::senior_confirm_body(&agents)),
                 )
                 .child(div().flex().gap(px(s.pad_small)).child(no).child(yes));
         } else {
-            let on = button(
+            let on = button(&theme, "senior-sandbox", words::turn_sandbox_on(), true).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.senior_choice(SeniorWithoutSandbox::TurnSandboxOnAndContinue, cx)
+                }),
+            );
+            let without = button(
                 &theme,
-                "senior-sandbox",
-                "Turn the sandbox on and continue",
-                true,
+                "senior-without",
+                words::continue_without_sandbox(),
+                false,
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.senior_choice(SeniorWithoutSandbox::TurnSandboxOnAndContinue, cx)
+                this.senior_choice(SeniorWithoutSandbox::ContinueWithoutSandbox, cx)
             }));
-            let without = button(&theme, "senior-without", "Continue without sandbox", false)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.senior_choice(SeniorWithoutSandbox::ContinueWithoutSandbox, cx)
-                }));
-            let cancel = button(&theme, "senior-cancel", "Cancel", false).on_click(
+            let cancel = button(&theme, "senior-cancel", words::cancel(), false).on_click(
                 cx.listener(|this, _, _, cx| this.senior_choice(SeniorWithoutSandbox::Cancel, cx)),
             );
             card = card
@@ -894,7 +1208,7 @@ impl SettingsWindow {
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
-                        .child(format!("Agents: {agents}")),
+                        .child(words::agents_list(&agents)),
                 )
                 .child(
                     div()
@@ -1130,14 +1444,14 @@ impl SettingsWindow {
             }))
             .child(div().flex_1())
             .child(
-                button(&theme, "settings-accounts", "Accounts", false).on_click(cx.listener(
-                    |this, _, window, cx| {
+                button(&theme, "settings-accounts", words::accounts(), false).on_click(
+                    cx.listener(|this, _, window, cx| {
                         // Sign in lives in the main window; closing Settings brings it back.
                         if this.main.update(cx, |app, cx| app.open_login(cx)).is_ok() {
                             window.remove_window();
                         }
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
                 self.icon_button("close-settings", Icon::Close, cx)
@@ -1229,12 +1543,12 @@ impl SettingsWindow {
         let s = &theme.sizes;
         let c = &theme.colors;
         let checking = self.checking_updates;
-        let check = button(&theme, "check-updates", "Check for updates", false)
+        let check = button(&theme, "check-updates", words::check_for_updates(), false)
             .when(checking, |el| el.opacity(0.5).cursor_default())
             .when(!checking, |el| {
                 el.on_click(cx.listener(|this, _, _, cx| this.check_updates(cx)))
             });
-        let update = button(&theme, "update-app", "Update", false)
+        let update = button(&theme, "update-app", words::update(), false)
             .opacity(0.5)
             .cursor_default()
             .tooltip(wrapped_tip(
@@ -1244,7 +1558,7 @@ impl SettingsWindow {
                 360.,
             ));
         let result = if checking {
-            Some(("Checking...".to_owned(), c.muted))
+            Some((words::checking().to_owned(), c.muted))
         } else {
             self.update_check.as_ref().map(|outcome| {
                 let color = match outcome {
@@ -1404,9 +1718,9 @@ impl SettingsWindow {
             Some(Ok(MiscData::Entries(entries))) => {
                 if entries.is_empty() {
                     list = list.child(if self.misc_tab == MiscTab::Accounts {
-                        "No registered accounts."
+                        words::no_registered_accounts()
                     } else {
-                        "No trusted workspaces."
+                        words::no_trusted_workspaces()
                     });
                 }
                 for (label, detail) in entries {
@@ -1427,7 +1741,7 @@ impl SettingsWindow {
                     );
                 }
             }
-            None => list = list.child("Reading…"),
+            None => list = list.child(words::reading()),
             Some(Err(_)) => {}
         }
         // Routing has a long list of options per agent: one chip per agent, one agent at a time.
@@ -1495,13 +1809,12 @@ impl SettingsWindow {
                         .child(div().font(self.fonts.mono.clone()).child(command))
                         .when(self.misc_tab == MiscTab::Accounts, |el| {
                             el.child(
-                                button(theme, "copy-account-command", "Copy", false).on_click(
-                                    move |_, _, cx| {
+                                button(theme, "copy-account-command", words::copy(), false)
+                                    .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             command.to_owned(),
                                         ))
-                                    },
-                                ),
+                                    }),
                             )
                         }),
                 )
@@ -1530,7 +1843,7 @@ impl SettingsWindow {
             .text_size(px(s.text_label))
             .text_color(hsla(c.faint))
             .child(icon(Icon::Lock, s.text_small, c.faint))
-            .child(div().child(format!("Locked roles: {}", names.join(", "))))
+            .child(div().child(words::locked_roles(&names.join(", "))))
             .tooltip(wrapped_tip(
                 reason.to_owned().into(),
                 self.theme.clone(),
@@ -1554,7 +1867,7 @@ impl SettingsWindow {
             .text_size(px(s.text_label))
             .text_color(hsla(c.faint))
             .child(icon(Icon::Lock, s.text_small, c.faint))
-            .child(div().child("Sandbox: required"))
+            .child(div().child(words::sandbox_required()))
             .tooltip(wrapped_tip(
                 reason.to_owned().into(),
                 self.theme.clone(),
@@ -1619,9 +1932,9 @@ impl SettingsWindow {
                 "{} {}%{}",
                 settings_budgets::text::effective(),
                 value.cap,
-                value
-                    .ask
-                    .map_or(String::new(), |ask| format!(" · ask {ask}%"))
+                value.ask.map_or(String::new(), |ask| {
+                    words::budget_ask_percent(&ask.to_string())
+                })
             ),
             None => settings_budgets::text::none().to_owned(),
         };
@@ -1963,7 +2276,7 @@ impl SettingsWindow {
             .collect();
         let add = (editable && editor.can_add()).then(|| {
             div().flex().child(
-                button(&theme, "model-row-add", "Add row", false)
+                button(&theme, "model-row-add", words::add_row(), false)
                     .on_click(cx.listener(|this, _, _, cx| this.edit_model_rows(RowEdit::Add, cx))),
             )
         });
@@ -1981,7 +2294,7 @@ impl SettingsWindow {
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.faint))
-                        .child("no default"),
+                        .child(words::no_default()),
                 )
             })
             .children(lines)
@@ -2063,13 +2376,17 @@ impl SettingsWindow {
                 let variants = std::iter::once("")
                     .chain(variants)
                     .map(|name| {
-                        let label = if name.is_empty() { "default" } else { name };
+                        let label = if name.is_empty() {
+                            words::default()
+                        } else {
+                            name
+                        };
                         let edit = RowEdit::Variant(line, name.to_owned());
                         (label.to_owned(), edit, false, None)
                     })
                     .collect();
                 let shown = if variant.is_empty() {
-                    "default"
+                    words::default()
                 } else {
                     variant
                 };
@@ -2091,14 +2408,14 @@ impl SettingsWindow {
                     .border_color(hsla(c.line))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.muted))
-                    .child("free"),
+                    .child(words::free()),
             );
         }
         if editable {
             for (name, label, edit) in [
                 ("up", "↑", RowEdit::Up(line)),
                 ("down", "↓", RowEdit::Down(line)),
-                ("remove", "Remove", RowEdit::Remove(line)),
+                ("remove", words::remove(), RowEdit::Remove(line)),
             ] {
                 let id = ElementId::NamedInteger(
                     SharedString::from(format!("model-row-{name}")),
@@ -2173,7 +2490,7 @@ impl SettingsWindow {
                                     div()
                                         .text_size(px(s.text_small))
                                         .text_color(hsla(c.faint))
-                                        .child("free"),
+                                        .child(words::free()),
                                 )
                             })
                     }),
@@ -2430,7 +2747,7 @@ impl SettingsWindow {
             }
             if row.key.starts_with("custom.") && !custom_header_shown {
                 custom_header_shown = true;
-                list = list.child(self.settings_section_header("Custom overrides"));
+                list = list.child(self.settings_section_header(words::custom_overrides()));
             }
             list = list.child(self.setting_row(Page::Performance, index, row, cx));
         }
@@ -2495,31 +2812,26 @@ impl SettingsWindow {
             (Some(path), _) if page == Page::Misc => path.display().to_string().into(),
             (Some(path), _) => self.short(path).into(),
             (None, Some(room)) if page == Page::Room => self.short(room).into(),
-            (None, None) if page == Page::Room => "no room selected in the main window".into(),
+            (None, None) if page == Page::Room => words::no_room_selected().into(),
             (None, _) if page == Page::Misc => SharedString::default(),
-            (None, _) => "no config folder (HOME or XDG_CONFIG_HOME is not set)".into(),
+            (None, _) => words::no_config_folder_env().into(),
         };
         let (status, color): (Option<String>, _) = match self.view.status.clone() {
-            Some(Status::Saved(label)) => (Some(format!("Saved: {label}.")), c.good),
-            Some(Status::Done(done)) => (Some(format!("Saved: {done}.")), c.good),
+            Some(Status::Saved(label)) => (Some(words::saved(&label)), c.good),
+            Some(Status::Done(done)) => (Some(words::saved(&done)), c.good),
             // A file read again that still fails says so, not only that it was read.
             Some(Status::Reloaded) => match self.file_problem(page) {
                 Some(problem) => (Some(problem), c.bad),
-                None => (Some("Read again from disk.".into()), c.faint),
+                None => (Some(words::read_again().into()), c.faint),
             },
             Some(Status::Problem(problem)) => (Some(problem), c.bad),
-            Some(Status::Conflict { .. }) => (
-                Some("The file changed on disk since it was read.".into()),
-                c.warn,
-            ),
-            Some(Status::RoomConflict(_)) => (
-                Some("The room's files changed on disk since they were read.".into()),
-                c.warn,
-            ),
-            Some(Status::MiscConflict(_) | Status::ModelsConflict(_)) => (
-                Some("The settings changed on disk since they were read.".into()),
-                c.warn,
-            ),
+            Some(Status::Conflict { .. }) => (Some(words::file_changed_on_disk().into()), c.warn),
+            Some(Status::RoomConflict(_)) => {
+                (Some(words::room_files_changed_on_disk().into()), c.warn)
+            }
+            Some(Status::MiscConflict(_) | Status::ModelsConflict(_)) => {
+                (Some(words::settings_changed_on_disk().into()), c.warn)
+            }
             None => (self.file_problem(page), c.bad),
         };
         let conflict = matches!(
@@ -2536,7 +2848,7 @@ impl SettingsWindow {
                 .settings_file
                 .as_ref()
                 .filter(|file| !file.unknown().is_empty())
-                .map(|file| format!("Kept as written, not read: {}.", file.unknown().join(", "))),
+                .map(|file| words::kept_as_written(&file.unknown().join(", "))),
             _ => None,
         }
         .or_else(|| {
@@ -2555,7 +2867,7 @@ impl SettingsWindow {
                     }
                     _ => true,
                 };
-            missing.then(|| "No file yet: the first save creates it.".to_owned())
+            missing.then(|| words::no_file_yet().to_owned())
         });
         let open_path = path.clone();
         let titled = matches!(
@@ -2600,17 +2912,24 @@ impl SettingsWindow {
                                 && matches!(self.misc_tab, MiscTab::Accounts | MiscTab::Trust)),
                         |el| {
                             el.child(
-                                button(&theme, "settings-open-file", "Open in editor", false)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                button(
+                                    &theme,
+                                    "settings-open-file",
+                                    words::open_in_editor(),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |_, _, _, cx| {
                                         if let Some(path) = &open_path {
                                             cx.open_with_system(path);
                                         }
-                                    })),
+                                    },
+                                )),
                             )
                         },
                     )
                     .child(
-                        button(&theme, "settings-reload", "Reload", false).on_click(
+                        button(&theme, "settings-reload", words::reload(), false).on_click(
                             cx.listener(move |this, _, _, cx| this.reload_page(page, cx)),
                         ),
                     ),
@@ -2626,13 +2945,13 @@ impl SettingsWindow {
                         .child(status)
                         .when(conflict, |el| {
                             el.child(
-                                button(&theme, "settings-conflict-reload", "Reload", false)
+                                button(&theme, "settings-conflict-reload", words::reload(), false)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.reload_page(page, cx)
                                     })),
                             )
                             .child(
-                                button(&theme, "settings-conflict-keep", "Keep mine", true)
+                                button(&theme, "settings-conflict-keep", words::keep_mine(), true)
                                     .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
                             )
                         }),
@@ -2668,7 +2987,7 @@ impl SettingsWindow {
             Page::General | Page::Models => self
                 .settings_problem
                 .as_ref()
-                .map(|problem| format!("Not applied, the last good settings stay: {problem}")),
+                .map(|problem| words::not_applied(problem)),
             Page::Appearance => self.theme_note.problem().map(Problem::notice),
             Page::Performance => (!self.hardware.warnings.is_empty())
                 .then(|| format!("hardware.toml: {}", self.hardware.warnings.join("; "))),
@@ -2733,7 +3052,7 @@ impl SettingsWindow {
         let (value, explicit) = self.row_value(page, row.key);
         let key = row.key;
         let help = if key == THEME_FILE_KEY && self.theme_overridden {
-            "The app is using the theme passed with --theme."
+            words::theme_overridden()
         } else {
             row.help
         };
@@ -2784,7 +3103,7 @@ impl SettingsWindow {
                             div()
                                 .text_size(px(s.text_small))
                                 .text_color(hsla(c.faint))
-                                .child("applies after restart"),
+                                .child(words::applies_after_restart()),
                         )
                     }),
             )
@@ -2816,7 +3135,7 @@ impl SettingsWindow {
             .text_size(px(s.text_small))
             .text_color(hsla(c.accent_2))
             .hover(|style| style.text_color(hsla(c.text)))
-            .child("Reset")
+            .child(words::reset())
     }
 
     /// A setting row: its text, the Reset link when there is one, and its control.
@@ -2846,9 +3165,9 @@ impl SettingsWindow {
     fn room_page_view(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let waiting = if self.room.is_none() {
-            "No room is selected in the main window. Select one, then click the gear again."
+            words::room_none_selected()
         } else {
-            "Reading the room…"
+            words::reading_room()
         };
         let page = div()
             .flex_1()
@@ -2879,7 +3198,7 @@ impl SettingsWindow {
         let open = self.dropdown.open() == Some(card);
         let current = match &page.profile {
             Some(name) => name.clone(),
-            None => "no profile".to_owned(),
+            None => words::no_profile().to_owned(),
         };
         let has_profiles = !page.profiles.is_empty();
         let placeholder = page.profile.is_none();
@@ -2895,8 +3214,15 @@ impl SettingsWindow {
         if open {
             profile = profile.child(deferred(self.profile_menu(page, cx)).with_priority(1));
         }
-        let reset_all = (page.differs() && page.profile.is_some())
-            .then(|| self.action_button("reset-all", "Reset all", false, RoomAction::ResetAll, cx));
+        let reset_all = (page.differs() && page.profile.is_some()).then(|| {
+            self.action_button(
+                "reset-all",
+                words::reset_all(),
+                false,
+                RoomAction::ResetAll,
+                cx,
+            )
+        });
         let saving = self
             .view
             .editing
@@ -2913,9 +3239,14 @@ impl SettingsWindow {
                 this.settings_input_focus.focus(window, cx);
                 cx.notify();
             });
-            button(&theme, "room-save-as", "Save as profile…", false)
-                .on_click(start)
-                .into_any_element()
+            button(
+                &theme,
+                "room-save-as",
+                words::save_as_profile_ellipsis(),
+                false,
+            )
+            .on_click(start)
+            .into_any_element()
         };
         div()
             .flex_none()
@@ -2951,7 +3282,7 @@ impl SettingsWindow {
                 let name = if profile.valid {
                     profile.name.clone()
                 } else {
-                    format!("{} (invalid)", profile.name)
+                    words::profile_invalid(&profile.name)
                 };
                 let picked = profile.clone();
                 let id = ElementId::NamedInteger("room-profile".into(), index as u64);
@@ -2984,19 +3315,19 @@ impl SettingsWindow {
         let s = &theme.sizes;
         let c = &theme.colors;
         let question = match &page.profile {
-            Some(current) => format!("Move this room from profile {current} to {name}?"),
-            None => format!("Put this room on profile {name}?"),
+            Some(current) => words::switch_move_profile(current, &name),
+            None => words::switch_put_profile(&name),
         };
         let keep = RoomAction::Keep(name.clone());
-        let keep = self.action_button("switch-keep", "Keep this room's values", false, keep, cx);
-        let apply_label = format!("Apply profile {name}");
+        let keep = self.action_button("switch-keep", words::keep_room_values(), false, keep, cx);
+        let apply_label = words::apply_profile(&name);
         let apply = RoomAction::Apply(name);
         let apply = self.action_button("switch-apply", apply_label, true, apply, cx);
         let on_cancel = cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
             this.view.switch_to = None;
             cx.notify();
         });
-        let cancel = button(&theme, "switch-cancel", "Cancel", false).on_click(on_cancel);
+        let cancel = button(&theme, "switch-cancel", words::cancel(), false).on_click(on_cancel);
         Some(
             div()
                 .flex_none()
@@ -3015,7 +3346,7 @@ impl SettingsWindow {
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
-                        .child(SWITCH_HELP),
+                        .child(words::switch_help()),
                 )
                 .child(
                     div()
@@ -3093,18 +3424,18 @@ impl SettingsWindow {
             None => (SharedString::from(setting.key.clone()), "", false),
         };
         let mut hover = match (&page.profile, &setting.profile_default) {
-            (None, _) => "No profile to compare with.".to_owned(),
-            (Some(name), None) => format!("Profile {name} does not set it."),
+            (None, _) => words::no_profile_to_compare().to_owned(),
+            (Some(name), None) => words::profile_does_not_set(name),
             (Some(name), Some(value)) => match room_value(Some(value)) {
-                text if text.is_empty() => format!("Profile {name}: (empty)"),
-                text => format!("Profile {name}: {text}"),
+                text if text.is_empty() => words::profile_empty(name),
+                text => words::profile_value(name, &text),
             },
         };
         if setting.leader_may_change {
-            hover = format!("{hover}\nThe profile lets the leader change it.");
+            hover = format!("{hover}\n{}", words::profile_leader_may_change());
         }
         if let Some(change) = page.last_change.get(&setting.key) {
-            hover = format!("{hover}\nLast change: {change}");
+            hover = format!("{hover}\n{}", words::last_change(change));
         }
         let key = setting.key.clone();
         let id = ElementId::NamedInteger("room-setting".into(), index as u64);
@@ -3172,14 +3503,18 @@ impl SettingsWindow {
                     }))
                     .into_any_element()
             }
-            RowKind::Choice(words) => {
+            RowKind::Choice(options) => {
                 // An unset icon style shows the icon job's default.
-                let shown = if value.is_empty() { "default" } else { value };
+                let shown = if value.is_empty() {
+                    words::default()
+                } else {
+                    value
+                };
                 self.choice_control(
                     &target,
                     shown,
                     value,
-                    words.iter().map(|&word| (word, word)),
+                    options.iter().map(|&word| (word, word)),
                     cx,
                 )
             }
@@ -3255,7 +3590,7 @@ impl SettingsWindow {
                         .text_ellipsis()
                         .text_color(hsla(if shown.is_empty() { c.faint } else { c.text }))
                         .child(if shown.is_empty() {
-                            "(empty)".to_owned()
+                            words::empty().to_owned()
                         } else {
                             shown.clone()
                         }),
@@ -3639,14 +3974,17 @@ impl SettingsWindow {
         )
         .children(menu.entries().iter().enumerate().map(|(index, entry)| {
             let (label, detail) = match entry {
-                ModelEntry::NoDefault => ("No default".to_owned(), String::new()),
+                ModelEntry::NoDefault => (words::no_default_cap().to_owned(), String::new()),
                 ModelEntry::Model(model) => {
                     let tier = model.tier.map(|tier| tier.label());
                     let detail: Vec<&str> = tier.into_iter().chain(model.reason).collect();
                     (model.label.clone(), detail.join(", "))
                 }
                 ModelEntry::Custom(id) => (id.clone(), String::new()),
-                ModelEntry::Other => ("Other...".to_owned(), "type a model id".to_owned()),
+                ModelEntry::Other => (
+                    words::other_ellipsis().to_owned(),
+                    words::type_model_id().to_owned(),
+                ),
             };
             let chosen = index == current && !matches!(entry, ModelEntry::Other);
             let locked = entry.locked();
@@ -3708,7 +4046,7 @@ impl SettingsWindow {
                             .border_color(hsla(c.line))
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.faint))
-                            .child("unconfirmed"),
+                            .child(words::unconfirmed()),
                     )
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -4034,9 +4372,8 @@ impl SettingsWindow {
                     (Some(file), _) if !keep_mine => Ok(file.clone()),
                     (_, Some(path)) => Err(path.clone()),
                     _ => {
-                        self.view.status = Some(Status::Problem(
-                            "No config folder to save settings in.".into(),
-                        ));
+                        self.view.status =
+                            Some(Status::Problem(words::no_config_folder_settings().into()));
                         cx.notify();
                         return;
                     }
@@ -4067,9 +4404,8 @@ impl SettingsWindow {
                     return;
                 }
                 let Some(path) = self.theme_path.clone() else {
-                    self.view.status = Some(Status::Problem(
-                        "No config folder to save the theme in.".into(),
-                    ));
+                    self.view.status =
+                        Some(Status::Problem(words::no_config_folder_theme().into()));
                     cx.notify();
                     return;
                 };
@@ -4095,9 +4431,9 @@ impl SettingsWindow {
                             (ICONS_KEY, Change::Set(Value::Text(style))) => {
                                 settings_view::write_icons(&mut file, Some(&style), check)
                             }
-                            (ICONS_KEY, Change::Set(_)) => Err(SaveError::Invalid(
-                                "Agent icons must be one of cli, ai.".into(),
-                            )),
+                            (ICONS_KEY, Change::Set(_)) => {
+                                Err(SaveError::Invalid(words::agent_icons_invalid().to_owned()))
+                            }
                             (ICONS_KEY, Change::Reset) => {
                                 settings_view::write_icons(&mut file, None, check)
                             }
@@ -4110,9 +4446,8 @@ impl SettingsWindow {
             }
             Page::Performance => {
                 let Some(path) = self.hardware_path.clone() else {
-                    self.view.status = Some(Status::Problem(
-                        "No config folder to save hardware.toml in.".into(),
-                    ));
+                    self.view.status =
+                        Some(Status::Problem(words::no_config_folder_hardware().into()));
                     cx.notify();
                     return;
                 };
@@ -4329,10 +4664,6 @@ const SAVE_AS_ROW: Row = Row {
     help: "",
     unit: "",
 };
-
-const SWITCH_HELP: &str = "Keep: the room's settings stay as they are, and those that differ \
-                           from the new profile show as custom. Apply: every setting takes the \
-                           new profile's value.";
 
 /// The stored value one shown-unit step from `state`, when it stays in range.
 fn number_step(state: &NumberState, up: bool) -> Option<u64> {
