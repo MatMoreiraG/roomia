@@ -673,7 +673,7 @@ pub(crate) fn record(room: &Path, events: &[Event], now: DateTime<Utc>) -> Resul
 }
 
 /// Tokens `room`'s jobs spent in the five hours before `now`, from the cost log the `cost`
-/// tool reads. 0 when the room or its log cannot be read.
+/// tool reads. Input already includes the cached part. 0 when the room or its log cannot be read.
 fn spend_5h(room: &Path, now: DateTime<Utc>) -> u64 {
     let Ok(costs) = Room::open(room).and_then(|room| room.cost_history()) else {
         return 0;
@@ -683,7 +683,7 @@ fn spend_5h(room: &Path, now: DateTime<Utc>) -> u64 {
         .iter()
         .filter(|entry| entry.job.is_some() && entry.time >= since)
         .map(|entry| entry.usage())
-        .map(|usage| usage.input_tokens + usage.cached_tokens + usage.output_tokens)
+        .map(|usage| usage.input_tokens + usage.output_tokens)
         .sum()
 }
 
@@ -1062,7 +1062,7 @@ mod tests {
             effort: None,
             note: None,
             input_tokens: tokens,
-            cached_tokens: 0,
+            cached_tokens: tokens / 2,
             output_tokens: 0,
             seconds: 0.0,
             session: "session".into(),

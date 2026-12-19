@@ -2300,10 +2300,7 @@ impl Jobs {
                 .collect();
             (!mine.is_empty()).then(|| {
                 mine.iter().fold((0, 0), |(input, output), entry| {
-                    (
-                        input + entry.input_tokens + entry.cached_tokens,
-                        output + entry.output_tokens,
-                    )
+                    (input + entry.input_tokens, output + entry.output_tokens)
                 })
             })
         });
