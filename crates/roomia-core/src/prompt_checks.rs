@@ -6,8 +6,7 @@ static SENTENCE_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r";|[.!?](?:\
 static TEST_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)
-        \bcargo\s+(?:\+\S+\s+)?(?:test|clippy)(?:[^\w-]|$)
-        | \brun\s+(?:(?:the|all|full|entire|whole|unit|integration|workspace|only|your|own|crate)\s+)*(?:tests|test\s+suites?)\b
+        \brun\s+(?:(?:the|all|full|entire|whole|unit|integration|workspace|only|your|own|crate)\s+)*(?:tests|test\s+suites?)\b
         | \brun\s+(?:the\s+)?(?:full|entire|whole)\s+test\b
         | \b(?:never\s+end\s+your\s+turn\s+before|make\s+sure|keep\s+going\s+until)\s+
             (?:the\s+|your\s+(?:own\s+)?)?tests\s+pass\b
@@ -23,6 +22,19 @@ static TEST_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static BARE_CARGO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bcargo\s+(?:\+\S+\s+)?(?:test|clippy)(?:[^\w-]|$)").unwrap());
+static CARGO_AT_SENTENCE_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*(?:[a-z_][a-z0-9_]*=[^\s]*\s+)*$").unwrap());
+static CARGO_REQUEST_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:run|runs|running|execute|launch|start|invoke|call|then|and)\b|\b(?:verify|check)\s+with\b",
+    )
+    .unwrap()
+});
+static CARGO_PASS_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:must|should)\s+pass\b|\bneeds\s+to\s+pass\b").unwrap()
+});
 static NEGATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:do\s+not|don['’]t|never|no\s+need|without)\b").unwrap());
 
@@ -34,9 +46,19 @@ pub fn asks_to_run_tests(task: &str) -> Option<String> {
         SENTENCE_END
             .split(&plain)
             .any(|sentence| {
-                TEST_REQUEST
+                let other_request = TEST_REQUEST
                     .find(sentence)
-                    .is_some_and(|request| !NEGATION.is_match(&sentence[..request.start()]))
+                    .is_some_and(|request| !NEGATION.is_match(&sentence[..request.start()]));
+                let cargo_request =
+                    BARE_CARGO.find(sentence).is_some_and(|request| {
+                        let before = &sentence[..request.start()];
+                        let after = &sentence[request.end()..];
+                        (CARGO_AT_SENTENCE_START.is_match(before)
+                            || CARGO_REQUEST_BEFORE.is_match(before)
+                            || CARGO_PASS_AFTER.is_match(after))
+                            && !NEGATION.is_match(before)
+                    });
+                other_request || cargo_request
             })
             .then(|| line.to_owned())
     })
@@ -126,6 +148,29 @@ mod tests {
             "Add a test for an empty response.",
             "Add a button to run the test server.",
             "Document the cargo test-runner subcommand.",
+        ] {
+            assert_eq!(asks_to_run_tests(task), None, "{task}");
+        }
+    }
+
+    #[test]
+    fn only_flags_cargo_commands_when_requested() {
+        for line in [
+            "cargo clippy --all-targets",
+            "RUSTFLAGS=-Dwarnings cargo clippy",
+            "Run `cargo test --workspace`.",
+            "Then cargo clippy.",
+            "Verify with cargo test.",
+            "cargo test must pass before you finish.",
+        ] {
+            let task = format!("Update the parser.\n  {line}\nReply in English.");
+            assert_eq!(asks_to_run_tests(&task).as_deref(), Some(line), "{task}");
+        }
+
+        for task in [
+            "The failure message gives the command ROOMIA_UPDATE_LANG=1 cargo test -p roomia-i18n --test catalog.",
+            "The guide tells translators to use cargo test -p roomia-i18n to check their file.",
+            "Do not run cargo test.",
         ] {
             assert_eq!(asks_to_run_tests(task), None, "{task}");
         }
