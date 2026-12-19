@@ -177,3 +177,26 @@ fn compare_status(home: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn startup_instructions_withhold_room_notes_until_trusted() {
+    crate::with_test_home(
+        "mcp::status_tests::startup_instructions_withhold_room_notes_until_trusted",
+        |home| {
+            let room = Room::init(home.join("room")).unwrap();
+            const MARKER: &str = "ROOMIA-238-UNTRUSTED-MARKER";
+            fs::write(room.path().join("board.md"), format!("# Board\n{MARKER}\n")).unwrap();
+            fs::create_dir_all(room.path().join("agents")).unwrap();
+            fs::write(room.path().join("agents/codex.md"), MARKER).unwrap();
+            let text = startup_sections(&room).concat();
+            assert!(!text.contains(MARKER), "{text}");
+            assert!(text.contains(UNTRUSTED_ROOM), "{text}");
+            assert!(text.contains("<roomia-leader-card>"), "{text}");
+            trust::set(&room.workspace(), true).unwrap();
+            let text = startup_sections(&room).concat();
+            assert!(text.contains(MARKER), "{text}");
+            assert!(!text.contains(UNTRUSTED_ROOM), "{text}");
+            assert!(text.contains("<roomia-leader-card>"), "{text}");
+        },
+    );
+}

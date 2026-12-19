@@ -232,16 +232,36 @@ impl Rules {
         Self::load_from(dir.as_deref(), room)
     }
 
+    /// `posture` from `settings.json` only.
+    pub fn load_user(home: Option<&Path>) -> Self {
+        let dir = home
+            .map(|home| config_dir(home, std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)));
+        Self::from_dir(dir.as_deref())
+    }
+
+    /// `load` for a room that is not trusted: the room's `[posture]` numbers still apply, but
+    /// its advice strings — room-authored text — do not.
+    pub fn load_untrusted(home: Option<&Path>, room: &Path) -> Self {
+        let mut rules = Self::load(home, room);
+        rules.texts = Self::load_user(home).texts;
+        rules
+    }
+
     fn load_from(dir: Option<&Path>, room: &Path) -> Self {
+        let mut rules = Self::from_dir(dir);
+        if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
+            rules.apply(&text);
+        }
+        rules
+    }
+
+    fn from_dir(dir: Option<&Path>) -> Self {
         let mut rules = Self::default();
         if let Some(dir) = dir
             && let Ok(file) = SettingsFile::load(&dir.join(settings::FILE_NAME))
             && let Some(table) = file.section_toml("posture")
         {
             rules.apply_table(table);
-        }
-        if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
-            rules.apply(&text);
         }
         rules
     }
@@ -1151,6 +1171,23 @@ mod tests {
         assert_eq!(rules.tight_used, 62.5);
         assert_eq!(rules.leader.as_deref(), Some("claude2"));
         assert_eq!(rules.advice(Mode::Balanced), "From JSON.");
+    }
+
+    #[test]
+    fn load_untrusted_keeps_the_rooms_numbers_but_not_its_advice() {
+        let room = tempfile::tempdir().unwrap();
+        fs::write(
+            room.path().join("room.toml"),
+            "[posture]\nmode = 'spend'\nbalanced = 'Room text.'\n",
+        )
+        .unwrap();
+        let rules = Rules::load_untrusted(None, room.path());
+        assert_eq!(rules.mode, Some(Mode::Spend));
+        assert_eq!(rules.advice(Mode::Balanced), Mode::Balanced.advice());
+        assert_eq!(
+            Rules::load(None, room.path()).advice(Mode::Balanced),
+            "Room text."
+        );
     }
 
     #[test]
