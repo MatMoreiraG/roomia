@@ -1,4 +1,6 @@
 //! Headless PTY tests: real programs on a real PTY, read back through the grid. No GUI.
+//! The programs are POSIX shell lines, so these run on Unix.
+#![cfg(unix)]
 
 use roomia_term::{
     GridSize, Program, Session, SpawnOptions, alacritty_terminal::grid::Dimensions,
@@ -57,8 +59,15 @@ fn grid_dims(session: &Session) -> (usize, usize) {
 /// own session, and the shell itself. Nothing is left running.
 #[test]
 fn ending_a_session_leaves_no_processes() {
-    let mut session =
-        spawn("(trap '' HUP; exec sleep 301) & setsid sleep 302 & sleep 303 & echo started; wait");
+    // macOS has no `setsid` command; Perl's POSIX module starts the new session there.
+    let own_session = if cfg!(target_os = "macos") {
+        "perl -MPOSIX -e 'POSIX::setsid(); exec \"sleep\", 302'"
+    } else {
+        "setsid sleep 302"
+    };
+    let mut session = spawn(&format!(
+        "(trap '' HUP; exec sleep 301) & {own_session} & sleep 303 & echo started; wait"
+    ));
     wait_for_text(&mut session, "started");
     let leader = session.pid().expect("pid");
     // The three sleeps start in the background; wait until all are listed.
@@ -119,8 +128,14 @@ fn printf_grid_and_debounced_resize() {
 #[test]
 fn replies_reach_the_program_through_the_pty() {
     let session = run("stty -echo -icanon min 1; printf '\\033[c'; head -c 5 | od -An -tx1");
+    // macOS' `od` pads with two spaces.
+    let bytes = session
+        .screen_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        session.screen_text().contains("1b 5b 3f 36 63"),
+        bytes.contains("1b 5b 3f 36 63"),
         "{}",
         session.screen_text()
     );
@@ -133,6 +148,8 @@ fn osc52_copy_reaches_the_session_clipboard_queue() {
     assert_eq!(session.take_clipboard(), None);
 }
 
+/// Reads `/proc/self/stat`, which only Linux has.
+#[cfg(target_os = "linux")]
 #[test]
 fn command_runs_under_a_session_leader_shell_with_a_foreground_tty() {
     let session = run("awk '{print \"STAT\", $1, $4, $5, $6, $7, $8}' /proc/self/stat");

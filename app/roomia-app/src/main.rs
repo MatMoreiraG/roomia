@@ -1098,6 +1098,8 @@ mod gpu {
             );
         }
 
+        /// sysfs names such as `0000:01:00.0` can't be file names on Windows.
+        #[cfg(unix)]
         #[test]
         fn reads_display_cards_from_sysfs() {
             let root = tempfile::tempdir().unwrap();
