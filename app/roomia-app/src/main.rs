@@ -399,6 +399,16 @@ mod gpu {
         Unknown,
     }
 
+    /// What `/sys/class/power_supply` says about the machine's power and form factor.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PowerInfo {
+        pub power: Power,
+        /// `Some(true)` when a `Battery` supply is present, `Some(false)` when
+        /// `/sys/class/power_supply` was read and had no `Battery`, `None` when it could not be
+        /// read.
+        pub is_laptop: Option<bool>,
+    }
+
     /// A display controller on the PCI bus.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Card {
@@ -539,12 +549,25 @@ mod gpu {
 
     pub type Probe<'a> = Option<&'a dyn Fn() -> Result<String, String>>;
 
+    #[cfg(target_os = "linux")]
+    fn system_power() -> PowerInfo {
+        power_info(Path::new("/sys/class/power_supply"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn system_power() -> PowerInfo {
+        PowerInfo {
+            power: Power::Unknown,
+            is_laptop: None,
+        }
+    }
+
     /// Lists the cards, decides, and sets the renderer's variables. Call before any thread
     /// starts. `probe` tests the discrete card in a child process before the app commits to it;
     /// the child itself passes `None`.
     pub fn prepare(preference: &str, probe: Probe) -> Choice {
         let cards = cards(Path::new("/sys/bus/pci/devices"));
-        let power = power_source(Path::new("/sys/class/power_supply"));
+        let power = system_power();
         let wanted = |card: &Card, preference: Preference| {
             environment(
                 card,
@@ -590,18 +613,28 @@ mod gpu {
     fn decide(
         requested: Preference,
         cards: &[Card],
-        power: Power,
+        power: PowerInfo,
         wanted: Wanted,
         vars: &mut dyn Vars,
         probe: Probe,
     ) -> Choice {
-        let preference = effective(requested, cards, power);
+        let preference = effective(requested, cards, power, probe.is_none());
         match (requested, preference) {
             (Preference::Auto, Preference::Integrated) => {
-                eprintln!("render.gpu=auto: on battery power, using integrated");
+                if power.power == Power::Battery {
+                    eprintln!("render.gpu=auto: on battery power, using integrated");
+                } else {
+                    eprintln!("render.gpu=auto: no discrete card, using integrated");
+                }
             }
             (Preference::Auto, Preference::Discrete) => {
-                eprintln!("render.gpu=auto: on mains power with a discrete card, using discrete");
+                if power.is_laptop == Some(false) {
+                    eprintln!("render.gpu=auto: desktop with a discrete card, using discrete");
+                } else {
+                    eprintln!(
+                        "render.gpu=auto: on mains power with a discrete card, using discrete"
+                    );
+                }
             }
             _ => {}
         }
@@ -699,16 +732,41 @@ mod gpu {
 
     /// The effective preference after the start-up probe.
     ///
-    /// On battery, `auto` uses `integrated`. On mains, `auto` selects a discrete card when
-    /// available. The renderer handles the remaining `auto` cases and explicit choices keep
-    /// their requested preference.
-    pub fn effective(preference: Preference, cards: &[Card], power: Power) -> Preference {
-        match (preference, power) {
-            (Preference::Auto, Power::Battery) => Preference::Integrated,
-            (Preference::Auto, Power::Mains) if pick(cards, Preference::Discrete).is_some() => {
-                Preference::Discrete
-            }
-            _ => preference,
+    /// Uses [`crate::state::hardware_auto::probe_gpu`] when `preference` is `auto`, nothing has
+    /// been probed yet (`!already_probed`), and the Linux sysfs inputs are readable. Explicit
+    /// `integrated` / `discrete` choices and unreadable inputs keep `preference` unchanged.
+    pub fn effective(
+        preference: Preference,
+        cards: &[Card],
+        power: PowerInfo,
+        already_probed: bool,
+    ) -> Preference {
+        if cards.is_empty() {
+            return preference;
+        }
+        let Some(is_laptop) = power.is_laptop else {
+            return preference;
+        };
+        let on_mains = match (is_laptop, power.power) {
+            (_, Power::Mains) => true,
+            (_, Power::Battery) => false,
+            (true, Power::Unknown) => return preference,
+            (false, Power::Unknown) => true,
+        };
+        let card_list: Vec<(&str, bool)> = cards
+            .iter()
+            .map(|card| (card.slot.as_str(), !card.integrated(cards.len())))
+            .collect();
+        match crate::state::hardware_auto::probe_gpu(
+            preference.name(),
+            already_probed,
+            &card_list,
+            on_mains,
+            is_laptop,
+        ) {
+            Some(crate::state::hardware_auto::Gpu::Discrete) => Preference::Discrete,
+            Some(crate::state::hardware_auto::Gpu::Integrated) => Preference::Integrated,
+            None => preference,
         }
     }
 
@@ -718,28 +776,48 @@ mod gpu {
             .map(|text| text.trim().to_owned())
     }
 
-    /// The mains reading from `/sys/class/power_supply`, by each `Mains` supply's `online`
-    /// file. `Unknown` without a mains supply.
-    pub fn power_source(root: &Path) -> Power {
+    /// Reads mains status and laptop (battery presence) from `/sys/class/power_supply`.
+    pub fn power_info(root: &Path) -> PowerInfo {
         let Ok(entries) = fs::read_dir(root) else {
-            return Power::Unknown;
+            return PowerInfo {
+                power: Power::Unknown,
+                is_laptop: None,
+            };
         };
-        let mains: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
+        let dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        let has_battery = dirs
+            .iter()
+            .any(|dir| read_trim(&dir.join("type")).as_deref() == Some("Battery"));
+        let mains: Vec<&PathBuf> = dirs
+            .iter()
             .filter(|dir| read_trim(&dir.join("type")).as_deref() == Some("Mains"))
             .collect();
-        if mains.is_empty() {
-            return Power::Unknown;
-        }
-        if mains
+        let power = if mains.is_empty() {
+            Power::Unknown
+        } else if mains
             .iter()
             .any(|dir| read_trim(&dir.join("online")).as_deref() == Some("1"))
         {
             Power::Mains
-        } else {
+        } else if mains
+            .iter()
+            .any(|dir| read_trim(&dir.join("online")).as_deref() == Some("0"))
+        {
             Power::Battery
+        } else {
+            Power::Unknown
+        };
+        PowerInfo {
+            power,
+            is_laptop: Some(has_battery),
         }
+    }
+
+    /// The mains reading from `/sys/class/power_supply`, by each `Mains` supply's `online`
+    /// file. `Unknown` without a mains supply.
+    #[cfg(test)]
+    pub fn power_source(root: &Path) -> Power {
+        power_info(root).power
     }
 
     /// The vendor a driver library belongs to, from its file name.
@@ -895,6 +973,13 @@ mod gpu {
             }
         }
 
+        fn laptop_power(power: Power) -> PowerInfo {
+            PowerInfo {
+                power,
+                is_laptop: Some(true),
+            }
+        }
+
         fn run(
             requested: Preference,
             power: Power,
@@ -913,7 +998,14 @@ mod gpu {
                 calls.set(calls.get() + 1);
                 probe()
             };
-            let choice = decide(requested, &cards, power, &wanted, vars, Some(&counted));
+            let choice = decide(
+                requested,
+                &cards,
+                laptop_power(power),
+                &wanted,
+                vars,
+                Some(&counted),
+            );
             (choice, calls.get())
         }
 
@@ -1127,38 +1219,95 @@ mod gpu {
             let nvidia = card("0000:01:00.0", NVIDIA, 0x2d98, false);
             let apu = card("0000:05:00.0", AMD, 0x1681, true);
             let both = [intel.clone(), nvidia.clone()];
+            let desktop = PowerInfo {
+                power: Power::Unknown,
+                is_laptop: Some(false),
+            };
+            let unreadable = PowerInfo {
+                power: Power::Unknown,
+                is_laptop: None,
+            };
             assert_eq!(
-                effective(Preference::Auto, &both, Power::Mains),
+                effective(Preference::Auto, &both, laptop_power(Power::Mains), false),
                 Preference::Discrete
             );
             assert_eq!(
-                effective(Preference::Auto, &both, Power::Battery),
+                effective(Preference::Auto, &both, laptop_power(Power::Battery), false),
                 Preference::Integrated
             );
             assert_eq!(
-                effective(Preference::Auto, &both[..1], Power::Battery),
+                effective(
+                    Preference::Auto,
+                    &both[..1],
+                    laptop_power(Power::Battery),
+                    false
+                ),
+                Preference::Integrated
+            );
+            // Laptop with unreadable mains keeps `auto`; unreadable power_supply keeps `auto`.
+            assert_eq!(
+                effective(Preference::Auto, &both, laptop_power(Power::Unknown), false),
+                Preference::Auto
+            );
+            assert_eq!(
+                effective(Preference::Auto, &both, unreadable, false),
+                Preference::Auto
+            );
+            // Desktop with a discrete card picks discrete; without one picks integrated.
+            assert_eq!(
+                effective(Preference::Auto, &both, desktop, false),
+                Preference::Discrete
+            );
+            assert_eq!(
+                effective(
+                    Preference::Auto,
+                    &[intel.clone(), apu.clone()],
+                    desktop,
+                    false
+                ),
+                Preference::Integrated
+            );
+            // No discrete card on laptop mains picks integrated.
+            assert_eq!(
+                effective(
+                    Preference::Auto,
+                    &[intel.clone(), apu],
+                    laptop_power(Power::Mains),
+                    false
+                ),
                 Preference::Integrated
             );
             assert_eq!(
-                effective(Preference::Auto, &both, Power::Unknown),
-                Preference::Auto
+                effective(
+                    Preference::Auto,
+                    &both[..1],
+                    laptop_power(Power::Mains),
+                    false
+                ),
+                Preference::Integrated
             );
-            // No discrete card: two integrated cards, or one card alone, keep `auto`.
+            // Already probed keeps `auto`.
             assert_eq!(
-                effective(Preference::Auto, &[intel.clone(), apu], Power::Mains),
-                Preference::Auto
-            );
-            assert_eq!(
-                effective(Preference::Auto, &both[..1], Power::Mains),
+                effective(Preference::Auto, &both, laptop_power(Power::Mains), true),
                 Preference::Auto
             );
             // An explicit choice is the user's and is never overridden.
             assert_eq!(
-                effective(Preference::Integrated, &both, Power::Mains),
+                effective(
+                    Preference::Integrated,
+                    &both,
+                    laptop_power(Power::Mains),
+                    false
+                ),
                 Preference::Integrated
             );
             assert_eq!(
-                effective(Preference::Discrete, &both, Power::Battery),
+                effective(
+                    Preference::Discrete,
+                    &both,
+                    laptop_power(Power::Battery),
+                    false
+                ),
                 Preference::Discrete
             );
         }
@@ -1175,14 +1324,33 @@ mod gpu {
             supply("AC", "Mains\n", "1\n");
             supply("ucsi", "USB\n", "0\n");
             assert_eq!(power_source(root.path()), Power::Mains);
+            assert_eq!(
+                power_info(root.path()),
+                PowerInfo {
+                    power: Power::Mains,
+                    is_laptop: Some(false),
+                }
+            );
             fs::write(root.path().join("AC/online"), "0\n").unwrap();
             assert_eq!(power_source(root.path()), Power::Battery);
-            // No mains supply at all: a battery alone, or an empty folder.
+            // A battery supply marks the machine as a laptop.
             let only_battery = tempfile::tempdir().unwrap();
             fs::create_dir_all(only_battery.path().join("BAT0")).unwrap();
             fs::write(only_battery.path().join("BAT0/type"), "Battery\n").unwrap();
-            assert_eq!(power_source(only_battery.path()), Power::Unknown);
-            assert_eq!(power_source(&root.path().join("missing")), Power::Unknown);
+            assert_eq!(
+                power_info(only_battery.path()),
+                PowerInfo {
+                    power: Power::Unknown,
+                    is_laptop: Some(true),
+                }
+            );
+            assert_eq!(
+                power_info(&root.path().join("missing")),
+                PowerInfo {
+                    power: Power::Unknown,
+                    is_laptop: None,
+                }
+            );
         }
     }
 }

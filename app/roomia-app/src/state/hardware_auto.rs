@@ -46,6 +46,47 @@ pub const PROBE_LOAD_HIGH: f32 = 1.0;
 /// Load ratio at which the first-start probe lowers the start by two steps.
 pub const PROBE_LOAD_SEVERE: f32 = 2.0;
 
+/// Which GPU class Auto's first-start hardware probe picks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gpu {
+    Integrated,
+    Discrete,
+}
+
+/// Pure GPU decision for the first-start hardware probe.
+///
+/// `cards` is a list of `(name, is_discrete)` pairs.
+/// - With no discrete card, pick [`Gpu::Integrated`].
+/// - On a desktop (`!is_laptop`) with a discrete card, pick [`Gpu::Discrete`].
+/// - On a laptop (`is_laptop`) with a discrete card, pick [`Gpu::Discrete`] on mains power
+///   (`on_mains`) and [`Gpu::Integrated`] on battery (`!on_mains`).
+pub fn choose_gpu(cards: &[(&str, bool)], on_mains: bool, is_laptop: bool) -> Gpu {
+    let has_discrete = cards.iter().any(|(_, is_discrete)| *is_discrete);
+    if !has_discrete {
+        return Gpu::Integrated;
+    }
+    if !is_laptop || on_mains {
+        Gpu::Discrete
+    } else {
+        Gpu::Integrated
+    }
+}
+
+/// Runs [`choose_gpu`] only when `setting` is `"auto"` and `already_probed` is `false`.
+/// Never overrides an explicit `"integrated"` or `"discrete"` setting.
+pub fn probe_gpu(
+    setting: &str,
+    already_probed: bool,
+    cards: &[(&str, bool)],
+    on_mains: bool,
+    is_laptop: bool,
+) -> Option<Gpu> {
+    if setting != "auto" || already_probed {
+        return None;
+    }
+    Some(choose_gpu(cards, on_mains, is_laptop))
+}
+
 /// One independently adjusted part of the hardware presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Dial {
@@ -992,5 +1033,49 @@ mod tests {
         assert!(line.contains("motion: high"), "{line}");
         assert!(line.contains("live: high"), "{line}");
         assert!(line.contains("slow frames"), "{line}");
+    }
+
+    #[test]
+    fn choose_gpu_picks_discrete_on_laptop_mains_with_discrete_card() {
+        let cards = [("Intel", false), ("NVIDIA", true)];
+        assert_eq!(choose_gpu(&cards, true, true), Gpu::Discrete);
+    }
+
+    #[test]
+    fn choose_gpu_picks_integrated_on_laptop_battery() {
+        let cards = [("Intel", false), ("NVIDIA", true)];
+        assert_eq!(choose_gpu(&cards, false, true), Gpu::Integrated);
+    }
+
+    #[test]
+    fn choose_gpu_picks_integrated_when_no_discrete_card() {
+        let cards = [("Intel", false)];
+        assert_eq!(choose_gpu(&cards, true, true), Gpu::Integrated);
+        assert_eq!(choose_gpu(&[], true, true), Gpu::Integrated);
+    }
+
+    #[test]
+    fn choose_gpu_picks_discrete_on_desktop_with_discrete_card() {
+        let cards = [("Intel", false), ("NVIDIA", true)];
+        assert_eq!(choose_gpu(&cards, true, false), Gpu::Discrete);
+        assert_eq!(choose_gpu(&cards, false, false), Gpu::Discrete);
+    }
+
+    #[test]
+    fn choose_gpu_picks_integrated_on_desktop_without_discrete_card() {
+        let cards = [("Intel", false)];
+        assert_eq!(choose_gpu(&cards, true, false), Gpu::Integrated);
+    }
+
+    #[test]
+    fn probe_gpu_never_overrides_explicit_setting_or_already_probed() {
+        let cards = [("Intel", false), ("NVIDIA", true)];
+        assert_eq!(
+            probe_gpu("auto", false, &cards, true, true),
+            Some(Gpu::Discrete)
+        );
+        assert_eq!(probe_gpu("integrated", false, &cards, true, true), None);
+        assert_eq!(probe_gpu("discrete", false, &cards, false, true), None);
+        assert_eq!(probe_gpu("auto", true, &cards, true, true), None);
     }
 }
