@@ -442,6 +442,20 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
+pub(crate) fn open_private_append(path: &Path, create: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .append(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    // `mode` only applies on creation; an older file may have looser permissions.
+    if file.metadata()?.mode() & 0o177 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 pub(crate) fn is_private(meta: &Metadata) -> bool {
     meta.mode() & 0o077 == 0
 }
@@ -1054,6 +1068,54 @@ mod tests {
         symlink(&file, &link).unwrap();
         assert!(pfs::write_private(&link, b"x").is_err());
         assert_eq!(fs::read(&file).unwrap(), b"new");
+    }
+
+    #[test]
+    fn open_private_append_creates_private_and_tightens_existing_files() {
+        use nix::sys::stat::{Mode, umask};
+        use std::sync::{Mutex, MutexGuard};
+
+        static UMASK_LOCK: Mutex<()> = Mutex::new(());
+        struct UmaskGuard {
+            previous: Mode,
+            _lock: MutexGuard<'static, ()>,
+        }
+        impl Drop for UmaskGuard {
+            fn drop(&mut self) {
+                umask(self.previous);
+            }
+        }
+        let _guard = {
+            let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = umask(Mode::empty());
+            UmaskGuard {
+                previous,
+                _lock: lock,
+            }
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("private-dir");
+        pfs::create_private_dir(&dir).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+
+        let created = dir.join("fresh.log");
+        let mut file = pfs::open_private_append(&created, true).unwrap();
+        file.write_all(b"first\n").unwrap();
+        assert_eq!(fs::metadata(&created).unwrap().mode() & 0o777, 0o600);
+
+        let existing = dir.join("existing.log");
+        fs::write(&existing, b"old\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o644);
+        let mut file = pfs::open_private_append(&existing, false).unwrap();
+        file.write_all(b"new\n").unwrap();
+        assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&existing).unwrap(), b"old\nnew\n");
+
+        let link = dir.join("link.log");
+        symlink(&existing, &link).unwrap();
+        assert!(pfs::open_private_append(&link, false).is_err());
     }
 
     #[test]

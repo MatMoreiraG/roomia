@@ -1957,12 +1957,9 @@ impl MergeLog {
         }
         let _ = (|| -> io::Result<()> {
             if let Some(parent) = self.path.parent() {
-                fs::create_dir_all(parent)?;
+                roomia_platform::fs::create_private_dir(parent)?;
             }
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
+            let mut file = roomia_platform::fs::open_private_append(&self.path, true)?;
             file.write_all(text.as_bytes())?;
             if !text.ends_with('\n') {
                 file.write_all(b"\n")?;
@@ -4733,6 +4730,33 @@ echo built > build-output
             "{id}"
         );
         assert!(checkout.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_logs_are_private_and_tighten_existing_files() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let _umask = crate::jobs::test_umask_zero();
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path().join("room"))?;
+        let jobs_dir = room.path().join("jobs");
+        assert!(!jobs_dir.exists());
+
+        MergeLog::new(&room, "m0001").raw("fresh merge log\n");
+        assert_eq!(fs::metadata(&jobs_dir)?.mode() & 0o777, 0o700);
+        let fresh = jobs_dir.join("m0001.merge.log");
+        assert_eq!(fs::metadata(&fresh)?.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&fresh)?, "fresh merge log\n");
+
+        let existing = jobs_dir.join("m0002.merge.log");
+        fs::write(&existing, "before\n")?;
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(fs::metadata(&existing)?.mode() & 0o777, 0o644);
+        MergeLog::new(&room, "m0002").raw("after\n");
+        assert_eq!(fs::metadata(&existing)?.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&existing)?, "before\nafter\n");
         Ok(())
     }
 }

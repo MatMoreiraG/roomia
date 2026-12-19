@@ -323,6 +323,10 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)
 }
 
+pub(crate) fn open_private_append(path: &Path, create: bool) -> io::Result<File> {
+    OpenOptions::new().append(true).create(create).open(path)
+}
+
 pub(crate) fn is_private(_meta: &Metadata) -> bool {
     true
 }
