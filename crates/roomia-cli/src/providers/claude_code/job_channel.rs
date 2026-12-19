@@ -925,7 +925,7 @@ mod tests {
                     "diff_stat": "+12 -3"
                 },
                 "merge": {
-                    "state": "landed",
+                    "state": "accepted",
                     "counts": "7 passed, 0 failed"
                 }
             }))?,
