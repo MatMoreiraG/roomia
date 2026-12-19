@@ -64,6 +64,28 @@ pub fn available_memory() -> Option<u64> {
     }
 }
 
+/// Bytes of RAM in the machine (`MemTotal`), or `None` where roomia cannot read it.
+pub fn total_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        mem_total(&text)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn mem_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kib = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
+    kib.checked_mul(1024)
+}
+
 /// Resident memory in MB of process `pid` and its descendants, or `None` where roomia cannot
 /// read it or the process is gone. Used to learn what a gate command costs (`admission_costs`).
 pub fn process_tree_rss_mb(pid: u32) -> Option<u64> {
@@ -334,6 +356,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mem_total_reads_kibibytes_from_meminfo() {
+        assert_eq!(
+            mem_total("MemTotal: 8388608 kB\nMemFree: 1 kB\n"),
+            Some(8 << 30)
+        );
+        assert_eq!(mem_total("MemAvailable: 1 kB\n"), None);
+    }
 
     #[test]
     fn mem_available_reads_kibibytes_from_meminfo() {

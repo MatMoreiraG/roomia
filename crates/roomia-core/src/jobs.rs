@@ -8533,7 +8533,15 @@ mod tests {
         assert_eq!(crate::call_policy::parse_memory("1.5g")?, 3 << 29);
         assert!(RoomPolicy::parse("[room]\nmin_free_mem = \"4\"\n").is_err());
         assert!(RoomPolicy::parse("[room]\nmin_free_mem = 4\n").is_err());
-        assert_eq!(RoomPolicy::parse("")?.min_free_mem, None);
+        // Unset: a quarter of the RAM (nothing where RAM is unreadable); "0" is no limit.
+        assert_eq!(
+            RoomPolicy::parse("")?.min_free_mem,
+            crate::platform::total_memory().map(crate::call_policy::auto_min_free_mem)
+        );
+        assert_eq!(
+            RoomPolicy::parse("[room]\nmin_free_mem = \"0\"\n")?.min_free_mem,
+            Some(0)
+        );
         Ok(())
     }
 

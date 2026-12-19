@@ -36,6 +36,8 @@ pub enum DefaultValue {
     Integer(i64),
     Text(&'static str),
     StringList(&'static [&'static str]),
+    /// Chosen when the key is unset (from the machine); the text says how. Nothing is stored.
+    Auto(&'static str),
     None,
 }
 
@@ -51,7 +53,16 @@ impl DefaultValue {
                     .map(|value| toml::Value::String((*value).to_owned()))
                     .collect(),
             )),
-            Self::None => None,
+            Self::Auto(_) | Self::None => None,
+        }
+    }
+
+    /// The default as the settings listing shows it.
+    pub fn listing_text(self) -> String {
+        match (self, self.to_toml()) {
+            (Self::Auto(text), _) => text.to_owned(),
+            (_, Some(value)) => value.to_string(),
+            (_, None) => "unset".to_owned(),
         }
     }
 }
@@ -89,8 +100,10 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         label: "Chairs",
         kind: integer(1, None),
         applies: Applies::Live,
-        default: DefaultValue::Integer(4),
-        help: "Maximum number of jobs running at once.",
+        default: DefaultValue::Auto(
+            "auto: 1 on a machine with under 8 GiB RAM or under 4 CPU threads, else 2",
+        ),
+        help: "Maximum number of jobs running at once. Unset, roomia picks 1 or 2 from this machine's RAM and CPU threads.",
     },
     RoomField {
         key: "workspace.path",
@@ -251,7 +264,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         label: "Job review",
         kind: FieldKind::Choice(&["none", "leader"]),
         applies: Applies::Live,
-        default: DefaultValue::Text("none"),
+        default: DefaultValue::Text("leader"),
         help: "Require the leader to review a job checkout's changes before they enter the merge queue.",
     },
     RoomField {

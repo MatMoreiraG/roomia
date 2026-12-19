@@ -13,11 +13,13 @@ use std::{
 
 use anyhow::{Result, ensure};
 use roomia_core::{
-    call_policy::{CallVerdict, model_verdict},
+    call_policy::{
+        CallVerdict, ReviewMode, RoomPolicy, auto_chairs, auto_min_free_mem, model_verdict,
+    },
     roles::Policy,
     room::Room,
     route, sandbox_ack,
-    settings::{ModelPermission, Settings, SettingsFile, builtin_model_mark},
+    settings::{self, ModelPermission, Settings, SettingsFile, builtin_model_mark},
     trust,
 };
 use serde_json::{Value, json};
@@ -473,4 +475,28 @@ fn check_sandbox_confirmation(root: &Path) -> Result<()> {
     )?);
 
     Ok(())
+}
+
+#[test]
+fn room_defaults_follow_the_machine_and_show_in_the_listing() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(auto_chairs(4 * GIB, 8), 1);
+    assert_eq!(auto_chairs(16 * GIB, 2), 1);
+    assert_eq!(auto_chairs(8 * GIB, 4), 2);
+    assert_eq!(auto_chairs(64 * GIB, 32), 2);
+    assert_eq!(auto_min_free_mem(16 * GIB), 4 * GIB);
+    assert_eq!(RoomPolicy::default().merge.review, ReviewMode::Leader);
+
+    let rows = settings::listing(true);
+    let default = |key: &str| {
+        rows.iter()
+            .find(|row| row.file == "room.toml" && row.key == key)
+            .unwrap_or_else(|| panic!("{key} is not listed"))
+            .default
+            .clone()
+    };
+    assert!(default("room.chairs").starts_with("auto:"));
+    assert!(default("room.min_free_mem").starts_with("auto:"));
+    assert_eq!(default("merge.review"), "\"leader\"");
+    assert_eq!(default("vault.garden_daily_tokens"), "0");
 }

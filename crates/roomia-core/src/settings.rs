@@ -1820,22 +1820,47 @@ pub fn listing(all: bool) -> Vec<Listed> {
                 })
         }),
     );
-    rows.extend(crate::profile::fields::ROOM_FIELDS.iter().map(|field| {
-        Listed {
-            file: "room.toml",
-            key: field.key.to_owned(),
-            advanced: false,
-            default: field
-                .default_value()
-                .map_or_else(|| "unset".to_owned(), |value| value.to_string()),
-            help: one_line(field.help),
-        }
-    }));
+    rows.extend(
+        crate::profile::fields::ROOM_FIELDS
+            .iter()
+            .map(|field| Listed {
+                file: "room.toml",
+                key: field.key.to_owned(),
+                advanced: false,
+                default: field.default.listing_text(),
+                help: one_line(field.help),
+            }),
+    );
+    rows.extend(
+        ROOM_TOML_DEFAULTS
+            .iter()
+            .map(|(key, default, help)| Listed {
+                file: "room.toml",
+                key: (*key).to_owned(),
+                advanced: false,
+                default: (*default).to_owned(),
+                help: one_line(help),
+            }),
+    );
     if !all {
         rows.retain(|row| !row.advanced);
     }
     rows
 }
+
+/// `room.toml` keys that have a default but no entry in `ROOM_FIELDS`: key, default, help.
+const ROOM_TOML_DEFAULTS: &[(&str, &str, &str)] = &[
+    (
+        "room.min_free_mem",
+        "auto: 25% of total RAM",
+        "A queued job takes a chair only while this much memory is available. Unset, roomia uses 25% of the machine's RAM; an explicit value, `\"0\"` for no limit, wins.",
+    ),
+    (
+        "vault.garden_daily_tokens",
+        "0",
+        "Tokens garden jobs may spend in one local day. The default `0` spends none, so gardening is off until you set it.",
+    ),
+];
 
 /// The built-in starting mark of `model` for `account`, if it has one. It applies only while the
 /// settings file has no mark for that model.

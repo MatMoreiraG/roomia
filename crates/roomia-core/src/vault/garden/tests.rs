@@ -1525,20 +1525,20 @@ fn folder_batch(folder: &str, count: usize) -> Batch {
 #[test]
 fn seven_queued_notes_of_a_folder_start_no_batch() {
     let batches = [folder_batch("src", AUTO_BATCH_NOTES - 1)];
-    assert!(auto_batches(&batches, 2, 4, DEFAULT_DAILY_TOKENS, &|_| 1).is_empty());
+    assert!(auto_batches(&batches, 2, 4, 300_000, &|_| 1).is_empty());
 }
 
 #[test]
 fn eight_queued_notes_of_a_folder_start_one_batch() {
     let batches = [folder_batch("src", AUTO_BATCH_NOTES)];
-    let started = auto_batches(&batches, 2, 4, DEFAULT_DAILY_TOKENS, &|_| 1);
+    let started = auto_batches(&batches, 2, 4, 300_000, &|_| 1);
     assert_eq!(started, batches);
 }
 
 #[test]
 fn queued_notes_in_different_folders_do_not_count_together() {
     let batches = [folder_batch("src", 5), folder_batch("lib", 5)];
-    assert!(auto_batches(&batches, 2, 4, DEFAULT_DAILY_TOKENS, &|_| 1).is_empty());
+    assert!(auto_batches(&batches, 2, 4, 300_000, &|_| 1).is_empty());
 }
 
 #[test]

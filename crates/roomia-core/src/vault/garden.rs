@@ -86,8 +86,8 @@ pub const OUTLINE_LINES: usize = 2_000;
 pub const DIFF_LINES: usize = 300;
 /// The most words one section may have.
 pub const SECTION_WORDS: usize = 200;
-/// `[vault] garden_daily_tokens` when unset.
-pub const DEFAULT_DAILY_TOKENS: u64 = 300_000;
+/// `[vault] garden_daily_tokens` when unset: 0, no daily garden spend.
+pub const DEFAULT_DAILY_TOKENS: u64 = 0;
 /// Queued notes of one source folder that start a batch for it on the next scheduling pass.
 pub const AUTO_BATCH_NOTES: usize = 8;
 /// What a gardener writes per note, for the estimate before a call.
