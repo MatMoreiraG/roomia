@@ -16,6 +16,90 @@ use roomia_core::{
 
 use super::job_read::{ReadOutcome, retain_items};
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn commands(count: usize) -> String {
+        let text = if count == 1 {
+            t("chat.summary.commands_one", "{count} command")
+        } else {
+            t("chat.summary.commands_many", "{count} commands")
+        };
+        text.replace("{count}", &count.to_string())
+    }
+    pub fn files(count: usize) -> String {
+        let text = if count == 1 {
+            t("chat.summary.files_one", "{count} file")
+        } else {
+            t("chat.summary.files_many", "{count} files")
+        };
+        text.replace("{count}", &count.to_string())
+    }
+    pub fn thinking() -> &'static str {
+        t("chat.activity.thinking", "thinking •••")
+    }
+    pub fn denied() -> &'static str {
+        t("chat.activity.denied", "Denied: {command}")
+    }
+    pub fn failed() -> &'static str {
+        t("chat.activity.failed", "Failed: {verb} {text}")
+    }
+    pub fn running() -> &'static str {
+        t("chat.verb.running", "Running")
+    }
+    pub fn running_cargo() -> &'static str {
+        t("chat.verb.running_cargo", "Running cargo")
+    }
+    pub fn building() -> &'static str {
+        t("chat.verb.building", "Building")
+    }
+    pub fn checking() -> &'static str {
+        t("chat.verb.checking", "Checking")
+    }
+    pub fn testing() -> &'static str {
+        t("chat.verb.testing", "Testing")
+    }
+    pub fn linting() -> &'static str {
+        t("chat.verb.linting", "Linting")
+    }
+    pub fn formatting() -> &'static str {
+        t("chat.verb.formatting", "Formatting")
+    }
+    pub fn documenting() -> &'static str {
+        t("chat.verb.documenting", "Documenting")
+    }
+    pub fn reading() -> &'static str {
+        t("chat.verb.reading", "Reading")
+    }
+    pub fn searching() -> &'static str {
+        t("chat.verb.searching", "Searching")
+    }
+    pub fn listing() -> &'static str {
+        t("chat.verb.listing", "Listing")
+    }
+    pub fn removing() -> &'static str {
+        t("chat.verb.removing", "Removing")
+    }
+    pub fn moving() -> &'static str {
+        t("chat.verb.moving", "Moving")
+    }
+    pub fn copying() -> &'static str {
+        t("chat.verb.copying", "Copying")
+    }
+    pub fn creating() -> &'static str {
+        t("chat.verb.creating", "Creating")
+    }
+    pub fn editing() -> &'static str {
+        t("chat.verb.editing", "Editing")
+    }
+    pub fn deleting() -> &'static str {
+        t("chat.verb.deleting", "Deleting")
+    }
+    pub fn git() -> &'static str {
+        t("chat.verb.git", "Git")
+    }
+}
+
 /// Shown instead of prompts, replies, commands and paths while `hide_content` is on.
 pub const MASK: &str = "•••";
 /// Longest line of a balloon message, in chars.
@@ -61,13 +145,10 @@ impl ChatRow {
 fn summary_label(commands: usize, files: usize) -> String {
     let mut parts = Vec::new();
     if commands > 0 {
-        parts.push(format!(
-            "{commands} command{}",
-            if commands == 1 { "" } else { "s" }
-        ));
+        parts.push(words::commands(commands));
     }
     if files > 0 {
-        parts.push(format!("{files} file{}", if files == 1 { "" } else { "s" }));
+        parts.push(words::files(files));
     }
     parts.join(", ")
 }
@@ -302,12 +383,12 @@ impl ChatState {
         let hide = self.hide_content;
         let object = |text: String| if hide { MASK.to_owned() } else { text };
         let line = match &item.kind {
-            ChatKind::Thinking => "thinking •••".to_owned(),
+            ChatKind::Thinking => words::thinking().to_owned(),
             ChatKind::FileChange { path, op, .. } => {
                 let verb = match op {
-                    FileOp::Add => "Creating",
-                    FileOp::Modify => "Editing",
-                    FileOp::Delete => "Deleting",
+                    FileOp::Add => words::creating(),
+                    FileOp::Modify => words::editing(),
+                    FileOp::Delete => words::deleting(),
                 };
                 format!("{verb} {}", object(base_name(path)))
             }
@@ -317,8 +398,14 @@ impl ChatState {
                 let (verb, text) = describe_command(command);
                 let text = object(text);
                 match status {
-                    CommandStatus::Denied => format!("Denied: {}", object(clean_command(command))),
-                    CommandStatus::Failed => format!("Failed: {verb} {text}").trim_end().to_owned(),
+                    CommandStatus::Denied => {
+                        words::denied().replace("{command}", &object(clean_command(command)))
+                    }
+                    CommandStatus::Failed => words::failed()
+                        .replace("{verb}", &verb)
+                        .replace("{text}", &text)
+                        .trim_end()
+                        .to_owned(),
                     _ => format!("{verb} {text}").trim_end().to_owned(),
                 }
             }
@@ -485,9 +572,9 @@ fn base_name(path: &str) -> String {
 fn unwrap_shell(command: &str) -> String {
     let mut rest = command.trim();
     loop {
-        let mut words = rest.splitn(2, char::is_whitespace);
-        let program = base_name(words.next().unwrap_or(""));
-        let tail = words.next().unwrap_or("").trim_start();
+        let mut pieces = rest.splitn(2, char::is_whitespace);
+        let program = base_name(pieces.next().unwrap_or(""));
+        let tail = pieces.next().unwrap_or("").trim_start();
         if !matches!(program.as_str(), "bash" | "sh" | "zsh" | "fish" | "dash") {
             return rest.to_owned();
         }
@@ -556,7 +643,7 @@ fn clean_command(command: &str) -> String {
 fn describe_command(command: &str) -> (String, String) {
     let tokens = command_tokens(command);
     let Some(program) = tokens.first().map(|t| base_name(t)) else {
-        return ("Running".into(), first_line(command));
+        return (words::running().to_owned(), first_line(command));
     };
     let args = &tokens[1..];
     let positional: Vec<String> = args
@@ -577,37 +664,31 @@ fn describe_command(command: &str) -> (String, String) {
                     args.iter()
                         .find_map(|t| t.strip_prefix("--package=").map(str::to_owned))
                 });
-            let verb = match first.as_str() {
-                "build" | "b" => "Building",
-                "check" | "c" => "Checking",
-                "test" | "t" | "nextest" => "Testing",
-                "clippy" => "Linting",
-                "fmt" => "Formatting",
-                "run" | "r" => "Running",
-                "doc" => "Documenting",
-                _ => "Running cargo",
+            // The unknown cargo subcommand is shown by name; the others show no object.
+            let (verb, fallback): (&str, String) = match first.as_str() {
+                "build" | "b" => (words::building(), String::new()),
+                "check" | "c" => (words::checking(), String::new()),
+                "test" | "t" | "nextest" => (words::testing(), String::new()),
+                "clippy" => (words::linting(), String::new()),
+                "fmt" => (words::formatting(), String::new()),
+                "run" | "r" => (words::running(), String::new()),
+                "doc" => (words::documenting(), String::new()),
+                _ => (words::running_cargo(), first.clone()),
             };
-            let object = package.unwrap_or_else(|| {
-                if verb == "Running cargo" {
-                    first.clone()
-                } else {
-                    String::new()
-                }
-            });
-            (verb, object)
+            (verb, package.unwrap_or(fallback))
         }
         "cat" | "head" | "tail" | "less" | "more" | "bat" | "nl" | "sed" | "awk" => {
-            ("Reading", last)
+            (words::reading(), last)
         }
-        "grep" | "rg" | "ag" | "ack" => ("Searching", first),
-        "ls" | "tree" | "find" | "fd" => ("Listing", last),
-        "rm" => ("Removing", last),
-        "mv" => ("Moving", last),
-        "cp" => ("Copying", last),
-        "mkdir" => ("Creating", last),
-        "git" => ("Git", first),
-        "npm" | "pnpm" | "yarn" | "make" | "just" => ("Running", positional.join(" ")),
-        other => ("Running", other.to_owned()),
+        "grep" | "rg" | "ag" | "ack" => (words::searching(), first),
+        "ls" | "tree" | "find" | "fd" => (words::listing(), last),
+        "rm" => (words::removing(), last),
+        "mv" => (words::moving(), last),
+        "cp" => (words::copying(), last),
+        "mkdir" => (words::creating(), last),
+        "git" => (words::git(), first),
+        "npm" | "pnpm" | "yarn" | "make" | "just" => (words::running(), positional.join(" ")),
+        other => (words::running(), other.to_owned()),
     };
     (verb.to_owned(), object)
 }
