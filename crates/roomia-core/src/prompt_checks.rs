@@ -22,8 +22,9 @@ static TEST_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-static BARE_CARGO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bcargo\s+(?:\+\S+\s+)?(?:test|clippy)(?:[^\w-]|$)").unwrap());
+static BARE_CARGO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bcargo\s+(?:\+\S+\s+)?(?:test|clippy)(?:[^\w-]|$)").unwrap()
+});
 static CARGO_AT_SENTENCE_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*(?:[a-z_][a-z0-9_]*=[^\s]*\s+)*$").unwrap());
 static CARGO_REQUEST_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
@@ -32,9 +33,8 @@ static CARGO_REQUEST_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-static CARGO_PASS_AFTER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:must|should)\s+pass\b|\bneeds\s+to\s+pass\b").unwrap()
-});
+static CARGO_PASS_AFTER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:must|should)\s+pass\b|\bneeds\s+to\s+pass\b").unwrap());
 static NEGATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:do\s+not|don['’]t|never|no\s+need|without)\b").unwrap());
 
@@ -49,15 +49,14 @@ pub fn asks_to_run_tests(task: &str) -> Option<String> {
                 let other_request = TEST_REQUEST
                     .find(sentence)
                     .is_some_and(|request| !NEGATION.is_match(&sentence[..request.start()]));
-                let cargo_request =
-                    BARE_CARGO.find(sentence).is_some_and(|request| {
-                        let before = &sentence[..request.start()];
-                        let after = &sentence[request.end()..];
-                        (CARGO_AT_SENTENCE_START.is_match(before)
-                            || CARGO_REQUEST_BEFORE.is_match(before)
-                            || CARGO_PASS_AFTER.is_match(after))
-                            && !NEGATION.is_match(before)
-                    });
+                let cargo_request = BARE_CARGO.find(sentence).is_some_and(|request| {
+                    let before = &sentence[..request.start()];
+                    let after = &sentence[request.end()..];
+                    (CARGO_AT_SENTENCE_START.is_match(before)
+                        || CARGO_REQUEST_BEFORE.is_match(before)
+                        || CARGO_PASS_AFTER.is_match(after))
+                        && !NEGATION.is_match(before)
+                });
                 other_request || cargo_request
             })
             .then(|| line.to_owned())
