@@ -188,6 +188,168 @@ pub mod text {
     }
 }
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn agent_icons_must_be(styles: &str) -> String {
+        t(
+            "settings_view.agent_icons_must_be",
+            "Agent icons must be one of {styles}.",
+        )
+        .replace("{styles}", styles)
+    }
+    pub fn no_default_to_write(label: &str) -> String {
+        t(
+            "settings_view.no_default_to_write",
+            "{label} has no value to write in place of its default. To remove the key, edit the file.",
+        )
+        .replace("{label}", label)
+    }
+    pub fn not_whole_number(text: &str) -> String {
+        t(
+            "settings_view.not_whole_number",
+            "{text} is not a whole number",
+        )
+        .replace("{text}", text)
+    }
+    pub fn not_number(text: &str) -> String {
+        t("settings_view.not_number", "{text} is not a number").replace("{text}", text)
+    }
+    pub fn use_true_or_false_lower() -> &'static str {
+        t("settings_view.use_true_or_false_lower", "use true or false")
+    }
+    pub fn no_reason_available() -> &'static str {
+        t("settings_view.no_reason_available", "No reason available.")
+    }
+    pub fn profile_invalid(name: &str, reason: &str) -> String {
+        t(
+            "settings_view.profile_invalid",
+            "Profile {name} is invalid: {reason}",
+        )
+        .replace("{name}", name)
+        .replace("{reason}", reason)
+    }
+    pub fn marker_custom() -> &'static str {
+        t("settings_view.marker_custom", "(custom)")
+    }
+    pub fn marker_leader() -> &'static str {
+        t("settings_view.marker_leader", "(leader)")
+    }
+    pub fn default_theme_label() -> &'static str {
+        t("settings_view.default_theme_label", "Default (theme.toml)")
+    }
+    pub fn no_profile_named() -> &'static str {
+        t(
+            "settings_view.no_profile_named",
+            "No profile: room.toml names none.",
+        )
+    }
+    pub fn profile_cannot_be_used(error: &str) -> String {
+        t(
+            "settings_view.profile_cannot_be_used",
+            "The room's profile cannot be used: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn reset_one(key: &str) -> String {
+        t(
+            "settings_view.reset_one",
+            "{key} back to the profile's value",
+        )
+        .replace("{key}", key)
+    }
+    pub fn reset_all() -> &'static str {
+        t(
+            "settings_view.reset_all",
+            "every setting back to the profile's value",
+        )
+    }
+    pub fn keep_profile(name: &str) -> String {
+        t(
+            "settings_view.keep_profile",
+            "room on profile {name}, its values kept",
+        )
+        .replace("{name}", name)
+    }
+    pub fn apply_profile(name: &str) -> String {
+        t(
+            "settings_view.apply_profile",
+            "profile {name} applied to the room",
+        )
+        .replace("{name}", name)
+    }
+    pub fn saved_as_profile(name: &str) -> String {
+        t("settings_view.saved_as_profile", "saved as profile {name}").replace("{name}", name)
+    }
+    pub fn default_models() -> &'static str {
+        t("settings_view.default_models", "Default models")
+    }
+    pub fn default_models_help() -> &'static str {
+        t(
+            "settings_view.default_models_help",
+            "A call that names no model takes the first row whose provider is available. Calling another model needs model_reason and approval.",
+        )
+    }
+    pub fn no_debug_options() -> &'static str {
+        t(
+            "settings_view.no_debug_options",
+            "No debug option is set. An option appears here once its key is in the theme file; `roomia settings list --all` names them.",
+        )
+    }
+    pub fn debug_options() -> &'static str {
+        t("settings_view.debug_options", "Debug options")
+    }
+    pub fn display_name() -> &'static str {
+        t("settings_view.display_name", "Display name")
+    }
+    pub fn display_name_help() -> &'static str {
+        t(
+            "settings_view.display_name_help",
+            "Shown instead of the account id in every room. Empty shows the id again.",
+        )
+    }
+    pub fn no_agent_or_account() -> &'static str {
+        t(
+            "settings_view.no_agent_or_account",
+            "No agent is installed and no account is registered.",
+        )
+    }
+    pub fn agents_and_accounts() -> &'static str {
+        t("settings_view.agents_and_accounts", "Agents and accounts")
+    }
+    pub fn unknown_plan() -> &'static str {
+        t("approvals.unknown_role", "unknown")
+    }
+    pub fn models_plan(plan: &str) -> String {
+        t(
+            "settings_view.models_plan",
+            "Models roomia knows. Plan: {plan}.",
+        )
+        .replace("{plan}", plan)
+    }
+    pub fn opencode_offline() -> &'static str {
+        t(
+            "settings_view.opencode_offline",
+            "The OpenCode catalog could not be read: the saved rows are shown as text.",
+        )
+    }
+    pub fn saved_in_model_id() -> &'static str {
+        t("settings_view.saved_in_model_id", "Saved in the model id.")
+    }
+    pub fn effort_reset(from: &str, to: &str, model: &str) -> String {
+        t(
+            "settings_view.effort_reset",
+            "Effort reset from {from} to {to}: {model} does not take {from}.",
+        )
+        .replace("{from}", from)
+        .replace("{to}", to)
+        .replace("{model}", model)
+    }
+    pub fn use_true_or_false() -> &'static str {
+        t("settings_view.use_true_or_false", "Use true or false.")
+    }
+}
+
 /// The top tabs of the Settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -479,9 +641,8 @@ pub fn write_icons(
     if let Some(style) = style
         && !ICON_STYLES.contains(&style)
     {
-        return Err(SaveError::Invalid(format!(
-            "Agent icons must be one of {}.",
-            ICON_STYLES.join(", ")
+        return Err(SaveError::Invalid(words::agent_icons_must_be(
+            &ICON_STYLES.join(", "),
         )));
     }
     file.edit(
@@ -575,12 +736,7 @@ pub fn reset_change(page: Page, key: &str, hardware_text: Option<&str>) -> Resul
     };
     advanced_default(page, row, hardware_text)
         .map(Change::Set)
-        .ok_or_else(|| {
-            format!(
-                "{} has no value to write in place of its default. To remove the key, edit the file.",
-                row.label
-            )
-        })
+        .ok_or_else(|| words::no_default_to_write(row.label))
 }
 
 /// What an advanced row's default reads as, as a value for the file.
@@ -664,13 +820,13 @@ impl Value {
             RowKind::Whole => text
                 .parse()
                 .map(Value::Whole)
-                .map_err(|_| format!("{text:?} is not a whole number")),
+                .map_err(|_| words::not_whole_number(&format!("{text:?}"))),
             RowKind::Decimal => text
                 .parse::<f64>()
                 .ok()
                 .filter(|number| number.is_finite())
                 .map(Value::Decimal)
-                .ok_or_else(|| format!("{text:?} is not a number")),
+                .ok_or_else(|| words::not_number(&format!("{text:?}"))),
             RowKind::List => Ok(Value::List(
                 text.split(',')
                     .map(str::trim)
@@ -681,7 +837,7 @@ impl Value {
             RowKind::Toggle => match text {
                 "true" => Ok(Value::Bool(true)),
                 "false" => Ok(Value::Bool(false)),
-                _ => Err("use true or false".into()),
+                _ => Err(words::use_true_or_false_lower().into()),
             },
             RowKind::Choice(_) | RowKind::ThemeFile | RowKind::Text => {
                 Ok(Value::Text(text.to_owned()))
@@ -890,10 +1046,13 @@ impl SettingsView {
     pub fn pick_profile(&mut self, profile: &profile::State, chosen: bool) {
         if !profile.valid {
             self.switch_to = None;
-            let reason = profile.reason.as_deref().unwrap_or("No reason available.");
-            self.status = Some(Status::Problem(format!(
-                "Profile {} is invalid: {reason}",
-                profile.name
+            let reason = profile
+                .reason
+                .as_deref()
+                .unwrap_or_else(|| words::no_reason_available());
+            self.status = Some(Status::Problem(words::profile_invalid(
+                &profile.name,
+                reason,
             )));
         } else if !chosen {
             self.switch_to = Some(profile.name.clone());
@@ -963,8 +1122,8 @@ pub fn room_value(value: Option<&toml::Value>) -> String {
 pub fn marker(row: &RoomFieldValue) -> Option<&'static str> {
     match row.origin {
         FieldOrigin::Profile => None,
-        FieldOrigin::Custom => Some("(custom)"),
-        FieldOrigin::Leader => Some("(leader)"),
+        FieldOrigin::Custom => Some(words::marker_custom()),
+        FieldOrigin::Leader => Some(words::marker_leader()),
     }
 }
 
@@ -987,7 +1146,7 @@ pub fn row_choices(row: &Row) -> Vec<Choice> {
             .iter()
             .map(|word| Choice::new(word, word, true))
             .collect(),
-        RowKind::ThemeFile => vec![Choice::new("", DEFAULT_THEME_LABEL, true)],
+        RowKind::ThemeFile => vec![Choice::new("", words::default_theme_label(), true)],
         RowKind::List => list_choices(row.key).map_or_else(Vec::new, |words| {
             words
                 .iter()
@@ -1120,11 +1279,8 @@ impl RoomPage {
                 }
                 (Some(profile), difference.label())
             }
-            Ok(None) => (None, "No profile: room.toml names none.".to_owned()),
-            Err(error) => (
-                None,
-                format!("The room's profile cannot be used: {error:#}"),
-            ),
+            Ok(None) => (None, words::no_profile_named().to_owned()),
+            Err(error) => (None, words::profile_cannot_be_used(&format!("{error:#}"))),
         };
         let rows = fields::for_room(room, profile.as_ref(), account_dir).map_err(text)?;
         let last_change = leader::history(room)
@@ -1179,11 +1335,11 @@ impl RoomAction {
                 Some(field) => field.label.to_owned(),
                 None => (*key).to_owned(),
             },
-            RoomAction::Reset(key) => format!("{key} back to the profile's value"),
-            RoomAction::ResetAll => "every setting back to the profile's value".into(),
-            RoomAction::Keep(name) => format!("room on profile {name}, its values kept"),
-            RoomAction::Apply(name) => format!("profile {name} applied to the room"),
-            RoomAction::SaveAs(name) => format!("saved as profile {name}"),
+            RoomAction::Reset(key) => words::reset_one(key),
+            RoomAction::ResetAll => words::reset_all().into(),
+            RoomAction::Keep(name) => words::keep_profile(name),
+            RoomAction::Apply(name) => words::apply_profile(name),
+            RoomAction::SaveAs(name) => words::saved_as_profile(name),
         }
     }
 
@@ -1624,16 +1780,18 @@ pub struct MiscRow {
 }
 
 /// OpenCode's Default models row: the ordered list in place of the one model dropdown.
-const MODEL_ROWS: Row = Row {
-    key: "call_defaults.models",
-    label: "Default models",
-    kind: RowKind::Text,
-    restart: false,
-    help: "A call that names no model takes the first row whose provider is available. Calling another model needs model_reason and approval.",
-    advanced: false,
-    default: "unset",
-    unit: "",
-};
+fn model_rows() -> Row {
+    Row {
+        key: "call_defaults.models",
+        label: words::default_models(),
+        kind: RowKind::Text,
+        restart: false,
+        help: words::default_models_help(),
+        advanced: false,
+        default: "unset",
+        unit: "",
+    }
+}
 
 struct ModelAccount {
     program: String,
@@ -1765,14 +1923,12 @@ fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
             )
         })
         .collect();
-    let note = rows.is_empty().then(|| {
-        "No debug option is set. An option appears here once its key is in the theme file; \
-         `roomia settings list --all` names them."
-            .to_owned()
-    });
+    let note = rows
+        .is_empty()
+        .then(|| words::no_debug_options().to_owned());
     Ok(MiscEditable {
         groups: vec![MiscGroup {
-            name: "Debug options".into(),
+            name: words::debug_options().into(),
             note,
             rows,
             windows: Vec::new(),
@@ -1806,26 +1962,28 @@ fn read_accounts() -> anyhow::Result<Vec<(String, String)>> {
 }
 
 /// The row every Display names entry shares; the account id is the row's key.
-const NAME_ROW: Row = Row {
-    key: "name",
-    label: "Display name",
-    kind: RowKind::Text,
-    restart: false,
-    help: "Shown instead of the account id in every room. Empty shows the id again.",
-    advanced: false,
-    default: "",
-    unit: "",
-};
+fn name_row() -> Row {
+    Row {
+        key: "name",
+        label: words::display_name(),
+        kind: RowKind::Text,
+        restart: false,
+        help: words::display_name_help(),
+        advanced: false,
+        default: "",
+        unit: "",
+    }
+}
 
 fn read_names() -> anyhow::Result<MiscEditable> {
     let names = Names::load();
     let rows = name_rows(&name_row_ids(), &names);
     let note = rows
         .is_empty()
-        .then(|| "No agent is installed and no account is registered.".to_owned());
+        .then(|| words::no_agent_or_account().to_owned());
     Ok(MiscEditable {
         groups: vec![MiscGroup {
-            name: "Agents and accounts".into(),
+            name: words::agents_and_accounts().into(),
             note,
             rows,
             windows: Vec::new(),
@@ -1839,7 +1997,7 @@ fn read_names() -> anyhow::Result<MiscEditable> {
 /// account was never renamed).
 fn name_rows(ids: &[String], names: &Names) -> Vec<MiscRow> {
     ids.iter()
-        .map(|id| MiscRow::plain(NAME_ROW, id.clone(), names.show(id).to_owned(), true))
+        .map(|id| MiscRow::plain(name_row(), id.clone(), names.show(id).to_owned(), true))
         .collect()
 }
 
@@ -2036,8 +2194,12 @@ impl AccountModels {
             return None;
         }
         let known = |plan: &&str| models::plan_kind(plan).is_some();
-        let plan = self.plan.as_deref().filter(known).unwrap_or("unknown");
-        Some(format!("Models roomia knows. Plan: {plan}."))
+        let plan = self
+            .plan
+            .as_deref()
+            .filter(known)
+            .unwrap_or_else(|| words::unknown_plan());
+        Some(words::models_plan(plan))
     }
 }
 
@@ -2170,8 +2332,8 @@ fn read_routing_with(
         let mut markers = BTreeMap::new();
         if let Some(difference) = difference {
             for (changes, marker) in [
-                (difference.custom, "(custom)"),
-                (difference.leader, "(leader)"),
+                (difference.custom, words::marker_custom()),
+                (difference.leader, words::marker_leader()),
             ] {
                 for setting in changes {
                     if setting
@@ -2245,12 +2407,12 @@ fn read_routing_with(
                         let saved = entry.map_or(&[][..], |entry| entry.rows());
                         let editor = ModelRows::new(saved, account.listed.clone());
                         return Some(MiscRow {
-                            note: editor.offline().then(|| {
-                                "The OpenCode catalog could not be read: the saved rows are shown as text.".to_owned()
-                            }),
+                            note: editor
+                                .offline()
+                                .then(|| words::opencode_offline().to_owned()),
                             rows: Some(editor),
                             ..MiscRow::plain(
-                                MODEL_ROWS,
+                                model_rows(),
                                 settings::OPENCODE_MODELS_KEY.to_owned(),
                                 saved.join(", "),
                                 writable,
@@ -2304,7 +2466,7 @@ fn read_routing_with(
                                 note: menu
                                     .model
                                     .as_ref()
-                                    .map(|_| "Saved in the model id.".to_owned()),
+                                    .map(|_| words::saved_in_model_id().to_owned()),
                                 effort: Some(menu.clone()),
                                 ..MiscRow::plain(field, key, value, writable && !locked)
                             })
@@ -2446,7 +2608,7 @@ impl EffortReset {
         let Self {
             from, to, model, ..
         } = self;
-        format!("Effort reset from {from} to {to}: {model} does not take {from}.")
+        words::effort_reset(from, to, model)
     }
 }
 
@@ -2649,12 +2811,10 @@ impl MiscAction {
                 .flat_map(|group| &group.rows)
                 .find(|row| row.key == self.key && row.field.advanced)
         {
-            let value = row.default.clone().with_context(|| {
-                format!(
-                    "{} has no value to write in place of its default. To remove the key, edit the file.",
-                    row.field.label
-                )
-            })?;
+            let value = row
+                .default
+                .clone()
+                .with_context(|| words::no_default_to_write(row.field.label))?;
             return Self {
                 key: self.key.clone(),
                 value: Some(value),
@@ -2675,7 +2835,7 @@ impl MiscAction {
                 let check = |text: &str| crate::theme::Theme::parse(text).map(drop);
                 match &self.value {
                     Some(toml::Value::Boolean(flag)) => file.set(&self.key, (*flag).into(), check),
-                    Some(_) => Err(SaveError::Invalid("Use true or false.".into())),
+                    Some(_) => Err(SaveError::Invalid(words::use_true_or_false().into())),
                     None => file.unset(&self.key, check),
                 }?;
                 Ok(())
@@ -3036,10 +3196,11 @@ mod tests {
         assert_eq!(rows[1].key, "claude2");
         assert_eq!(rows[1].value, "work");
         // An empty field clears the name: the action saves no value.
-        let action = MiscAction::from_text(MiscTab::Names, "claude2", NAME_ROW, "").unwrap();
+        let action = MiscAction::from_text(MiscTab::Names, "claude2", name_row(), "").unwrap();
         assert_eq!(action.key, "claude2");
         assert_eq!(action.value, None);
-        let action = MiscAction::from_text(MiscTab::Names, "claude2", NAME_ROW, "dayjob").unwrap();
+        let action =
+            MiscAction::from_text(MiscTab::Names, "claude2", name_row(), "dayjob").unwrap();
         assert_eq!(action.value, Some(toml::Value::String("dayjob".into())));
     }
 

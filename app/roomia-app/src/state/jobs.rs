@@ -17,6 +17,83 @@ use roomia_core::{
 use super::room::JobState;
 use crate::theme::{Color, Theme};
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn untitled_job() -> &'static str {
+        t("room_state.untitled_job", "Untitled job")
+    }
+    pub fn against_estimate(real: &str, estimate: &str, percent: f64) -> String {
+        t(
+            "jobs_state.against_estimate",
+            "{real} of {estimate} estimated ({percent}%)",
+        )
+        .replace("{real}", real)
+        .replace("{estimate}", estimate)
+        .replace("{percent}", &percent.to_string())
+    }
+    pub fn no_estimate(real: &str) -> String {
+        t("jobs_state.no_estimate", "{real}, no estimate").replace("{real}", real)
+    }
+    pub fn status_done() -> &'static str {
+        t("jobs_state.status_done", "done")
+    }
+    pub fn status_failed() -> &'static str {
+        t("jobs_state.status_failed", "failed")
+    }
+    pub fn status_limit_hit() -> &'static str {
+        t("jobs_state.status_limit_hit", "limit hit")
+    }
+    pub fn status_stopped_at_limit() -> &'static str {
+        t("jobs_state.status_stopped_at_limit", "stopped at limit")
+    }
+    pub fn status_timeout() -> &'static str {
+        t("jobs_state.status_timeout", "timeout")
+    }
+    pub fn status_blocked() -> &'static str {
+        t("jobs_state.status_blocked", "blocked")
+    }
+    pub fn status_running() -> &'static str {
+        t("jobs_state.status_running", "running")
+    }
+    pub fn status_waiting() -> &'static str {
+        t("room_state.waiting", "waiting")
+    }
+    pub fn status_queued() -> &'static str {
+        t("room_state.queued", "queued")
+    }
+    pub fn status_handoff() -> &'static str {
+        t("room_state.handoff", "handoff")
+    }
+    pub fn status_merging() -> &'static str {
+        t("room_state.merging", "merging")
+    }
+    pub fn and_more(count: usize) -> String {
+        t("jobs_state.and_more", "and {count} more").replace("{count}", &count.to_string())
+    }
+    pub fn shell_deviations(count: usize) -> String {
+        t(
+            "jobs_state.shell_deviations",
+            "Shell commands outside the list ({count})",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn quota_five_hour() -> &'static str {
+        t("jobs_state.quota_five_hour", "5 h")
+    }
+    pub fn quota_weekly() -> &'static str {
+        t("jobs_state.quota_weekly", "weekly")
+    }
+    pub fn quota_at_start(name: &str, before: f32) -> String {
+        t("jobs_state.quota_at_start", "{name} {before}% at start")
+            .replace("{name}", name)
+            .replace("{before}", &format!("{before:.0}"))
+    }
+    pub fn quota_no_reading() -> &'static str {
+        t("jobs_state.quota_no_reading", "no reading")
+    }
+}
+
 /// One line of the history list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobRow {
@@ -76,7 +153,7 @@ pub fn title(task: &str) -> String {
     task.lines()
         .find(|line| !line.trim().is_empty())
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|| "Untitled job".into())
+        .unwrap_or_else(|| words::untitled_job().into())
 }
 
 /// A short duration for rows and the panel: `42s`, `3m 05s`, `2h 07m`.
@@ -99,9 +176,9 @@ pub fn against_estimate(seconds: i64, estimate_minutes: Option<f64>) -> String {
         Some(minutes) => {
             let estimate = duration((minutes * 60.0).round() as i64);
             let percent = (seconds.max(0) as f64 / (minutes * 60.0) * 100.0).round();
-            format!("{real} of {estimate} estimated ({percent}%)")
+            words::against_estimate(&real, &estimate, percent)
         }
-        None => format!("{real}, no estimate"),
+        None => words::no_estimate(&real),
     }
 }
 
@@ -115,18 +192,18 @@ pub fn local_time(time: DateTime<Utc>) -> String {
 /// The word the panel uses for a job's result or state.
 pub fn result_label(status: Status) -> &'static str {
     match status {
-        Status::Done => "done",
-        Status::Failed => "failed",
-        Status::LimitHit => "limit hit",
-        Status::StoppedAtLimit => "stopped at limit",
-        Status::Timeout => "timeout",
-        Status::Blocked => "blocked",
-        Status::Running => "running",
-        Status::Waiting => "waiting",
-        Status::Queued => "queued",
-        Status::Handoff => "handoff",
+        Status::Done => words::status_done(),
+        Status::Failed => words::status_failed(),
+        Status::LimitHit => words::status_limit_hit(),
+        Status::StoppedAtLimit => words::status_stopped_at_limit(),
+        Status::Timeout => words::status_timeout(),
+        Status::Blocked => words::status_blocked(),
+        Status::Running => words::status_running(),
+        Status::Waiting => words::status_waiting(),
+        Status::Queued => words::status_queued(),
+        Status::Handoff => words::status_handoff(),
         Status::Review => roomia_core::jobs::REVIEW_PHASE,
-        Status::Merging => "merging",
+        Status::Merging => words::status_merging(),
     }
 }
 
@@ -202,12 +279,9 @@ pub fn deviation_summary(job: &JobView) -> Option<(String, Vec<String>)> {
         .collect();
     let more = found.count.saturating_sub(lines.len());
     if more > 0 {
-        lines.push(format!("and {more} more"));
+        lines.push(words::and_more(more));
     }
-    Some((
-        format!("Shell commands outside the list ({})", found.count),
-        lines,
-    ))
+    Some((words::shell_deviations(found.count), lines))
 }
 
 /// One quota attempt as a line: `work · m1 · 5 h 10% → 14% · weekly 2% → 3%`.
@@ -222,13 +296,13 @@ pub fn quota_line(attempt: &QuotaAttemptView) -> String {
     let change = |name: &str, change: Option<UsageChange>| {
         change.map(|change| match change.after {
             Some(after) => format!("{name} {:.0}% → {after:.0}%", change.before),
-            None => format!("{name} {:.0}% at start", change.before),
+            None => words::quota_at_start(name, change.before),
         })
     };
-    parts.extend(change("5 h", attempt.five_hour));
-    parts.extend(change("weekly", attempt.weekly));
+    parts.extend(change(words::quota_five_hour(), attempt.five_hour));
+    parts.extend(change(words::quota_weekly(), attempt.weekly));
     if attempt.five_hour.is_none() && attempt.weekly.is_none() {
-        parts.push("no reading".into());
+        parts.push(words::quota_no_reading().into());
     }
     parts.join(" · ")
 }
