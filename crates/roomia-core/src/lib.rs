@@ -26,6 +26,7 @@ pub mod landed_outside;
 pub mod languages;
 pub mod leader_mail;
 pub mod leader_switch;
+pub mod leader_usage;
 pub mod leaders;
 pub mod lessons;
 pub mod mailbox;
