@@ -476,22 +476,22 @@ fn dispatch(
 
 const ON_FINISH: &str = "\nOn your next interaction, report unread finishes together. Use an active job_wait when needed. The merge queue check gate runs the checks.";
 
-/// A leader that calls the account it runs on pays about what doing the work costs and then
-/// waits, so the call must say why: a stronger model, work in parallel with its own, or reading
-/// that would fill its context.
+const OWN_ACCOUNT_WARNING: &str = "this call spends the leader's own quota";
+
+/// Warning attached when a leader calls the account it runs on; calling one's own account no
+/// longer requires a `reason`.
 /// `called` may be the name the user chose for the account; `own_agents` are ids.
-fn require_reason_for_own_account(
+fn own_account_warning(
     own_agents: &[String],
     settings: &Settings,
     names: &Names,
     called: &str,
-) -> Result<()> {
+) -> Option<&'static str> {
     let id = instances::id(settings, names, called);
-    ensure!(
-        !own_agents.iter().any(|agent| agent == id),
-        "{called} is the account you run on. Add a reason: a stronger model is needed, the work runs in parallel with yours, or it would fill your context with reading you do not need."
-    );
-    Ok(())
+    own_agents
+        .iter()
+        .any(|agent| agent == id)
+        .then_some(OWN_ACCOUNT_WARNING)
 }
 
 /// Leader instructions with the configured reporting rule and the live posture briefing.
@@ -1489,8 +1489,8 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
         settings.validate_call_role(&policy, instance.name(), role)?;
     }
     let (ask, reason) = cx.ask()?;
-    if reason.is_none()
-        && let Some(name) = name.filter(|name| *name != "auto")
+    let mut extra_warnings = Vec::new();
+    if let Some(name) = name.filter(|name| *name != "auto")
         && let Ok((setup, _)) = briefing::estimate_inputs(room, connection.client().as_deref())
     {
         let own = setup
@@ -1498,7 +1498,9 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             .map(|leader| leader.agents.as_slice())
             .unwrap_or_default();
         let settings = Settings::load(room.path())?;
-        require_reason_for_own_account(own, &settings, &Names::load(), name)?;
+        if let Some(warning) = own_account_warning(own, &settings, &Names::load(), name) {
+            extra_warnings.push(warning.to_owned());
+        }
     }
     let trusted = connection.ensure_trust(room, write)?;
     let estimate_inputs = if matches!(
@@ -1574,6 +1576,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             expected_shell,
             shell_free,
             shell_rule: true,
+            extra_warnings,
         },
     );
     let result = result.map(|mut result| {
@@ -2574,31 +2577,35 @@ mod tests {
     }
 
     #[test]
-    fn calling_the_leaders_own_account_needs_a_reason() {
+    fn calling_the_leaders_own_account_warns_without_requiring_a_reason() {
         let own = vec!["claude2".to_owned()];
         let settings = Settings::default();
         let names = Names::default();
-        let check = |own: &[String], called| {
-            super::require_reason_for_own_account(own, &settings, &names, called)
-        };
-        let error = check(&own, "claude2").unwrap_err();
-        assert!(error.to_string().contains("Add a reason"));
-        assert!(check(&own, "copilot").is_ok());
-        assert!(check(&[], "claude2").is_ok());
+        let check =
+            |own: &[String], called| super::own_account_warning(own, &settings, &names, called);
+        assert_eq!(
+            check(&own, "claude2"),
+            Some("this call spends the leader's own quota")
+        );
+        assert_eq!(check(&own, "copilot"), None);
+        assert_eq!(check(&[], "claude2"), None);
     }
 
     #[test]
-    fn calling_the_leaders_own_account_by_its_chosen_name_needs_a_reason() {
+    fn calling_the_leaders_own_account_by_its_chosen_name_warns() {
         let own = vec!["claude2".to_owned()];
         let names = Names::from_pairs([("claude2", "work")]);
-        let error =
-            super::require_reason_for_own_account(&own, &Settings::default(), &names, "work")
-                .unwrap_err();
-        assert!(error.to_string().contains("Add a reason"));
+        assert_eq!(
+            super::own_account_warning(&own, &Settings::default(), &names, "work"),
+            Some("this call spends the leader's own quota")
+        );
         // A room instance by that name wins over the account name, as in `call`.
         let settings =
             Settings::parse_at("[work]\nadapter = 'codex'\n", std::path::Path::new(".")).unwrap();
-        assert!(super::require_reason_for_own_account(&own, &settings, &names, "work").is_ok());
+        assert_eq!(
+            super::own_account_warning(&own, &settings, &names, "work"),
+            None
+        );
     }
 
     use super::*;

@@ -1343,6 +1343,7 @@ mod tests {
                 model: Some("claude-opus-5-5".into()),
                 effort: Some("max".into()),
                 models: Vec::new(),
+                approved_models: Vec::new(),
             },
         );
         hand.model_permissions

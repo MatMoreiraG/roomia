@@ -2231,7 +2231,7 @@ fn read_routing_with(
                     let explicit = settings_file.as_ref().and_then(|file| file.explicit(&key));
                     let writable = settings_file.is_some();
                     // OpenCode has one row per model, each with its own variant.
-                    if name == "opencode" {
+                    if name == "opencode" && sub != "approved_models" {
                         if sub != "model" {
                             return None;
                         }
@@ -2248,6 +2248,15 @@ fn read_routing_with(
                                 saved.join(", "),
                                 writable,
                             )
+                        });
+                    }
+                    if sub == "approved_models" {
+                        let saved = entry
+                            .map(|entry| entry.approved_models.join(", "))
+                            .unwrap_or_default();
+                        return field.shown(explicit.is_some()).then(|| MiscRow {
+                            default: field.advanced.then(|| "".into()),
+                            ..MiscRow::plain(field, key, saved, writable)
                         });
                     }
                     if sub == "model" {
@@ -3601,6 +3610,7 @@ mod tests {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
                 models: Vec::new(),
+                approved_models: Vec::new(),
             }
         );
 
@@ -4176,7 +4186,8 @@ mod tests {
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
         assert_eq!(room.rows.len(), 53);
         // 151 before the effort dropdown, which claude and codex now show without the key.
-        assert_eq!((before, after), (244, 153));
+        // 252 = 8 accounts * (3 call_defaults rows + routing rows); approved_models is advanced.
+        assert_eq!((before, after), (252, 153));
         // Claude and Codex each previously had 29 routing rows and two call-default rows.
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();

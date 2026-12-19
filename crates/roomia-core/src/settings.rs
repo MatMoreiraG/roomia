@@ -159,7 +159,7 @@ mod accounts_wrapper {
 
 /// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
 /// rows.
-pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude2\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (approved automatically if unanswered, cancelled if denied); without `model_reason` it is refused. Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"kenari/glm-5\", \"opencode/big-pickle\"]}}`: a call that names no model takes the first one whose provider is available.";
+pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude2\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (approved automatically if unanswered, cancelled if denied); without `model_reason` it is refused. Models listed in `approved_models` skip `model_reason` and the approval card when called at the account's default effort (or no effort). Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"kenari/glm-5\", \"opencode/big-pickle\"]}}`: a call that names no model takes the first one whose provider is available.";
 
 /// The ordered model list of OpenCode, the only `call_defaults` value that is not text.
 pub const OPENCODE_MODELS_KEY: &str = "call_defaults.opencode.models";
@@ -175,6 +175,10 @@ pub struct CallDefault {
     /// for every other account.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// `call_defaults.<account>.approved_models`: exact model ids that skip `model_reason` and
+    /// the approval card when called at the account's default effort (or no effort).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub approved_models: Vec<String>,
 }
 
 impl CallDefault {
@@ -1014,7 +1018,8 @@ fn parse_call_default_key(key: &str) -> Option<(&str, &str)> {
 }
 
 fn is_call_default_field(account: &str, field: &str) -> bool {
-    matches!(field, "model" | "effort") || (field == "models" && account == "opencode")
+    matches!(field, "model" | "effort" | "approved_models")
+        || (field == "models" && account == "opencode")
 }
 
 fn valid_call_default(field: &str, value: &Value) -> bool {
@@ -1022,6 +1027,12 @@ fn valid_call_default(field: &str, value: &Value) -> bool {
         return value.as_array().is_some_and(|rows| {
             rows.iter()
                 .all(|row| row.as_str().is_some_and(valid_model_row))
+        });
+    }
+    if field == "approved_models" {
+        return value.as_array().is_some_and(|rows| {
+            rows.iter()
+                .all(|row| row.as_str().is_some_and(|text| !text.trim().is_empty()))
         });
     }
     value
@@ -1032,6 +1043,8 @@ fn valid_call_default(field: &str, value: &Value) -> bool {
 fn call_default_problem(key: &str, field: &str) -> String {
     if field == "models" {
         format!("{key} must be a list of \"provider/model\" or \"provider/model#variant\" text")
+    } else if field == "approved_models" {
+        format!("{key} must be a list of non-empty model names")
     } else {
         format!("{key} must be text")
     }
@@ -1461,6 +1474,13 @@ pub const CALL_DEFAULT_FIELDS: &[Row] = &[
         RowKind::Text,
         "Default effort for this account in settings.json (empty: no default). Calling another effort needs model_reason and approval.",
         "\"\" (no default effort)",
+    ).advanced(),
+    row(
+        "call_defaults.approved_models",
+        "Approved models",
+        RowKind::List,
+        "Model ids for this account in settings.json that skip model_reason and approval when called at the account's default effort (or no effort).",
+        "[]",
     ).advanced(),
 ];
 
@@ -2828,6 +2848,7 @@ mod tests {
             "tiers",
             "limits.weekly",
             "call_defaults.ACCOUNT.effort",
+            "call_defaults.ACCOUNT.approved_models",
         ] {
             assert!(
                 all.iter().any(|row| row.key == key && row.advanced),
@@ -2970,7 +2991,31 @@ mod tests {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
                 models: Vec::new(),
+                approved_models: Vec::new(),
             }
+        );
+        file.set(
+            "call_defaults.claude2.approved_models",
+            json!(["haiku", "sonnet-4"]),
+        )
+        .unwrap();
+        assert_eq!(
+            file.settings().call_defaults["claude2"].approved_models,
+            ["haiku", "sonnet-4"]
+        );
+        assert!(
+            file.set("call_defaults.claude2.approved_models", json!("haiku"))
+                .is_err()
+        );
+        assert!(
+            file.set("call_defaults.claude2.approved_models", json!([""]))
+                .is_err()
+        );
+        file.unset("call_defaults.claude2.approved_models").unwrap();
+        assert!(
+            file.settings().call_defaults["claude2"]
+                .approved_models
+                .is_empty()
         );
         assert!(file.set("call_defaults.claude2.model", json!("")).is_err());
         assert!(file.set("call_defaults.claude2.other", json!("x")).is_err());

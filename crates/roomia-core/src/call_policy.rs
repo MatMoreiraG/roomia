@@ -52,8 +52,9 @@ impl CallDefaultDiff {
 
 /// Compare a call's model and effort with the account's default (`call_defaults` in
 /// settings.json). No default, or a field the default leaves out, accepts anything and returns
-/// `Ok(None)`. A difference without a `model_reason` is refused; with a `model_reason`, returns
-/// `Ok(Some(diff))` so the caller can ask for approval in the app.
+/// `Ok(None)`. A model listed in `approved_models` (exact match), at the account's default effort
+/// (or no effort), also returns `Ok(None)`. A difference without a `model_reason` is refused; with
+/// a `model_reason`, returns `Ok(Some(diff))` so the caller can ask for approval in the app.
 pub fn check_call_default(
     account: &str,
     default: Option<&crate::settings::CallDefault>,
@@ -64,6 +65,16 @@ pub fn check_call_default(
     let Some(default) = default else {
         return Ok(None);
     };
+    let approved_model =
+        model.is_some_and(|got| default.approved_models.iter().any(|entry| entry == got));
+    let at_default_or_no_effort = match (default.effort.as_deref(), effort) {
+        (_, None) => true,
+        (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
+        (None, Some(_)) => false,
+    };
+    if approved_model && at_default_or_no_effort {
+        return Ok(None);
+    }
     let model_diff = default
         .first_model()
         .zip(model)
@@ -1202,7 +1213,92 @@ mod tests {
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),
             models: Vec::new(),
+            approved_models: Vec::new(),
         }
+    }
+
+    #[test]
+    fn approved_models_skip_reason_and_card_at_default_or_no_effort() {
+        let mut with_effort = default_of(Some("sonnet"), Some("medium"));
+        with_effort.approved_models = vec!["haiku".into()];
+
+        // Listed model at default effort or with no effort skips model_reason and approval card.
+        assert_eq!(
+            check_call_default("claude2", Some(&with_effort), Some("haiku"), None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            check_call_default(
+                "claude2",
+                Some(&with_effort),
+                Some("haiku"),
+                Some("medium"),
+                None
+            )
+            .unwrap(),
+            None
+        );
+        // Exact match only: different case still asks.
+        assert!(
+            check_call_default("claude2", Some(&with_effort), Some("Haiku"), None, None).is_err()
+        );
+        // Unlisted model still asks.
+        assert!(
+            check_call_default("claude2", Some(&with_effort), Some("opus"), None, None).is_err()
+        );
+        assert!(
+            check_call_default(
+                "claude2",
+                Some(&with_effort),
+                Some("opus"),
+                None,
+                Some("needs deeper reasoning")
+            )
+            .unwrap()
+            .is_some()
+        );
+        // Listed model at a non-default effort still asks.
+        assert!(
+            check_call_default(
+                "claude2",
+                Some(&with_effort),
+                Some("haiku"),
+                Some("high"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            check_call_default(
+                "claude2",
+                Some(&with_effort),
+                Some("haiku"),
+                Some("high"),
+                Some("needs high effort")
+            )
+            .unwrap()
+            .is_some()
+        );
+        // No default effort: no effort skips, explicit effort still asks.
+        let mut no_effort = default_of(Some("sonnet"), None);
+        no_effort.approved_models = vec!["haiku".into()];
+        assert_eq!(
+            check_call_default("claude2", Some(&no_effort), Some("haiku"), None, None).unwrap(),
+            None
+        );
+        assert!(
+            check_call_default(
+                "claude2",
+                Some(&no_effort),
+                Some("haiku"),
+                Some("high"),
+                None
+            )
+            .is_err()
+        );
+        // Empty list changes nothing.
+        let empty = default_of(Some("sonnet"), Some("medium"));
+        assert!(check_call_default("claude2", Some(&empty), Some("haiku"), None, None).is_err());
     }
 
     #[test]
