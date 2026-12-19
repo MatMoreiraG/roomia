@@ -18,6 +18,8 @@ use roomia_core::{
     statusline::{Config, PromptHistory, overdue, visible_jobs},
 };
 
+use crate::mcp::server_log;
+
 pub fn standalone(room: &Path, no_color: bool) -> Result<()> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let settings = Settings::load(room)?;
@@ -128,7 +130,12 @@ pub(crate) fn print(
     } else {
         String::new()
     };
-    let line = [jobs, unread, quota]
+    let down = if server_log::killed(room) {
+        "roomia tools down, run /mcp".to_owned()
+    } else {
+        String::new()
+    };
+    let line = [jobs, unread, down, quota]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -785,10 +792,11 @@ mod tests {
     #[test]
     fn uses_agent_icons_and_the_configured_local_backend() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let nerd = Config::default();
-        let text = Config {
-            text_icons: true,
-            ..nerd.clone()
+        let text = Config::default();
+        assert!(text.text_icons);
+        let nerd = Config {
+            text_icons: false,
+            ..text.clone()
         };
         let settings = Settings::default();
         assert_eq!(agent_icon("local", &text, &settings), "ll");

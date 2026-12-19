@@ -2239,7 +2239,25 @@ mod tests {
         Ok(())
     }
 
+    /// These tests predate the `leader` review default; they land jobs without a review.
+    fn skip_review(room: &Room) -> Result<()> {
+        let path = room.path().join("room.toml");
+        let mut table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+        if let Some(merge) = table
+            .entry("merge")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+        {
+            merge
+                .entry("review")
+                .or_insert_with(|| toml::Value::String("none".into()));
+        }
+        fs::write(path, toml::to_string(&table)?)?;
+        Ok(())
+    }
+
     fn pending_merge(room: &Room, id: &str) -> Result<PendingMerge> {
+        skip_review(room)?;
         let worktree = Worktree::create(room, id)?;
         let file = format!("{id}.txt");
         fs::write(worktree.path.join(&file), format!("{id}\n"))?;

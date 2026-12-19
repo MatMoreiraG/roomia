@@ -24,6 +24,33 @@ const TIE: f64 = 0.02;
 /// Weight of a job one step older in the exponentially weighted median.
 const EW_DECAY: f64 = 0.8;
 
+/// A job with at most this many changed files can be a small fix. The record holds no line
+/// counts, so the file count stands in for "few lines".
+const SMALL_FIX_FILES: usize = 2;
+/// A small fix also has a task no longer than this many characters (the prompt size; the record
+/// keeps the task text, not the full prompt).
+const SMALL_FIX_TASK_CHARS: usize = 1500;
+/// At this many changed files or more, new code is long.
+const LONG_CODE_FILES: usize = 6;
+/// A task of this many characters or more also makes new code long.
+const LONG_CODE_TASK_CHARS: usize = 4000;
+/// Words in a task title that mark test and debug work.
+const TEST_DEBUG_WORDS: [&str; 7] = ["fix", "fixes", "test", "tests", "testing", "debug", "flaky"];
+/// Changed paths under one of these prefixes count as vault or docs content.
+const VAULT_PREFIXES: [&str; 4] = ["vault/", ".roomia/vault/", "docs/", ".roomia/docs/"];
+
+/// What kind of work a job was, by rule from the fields its record holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Category {
+    LongNewCode,
+    ShortNewCode,
+    SmallFix,
+    Review,
+    Report,
+    Vault,
+    TestDebug,
+}
+
 /// One finished job with a real duration.
 #[derive(Clone, Debug)]
 pub struct Sample {
@@ -33,6 +60,14 @@ pub struct Sample {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub task_chars: usize,
+    /// The first line of the task, the closest thing the record has to a title.
+    pub title: String,
+    /// The record's `kind` when it has one (job records usually do not).
+    pub kind: Option<String>,
+    pub read_only: bool,
+    /// Changed paths listed in the record's `changes` text, and how many it says there are.
+    pub files: Vec<String>,
+    pub files_total: usize,
     /// The leader's estimate, in seconds.
     pub estimate_s: Option<f64>,
     /// When the job was dispatched: what was known then is all a prediction may use.
@@ -105,6 +140,7 @@ pub fn classify(record: &Value) -> Result<Sample, &'static str> {
     let role = text("role")
         .filter(|role| crate::roles::valid_name(role))
         .map(|role| crate::roles::current_name(role).to_owned());
+    let (files, files_total) = parse_changes(text("changes").unwrap_or(""));
     Ok(Sample {
         id: text("id").unwrap_or("").to_owned(),
         agent: agent.to_owned(),
@@ -112,6 +148,14 @@ pub fn classify(record: &Value) -> Result<Sample, &'static str> {
         model: text("model").map(str::to_owned),
         effort: text("effort").map(str::to_owned),
         task_chars: text("task").map_or(0, |task| task.chars().count()),
+        title: text("task")
+            .and_then(|task| task.lines().next())
+            .unwrap_or("")
+            .to_owned(),
+        kind: text("kind").map(str::to_owned),
+        read_only: record.get("read_only").and_then(Value::as_bool) == Some(true),
+        files,
+        files_total,
         estimate_s: record
             .get("estimate")
             .and_then(Value::as_f64)
@@ -121,6 +165,72 @@ pub fn classify(record: &Value) -> Result<Sample, &'static str> {
         finished,
         duration_s,
     })
+}
+
+/// The paths in a record's `changes` text (`a, b` or `N paths: a, b and M more (see ...)`, as
+/// `workspace_diff::summary` writes it) and the total count. Only the first line is read.
+fn parse_changes(text: &str) -> (Vec<String>, usize) {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let (claimed, list) = match line.split_once(" paths: ") {
+        Some((count, rest)) if count.parse::<usize>().is_ok() => (count.parse().unwrap_or(0), rest),
+        _ => (0, line),
+    };
+    let list = match list.rfind(" and ") {
+        Some(at) if claimed > 0 && list[at..].contains(" more (see ") => &list[..at],
+        _ => list,
+    };
+    let files: Vec<String> = list
+        .split(", ")
+        .map(|path| path.trim().to_owned())
+        .collect();
+    let total = claimed.max(files.len());
+    (files, total)
+}
+
+/// The words of a title, lowercased.
+fn title_words(title: &str) -> impl Iterator<Item = String> + '_ {
+    title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+}
+
+/// Assigns a job its category by rule. The order matters: what the role, kind, files and reply
+/// already say wins over the title words, which only separate test and debug work from code.
+pub fn category(job: &Sample) -> Category {
+    let read_only_kind = job.kind.as_deref().is_some_and(|kind| {
+        matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "review" | "read_only" | "read-only" | "readonly"
+        )
+    });
+    if job.read_only || read_only_kind || job.role.as_deref() == Some("intern") {
+        return Category::Review;
+    }
+    if job.files_total == 0 {
+        return Category::Report;
+    }
+    if !job.files.is_empty()
+        && job
+            .files
+            .iter()
+            .all(|file| VAULT_PREFIXES.iter().any(|prefix| file.starts_with(prefix)))
+    {
+        return Category::Vault;
+    }
+    if title_words(&job.title).any(|word| TEST_DEBUG_WORDS.contains(&word.as_str())) {
+        return Category::TestDebug;
+    }
+    if job.files_total >= LONG_CODE_FILES || job.task_chars >= LONG_CODE_TASK_CHARS {
+        Category::LongNewCode
+    } else if job.files_total <= SMALL_FIX_FILES && job.task_chars <= SMALL_FIX_TASK_CHARS {
+        Category::SmallFix
+    } else {
+        Category::ShortNewCode
+    }
 }
 
 /// Kept samples, oldest dispatch first, and the number of jobs dropped per reason.
@@ -178,10 +288,13 @@ pub enum Algo {
     /// the agent factor (the bare estimate before there is one), else the blend k=3, else the
     /// agent's role median.
     Chosen,
+    /// Median of earlier jobs with the same [`category`] and agent, else the same category, else
+    /// all earlier jobs.
+    Category,
 }
 
 /// Every algorithm the report ranks, in the order they are first shown.
-pub const ALGOS: [Algo; 13] = [
+pub const ALGOS: [Algo; 14] = [
     Algo::Current,
     Algo::Global,
     Algo::Agent,
@@ -195,6 +308,7 @@ pub const ALGOS: [Algo; 13] = [
     Algo::RoomiaBase,
     Algo::LeaderAgentFactor,
     Algo::Chosen,
+    Algo::Category,
 ];
 
 /// The algorithms that use the leader's estimate, left out of the history-only table.
@@ -220,6 +334,7 @@ impl Algo {
             Self::RoomiaBase => "estimate else current (ref)".into(),
             Self::LeaderAgentFactor => "leader x agent factor".into(),
             Self::Chosen => "chosen: est x factor else hier k=3".into(),
+            Self::Category => "category".into(),
         }
     }
 
@@ -231,6 +346,7 @@ impl Algo {
             Self::Agent => 2,
             Self::Current => 3,
             Self::AgentModelEffort => 4,
+            Self::Category => 5,
             Self::RoomiaBase => 5,
             Self::LeaderAgentFactor => 5,
             Self::Chosen => 6,
@@ -317,6 +433,23 @@ impl Algo {
                     .map(|(age, s)| (s.duration_s, EW_DECAY.powi(age as i32)))
                     .collect();
                 Some(weighted_median(weighted))
+            }
+            Self::Category => {
+                let mine = category(job);
+                let same: Vec<&Sample> = prior
+                    .iter()
+                    .copied()
+                    .filter(|s| category(s) == mine)
+                    .collect();
+                let same_agent: Vec<&Sample> = same
+                    .iter()
+                    .copied()
+                    .filter(|s| s.agent == job.agent)
+                    .collect();
+                [same_agent.as_slice(), same.as_slice(), prior]
+                    .into_iter()
+                    .find(|group| enough(group))
+                    .map(|group| median(&durations(group)))
             }
             Self::LeaderEstimate => job.estimate_s,
             Self::RoomiaBase => job.estimate_s.or_else(|| Self::Current.predict(job, prior)),
@@ -868,6 +1001,171 @@ mod tests {
         assert_eq!(checked, 4);
         let b0 = more.iter().position(|s| s.id == "b0").unwrap();
         assert_eq!(after[b0][&Algo::Global], 300.0);
+    }
+
+    /// A sample with the fields the category rule reads.
+    fn sample(id: &str, agent: &str, title: &str, files: &[&str], task_chars: usize) -> Sample {
+        let mut s = classify(&record(id, agent, 0, 100, "done")).unwrap();
+        s.role = Some("junior".into());
+        s.title = title.into();
+        s.task_chars = task_chars;
+        s.files = files.iter().map(|f| (*f).to_owned()).collect();
+        s.files_total = s.files.len();
+        s
+    }
+
+    #[test]
+    fn category_rule_has_one_case_per_category() {
+        let code = ["crates/a/src/x.rs", "crates/a/src/y.rs"];
+        let many: Vec<String> = (0..LONG_CODE_FILES)
+            .map(|i| format!("src/f{i}.rs"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+
+        let mut review = sample("r", "a", "add x", &code, 500);
+        review.read_only = true;
+        assert_eq!(category(&review), Category::Review);
+        let mut intern = sample("r", "a", "add x", &code, 500);
+        intern.role = Some("intern".into());
+        assert_eq!(category(&intern), Category::Review);
+        let mut kind = sample("r", "a", "add x", &[], 500);
+        kind.kind = Some("review".into());
+        assert_eq!(category(&kind), Category::Review);
+
+        assert_eq!(
+            category(&sample("p", "a", "fix x", &[], 500)),
+            Category::Report
+        );
+        assert_eq!(
+            category(&sample(
+                "v",
+                "a",
+                "add note",
+                &["vault/n.md", "docs/a.md"],
+                500
+            )),
+            Category::Vault
+        );
+        // Mixed paths are not vault content.
+        assert_ne!(
+            category(&sample(
+                "v",
+                "a",
+                "add note",
+                &["vault/n.md", "src/a.rs"],
+                500
+            )),
+            Category::Vault
+        );
+        assert_eq!(
+            category(&sample("t", "a", "Debug the flaky gate", &code, 500)),
+            Category::TestDebug
+        );
+        assert_eq!(
+            category(&sample("s", "a", "rename x", &code[..1], 500)),
+            Category::SmallFix
+        );
+        assert_eq!(
+            category(&sample("n", "a", "add x", &code, SMALL_FIX_TASK_CHARS + 1)),
+            Category::ShortNewCode
+        );
+        assert_eq!(
+            category(&sample("l", "a", "add x", &many, 500)),
+            Category::LongNewCode
+        );
+        assert_eq!(
+            category(&sample("l", "a", "add x", &code, LONG_CODE_TASK_CHARS)),
+            Category::LongNewCode
+        );
+        // A read-only job whose title says fix stays a review.
+        let mut fixish = sample("f", "a", "fix x", &code, 500);
+        fixish.read_only = true;
+        assert_eq!(category(&fixish), Category::Review);
+    }
+
+    #[test]
+    fn changes_text_gives_paths_and_count() {
+        assert_eq!(parse_changes(""), (vec![], 0));
+        assert_eq!(
+            parse_changes("a.rs, b.rs"),
+            (vec!["a.rs".into(), "b.rs".into()], 2)
+        );
+        let (files, total) = parse_changes("9 paths: a, b and 7 more (see `git -C /w status`)");
+        assert_eq!((files, total), (vec!["a".into(), "b".into()], 9));
+    }
+
+    /// Prior jobs for the category method: `(id, agent, category-deciding files, seconds)`.
+    fn cat_job(id: &str, agent: &str, vault: bool, seconds: f64, at: i64) -> Sample {
+        let files: &[&str] = if vault {
+            &["vault/n.md"]
+        } else {
+            &["src/a.rs"]
+        };
+        let mut s = sample(id, agent, "add x", files, 500);
+        s.duration_s = seconds;
+        s.dispatched = DateTime::from_timestamp_secs(T0 + at).unwrap();
+        s.finished = s.dispatched + chrono::Duration::seconds(seconds as i64);
+        s
+    }
+
+    #[test]
+    fn category_median_falls_back_and_never_sees_later_jobs() {
+        let mut jobs = Vec::new();
+        // Vault jobs of agent a: 10, 20, 30; of agent b: 1000 (too few of its own).
+        for (i, s) in [10.0, 20.0, 30.0].into_iter().enumerate() {
+            jobs.push(cat_job(&format!("va{i}"), "a", true, s, i as i64 * 100));
+        }
+        jobs.push(cat_job("vb", "b", true, 1000.0, 310));
+        // Code jobs of agent a: 500, 600, 700.
+        for (i, s) in [500.0, 600.0, 700.0].into_iter().enumerate() {
+            jobs.push(cat_job(
+                &format!("ca{i}"),
+                "a",
+                false,
+                s,
+                1000 + i as i64 * 1000,
+            ));
+        }
+        sort(&mut jobs);
+        let at = |id: &str| jobs.iter().position(|s| s.id == id).unwrap();
+        let prior_of = |job: &Sample| -> Vec<&Sample> {
+            jobs.iter()
+                .filter(|s| s.finished <= job.dispatched)
+                .collect()
+        };
+
+        // Same category and agent: median of 10, 20, 30.
+        let mut next = cat_job("n1", "a", true, 1.0, 10_000);
+        assert_eq!(Algo::Category.predict(&next, &prior_of(&next)), Some(20.0));
+        // Agent c has no vault jobs: the category alone, 10, 20, 30, 1000 -> 25.
+        next.agent = "c".into();
+        assert_eq!(Algo::Category.predict(&next, &prior_of(&next)), Some(25.0));
+        // A category nobody has: the overall median of all seven priors, 500.
+        let mut review = cat_job("n2", "a", false, 1.0, 10_000);
+        review.read_only = true;
+        assert_eq!(
+            Algo::Category.predict(&review, &prior_of(&review)),
+            Some(500.0)
+        );
+
+        // No leakage: a job in the middle sees only what finished before it was dispatched,
+        // and a later job with a huge duration changes nothing.
+        let before = predictions(&jobs);
+        let mut more = jobs.clone();
+        let mut late = cat_job("late", "a", true, 9_000_000.0, 100_000);
+        late.finished = late.dispatched + chrono::Duration::seconds(9_000_000);
+        more.push(late);
+        sort(&mut more);
+        let after = predictions(&more);
+        for (j, job) in jobs.iter().enumerate() {
+            let i = more.iter().position(|s| s.id == job.id).unwrap();
+            assert_eq!(
+                after[i].get(&Algo::Category),
+                before[j].get(&Algo::Category)
+            );
+        }
+        // The third vault job sees only the first two: too few, so no prediction.
+        assert!(!before[at("va2")].contains_key(&Algo::Category));
     }
 
     #[test]

@@ -66,7 +66,7 @@ tiers = ["light"]
 [cursor]
 # Cursor CLI (`agent`). Routing uses it only while `agent status` says it is logged in.
 # Quota comes from `agent usage` (read by `roomia quota`); until it is read, it is unknown.
-# role = "senior"  # needs senior: the CLI cannot turn its shell off
+# role = "senior"  # needs senior: the CLI cannot turn its shell off; at the junior default every call asks for approval
 # args = []
 # workspace = "exclusive"
 tiers = ["light"]
@@ -77,7 +77,7 @@ tiers = ["light"]
 [devin]
 # Devin CLI (`devin`), headless calls only. Routing uses it only while `devin auth status` says it is logged in.
 # Quota comes from devin's `/usage` screen (read by `roomia quota`); until it is read, it is unknown.
-# role = "senior"  # needs senior: the CLI cannot turn its shell off
+# role = "senior"  # needs senior: the CLI cannot turn its shell off; at the junior default every call asks for approval
 # args = []
 # workspace = "exclusive"
 tiers = ["light"]
@@ -99,7 +99,7 @@ tiers = ["light"]
 
 [codex]
 # limits = { five_hour = 100, weekly = 100 }
-# role = "senior"  # highest role a call gets without asking
+# role = "junior"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -119,7 +119,7 @@ tiers = ["light", "medium", "heavy"]
 
 [claude]
 # limits = { five_hour = 100, weekly = 100 }
-# role = "senior"  # highest role a call gets without asking
+# role = "junior"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -241,6 +241,9 @@ struct Strength {
     workspace: Option<Access>,
     role: roles::Assignment,
     sandbox: Option<SandboxMode>,
+    // Assignment collapses legacy lists and auto settings to a single ceiling. Keep
+    // the fingerprint of the original choices for the user's sandbox confirmation.
+    sandbox_fingerprint: Option<String>,
 }
 
 #[derive(Clone)]
@@ -286,6 +289,7 @@ impl Default for Settings {
                         workspace: None,
                         role: roles::Assignment::default(),
                         sandbox: None,
+                        sandbox_fingerprint: None,
                     },
                 )
             })
@@ -484,6 +488,10 @@ impl Settings {
             .unwrap_or(default)
     }
 
+    pub(crate) fn sandbox_fingerprint(&self, agent: &str) -> Option<&str> {
+        self.0.get(agent)?.sandbox_fingerprint.as_deref()
+    }
+
     pub fn agent_roles(&self, agent: &str, policy: &roles::Policy) -> Result<AgentRoles> {
         let default = roles::Assignment::default();
         policy.agent(
@@ -532,14 +540,16 @@ impl Settings {
         approved: bool,
     ) -> Result<roles::Resolved> {
         let default = roles::Assignment::default();
-        policy.resolve(
+        let resolved = policy.resolve(
             room,
             agent,
             adapter,
             self.0.get(agent).map_or(&default, |entry| &entry.role),
             requested,
             approved,
-        )
+        )?;
+        crate::sandbox_ack::check_call(agent, room, self, policy, resolved.role)?;
+        Ok(resolved)
     }
 
     pub fn ignored_settings(&self, room: &RoomPolicy, roles: &roles::Policy) -> Vec<String> {
@@ -558,9 +568,7 @@ impl Settings {
             {
                 ignored.push(format!("{agent}.sandbox"));
             }
-            if roles::default_role(&entry.adapter) != roles::Role::Operator
-                && entry.workspace == Some(Access::Shared)
-            {
+            if !roles::senior_capable(&entry.adapter) && entry.workspace == Some(Access::Shared) {
                 ignored.push(format!("{agent}.workspace"));
             }
         }
@@ -629,6 +637,10 @@ impl Settings {
                     "built-in agent {name} must use its own adapter"
                 );
                 ensure!(valid_agent_name(&name), "invalid agent name {name:?}");
+                if table.contains_key("sandbox") {
+                    strength.sandbox_fingerprint =
+                        Some(crate::sandbox_ack::fingerprint(&name, &adapter, &table)?);
+                }
                 if let Some(dir) = field::<PathBuf>(&mut table, "config_dir")? {
                     ensure!(
                         name != adapter
@@ -1301,6 +1313,107 @@ mod tests {
     use crate::{quota::Window, room::Room};
 
     #[test]
+    fn sandbox_confirmation_follows_the_effective_senior_ceiling() -> Result<()> {
+        use crate::sandbox_ack::senior_without_sandbox;
+
+        let routing = Settings::parse(
+            r#"
+[codex]
+role = "senior"
+sandbox = "off"
+[claude]
+role = "auto"
+default_role = "operator"
+sandbox = "best-effort"
+[maximum]
+adapter = "codex"
+role = "auto"
+default_role = "junior"
+max_role = "senior"
+sandbox = "off"
+[legacy]
+adapter = "claude"
+role = "junior"
+roles = ["viewer", "senior"]
+sandbox = "off"
+[lower]
+adapter = "codex"
+role = "senior"
+roles = ["junior"]
+sandbox = "off"
+[default]
+adapter = "claude"
+sandbox = "off"
+[implicit]
+adapter = "claude"
+role = "senior"
+[required]
+adapter = "codex"
+role = "senior"
+sandbox = "required"
+"#,
+        )?;
+        let policy = |on| {
+            roles::Policy::from_table(toml::from_str(&format!("[roles]\nsenior = {on}"))?, true)
+        };
+        assert_eq!(
+            senior_without_sandbox(&routing, &policy(true)?, true),
+            ["claude", "codex", "legacy", "maximum"]
+        );
+        assert!(senior_without_sandbox(&routing, &policy(false)?, true).is_empty());
+        assert!(senior_without_sandbox(&routing, &policy(true)?, false).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_cannot_override_an_adapter_restriction() -> Result<()> {
+        let policy = roles::Policy::from_table(toml::from_str("[roles]\nsenior = true")?, true)?;
+        for adapter in ["agy", "cursor", "devin", "copilot", "local"] {
+            let routing = Settings::parse(&format!(
+                "[other]\nadapter = '{adapter}'\nrole = 'senior'\nsandbox = 'best-effort'"
+            ))?;
+            assert!(crate::sandbox_ack::senior_without_sandbox(&routing, &policy, true).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn required_and_untrusted_calls_do_not_need_sandbox_confirmation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let routing = Settings::parse(
+            "[codex]\nrole = 'senior'\nsandbox = 'off'\n[claude]\nrole = 'senior'",
+        )?;
+        let mut policy =
+            roles::Policy::from_table(toml::from_str("[roles]\nsenior = true")?, true)?;
+        let resolve = |policy: &roles::Policy, agent: &str, requested, approved| {
+            routing.resolve_adapter_role(&room, policy, agent, agent, requested, approved)
+        };
+        assert_eq!(
+            resolve(&policy, "claude", None, false)?.role,
+            roles::Role::Operator
+        );
+        assert_eq!(
+            resolve(&policy, "codex", Some("junior"), false)?.role,
+            roles::Role::Contributor
+        );
+        policy.trusted = false;
+        assert_eq!(
+            routing.sandbox_mode("codex", policy.trusted),
+            SandboxMode::Required
+        );
+        assert_eq!(
+            resolve(&policy, "codex", None, false)?.role,
+            roles::Role::Contributor
+        );
+        assert_eq!(
+            resolve(&policy, "codex", Some("senior"), true)?.role,
+            roles::Role::Operator
+        );
+        Ok(())
+    }
+
+    #[test]
     fn no_installed_agents_are_reported_with_installation_guidance() {
         let error = route(
             "task",
@@ -1318,7 +1431,11 @@ mod tests {
     #[test]
     fn legacy_role_names_in_settings_load_as_canonical_roles() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(state.path().to_path_buf());
         let room = Room::init(dir.path())?;
+        // A folder that is not trusted ignores a ceiling above the built-in one (junior).
+        crate::trust::set(&room.workspace(), true)?;
         fs::write(
             room.path().join("routing.toml"),
             "[intern-call]\nadapter = 'codex'\nrole = 'viewer'\n[junior-call]\nadapter = 'codex'\nrole = 'auto'\nmax_role = 'contributor'\n[senior-call]\nadapter = 'codex'\nroles = ['viewer', 'operator']\n",
@@ -1399,7 +1516,7 @@ mod tests {
         )?;
         let policy = RoomPolicy::load(dir.path())?;
         let settings = Settings::parse(
-            "[opencode]\nworkspace = 'exclusive'\n[codex]\ntiers = ['light']\n[cursor]",
+            "[opencode]\nworkspace = 'exclusive'\n[codex]\ntiers = ['light']\nrole = 'senior'\n[cursor]\nrole = 'senior'\n[claude]\nrole = 'senior'",
         )?;
         assert_eq!(
             settings.workspace_access("codex", &policy),
@@ -1585,6 +1702,7 @@ effort = "max"
                 model: Some("opencode/deepseek-v4.1-flash-free".into()),
                 effort: None,
                 models: Vec::new(),
+                approved_models: Vec::new(),
             },
         )]);
         let decision = route_with_defaults(
@@ -1943,7 +2061,10 @@ effort = "max"
         )?;
         assert_eq!(settings.routes("codex"), ["review"]);
         let dir = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(state.path().to_path_buf());
         let room = Room::init(dir.path())?;
+        crate::trust::set(&room.workspace(), true)?;
         let policy = roles::Policy::load(&room)?;
         // The old locked list still loads: its highest role is the ceiling.
         assert_eq!(settings.agent_roles("codex", &policy)?.max_role, "senior");
@@ -2078,6 +2199,7 @@ model = 'example/claude' # Legacy key, ignored
                 model: Some("gemini-4-carbon-high".into()),
                 effort: None,
                 models: Vec::new(),
+                approved_models: Vec::new(),
             },
         )]);
         let decision = route_with_defaults(
@@ -2104,6 +2226,7 @@ model = 'example/claude' # Legacy key, ignored
                 model: Some("claude-opus-5-5-high".into()),
                 effort: None,
                 models: Vec::new(),
+                approved_models: Vec::new(),
             },
         )]);
         let decision = route_with_defaults(

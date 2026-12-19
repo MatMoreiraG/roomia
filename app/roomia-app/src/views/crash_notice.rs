@@ -12,6 +12,25 @@ use super::{
 };
 use crate::crash;
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn open_report_folder() -> &'static str {
+        t("crash_notice.open_report_folder", "Open report folder")
+    }
+    pub fn dismiss() -> &'static str {
+        t("crash_notice.dismiss", "Dismiss")
+    }
+    pub fn title() -> &'static str {
+        t("crash_notice.title", "The app stopped last time")
+    }
+    pub fn kind_on_when(kind: &str, when: &str) -> String {
+        t("crash_notice.kind_on_when", "{kind} on {when}.")
+            .replace("{kind}", kind)
+            .replace("{when}", when)
+    }
+}
+
 impl RoomiaApp {
     /// Hides the notice for this session.
     pub(super) fn dismiss_crash_notice(&mut self, cx: &mut Context<Self>) {
@@ -34,16 +53,21 @@ impl RoomiaApp {
         let mut buttons: Vec<AnyElement> = Vec::new();
         if let Some(dir) = reports {
             buttons.push(
-                button(theme, "crash-report-folder", "Open report folder", true)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.open_with_system(&dir);
-                        this.dismiss_crash_notice(cx);
-                    }))
-                    .into_any_element(),
+                button(
+                    theme,
+                    "crash-report-folder",
+                    words::open_report_folder(),
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.open_with_system(&dir);
+                    this.dismiss_crash_notice(cx);
+                }))
+                .into_any_element(),
             );
         }
         buttons.push(
-            button(theme, "crash-dismiss", "Dismiss", false)
+            button(theme, "crash-dismiss", words::dismiss(), false)
                 .on_click(cx.listener(|this, _, _, cx| this.dismiss_crash_notice(cx)))
                 .into_any_element(),
         );
@@ -71,9 +95,9 @@ impl RoomiaApp {
                     .text_size(px(sizes.text_title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(colors.crash))
-                    .child("The app stopped last time"),
+                    .child(words::title()),
             )
-            .child(format!("{label} on {when}."))
+            .child(words::kind_on_when(label, &when))
             .child(div().text_color(hsla(colors.text)).child(cause))
             .children(events.into_iter().map(|event| {
                 div()

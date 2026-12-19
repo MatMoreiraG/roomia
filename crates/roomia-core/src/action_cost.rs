@@ -523,6 +523,56 @@ fn leader_line(
     (text, rates)
 }
 
+fn delegate_summary(
+    setup: &Setup,
+    costs: &[CostEntry],
+    room: Option<u64>,
+    week_ratio: Option<f64>,
+    Delegate {
+        agent,
+        name,
+        free,
+        model,
+        effort,
+    }: Delegate<'_>,
+    now: DateTime<Utc>,
+) -> String {
+    let paying = account(setup, agent);
+    let same = paying.is_some_and(|paying| paying.leader);
+    let override_account = paying.zip(free).map(|(account, free)| Account {
+        free,
+        ..account.clone()
+    });
+    let paying = override_account.as_ref().or(paying);
+    let impact = share(
+        setup,
+        paying,
+        Some(agent),
+        model,
+        effort,
+        week_ratio.filter(|_| same),
+        now,
+    );
+    let work = match (median_tokens(&jobs(costs, Some(agent))), room) {
+        (Some(count), _) => format!("~{} tok, ", tokens(count)),
+        (None, Some(count)) => format!("~{} tok (room median), ", tokens(count)),
+        (None, None) => String::new(),
+    };
+    let account = if same { "your account, " } else { "" };
+    format!("{name}: {work}{account}{impact}")
+}
+
+/// One-line cost summary for a single delegate, used in the default `call_agent` receipt.
+pub fn summary(
+    setup: &Setup,
+    costs: &[CostEntry],
+    delegate: Delegate<'_>,
+    now: DateTime<Utc>,
+) -> String {
+    let room = median_tokens(&jobs(costs, None));
+    delegate_summary(setup, costs, room, None, delegate, now)
+}
+
 /// At most three short lines for a delegate-or-do choice, computed without any model call: the
 /// leader's windows and burn rate, what doing the work itself would take from its 5 h and weekly
 /// windows, and what delegation costs the leader in briefing tokens and the agent in quota.
@@ -563,39 +613,10 @@ pub fn estimate<'a>(
         text.push_str(&format!("\nDo it: {own}."));
     }
     let brief = task.chars().count().div_ceil(4) as u64 + REPLY_TOKENS;
-    let mut others = Vec::new();
-    for Delegate {
-        agent,
-        name,
-        free,
-        model,
-        effort,
-    } in delegates
-    {
-        let paying = account(setup, agent);
-        let same = paying.is_some_and(|paying| paying.leader);
-        let override_account = paying.zip(free).map(|(account, free)| Account {
-            free,
-            ..account.clone()
-        });
-        let paying = override_account.as_ref().or(paying);
-        let impact = share(
-            setup,
-            paying,
-            Some(agent),
-            model,
-            effort,
-            week_ratio.filter(|_| same),
-            now,
-        );
-        let work = match (median_tokens(&jobs(costs, Some(agent))), room) {
-            (Some(count), _) => format!("~{} tok, ", tokens(count)),
-            (None, Some(count)) => format!("~{} tok (room median), ", tokens(count)),
-            (None, None) => String::new(),
-        };
-        let account = if same { "your account, " } else { "" };
-        others.push(format!("{name}: {work}{account}{impact}"));
-    }
+    let others: Vec<_> = delegates
+        .into_iter()
+        .map(|delegate| delegate_summary(setup, costs, room, week_ratio, delegate, now))
+        .collect();
     if !others.is_empty() {
         text.push_str(&format!(
             "\nDelegate: ~{} tok of yours to brief/read. {}.",
@@ -1094,5 +1115,23 @@ mod tests {
             text.contains("work: ~100k tok, your account, 5h cost unmeasured."),
             "{text}"
         );
+    }
+
+    #[test]
+    fn summary_returns_one_line_for_a_delegate() {
+        let costs = vec![entry("claude2", "a", 100_000, 60.0, 10)];
+        let setup = leader_setup(vec![]);
+        let line = summary(
+            &setup,
+            &costs,
+            Delegate {
+                agent: "claude2",
+                name: "work",
+                ..delegate("claude2")
+            },
+            now(),
+        );
+        assert!(!line.contains('\n'), "{line}");
+        assert_eq!(line, "work: ~100k tok, your account, 5h cost unmeasured");
     }
 }

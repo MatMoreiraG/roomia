@@ -2,6 +2,7 @@
 
 mod approvals;
 mod center;
+mod chat;
 mod close_jobs;
 mod crash_notice;
 mod existing;
@@ -25,6 +26,8 @@ mod project_preview;
 mod quota;
 mod room_menu;
 mod settings;
+pub mod settings_controls;
+mod settings_models;
 mod sidebar;
 mod terminal;
 mod widgets;
@@ -230,7 +233,7 @@ impl FilePollWake {
 }
 
 const MOTION_FRAME: Duration = Duration::from_millis(50);
-const GLOBE_FRAME: Duration = Duration::from_millis(125);
+const GLOBE_FRAME: Duration = Duration::from_millis(33);
 
 /// The earliest repaint needed by any marquee or merge pulse painted in the current frame.
 #[derive(Default)]
@@ -323,6 +326,13 @@ pub struct RoomiaApp {
     jobs: JobsTab,
     /// The chair tile asking "Cancel this job?" after its X was pressed.
     chair_prompt: ChairPrompt,
+    /// The chair chat while it is open. It replaces the tab content; the leader terminals and
+    /// `center.layout` stay as they are (`views::chat`).
+    chat: Option<chat::ChatController>,
+    /// Counts chat opens; a read result is only used for the open it started with.
+    chat_generation: u64,
+    /// The small readers of the busy chairs on screen (`views::chat`).
+    previews: chat::PreviewStore,
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
@@ -449,6 +459,7 @@ impl RoomiaApp {
             ),
             Self::watch_approvals(cx),
             Self::watch_login_start(window, cx),
+            Self::watch_model_catalogs(cx),
         ];
         if let Some(delay) = options.exit_after {
             let start = Instant::now();
@@ -546,6 +557,9 @@ impl RoomiaApp {
             reloads: HashMap::new(),
             jobs: JobsTab::default(),
             chair_prompt: ChairPrompt::default(),
+            chat: None,
+            chat_generation: 0,
+            previews: chat::PreviewStore::default(),
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
@@ -683,6 +697,47 @@ impl RoomiaApp {
                     break;
                 };
                 cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
+    /// Refreshes CLI model catalogs at app start and at most once an hour while the app runs.
+    fn watch_model_catalogs(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((room, settings)) = this.read_with(cx, |app, _| {
+                    (
+                        app.shell
+                            .selected()
+                            .map(crate::state::settings_view::room_folder),
+                        (*app.settings).clone(),
+                    )
+                }) else {
+                    break;
+                };
+                let refreshed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::state::settings_models::refresh_catalogs_if_due(
+                            room.as_deref(),
+                            &settings,
+                        )
+                    })
+                    .await;
+                if let Some(catalogs) = refreshed {
+                    let alive = this.update(cx, |app, cx| {
+                        if let Some(window) = app.settings_window {
+                            let _ = window.update(cx, |settings, _, cx| {
+                                settings.sync_model_catalogs(catalogs, cx);
+                            });
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+                let wait = crate::state::settings_models::next_refresh_delay();
+                cx.background_executor().timer(wait).await;
             }
         })
     }
@@ -1229,6 +1284,10 @@ impl RoomiaApp {
         }
         let old = std::mem::replace(&mut self.settings, Arc::new(new));
         let new = self.settings.clone();
+        if old.language != new.language {
+            roomia_i18n::select(&new.language);
+            cx.refresh_windows();
+        }
         if old.sidebar.show_missing != new.sidebar.show_missing {
             self.shell.set_show_missing(new.sidebar.show_missing);
         }
@@ -1302,7 +1361,7 @@ impl RoomiaApp {
         self.window_active && self.globe_power_allows_spin && motion::moving()
     }
 
-    /// Starts the 8 fps ticker when a globe may be shown. A tick only repaints after a globe
+    /// Starts the 30 fps ticker when a globe may be shown. A tick only repaints after a globe
     /// was painted, and the next render can restart the ticker after it stops.
     fn ensure_globe_ticker(&mut self, cx: &mut Context<Self>) {
         let may_show = self.sidebar_open
@@ -1481,6 +1540,8 @@ impl RoomiaApp {
     fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         let before = self.shown_tab();
         self.tab = tab;
+        // Choosing a tab or a room ends an open chat (Back does it through `close_chat`).
+        self.chat = None;
         self.dropdown.close();
         let shown = self.shown_tab();
         let work = shown.on_show();
@@ -1779,6 +1840,7 @@ impl Render for RoomiaApp {
             self.window_active = window_active;
             self.sync_project(cx);
         }
+        self.drive_previews(cx);
         let frame_started = self.fps.is_some().then_some(render_started);
         let level = self.hardware.effective_level();
         motion::apply(
@@ -1804,11 +1866,14 @@ impl Render for RoomiaApp {
             self.sidebar_state.room_menu.is_some() || self.sidebar_state.rename_dialog.is_some();
         if self.focus_pending && !room_menu_focused {
             self.focus_pending = false;
-            if shown.on_show().focus_project {
-                self.project
-                    .update(cx, |project, cx| project.focus(window, cx));
-            } else {
-                self.focus_leader_pane(window, cx);
+            // An open chat keeps the keyboard, so keys never go to a terminal under it.
+            if !self.focus_chat(window, cx) {
+                if shown.on_show().focus_project {
+                    self.project
+                        .update(cx, |project, cx| project.focus(window, cx));
+                } else {
+                    self.focus_leader_pane(window, cx);
+                }
             }
         }
         self.sync_login_focus(window, cx);
@@ -1830,11 +1895,14 @@ impl Render for RoomiaApp {
             .flex()
             .flex_col()
             .child(self.tab_bar(cx))
-            .child(match shown {
-                Tab::Leader => self.leader_view(cx).into_any_element(),
-                Tab::Jobs => self.jobs_view(cx).into_any_element(),
-                Tab::Memory => self.memory_view(cx).into_any_element(),
-                Tab::Project => self.project.clone().into_any_element(),
+            .child(match self.chat_view(window, cx) {
+                Some(chat) => chat,
+                None => match shown {
+                    Tab::Leader => self.leader_view(cx).into_any_element(),
+                    Tab::Jobs => self.jobs_view(cx).into_any_element(),
+                    Tab::Memory => self.memory_view(cx).into_any_element(),
+                    Tab::Project => self.project.clone().into_any_element(),
+                },
             });
         if let Some(job) = self.memory.sync_preview(self.sidebar_open) {
             self.spawn_card_layout(job, cx);

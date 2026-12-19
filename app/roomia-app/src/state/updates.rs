@@ -10,6 +10,60 @@ use std::process::Command;
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn handled_by(name: &str) -> String {
+        t("updates.handled_by", "Updates are handled by {name}").replace("{name}", name)
+    }
+    pub fn coming_later() -> &'static str {
+        t("updates.coming_later", "Coming later")
+    }
+    pub fn build_line(version: &str, tag: &str, commit: &str, date: &str) -> String {
+        t(
+            "updates.build_line",
+            "Version {version}, tag {tag}, commit {commit}, {date}",
+        )
+        .replace("{version}", version)
+        .replace("{tag}", tag)
+        .replace("{commit}", commit)
+        .replace("{date}", date)
+    }
+    pub fn up_to_date() -> &'static str {
+        t("updates.up_to_date", "Already up to date")
+    }
+    pub fn newer_available(tag: &str) -> String {
+        t("updates.newer_available", "New build available: {tag}").replace("{tag}", tag)
+    }
+    pub fn no_releases() -> &'static str {
+        t("updates.no_releases", "No releases published yet")
+    }
+    pub fn check_failed(reason: &str) -> String {
+        t("updates.check_failed", "Could not check: {reason}").replace("{reason}", reason)
+    }
+    pub fn cannot_run_curl(error: &str) -> String {
+        t("updates.cannot_run_curl", "cannot run curl: {error}").replace("{error}", error)
+    }
+    pub fn curl_exited(status: &str) -> String {
+        t("updates.curl_exited", "curl exited with {status}").replace("{status}", status)
+    }
+    pub fn reply_not_utf8() -> &'static str {
+        t("updates.reply_not_utf8", "the reply is not UTF-8")
+    }
+    pub fn unexpected_reply(error: &str) -> String {
+        t("updates.unexpected_reply", "unexpected reply ({error})").replace("{error}", error)
+    }
+    pub fn no_tag_name() -> &'static str {
+        t("updates.no_tag_name", "the release has no tag_name")
+    }
+    pub fn no_published_at() -> &'static str {
+        t("updates.no_published_at", "the release has no published_at")
+    }
+    pub fn bad_published_at(error: &str) -> String {
+        t("updates.bad_published_at", "bad published_at ({error})").replace("{error}", error)
+    }
+}
+
 /// Newest release first; pre-releases are included.
 pub const RELEASES_URL: &str =
     "https://api.github.com/repos/MatMoreiraG/roomia/releases?per_page=1";
@@ -44,18 +98,15 @@ pub const PACKAGE_MANAGER: Option<&'static str> = option_env!("ROOMIA_PACKAGE_MA
 /// else "Coming later". A blank name counts as not set.
 pub fn update_button_tooltip(package_manager: Option<&str>) -> String {
     match package_manager.map(str::trim) {
-        Some(name) if !name.is_empty() => format!("Updates are handled by {name}"),
-        _ => "Coming later".into(),
+        Some(name) if !name.is_empty() => words::handled_by(name),
+        _ => words::coming_later().into(),
     }
 }
 
 impl Build {
     /// The About page's build line.
     pub fn line(&self) -> String {
-        format!(
-            "Version {}, tag {}, commit {}, {}",
-            self.version, self.tag, self.commit, self.date
-        )
+        words::build_line(self.version, self.tag, self.commit, self.date)
     }
 }
 
@@ -79,10 +130,10 @@ impl Outcome {
     /// The About page's result line.
     pub fn text(&self) -> String {
         match self {
-            Outcome::UpToDate => "Already up to date".into(),
-            Outcome::Newer(tag) => format!("New build available: {tag}"),
-            Outcome::NoReleases => "No releases published yet".into(),
-            Outcome::Failed(reason) => format!("Could not check: {reason}"),
+            Outcome::UpToDate => words::up_to_date().into(),
+            Outcome::Newer(tag) => words::newer_available(tag),
+            Outcome::NoReleases => words::no_releases().into(),
+            Outcome::Failed(reason) => words::check_failed(reason),
         }
     }
 }
@@ -116,17 +167,17 @@ impl Fetch for Curl {
             ])
             .stdin(std::process::Stdio::null())
             .output()
-            .map_err(|error| format!("cannot run curl: {error}"))?;
+            .map_err(|error| words::cannot_run_curl(&error.to_string()))?;
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr);
             let message = message.trim().trim_start_matches("curl: ");
             return Err(if message.is_empty() {
-                format!("curl exited with {}", output.status)
+                words::curl_exited(&output.status.to_string())
             } else {
                 message.to_owned()
             });
         }
-        String::from_utf8(output.stdout).map_err(|_| "the reply is not UTF-8".into())
+        String::from_utf8(output.stdout).map_err(|_| words::reply_not_utf8().into())
     }
 }
 
@@ -148,17 +199,17 @@ struct RawRelease {
 /// The newest release in the releases list, or `None` when the list is empty.
 pub fn parse(text: &str) -> Result<Option<Release>, String> {
     let list: Vec<RawRelease> =
-        serde_json::from_str(text).map_err(|error| format!("unexpected reply ({error})"))?;
+        serde_json::from_str(text).map_err(|error| words::unexpected_reply(&error.to_string()))?;
     let Some(raw) = list.into_iter().next() else {
         return Ok(None);
     };
     let tag = raw
         .tag_name
         .filter(|tag| !tag.is_empty())
-        .ok_or("the release has no tag_name")?;
-    let published = raw.published_at.ok_or("the release has no published_at")?;
+        .ok_or_else(words::no_tag_name)?;
+    let published = raw.published_at.ok_or_else(words::no_published_at)?;
     let published = DateTime::parse_from_rfc3339(&published)
-        .map_err(|error| format!("bad published_at ({error})"))?;
+        .map_err(|error| words::bad_published_at(&error.to_string()))?;
     Ok(Some(Release { tag, published }))
 }
 
@@ -178,8 +229,8 @@ mod tests {
     use super::*;
 
     const BUILT: Build = Build {
-        version: "3.10.0",
-        tag: "v3.10.0",
+        version: "0.13.0",
+        tag: "v0.13.0",
         commit: "abc1234",
         date: "2026-12-10T12:00:00+01:00",
     };
@@ -203,23 +254,23 @@ mod tests {
 
     #[test]
     fn the_build_tag_is_up_to_date() {
-        let text = reply("v3.10.0", "2026-12-11T00:00:00Z");
+        let text = reply("v0.13.0", "2026-12-11T00:00:00Z");
         assert_eq!(run(&text, &BUILT), Outcome::UpToDate);
     }
 
     #[test]
     fn a_release_older_than_the_commit_is_up_to_date() {
-        let text = reply("v3.9.0", "2026-12-10T10:59:59Z");
+        let text = reply("v0.12.0", "2026-12-10T10:59:59Z");
         assert_eq!(run(&text, &BUILT), Outcome::UpToDate);
     }
 
     #[test]
     fn a_later_release_is_newer() {
-        let text = reply("v3.11.0", "2026-12-10T11:00:01Z");
-        assert_eq!(run(&text, &BUILT), Outcome::Newer("v3.11.0".into()));
+        let text = reply("v0.14.0", "2026-12-10T11:00:01Z");
+        assert_eq!(run(&text, &BUILT), Outcome::Newer("v0.14.0".into()));
         assert_eq!(
-            Outcome::Newer("v3.11.0".into()).text(),
-            "New build available: v3.11.0"
+            Outcome::Newer("v0.14.0".into()).text(),
+            "New build available: v0.14.0"
         );
     }
 
@@ -249,12 +300,12 @@ mod tests {
             run(no_tag, &BUILT),
             Outcome::Failed("the release has no tag_name".into())
         );
-        let no_date = r#"[{"tag_name":"v3.11.0"}]"#;
+        let no_date = r#"[{"tag_name":"v0.14.0"}]"#;
         assert_eq!(
             run(no_date, &BUILT),
             Outcome::Failed("the release has no published_at".into())
         );
-        let bad_date = reply("v3.11.0", "yesterday");
+        let bad_date = reply("v0.14.0", "yesterday");
         assert!(matches!(run(&bad_date, &BUILT), Outcome::Failed(_)));
     }
 
@@ -269,7 +320,7 @@ mod tests {
             run(&unknown_release, &untagged),
             Outcome::Newer(UNKNOWN.into())
         );
-        let older = reply("v3.9.0", "2026-12-01T00:00:00Z");
+        let older = reply("v0.12.0", "2026-12-01T00:00:00Z");
         assert_eq!(run(&older, &untagged), Outcome::UpToDate);
         // Neither tag nor date known: a release is reported, never hidden.
         let blind = Build {
@@ -277,14 +328,14 @@ mod tests {
             date: UNKNOWN,
             ..BUILT
         };
-        assert_eq!(run(&older, &blind), Outcome::Newer("v3.9.0".into()));
+        assert_eq!(run(&older, &blind), Outcome::Newer("v0.12.0".into()));
     }
 
     #[test]
     fn the_build_line_names_every_fact() {
         assert_eq!(
             BUILT.line(),
-            "Version 3.10.0, tag v3.10.0, commit abc1234, 2026-12-10T12:00:00+01:00"
+            "Version 0.13.0, tag v0.13.0, commit abc1234, 2026-12-10T12:00:00+01:00"
         );
     }
 

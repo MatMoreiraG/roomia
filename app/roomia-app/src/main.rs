@@ -56,6 +56,8 @@ struct Args {
     print_theme: bool,
     list_rooms: bool,
     all: bool,
+    /// Hidden: open one invisible window, print the card and quit (see `gpu::probe`).
+    gpu_probe: bool,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -69,6 +71,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         print_theme: false,
         list_rooms: false,
         all: false,
+        gpu_probe: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -87,6 +90,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--print-theme" => parsed.print_theme = true,
             "--list-rooms" => parsed.list_rooms = true,
             "--all" => parsed.all = true,
+            "--gpu-probe" => parsed.gpu_probe = true,
             "-h" | "--help" => return Err(String::new()),
             _ => return Err(format!("unknown argument {flag}")),
         }
@@ -141,6 +145,55 @@ fn check_theme(path: &Path) -> u8 {
     }
 }
 
+/// The empty content of the probe window.
+struct ProbeView;
+
+impl gpui::Render for ProbeView {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::div()
+    }
+}
+
+/// `--gpu-probe`: the child of the start-up probe. Prepares the card as usual (without probing
+/// again), opens one hidden window, prints `GPU_PROBE=<device name>` (or `none`) and quits. It
+/// never writes settings and never touches the room.
+fn gpu_probe() -> ExitCode {
+    let preference = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().render.gpu.clone())
+        .unwrap_or_else(|_| roomia_core::settings::Render::default().gpu);
+    gpu::prepare(&preference, None);
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = opened.clone();
+    gpui_platform::application().run(move |cx| {
+        let window = cx.open_window(
+            WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            |window, _cx| -> gpui::Entity<ProbeView> {
+                let name = window.gpu_specs().map(|specs| specs.device_name);
+                println!("GPU_PROBE={}", name.as_deref().unwrap_or("none"));
+                // `cx.quit()` does not end the process on every platform, so the child ends
+                // itself here once the line is out.
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                std::process::exit(0)
+            },
+        );
+        flag.set(window.is_ok());
+        cx.quit();
+    });
+    if opened.get() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
@@ -153,6 +206,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.gpu_probe {
+        return gpu_probe();
+    }
     if let Some(path) = &args.check {
         return ExitCode::from(check_theme(path));
     }
@@ -180,6 +236,10 @@ fn main() -> ExitCode {
     if let Err(problem) = &settings {
         eprintln!("settings: {problem}; using the default settings");
     }
+    let language = settings
+        .as_ref()
+        .map_or("", |file| file.settings().language.as_str());
+    roomia_i18n::select(language);
     // Read the theme before opening a window. Later changes come from the file watcher.
     let choice = settings
         .as_ref()
@@ -197,7 +257,7 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|file| file.settings().render.gpu.clone())
         .unwrap_or_else(|_| roomia_core::settings::Render::default().gpu);
-    let gpu_choice = gpu::prepare(&preference);
+    let gpu_choice = gpu::prepare(&preference, Some(&gpu::run_probe));
     // After `gpu::prepare`: it needs a single-threaded process, and this starts threads.
     crash::init();
     let options = views::Options {
@@ -239,6 +299,10 @@ fn main() -> ExitCode {
                 eprintln!("GPU={}", gpu_choice.report(adapter.as_deref()));
                 let app = cx.new(|cx| {
                     crash::watch_window(window, cx);
+                    // Gaining or losing focus repaints at once, so the globe ticker (which stops while
+                    // the window is unfocused or on battery) starts again when the window comes back.
+                    cx.observe_window_activation(window, |_, _, cx| cx.notify())
+                        .detach();
                     views::RoomiaApp::new(
                         theme,
                         source,
@@ -287,18 +351,27 @@ fn main() -> ExitCode {
 /// - `__EGL_VENDOR_LIBRARY_FILENAMES`, the EGL vendor manifests without NVIDIA's, for the GL
 ///   fallback.
 ///
-/// `discrete` sets only `ZED_DEVICE_ID`. At startup, `auto` uses `integrated` on battery
+/// `discrete` sets only `ZED_DEVICE_ID`, then probes the card: a child process runs
+/// `roomia-app --gpu-probe` (one hidden window, three second limit). If the child fails, times
+/// out or reports no GPU, the app prints one line, undoes the variables it set and goes on with
+/// `integrated`; the `GPU=` line then says `probe failed`. At startup, `auto` uses `integrated` on battery
 /// and selects a discrete card on mains when one is available. In other cases the renderer
-/// chooses the card.
+/// chooses the card. The variables the app sets are recorded in `ROOMIA_GPU_SET` so a child
+/// instance started from an integrated terminal clears inherited app choices while keeping any
+/// the user set or changed.
 mod gpu {
     use std::{
         env, fs,
+        io::Read,
         path::{Path, PathBuf},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
     };
 
     const INTEL: u32 = 0x8086;
     const NVIDIA: u32 = 0x10de;
     const AMD: u32 = 0x1002;
+    const MARKER: &str = "ROOMIA_GPU_SET";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Preference {
@@ -337,6 +410,16 @@ mod gpu {
         Unknown,
     }
 
+    /// What `/sys/class/power_supply` says about the machine's power and form factor.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PowerInfo {
+        pub power: Power,
+        /// `Some(true)` when a `Battery` supply is present, `Some(false)` when
+        /// `/sys/class/power_supply` was read and had no `Battery`, `None` when it could not be
+        /// read.
+        pub is_laptop: Option<bool>,
+    }
+
     /// A display controller on the PCI bus.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Card {
@@ -367,6 +450,8 @@ mod gpu {
         /// Variables set for the renderer, and ones the user had already set.
         set: Vec<&'static str>,
         kept: Vec<&'static str>,
+        /// The discrete probe failed and the integrated card was chosen instead.
+        probe_failed: bool,
     }
 
     impl Choice {
@@ -386,54 +471,285 @@ mod gpu {
             if !self.kept.is_empty() {
                 line.push_str(&format!(", kept the user's {}", self.kept.join(" ")));
             }
+            if self.probe_failed {
+                line.push_str(", probe failed");
+            }
             line.push(')');
             line
         }
     }
 
+    /// The process environment as `prepare` uses it; tests pass a fake.
+    pub trait Vars {
+        fn get(&self, name: &str) -> Option<String>;
+        fn is_set(&self, name: &str) -> bool;
+        fn set(&mut self, name: &'static str, value: &str);
+        fn remove(&mut self, name: &str);
+    }
+
+    struct ProcessVars;
+
+    impl Vars for ProcessVars {
+        fn get(&self, name: &str) -> Option<String> {
+            env::var(name).ok()
+        }
+
+        fn is_set(&self, name: &str) -> bool {
+            env::var_os(name).is_some()
+        }
+
+        fn set(&mut self, name: &'static str, value: &str) {
+            // SAFETY: called from `main` before GPUI or anything else has started a thread,
+            // so nothing can read the environment concurrently. The probe child is spawned
+            // from this same single-threaded process.
+            unsafe { env::set_var(name, value) };
+        }
+
+        fn remove(&mut self, name: &str) {
+            // SAFETY: as in `set`, still single-threaded.
+            unsafe { env::remove_var(name) };
+        }
+    }
+
+    /// Longest the probe child may take.
+    const PROBE_LIMIT: Duration = Duration::from_secs(8);
+
+    /// Runs `roomia-app --gpu-probe` with this process's environment and returns the device name
+    /// it printed. Kills the child after three seconds.
+    pub fn run_probe() -> Result<String, String> {
+        let exe = env::current_exe().map_err(|error| format!("no executable path: {error}"))?;
+        let mut child = Command::new(exe)
+            .arg("--gpu-probe")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("could not start: {error}"))?;
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if start.elapsed() >= PROBE_LIMIT => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timed out after 8 seconds".into());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("could not wait: {error}"));
+                }
+            }
+        };
+        let mut output = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut output);
+        }
+        if !status.success() {
+            return Err(format!("probe {status}"));
+        }
+        parse_probe(&output)
+    }
+
+    /// The device name from the probe's `GPU_PROBE=` line; `none` is a failure.
+    pub fn parse_probe(output: &str) -> Result<String, String> {
+        match output
+            .lines()
+            .find_map(|line| line.strip_prefix("GPU_PROBE="))
+        {
+            Some("none") => Err("no GPU specs".into()),
+            Some(name) => Ok(name.trim().to_owned()),
+            None => Err("no GPU_PROBE line".into()),
+        }
+    }
+
+    pub type Probe<'a> = Option<&'a dyn Fn() -> Result<String, String>>;
+
+    #[cfg(target_os = "linux")]
+    fn system_power() -> PowerInfo {
+        power_info(Path::new("/sys/class/power_supply"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn system_power() -> PowerInfo {
+        PowerInfo {
+            power: Power::Unknown,
+            is_laptop: None,
+        }
+    }
+
     /// Lists the cards, decides, and sets the renderer's variables. Call before any thread
-    /// starts.
-    pub fn prepare(preference: &str) -> Choice {
-        let requested = Preference::parse(preference);
+    /// starts. `probe` tests the discrete card in a child process before the app commits to it;
+    /// the child itself passes `None`.
+    pub fn prepare(preference: &str, probe: Probe) -> Choice {
         let cards = cards(Path::new("/sys/bus/pci/devices"));
-        let preference = effective(
-            requested,
+        let power = system_power();
+        let wanted = |card: &Card, preference: Preference| {
+            environment(
+                card,
+                preference,
+                &manifests(&vulkan_dirs()),
+                &manifests(&egl_dirs()),
+            )
+        };
+        decide(
+            Preference::parse(preference),
             &cards,
-            power_source(Path::new("/sys/class/power_supply")),
-        );
+            power,
+            &wanted,
+            &mut ProcessVars,
+            probe,
+        )
+    }
+
+    /// The vendor's short name, for messages.
+    fn vendor_name(vendor: u32) -> String {
+        match vendor {
+            INTEL => "Intel".into(),
+            NVIDIA => "NVIDIA".into(),
+            AMD => "AMD".into(),
+            other => format!("{other:04x}"),
+        }
+    }
+
+    /// Whether the adapter that answered belongs to the vendor of the card that was asked for.
+    /// Matches the name case-insensitively; an unknown vendor accepts any name.
+    pub fn adapter_matches(vendor: u32, adapter: &str) -> bool {
+        let name = adapter.to_lowercase();
+        match vendor {
+            NVIDIA => name.contains("nvidia"),
+            INTEL => name.contains("intel"),
+            AMD => name.contains("amd") || name.contains("radeon"),
+            _ => true,
+        }
+    }
+
+    type Wanted<'a> = &'a dyn Fn(&Card, Preference) -> Vec<(&'static str, String)>;
+
+    /// Removes GPU variables that an earlier roomia-app set and the user did not change.
+    fn clear_inherited(vars: &mut dyn Vars) {
+        let Some(raw) = vars.get(MARKER) else {
+            return;
+        };
+        if let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(&raw) {
+            for (name, recorded) in pairs {
+                if vars.get(&name).as_deref() == Some(recorded.as_str()) {
+                    vars.remove(&name);
+                }
+            }
+        }
+        vars.remove(MARKER);
+    }
+
+    /// Records the variables `choice` set so a child process can distinguish them from user edits.
+    fn write_marker(vars: &mut dyn Vars, choice: &Choice) {
+        if choice.set.is_empty() {
+            return;
+        }
+        let pairs: Vec<(&'static str, String)> = choice
+            .set
+            .iter()
+            .filter_map(|&name| vars.get(name).map(|value| (name, value)))
+            .collect();
+        if !pairs.is_empty()
+            && let Ok(encoded) = serde_json::to_string(&pairs)
+        {
+            vars.set(MARKER, &encoded);
+        }
+    }
+
+    fn decide(
+        requested: Preference,
+        cards: &[Card],
+        power: PowerInfo,
+        wanted: Wanted,
+        vars: &mut dyn Vars,
+        probe: Probe,
+    ) -> Choice {
+        if probe.is_some() {
+            clear_inherited(vars);
+        }
+        let choice = decide_choice(requested, cards, power, wanted, vars, probe);
+        if probe.is_some() {
+            write_marker(vars, &choice);
+        }
+        choice
+    }
+
+    fn decide_choice(
+        requested: Preference,
+        cards: &[Card],
+        power: PowerInfo,
+        wanted: Wanted,
+        vars: &mut dyn Vars,
+        probe: Probe,
+    ) -> Choice {
+        let preference = effective(requested, cards, power, probe.is_none());
         match (requested, preference) {
             (Preference::Auto, Preference::Integrated) => {
-                eprintln!("render.gpu=auto: on battery power, using integrated");
+                if power.power == Power::Battery {
+                    eprintln!("render.gpu=auto: on battery power, using integrated");
+                } else {
+                    eprintln!("render.gpu=auto: no discrete card, using integrated");
+                }
             }
             (Preference::Auto, Preference::Discrete) => {
-                eprintln!("render.gpu=auto: on mains power with a discrete card, using discrete");
+                if power.is_laptop == Some(false) {
+                    eprintln!("render.gpu=auto: desktop with a discrete card, using discrete");
+                } else {
+                    eprintln!(
+                        "render.gpu=auto: on mains power with a discrete card, using discrete"
+                    );
+                }
             }
             _ => {}
         }
-        let card = pick(&cards, preference).cloned();
+        let choice = apply(cards, preference, wanted, vars);
+        let (Preference::Discrete, Some(card), Some(probe)) = (preference, &choice.card, probe)
+        else {
+            return choice;
+        };
+        let reason = match probe() {
+            Ok(adapter) if adapter_matches(card.vendor, &adapter) => return choice,
+            Ok(adapter) => format!("asked {}, got {adapter}", vendor_name(card.vendor)),
+            Err(reason) => reason,
+        };
+        eprintln!(
+            "render.gpu={}: discrete probe failed ({reason}), falling back to integrated",
+            requested.name()
+        );
+        for name in &choice.set {
+            vars.remove(name);
+        }
+        let mut choice = apply(cards, Preference::Integrated, wanted, vars);
+        choice.probe_failed = true;
+        choice
+    }
+
+    /// Picks the card for `preference` and sets the variables the user has not set.
+    fn apply(
+        cards: &[Card],
+        preference: Preference,
+        wanted: Wanted,
+        vars: &mut dyn Vars,
+    ) -> Choice {
+        let card = pick(cards, preference).cloned();
         let mut choice = Choice {
             preference,
             card: card.clone(),
             set: Vec::new(),
             kept: Vec::new(),
+            probe_failed: false,
         };
         let Some(card) = card else {
             return choice;
         };
-        let wanted = environment(
-            &card,
-            preference,
-            &manifests(&vulkan_dirs()),
-            &manifests(&egl_dirs()),
-        );
-        for (name, value) in wanted {
-            if env::var_os(name).is_some() {
+        for (name, value) in wanted(&card, preference) {
+            if vars.is_set(name) {
                 choice.kept.push(name);
                 continue;
             }
-            // SAFETY: called from `main` before GPUI or anything else has started a thread,
-            // so nothing can read the environment concurrently.
-            unsafe { env::set_var(name, &value) };
+            vars.set(name, &value);
             choice.set.push(name);
         }
         choice
@@ -482,16 +798,41 @@ mod gpu {
 
     /// The effective preference after the start-up probe.
     ///
-    /// On battery, `auto` uses `integrated`. On mains, `auto` selects a discrete card when
-    /// available. The renderer handles the remaining `auto` cases and explicit choices keep
-    /// their requested preference.
-    pub fn effective(preference: Preference, cards: &[Card], power: Power) -> Preference {
-        match (preference, power) {
-            (Preference::Auto, Power::Battery) => Preference::Integrated,
-            (Preference::Auto, Power::Mains) if pick(cards, Preference::Discrete).is_some() => {
-                Preference::Discrete
-            }
-            _ => preference,
+    /// Uses [`crate::state::hardware_auto::probe_gpu`] when `preference` is `auto`, nothing has
+    /// been probed yet (`!already_probed`), and the Linux sysfs inputs are readable. Explicit
+    /// `integrated` / `discrete` choices and unreadable inputs keep `preference` unchanged.
+    pub fn effective(
+        preference: Preference,
+        cards: &[Card],
+        power: PowerInfo,
+        already_probed: bool,
+    ) -> Preference {
+        if cards.is_empty() {
+            return preference;
+        }
+        let Some(is_laptop) = power.is_laptop else {
+            return preference;
+        };
+        let on_mains = match (is_laptop, power.power) {
+            (_, Power::Mains) => true,
+            (_, Power::Battery) => false,
+            (true, Power::Unknown) => return preference,
+            (false, Power::Unknown) => true,
+        };
+        let card_list: Vec<(&str, bool)> = cards
+            .iter()
+            .map(|card| (card.slot.as_str(), !card.integrated(cards.len())))
+            .collect();
+        match crate::state::hardware_auto::probe_gpu(
+            preference.name(),
+            already_probed,
+            &card_list,
+            on_mains,
+            is_laptop,
+        ) {
+            Some(crate::state::hardware_auto::Gpu::Discrete) => Preference::Discrete,
+            Some(crate::state::hardware_auto::Gpu::Integrated) => Preference::Integrated,
+            None => preference,
         }
     }
 
@@ -501,28 +842,48 @@ mod gpu {
             .map(|text| text.trim().to_owned())
     }
 
-    /// The mains reading from `/sys/class/power_supply`, by each `Mains` supply's `online`
-    /// file. `Unknown` without a mains supply.
-    pub fn power_source(root: &Path) -> Power {
+    /// Reads mains status and laptop (battery presence) from `/sys/class/power_supply`.
+    pub fn power_info(root: &Path) -> PowerInfo {
         let Ok(entries) = fs::read_dir(root) else {
-            return Power::Unknown;
+            return PowerInfo {
+                power: Power::Unknown,
+                is_laptop: None,
+            };
         };
-        let mains: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
+        let dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        let has_battery = dirs
+            .iter()
+            .any(|dir| read_trim(&dir.join("type")).as_deref() == Some("Battery"));
+        let mains: Vec<&PathBuf> = dirs
+            .iter()
             .filter(|dir| read_trim(&dir.join("type")).as_deref() == Some("Mains"))
             .collect();
-        if mains.is_empty() {
-            return Power::Unknown;
-        }
-        if mains
+        let power = if mains.is_empty() {
+            Power::Unknown
+        } else if mains
             .iter()
             .any(|dir| read_trim(&dir.join("online")).as_deref() == Some("1"))
         {
             Power::Mains
-        } else {
+        } else if mains
+            .iter()
+            .any(|dir| read_trim(&dir.join("online")).as_deref() == Some("0"))
+        {
             Power::Battery
+        } else {
+            Power::Unknown
+        };
+        PowerInfo {
+            power,
+            is_laptop: Some(has_battery),
         }
+    }
+
+    /// The mains reading from `/sys/class/power_supply`, by each `Mains` supply's `online`
+    /// file. `Unknown` without a mains supply.
+    #[cfg(test)]
+    pub fn power_source(root: &Path) -> Power {
+        power_info(root).power
     }
 
     /// The vendor a driver library belongs to, from its file name.
@@ -663,6 +1024,223 @@ mod gpu {
             }
         }
 
+        #[derive(Default)]
+        struct FakeVars(std::collections::BTreeMap<String, String>);
+
+        impl Vars for FakeVars {
+            fn get(&self, name: &str) -> Option<String> {
+                self.0.get(name).cloned()
+            }
+            fn is_set(&self, name: &str) -> bool {
+                self.0.contains_key(name)
+            }
+            fn set(&mut self, name: &'static str, value: &str) {
+                self.0.insert(name.into(), value.into());
+            }
+            fn remove(&mut self, name: &str) {
+                self.0.remove(name);
+            }
+        }
+
+        fn laptop_power(power: Power) -> PowerInfo {
+            PowerInfo {
+                power,
+                is_laptop: Some(true),
+            }
+        }
+
+        fn run(
+            requested: Preference,
+            power: Power,
+            vars: &mut FakeVars,
+            probe: &dyn Fn() -> Result<String, String>,
+        ) -> (Choice, usize) {
+            let cards = [
+                card("0000:00:02.0", INTEL, 0xa7ab, true),
+                card("0000:01:00.0", NVIDIA, 0x2d98, false),
+            ];
+            let wanted = |card: &Card, _: Preference| {
+                vec![("ZED_DEVICE_ID", format!("{:04x}", card.device))]
+            };
+            let calls = std::cell::Cell::new(0);
+            let counted = || {
+                calls.set(calls.get() + 1);
+                probe()
+            };
+            let choice = decide(
+                requested,
+                &cards,
+                laptop_power(power),
+                &wanted,
+                vars,
+                Some(&counted),
+            );
+            (choice, calls.get())
+        }
+
+        fn fails() -> Result<String, String> {
+            Err("timed out".into())
+        }
+
+        fn works() -> Result<String, String> {
+            Ok("NVIDIA GeForce RTX 5060 Laptop GPU".into())
+        }
+
+        fn answered_by_intel() -> Result<String, String> {
+            Ok("Intel(R) Graphics (RPL-P)".into())
+        }
+
+        #[test]
+        fn adapter_must_belong_to_the_asked_vendor() {
+            assert!(adapter_matches(NVIDIA, "NVIDIA GeForce RTX 5060"));
+            assert!(!adapter_matches(NVIDIA, "Intel(R) Graphics (RPL-P)"));
+            assert!(adapter_matches(INTEL, "Intel(R) Graphics (RPL-P)"));
+            assert!(adapter_matches(AMD, "AMD Radeon Graphics"));
+            assert!(adapter_matches(AMD, "Radeon RX 7600"));
+            assert!(!adapter_matches(AMD, "NVIDIA GeForce"));
+            assert!(adapter_matches(0x1234, "Anything"));
+        }
+
+        #[test]
+        fn probe_answered_by_another_vendor_falls_back() {
+            let mut vars = FakeVars::default();
+            let (choice, _) = run(
+                Preference::Discrete,
+                Power::Mains,
+                &mut vars,
+                &answered_by_intel,
+            );
+            assert!(choice.probe_failed);
+            assert_eq!(choice.preference, Preference::Integrated);
+            assert_eq!(
+                vars.0.get("ZED_DEVICE_ID").map(String::as_str),
+                Some("a7ab")
+            );
+        }
+
+        #[test]
+        fn probe_is_skipped_for_integrated_and_for_auto_on_battery() {
+            let mut vars = FakeVars::default();
+            let (choice, calls) = run(Preference::Integrated, Power::Mains, &mut vars, &fails);
+            assert_eq!((calls, choice.probe_failed), (0, false));
+            let (choice, calls) = run(Preference::Auto, Power::Battery, &mut vars, &fails);
+            assert_eq!((calls, choice.probe_failed), (0, false));
+        }
+
+        #[test]
+        fn probe_runs_for_discrete_and_for_auto_on_mains() {
+            let (_, calls) = run(
+                Preference::Discrete,
+                Power::Battery,
+                &mut FakeVars::default(),
+                &works,
+            );
+            assert_eq!(calls, 1);
+            let (_, calls) = run(
+                Preference::Auto,
+                Power::Mains,
+                &mut FakeVars::default(),
+                &works,
+            );
+            assert_eq!(calls, 1);
+        }
+
+        #[test]
+        fn failed_probe_falls_back_to_integrated_and_removes_its_variables() {
+            let mut vars = FakeVars::default();
+            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &fails);
+            assert!(choice.probe_failed);
+            assert_eq!(choice.preference, Preference::Integrated);
+            assert_eq!(choice.card.as_ref().map(|card| card.vendor), Some(INTEL));
+            assert_eq!(
+                vars.0.get("ZED_DEVICE_ID").map(String::as_str),
+                Some("a7ab")
+            );
+            assert!(choice.report(None).contains("probe failed"));
+        }
+
+        #[test]
+        fn failed_probe_leaves_the_users_own_variables() {
+            let mut vars = FakeVars::default();
+            vars.set("ZED_DEVICE_ID", "beef");
+            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &fails);
+            assert!(choice.probe_failed);
+            assert_eq!(
+                vars.0.get("ZED_DEVICE_ID").map(String::as_str),
+                Some("beef")
+            );
+        }
+
+        #[test]
+        fn passing_probe_keeps_the_discrete_choice() {
+            let mut vars = FakeVars::default();
+            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &works);
+            assert!(!choice.probe_failed);
+            assert_eq!(choice.preference, Preference::Discrete);
+            assert_eq!(
+                vars.0.get("ZED_DEVICE_ID").map(String::as_str),
+                Some("2d98")
+            );
+        }
+
+        #[test]
+        fn inherited_variables_with_matching_marker_are_cleared_and_rechosen() {
+            let mut vars = FakeVars::default();
+            let (first, _) = run(Preference::Integrated, Power::Mains, &mut vars, &works);
+            assert_eq!(first.set, ["ZED_DEVICE_ID"]);
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("a7ab"));
+            assert!(vars.is_set(MARKER));
+
+            let (second, _) = run(Preference::Discrete, Power::Mains, &mut vars, &works);
+            assert!(second.kept.is_empty());
+            assert_eq!(second.set, ["ZED_DEVICE_ID"]);
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("2d98"));
+            assert_eq!(
+                vars.get(MARKER).as_deref(),
+                Some(r#"[["ZED_DEVICE_ID","2d98"]]"#)
+            );
+
+            let (fallback, _) = run(Preference::Discrete, Power::Mains, &mut vars, &fails);
+            assert!(fallback.probe_failed);
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("a7ab"));
+            assert_eq!(
+                vars.get(MARKER).as_deref(),
+                Some(r#"[["ZED_DEVICE_ID","a7ab"]]"#)
+            );
+        }
+
+        #[test]
+        fn variable_whose_value_differs_from_marker_is_kept() {
+            let mut vars = FakeVars::default();
+            run(Preference::Integrated, Power::Mains, &mut vars, &works);
+            vars.set("ZED_DEVICE_ID", "beef");
+
+            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &works);
+            assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
+            assert!(choice.set.is_empty());
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
+            assert!(!vars.is_set(MARKER));
+        }
+
+        #[test]
+        fn variables_with_no_marker_are_kept() {
+            let mut vars = FakeVars::default();
+            vars.set("ZED_DEVICE_ID", "beef");
+
+            let (choice, _) = run(Preference::Integrated, Power::Mains, &mut vars, &works);
+            assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
+            assert!(choice.set.is_empty());
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
+            assert!(!vars.is_set(MARKER));
+        }
+
+        #[test]
+        fn probe_output_parses() {
+            assert_eq!(parse_probe("GPU_PROBE=Foo Bar\n"), Ok("Foo Bar".into()));
+            assert!(parse_probe("GPU_PROBE=none\n").is_err());
+            assert!(parse_probe("").is_err());
+        }
+
         #[test]
         fn picks_the_integrated_or_discrete_card_and_nothing_for_one_card() {
             let intel = card("0000:00:02.0", INTEL, 0xa7ab, true);
@@ -763,38 +1341,95 @@ mod gpu {
             let nvidia = card("0000:01:00.0", NVIDIA, 0x2d98, false);
             let apu = card("0000:05:00.0", AMD, 0x1681, true);
             let both = [intel.clone(), nvidia.clone()];
+            let desktop = PowerInfo {
+                power: Power::Unknown,
+                is_laptop: Some(false),
+            };
+            let unreadable = PowerInfo {
+                power: Power::Unknown,
+                is_laptop: None,
+            };
             assert_eq!(
-                effective(Preference::Auto, &both, Power::Mains),
+                effective(Preference::Auto, &both, laptop_power(Power::Mains), false),
                 Preference::Discrete
             );
             assert_eq!(
-                effective(Preference::Auto, &both, Power::Battery),
+                effective(Preference::Auto, &both, laptop_power(Power::Battery), false),
                 Preference::Integrated
             );
             assert_eq!(
-                effective(Preference::Auto, &both[..1], Power::Battery),
+                effective(
+                    Preference::Auto,
+                    &both[..1],
+                    laptop_power(Power::Battery),
+                    false
+                ),
+                Preference::Integrated
+            );
+            // Laptop with unreadable mains keeps `auto`; unreadable power_supply keeps `auto`.
+            assert_eq!(
+                effective(Preference::Auto, &both, laptop_power(Power::Unknown), false),
+                Preference::Auto
+            );
+            assert_eq!(
+                effective(Preference::Auto, &both, unreadable, false),
+                Preference::Auto
+            );
+            // Desktop with a discrete card picks discrete; without one picks integrated.
+            assert_eq!(
+                effective(Preference::Auto, &both, desktop, false),
+                Preference::Discrete
+            );
+            assert_eq!(
+                effective(
+                    Preference::Auto,
+                    &[intel.clone(), apu.clone()],
+                    desktop,
+                    false
+                ),
+                Preference::Integrated
+            );
+            // No discrete card on laptop mains picks integrated.
+            assert_eq!(
+                effective(
+                    Preference::Auto,
+                    &[intel.clone(), apu],
+                    laptop_power(Power::Mains),
+                    false
+                ),
                 Preference::Integrated
             );
             assert_eq!(
-                effective(Preference::Auto, &both, Power::Unknown),
-                Preference::Auto
+                effective(
+                    Preference::Auto,
+                    &both[..1],
+                    laptop_power(Power::Mains),
+                    false
+                ),
+                Preference::Integrated
             );
-            // No discrete card: two integrated cards, or one card alone, keep `auto`.
+            // Already probed keeps `auto`.
             assert_eq!(
-                effective(Preference::Auto, &[intel.clone(), apu], Power::Mains),
-                Preference::Auto
-            );
-            assert_eq!(
-                effective(Preference::Auto, &both[..1], Power::Mains),
+                effective(Preference::Auto, &both, laptop_power(Power::Mains), true),
                 Preference::Auto
             );
             // An explicit choice is the user's and is never overridden.
             assert_eq!(
-                effective(Preference::Integrated, &both, Power::Mains),
+                effective(
+                    Preference::Integrated,
+                    &both,
+                    laptop_power(Power::Mains),
+                    false
+                ),
                 Preference::Integrated
             );
             assert_eq!(
-                effective(Preference::Discrete, &both, Power::Battery),
+                effective(
+                    Preference::Discrete,
+                    &both,
+                    laptop_power(Power::Battery),
+                    false
+                ),
                 Preference::Discrete
             );
         }
@@ -811,14 +1446,33 @@ mod gpu {
             supply("AC", "Mains\n", "1\n");
             supply("ucsi", "USB\n", "0\n");
             assert_eq!(power_source(root.path()), Power::Mains);
+            assert_eq!(
+                power_info(root.path()),
+                PowerInfo {
+                    power: Power::Mains,
+                    is_laptop: Some(false),
+                }
+            );
             fs::write(root.path().join("AC/online"), "0\n").unwrap();
             assert_eq!(power_source(root.path()), Power::Battery);
-            // No mains supply at all: a battery alone, or an empty folder.
+            // A battery supply marks the machine as a laptop.
             let only_battery = tempfile::tempdir().unwrap();
             fs::create_dir_all(only_battery.path().join("BAT0")).unwrap();
             fs::write(only_battery.path().join("BAT0/type"), "Battery\n").unwrap();
-            assert_eq!(power_source(only_battery.path()), Power::Unknown);
-            assert_eq!(power_source(&root.path().join("missing")), Power::Unknown);
+            assert_eq!(
+                power_info(only_battery.path()),
+                PowerInfo {
+                    power: Power::Unknown,
+                    is_laptop: Some(true),
+                }
+            );
+            assert_eq!(
+                power_info(&root.path().join("missing")),
+                PowerInfo {
+                    power: Power::Unknown,
+                    is_laptop: None,
+                }
+            );
         }
     }
 }

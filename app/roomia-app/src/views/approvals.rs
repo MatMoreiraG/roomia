@@ -16,6 +16,82 @@ use super::{
 };
 use crate::state::approvals;
 
+/// User-facing strings for the Call approval dialog, routed through `roomia_i18n::t`.
+mod text {
+    use roomia_i18n::t;
+
+    pub fn who(room: &str, agent: &dyn std::fmt::Display) -> String {
+        t(
+            "approvals.who",
+            "The leader in {room} wants to launch agent {agent}.",
+        )
+        .replace("{room}", room)
+        .replace("{agent}", &agent.to_string())
+    }
+    pub fn why_quota_ask_percent(account: &str, percent: &dyn std::fmt::Display) -> String {
+        t(
+            "approvals.why_quota_ask_percent",
+            "This uses account {account} at {percent}, past its quota ask level.",
+        )
+        .replace("{account}", account)
+        .replace("{percent}", &percent.to_string())
+    }
+    pub fn why_quota_ask(account: &str) -> String {
+        t(
+            "approvals.why_quota_ask",
+            "This uses account {account} past its quota ask level.",
+        )
+        .replace("{account}", account)
+    }
+    pub fn unknown_role() -> &'static str {
+        t("approvals.unknown_role", "unknown")
+    }
+    pub fn why_role(role: &str) -> String {
+        t(
+            "approvals.why_role",
+            "It asks for the {role} role, above this agent's highest role.",
+        )
+        .replace("{role}", role)
+    }
+    pub fn why_call_default(account: &str) -> String {
+        t(
+            "approvals.why_call_default",
+            "This overrides account {account}'s default model or effort.",
+        )
+        .replace("{account}", account)
+    }
+    pub fn why_other(account: &str) -> String {
+        t("approvals.why_other", "This uses account {account}.").replace("{account}", account)
+    }
+    pub fn apply_to_all(count: usize) -> String {
+        t("approvals.apply_to_all", "Apply to all pending ({count})")
+            .replace("{count}", &count.to_string())
+    }
+    pub fn title() -> &'static str {
+        t("approvals.title", "Approve this call?")
+    }
+    pub fn countdown_auto_approve(seconds: &dyn std::fmt::Display) -> String {
+        t(
+            "approvals.countdown_auto_approve",
+            "{seconds} s left. With no answer the call is approved automatically.",
+        )
+        .replace("{seconds}", &seconds.to_string())
+    }
+    pub fn countdown_refuse(seconds: &dyn std::fmt::Display) -> String {
+        t(
+            "approvals.countdown_refuse",
+            "{seconds} s left. With no answer the call is refused.",
+        )
+        .replace("{seconds}", &seconds.to_string())
+    }
+    pub fn deny() -> &'static str {
+        t("approvals.deny", "Deny")
+    }
+    pub fn approve() -> &'static str {
+        t("approvals.approve", "Approve")
+    }
+}
+
 /// A request waits 60 s, so the dialog reads every second and counts down.
 const READ_EVERY: Duration = Duration::from_secs(1);
 
@@ -86,29 +162,20 @@ impl RoomiaApp {
         let s = &theme.sizes;
         let request = &pending.request;
         let left = request.seconds_left(Utc::now());
-        let who = format!(
-            "The leader in {} wants to launch agent {}.",
-            self.room_name(&pending.room),
-            pending.agent
-        );
+        let who = text::who(&self.room_name(&pending.room), &pending.agent);
         let why = match (request.kind, pending.percent()) {
-            (Kind::QuotaAsk, Some(percent)) => format!(
-                "This uses account {} at {percent}, past its quota ask level.",
-                pending.account
+            (Kind::QuotaAsk, Some(percent)) => {
+                text::why_quota_ask_percent(&pending.account, &percent)
+            }
+            (Kind::QuotaAsk, None) => text::why_quota_ask(&pending.account),
+            (Kind::Role, _) => text::why_role(
+                request
+                    .role
+                    .as_deref()
+                    .unwrap_or_else(|| text::unknown_role()),
             ),
-            (Kind::QuotaAsk, None) => format!(
-                "This uses account {} past its quota ask level.",
-                pending.account
-            ),
-            (Kind::Role, _) => format!(
-                "It asks for the {} role, above this agent's highest role.",
-                request.role.as_deref().unwrap_or("unknown")
-            ),
-            (Kind::CallDefault, _) => format!(
-                "This overrides account {}'s default model or effort.",
-                pending.account
-            ),
-            (Kind::Other, _) => format!("This uses account {}.", pending.account),
+            (Kind::CallDefault, _) => text::why_call_default(&pending.account),
+            (Kind::Other, _) => text::why_other(&pending.account),
         };
         let others = self.approvals.count().saturating_sub(1);
         let mono = |text: String| {
@@ -118,8 +185,7 @@ impl RoomiaApp {
                 .text_color(hsla(c.text))
                 .child(text)
         };
-        let all_label: SharedString =
-            format!("Apply to all pending ({})", self.approvals.count()).into();
+        let all_label: SharedString = text::apply_to_all(self.approvals.count()).into();
         let card = div()
             .w(px(s.sidebar_width * 1.8))
             .p(px(s.pad + s.small))
@@ -143,7 +209,7 @@ impl RoomiaApp {
                     .text_size(px(s.text_title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child("Approve this call?"),
+                    .child(text::title()),
             )
             .child(who)
             .child(why)
@@ -160,9 +226,9 @@ impl RoomiaApp {
                 el.child(mono(request.task.clone()))
             })
             .child(if request.kind == Kind::CallDefault {
-                format!("{left} s left. With no answer the call is approved automatically.")
+                text::countdown_auto_approve(&left)
             } else {
-                format!("{left} s left. With no answer the call is refused.")
+                text::countdown_refuse(&left)
             })
             .when(others > 0, |el| {
                 el.child(
@@ -186,12 +252,16 @@ impl RoomiaApp {
                     .flex_wrap()
                     .justify_end()
                     .gap(px(s.pad_small))
-                    .child(button(theme, "approval-deny", "Deny", false).on_click(
-                        cx.listener(|this, _, _, cx| this.answer_approval(Answer::Deny, cx)),
-                    ))
-                    .child(button(theme, "approval-approve", "Approve", true).on_click(
-                        cx.listener(|this, _, _, cx| this.answer_approval(Answer::Approve, cx)),
-                    )),
+                    .child(
+                        button(theme, "approval-deny", text::deny(), false).on_click(
+                            cx.listener(|this, _, _, cx| this.answer_approval(Answer::Deny, cx)),
+                        ),
+                    )
+                    .child(
+                        button(theme, "approval-approve", text::approve(), true).on_click(
+                            cx.listener(|this, _, _, cx| this.answer_approval(Answer::Approve, cx)),
+                        ),
+                    ),
             );
         Some(
             div()

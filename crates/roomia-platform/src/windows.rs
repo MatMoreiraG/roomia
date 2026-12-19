@@ -323,6 +323,10 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)
 }
 
+pub(crate) fn open_private_append(path: &Path, create: bool) -> io::Result<File> {
+    OpenOptions::new().append(true).create(create).open(path)
+}
+
 pub(crate) fn is_private(_meta: &Metadata) -> bool {
     true
 }
@@ -559,6 +563,11 @@ pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
             result => return result,
         }
     }
+}
+
+/// Free space is not read on Windows; callers show no low-space warning.
+pub(crate) fn available_space(_path: &Path) -> Option<u64> {
+    None
 }
 
 pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {

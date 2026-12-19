@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "roomia-cli"
-version = "3.10.0-prototype"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "roomia-core"
-version = "3.10.0-prototype"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bstr",
@@ -1305,6 +1305,7 @@ dependencies = [
  "nix",
  "proc-macro2",
  "regex",
+ "roomia-i18n",
  "roomia-platform",
  "serde",
  "serde_json",
@@ -1317,14 +1318,14 @@ dependencies = [
 
 [[package]]
 name = "roomia-i18n"
-version = "3.10.0-prototype"
+version = "0.13.0"
 dependencies = [
  "toml",
 ]
 
 [[package]]
 name = "roomia-platform"
-version = "3.10.0-prototype"
+version = "0.13.0"
 dependencies = [
  "libc",
  "nix",
@@ -1335,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "roomia-plugin"
-version = "3.10.0-prototype"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1366,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "roomia-plugin-host"
-version = "3.10.0-prototype"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "getrandom 0.4.3",
@@ -1380,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "roomia-plugin-log"
-version = "3.10.0-prototype"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1391,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "roomia-plugin-sdk"
-version = "3.10.0-prototype"
+version = "0.13.0"
 dependencies = [
  "wit-bindgen",
  "wit-component",

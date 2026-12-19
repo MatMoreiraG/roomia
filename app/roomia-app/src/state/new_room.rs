@@ -188,7 +188,7 @@ mod tests {
     /// A project folder that is already a git repository, as roomia requires; it never runs
     /// `git init` itself.
     fn git_project() -> tempfile::TempDir {
-        let project = tempfile::tempdir_in(disk_temp()).unwrap();
+        let project = crate::state::test_temp_dir();
         let status = std::process::Command::new("git")
             .arg("init")
             .arg("--quiet")
@@ -205,7 +205,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             return false;
         }
-        let home = tempfile::tempdir_in(disk_temp()).unwrap();
+        let home = crate::state::test_temp_dir();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", test, "--nocapture"])
@@ -231,15 +231,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
-    }
-
-    /// A temp folder on disk, not in a RAM `/tmp` (Windows has no `/var/tmp`).
-    fn disk_temp() -> std::path::PathBuf {
-        if cfg!(unix) {
-            "/var/tmp".into()
-        } else {
-            std::env::temp_dir()
-        }
     }
 
     #[test]
@@ -276,7 +267,7 @@ mod tests {
         assert!(room_toml.contains("name = \"alternate\""), "{room_toml}");
         assert_eq!(RoomsIndex::read().unwrap().rooms.len(), 1);
 
-        let other = tempfile::tempdir_in(disk_temp()).unwrap();
+        let other = crate::state::test_temp_dir();
         let error = create_room_with(other.path(), "missing").unwrap_err();
         assert!(matches!(error, NewRoomError::Initialization(_, _)));
         assert!(!other.path().join(".roomia").exists());
@@ -300,7 +291,7 @@ mod tests {
 
     #[test]
     fn reports_a_missing_folder_and_a_file_path() {
-        let project = tempfile::tempdir_in(disk_temp()).unwrap();
+        let project = crate::state::test_temp_dir();
         let path = project.path().join("picked");
         let missing = create_room(&path).unwrap_err();
         assert!(matches!(missing, NewRoomError::FolderMissing(_)));
@@ -320,7 +311,7 @@ mod tests {
 
     #[test]
     fn creating_a_room_without_git_explains_and_creates_nothing() {
-        let project = tempfile::tempdir_in(disk_temp()).unwrap();
+        let project = crate::state::test_temp_dir();
         let error = create_room(project.path()).unwrap_err();
         assert!(matches!(error, NewRoomError::Initialization(_, _)));
         let text = error.to_string();
@@ -331,7 +322,7 @@ mod tests {
 
     #[test]
     fn opening_a_folder_without_a_room_creates_nothing_and_points_to_new_room() {
-        let project = tempfile::tempdir_in(disk_temp()).unwrap();
+        let project = crate::state::test_temp_dir();
         let error = open_room(project.path()).unwrap_err();
         assert!(matches!(error, NewRoomError::NotARoom(_)));
         let text = error.to_string();

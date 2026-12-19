@@ -6,9 +6,19 @@ use std::{
     time::Instant,
 };
 
-use roomia_core::{jobs::Jobs, leader_switch, room::atomic_write};
+use roomia_core::{jobs::Jobs, leader_switch, platform::os::fs::open_dir_lock, room::atomic_write};
 
 use super::*;
+
+/// A room that has turned the job notices on; they are off by default.
+fn channel_room(path: impl AsRef<Path>) -> Result<Room> {
+    let room = Room::init(path)?;
+    let config = room.path().join("room.toml");
+    let mut text = fs::read_to_string(&config).unwrap_or_default();
+    text.push_str("\n[on_finish]\nchannel = true\n");
+    fs::write(&config, text)?;
+    Ok(room)
+}
 
 struct Client {
     child: Child,
@@ -138,7 +148,7 @@ fn switch_command(room: &Room, fixture: &Path, args: &[&str]) -> Result<String> 
 #[test]
 fn sends_one_handoff_notice_for_each_leader_switch_request() -> Result<()> {
     let dir = fixture_dir()?;
-    let room = Room::init(dir.path().join("room"))?;
+    let room = channel_room(dir.path().join("room"))?;
     let mut client = Client::start(&room, dir.path(), &["--claude-channel"], false)?;
     client.initialize("claude-code")?;
     client.initialized()?;
@@ -176,7 +186,7 @@ fn sends_one_handoff_notice_for_each_leader_switch_request() -> Result<()> {
 #[test]
 fn handoff_done_requires_a_request_and_refuses_unread_finishes_until_dismissed() -> Result<()> {
     let dir = fixture_dir()?;
-    let room = Room::init(dir.path().join("room"))?;
+    let room = channel_room(dir.path().join("room"))?;
     let mut client = Client::start(&room, dir.path(), &[], false)?;
     client.initialize("claude-code")?;
     client.initialized()?;
@@ -217,7 +227,7 @@ fn handoff_done_requires_a_request_and_refuses_unread_finishes_until_dismissed()
 #[test]
 fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> Result<()> {
     let dir = fixture_dir()?;
-    let room = Room::init(dir.path().join("room"))?;
+    let room = channel_room(dir.path().join("room"))?;
     let other = Room::init(dir.path().join("other"))?;
     record(&room, "old", "done", json!({}))?;
     let channel = &["--claude-channel"];
@@ -228,6 +238,15 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     assert_eq!(capabilities["tools"], json!({}));
     assert_eq!(capabilities["experimental"], json!({"claude/channel": {}}));
     record(&room, "before-init", "done", json!({}))?;
+    // Read and dismiss before the channel poller starts so neither races with the batch window.
+    record(&room, "read", "done", json!({}))?;
+    record(&room, "dismissed", "failed", json!({}))?;
+    client.send(tool(3, "job_result", json!({"id":"read"})))?;
+    client.send(tool(4, "job_dismiss", json!({"id":"dismissed"})))?;
+    for _ in 0..2 {
+        let response = client.receive()?;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
     client.expect_quiet();
     client.initialized()?;
     client.initialized()?; // A duplicate handshake must leave just one sender.
@@ -272,17 +291,17 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     record(&room, "foreground", "done", json!({"background":false}))?;
     record(&other, "elsewhere", "done", json!({}))?;
 
-    let done = record(&room, "ready-done", "done", json!({}))?;
-    record(&room, "read", "done", json!({}))?;
-    record(&room, "dismissed", "failed", json!({}))?;
-    client.send(tool(3, "job_result", json!({"id":"read"})))?;
-    client.send(tool(4, "job_dismiss", json!({"id":"dismissed"})))?;
-    for _ in 0..2 {
-        let response = client.receive()?;
-        assert_eq!(response["result"]["isError"], false, "{response}");
-    }
-    let failed = record(&room, "ready-failed", "failed", json!({}))?;
-    let before = (fs::read(&done)?, fs::read(&failed)?);
+    // Hold the jobs lock while writing both finishes so the channel poller cannot observe
+    // `ready-done` and start or close its batch window before `ready-failed` is on disk.
+    let (done, failed, before) = {
+        let lock = open_dir_lock(&room.path().join("jobs"))?;
+        lock.lock_file()?;
+        let done = record(&room, "ready-done", "done", json!({}))?;
+        let failed = record(&room, "ready-failed", "failed", json!({}))?;
+        let before = (fs::read(&done)?, fs::read(&failed)?);
+        lock.unlock_file()?;
+        (done, failed, before)
+    };
 
     let notice = client.receive()?;
     assert_eq!(notice["method"], "notifications/claude/channel");
@@ -352,7 +371,7 @@ fn line(id: &str, status: &str) -> String {
 #[test]
 fn a_reconnected_channel_sends_a_missed_finish_once() -> Result<()> {
     let dir = fixture_dir()?;
-    let room = Room::init(dir.path().join("room"))?;
+    let room = channel_room(dir.path().join("room"))?;
     let channel = &["--claude-channel"];
     let mut first = Client::start(&room, dir.path(), channel, false)?;
     first.initialize("claude-code")?;
@@ -403,7 +422,7 @@ fn a_reconnected_channel_sends_a_missed_finish_once() -> Result<()> {
 #[test]
 fn channel_notice_for_stopped_job() -> Result<()> {
     let dir = fixture_dir()?;
-    let room = Room::init(dir.path().join("room"))?;
+    let room = channel_room(dir.path().join("room"))?;
     let at = Utc::now();
     record(
         &room,
@@ -501,7 +520,7 @@ fn channel_notice_for_stopped_job() -> Result<()> {
 #[test]
 fn called_agents_other_clients_and_disabled_rooms_do_not_send_notices() -> Result<()> {
     let dir = fixture_dir()?;
-    let room = Room::init(dir.path().join("room"))?;
+    let room = channel_room(dir.path().join("room"))?;
     let channel = &["--claude-channel"][..];
     let cases = [
         (channel, "claude-code", true, true),

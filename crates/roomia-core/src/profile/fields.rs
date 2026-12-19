@@ -36,6 +36,8 @@ pub enum DefaultValue {
     Integer(i64),
     Text(&'static str),
     StringList(&'static [&'static str]),
+    /// Chosen when the key is unset (from the machine); the text says how. Nothing is stored.
+    Auto(&'static str),
     None,
 }
 
@@ -51,7 +53,16 @@ impl DefaultValue {
                     .map(|value| toml::Value::String((*value).to_owned()))
                     .collect(),
             )),
-            Self::None => None,
+            Self::Auto(_) | Self::None => None,
+        }
+    }
+
+    /// The default as the settings listing shows it.
+    pub fn listing_text(self) -> String {
+        match (self, self.to_toml()) {
+            (Self::Auto(text), _) => text.to_owned(),
+            (_, Some(value)) => value.to_string(),
+            (_, None) => "unset".to_owned(),
         }
     }
 }
@@ -89,8 +100,10 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         label: "Chairs",
         kind: integer(1, None),
         applies: Applies::Live,
-        default: DefaultValue::Integer(4),
-        help: "Maximum number of jobs running at once.",
+        default: DefaultValue::Auto(
+            "auto: 1 on a machine with under 8 GiB RAM or under 4 CPU threads, else 2",
+        ),
+        help: "Maximum number of jobs running at once. Unset, roomia picks 1 or 2 from this machine's RAM and CPU threads.",
     },
     RoomField {
         key: "workspace.path",
@@ -251,7 +264,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         label: "Job review",
         kind: FieldKind::Choice(&["none", "leader"]),
         applies: Applies::Live,
-        default: DefaultValue::Text("none"),
+        default: DefaultValue::Text("leader"),
         help: "Require the leader to review a job checkout's changes before they enter the merge queue.",
     },
     RoomField {
@@ -316,6 +329,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         applies: Applies::Live,
         default: DefaultValue::Integer(40),
         help: "Lines of failing test output kept for the leader.",
+    },
+    RoomField {
+        key: "merge.max_parallel_gates",
+        section: "merge",
+        label: "Parallel gates",
+        kind: integer(1, None),
+        applies: Applies::Live,
+        default: DefaultValue::Integer(2),
+        help: "Most gates that run at once, counting the integration checkout; a gate over the cap waits for a slot.",
     },
     RoomField {
         key: "merge.sandbox_tests",
@@ -449,8 +471,8 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         label: "Claude finish notices",
         kind: FieldKind::Bool,
         applies: Applies::Live,
-        default: DefaultValue::Bool(true),
-        help: "Send background-job completion notices over the Claude Code channel.",
+        default: DefaultValue::Bool(false),
+        help: "Send background-job completion notices over the Claude Code channel (off by default).",
     },
     RoomField {
         key: "on_finish.report",
@@ -469,6 +491,24 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         applies: Applies::Live,
         default: DefaultValue::Integer(2),
         help: "Minutes a finished job stays on the status line after being read.",
+    },
+    RoomField {
+        key: "on_finish.verbosity",
+        section: "on_finish",
+        label: "Job notice verbosity",
+        kind: FieldKind::Choice(&["short", "normal", "full"]),
+        applies: Applies::Live,
+        default: DefaultValue::Text("normal"),
+        help: "Detail level of background-job completion notices.",
+    },
+    RoomField {
+        key: "on_finish.phone",
+        section: "on_finish",
+        label: "Send job notices to phone",
+        kind: FieldKind::Bool,
+        applies: Applies::Live,
+        default: DefaultValue::Bool(false),
+        help: "Also send background-job completion notices to the phone channel (off by default).",
     },
     RoomField {
         key: "statusline.dismiss",
@@ -512,8 +552,8 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         label: "Status line icons",
         kind: FieldKind::Choice(&["nerd", "text"]),
         applies: Applies::Live,
-        default: DefaultValue::Text("nerd"),
-        help: "Use Nerd Font glyphs or plain text labels.",
+        default: DefaultValue::Text("text"),
+        help: "Use plain text labels (the default) or Nerd Font glyphs.",
     },
     RoomField {
         key: "sandbox.home",

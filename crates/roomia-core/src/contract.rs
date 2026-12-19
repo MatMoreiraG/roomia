@@ -287,7 +287,14 @@ mod tests {
                     assert!(refusals[0].contains("role: intern"));
                 }
             }
-            assert!(contract.min_role <= contract.max_role, "{}", agent.name());
+            // Cursor and Devin need senior but default to junior, so every call to them asks
+            // for approval until routing.toml raises the ceiling.
+            assert_eq!(
+                contract.min_role <= contract.max_role,
+                contract.shell_off,
+                "{}",
+                agent.name()
+            );
             assert_eq!(
                 contract.read_only == ReadOnly::Native,
                 !matches!(

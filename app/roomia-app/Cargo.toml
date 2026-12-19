@@ -14,6 +14,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 libc = "0.2"
 roomia-core.workspace = true
+roomia-i18n.workspace = true
 roomia-platform.workspace = true
 roomia-plugin.workspace = true
 roomia-term.workspace = true

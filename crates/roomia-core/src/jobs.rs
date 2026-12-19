@@ -31,7 +31,7 @@ use crate::{
     names::Names,
     plan::{Plan, TaskRef},
     registry,
-    room::{Room, RoomFence, atomic_write, warn_corrupt},
+    room::{Room, RoomFence, atomic_write, atomic_write_private, warn_corrupt},
     route::{Settings, valid_agent_name},
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
@@ -167,6 +167,9 @@ struct ReviewVerdict {
     action: ReviewAction,
     reason: String,
     at: DateTime<Utc>,
+    /// The job log's byte length when a send-back resumed the session into the same log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_offset: Option<u64>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -473,7 +476,7 @@ impl Stop {
 }
 
 /// `3.0M`, `360k`, `950`.
-fn tokens_short(tokens: u64) -> String {
+pub(crate) fn tokens_short(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
     } else if tokens >= 1_000 {
@@ -709,6 +712,16 @@ impl Job {
                 && self.error.as_deref() == Some(CANCELLED_ERROR)
                 && self.session.is_none())
             || (self.dismissed.is_some() && !self.status.pending())
+    }
+
+    /// Whether the record ended (not queued, running, in the gate) more than `days` days before
+    /// `now`. Always false for `days == 0`.
+    fn ended_before_retention(&self, days: u32, now: DateTime<Utc>) -> bool {
+        days > 0
+            && !self.status.pending()
+            && self
+                .finished
+                .is_some_and(|finished| now - finished > chrono::Duration::days(days.into()))
     }
 
     fn running(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
@@ -1588,6 +1601,34 @@ impl Jobs {
         Self(room.path().join("jobs"), room.fence())
     }
 
+    /// Diff stat and merge check counts for a finished job, used by full-verbosity notices.
+    pub fn notice_details(&self, id: &str) -> (Option<String>, Option<String>) {
+        let Ok(job) = self.read(id) else {
+            return (None, None);
+        };
+        let diff_stat = job
+            .work
+            .as_ref()
+            .map(|work| work.diff_stat.trim())
+            .filter(|stat| !stat.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                job.changes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|changes| !changes.is_empty())
+                    .map(|changes| events::first_line(changes, 120))
+            });
+        let check_counts = job
+            .merge
+            .as_ref()
+            .and_then(|value| {
+                serde_json::from_value::<crate::merge_queue::MergeOutcome>(value.clone()).ok()
+            })
+            .and_then(|outcome| outcome.counts);
+        (diff_stat, check_counts)
+    }
+
     /// An unfenced handle on a jobs directory the caller has just resolved, for short reads
     /// that hold no path across a move, and for tests that have no room.
     fn at(path: PathBuf) -> Self {
@@ -1614,12 +1655,14 @@ impl Jobs {
     }
 
     fn wait_lock(&self, id: &str) -> Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path(id, "wait")?)?;
+        let file = roomia_platform::fs::create_private(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        )
+        .open(self.path(id, "wait")?)?;
         file.lock_file_shared()?;
         Ok(file)
     }
@@ -1690,7 +1733,7 @@ impl Jobs {
 
     fn save(&self, job: &Job) -> Result<()> {
         self.check_fence()?;
-        atomic_write(
+        atomic_write_private(
             &self.path(&job.id, "json")?,
             &serde_json::to_vec_pretty(job)?,
         )?;
@@ -2257,10 +2300,7 @@ impl Jobs {
                 .collect();
             (!mine.is_empty()).then(|| {
                 mine.iter().fold((0, 0), |(input, output), entry| {
-                    (
-                        input + entry.input_tokens + entry.cached_tokens,
-                        output + entry.output_tokens,
-                    )
+                    (input + entry.input_tokens, output + entry.output_tokens)
                 })
             })
         });
@@ -2385,6 +2425,11 @@ impl Jobs {
                         "Warning: could not refresh the vault after job {}: {error:#}",
                         job.id
                     ),
+                }
+                // The landing queued vault work; the auto garden picks its own batches (issue
+                // 184). Nothing is spawned while gardening is off.
+                if vault.garden_daily_tokens() > 0 {
+                    kick_auto_garden(room.path());
                 }
             }
             if let Some(run_mut) = job.vault.as_mut() {
@@ -3041,9 +3086,7 @@ impl Jobs {
             }
             (job.task, job.plan.context("missing job plan")?)
         };
-        let log = OpenOptions::new()
-            .append(true)
-            .open(self.path(id, "log")?)?;
+        let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, false)?;
         let run = with_output(id, log, true, || {
             self.await_chair(id)?;
             execute(&task, plan)
@@ -3448,7 +3491,7 @@ impl Jobs {
             .as_ref()
             .and_then(Value::as_str)
             .context("missing job reply")?;
-        atomic_write(&self.path(&job.id, "md")?, reply.as_bytes())?;
+        atomic_write_private(&self.path(&job.id, "md")?, reply.as_bytes())?;
         if let Some(session) = result["session_id"].as_str() {
             job.session = Some(session.into());
         }
@@ -3494,6 +3537,86 @@ impl Jobs {
             session,
             label,
         })
+    }
+
+    /// Every job of the selected job's exact session up to and including it, oldest first:
+    /// same agent, account (resolved as [`session_owner`] does), configuration directory and
+    /// a non-empty session id. Read-only: takes no lock and touches no unread state.
+    pub(crate) fn session_history(
+        &self,
+        room: &Room,
+        selector: &str,
+    ) -> Result<Vec<crate::view::HistoryEntry>> {
+        let costs = room.costs().unwrap_or_default();
+        let mut accounts: HashMap<&str, &str> = HashMap::new();
+        for entry in &costs {
+            if let (Some(job), Some(account)) = (entry.job.as_deref(), entry.account.as_deref()) {
+                accounts.insert(job, account);
+            }
+        }
+        let owned = |job: Job| {
+            let account = accounts.get(job.id.as_str()).copied();
+            session_owner(job, account)
+        };
+        let id = self.resolve_id(selector)?;
+        let selected = owned(self.read(&id)?);
+        let key = |job: &Job| {
+            let session = job
+                .session
+                .as_deref()
+                .filter(|session| !session.is_empty())?;
+            Some((
+                job.agent.clone(),
+                job.account.clone().unwrap_or_else(|| job.agent.clone()),
+                job.config_dir.clone(),
+                session.to_owned(),
+            ))
+        };
+        let mut chain = match key(&selected) {
+            Some(wanted) => self
+                .records()?
+                .into_iter()
+                .map(owned)
+                .filter(|job| {
+                    key(job).as_ref() == Some(&wanted)
+                        && (job.started, &job.id) <= (selected.started, &selected.id)
+                })
+                .collect(),
+            None => vec![selected],
+        };
+        chain.sort_by(|a, b| a.started.cmp(&b.started).then_with(|| a.id.cmp(&b.id)));
+        chain
+            .into_iter()
+            .map(|job| {
+                let mut usage = Usage::default();
+                for entry in costs
+                    .iter()
+                    .filter(|entry| entry.job.as_deref() == Some(&job.id))
+                {
+                    usage.add(entry.usage());
+                }
+                let revisions = job
+                    .reviews
+                    .iter()
+                    .filter_map(|review| review.verdict.as_ref())
+                    .filter(|verdict| verdict.action == ReviewAction::SentBack)
+                    .map(|verdict| crate::view::Revision {
+                        at: verdict.at,
+                        at_offset: verdict.log_offset,
+                        reason: verdict.reason.clone(),
+                    })
+                    .collect();
+                Ok(crate::view::HistoryEntry {
+                    log_path: self.path(&job.id, "log")?,
+                    started: job.started,
+                    finished: job.finished,
+                    task: job.task,
+                    job_id: job.id,
+                    usage,
+                    revisions,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn conflict_author(&self, id: &str) -> Result<(String, Config)> {
@@ -3611,7 +3734,7 @@ impl Jobs {
     }
 
     pub(crate) fn save_reply(&self, id: &str, text: &str) -> Result<()> {
-        atomic_write(&self.path(id, "md")?, text.as_bytes())
+        atomic_write_private(&self.path(id, "md")?, text.as_bytes())
     }
 
     /// The workspace paths the job's call declared (`paths` or its plan task's), used to
@@ -3865,7 +3988,7 @@ impl Jobs {
     }
 
     fn create_runner_lock(&self, id: &str) -> Result<()> {
-        fs::write(self.path(id, "run")?, RUNNER_LOCK_FORMAT)
+        roomia_platform::fs::write_private(&self.path(id, "run")?, RUNNER_LOCK_FORMAT)
             .context("could not create the runner lock")
     }
 
@@ -3877,10 +4000,7 @@ impl Jobs {
             fcntl::{FcntlArg, fcntl},
         };
 
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.path(id, "run")?)?;
+        let file = roomia_platform::fs::open_private_append(&self.path(id, "run")?, true)?;
         match fcntl(&file, FcntlArg::F_OFD_SETLK(&runner_lock_request())) {
             Ok(_) => Ok(file),
             Err(Errno::EACCES | Errno::EAGAIN) => bail!("job {id} already has a runner"),
@@ -3891,11 +4011,10 @@ impl Jobs {
     /// Elsewhere an advisory lock on the same file marks the runner alive.
     #[cfg(not(target_os = "linux"))]
     fn hold_runner_lock(&self, id: &str) -> Result<File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(self.path(id, "run")?)?;
+        let file = roomia_platform::fs::create_private(
+            OpenOptions::new().create(true).read(true).append(true),
+        )
+        .open(self.path(id, "run")?)?;
         match file.try_lock_file() {
             Ok(()) => Ok(file),
             Err(TryLockError::WouldBlock) => bail!("job {id} already has a runner"),
@@ -4312,7 +4431,7 @@ impl Jobs {
         let reply = fs::read_to_string(&reply_path).unwrap_or_default();
         if !reply.contains(crate::landed_outside::HAND_FIX_HEADING) {
             let text = format!("{}\n\n{text}\n", reply.trim_end());
-            atomic_write(&reply_path, text.trim_start().as_bytes())?;
+            atomic_write_private(&reply_path, text.trim_start().as_bytes())?;
         }
         let head = job
             .merge
@@ -4366,6 +4485,7 @@ impl Jobs {
         outside.sort_unstable_by_key(|(job, _)| (std::cmp::Reverse(job.finished), &job.id));
         crate::merge_queue::MergeRecords {
             parked: Self::parked_from(jobs),
+            jobs: jobs.len(),
             outside: outside
                 .into_iter()
                 .map(|(job, landing)| crate::merge_queue::OutsideMerge {
@@ -4425,15 +4545,19 @@ impl Jobs {
     }
 
     /// Runs `act` under the jobs lock when job `id` can no longer return to its session
-    /// ([`Job::session_ended`]; a job with no record has none). Otherwise returns why not.
-    pub(crate) fn when_session_ended<T>(
+    /// ([`Job::session_ended`]; a job with no record has none), or ended more than
+    /// `retention_days` days before `now` without being queued or running (0: never). Otherwise
+    /// returns why not.
+    pub(crate) fn when_session_ended_or_old<T>(
         &self,
         id: &str,
+        retention_days: u32,
+        now: DateTime<Utc>,
         act: impl FnOnce() -> Result<T>,
     ) -> Result<Result<T, String>> {
         let _lock = self.lock()?;
         match self.read(id) {
-            Ok(job) if !job.session_ended() => {
+            Ok(job) if !job.session_ended() && !job.ended_before_retention(retention_days, now) => {
                 return Ok(Err(format!(
                     "job {id} is {} and may still return to its checkout",
                     format!("{:?}", job.status).to_lowercase()
@@ -4475,6 +4599,9 @@ impl Jobs {
         // C13: the ask of a job stopped at a limit is listed in full.
         if let Some(message) = stopped_message(job) {
             entry["message"] = message.into();
+        }
+        if let Some(reason) = &job.outside_plan_reason {
+            entry["reason"] = reason.as_str().into();
         }
         entry
     }
@@ -4965,6 +5092,9 @@ impl Jobs {
             result["id"] = job.id.clone().into();
             result["chair"] = job.chair.into();
             result["label"] = job.label().into();
+            if let Some(reason) = &job.outside_plan_reason {
+                result["reason"] = reason.as_str().into();
+            }
             if result["account"].is_null() && !job.handoff {
                 result["account"] = job.account.as_deref().unwrap_or(&job.agent).into();
             }
@@ -5224,7 +5354,7 @@ impl Jobs {
         note: &str,
         run: impl FnOnce(&str) -> Result<Value>,
     ) -> Result<Value> {
-        let verdict = review_verdict(ReviewAction::SentBack, note)?;
+        let mut verdict = review_verdict(ReviewAction::SentBack, note)?;
         let (id, log) = {
             let _lock = self.lock()?;
             let mut job = self.review_job(selector)?;
@@ -5234,9 +5364,8 @@ impl Jobs {
                 "job {} has no session to resume",
                 job.id
             );
-            let log = OpenOptions::new()
-                .append(true)
-                .open(self.path(&job.id, "log")?)?;
+            let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, false)?;
+            verdict.log_offset = log.metadata().ok().map(|meta| meta.len());
             let review = job.reviews.last_mut().context("missing review request")?;
             review.receipt = None;
             review.verdict = Some(verdict);
@@ -5367,7 +5496,7 @@ impl Jobs {
                         job.status,
                         job.error.as_deref().unwrap_or("failed")
                     );
-                    atomic_write(&reply, line.as_bytes())?;
+                    atomic_write_private(&reply, line.as_bytes())?;
                 }
                 job.result = Some(json!({
                     "agent": job.agent,
@@ -5681,6 +5810,7 @@ impl Jobs {
             "limit": (job.status == Status::Running).then(|| self.limit_info(job)).flatten(),
             "overrun": job.overrun, "decision": job.decision,
             "plan_id": job.plan_id, "plan_task": job.plan_task,
+            "reason": job.outside_plan_reason,
             "outside_plan_reason": job.outside_plan_reason,
             "model_reason": job.model_reason,
             "parent_session": job.parent_session,
@@ -5717,6 +5847,7 @@ fn review_verdict(action: ReviewAction, reason: &str) -> Result<ReviewVerdict> {
         action,
         reason: reason.into(),
         at: Utc::now(),
+        log_offset: None,
     })
 }
 
@@ -6039,6 +6170,36 @@ fn read_handoff_reply(path: &Path) -> Result<String> {
     Ok(reply)
 }
 
+/// Starts `roomia vault garden --auto` detached after a landing queued vault work (issue 184).
+/// The pass decides by itself whether anything runs — the day's tokens, the free chairs, its
+/// own lock — and the landing never waits on it: a spawn failure only warns.
+fn kick_auto_garden(room: &Path) {
+    let Some(runner) = runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH")) else {
+        return;
+    };
+    let log = || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(room.join("vault-garden-auto.log"))
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null())
+    };
+    let mut command = Command::new(runner);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["vault", "garden", "--auto"])
+        .stdin(Stdio::null())
+        .stdout(log())
+        .stderr(log());
+    if let Err(error) =
+        detach(&mut command).and_then(|()| command.spawn().map(|_| ()).map_err(anyhow::Error::from))
+    {
+        eprintln!("Warning: could not start the auto garden after a landing: {error:#}");
+    }
+}
+
 fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
     let executable = |path: &Path| {
         path.metadata()
@@ -6257,6 +6418,34 @@ pub(crate) fn with_test_output<T>(
     run: impl FnOnce() -> T,
 ) -> T {
     with_output(id, log, cancellable, run)
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+pub(crate) struct UmaskGuard {
+    previous: nix::sys::stat::Mode,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        nix::sys::stat::umask(self.previous);
+    }
+}
+
+/// Sets the process umask to 0 under a lock and restores the previous mask on drop.
+#[cfg(test)]
+#[cfg(unix)]
+pub(crate) fn test_umask_zero() -> UmaskGuard {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = nix::sys::stat::umask(nix::sys::stat::Mode::empty());
+    UmaskGuard {
+        previous,
+        _lock: lock,
+    }
 }
 
 fn with_output<T>(id: &str, log: File, cancellable: bool, run: impl FnOnce() -> T) -> T {
@@ -6664,6 +6853,95 @@ mod tests {
             redact_secrets(b"nothing here"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    fn history_job(
+        jobs: &Jobs,
+        id: &str,
+        account: Option<&str>,
+        session: Option<&str>,
+        minute: i64,
+    ) -> Result<()> {
+        let mut job = Job::running(id.into(), "claude", &Config::default(), id, u32::MAX);
+        job.status = Status::Done;
+        job.account = account.map(str::to_owned);
+        job.session = session.map(str::to_owned);
+        job.started = Utc::now() - chrono::Duration::minutes(100 - minute);
+        job.finished = Some(job.started + chrono::Duration::minutes(1));
+        jobs.save(&job)
+    }
+
+    #[test]
+    fn session_history_groups_only_the_exact_session() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        history_job(&jobs, "h0001", Some("work"), Some("s1"), 1)?;
+        history_job(&jobs, "h0002", Some("work"), Some("s1"), 2)?;
+        history_job(&jobs, "h0003", Some("other"), Some("s1"), 3)?;
+        history_job(&jobs, "h0004", Some("work"), Some("s2"), 4)?;
+        history_job(&jobs, "h0005", Some("work"), Some("s1"), 5)?;
+        history_job(&jobs, "h0006", Some("work"), Some(""), 6)?;
+        history_job(&jobs, "h0007", Some("work"), Some(""), 7)?;
+        history_job(&jobs, "h0008", Some("work"), None, 8)?;
+        let ids = |id: &str| -> Result<Vec<String>> {
+            Ok(jobs
+                .session_history(&room, id)?
+                .into_iter()
+                .map(|entry| entry.job_id)
+                .collect())
+        };
+        assert_eq!(ids("h0005")?, ["h0001", "h0002", "h0005"]);
+        assert_eq!(ids("h0002")?, ["h0001", "h0002"]);
+        assert_eq!(ids("h0003")?, ["h0003"]);
+        assert_eq!(ids("h0006")?, ["h0006"]);
+        assert_eq!(ids("h0007")?, ["h0007"]);
+        assert_eq!(ids("h0008")?, ["h0008"]);
+        let entry = jobs.session_history(&room, "h0004")?.remove(0);
+        assert_eq!(entry.task, "h0004");
+        assert_eq!(entry.log_path, jobs.path("h0004", "log")?);
+        Ok(())
+    }
+
+    #[test]
+    fn session_history_sums_costs_and_attaches_revisions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        history_job(&jobs, "h0001", Some("work"), Some("s1"), 1)?;
+        let mut job = jobs.read("h0001")?;
+        let mut verdict = review_verdict(ReviewAction::SentBack, "tighten it")?;
+        verdict.log_offset = Some(42);
+        job.reviews.push(ReviewRequest {
+            base: "base".into(),
+            commit: "commit".into(),
+            requested: Utc::now(),
+            receipt: None,
+            verdict: Some(verdict),
+        });
+        jobs.save(&job)?;
+        for tokens in [10, 5] {
+            room.log_cost(serde_json::from_value(json!({
+                "time": Utc::now(), "agent": "claude", "account": "work", "model": null,
+                "effort": null, "input_tokens": tokens, "cached_tokens": 1,
+                "output_tokens": 2, "seconds": 1.0, "session": "s1", "job": "h0001",
+            }))?)?;
+        }
+        let entry = jobs.session_history(&room, "h0001")?.remove(0);
+        assert_eq!(
+            entry.usage,
+            Usage {
+                input_tokens: 15,
+                cached_tokens: 2,
+                output_tokens: 4
+            }
+        );
+        assert_eq!(entry.revisions.len(), 1);
+        assert_eq!(entry.revisions[0].reason, "tighten it");
+        assert_eq!(entry.revisions[0].at_offset, Some(42));
+        Ok(())
     }
 
     #[test]
@@ -7797,6 +8075,7 @@ mod tests {
                 action: ReviewAction::Rejected,
                 reason: "no".into(),
                 at: Utc::now(),
+                log_offset: None,
             }),
         });
         assert!(!refused.holds_merge_chair());
@@ -8343,7 +8622,15 @@ mod tests {
         assert_eq!(crate::call_policy::parse_memory("1.5g")?, 3 << 29);
         assert!(RoomPolicy::parse("[room]\nmin_free_mem = \"4\"\n").is_err());
         assert!(RoomPolicy::parse("[room]\nmin_free_mem = 4\n").is_err());
-        assert_eq!(RoomPolicy::parse("")?.min_free_mem, None);
+        // Unset: a quarter of the RAM (nothing where RAM is unreadable); "0" is no limit.
+        assert_eq!(
+            RoomPolicy::parse("")?.min_free_mem,
+            crate::platform::total_memory().map(crate::call_policy::auto_min_free_mem)
+        );
+        assert_eq!(
+            RoomPolicy::parse("[room]\nmin_free_mem = \"0\"\n")?.min_free_mem,
+            Some(0)
+        );
         Ok(())
     }
 
@@ -9709,6 +9996,94 @@ mod tests {
         // A late cost from the handle opened before the move is refused, not split off.
         assert!(room.log_cost(fence_cost("tot3c", 5)).is_err());
         assert_eq!(totals(&after_room)?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_logs_and_provider_output_are_private_even_with_zero_umask() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let _umask = test_umask_zero();
+        let temp = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(temp.path().join("state"));
+        let room = Room::init(temp.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        assert!(!room.path().join("jobs").exists());
+
+        // Production sync path: creates `jobs/`, `<id>.log`, `<id>.json`, `<id>.md`, and writes
+        // raw provider stdout and stderr through `adapter::spawn` -> `jobs::output`.
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "privacy check",
+            |id| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "printf 'provider stdout\\n'; printf 'provider stderr\\n' >&2",
+                ]);
+                let output = crate::adapter::spawn(cmd, Duration::from_secs(5), |_| Ok(()))?;
+                assert!(output.status.success());
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "provider reply", "agent": "codex"}),
+        )?;
+
+        assert_eq!(
+            fs::metadata(room.path().join("jobs"))?.mode() & 0o777,
+            0o700
+        );
+        let log_path = jobs.path(&id, "log")?;
+        assert_eq!(fs::metadata(&log_path)?.mode() & 0o777, 0o600);
+        let log_text = fs::read_to_string(&log_path)?;
+        assert!(log_text.contains("provider stdout"), "{log_text}");
+        assert!(log_text.contains("provider stderr"), "{log_text}");
+        assert_eq!(fs::metadata(jobs.path(&id, "json")?)?.mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(jobs.path(&id, "md")?)?.mode() & 0o777, 0o600);
+
+        // Unfenced path (`create_private_dir`) creates its folder with mode 0700 too.
+        let unfenced_dir = temp.path().join("unfenced/jobs");
+        let unfenced = Jobs::at(unfenced_dir.clone());
+        drop(unfenced.lock()?);
+        assert_eq!(fs::metadata(&unfenced_dir)?.mode() & 0o777, 0o700);
+
+        // Existing 0644 job log is tightened to 0600 when opened for append via `Jobs::run`.
+        let existing_id = "wide1";
+        let existing_log = jobs.path(existing_id, "log")?;
+        fs::write(&existing_log, "older output\n")?;
+        fs::set_permissions(&existing_log, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(fs::metadata(&existing_log)?.mode() & 0o777, 0o644);
+        let mut job = Job::running(
+            existing_id.into(),
+            "codex",
+            &Config::default(),
+            "append privacy check",
+            process::id(),
+        );
+        job.chair = Some(1);
+        job.plan = Some(json!({}));
+        jobs.save(&job)?;
+
+        jobs.run(existing_id, |_, _| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "printf 'appended provider output\\n'"]);
+            let output = crate::adapter::spawn(cmd, Duration::from_secs(5), |_| Ok(()))?;
+            assert!(output.status.success());
+            Ok(json!({"text": "done", "agent": "codex"}))
+        })?;
+
+        assert_eq!(fs::metadata(&existing_log)?.mode() & 0o777, 0o600);
+        let appended = fs::read_to_string(&existing_log)?;
+        assert!(appended.contains("older output\n"), "{appended}");
+        assert!(
+            appended.contains("appended provider output\n"),
+            "{appended}"
+        );
+        assert_eq!(
+            fs::metadata(jobs.path(existing_id, "run")?)?.mode() & 0o777,
+            0o600
+        );
         Ok(())
     }
 }

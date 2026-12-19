@@ -38,6 +38,9 @@ pub(crate) struct Entry {
     /// Agent of each job that is running (seated), for the user-wide chair caps.
     #[serde(default)]
     pub(crate) seated: BTreeMap<String, String>,
+    /// Tokens this room's jobs spent in the five hours before the last write.
+    #[serde(default)]
+    pub(crate) spend_5h: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -663,9 +666,25 @@ pub(crate) fn record(room: &Path, events: &[Event], now: DateTime<Utc>) -> Resul
         entry.jobs.retain(|id, process| process.alive(room, id));
         let jobs = &entry.jobs;
         entry.seated.retain(|id, _| jobs.contains_key(id));
+        entry.spend_5h = spend_5h(room, now);
         entry.updated = Some(updated);
         Ok(())
     })
+}
+
+/// Tokens `room`'s jobs spent in the five hours before `now`, from the cost log the `cost`
+/// tool reads. Input already includes the cached part. 0 when the room or its log cannot be read.
+fn spend_5h(room: &Path, now: DateTime<Utc>) -> u64 {
+    let Ok(costs) = Room::open(room).and_then(|room| room.cost_history()) else {
+        return 0;
+    };
+    let since = now - TimeDelta::hours(5);
+    costs
+        .iter()
+        .filter(|entry| entry.job.is_some() && entry.time >= since)
+        .map(|entry| entry.usage())
+        .map(|usage| usage.input_tokens + usage.output_tokens)
+        .sum()
 }
 
 /// Registers the running and queued jobs a reader of `room` found alive, for jobs started before
@@ -843,6 +862,7 @@ mod tests {
                 "temporary": false,
                 "jobs": {},
                 "seated": {},
+                "spend_5h": 0,
             })
         );
         register_room(&room, now() + TimeDelta::seconds(1))?;
@@ -1025,6 +1045,47 @@ mod tests {
     }
 
     #[test]
+    fn spend_5h_loads_as_zero_and_sums_recent_job_costs() -> Result<()> {
+        // An entry written before the field existed still loads.
+        let old: Entry = serde_json::from_str(r#"{"room": "/elsewhere"}"#)?;
+        assert_eq!(old.spend_5h, 0);
+
+        let dir = tempfile::tempdir()?;
+        let opened = Room::init(dir.path().join("chat"))?;
+        let chat = roomia_platform::fs::canonicalize(opened.path())?;
+        let cost = |job: Option<&str>, tokens: u64, time: DateTime<Utc>| crate::room::CostEntry {
+            time,
+            agent: "codex".into(),
+            account: None,
+            role: None,
+            model: None,
+            effort: None,
+            note: None,
+            input_tokens: tokens,
+            cached_tokens: tokens / 2,
+            output_tokens: 0,
+            seconds: 0.0,
+            session: "session".into(),
+            job: job.map(Into::into),
+            metrics: Default::default(),
+            session_totals: None,
+        };
+        opened.log_cost(cost(Some("job"), 100, now() - TimeDelta::hours(1)))?;
+        opened.log_cost(cost(Some("job"), 50, now()))?;
+        opened.log_cost(cost(Some("job"), 999, now() - TimeDelta::hours(6)))?;
+        opened.log_cost(cost(None, 777, now()))?;
+        let finished = Event::new("abcde", "codex", Status::Done, 0, None, Some(now()));
+        record(&chat, &[finished], now())?;
+        assert_eq!(
+            read_entry(&entry_path(&directory()?, &chat))
+                .unwrap()
+                .spend_5h,
+            150
+        );
+        Ok(())
+    }
+
+    #[test]
     fn lists_live_and_recent_rooms_but_not_stale_gone_or_own_ones() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let registry = dir.path().join("rooms");
@@ -1058,6 +1119,7 @@ mod tests {
                     .map(|(n, process)| (format!("job{n}"), process))
                     .collect(),
                 seated: BTreeMap::new(),
+                spend_5h: 0,
             };
             fs::write(entry_path(&registry, room), serde_json::to_vec(&entry)?)?;
         }
@@ -1116,6 +1178,7 @@ mod tests {
                 .iter()
                 .filter_map(|(id, _, agent)| Some((id.to_string(), (*agent)?.to_string())))
                 .collect(),
+            spend_5h: 0,
         };
         fs::write(
             entry_path(&registry, &own),
@@ -1303,6 +1366,8 @@ mod tests {
                     last_event: Some(old),
                     live_jobs: 3,
                     chairs_busy: 1,
+                    agents: vec!["codex".into()],
+                    spend_5h: 0,
                     leaders: Vec::new(),
                 },
                 RoomEntry {
@@ -1313,6 +1378,8 @@ mod tests {
                     last_event: Some(now()),
                     live_jobs: 0,
                     chairs_busy: 0,
+                    agents: Vec::new(),
+                    spend_5h: 0,
                     leaders: Vec::new(),
                 },
             ]

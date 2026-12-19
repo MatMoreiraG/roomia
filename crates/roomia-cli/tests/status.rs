@@ -13,8 +13,13 @@ fn cli_version_has_prototype_label_and_short_hash_when_available() -> Result<()>
     assert_eq!(long.stdout, short.stdout);
     let version = String::from_utf8(long.stdout)?;
     let version = version.trim();
+    let expected = format!(
+        "roomia {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        roomia_core::stage::CURRENT.label()
+    );
     let suffix = version
-        .strip_prefix("roomia V2p.4.12 (prototype)")
+        .strip_prefix(&expected)
         .expect("the CLI prints the requested version");
     if !suffix.is_empty() {
         assert_eq!(suffix.split_whitespace().count(), 1);
@@ -74,7 +79,7 @@ fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result
         status["rooms"]["rooms"],
         json!([{
             "room": room.path(), "project": "project", "exists": true, "temporary": false,
-            "last_event": null, "live_jobs": 0, "chairs_busy": 0, "leaders": [],
+            "last_event": null, "live_jobs": 0, "chairs_busy": 0, "agents": [], "spend_5h": 0, "leaders": [],
         }])
     );
     assert!(output.stderr.is_empty());

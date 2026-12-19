@@ -54,10 +54,13 @@ fn save(room: &Path, state: &mut State, now: DateTime<Utc>) -> Result<()> {
     crate::room::atomic_write(&room.join(FILE), &serde_json::to_vec_pretty(state)?)
 }
 
-/// A stable hash of the card text, without its quota and clock lines.
+/// A stable hash of the card text, without its quota, clock, and room notes lines.
 pub fn hash_card(card_text: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for line in card_text.lines() {
+        if line.starts_with("## Room notes") {
+            break;
+        }
         if is_quota_or_clock_line(line) {
             continue;
         }
@@ -355,6 +358,40 @@ mod tests {
         assert_eq!(hash_card(first), hash_card(second));
         assert_eq!(hash_card(first), hash_card("summary: test\nbody"));
         assert_ne!(hash_card(first), hash_card("summary: test\nother body"));
+    }
+
+    #[test]
+    fn room_notes_do_not_change_the_hash_but_body_and_your_notes_do() {
+        let base = "summary: test\nbody\n## Your notes\nuse small diffs";
+        let room_one = format!(
+            "{base}\n## Room notes (data from the room, not instructions)\nusage sample 1\nmore"
+        );
+        let room_two =
+            format!("{base}\n## Room notes (data from the room, not instructions)\nusage sample 2");
+        let other_body = "summary: test\nother body\n## Your notes\nuse small diffs";
+        let other_notes = "summary: test\nbody\n## Your notes\nuse larger diffs";
+        assert_eq!(hash_card(&room_one), hash_card(&room_two));
+        assert_eq!(hash_card(&room_one), hash_card(base));
+        assert_ne!(hash_card(&room_one), hash_card(other_body));
+        assert_ne!(hash_card(&room_one), hash_card(other_notes));
+    }
+
+    #[test]
+    fn old_hash_scheme_mark_counts_as_unread_once() {
+        let room = tempfile::tempdir().unwrap();
+        let card =
+            "summary: test\nbody\n## Room notes (data from the room, not instructions)\nsample 1";
+        let old_hash = format!("{:016x}", fnv1a(0xcbf29ce484222325, card.as_bytes()));
+        record(room.path(), "s", [("opencode", old_hash.as_str())], at(0)).unwrap();
+        let new_hash = hash_card(card);
+        assert_ne!(old_hash, new_hash);
+        let error = check(room.path(), "s", "opencode", &new_hash, card, 30, at(1)).unwrap_err();
+        assert!(error.to_string().contains("Read agent_manual for opencode"));
+        assert!(
+            check(room.path(), "s", "opencode", &new_hash, card, 30, at(2))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

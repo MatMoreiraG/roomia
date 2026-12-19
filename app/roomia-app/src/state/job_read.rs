@@ -15,6 +15,10 @@ use roomia_core::{adapter::capture, registry::RoomPaths, room::Room, view};
 
 use super::jobs::{JobDetail, JobRow};
 
+mod chat_tail;
+#[allow(unused_imports)]
+pub use chat_tail::{ChatTail, ReadOutcome, retain_items};
+
 fn open(path: &Path) -> Result<Room, String> {
     super::read::open_room(path, &RoomPaths::read())
 }

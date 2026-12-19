@@ -135,7 +135,7 @@ impl RoomiaApp {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select folder".into()),
+            prompt: Some(text::select_folder().into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = match picked.await {
@@ -158,7 +158,7 @@ impl RoomiaApp {
                     None => None,
                 },
                 Ok(Err(error)) => Some(Err(error.to_string())),
-                Err(error) => Some(Err(format!("Folder picker closed unexpectedly ({error})"))),
+                Err(error) => Some(Err(text::picker_closed(&error.to_string()))),
             };
             // An opened room is registered, which the regular registry poll picks up.
             let _ = this.update_in(cx, |app, window, cx| {
@@ -238,7 +238,7 @@ impl RoomiaApp {
             Some(window) => window.update(cx, |_, _, _| ()).is_ok(),
             None => false,
         };
-        self.head_button("open-settings", Icon::Gear, "Settings", open)
+        self.head_button("open-settings", Icon::Gear, text::settings(), open)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx)))
     }
 
@@ -291,8 +291,8 @@ impl RoomiaApp {
                 ])
             })
             .occlude()
-            .child(row("rooms-menu-new", "New room", Pick::New))
-            .child(row("rooms-menu-open", "Open room", Pick::Open))
+            .child(row("rooms-menu-new", text::new_room(), Pick::New))
+            .child(row("rooms-menu-open", text::open_room(), Pick::Open))
             .into_any_element()
     }
 
@@ -307,7 +307,11 @@ impl RoomiaApp {
         let rooms_button = self.head_button(
             "rooms-menu-button",
             Icon::Folder,
-            if picking { "Opening…" } else { "Rooms" },
+            if picking {
+                text::opening()
+            } else {
+                text::rooms()
+            },
             picking || rooms_open,
         );
         // One folder at a time: while the picker works the button shows it and opens nothing.
@@ -352,7 +356,7 @@ impl RoomiaApp {
                     .gap(px(s.tiny))
                     .child(rooms_button)
                     .child(
-                        self.head_button("open-accounts", Icon::Lock, "Accounts", false)
+                        self.head_button("open-accounts", Icon::Lock, text::accounts(), false)
                             .on_click(cx.listener(|this, _, _, cx| this.open_login(cx))),
                     )
                     .child(self.settings_button(cx))
@@ -360,15 +364,20 @@ impl RoomiaApp {
                         self.head_button(
                             "open-plugins",
                             Icon::Plug,
-                            "Plugins",
+                            text::plugins(),
                             self.plugins_window
                                 .is_some_and(|window| window.update(cx, |_, _, _| ()).is_ok()),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open_plugins(cx))),
                     )
                     .child(
-                        self.head_button("close-sidebar", Icon::Side, "Collapse sidebar", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                        self.head_button(
+                            "close-sidebar",
+                            Icon::Side,
+                            text::collapse_sidebar(),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                     ),
             );
 
@@ -404,7 +413,7 @@ impl RoomiaApp {
                     el.child(
                         div()
                             .text_color(hsla(c.faint))
-                            .child("Filter by name or path"),
+                            .child(text::filter_placeholder()),
                     )
                 })
                 .child(div().flex_1())
@@ -438,7 +447,7 @@ impl RoomiaApp {
         let summary: SharedString = if self.shell.index_loaded() {
             list.summary().into()
         } else {
-            "reading...".into()
+            text::reading().into()
         };
         let label = div()
             .flex()
@@ -449,14 +458,14 @@ impl RoomiaApp {
             .pb(px(s.small))
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
-            .child("Rooms")
+            .child(text::rooms())
             .child(
                 div()
                     .flex()
                     .gap(px(s.small))
                     .child(summary)
                     .when(missing > 0 && show_missing, |el| {
-                        el.child(missing_action("Hide"))
+                        el.child(missing_action(text::hide()))
                     }),
             );
 
@@ -480,9 +489,9 @@ impl RoomiaApp {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(format!("{missing} rooms with missing folders hidden.")),
+                        .child(text::missing_hidden(missing)),
                 )
-                .child(missing_action("Show").flex_none().whitespace_nowrap())
+                .child(missing_action(text::show()).flex_none().whitespace_nowrap())
         });
 
         let count = list.rows.len();
@@ -513,7 +522,7 @@ impl RoomiaApp {
                 .px(px(s.pad + s.small))
                 .text_size(px(s.text_label))
                 .text_color(hsla(c.faint))
-                .child("No rooms yet.")
+                .child(text::no_rooms())
                 .into_any_element()
         } else if visible.is_empty() {
             div()
@@ -523,7 +532,7 @@ impl RoomiaApp {
                 .px(px(s.pad + s.small))
                 .text_size(px(s.text_label))
                 .text_color(hsla(c.faint))
-                .child("No rooms match the filter.")
+                .child(text::no_matches())
                 .into_any_element()
         } else {
             let shown = visible.len();
@@ -569,7 +578,7 @@ impl RoomiaApp {
         let memory = card(
             &theme,
             c.neutral,
-            card_head(&theme, "Room vault", mode.label()).child(arrow),
+            card_head(&theme, text::room_vault(), mode.label()).child(arrow),
             div()
                 .size_full()
                 .rounded(px(theme.radii.button))
@@ -873,6 +882,90 @@ fn room_usage_label(room: &Path) -> Option<SharedString> {
 /// the last toggle, the slide must not replay, so it stays off.
 fn slide_plays(young_ms: Option<u64>, slide_ms: u64, moving: bool) -> bool {
     moving && young_ms.is_some_and(|ms| ms <= slide_ms)
+}
+
+mod text {
+    use roomia_i18n::t;
+
+    pub fn select_folder() -> &'static str {
+        t("sidebar.select_folder", "Select folder")
+    }
+
+    pub fn picker_closed(error: &str) -> String {
+        t(
+            "sidebar.picker_closed",
+            "Folder picker closed unexpectedly ({error})",
+        )
+        .replace("{error}", error)
+    }
+
+    pub fn settings() -> &'static str {
+        t("sidebar.settings", "Settings")
+    }
+
+    pub fn new_room() -> &'static str {
+        t("sidebar.new_room", "New room")
+    }
+
+    pub fn open_room() -> &'static str {
+        t("sidebar.open_room", "Open room")
+    }
+
+    pub fn opening() -> &'static str {
+        t("sidebar.opening", "Opening…")
+    }
+
+    pub fn rooms() -> &'static str {
+        t("sidebar.rooms", "Rooms")
+    }
+
+    pub fn accounts() -> &'static str {
+        t("sidebar.accounts", "Accounts")
+    }
+
+    pub fn plugins() -> &'static str {
+        t("sidebar.plugins", "Plugins")
+    }
+
+    pub fn collapse_sidebar() -> &'static str {
+        t("sidebar.collapse_sidebar", "Collapse sidebar")
+    }
+
+    pub fn filter_placeholder() -> &'static str {
+        t("sidebar.filter_placeholder", "Filter by name or path")
+    }
+
+    pub fn reading() -> &'static str {
+        t("sidebar.reading", "reading...")
+    }
+
+    pub fn hide() -> &'static str {
+        t("sidebar.hide", "Hide")
+    }
+
+    pub fn missing_hidden(missing: usize) -> String {
+        t(
+            "sidebar.missing_hidden",
+            "{missing} rooms with missing folders hidden.",
+        )
+        .replace("{missing}", &missing.to_string())
+    }
+
+    pub fn show() -> &'static str {
+        t("sidebar.show", "Show")
+    }
+
+    pub fn no_rooms() -> &'static str {
+        t("sidebar.no_rooms", "No rooms yet.")
+    }
+
+    pub fn no_matches() -> &'static str {
+        t("sidebar.no_matches", "No rooms match the filter.")
+    }
+
+    pub fn room_vault() -> &'static str {
+        t("sidebar.room_vault", "Room vault")
+    }
 }
 
 #[cfg(test)]
