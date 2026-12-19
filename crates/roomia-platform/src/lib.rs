@@ -1012,19 +1012,30 @@ pub mod programs {
     pub fn install_dirs() -> Vec<PathBuf> {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
         let mut dirs: Vec<PathBuf> = if cfg!(windows) {
-            [
-                ("ProgramW6432", r"Git\cmd"),
-                ("ProgramFiles", r"Git\cmd"),
-                ("ProgramFiles(x86)", r"Git\cmd"),
-                ("LOCALAPPDATA", r"Programs\Git\cmd"),
-                ("SCOOP", r"apps\git\current\cmd"),
-                ("USERPROFILE", r"scoop\apps\git\current\cmd"),
-                ("ProgramData", r"scoop\apps\git\current\cmd"),
-                ("ChocolateyToolsLocation", r"git\cmd"),
-            ]
-            .into_iter()
-            .filter_map(|(base, dir)| Some(var(base)?.join(dir)))
-            .collect()
+            // Windows' own default folders too, for a roomia started with an emptied environment.
+            let program_files = [
+                var("ProgramW6432"),
+                var("ProgramFiles"),
+                Some(r"C:\Program Files".into()),
+                var("ProgramFiles(x86)"),
+                Some(r"C:\Program Files (x86)".into()),
+            ];
+            program_files
+                .into_iter()
+                .flatten()
+                .map(|dir| dir.join(r"Git\cmd"))
+                .chain(
+                    [
+                        ("LOCALAPPDATA", r"Programs\Git\cmd"),
+                        ("SCOOP", r"apps\git\current\cmd"),
+                        ("USERPROFILE", r"scoop\apps\git\current\cmd"),
+                        ("ProgramData", r"scoop\apps\git\current\cmd"),
+                        ("ChocolateyToolsLocation", r"git\cmd"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(base, dir)| Some(var(base)?.join(dir))),
+                )
+                .collect()
         } else {
             // macOS's own /usr/bin/git only works with the command line tools, so the package
             // managers' come first there.
