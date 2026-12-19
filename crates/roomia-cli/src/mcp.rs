@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     io::{BufRead, Write},
     sync::{
@@ -21,7 +21,7 @@ use roomia_core::{
     adapter::Effort,
     call_policy::{CALL_PRESETS, CallPreset, RoomPolicy, parse_duration},
     events, instances,
-    jobs::{JobPolls, JobWait, Jobs},
+    jobs::{JobPolls, JobWait, Jobs, Status},
     leader_mail::{self, Listen, WAIT_TIMEOUT},
     leader_switch,
     names::Names,
@@ -38,7 +38,7 @@ use roomia_core::{
     },
     worker,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     agent_roles, briefing, calls, can_delegate, handoff, human_command,
@@ -423,12 +423,16 @@ fn dispatch(
                 .collect();
             }
             let is_status = params["name"] == "room_status";
+            let has_sections = is_status
+                && params["arguments"]
+                    .get("sections")
+                    .is_some_and(|value| !value.is_null());
             let is_inbox = params["name"] == "inbox";
             if is_inbox && let Ok(reply) = &reply {
                 inbox_through = reply["through_seq"].as_u64();
             }
             let reminder = if is_status {
-                if let Ok(Value::Object(status)) = &mut reply {
+                if !has_sections && let Ok(Value::Object(status)) = &mut reply {
                     status.insert(
                         "briefing".into(),
                         connection.brief(room).unwrap_or_default().into(),
@@ -851,8 +855,16 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     vec![
         tool(
             "room_status",
-            "Read room state. Use compact for active jobs, unread finishes, outside-plan reasons, the merge queue, quotas, and paths to the board and minutes.",
-            json!({"n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES}, "compact": {"type": "boolean", "default": false}}),
+            "Read room state; pass compact for a short view or sections (jobs, chairs, unread, queue) for only those sections plus cap alerts and actionable warnings.",
+            json!({
+                "n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES},
+                "compact": {"type": "boolean", "default": false},
+                "sections": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["jobs", "chairs", "unread", "queue"]},
+                    "description": "Return only the named sections plus cap alerts and actionable warnings, omitting quota windows and role tables."
+                }
+            }),
             &[],
         ),
         call,
@@ -1194,8 +1206,9 @@ fn call_tool(
                     .context("n must be a non-negative integer")?,
                 None => DEFAULT_MINUTES,
             };
+            let sections = parse_status_sections(args.get("sections"))?;
             connection.ensure_trust(room, write)?;
-            room_status(room, compact, n)
+            room_status(room, compact, n, sections.as_deref())
         }
         "call_agent" => tool_call_agent(cx),
         "backlog_approve" => tool_backlog_approve(cx),
@@ -1970,8 +1983,203 @@ pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
     Ok(())
 }
 
-fn room_status(room: &Room, compact: bool, n: usize) -> Result<Value> {
-    let mut permissions = agent_roles(room)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusSection {
+    Jobs,
+    Chairs,
+    Unread,
+    Queue,
+}
+
+impl StatusSection {
+    const VALID: &str = "jobs, chairs, unread, queue";
+
+    fn parse(name: &str) -> Result<Self> {
+        match name {
+            "jobs" => Ok(Self::Jobs),
+            "chairs" => Ok(Self::Chairs),
+            "unread" => Ok(Self::Unread),
+            "queue" => Ok(Self::Queue),
+            other => bail!(
+                "unknown section {other:?}; valid sections are: {}",
+                Self::VALID
+            ),
+        }
+    }
+}
+
+fn parse_status_sections(value: Option<&Value>) -> Result<Option<Vec<StatusSection>>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let items = value.as_array().with_context(|| {
+        format!(
+            "sections must be an array of section names ({})",
+            StatusSection::VALID
+        )
+    })?;
+    items
+        .iter()
+        .map(|item| {
+            let name = item.as_str().with_context(|| {
+                format!(
+                    "sections must contain only strings ({})",
+                    StatusSection::VALID
+                )
+            })?;
+            StatusSection::parse(name)
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+fn reading_upper_used(reading: Reading) -> Option<f32> {
+    match reading {
+        Reading::Exact(value) | Reading::Estimate(value) | Reading::Range(_, value) => Some(value),
+        Reading::Limited => Some(100.0),
+        Reading::Unknown => None,
+    }
+}
+
+fn status_cap_alerts(view: &RoomView, now: DateTime<Utc>) -> Vec<Value> {
+    let mut alerts = Vec::new();
+    for group in &view.quotas {
+        if let Some(error) = group.quota.limits.error() {
+            alerts.push(json!({
+                "account": group.account,
+                "kind": "refused_cap",
+                "message": format!("{}: invalid quota limits: {error}", group.account),
+            }));
+        }
+        if let Some(warning) = group.quota.limits.warning() {
+            alerts.push(json!({
+                "account": group.account,
+                "kind": "cap_warning",
+                "message": format!("{}: {warning}", group.account),
+            }));
+        }
+        let windows = instances::account_windows(&group.quota, &group.providers, now);
+        for window in &windows {
+            if window.resets_at.is_some_and(|reset| reset <= now) {
+                continue;
+            }
+            if let Some(limit) = group.quota.limit_for(window) {
+                if limit.reached(window.used) {
+                    alerts.push(json!({
+                        "account": group.account,
+                        "window": window.name,
+                        "kind": "refused_cap",
+                        "cap": limit.cap,
+                        "message": format!(
+                            "{}: quota cap reached ({})",
+                            group.account,
+                            limit.display(window)
+                        ),
+                    }));
+                } else if limit.ask.is_some_and(|ask| {
+                    reading_upper_used(window.used).is_some_and(|used| used >= f32::from(ask))
+                }) {
+                    alerts.push(json!({
+                        "account": group.account,
+                        "window": window.name,
+                        "kind": "ask_reached",
+                        "ask": limit.ask,
+                        "cap": limit.cap,
+                        "message": format!(
+                            "{}: quota ask level reached ({})",
+                            group.account,
+                            limit.display(window)
+                        ),
+                    }));
+                }
+            } else if matches!(window.used, Reading::Limited)
+                || ((window.is_five_hour() || window.is_weekly())
+                    && reading_upper_used(window.used)
+                        .is_some_and(|used| used >= QUOTA_STOP_PERCENT))
+            {
+                alerts.push(json!({
+                    "account": group.account,
+                    "window": window.name,
+                    "kind": "refused_cap",
+                    "message": format!(
+                        "{}: {} quota is {}",
+                        group.account, window.name, window.used
+                    ),
+                }));
+            }
+        }
+    }
+    alerts
+}
+
+fn status_warnings(room: &Room, view: &RoomView, cap_alerts: &[Value]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !view.trusted {
+        warnings.push(trust::notice(room));
+    }
+    for alert in cap_alerts {
+        if alert["kind"] == "refused_cap"
+            && let Some(message) = alert["message"].as_str()
+        {
+            warnings.push(message.to_owned());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut blocked = 0usize;
+    let mut failed = 0usize;
+    for job in view.jobs.iter().chain(view.unread.iter()) {
+        if !seen.insert(job.id.as_str()) {
+            continue;
+        }
+        match job.status {
+            Status::Blocked => blocked += 1,
+            Status::Failed | Status::Timeout => failed += 1,
+            Status::LimitHit | Status::StoppedAtLimit => {
+                warnings.push(format!("{}: stopped or refused at limit", job.id));
+            }
+            _ => {}
+        }
+        for warning in &job.warnings {
+            warnings.push(format!("{}: {warning}", job.id));
+        }
+        if let Ok(raw) = std::fs::read(room.path().join("jobs").join(format!("{}.json", job.id)))
+            && let Ok(record) = serde_json::from_slice::<Value>(&raw)
+            && let Some(reason) = record["role_downgraded"].as_str()
+        {
+            warnings.push(format!("{}: role downgraded ({reason})", job.id));
+        }
+    }
+    if blocked > 0 || failed > 0 {
+        let mut parts = Vec::new();
+        if blocked > 0 {
+            parts.push(format!(
+                "{blocked} blocked {}",
+                if blocked == 1 { "job" } else { "jobs" }
+            ));
+        }
+        if failed > 0 {
+            parts.push(format!(
+                "{failed} failed {}",
+                if failed == 1 { "job" } else { "jobs" }
+            ));
+        }
+        warnings.push(parts.join(", "));
+    }
+    if let Some(issue) = &view.leader_issue {
+        warnings.push(issue.clone());
+    }
+    for issue in &view.account_issues {
+        warnings.push(format!("{}: {}", issue.account, issue.error));
+    }
+    warnings
+}
+
+fn room_status(
+    room: &Room,
+    compact: bool,
+    n: usize,
+    sections: Option<&[StatusSection]>,
+) -> Result<Value> {
     let now = Utc::now();
     // Refresh reconciles and reads the jobs under the same lock.
     let view = RoomView::build(
@@ -1982,6 +2190,47 @@ fn room_status(room: &Room, compact: bool, n: usize) -> Result<Value> {
             progress_bytes: 0,
         },
     )?;
+    if let Some(sections) = sections {
+        let mut reply = Map::new();
+        for section in sections {
+            match section {
+                StatusSection::Jobs => {
+                    let jobs: Vec<_> = view
+                        .jobs
+                        .iter()
+                        .filter(|job| !compact || job.status.pending())
+                        .map(view_json::job_entry)
+                        .collect();
+                    reply.insert("jobs".into(), json!(jobs));
+                }
+                StatusSection::Chairs => {
+                    reply.insert("chairs".into(), json!(view.chairs.total));
+                }
+                StatusSection::Unread => {
+                    let unread: Vec<_> = view
+                        .unread
+                        .iter()
+                        .take(10)
+                        .map(|job| view_json::unread_entry(job, now))
+                        .collect();
+                    reply.insert("unread_jobs".into(), json!(unread));
+                }
+                StatusSection::Queue => {
+                    let merge_queue = match &view.merge_queue {
+                        Ok(queue) => json!(queue),
+                        Err(error) => json!({"error": error}),
+                    };
+                    reply.insert("merge_queue".into(), merge_queue);
+                }
+            }
+        }
+        let cap_alerts = status_cap_alerts(&view, now);
+        let warnings = status_warnings(room, &view, &cap_alerts);
+        reply.insert("cap_alerts".into(), json!(cap_alerts));
+        reply.insert("warnings".into(), json!(warnings));
+        return Ok(Value::Object(reply));
+    }
+    let mut permissions = agent_roles(room)?;
     permissions
         .as_object_mut()
         .expect("agent status is an object")

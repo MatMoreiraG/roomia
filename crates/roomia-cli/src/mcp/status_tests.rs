@@ -40,7 +40,7 @@ fn room_status_includes_active_phase_text() {
             let lock = fs::File::create(jobs.join("working.run")).unwrap();
             lock.lock_file().unwrap();
             for compact in [true, false] {
-                let status = room_status(&room, compact, 1).unwrap();
+                let status = room_status(&room, compact, 1, None).unwrap();
                 assert_eq!(status["jobs"][0]["label"], "chair 1");
                 assert_eq!(status["jobs"][0]["phase"], record["phase"]);
             }
@@ -164,7 +164,7 @@ fn compare_status(home: &Path) -> Result<()> {
             .flat_map(|object| object.as_object().unwrap().clone())
             .collect();
             assert_eq!(
-                room_status(fixture, compact, 1)?,
+                room_status(fixture, compact, 1, None)?,
                 Value::Object(expected),
                 "{name} {mode}"
             );
@@ -197,6 +197,171 @@ fn startup_instructions_withhold_room_notes_until_trusted() {
             assert!(text.contains(MARKER), "{text}");
             assert!(!text.contains(UNTRUSTED_ROOM), "{text}");
             assert!(text.contains("<roomia-leader-card>"), "{text}");
+        },
+    );
+}
+
+#[test]
+fn room_status_sections_jobs_omits_quotas_and_roles_and_keeps_alerts() {
+    crate::with_test_home(
+        "mcp::status_tests::room_status_sections_jobs_omits_quotas_and_roles_and_keeps_alerts",
+        |home| {
+            let room = Room::init(home.join("room")).unwrap();
+            let config = home.join(".config/roomia");
+            fs::create_dir_all(&config).unwrap();
+            fs::write(config.join("budgets.toml"), "[codex]\nfive_hour_cap = 50\n").unwrap();
+            let sessions = home.join(".codex/sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            fs::write(
+                sessions.join("rollout-quota.jsonl"),
+                json!({"rate_limits": {
+                    "primary": {"used_percent": 80},
+                    "secondary": {"used_percent": 20}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+
+            let jobs = room.path().join("jobs");
+            fs::create_dir_all(&jobs).unwrap();
+            let started = Utc::now() - TimeDelta::minutes(5);
+            let running = json!({
+                "id": "working", "chair": 1, "agent": "codex", "status": "running",
+                "started": started, "pid": u32::MAX - 1, "task": "Apply fix",
+                "role_downgraded": "ran as junior without expected_shell",
+            });
+            fs::write(
+                jobs.join("working.json"),
+                serde_json::to_vec(&running).unwrap(),
+            )
+            .unwrap();
+            let lock = fs::File::create(jobs.join("working.run")).unwrap();
+            lock.lock_file().unwrap();
+
+            let blocked = json!({
+                "id": "blocked1", "chair": 2, "agent": "codex", "status": "blocked",
+                "started": started, "finished": Utc::now(), "pid": u32::MAX - 1,
+                "task": "Blocked task",
+            });
+            fs::write(
+                jobs.join("blocked1.json"),
+                serde_json::to_vec(&blocked).unwrap(),
+            )
+            .unwrap();
+
+            let failed = json!({
+                "id": "failed1", "chair": 3, "agent": "codex", "status": "failed",
+                "started": started, "finished": Utc::now(), "pid": u32::MAX - 1,
+                "task": "Failed task",
+            });
+            fs::write(
+                jobs.join("failed1.json"),
+                serde_json::to_vec(&failed).unwrap(),
+            )
+            .unwrap();
+
+            let connection = Connection {
+                called_agent: true,
+                ..Connection::default()
+            };
+            let params = json!({"name": "room_status", "arguments": {"sections": ["jobs"]}});
+            let status = call_tool(&room, &params, &connection, &|_| {}, "1", &mut None).unwrap();
+
+            assert!(status.get("jobs").is_some(), "{status}");
+            assert!(status.get("quotas").is_none(), "{status}");
+            assert!(status.get("agents").is_none(), "{status}");
+            assert!(status.get("chairs").is_none(), "{status}");
+            assert!(status.get("unread_jobs").is_none(), "{status}");
+            assert!(status.get("merge_queue").is_none(), "{status}");
+            assert!(status.get("board").is_none(), "{status}");
+            assert!(status.get("briefing").is_none(), "{status}");
+
+            let cap_alerts = status["cap_alerts"].as_array().unwrap();
+            assert!(
+                cap_alerts
+                    .iter()
+                    .any(|alert| alert["account"] == "codex" && alert["kind"] == "refused_cap"),
+                "{cap_alerts:?}"
+            );
+            let warnings: Vec<_> = status["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(
+                warnings.iter().any(|w| w.contains("role downgraded")),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings.iter().any(|w| w.contains("quota cap reached")),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("1 blocked job, 1 failed job")),
+                "{warnings:?}"
+            );
+
+            let other_params = json!({
+                "name": "room_status",
+                "arguments": {"sections": ["chairs", "unread", "queue"]}
+            });
+            let other =
+                call_tool(&room, &other_params, &connection, &|_| {}, "2", &mut None).unwrap();
+            assert!(other.get("chairs").is_some(), "{other}");
+            assert!(other.get("unread_jobs").is_some(), "{other}");
+            assert!(other.get("merge_queue").is_some(), "{other}");
+            assert!(other.get("jobs").is_none(), "{other}");
+            assert!(other.get("quotas").is_none(), "{other}");
+            assert!(other.get("agents").is_none(), "{other}");
+        },
+    );
+}
+
+#[test]
+fn room_status_without_sections_matches_current_output() {
+    crate::with_test_home(
+        "mcp::status_tests::room_status_without_sections_matches_current_output",
+        |home| {
+            let room = Room::init(home.join("room")).unwrap();
+            let connection = Connection {
+                called_agent: true,
+                ..Connection::default()
+            };
+            for compact in [false, true] {
+                let params = json!({"name": "room_status", "arguments": {"compact": compact}});
+                let via_tool =
+                    call_tool(&room, &params, &connection, &|_| {}, "1", &mut None).unwrap();
+                let direct = room_status(&room, compact, DEFAULT_MINUTES, None).unwrap();
+                assert_eq!(via_tool, direct);
+                assert!(via_tool.get("quotas").is_some());
+                assert!(via_tool.get("agents").is_some());
+                assert!(via_tool.get("cap_alerts").is_none());
+            }
+        },
+    );
+}
+
+#[test]
+fn room_status_unknown_section_errors() {
+    crate::with_test_home(
+        "mcp::status_tests::room_status_unknown_section_errors",
+        |home| {
+            let room = Room::init(home.join("room")).unwrap();
+            let connection = Connection {
+                called_agent: true,
+                ..Connection::default()
+            };
+            let params = json!({"name": "room_status", "arguments": {"sections": ["bogus"]}});
+            let err = call_tool(&room, &params, &connection, &|_| {}, "1", &mut None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("bogus"), "{err}");
+            for valid in ["jobs", "chairs", "unread", "queue"] {
+                assert!(err.contains(valid), "{err}");
+            }
         },
     );
 }
