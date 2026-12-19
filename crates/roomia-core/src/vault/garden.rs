@@ -888,12 +888,6 @@ impl Vault {
             .unwrap_or_default()
     }
 
-    /// `git diff checked..HEAD -- path`, when `checked` is a commit and the diff is short.
-    fn refresh_diff(&self, checked: &str, path: &str) -> Option<String> {
-        let diff = self.refresh_diff_full(checked, path)?;
-        (diff.lines().count() <= DIFF_LINES).then_some(diff)
-    }
-
     /// `git diff checked..HEAD -- path` without the [`DIFF_LINES`] cap; `None` when empty.
     fn refresh_diff_full(&self, checked: &str, path: &str) -> Option<String> {
         let range = format!("{checked}..HEAD");
@@ -951,8 +945,33 @@ impl Vault {
         Ok(out)
     }
 
-    /// The prompt of one garden job (see the module docs).
+    /// The prompt of one garden job (see the module docs). A refresh whose diff goes in
+    /// several chunks ([`Self::refresh_chunks`]) gets one packet per chunk, in order, as
+    /// [`Self::garden_refresh`] sends them; later chunks show the note as it was before the
+    /// refresh, not as each reply leaves it.
     pub fn garden_packet(&self, batch: &Batch, inventory: &Inventory) -> Result<String> {
+        if let [item] = batch.items.as_slice()
+            && item.refresh
+        {
+            let chunks = self.refresh_chunks(item)?;
+            if chunks.len() > 1 {
+                let text = fs::read_to_string(self.root.join(&item.note))
+                    .with_context(|| format!("could not read the note {}", item.note))?;
+                let total = chunks.len();
+                let mut out = String::new();
+                for (index, chunk) in chunks.iter().enumerate() {
+                    out.push_str(&self.chunk_packet(
+                        item,
+                        inventory,
+                        &text,
+                        chunk,
+                        index + 1,
+                        total,
+                    )?);
+                }
+                return Ok(out);
+            }
+        }
         let mut out = packet_head();
         out.push_str(&notes_line(batch.items.len()));
         for (index, item) in batch.items.iter().enumerate() {
@@ -963,22 +982,44 @@ impl Vault {
     }
 
     /// What each batch of `batches` would cost, for [`garden_summary`]: the packet
-    /// [`Vault::garden_packet`] builds, measured once per note. Reads notes, sources and `git
-    /// log` like the packet does; calls no agent. Blocking.
+    /// [`Vault::garden_packet`] builds, measured once per note — and once per diff chunk of
+    /// a refresh sent in chunks, so the estimate counts every call. Reads notes, sources and
+    /// `git log` like the packet does; calls no agent. Blocking.
     pub fn garden_costs(&self, batches: &[Batch], inventory: &Inventory) -> Result<Vec<BatchCost>> {
         let head = packet_head().len();
         batches
             .iter()
             .map(|batch| {
+                let mut calls = Vec::with_capacity(batch.items.len());
                 let items = batch
                     .items
                     .iter()
                     .enumerate()
-                    .map(|(index, item)| {
+                    .map(|(index, item)| -> Result<usize> {
+                        let chunks = self.refresh_chunks(item)?;
+                        if chunks.len() > 1 {
+                            // One call per chunk, each a whole packet; `chars` holds them
+                            // all, so keep everything but the one head and notes line the
+                            // estimate adds for the batch, and count every call.
+                            let text = fs::read_to_string(self.root.join(&item.note))
+                                .with_context(|| {
+                                    format!("could not read the note {}", item.note)
+                                })?;
+                            let total = chunks.len();
+                            let mut chars = 0;
+                            for (index, chunk) in chunks.iter().enumerate() {
+                                chars += self
+                                    .chunk_packet(item, inventory, &text, chunk, index + 1, total)?
+                                    .len();
+                            }
+                            calls.push(total);
+                            return Ok(chars - head - notes_line(1).len());
+                        }
+                        calls.push(1);
                         Ok(1 + self.item_packet(index + 1, item, inventory)?.len())
                     })
                     .collect::<Result<Vec<usize>>>()?;
-                Ok(BatchCost { head, items })
+                Ok(BatchCost { head, items, calls })
             })
             .collect()
     }
@@ -1064,17 +1105,31 @@ impl Vault {
         if matches!(item.kind, Kind::Module | Kind::Command | Kind::Concept) {
             return Ok(out);
         }
+        // The diff to show: the given chunk, or for a refresh without one the first of its
+        // chunks (a diff over [`DIFF_LINES`] goes one chunk per call, so this packet is call 1).
         let diff = match chunk {
-            Some((chunk, _, _)) => Some(chunk.to_owned()),
+            Some((chunk, index, total)) => Some((chunk.to_owned(), Some((index, total)))),
             None => item
                 .refresh
                 .then(|| note.checked())
                 .flatten()
-                .and_then(|checked| self.refresh_diff(checked, source)),
+                .and_then(|checked| self.refresh_diff_full(checked, source))
+                .map(|diff| diff_chunks(&diff))
+                .and_then(|chunks| match chunks.len() {
+                    0 => None,
+                    1 => chunks.into_iter().next().map(|one| (one, None)),
+                    _ => {
+                        let total = chunks.len();
+                        chunks
+                            .into_iter()
+                            .next()
+                            .map(|first| (first, Some((1, total))))
+                    }
+                }),
         };
-        if let Some(diff) = diff {
-            match chunk {
-                Some((_, index, total)) => {
+        if let Some((diff, part)) = diff {
+            match part {
+                Some((index, total)) => {
                     let _ = writeln!(
                         out,
                         "Changes to `{source}` since the note was checked (part {index} of {total}):"
@@ -1332,8 +1387,11 @@ fn notes_line(notes: usize) -> String {
 pub struct BatchCost {
     /// Characters of the packet's head ([`Vault::garden_packet`] before its notes line).
     pub head: usize,
-    /// Characters each note adds, in batch order (its blank line included).
+    /// Characters each note adds, in batch order (its blank line included; for a refresh sent
+    /// in chunks, every chunk's packet less the one head and notes line counted once).
     pub items: Vec<usize>,
+    /// Note-writing calls each note makes: 1, or one per diff chunk of a chunked refresh.
+    pub calls: Vec<usize>,
 }
 
 impl BatchCost {
@@ -1345,7 +1403,10 @@ impl BatchCost {
             return 0;
         }
         let len = self.head + notes_line(notes).len() + self.items[..notes].iter().sum::<usize>();
-        estimate_from_len(len, notes)
+        let calls: usize = (0..notes)
+            .map(|index| self.calls.get(index).copied().unwrap_or(1))
+            .sum();
+        estimate_from_len(len, calls)
     }
 
     /// [`Self::estimate`] for the batch's notes at `picked` (indexes into `items`), the packet
@@ -1362,7 +1423,11 @@ impl BatchCost {
         let len = self.head
             + notes_line(picked.len()).len()
             + picked.iter().map(|&index| self.items[index]).sum::<usize>();
-        estimate_from_len(len, picked.len())
+        let calls: usize = picked
+            .iter()
+            .map(|&index| self.calls.get(index).copied().unwrap_or(1))
+            .sum();
+        estimate_from_len(len, calls)
     }
 }
 

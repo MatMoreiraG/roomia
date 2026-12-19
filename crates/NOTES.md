@@ -651,7 +651,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   `[vault] garden_daily_tokens` (default 300,000; 0 turns gardening off). A refresh sends
   `git diff checked..HEAD` instead of the source; a diff over 300 lines is sent in chunks of at
   most 300 lines, one call each, applied in order and committed once (`garden::diff_chunks`,
-  `Vault::garden_refresh`). The batches run side by side on `garden.max_parallel` workers
+  `Vault::garden_refresh`), and the plan's token estimate counts every chunk (`BatchCost::calls`). The batches run side by side on `garden.max_parallel` workers
   (settings.json, default 1, 1-8), never more than the room's free chairs (`Jobs::free_chairs`,
   the `occupies_chair` count of `schedule_with`); a batch that fails does not stop the others.
   Done: `garden::auto_batches` picks a batch by itself for each source folder with
