@@ -3917,6 +3917,10 @@ mod tests {
         );
         assert!(!seen.contains("This call is read-only."), "{seen}");
 
+        // Senior is switched off by default outside Linux, so the senior half runs only there.
+        if !cfg!(target_os = "linux") {
+            return Ok(());
+        }
         // Senior writable own-checkout call with report on.
         let (temp, room, project) = git_room()?;
         Vault::init(room.path(), &project)?;
