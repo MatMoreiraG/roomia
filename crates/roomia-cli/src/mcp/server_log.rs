@@ -4,17 +4,21 @@
 //! Logging never fails the server: an unwritable room just leaves no line.
 
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{Mutex, PoisonError},
 };
 
 use chrono::{SecondsFormat, Utc};
+use roomia_core::platform::os::process::{Identity, is_running};
 
 pub(super) const FILE: &str = "mcp.log";
 /// Past this size the log moves to `mcp.log.old`, which keeps one previous log.
 const MAX_BYTES: u64 = 256 * 1024;
+/// The end of the log that [`killed`] reads; the status line asks often.
+const TAIL_BYTES: u64 = 64 * 1024;
 
 /// Append one line, stamped with the time and this process id.
 pub(super) fn line(room: &Path, text: &str) {
@@ -61,6 +65,66 @@ pub(super) fn ended(room: &Path, read: &anyhow::Result<()>) {
         Ok(()) => line(room, "exit: stdin closed (the client ended the connection)"),
         Err(error) => line(room, &format!("exit: reading stdin failed: {error:#}")),
     }
+}
+
+/// Whether the newest leader server was killed by a signal (see [`killed_in`]). A missing,
+/// empty or unreadable log is `false`.
+pub(crate) fn killed(room: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(room.join(FILE)) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return false;
+    };
+    let start = len.saturating_sub(TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.take(TAIL_BYTES).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // A tail that starts inside a line begins with the rest of that line: skip it.
+    let text = if start > 0 {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        text.as_str()
+    };
+    killed_in(text, |pid| is_running(Identity { pid, birth: None }))
+}
+
+/// True when the newest `start` line has no `exit` after it from its pid, and no pid with a
+/// `start` and no later `exit` is alive. Lines that do not parse are skipped.
+fn killed_in(text: &str, alive: impl Fn(u32) -> bool) -> bool {
+    // Each pid with a `start`: whether no `exit` has come after its latest `start`.
+    let mut open: HashMap<u32, bool> = HashMap::new();
+    let mut newest = None;
+    for text_line in text.lines() {
+        let words: Vec<&str> = text_line.split_whitespace().collect();
+        let &[_, "pid", pid, kind, ..] = words.as_slice() else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        match kind {
+            "start" => {
+                open.insert(pid, true);
+                newest = Some(pid);
+            }
+            "exit:" => {
+                if let Some(state) = open.get_mut(&pid) {
+                    *state = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(newest) = newest else {
+        return false;
+    };
+    open.get(&newest) == Some(&true) && open.iter().all(|(&pid, &open)| !open || !alive(pid))
 }
 
 /// The room whose log the panic hook writes to; set once per process by [`log_panics`].
@@ -118,5 +182,55 @@ mod tests {
     #[test]
     fn an_unwritable_room_is_ignored() {
         line(Path::new("/nonexistent/roomia-room"), "start");
+    }
+
+    #[test]
+    fn a_killed_server_is_seen_once_its_process_is_gone() {
+        let log = "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n";
+        assert!(killed_in(log, |_| false));
+        assert!(!killed_in(log, |pid| pid == 10));
+    }
+
+    #[test]
+    fn a_clean_exit_is_not_a_kill() {
+        let log = concat!(
+            "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
+            "2026-12-19T14:07:55Z pid 10 exit: stdin closed (the client ended the connection)\n",
+        );
+        assert!(!killed_in(log, |_| false));
+    }
+
+    #[test]
+    fn an_older_kill_with_a_newer_server_is_not_a_kill() {
+        let log = concat!(
+            "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
+            "2026-12-19T14:08:53Z pid 20 start parent 9 oom_score_adj 200\n",
+        );
+        assert!(!killed_in(log, |pid| pid == 20), "a live newer server");
+        let exited = concat!(
+            "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
+            "2026-12-19T14:08:53Z pid 20 start parent 9 oom_score_adj 200\n",
+            "2026-12-19T14:09:53Z pid 20 exit: stdin closed (the client ended the connection)\n",
+        );
+        assert!(!killed_in(exited, |_| false), "a newer clean exit");
+    }
+
+    #[test]
+    fn a_live_server_is_not_a_kill() {
+        let log = "2026-12-19T14:07:53Z pid 20 start parent 9 oom_score_adj 200\n";
+        assert!(!killed_in(log, |pid| pid == 20));
+    }
+
+    #[test]
+    fn an_empty_log_is_not_a_kill() {
+        assert!(!killed_in("", |_| false));
+        assert!(!killed(Path::new("/nonexistent/roomia-room")));
+    }
+
+    #[test]
+    fn unparsable_lines_are_skipped() {
+        let log = "garbage\n2026-12-19T14:07:53Z pid x start\npanic: pid 1 panicked\n\
+                   2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n";
+        assert!(killed_in(log, |_| false));
     }
 }
