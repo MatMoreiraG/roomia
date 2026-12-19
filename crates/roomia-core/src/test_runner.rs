@@ -1941,7 +1941,10 @@ mod tests {
         assert_eq!(outcome.state, TestState::PassedOnRetry);
         assert!(outcome.commands[0].retried);
         assert_eq!(outcome.commands[0].status, Some(0));
-        let first = outcome.commands[0].first_failure.clone().unwrap_or_default();
+        let first = outcome.commands[0]
+            .first_failure
+            .clone()
+            .unwrap_or_default();
         assert!(first.contains("first-broke"), "{first:?}");
         assert!(!outcome.commands[0].excerpt.contains("first-broke"));
         Ok(())
