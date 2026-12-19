@@ -21,7 +21,6 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
-    process::Command,
     time::UNIX_EPOCH,
 };
 
@@ -182,7 +181,7 @@ impl NoteSource for DiskSource<'_> {
 
 /// `git rev-parse --verify HEAD` in `dir`; `None` outside git or before the first commit.
 pub fn git_head(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = roomia_platform::programs::git()
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .current_dir(dir)
         .output()
@@ -195,7 +194,7 @@ pub fn git_head(dir: &Path) -> Option<String> {
 /// may sit inside a larger repository). `None` when git cannot tell (a commit is gone): the stat
 /// walk still catches every changed file, it only costs more.
 pub fn git_changed(dir: &Path, old: &str, new: &str) -> Option<Vec<String>> {
-    let out = Command::new("git")
+    let out = roomia_platform::programs::git()
         .args([
             "-c",
             "core.quotePath=false",

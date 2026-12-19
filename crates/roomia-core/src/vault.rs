@@ -948,7 +948,7 @@ impl Vault {
 
     /// Git in the vault with no user or system configuration and roomia as the committer.
     fn vault_git(&self) -> Command {
-        let mut command = Command::new("git");
+        let mut command = roomia_platform::programs::git();
         command
             .current_dir(&self.root)
             .stdin(Stdio::null())
@@ -1351,7 +1351,7 @@ pub(crate) fn project_git(workspace: &Path) -> Command {
     #[cfg(test)]
     let mut command = crate::test_git(workspace);
     #[cfg(not(test))]
-    let mut command = Command::new("git");
+    let mut command = roomia_platform::programs::git();
     command
         .current_dir(workspace)
         .stdin(Stdio::null())

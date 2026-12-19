@@ -118,24 +118,23 @@ mod os {
     }
 }
 
-/// roomwrap next to roomia's own executable, else the first one on `PATH`.
+/// roomwrap next to roomia's own executable, else in the system's install folders. Never from
+/// `PATH`, where a folder an agent can write could hold another one.
 pub fn find_roomwrap() -> Option<PathBuf> {
     let beside = std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.join(os::BINARY)));
-    let on_path = std::env::var_os("PATH").into_iter().flat_map(|path| {
-        std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(os::BINARY))
-            .collect::<Vec<_>>()
-    });
-    beside.into_iter().chain(on_path).find(|bin| bin.is_file())
+        .and_then(|exe| Some(exe.parent()?.to_path_buf()));
+    let dirs: Vec<PathBuf> = beside
+        .into_iter()
+        .chain(roomia_platform::programs::install_dirs())
+        .collect();
+    roomia_platform::programs::find("roomwrap", &dirs)
 }
 
 fn roomwrap() -> Result<PathBuf> {
     find_roomwrap().with_context(|| {
         format!(
-            "{}, roomia's sandbox, was not found next to roomia or on PATH (see INSTALL.md)",
+            "{}, roomia's sandbox, was not found next to roomia or in the system's program folders (see INSTALL.md)",
             os::BINARY
         )
     })
@@ -172,12 +171,15 @@ pub(super) fn prepare_test_sandbox(
     })
 }
 
-/// roomia's own folder and roomwrap's must not be writable from inside: a program put there would
-/// run outside the sandbox on the next call (roomwrap.exe and git.exe are looked up next to
-/// roomia first).
+/// The folders of roomia, roomwrap and Git must not be writable from inside: a program put there
+/// would run outside the sandbox on the next call.
 fn ensure_programs_stay_read_only(roomwrap: &Path, mounts: &Mounts) -> Result<()> {
     let own = std::env::current_exe()?;
-    for program in [own.as_path(), roomwrap] {
+    let git = roomia_platform::programs::git_path();
+    for program in [Some(own.as_path()), Some(roomwrap), git.as_deref()]
+        .into_iter()
+        .flatten()
+    {
         let Some(dir) = program.parent() else {
             continue;
         };
@@ -1000,7 +1002,7 @@ mod roomwrap_tests {
         }
         assert!(
             std::env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none(),
-            "roomwrap.exe is required here but was not found next to the test or on PATH"
+            "roomwrap.exe is required here but was not found next to the test or in the program folders"
         );
         eprintln!("skipping: roomwrap.exe not found");
         false

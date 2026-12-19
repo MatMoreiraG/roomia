@@ -1628,7 +1628,7 @@ fn write_maps(
 // ---------------------------------------------------------------------------
 
 fn vault_git(root: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
+    let mut command = roomia_platform::programs::git();
     command
         .current_dir(root)
         .stdin(std::process::Stdio::null())
