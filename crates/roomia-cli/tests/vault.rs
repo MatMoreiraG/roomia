@@ -905,16 +905,33 @@ fn garden_fixture(
     settings: Option<&str>,
     fake: &str,
 ) -> Result<()> {
-    // Scaffold files this size as stubs so the garden picks one up.
-    fs::write(
-        project.path().join("src/lib.rs"),
-        "// Fixture source.\n".repeat(roomia_core::scaffold::BRIEF_MAX_LINES),
-    )?;
-    fs::create_dir_all(project.path().join("tests"))?;
-    fs::write(
-        project.path().join("tests/basic.rs"),
-        "// Fixture test.\n".repeat(roomia_core::scaffold::BRIEF_MAX_LINES),
-    )?;
+    garden_auto_fixture(
+        project,
+        room_toml,
+        settings,
+        fake,
+        &["src/lib.rs", "tests/basic.rs"],
+    )
+}
+
+/// `garden_fixture` with the given workspace files instead of its two: each gets
+/// [`roomia_core::scaffold::BRIEF_MAX_LINES`] comment lines so its note is a `stub`.
+#[cfg(target_os = "linux")]
+fn garden_auto_fixture(
+    project: &Project,
+    room_toml: &str,
+    settings: Option<&str>,
+    fake: &str,
+    files: &[&str],
+) -> Result<()> {
+    for file in files {
+        let path = project.path().join(file);
+        fs::create_dir_all(path.parent().context("fixture file has no folder")?)?;
+        fs::write(
+            &path,
+            "// Fixture source.\n".repeat(roomia_core::scaffold::BRIEF_MAX_LINES),
+        )?;
+    }
     project.git(&["init", "--quiet"])?;
     project.git(&["add", "--all"])?;
     let room = project.path().join(".roomia");
@@ -1351,5 +1368,188 @@ fn lookups_inside_a_job_are_logged_and_stats_lists_them() -> Result<()> {
     assert!(stats.contains("Lookups per job:"), "{stats}");
     assert!(stats.contains("job-a"), "{stats}");
     assert!(!stats.contains("Lookups per job: none"), "{stats}");
+    Ok(())
+}
+
+/// The fake `codex` of the auto-garden tests: answers every packet with a reply no note
+/// validates, so each started batch still logs its run.
+#[cfg(target_os = "linux")]
+const GARDEN_FAKE_REPLY: &str = r#"#!/bin/sh
+set -eu
+job="$ROOMIA_JOB_ROOM/jobs/$ROOMIA_JOB"
+for i in $(/usr/bin/seq 1 100); do
+    if [ -f "$job.wait" ]; then
+        printf '%s\n' '{"type":"thread.started","thread_id":"fixture-garden"}'
+        printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture garden reply"}}'
+        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":2}}'
+        exit 0
+    fi
+    /usr/bin/sleep 0.05
+done
+exit 1
+"#;
+
+/// Writes `vault-queue.json` entries (priority 2, as a stale note) for `count` file notes of
+/// each `(folder, count)` in `folders`. The notes are found by the `path:` of the stubs in
+/// `vault/files/`, so titles and disambiguation do not matter.
+#[cfg(target_os = "linux")]
+fn queue_folder_notes(room: &Path, folders: &[(&str, usize)]) -> Result<()> {
+    let files_dir = room.join("vault/files");
+    let mut entries = Vec::new();
+    for (folder, count) in folders {
+        let prefix = format!("{folder}/");
+        let mut notes: Vec<String> = fs::read_dir(&files_dir)?
+            .filter_map(std::result::Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let text = fs::read_to_string(entry.path()).ok()?;
+                let source = text
+                    .lines()
+                    .take(30)
+                    .find_map(|line| line.strip_prefix("path:"))?
+                    .trim()
+                    .trim_matches('"')
+                    .to_owned();
+                source.starts_with(&prefix).then(|| format!("files/{name}"))
+            })
+            .collect();
+        notes.sort();
+        notes.truncate(*count);
+        ensure!(
+            notes.len() == *count,
+            "folder {folder} has {} file notes, wanted {count}",
+            notes.len()
+        );
+        for note in notes {
+            entries.push(serde_json::json!({
+                "path": note,
+                "priority": 2,
+                "reason": "fixture stale note",
+                "at": "2026-12-19T00:00:00+00:00",
+            }));
+        }
+    }
+    let mut bytes = serde_json::to_vec_pretty(&entries)?;
+    bytes.push(b'\n');
+    fs::write(room.join("vault-queue.json"), bytes)?;
+    Ok(())
+}
+
+/// `n` stub files `a{i}.rs`, `b{i}.rs`, ... in `folder`, for the auto-garden fixtures.
+#[cfg(target_os = "linux")]
+fn auto_files(folder: &str, prefix: &str, n: usize) -> Vec<String> {
+    (1..=n)
+        .map(|index| format!("{folder}/{prefix}{index}.rs"))
+        .collect()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_garden_auto_does_nothing_when_gardening_is_off() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    // No `garden_daily_tokens`: the default 0 turns gardening off.
+    garden_fixture(
+        &project,
+        &format!(
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            project.path().display().to_string()
+        ),
+        None,
+        GARDEN_FAKE_REPLY,
+    )?;
+    let output = project.stdout(".", &["vault", "garden", "--auto"])?;
+    assert!(output.contains("gardening is off"), "{output}");
+    assert!(garden::runs(&room).is_empty(), "{output}");
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_garden_auto_starts_at_most_the_free_chairs() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    let mut files = auto_files("aaa", "a", 8);
+    files.extend(auto_files("bbb", "b", 8));
+    files.extend(auto_files("ccc", "c", 8));
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    garden_auto_fixture(
+        &project,
+        &format!(
+            "workspace = {:?}\n[room]\nchairs = 2\n[calls]\nhard_timeout = '10s'\n\
+             [vault]\ngarden_daily_tokens = 300000\n",
+            project.path().display().to_string()
+        ),
+        Some(r#"{"garden": {"max_parallel": 2}}"#),
+        GARDEN_FAKE_REPLY,
+        &files,
+    )?;
+    queue_folder_notes(
+        &room,
+        &[
+            ("aaa", garden::AUTO_BATCH_NOTES),
+            ("bbb", garden::AUTO_BATCH_NOTES),
+            ("ccc", garden::AUTO_BATCH_NOTES),
+        ],
+    )?;
+    let output = project.stdout(".", &["vault", "garden", "--auto"])?;
+    assert!(output.contains("2 of"), "{output}");
+    // A failed first attempt is retried once, so count the batches, not the runs.
+    let mut started: Vec<String> = garden::runs(&room)
+        .iter()
+        .map(|run| run.batch.trim_end_matches(" (retry)").to_owned())
+        .collect();
+    started.sort_unstable();
+    started.dedup();
+    assert_eq!(started.len(), 2, "{output}");
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_garden_auto_skips_a_folder_under_the_threshold() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    let mut files = auto_files("aaa", "a", 8);
+    files.extend(auto_files("bbb", "b", 7));
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    garden_auto_fixture(
+        &project,
+        &format!(
+            "workspace = {:?}\n[room]\nchairs = 2\n[calls]\nhard_timeout = '10s'\n\
+             [vault]\ngarden_daily_tokens = 300000\n",
+            project.path().display().to_string()
+        ),
+        Some(r#"{"garden": {"max_parallel": 2}}"#),
+        GARDEN_FAKE_REPLY,
+        &files,
+    )?;
+    // `bbb` has one note fewer than `AUTO_BATCH_NOTES`, so only `aaa` can start a batch.
+    queue_folder_notes(
+        &room,
+        &[
+            ("aaa", garden::AUTO_BATCH_NOTES),
+            ("bbb", garden::AUTO_BATCH_NOTES - 1),
+        ],
+    )?;
+    let output = project.stdout(".", &["vault", "garden", "--auto"])?;
+    // A failed first attempt is retried once, so count the batches, not the runs.
+    let mut started: Vec<String> = garden::runs(&room)
+        .iter()
+        .map(|run| run.batch.trim_end_matches(" (retry)").to_owned())
+        .collect();
+    started.sort_unstable();
+    started.dedup();
+    assert_eq!(started.len(), 1, "{output}");
+    assert!(started[0].contains("aaa"), "{output}");
     Ok(())
 }

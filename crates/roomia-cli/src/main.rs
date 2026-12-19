@@ -748,7 +748,8 @@ enum VaultAction {
     /// (at most 3,000 source lines and 8 notes; large files as outlines), one read-only job per
     /// batch routed to the agents listing `routes = ["vault"]`, each reply validated before it
     /// is filed and failed notes retried once on another agent, within `[vault]
-    /// garden_daily_tokens`. Without `--apply` only the batches are shown.
+    /// garden_daily_tokens`. Without `--apply` only the batches are shown; `--auto` starts
+    /// only the batches the queue makes by itself.
     Garden {
         /// Show the batches and the day's budget; nothing is sent (the default).
         #[arg(long, conflicts_with = "apply")]
@@ -766,6 +767,11 @@ enum VaultAction {
         /// and critical notes first, then the others, the oldest first in each group.
         #[arg(long, value_name = "N")]
         count: Option<usize>,
+        /// Start only the batches the queue makes by itself: the first batch of each source
+        /// folder with enough queued notes, within the free chairs and the day's tokens.
+        /// Does nothing while `garden_daily_tokens` is 0.
+        #[arg(long, conflicts_with_all = ["plan", "apply", "only", "packet", "count"])]
+        auto: bool,
     },
     /// Review the notes never reviewed or changed since their last review, one read-only job
     /// per note, in the garden's order (changed and critical first, oldest first). A score of 7
@@ -2714,10 +2720,17 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             only,
             packet,
             count,
-        } => print!(
-            "{}",
-            vault::garden(&room, cwd, apply, only.as_deref(), packet, count)?
-        ),
+            auto,
+        } => {
+            if auto {
+                print!("{}", vault::run_auto_batches(&room)?);
+            } else {
+                print!(
+                    "{}",
+                    vault::garden(&room, cwd, apply, only.as_deref(), packet, count)?
+                );
+            }
+        }
         VaultAction::Review {
             apply,
             count,
