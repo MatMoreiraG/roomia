@@ -21,7 +21,7 @@ use roomia_core::{
     room::Room,
     route::{Decision, Settings, Tier, register_instance, unlink_instance},
     trust,
-    view::{Mode as ViewMode, Options as ViewOptions, RoomView, RoomsIndex},
+    view::{Mode as ViewMode, Options as ViewOptions, RoomEntry, RoomView, RoomsIndex},
     worker,
 };
 
@@ -77,10 +77,16 @@ enum Action {
         #[arg(long, requires = "json")]
         all: bool,
     },
-    /// Manage the rooms registry.
+    /// List the rooms, or manage the rooms registry.
     Rooms {
+        /// Print the room index as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Include temporary rooms in the listing.
+        #[arg(long)]
+        all: bool,
         #[command(subcommand)]
-        action: RoomsAction,
+        action: Option<RoomsAction>,
     },
     /// Prepare a task for the user to paste into Gemini.
     Handoff {
@@ -1610,18 +1616,27 @@ fn run(
         Action::Status { json, all } => status_command(json, all, room_path)?,
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         Action::Rooms {
-            action: RoomsAction::Rename { name },
+            action: Some(RoomsAction::Rename { name }),
+            ..
         } => rooms_rename(name, room_path)?,
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         Action::Rooms {
-            action: RoomsAction::RecoverRename { operation },
+            action: Some(RoomsAction::RecoverRename { operation }),
+            ..
         } => rooms_recover_rename(operation)?,
         Action::Rooms {
-            action: RoomsAction::Relink { workspace },
+            action: Some(RoomsAction::Relink { workspace }),
+            ..
         } => rooms_relink(workspace, room_path)?,
         Action::Rooms {
-            action: RoomsAction::Prune { confirm },
+            action: Some(RoomsAction::Prune { confirm }),
+            ..
         } => rooms_prune(confirm)?,
+        Action::Rooms {
+            action: None,
+            json,
+            all,
+        } => rooms_list(json, all)?,
         Action::Handoff {
             command: HandoffAction::Gemini { task },
         } => handoff_gemini(task, room_path)?,
@@ -2014,6 +2029,56 @@ fn rooms_relink(workspace: Option<PathBuf>, room_path: &Path) -> Result<()> {
     human_command()?;
     relink_room(&Room::open(room_path)?, workspace.as_deref())?;
     Ok(())
+}
+
+/// `roomia rooms`: one line per room of the index — name, chairs busy of total and the
+/// five-hour token spend. The seated-agents column waits on the index holding them.
+fn rooms_list(json: bool, all: bool) -> Result<()> {
+    // The same discovery as `status --json` and the app: moved rooms show where they are.
+    let index = RoomsIndex::read_located(all, &RoomPaths::read())?;
+    if json {
+        println!("{}", serde_json::to_string(&index)?);
+        return Ok(());
+    }
+    for entry in &index.rooms {
+        let total = if entry.exists {
+            Room::open(&entry.room)
+                .ok()
+                .and_then(|room| RoomPolicy::load(room.path()).ok())
+                .map(|policy| policy.chairs)
+        } else {
+            None
+        };
+        let chairs = format!(
+            "{}/{} chairs",
+            entry.chairs_busy,
+            total.map_or_else(|| "?".to_owned(), |total| total.to_string())
+        );
+        println!(
+            "{}  {chairs}  {} tok",
+            room_name(entry),
+            entry.spend_short()
+        );
+    }
+    Ok(())
+}
+
+/// The room's name for the listing: its project, or the folder around a bare `.roomia`/`room`
+/// directory (which `project_name` would report as `.roomia` or `room`).
+fn room_name(entry: &RoomEntry) -> String {
+    if let Some(project) = &entry.project
+        && !matches!(project.as_str(), ".roomia" | "room")
+    {
+        return project.clone();
+    }
+    let folder = match entry.room.file_name().and_then(|name| name.to_str()) {
+        Some(".roomia" | "room") => entry.room.parent().unwrap_or(&entry.room),
+        _ => &entry.room,
+    };
+    folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| entry.room.display().to_string())
 }
 
 fn rooms_prune(confirm: bool) -> Result<()> {
