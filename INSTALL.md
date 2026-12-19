@@ -1,5 +1,49 @@
 # Installing roomia
 
+## Quick start for a newcomer
+
+The shortest path on Ubuntu or Debian, reusing the README's commands. The full guide, with every distribution and the details, is below.
+
+1. Install Rust 1.89 or newer with rustup, and the system packages the README lists:
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   . "$HOME/.cargo/env"
+   sudo apt-get install -y git bubblewrap curl build-essential
+   ```
+
+2. bubblewrap is required, not optional. On Ubuntu 24.04 it also needs unprivileged user namespaces, which AppArmor blocks by default:
+
+   ```bash
+   sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+   ```
+
+3. Clone the repository and build:
+
+   ```bash
+   git clone https://github.com/MatMoreiraG/roomia.git
+   cd roomia
+   cargo build --release -p roomia-cli
+   cargo build --release --manifest-path app/Cargo.toml   # optional: the desktop app
+   ```
+
+4. Put the binaries on your PATH. The status line, the MCP server and the app all look for `roomia` on PATH:
+
+   ```bash
+   install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
+   ```
+
+   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH.
+
+5. Install and log in to at least one agent CLI, such as Claude Code or Codex.
+
+6. From your project folder, which must already be a git repository, run:
+
+   ```bash
+   roomia init
+   ```
+
 roomia runs several AI coding CLIs on one project at once: one leader delegates jobs to the others, each in its own checkout. This guide takes you from a fresh machine to a first delegated call. Pick the path for your system, follow its steps in order, then continue with "First run".
 
 Linux is the main platform for now. It is tested on Arch Linux with Hyprland, and about 90% of the testing uses Claude Code as the leader. Other distributions and other leaders should work but have had much less use. Windows support is new and checked only in CI so far (see "Path C: Windows"). macOS is not supported yet.
