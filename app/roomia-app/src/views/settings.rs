@@ -247,6 +247,9 @@ pub struct SettingsWindow {
     home: Option<PathBuf>,
     _tasks: Vec<Task<()>>,
     _main_rooms: Option<gpui::Subscription>,
+    /// The hidden rooms for Settings > Rooms, read from the main window outside a draw: the first
+    /// draw happens inside the main window's own update, where reading it again panics.
+    hidden_rooms: Vec<(String, String)>,
 }
 
 impl SettingsWindow {
@@ -267,9 +270,11 @@ impl SettingsWindow {
             Self::watch_room(cx),
             Self::watch_misc(cx),
             Self::watch_senior(cx),
+            Self::load_hidden_rooms(cx),
         ];
         let main_rooms = start.main.upgrade().map(|main| {
-            cx.observe(&main, |settings, _, cx| {
+            cx.observe(&main, |settings, main, cx| {
+                settings.hidden_rooms = main.read(cx).hidden_room_labels();
                 if settings.view.sub == SubTab::AppAndRooms {
                     cx.notify();
                 }
@@ -317,7 +322,21 @@ impl SettingsWindow {
             home: std::env::var_os("HOME").map(PathBuf::from),
             _tasks: tasks,
             _main_rooms: main_rooms,
+            hidden_rooms: Vec::new(),
         }
+    }
+
+    /// Reads the hidden rooms once the window exists, after the update that opened it ends.
+    fn load_hidden_rooms(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            this.update(cx, |settings, cx| {
+                if let Some(main) = settings.main.upgrade() {
+                    settings.hidden_rooms = main.read(cx).hidden_room_labels();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
     }
 
     /// Checks settings.json every `poll.files_ms` so saves use a fresh snapshot.
@@ -2277,11 +2296,7 @@ impl SettingsWindow {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let hidden = self
-            .main
-            .upgrade()
-            .map(|main| main.read(cx).hidden_room_labels())
-            .unwrap_or_default();
+        let hidden = self.hidden_rooms.clone();
         div()
             .flex()
             .flex_col()
