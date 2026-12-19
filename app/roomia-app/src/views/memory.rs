@@ -39,6 +39,327 @@ const NOTE_REFRESH_CARD_WIDTH: f32 = 340.;
 /// How often a running refresh reads the garden log for its progress.
 const NOTE_REFRESH_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// User-facing strings for the Memory view, routed through `roomia_i18n::t`.
+mod words {
+    use roomia_i18n::t;
+
+    pub fn title() -> &'static str {
+        t("memory.title", "Memory")
+    }
+    pub fn view_notes() -> &'static str {
+        t("memory.view_notes", "Notes")
+    }
+    pub fn view_bulletin() -> &'static str {
+        t("memory.view_bulletin", "Bulletin")
+    }
+    pub fn view_graph() -> &'static str {
+        t("memory.view_graph", "Graph")
+    }
+    pub fn list() -> &'static str {
+        t("memory.list", "List")
+    }
+    pub fn new_note() -> &'static str {
+        t("memory.new_note", "New note")
+    }
+    pub fn new_note_disabled_tip() -> &'static str {
+        t(
+            "memory.new_note_disabled_tip",
+            "Save or close the current editor first.",
+        )
+    }
+    pub fn reading_vault() -> &'static str {
+        t("memory.reading_vault", "Reading vault…")
+    }
+    pub fn copy_path() -> &'static str {
+        t("memory.copy_path", "Copy path")
+    }
+    pub fn close() -> &'static str {
+        t("memory.close", "Close")
+    }
+    pub fn vault_actions() -> &'static str {
+        t("memory.vault_actions", "Vault actions")
+    }
+    pub fn open_obsidian() -> &'static str {
+        t("memory.open_obsidian", "Open this vault in Obsidian")
+    }
+    pub fn obsidian_not_installed() -> &'static str {
+        t(
+            "memory.obsidian_not_installed",
+            "Obsidian is not installed.",
+        )
+    }
+    pub fn computing_plan() -> &'static str {
+        t(
+            "memory.computing_plan",
+            "Computing the plan (no agent is called)...",
+        )
+    }
+    pub fn refreshing_progress(done: &str, count: &str) -> String {
+        t(
+            "memory.refreshing_progress",
+            "Refreshing: {done} of {count} notes done",
+        )
+        .replace("{done}", done)
+        .replace("{count}", count)
+    }
+    pub fn tokens_spent(tokens: &str) -> String {
+        t("memory.tokens_spent", "{tokens} tokens spent so far").replace("{tokens}", tokens)
+    }
+    pub fn nothing_to_refresh() -> &'static str {
+        t("memory.nothing_to_refresh", "Nothing to refresh")
+    }
+    pub fn cancel() -> &'static str {
+        t("memory.cancel", "Cancel")
+    }
+    pub fn refresh_estimate(tokens: &str, calls: &str) -> String {
+        t(
+            "memory.refresh_estimate",
+            "Estimated: {tokens} tokens in {calls} calls",
+        )
+        .replace("{tokens}", tokens)
+        .replace("{calls}", calls)
+    }
+    pub fn refresh_estimate_over_budget(tokens: &str, calls: &str) -> String {
+        t(
+            "memory.refresh_estimate_over_budget",
+            "Estimated: {tokens} tokens in {calls} calls, over today's budget",
+        )
+        .replace("{tokens}", tokens)
+        .replace("{calls}", calls)
+    }
+    pub fn no_vault_route_agent() -> &'static str {
+        t(
+            "memory.no_vault_route_agent",
+            "No agent lists routes = [\"vault\"] in routing.toml",
+        )
+    }
+    pub fn agents_route_vault(agents: &str) -> String {
+        t(
+            "memory.agents_route_vault",
+            "Agents (route vault): {agents}",
+        )
+        .replace("{agents}", agents)
+    }
+    pub fn run() -> &'static str {
+        t("memory.run", "Run")
+    }
+    pub fn notes_need_writing(count: &str) -> String {
+        t("memory.notes_need_writing", "{count} notes need writing").replace("{count}", count)
+    }
+    pub fn how_many_refresh() -> &'static str {
+        t("memory.how_many_refresh", "How many to refresh now:")
+    }
+    pub fn today_budget(spent: &str, limit: &str, left: &str) -> String {
+        t(
+            "memory.today_budget",
+            "Today: {spent} of {limit} tokens used, {left} left after this",
+        )
+        .replace("{spent}", spent)
+        .replace("{limit}", limit)
+        .replace("{left}", left)
+    }
+    pub fn all() -> &'static str {
+        t("memory.all", "All")
+    }
+    pub fn stale_section(section: &str, count: &str) -> String {
+        t(
+            "memory.stale_section",
+            "Stale section: {section} ({count} notes maybe outdated)",
+        )
+        .replace("{section}", section)
+        .replace("{count}", count)
+    }
+    pub fn rebuild_local() -> &'static str {
+        t(
+            "memory.rebuild_local",
+            "Rebuild day and agent pages (free, no agent)",
+        )
+    }
+    pub fn redo_with_agent() -> &'static str {
+        t(
+            "memory.redo_with_agent",
+            "Or redo the notes with an agent (default: a cheap one, never the leader's account):",
+        )
+    }
+    pub fn reviewing_progress(done: &str, count: &str) -> String {
+        t(
+            "memory.reviewing_progress",
+            "Reviewing: {done} of {count} notes reviewed",
+        )
+        .replace("{done}", done)
+        .replace("{count}", count)
+    }
+    pub fn review_counts(current: &str, never: &str, changed: &str) -> String {
+        t(
+            "memory.review_counts",
+            "Reviewed and current: {current} · never reviewed: {never} · changed since the last review: {changed}",
+        )
+        .replace("{current}", current)
+        .replace("{never}", never)
+        .replace("{changed}", changed)
+    }
+    pub fn nothing_to_review() -> &'static str {
+        t("memory.nothing_to_review", "Nothing to review")
+    }
+    pub fn agent_no_quota(agent: &str) -> String {
+        t("memory.agent_no_quota", "{agent} (no quota)").replace("{agent}", agent)
+    }
+    pub fn agent_leader_suffix() -> &'static str {
+        t("memory.agent_leader_suffix", " (leader)")
+    }
+    pub fn agent_tokens_suffix(tokens: &str) -> String {
+        t("memory.agent_tokens_suffix", " · ~{tokens} tokens").replace("{tokens}", tokens)
+    }
+    pub fn model_default() -> &'static str {
+        t("memory.model_default", "Default")
+    }
+    pub fn review_estimate(notes: &str, calls: &str, tokens: &str) -> String {
+        t(
+            "memory.review_estimate",
+            "Estimated: {notes} notes in {calls} calls, {tokens} tokens",
+        )
+        .replace("{notes}", notes)
+        .replace("{calls}", calls)
+        .replace("{tokens}", tokens)
+    }
+    pub fn review_estimate_over_budget(notes: &str, calls: &str, tokens: &str) -> String {
+        t(
+            "memory.review_estimate_over_budget",
+            "Estimated: {notes} notes in {calls} calls, {tokens} tokens, over today's budget",
+        )
+        .replace("{notes}", notes)
+        .replace("{calls}", calls)
+        .replace("{tokens}", tokens)
+    }
+    pub fn notes_pending(count: &str) -> String {
+        t("memory.notes_pending", "{count} notes pending").replace("{count}", count)
+    }
+    pub fn how_many_review() -> &'static str {
+        t("memory.how_many_review", "How many to review now:")
+    }
+    pub fn reviewer() -> &'static str {
+        t("memory.reviewer", "Reviewer:")
+    }
+    pub fn no_reviewer_agent() -> &'static str {
+        t(
+            "memory.no_reviewer_agent",
+            "No installed, enabled agent to review with",
+        )
+    }
+    pub fn model() -> &'static str {
+        t("memory.model", "Model:")
+    }
+    pub fn find_note_placeholder() -> &'static str {
+        t("memory.find_note_placeholder", "Find a note")
+    }
+    pub fn recent_notes() -> &'static str {
+        t("memory.recent_notes", "Recent notes")
+    }
+    pub fn no_notes_opened() -> &'static str {
+        t("memory.no_notes_opened", "No notes opened yet.")
+    }
+    pub fn no_note_matches() -> &'static str {
+        t("memory.no_note_matches", "No note matches.")
+    }
+    pub fn missing_notes() -> &'static str {
+        t("memory.missing_notes", "Missing notes")
+    }
+    pub fn missing_note_detail(count: &dyn std::fmt::Display) -> String {
+        t(
+            "memory.missing_note_detail",
+            "linked from {count} notes, no note explains it",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn search_notes_placeholder() -> &'static str {
+        t("memory.search_notes_placeholder", "Search notes")
+    }
+    pub fn searching_bodies() -> &'static str {
+        t("memory.searching_bodies", "Searching note bodies…")
+    }
+    pub fn filter_about_placeholder() -> &'static str {
+        t(
+            "memory.filter_about_placeholder",
+            "Filter about (file, concept, term)…",
+        )
+    }
+    pub fn agent_label() -> &'static str {
+        t("memory.agent_label", "Agent:")
+    }
+    pub fn outcome_label() -> &'static str {
+        t("memory.outcome_label", "Outcome:")
+    }
+    pub fn clear() -> &'static str {
+        t("memory.clear", "Clear")
+    }
+    pub fn no_sessions() -> &'static str {
+        t("memory.no_sessions", "No sessions recorded yet.")
+    }
+    pub fn no_matching_sessions() -> &'static str {
+        t(
+            "memory.no_matching_sessions",
+            "No sessions match these filters.",
+        )
+    }
+    pub fn select_or_create() -> &'static str {
+        t(
+            "memory.select_or_create",
+            "Select a note or create a new one.",
+        )
+    }
+    pub fn reading_note() -> &'static str {
+        t("memory.reading_note", "Reading note…")
+    }
+    pub fn edit_note() -> &'static str {
+        t("memory.edit_note", "Edit note")
+    }
+    pub fn no_backlinks() -> &'static str {
+        t("memory.no_backlinks", "No backlinks.")
+    }
+    pub fn back() -> &'static str {
+        t("memory.back", "← Back")
+    }
+    pub fn unverified() -> &'static str {
+        t("memory.unverified", "unverified")
+    }
+    pub fn linked_from() -> &'static str {
+        t("memory.linked_from", "Linked from")
+    }
+    pub fn saving() -> &'static str {
+        t("memory.saving", "Saving…")
+    }
+    pub fn save() -> &'static str {
+        t("memory.save", "Save")
+    }
+    pub fn no_notes_yet() -> &'static str {
+        t("memory.no_notes_yet", "No notes yet")
+    }
+    pub fn select_room_before_creating() -> &'static str {
+        t(
+            "memory.select_room_before_creating",
+            "Select a room before creating a note.",
+        )
+    }
+    pub fn mark_wrong() -> &'static str {
+        t("memory.mark_wrong", "Mark wrong")
+    }
+    pub fn mark_outdated() -> &'static str {
+        t("memory.mark_outdated", "Mark outdated")
+    }
+    pub fn comment() -> &'static str {
+        t("memory.comment", "Comment")
+    }
+    pub fn copy_to_user_note() -> &'static str {
+        t("memory.copy_to_user_note", "Copy to user note")
+    }
+    pub fn action_unavailable() -> &'static str {
+        t(
+            "memory.action_unavailable",
+            "This action is not available yet.",
+        )
+    }
+}
+
 impl RoomiaApp {
     pub(super) fn memory_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
@@ -66,13 +387,13 @@ impl RoomiaApp {
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(s.text_title))
-                    .child("Memory"),
+                    .child(words::title()),
             )
             .child(
                 button(
                     &theme,
                     "memory-view-notes",
-                    "Notes",
+                    words::view_notes(),
                     view == MemoryView::Notes,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -84,7 +405,7 @@ impl RoomiaApp {
                 button(
                     &theme,
                     "memory-view-bulletin",
-                    "Bulletin",
+                    words::view_bulletin(),
                     view == MemoryView::Bulletin,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -93,28 +414,28 @@ impl RoomiaApp {
                 })),
             )
             .child(
-                button(&theme, "memory-view-graph", "Graph", graph).on_click(cx.listener(
-                    |this, _, _, cx| {
+                button(&theme, "memory-view-graph", words::view_graph(), graph).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.memory.set_view(MemoryView::Graph);
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
-                button(&theme, "memory-list-toggle", "List", list_open)
+                button(&theme, "memory-list-toggle", words::list(), list_open)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_memory_list(cx))),
             )
             .child(self.vault_actions(cx))
             .child(if self.memory.saving || editor_open {
-                button(&theme, "memory-new", "New note", false)
+                button(&theme, "memory-new", words::new_note(), false)
                     .text_color(hsla(c.faint))
                     .tooltip(tip(
-                        "Save or close the current editor first.".into(),
+                        words::new_note_disabled_tip().into(),
                         theme.clone(),
                         self.fonts.ui.clone(),
                     ))
             } else {
-                button(&theme, "memory-new", "New note", true).on_click(cx.listener(
+                button(&theme, "memory-new", words::new_note(), true).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.memory_input = super::MemoryInput::Editor;
                         this.memory_cursor = 0;
@@ -163,7 +484,7 @@ impl RoomiaApp {
             .child(center);
 
         let message: Option<(String, Color)> = match self.memory.snapshot() {
-            None => Some(("Reading vault…".to_owned(), c.faint)),
+            None => Some((words::reading_vault().to_owned(), c.faint)),
             Some(Err(error)) => Some((error.clone(), c.bad)),
             _ => None,
         };
@@ -206,21 +527,19 @@ impl RoomiaApp {
                         .text_color(hsla(c.text))
                         .child(div().flex_1().child(text))
                         .child(
-                            button(&theme, "memory-obsidian-copy", "Copy path", false).on_click(
-                                cx.listener(move |_, _, _, cx| {
+                            button(&theme, "memory-obsidian-copy", words::copy_path(), false)
+                                .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         copy.clone(),
                                     ))
-                                }),
-                            ),
+                                })),
                         )
                         .child(
-                            button(&theme, "memory-obsidian-close", "Close", false).on_click(
-                                cx.listener(|this, _, _, cx| {
+                            button(&theme, "memory-obsidian-close", words::close(), false)
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.memory.obsidian_help = None;
                                     cx.notify();
-                                }),
-                            ),
+                                })),
                         ),
                 )
             })
@@ -244,11 +563,15 @@ impl RoomiaApp {
             .relative()
             .flex_none()
             .child(
-                button(&self.theme, "memory-vault-actions", "Vault actions", open).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.toggle_dropdown(TopCard::VaultActions, true, window, cx);
-                    }),
-                ),
+                button(
+                    &self.theme,
+                    "memory-vault-actions",
+                    words::vault_actions(),
+                    open,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_dropdown(TopCard::VaultActions, true, window, cx);
+                })),
             )
             .when(self.memory.note_refresh.card_open(), |el| {
                 el.child(deferred(self.note_refresh_card(cx)).with_priority(1))
@@ -264,8 +587,7 @@ impl RoomiaApp {
 
     fn vault_actions_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let installed = self.memory.obsidian_installed();
-        let obsidian =
-            self.vault_action_row("memory-obsidian", "Open this vault in Obsidian", installed);
+        let obsidian = self.vault_action_row("memory-obsidian", words::open_obsidian(), installed);
         let obsidian = if installed {
             obsidian.on_click(cx.listener(|this, _, _, cx| {
                 this.close_dropdown(cx);
@@ -273,7 +595,7 @@ impl RoomiaApp {
             }))
         } else {
             obsidian.tooltip(tip(
-                "Obsidian is not installed.".into(),
+                words::obsidian_not_installed().into(),
                 self.theme.clone(),
                 self.fonts.ui.clone(),
             ))
@@ -452,7 +774,7 @@ impl RoomiaApp {
         let mut card = self.note_card("memory-refresh-card");
         match state {
             NoteRefresh::Planning => {
-                card = card.child(faint("Computing the plan (no agent is called)...".into()));
+                card = card.child(faint(words::computing_plan().into()));
             }
             NoteRefresh::Running {
                 count,
@@ -460,17 +782,16 @@ impl RoomiaApp {
                 tokens,
             } => {
                 card = card
-                    .child(line(format!(
-                        "Refreshing: {} of {} notes done",
-                        thousands(*done as u64),
-                        thousands(*count as u64)
+                    .child(line(words::refreshing_progress(
+                        &thousands(*done as u64),
+                        &thousands(*count as u64),
                     )))
-                    .child(faint(format!("{} tokens spent so far", thousands(*tokens))));
+                    .child(faint(words::tokens_spent(&thousands(*tokens))));
             }
             NoteRefresh::Planned { .. } if state.nothing_to_refresh() => {
-                card = card.child(line("Nothing to refresh".into())).child(
+                card = card.child(line(words::nothing_to_refresh().into())).child(
                     div().flex().justify_end().child(
-                        button(&theme, "memory-refresh-cancel", "Cancel", false)
+                        button(&theme, "memory-refresh-cancel", words::cancel(), false)
                             .on_click(cx.listener(|this, _, _, cx| this.close_note_refresh(cx))),
                     ),
                 );
@@ -488,44 +809,40 @@ impl RoomiaApp {
                     |this, choice| this.memory.note_refresh.set_count(choice),
                     cx,
                 );
-                let estimate = format!(
-                    "Estimated: {} tokens in {} calls{}",
-                    thousands(summary.tokens),
-                    thousands(summary.batches as u64),
-                    if summary.over_budget {
-                        ", over today's budget"
-                    } else {
-                        ""
-                    }
-                );
-                let agents = if plan.agents.is_empty() {
-                    line("No agent lists routes = [\"vault\"] in routing.toml".into())
-                        .text_color(hsla(c.warn))
+                let estimate = if summary.over_budget {
+                    words::refresh_estimate_over_budget(
+                        &thousands(summary.tokens),
+                        &thousands(summary.batches as u64),
+                    )
                 } else {
-                    faint(format!("Agents (route vault): {}", plan.agents.join(", ")))
+                    words::refresh_estimate(
+                        &thousands(summary.tokens),
+                        &thousands(summary.batches as u64),
+                    )
                 };
-                let run = button(&theme, "memory-refresh-run", "Run", state.can_run());
+                let agents = if plan.agents.is_empty() {
+                    line(words::no_vault_route_agent().into()).text_color(hsla(c.warn))
+                } else {
+                    faint(words::agents_route_vault(&plan.agents.join(", ")))
+                };
+                let run = button(&theme, "memory-refresh-run", words::run(), state.can_run());
                 let run = if state.can_run() {
                     run.on_click(cx.listener(|this, _, _, cx| this.run_note_refresh(cx)))
                 } else {
                     run.text_color(hsla(c.faint))
                 };
                 card = card
-                    .child(line(format!(
-                        "{} notes need writing",
-                        thousands(notes as u64)
-                    )))
-                    .child(faint("How many to refresh now:".into()))
+                    .child(line(words::notes_need_writing(&thousands(notes as u64))))
+                    .child(faint(words::how_many_refresh().into()))
                     .child(stepper)
                     .child(choices)
                     .child(
                         line(estimate).when(summary.over_budget, |el| el.text_color(hsla(c.warn))),
                     )
-                    .child(faint(format!(
-                        "Today: {} of {} tokens used, {} left after this",
-                        thousands(plan.spent),
-                        thousands(plan.limit),
-                        thousands(summary.budget_left)
+                    .child(faint(words::today_budget(
+                        &thousands(plan.spent),
+                        &thousands(plan.limit),
+                        &thousands(summary.budget_left),
                     )))
                     .child(agents)
                     .child(
@@ -534,9 +851,10 @@ impl RoomiaApp {
                             .justify_end()
                             .gap(px(s.small))
                             .child(
-                                button(&theme, "memory-refresh-cancel", "Cancel", false).on_click(
-                                    cx.listener(|this, _, _, cx| this.close_note_refresh(cx)),
-                                ),
+                                button(&theme, "memory-refresh-cancel", words::cancel(), false)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.close_note_refresh(cx)),
+                                    ),
                             )
                             .child(run),
                     );
@@ -722,7 +1040,7 @@ impl RoomiaApp {
             .children(choices.iter().enumerate().map(|(index, choice)| {
                 let label = choice
                     .map(|n| thousands(n as u64))
-                    .unwrap_or_else(|| "All".to_owned());
+                    .unwrap_or_else(|| words::all().to_owned());
                 let picked = choice.unwrap_or(notes).min(notes) == count;
                 let choice = *choice;
                 button(
@@ -779,7 +1097,7 @@ impl RoomiaApp {
         let line = |text: String| div().text_size(px(s.text_small)).child(text);
         let faint = |text: String| line(text).text_color(hsla(c.faint));
         let cancel = |cx: &mut Context<Self>| {
-            button(&theme, "memory-review-cancel", "Cancel", false)
+            button(&theme, "memory-review-cancel", words::cancel(), false)
                 .on_click(cx.listener(|this, _, _, cx| this.close_note_review(cx)))
         };
         let mut card = self.note_card("memory-review-card");
@@ -791,15 +1109,15 @@ impl RoomiaApp {
                 .and_then(|snapshot| memory::stale_section(&snapshot.notes))
         {
             card = card
-                .child(line(format!(
-                    "Stale section: {section} ({} notes maybe outdated)",
-                    thousands(count as u64)
+                .child(line(words::stale_section(
+                    &section,
+                    &thousands(count as u64),
                 )))
                 .child(
                     button(
                         &theme,
                         "memory-rebuild-local",
-                        "Rebuild day and agent pages (free, no agent)",
+                        words::rebuild_local(),
                         false,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -807,14 +1125,11 @@ impl RoomiaApp {
                         this.rebuild_memory_pages(cx);
                     })),
                 )
-                .child(faint(
-                    "Or redo the notes with an agent (default: a cheap one, never the leader's account):"
-                        .into(),
-                ));
+                .child(faint(words::redo_with_agent().into()));
         }
         match state {
             NoteReview::Planning => {
-                card = card.child(faint("Computing the plan (no agent is called)...".into()));
+                card = card.child(faint(words::computing_plan().into()));
             }
             NoteReview::Running {
                 count,
@@ -822,23 +1137,21 @@ impl RoomiaApp {
                 tokens,
             } => {
                 card = card
-                    .child(line(format!(
-                        "Reviewing: {} of {} notes reviewed",
-                        thousands(*done as u64),
-                        thousands(*count as u64)
+                    .child(line(words::reviewing_progress(
+                        &thousands(*done as u64),
+                        &thousands(*count as u64),
                     )))
-                    .child(faint(format!("{} tokens spent so far", thousands(*tokens))));
+                    .child(faint(words::tokens_spent(&thousands(*tokens))));
             }
             NoteReview::Planned { plan, .. } => {
-                let counts = faint(format!(
-                    "Reviewed and current: {} · never reviewed: {} · changed since the last review: {}",
-                    thousands(plan.current as u64),
-                    thousands(plan.never as u64),
-                    thousands(plan.changed as u64)
+                let counts = faint(words::review_counts(
+                    &thousands(plan.current as u64),
+                    &thousands(plan.never as u64),
+                    &thousands(plan.changed as u64),
                 ));
                 if state.nothing_to_review() {
                     card = card
-                        .child(line("Nothing to review".into()))
+                        .child(line(words::nothing_to_review().into()))
                         .child(counts)
                         .child(div().flex().justify_end().child(cancel(cx)));
                     return card.into_any_element();
@@ -862,13 +1175,13 @@ impl RoomiaApp {
                         let mut label = if agent.quota_left {
                             agent.agent.clone()
                         } else {
-                            format!("{} (no quota)", agent.agent)
+                            words::agent_no_quota(&agent.agent)
                         };
                         if agent.leader {
-                            label.push_str(" (leader)");
+                            label.push_str(words::agent_leader_suffix());
                         }
                         // The estimate counts packet tokens, the same for every agent.
-                        label.push_str(&format!(" · ~{} tokens", thousands(summary.tokens)));
+                        label.push_str(&words::agent_tokens_suffix(&thousands(summary.tokens)));
                         button(
                             &theme,
                             ElementId::NamedInteger("memory-review-agent".into(), index as u64),
@@ -891,7 +1204,9 @@ impl RoomiaApp {
                     let current = model.map(str::to_owned);
                     div().flex().flex_wrap().gap(px(s.tiny)).children(
                         listed.into_iter().enumerate().map(|(index, choice)| {
-                            let label = choice.clone().unwrap_or_else(|| "Default".to_owned());
+                            let label = choice
+                                .clone()
+                                .unwrap_or_else(|| words::model_default().to_owned());
                             let picked = choice == current;
                             button(
                                 &theme,
@@ -908,51 +1223,51 @@ impl RoomiaApp {
                         }),
                     )
                 });
-                let estimate = format!(
-                    "Estimated: {} notes in {} calls, {} tokens{}",
-                    thousands(summary.notes as u64),
-                    thousands(summary.batches as u64),
-                    thousands(summary.tokens),
-                    if summary.over_budget {
-                        ", over today's budget"
-                    } else {
-                        ""
-                    }
-                );
-                let run = button(&theme, "memory-review-run", "Run", state.can_run());
+                let estimate = if summary.over_budget {
+                    words::review_estimate_over_budget(
+                        &thousands(summary.notes as u64),
+                        &thousands(summary.batches as u64),
+                        &thousands(summary.tokens),
+                    )
+                } else {
+                    words::review_estimate(
+                        &thousands(summary.notes as u64),
+                        &thousands(summary.batches as u64),
+                        &thousands(summary.tokens),
+                    )
+                };
+                let run = button(&theme, "memory-review-run", words::run(), state.can_run());
                 let run = if state.can_run() {
                     run.on_click(cx.listener(|this, _, _, cx| this.run_note_review(cx)))
                 } else {
                     run.text_color(hsla(c.faint))
                 };
                 card = card
-                    .child(line(format!("{} notes pending", thousands(notes as u64))))
+                    .child(line(words::notes_pending(&thousands(notes as u64))))
                     .child(counts)
-                    .child(faint("How many to review now:".into()))
+                    .child(faint(words::how_many_review().into()))
                     .child(stepper)
                     .child(choices)
-                    .child(faint("Reviewer:".into()))
+                    .child(faint(words::reviewer().into()))
                     .map(|el| {
                         if plan.agents.is_empty() {
                             el.child(
-                                line("No installed, enabled agent to review with".into())
-                                    .text_color(hsla(c.warn)),
+                                line(words::no_reviewer_agent().into()).text_color(hsla(c.warn)),
                             )
                         } else {
                             el.child(agents)
                         }
                     })
                     .when_some(models, |el, models| {
-                        el.child(faint("Model:".into())).child(models)
+                        el.child(faint(words::model().into())).child(models)
                     })
                     .child(
                         line(estimate).when(summary.over_budget, |el| el.text_color(hsla(c.warn))),
                     )
-                    .child(faint(format!(
-                        "Today: {} of {} tokens used, {} left after this",
-                        thousands(plan.spent),
-                        thousands(plan.limit),
-                        thousands(summary.budget_left)
+                    .child(faint(words::today_budget(
+                        &thousands(plan.spent),
+                        &thousands(plan.limit),
+                        &thousands(summary.budget_left),
                     )))
                     .child(
                         div()
@@ -1087,7 +1402,7 @@ impl RoomiaApp {
             .text_size(px(s.text_small))
             .text_color(hsla(if query.is_empty() { c.faint } else { c.text }))
             .child(if query.is_empty() {
-                "Find a note".to_owned()
+                words::find_note_placeholder().to_owned()
             } else {
                 query.clone()
             })
@@ -1116,15 +1431,15 @@ impl RoomiaApp {
         let concepts = self.memory.finder_concepts();
         let row = self.memory.finder_row.min(hits.len().saturating_sub(1));
         let heading = if self.memory.finder_query.trim().is_empty() {
-            "Recent notes"
+            words::recent_notes()
         } else {
-            "Notes"
+            words::view_notes()
         };
         let empty = hits.is_empty().then(|| {
             if self.memory.finder_query.trim().is_empty() {
-                "No notes opened yet."
+                words::no_notes_opened()
             } else {
-                "No note matches."
+                words::no_note_matches()
             }
         });
         div()
@@ -1246,7 +1561,7 @@ impl RoomiaApp {
                         .pt(px(s.pad_small))
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.faint))
-                        .child("Missing notes"),
+                        .child(words::missing_notes()),
                 )
                 .children(concepts.into_iter().map(|concept| {
                     div()
@@ -1269,10 +1584,7 @@ impl RoomiaApp {
                                 .truncate()
                                 .text_size(px(s.text_small))
                                 .text_color(hsla(c.faint))
-                                .child(format!(
-                                    "linked from {} notes, no note explains it",
-                                    concept.notes
-                                )),
+                                .child(words::missing_note_detail(&concept.notes)),
                         )
                 }))
             })
@@ -1351,7 +1663,7 @@ impl RoomiaApp {
             .text_size(px(s.text_small))
             .text_color(hsla(if search.is_empty() { c.faint } else { c.text }))
             .child(if search.is_empty() {
-                "Search notes".to_owned()
+                words::search_notes_placeholder().to_owned()
             } else {
                 search.to_owned()
             })
@@ -1433,7 +1745,7 @@ impl RoomiaApp {
                     .px(px(s.pad_small))
                     .text_size(px(s.text_small))
                     .text_color(hsla(self.theme.colors.faint))
-                    .child("Searching note bodies…"),
+                    .child(words::searching_bodies()),
             )
             .child(list)
             .into_any_element()
@@ -1563,7 +1875,7 @@ impl RoomiaApp {
             .text_size(px(s.text_small))
             .text_color(hsla(if about.is_empty() { c.faint } else { c.text }))
             .child(if about.is_empty() {
-                "Filter about (file, concept, term)…".to_owned()
+                words::filter_about_placeholder().to_owned()
             } else {
                 about
             })
@@ -1591,13 +1903,13 @@ impl RoomiaApp {
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.muted))
                     .pr(px(s.tiny))
-                    .child("Agent:"),
+                    .child(words::agent_label()),
             )
             .child(
                 button(
                     &theme,
                     "memory-bulletin-agent-all",
-                    "All",
+                    words::all(),
                     filter.agent.is_none(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1637,13 +1949,13 @@ impl RoomiaApp {
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.muted))
                     .pr(px(s.tiny))
-                    .child("Outcome:"),
+                    .child(words::outcome_label()),
             )
             .child(
                 button(
                     &theme,
                     "memory-bulletin-outcome-all",
-                    "All",
+                    words::all(),
                     filter.outcome.is_none(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1690,13 +2002,12 @@ impl RoomiaApp {
                     .child(about_input)
                     .when(filter.is_active(), |el| {
                         el.child(
-                            button(&theme, "memory-bulletin-clear", "Clear", false).on_click(
-                                cx.listener(|this, _, _, cx| {
+                            button(&theme, "memory-bulletin-clear", words::clear(), false)
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.memory.bulletin_filter.clear();
                                     this.memory_cursor = 0;
                                     cx.notify();
-                                }),
-                            ),
+                                })),
                         )
                     }),
             )
@@ -1709,7 +2020,7 @@ impl RoomiaApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(note_message(&theme, "No sessions recorded yet."))
+                .child(note_message(&theme, words::no_sessions()))
                 .into_any_element()
         } else if entries.is_empty() {
             div()
@@ -1717,7 +2028,7 @@ impl RoomiaApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(note_message(&theme, "No sessions match these filters."))
+                .child(note_message(&theme, words::no_matching_sessions()))
                 .into_any_element()
         } else {
             let notes = self.memory.notes();
@@ -1824,7 +2135,7 @@ impl RoomiaApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(note_message(&theme, "Select a note or create a new one."))
+                .child(note_message(&theme, words::select_or_create()))
                 .into_any_element();
         };
         // The snapshot keeps stubs (plan H13): the body is read from disk now, once, and kept in
@@ -1841,7 +2152,7 @@ impl RoomiaApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(note_message(&theme, "Reading note…"))
+                    .child(note_message(&theme, words::reading_note()))
                     .into_any_element();
             }
             BodyView::Failed(error) => {
@@ -1871,16 +2182,18 @@ impl RoomiaApp {
         if selected.path.starts_with("user/") {
             let editable = Arc::clone(&loaded);
             let path = selected.path.clone();
-            actions = actions.child(button(&theme, "memory-edit", "Edit note", false).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.memory_input = super::MemoryInput::Editor;
-                    this.memory_cursor = editable.note.body.chars().count();
-                    this.memory
-                        .begin_edit(path.clone(), editable.note.body.clone(), false);
-                    this.memory_editor_focus.focus(window, cx);
-                    cx.notify();
-                }),
-            ));
+            actions = actions.child(
+                button(&theme, "memory-edit", words::edit_note(), false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.memory_input = super::MemoryInput::Editor;
+                        this.memory_cursor = editable.note.body.chars().count();
+                        this.memory
+                            .begin_edit(path.clone(), editable.note.body.clone(), false);
+                        this.memory_editor_focus.focus(window, cx);
+                        cx.notify();
+                    },
+                )),
+            );
         }
         let body = linked_body(
             &loaded.blocks,
@@ -1894,7 +2207,7 @@ impl RoomiaApp {
             div()
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.faint))
-                .child("No backlinks.")
+                .child(words::no_backlinks())
                 .into_any_element()
         } else {
             div()
@@ -1940,13 +2253,15 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(s.pad_small))
                     .when(can_back, |el| {
-                        el.child(button(&theme, "memory-back", "← Back", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.memory.go_back();
-                                this.memory_input = super::MemoryInput::None;
-                                cx.notify();
-                            }),
-                        ))
+                        el.child(
+                            button(&theme, "memory-back", words::back(), false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.memory.go_back();
+                                    this.memory_input = super::MemoryInput::None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
                     })
                     .child(
                         div()
@@ -1984,7 +2299,7 @@ impl RoomiaApp {
                         .when(show_unverified, |el| {
                             el.child(pill(
                                 &theme,
-                                "unverified",
+                                words::unverified(),
                                 c.warn,
                                 c.warn.alpha(theme.opacity.pill_soft),
                             ))
@@ -2011,7 +2326,7 @@ impl RoomiaApp {
                     .text_size(px(s.text_small))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.muted))
-                    .child("Linked from"),
+                    .child(words::linked_from()),
             )
             .child(linked_from);
         if let Some(error) = &self.memory.error {
@@ -2043,9 +2358,9 @@ impl RoomiaApp {
         let editor_path = editor.path.clone();
         let text = editor.text.clone();
         let save_label = if self.memory.saving {
-            "Saving…"
+            words::saving()
         } else {
-            "Save"
+            words::save()
         };
         let head = div()
             .flex_none()
@@ -2068,7 +2383,7 @@ impl RoomiaApp {
                     .on_click(cx.listener(move |this, _, _, cx| this.save_memory_note(cx))),
             )
             .child(
-                button(&theme, "memory-cancel-edit", "Close", false).on_click(cx.listener(
+                button(&theme, "memory-cancel-edit", words::close(), false).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.memory_input = super::MemoryInput::None;
                         if let Some(relative) = this.memory.close_editor() {
@@ -2142,7 +2457,7 @@ impl RoomiaApp {
                 .justify_center()
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.faint))
-                .child("No notes yet")
+                .child(words::no_notes_yet())
                 .into_any_element();
         };
         // Without a summary the card shows the body's line after the title: the body is read
@@ -2305,7 +2620,7 @@ impl RoomiaApp {
 
     fn create_memory_note(&mut self, cx: &mut Context<Self>) {
         let Some(room) = self.shell.selected().map(ToOwned::to_owned) else {
-            self.memory.error = Some("Select a room before creating a note.".into());
+            self.memory.error = Some(words::select_room_before_creating().into());
             cx.notify();
             return;
         };
@@ -2382,7 +2697,7 @@ impl RoomiaApp {
         disabled_action(
             theme,
             "memory-mark-wrong",
-            "Mark wrong",
+            words::mark_wrong(),
             self.fonts.ui.clone(),
         )
     }
@@ -2391,20 +2706,25 @@ impl RoomiaApp {
         disabled_action(
             theme,
             "memory-mark-outdated",
-            "Mark outdated",
+            words::mark_outdated(),
             self.fonts.ui.clone(),
         )
     }
 
     fn comment_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
-        disabled_action(theme, "memory-comment", "Comment", self.fonts.ui.clone())
+        disabled_action(
+            theme,
+            "memory-comment",
+            words::comment(),
+            self.fonts.ui.clone(),
+        )
     }
 
     fn copy_to_user_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
         disabled_action(
             theme,
             "memory-copy-to-user",
-            "Copy to user note",
+            words::copy_to_user_note(),
             self.fonts.ui.clone(),
         )
     }
@@ -2695,7 +3015,7 @@ fn disabled_action(
     button(theme, id, label, false)
         .text_color(hsla(theme.colors.faint))
         .tooltip(tip(
-            "This action is not available yet.".into(),
+            words::action_unavailable().into(),
             std::sync::Arc::new(theme.clone()),
             font,
         ))

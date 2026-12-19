@@ -33,6 +33,93 @@ use crate::state::{
 /// Space kept free around the card's map, in pixels.
 const CARD_MARGIN: f32 = 5.0;
 
+/// User-facing strings for the Memory graph view and sidebar preview, routed through
+/// `roomia_i18n::t`.
+mod words {
+    use roomia_i18n::t;
+
+    pub fn no_notes_to_graph() -> &'static str {
+        t("memory_graph.no_notes_to_graph", "No notes to graph.")
+    }
+    pub fn status_region(
+        own: &dyn std::fmt::Display,
+        ghosts: &dyn std::fmt::Display,
+        links: usize,
+        zoom: f32,
+    ) -> String {
+        t(
+            "memory_graph.status_region",
+            "{own} notes · {ghosts} linked from other regions · {links} links · {zoom}%",
+        )
+        .replace("{own}", &own.to_string())
+        .replace("{ghosts}", &ghosts.to_string())
+        .replace("{links}", &links.to_string())
+        .replace("{zoom}", &format!("{zoom:.0}"))
+    }
+    pub fn status_map(notes: &dyn std::fmt::Display, links: usize, zoom: f32) -> String {
+        t(
+            "memory_graph.status_map",
+            "{notes} notes · {links} links · {zoom}%",
+        )
+        .replace("{notes}", &notes.to_string())
+        .replace("{links}", &links.to_string())
+        .replace("{zoom}", &format!("{zoom:.0}"))
+    }
+    pub fn status_hover(region: &str, notes: &dyn std::fmt::Display, status: &str) -> String {
+        t(
+            "memory_graph.status_hover",
+            "{region} · {notes} notes   {status}",
+        )
+        .replace("{region}", region)
+        .replace("{notes}", &notes.to_string())
+        .replace("{status}", status)
+    }
+    pub fn back_to_region() -> &'static str {
+        t("memory_graph.back_to_region", "Back to region")
+    }
+    pub fn back_to_map() -> &'static str {
+        t("memory_graph.back_to_map", "Back to map")
+    }
+    pub fn fit_all() -> &'static str {
+        t("memory_graph.fit_all", "Fit all")
+    }
+    pub fn reset() -> &'static str {
+        t("memory_graph.reset", "Reset")
+    }
+    pub fn sessions() -> &'static str {
+        t("memory_graph.sessions", "Sessions:")
+    }
+    pub fn bulletin() -> &'static str {
+        t("memory_graph.bulletin", "Bulletin")
+    }
+    pub fn hide_inactive() -> &'static str {
+        t("memory_graph.hide_inactive", "Hide inactive")
+    }
+    pub fn writer() -> &'static str {
+        t("memory_graph.writer", "Writer:")
+    }
+    pub fn writer_all() -> &'static str {
+        t("memory_graph.writer_all", "All")
+    }
+    pub fn visible_count(visible: &dyn std::fmt::Display, total: &dyn std::fmt::Display) -> String {
+        t("memory_graph.visible_count", "{visible} of {total} visible")
+            .replace("{visible}", &visible.to_string())
+            .replace("{total}", &total.to_string())
+    }
+    pub fn vault() -> &'static str {
+        t("memory_graph.vault", "vault")
+    }
+    pub fn preview_empty() -> &'static str {
+        t("memory_graph.preview_empty", "No notes yet")
+    }
+    pub fn preview_unreadable() -> &'static str {
+        t("memory_graph.preview_unreadable", "Vault not readable")
+    }
+    pub fn preview_reading() -> &'static str {
+        t("memory_graph.preview_reading", "Reading vault…")
+    }
+}
+
 thread_local! {
     /// The card's biome map; the UI thread is the only one that paints.
     static CARD_MAPS: RefCell<MapCache> = RefCell::new(MapCache::default());
@@ -57,7 +144,7 @@ impl RoomiaApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(note_message(&theme, "No notes to graph."))
+                .child(note_message(&theme, words::no_notes_to_graph()))
                 .into_any_element();
         }
         self.memory.graph.show();
@@ -154,15 +241,16 @@ impl RoomiaApp {
             )
         });
         let mut status = match &open {
-            Some((_, _, own, ghosts)) => format!(
-                "{own} notes · {ghosts} linked from other regions · {} links · {:.0}%",
+            Some((_, _, own, ghosts)) => words::status_region(
+                own,
+                ghosts,
                 graph_state.edges.len(),
-                graph_state.camera.zoom * 100.0
+                graph_state.camera.zoom * 100.0,
             ),
-            None => format!(
-                "{shown_notes} notes · {} links · {:.0}%",
+            None => words::status_map(
+                &shown_notes,
                 graph_state.edges.len(),
-                graph_state.camera.zoom * 100.0
+                graph_state.camera.zoom * 100.0,
             ),
         };
         let hovered_map = if map_level {
@@ -178,11 +266,11 @@ impl RoomiaApp {
                 level.regions.get(id as usize),
             )
         {
-            status = format!("{} · {} notes   {status}", region.name, notes.notes);
+            status = words::status_hover(&region.name, &notes.notes, &status);
         }
         let back_label = match &open {
-            Some((_, Some(_), ..)) => "Back to region",
-            _ => "Back to map",
+            Some((_, Some(_), ..)) => words::back_to_region(),
+            _ => words::back_to_map(),
         };
         let tools = div()
             .absolute()
@@ -204,7 +292,7 @@ impl RoomiaApp {
                 )
             })
             .child(
-                button(&theme, "memory-graph-fit", "Fit all", false).on_click(cx.listener(
+                button(&theme, "memory-graph-fit", words::fit_all(), false).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.memory.graph.camera.fit();
                         cx.notify();
@@ -212,7 +300,7 @@ impl RoomiaApp {
                 )),
             )
             .child(
-                button(&theme, "memory-graph-reset", "Reset", false).on_click(cx.listener(
+                button(&theme, "memory-graph-reset", words::reset(), false).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.memory.graph.reset();
                         cx.notify();
@@ -261,7 +349,7 @@ impl RoomiaApp {
                     .flex()
                     .items_center()
                     .gap(px(s.tiny))
-                    .child("Sessions:")
+                    .child(words::sessions())
                     .children(SessionAge::ALL.into_iter().map(|age| {
                         let active = filter.sessions == age;
                         let (bg, fg) = chip_style(active);
@@ -296,7 +384,7 @@ impl RoomiaApp {
                     .bg(hsla(bg))
                     .text_color(hsla(fg))
                     .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
-                    .child("Bulletin")
+                    .child(words::bulletin())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.memory.toggle_bulletin();
                         cx.notify();
@@ -315,7 +403,7 @@ impl RoomiaApp {
                     .bg(hsla(bg))
                     .text_color(hsla(fg))
                     .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
-                    .child("Hide inactive")
+                    .child(words::hide_inactive())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.memory.toggle_inactive_status();
                         cx.notify();
@@ -331,7 +419,7 @@ impl RoomiaApp {
                         .flex_wrap()
                         .items_center()
                         .gap(px(s.tiny))
-                        .child("Writer:")
+                        .child(words::writer())
                         .child(
                             div()
                                 .id("memory-graph-writer-all")
@@ -342,7 +430,7 @@ impl RoomiaApp {
                                 .bg(hsla(all_bg))
                                 .text_color(hsla(all_fg))
                                 .when(!all_active, |el| el.hover(|style| style.bg(hsla(c.hover))))
-                                .child("All")
+                                .child(words::writer_all())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.memory.clear_writers();
                                     cx.notify();
@@ -376,7 +464,7 @@ impl RoomiaApp {
                 div()
                     .ml_auto()
                     .text_color(hsla(c.faint))
-                    .child(format!("{visible_total} of {vault_total} visible")),
+                    .child(words::visible_count(&visible_total, &vault_total)),
             );
         // In an open region the legend starts with where the reader is: `vault / region` or
         // `vault / region / sub-region`, with clickable parent segments.
@@ -390,7 +478,7 @@ impl RoomiaApp {
                         .id("memory-graph-path-vault")
                         .text_color(hsla(c.accent))
                         .cursor_pointer()
-                        .child("vault")
+                        .child(words::vault())
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.memory.graph.leave_to_map() {
                                 cx.notify();
@@ -539,9 +627,9 @@ impl RoomiaApp {
         };
         let Some(snapshot) = snapshot else {
             let text = match self.memory.snapshot() {
-                Some(Ok(_)) if graph.len() == 0 => "No notes yet",
-                Some(Err(_)) => "Vault not readable",
-                _ => "Reading vault…",
+                Some(Ok(_)) if graph.len() == 0 => words::preview_empty(),
+                Some(Err(_)) => words::preview_unreadable(),
+                _ => words::preview_reading(),
             };
             return div()
                 .size_full()
