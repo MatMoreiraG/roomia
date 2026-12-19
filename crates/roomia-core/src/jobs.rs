@@ -31,7 +31,7 @@ use crate::{
     names::Names,
     plan::{Plan, TaskRef},
     registry,
-    room::{Room, RoomFence, atomic_write, warn_corrupt},
+    room::{Room, RoomFence, atomic_write, atomic_write_private, warn_corrupt},
     route::{Settings, valid_agent_name},
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
@@ -1627,12 +1627,14 @@ impl Jobs {
     }
 
     fn wait_lock(&self, id: &str) -> Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path(id, "wait")?)?;
+        let file = roomia_platform::fs::create_private(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        )
+        .open(self.path(id, "wait")?)?;
         file.lock_file_shared()?;
         Ok(file)
     }
@@ -1703,7 +1705,7 @@ impl Jobs {
 
     fn save(&self, job: &Job) -> Result<()> {
         self.check_fence()?;
-        atomic_write(
+        atomic_write_private(
             &self.path(&job.id, "json")?,
             &serde_json::to_vec_pretty(job)?,
         )?;
@@ -3054,9 +3056,7 @@ impl Jobs {
             }
             (job.task, job.plan.context("missing job plan")?)
         };
-        let log = OpenOptions::new()
-            .append(true)
-            .open(self.path(id, "log")?)?;
+        let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, false)?;
         let run = with_output(id, log, true, || {
             self.await_chair(id)?;
             execute(&task, plan)
@@ -3461,7 +3461,7 @@ impl Jobs {
             .as_ref()
             .and_then(Value::as_str)
             .context("missing job reply")?;
-        atomic_write(&self.path(&job.id, "md")?, reply.as_bytes())?;
+        atomic_write_private(&self.path(&job.id, "md")?, reply.as_bytes())?;
         if let Some(session) = result["session_id"].as_str() {
             job.session = Some(session.into());
         }
@@ -3704,7 +3704,7 @@ impl Jobs {
     }
 
     pub(crate) fn save_reply(&self, id: &str, text: &str) -> Result<()> {
-        atomic_write(&self.path(id, "md")?, text.as_bytes())
+        atomic_write_private(&self.path(id, "md")?, text.as_bytes())
     }
 
     /// The workspace paths the job's call declared (`paths` or its plan task's), used to
@@ -3958,7 +3958,7 @@ impl Jobs {
     }
 
     fn create_runner_lock(&self, id: &str) -> Result<()> {
-        fs::write(self.path(id, "run")?, RUNNER_LOCK_FORMAT)
+        roomia_platform::fs::write_private(&self.path(id, "run")?, RUNNER_LOCK_FORMAT)
             .context("could not create the runner lock")
     }
 
@@ -3970,10 +3970,7 @@ impl Jobs {
             fcntl::{FcntlArg, fcntl},
         };
 
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.path(id, "run")?)?;
+        let file = roomia_platform::fs::open_private_append(&self.path(id, "run")?, true)?;
         match fcntl(&file, FcntlArg::F_OFD_SETLK(&runner_lock_request())) {
             Ok(_) => Ok(file),
             Err(Errno::EACCES | Errno::EAGAIN) => bail!("job {id} already has a runner"),
@@ -3984,11 +3981,10 @@ impl Jobs {
     /// Elsewhere an advisory lock on the same file marks the runner alive.
     #[cfg(not(target_os = "linux"))]
     fn hold_runner_lock(&self, id: &str) -> Result<File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(self.path(id, "run")?)?;
+        let file = roomia_platform::fs::create_private(
+            OpenOptions::new().create(true).read(true).append(true),
+        )
+        .open(self.path(id, "run")?)?;
         match file.try_lock_file() {
             Ok(()) => Ok(file),
             Err(TryLockError::WouldBlock) => bail!("job {id} already has a runner"),
@@ -4405,7 +4401,7 @@ impl Jobs {
         let reply = fs::read_to_string(&reply_path).unwrap_or_default();
         if !reply.contains(crate::landed_outside::HAND_FIX_HEADING) {
             let text = format!("{}\n\n{text}\n", reply.trim_end());
-            atomic_write(&reply_path, text.trim_start().as_bytes())?;
+            atomic_write_private(&reply_path, text.trim_start().as_bytes())?;
         }
         let head = job
             .merge
@@ -5332,9 +5328,7 @@ impl Jobs {
                 "job {} has no session to resume",
                 job.id
             );
-            let log = OpenOptions::new()
-                .append(true)
-                .open(self.path(&job.id, "log")?)?;
+            let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, false)?;
             verdict.log_offset = log.metadata().ok().map(|meta| meta.len());
             let review = job.reviews.last_mut().context("missing review request")?;
             review.receipt = None;
@@ -5466,7 +5460,7 @@ impl Jobs {
                         job.status,
                         job.error.as_deref().unwrap_or("failed")
                     );
-                    atomic_write(&reply, line.as_bytes())?;
+                    atomic_write_private(&reply, line.as_bytes())?;
                 }
                 job.result = Some(json!({
                     "agent": job.agent,
@@ -9908,5 +9902,118 @@ mod tests {
         assert!(room.log_cost(fence_cost("tot3c", 5)).is_err());
         assert_eq!(totals(&after_room)?, before);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_logs_and_provider_output_are_private_even_with_zero_umask() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let _umask = test_umask_zero();
+        let temp = tempfile::tempdir()?;
+        let _state = crate::state::test_state::StateHome::set(temp.path().join("state"));
+        let room = Room::init(temp.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        assert!(!room.path().join("jobs").exists());
+
+        // Production sync path: creates `jobs/`, `<id>.log`, `<id>.json`, `<id>.md`, and writes
+        // raw provider stdout and stderr through `adapter::spawn` -> `jobs::output`.
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "privacy check",
+            |id| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "printf 'provider stdout\\n'; printf 'provider stderr\\n' >&2",
+                ]);
+                let output = crate::adapter::spawn(cmd, Duration::from_secs(5), |_| Ok(()))?;
+                assert!(output.status.success());
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "provider reply", "agent": "codex"}),
+        )?;
+
+        assert_eq!(
+            fs::metadata(room.path().join("jobs"))?.mode() & 0o777,
+            0o700
+        );
+        let log_path = jobs.path(&id, "log")?;
+        assert_eq!(fs::metadata(&log_path)?.mode() & 0o777, 0o600);
+        let log_text = fs::read_to_string(&log_path)?;
+        assert!(log_text.contains("provider stdout"), "{log_text}");
+        assert!(log_text.contains("provider stderr"), "{log_text}");
+        assert_eq!(fs::metadata(jobs.path(&id, "json")?)?.mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(jobs.path(&id, "md")?)?.mode() & 0o777, 0o600);
+
+        // Unfenced path (`create_private_dir`) creates its folder with mode 0700 too.
+        let unfenced_dir = temp.path().join("unfenced/jobs");
+        let unfenced = Jobs::at(unfenced_dir.clone());
+        drop(unfenced.lock()?);
+        assert_eq!(fs::metadata(&unfenced_dir)?.mode() & 0o777, 0o700);
+
+        // Existing 0644 job log is tightened to 0600 when opened for append via `Jobs::run`.
+        let existing_id = "wide1";
+        let existing_log = jobs.path(existing_id, "log")?;
+        fs::write(&existing_log, "older output\n")?;
+        fs::set_permissions(&existing_log, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(fs::metadata(&existing_log)?.mode() & 0o777, 0o644);
+        let mut job = Job::running(
+            existing_id.into(),
+            "codex",
+            &Config::default(),
+            "append privacy check",
+            process::id(),
+        );
+        job.chair = Some(1);
+        job.plan = Some(json!({}));
+        jobs.save(&job)?;
+
+        jobs.run(existing_id, |_, _| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "printf 'appended provider output\\n'"]);
+            let output = crate::adapter::spawn(cmd, Duration::from_secs(5), |_| Ok(()))?;
+            assert!(output.status.success());
+            Ok(json!({"text": "done", "agent": "codex"}))
+        })?;
+
+        assert_eq!(fs::metadata(&existing_log)?.mode() & 0o777, 0o600);
+        let appended = fs::read_to_string(&existing_log)?;
+        assert!(appended.contains("older output\n"), "{appended}");
+        assert!(
+            appended.contains("appended provider output\n"),
+            "{appended}"
+        );
+        assert_eq!(
+            fs::metadata(jobs.path(existing_id, "run")?)?.mode() & 0o777,
+            0o600
+        );
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) struct UmaskGuard {
+    previous: nix::sys::stat::Mode,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(all(test, unix))]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        nix::sys::stat::umask(self.previous);
+    }
+}
+
+/// Sets the process umask to 0 under a lock and restores the previous mask on drop.
+#[cfg(all(test, unix))]
+pub(crate) fn test_umask_zero() -> UmaskGuard {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = nix::sys::stat::umask(nix::sys::stat::Mode::empty());
+    UmaskGuard {
+        previous,
+        _lock: lock,
     }
 }

@@ -22,7 +22,7 @@
 use roomia_platform::fs::FileLock as _;
 use std::{
     ffi::OsStr,
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -416,7 +416,7 @@ fn log(room: &Room, release: &Release) {
         .join("jobs")
         .join(format!("{}.merge.log", release.id));
     let _ = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = roomia_platform::fs::open_private_append(&path, true)?;
         for line in lines {
             writeln!(file, "{stamp} {line}")?;
         }

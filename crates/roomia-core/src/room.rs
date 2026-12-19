@@ -875,16 +875,27 @@ pub(crate) fn warn_corrupt(path: &Path, line: Option<usize>, reason: &str) {
 
 /// Replace a file atomically using a temporary file in the same directory.
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_with(path, data, false)
+}
+
+/// Like [`atomic_write`], creating the temporary file private to the user (mode 0o600 on Unix)
+/// so the file is never visible with wider permissions.
+pub(crate) fn atomic_write_private(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_with(path, data, true)
+}
+
+fn atomic_write_with(path: &Path, data: &[u8], private: bool) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().context("file has no parent directory")?;
     let (temporary, mut file) = loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let temporary = parent.join(format!(".roomia-{}-{serial}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        if private {
+            roomia_platform::fs::create_private(&mut options);
+        }
+        match options.open(&temporary) {
             Ok(file) => break (temporary, file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
