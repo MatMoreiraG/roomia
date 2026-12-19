@@ -1087,10 +1087,22 @@ enum BacklogAction {
     },
     /// Queue the standard documentation task for the local agent for each module (a .rs path
     /// from the workspace root). The draft goes to deliverables/docs/ and is checked by
-    /// scripts/check-doc.sh.
+    /// scripts/check-doc.sh. `--missing` finds tracked modules under crates/*/src and app/*/src
+    /// that have no draft and no queued task, and queues the longest ones, up to `--limit`
+    /// (default 5).
     AddDoc {
+        /// Queue undocumented modules instead of naming them.
+        #[arg(long, conflicts_with = "modules")]
+        missing: bool,
+        /// How many undocumented modules to queue (at least 1).
+        #[arg(
+            long,
+            default_value_t = 5,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        limit: u32,
         /// Module paths (such as src/lib.rs) to write a documentation task for.
-        #[arg(required = true)]
+        #[arg(required_unless_present = "missing", num_args = 1..)]
         modules: Vec<String>,
     },
 }
@@ -1905,8 +1917,13 @@ fn run(
                 },
         } => backlog_add(task, agent, verify, repeat, room_path)?,
         Action::Backlog {
-            command: BacklogAction::AddDoc { modules },
-        } => backlog_add_doc(modules, room_path)?,
+            command:
+                BacklogAction::AddDoc {
+                    modules,
+                    missing,
+                    limit,
+                },
+        } => backlog_add_doc(modules, missing, limit, room_path)?,
         Action::Backlog {
             command: BacklogAction::List,
         } => backlog_list(room_path)?,
@@ -3160,9 +3177,35 @@ fn backlog_add(
     Ok(())
 }
 
-fn backlog_add_doc(modules: Vec<String>, room_path: &Path) -> Result<()> {
+fn backlog_add_doc(
+    modules: Vec<String>,
+    missing: bool,
+    limit: u32,
+    room_path: &Path,
+) -> Result<()> {
     // The prompt and verify command are fixed; only a checked module path varies.
     let room = Room::open(room_path)?;
+    if missing {
+        anyhow::ensure!(limit >= 1, "--limit must be at least 1");
+        let mut pending = worker::undocumented(&room)?;
+        if pending.is_empty() {
+            println!("every module has a draft");
+            return Ok(());
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let rest = if pending.len() > limit {
+            pending.split_off(limit)
+        } else {
+            Vec::new()
+        };
+        for module in &pending {
+            println!("{}", worker::add_doc(&room, module)?.display());
+        }
+        if !rest.is_empty() {
+            println!("{} more without a draft", rest.len());
+        }
+        return Ok(());
+    }
     for module in &modules {
         println!("{}", worker::add_doc(&room, module)?.display());
     }
