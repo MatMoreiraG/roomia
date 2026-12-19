@@ -599,15 +599,17 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
             return Ok(Command::new(sh));
         }
         // A `git.exe` that is a shim has no shell beside it: ask Git where it lives,
-        // `<root>\mingw64\libexec\git-core`, and look above that.
+        // `<root>\mingw64\libexec\git-core`.
         if let Ok(output) = Command::new(&git).arg("--exec-path").output()
             && output.status.success()
         {
+            // Only Git's own root, never a folder further up such as `C:\`.
             let exec = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
             if let Some(sh) = exec
                 .ancestors()
-                .map(|dir| dir.join("usr/bin/sh.exe"))
-                .find(|sh| sh.is_file())
+                .nth(3)
+                .map(|root| root.join("usr/bin/sh.exe"))
+                .filter(|sh| sh.is_file())
             {
                 return Ok(Command::new(sh));
             }
