@@ -24,11 +24,7 @@ impl Project {
         let project = Self::without_git(
             tempfile::Builder::new()
                 .prefix("roomia-vault-cli-")
-                .tempdir_in(if cfg!(unix) {
-                    std::path::PathBuf::from("/var/tmp")
-                } else {
-                    std::env::temp_dir()
-                })?,
+                .tempdir()?,
         )?;
         project.git(&["init", "--quiet", "--initial-branch=main"])?;
         project.git(&["add", "--all"])?;

@@ -4430,7 +4430,10 @@ mod tests {
         let checkout = workspace::integration_checkout(&fx.room)?;
         let build_file = checkout.path().join("checks/build-output");
         // The merge sandbox masks /tmp and the fixture cache. /var/tmp is visible read-only.
-        let host_dir = tempfile::tempdir_in("/var/tmp")?;
+        let var_tmp = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/tmp"));
+        let host_dir = tempfile::tempdir_in(var_tmp)?;
         let outside = host_dir.path().join("outside");
         fs::write(&outside, "host file")?;
         fx.config(&format!(

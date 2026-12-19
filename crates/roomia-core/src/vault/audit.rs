@@ -255,16 +255,7 @@ mod tests {
 
     impl TestVault {
         fn new() -> Result<Self> {
-            let base = Path::new("/var/tmp");
-            let base = if base.is_dir() {
-                base.to_owned()
-            } else {
-                std::env::temp_dir()
-            };
-            let dir = tempfile::Builder::new()
-                .prefix("roomia-audit-")
-                .tempdir_in(base)
-                .or_else(|_| tempfile::Builder::new().prefix("roomia-audit-").tempdir())?;
+            let dir = tempfile::Builder::new().prefix("roomia-audit-").tempdir()?;
             let workspace = roomia_platform::fs::canonicalize(dir.path())?;
             let room = workspace.join(".roomia");
             fs::create_dir_all(&room)?;

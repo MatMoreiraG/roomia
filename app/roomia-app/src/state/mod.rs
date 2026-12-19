@@ -276,12 +276,10 @@ impl Shell {
     }
 }
 
-/// A temporary folder under /var/tmp, or the system temp folder when /var/tmp cannot be written.
+/// A temporary folder in the folder the environment gives (`TMPDIR`).
 #[cfg(test)]
 pub(crate) fn test_temp_dir() -> tempfile::TempDir {
-    tempfile::tempdir_in("/var/tmp")
-        .or_else(|_| tempfile::tempdir())
-        .expect("temporary folder")
+    tempfile::tempdir().expect("temporary folder")
 }
 
 #[cfg(test)]

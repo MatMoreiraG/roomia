@@ -586,15 +586,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let base = Path::new("/var/tmp");
-        let dir = if base.is_dir() {
-            tempfile::Builder::new()
-                .prefix("roomia-garden-")
-                .tempdir_in(base)
-        } else {
-            tempfile::Builder::new().prefix("roomia-garden-").tempdir()
-        }
-        .expect("temporary folder");
+        let dir = tempfile::Builder::new()
+            .prefix("roomia-garden-")
+            .tempdir()
+            .expect("temporary folder");
         let workspace = roomia_platform::fs::canonicalize(dir.path()).expect("canonical folder");
         let room = workspace.join(".roomia");
         fs::create_dir_all(&room).expect("room");

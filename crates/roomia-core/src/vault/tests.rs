@@ -28,16 +28,9 @@ impl Fixture {
 
     /// A project without git, with `src/lib.rs`.
     fn plain() -> Self {
-        let base = Path::new("/var/tmp");
-        let base = if base.is_dir() {
-            base.to_owned()
-        } else {
-            std::env::temp_dir()
-        };
         let dir = tempfile::Builder::new()
             .prefix("roomia-vault-")
-            .tempdir_in(base)
-            .or_else(|_| tempfile::Builder::new().prefix("roomia-vault-").tempdir())
+            .tempdir()
             .expect("temporary folder");
         let workspace = roomia_platform::fs::canonicalize(dir.path()).expect("canonical folder");
         let room = workspace.join(".roomia");
