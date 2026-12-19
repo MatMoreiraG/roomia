@@ -2429,6 +2429,11 @@ impl Jobs {
                         job.id
                     ),
                 }
+                // The landing queued vault work; the auto garden picks its own batches (issue
+                // 184). Nothing is spawned while gardening is off.
+                if vault.garden_daily_tokens() > 0 {
+                    kick_auto_garden(room.path());
+                }
             }
             if let Some(run_mut) = job.vault.as_mut() {
                 run_mut.landed = true;
@@ -6166,6 +6171,36 @@ fn read_handoff_reply(path: &Path) -> Result<String> {
     let mut reply = String::new();
     file.read_to_string(&mut reply)?;
     Ok(reply)
+}
+
+/// Starts `roomia vault garden --auto` detached after a landing queued vault work (issue 184).
+/// The pass decides by itself whether anything runs — the day's tokens, the free chairs, its
+/// own lock — and the landing never waits on it: a spawn failure only warns.
+fn kick_auto_garden(room: &Path) {
+    let Some(runner) = runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH")) else {
+        return;
+    };
+    let log = || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(room.join("vault-garden-auto.log"))
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null())
+    };
+    let mut command = Command::new(runner);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["vault", "garden", "--auto"])
+        .stdin(Stdio::null())
+        .stdout(log())
+        .stderr(log());
+    if let Err(error) =
+        detach(&mut command).and_then(|()| command.spawn().map(|_| ()).map_err(anyhow::Error::from))
+    {
+        eprintln!("Warning: could not start the auto garden after a landing: {error:#}");
+    }
 }
 
 fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {

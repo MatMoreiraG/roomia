@@ -649,7 +649,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   failed notes are retried once on another `vault` agent. A verdict moves the concept stub to
   `.trash/` (alias-of first adds its name and aliases to the other note). Each call is a line in
   `vault-garden.jsonl` (tokens, filed, rejected with reasons); the day's sum stops the run at
-  `[vault] garden_daily_tokens` (default 300,000; 0 turns gardening off). A refresh sends
+  `[vault] garden_daily_tokens` (default 0, which turns gardening off). A refresh sends
   `git diff checked..HEAD` instead of the source; a diff over 300 lines is sent in chunks of at
   most 300 lines, one call each, applied in order and committed once (`garden::diff_chunks`,
   `Vault::garden_refresh`), and the plan's token estimate counts every chunk (`BatchCost::calls`). The batches run side by side on `garden.max_parallel` workers
@@ -661,8 +661,11 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   (`vault::run_auto_batches`) feeds it `garden.max_parallel`, `Jobs::free_chairs`, the day's
   tokens left and `Vault::garden_costs` estimates, then starts each picked batch through the
   same `apply_batches` path `--apply` uses; it does nothing while `garden_daily_tokens` is 0.
-  No periodic hook exists (the vault is only worked on at job landings), so auto batches start
-  from the flag, not a timer.
+  After `after_landing` queues a landing's notes, `record_vault_completion` spawns
+  `roomia vault garden --auto` detached (`jobs::kick_auto_garden`, only when
+  `garden_daily_tokens` is over 0; output to `vault-garden-auto.log`, a spawn failure only
+  warns), so no timer is needed; `run_auto_batches` holds `.vault-garden.lock` for the whole
+  pass, so a second landing while one runs starts nothing.
   `--count N` keeps the first N notes in `garden::order_notes` order (`garden::take_notes`; each
   batch keeps its id, `Batch::only` when partly taken). The order, shared with reviews: group 1
   (anchored source committed after the note's last write or review, or under `[vault]
