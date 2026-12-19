@@ -3,6 +3,7 @@
 use std::{
     env,
     fmt::Write as _,
+    fs::{OpenOptions, TryLockError},
     path::{Component, Path, PathBuf},
     sync::{
         Mutex, PoisonError,
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use roomia_core::{
     jobs::Jobs,
     leaders,
+    platform::os::fs::FileLock as _,
     room::Room,
     vault::{
         NewNote, NoteActor, NoteChange, Vault,
@@ -1189,6 +1191,24 @@ pub fn run_auto_batches(room: &Room) -> Result<String> {
                 .to_owned(),
         );
     }
+    // One pass at a time: a landing that fires while one runs starts nothing.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(room.path().join(".vault-garden.lock"))
+        .context("could not open the garden lock")?;
+    match lock.try_lock_file() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Ok("Auto garden: a pass is already running.\n".to_owned());
+        }
+        Err(TryLockError::Error(error)) => {
+            return Err(error).context("could not lock the garden");
+        }
+    }
+    let _lock = lock;
     let found = inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE))
         .context("run `roomia vault inventory` and `roomia vault scaffold --apply` first")?;
     let batches = split_chunked(&vault, vault.garden_plan(&found, None)?)?;

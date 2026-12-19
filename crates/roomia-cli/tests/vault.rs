@@ -169,11 +169,20 @@ impl Project {
             config_dir.join("settings.json"),
             r#"{"call_defaults": {"vault-chair": {"model": "fixture-model"}}}"#,
         )?;
-        fs::write(
-            self.path().join(".roomia/routing.toml"),
+        // Keep agents an earlier fixture wrote (the garden tests add `gardener`).
+        let routing = self.path().join(".roomia/routing.toml");
+        let mut text = fs::read_to_string(&routing).unwrap_or_default();
+        if !text.is_empty() {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push('\n');
+        }
+        text.push_str(
             "[vault-chair]\nadapter = 'codex'\nconfig_dir = '~/vault-chair'\nrole = 'junior'\n\
              sandbox = 'off'\n",
-        )?;
+        );
+        fs::write(&routing, text)?;
         let fake = home.join("codex");
         fs::write(
             &fake,
@@ -183,6 +192,20 @@ for arg do prompt=$arg; done
 # The report replaces the Draft line and the footer; the draft itself is still prepared.
 if printf '%s\n' "$prompt" | grep '^Draft: ' >/dev/null; then exit 13; fi
 draft="$ROOMIA_JOB_ROOM/vault/.drafts/$ROOMIA_JOB/note.md"
+job="$ROOMIA_JOB_ROOM/jobs/$ROOMIA_JOB"
+case "$prompt" in
+    *'Reply format, one block per note'*)
+        for i in $(/usr/bin/seq 1 100); do
+            if [ -f "$job.wait" ]; then
+                printf '%s\n' '{"type":"thread.started","thread_id":"fixture-garden"}'
+                printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture garden reply"}}'
+                printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":2}}'
+                exit 0
+            fi
+            /usr/bin/sleep 0.05
+        done
+        exit 1 ;;
+esac
 case "$prompt" in
     *no-vault*) printf '%s\n' "$prompt" | grep -F 'Reply in at most 5 lines' >/dev/null ;;
     *) printf '%s\n' "$prompt" | grep -F 'Your final reply is your report' >/dev/null
@@ -1551,5 +1574,125 @@ fn vault_garden_auto_skips_a_folder_under_the_threshold() -> Result<()> {
     started.dedup();
     assert_eq!(started.len(), 1, "{output}");
     assert!(started[0].contains("aaa"), "{output}");
+    Ok(())
+}
+
+/// Polls `garden::runs` every 100 ms until it is non-empty or `secs` pass.
+#[cfg(target_os = "linux")]
+fn wait_garden_runs(room: &Path, secs: u64) -> Vec<garden::GardenRun> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let runs = garden::runs(room);
+        if !runs.is_empty() || std::time::Instant::now() >= deadline {
+            return runs;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Polls until `path` contains `needle` or `secs` pass.
+#[cfg(target_os = "linux")]
+fn wait_file_contains(path: &Path, needle: &str, secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if fs::read_to_string(path).is_ok_and(|text| text.contains(needle)) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// The auto-garden fixture with `AUTO_BATCH_NOTES` stub files in `src/`, committed, so a job
+/// landing has one folder's worth of queued notes for the auto pass to pick up.
+#[cfg(target_os = "linux")]
+fn landing_garden_fixture(project: &Project) -> Result<()> {
+    let files = auto_files("src", "f", garden::AUTO_BATCH_NOTES);
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    garden_auto_fixture(
+        project,
+        &format!(
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n[vault]\n\
+             garden_daily_tokens = 300000\n",
+            project.path().display().to_string()
+        ),
+        None,
+        GARDEN_FAKE_REPLY,
+        &files,
+    )?;
+    project.git(&["commit", "--quiet", "-m", "Fixture files"])?;
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_landing_with_gardening_off_starts_no_auto_batch() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    project.git(&["init", "--quiet", "--initial-branch=main"])?;
+    project.git(&["add", "--all"])?;
+    project.git(&["commit", "--quiet", "-m", "Start"])?;
+    project.stdout(".", &["init"])?;
+    let job = project.start_agent("empty-draft", &[])?;
+    assert_eq!(job["status"], "done");
+    // The landing recorded its change, so the auto-garden gate was reached.
+    assert!(project.job_session(&job)?.contains("src/lib.rs"));
+    let room = project.path().join(".roomia");
+    assert!(garden::runs(&room).is_empty());
+    // `garden_daily_tokens` defaults to 0, so the landing does not even spawn a pass.
+    assert!(!room.join("vault-garden-auto.log").exists());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_landing_with_a_full_folder_of_queued_notes_starts_one_batch() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    landing_garden_fixture(&project)?;
+    queue_folder_notes(&room, &[("src", garden::AUTO_BATCH_NOTES)])?;
+    let job = project.start_agent("empty-draft", &["--worktree=false"])?;
+    assert_eq!(job["status"], "done");
+    let runs = wait_garden_runs(&room, 60);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_landing_while_an_auto_pass_holds_the_lock_starts_nothing() -> Result<()> {
+    use roomia_core::platform::os::fs::FileLock as _;
+
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    landing_garden_fixture(&project)?;
+    queue_folder_notes(&room, &[("src", garden::AUTO_BATCH_NOTES)])?;
+    // Hold the pass lock the way a running `vault garden --auto` does.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(room.join(".vault-garden.lock"))?;
+    lock.try_lock_file()
+        .map_err(|error| anyhow::anyhow!("could not take the garden lock: {error}"))?;
+    let job = project.start_agent("empty-draft", &["--worktree=false"])?;
+    assert_eq!(job["status"], "done");
+    // The spawned pass reaches the lock, reports it and exits without a run.
+    assert!(
+        wait_file_contains(&room.join("vault-garden-auto.log"), "already running", 60),
+        "the auto pass did not report the held lock"
+    );
+    assert!(garden::runs(&room).is_empty());
     Ok(())
 }
