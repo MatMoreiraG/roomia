@@ -6353,6 +6353,34 @@ pub(crate) fn with_test_output<T>(
     with_output(id, log, cancellable, run)
 }
 
+#[cfg(test)]
+#[cfg(unix)]
+pub(crate) struct UmaskGuard {
+    previous: nix::sys::stat::Mode,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        nix::sys::stat::umask(self.previous);
+    }
+}
+
+/// Sets the process umask to 0 under a lock and restores the previous mask on drop.
+#[cfg(test)]
+#[cfg(unix)]
+pub(crate) fn test_umask_zero() -> UmaskGuard {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = nix::sys::stat::umask(nix::sys::stat::Mode::empty());
+    UmaskGuard {
+        previous,
+        _lock: lock,
+    }
+}
+
 fn with_output<T>(id: &str, log: File, cancellable: bool, run: impl FnOnce() -> T) -> T {
     let previous = OUTPUT.replace(Some(JobOutput {
         id: id.into(),
@@ -9990,30 +10018,5 @@ mod tests {
             0o600
         );
         Ok(())
-    }
-}
-
-#[cfg(all(test, unix))]
-pub(crate) struct UmaskGuard {
-    previous: nix::sys::stat::Mode,
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(all(test, unix))]
-impl Drop for UmaskGuard {
-    fn drop(&mut self) {
-        nix::sys::stat::umask(self.previous);
-    }
-}
-
-/// Sets the process umask to 0 under a lock and restores the previous mask on drop.
-#[cfg(all(test, unix))]
-pub(crate) fn test_umask_zero() -> UmaskGuard {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let previous = nix::sys::stat::umask(nix::sys::stat::Mode::empty());
-    UmaskGuard {
-        previous,
-        _lock: lock,
     }
 }
