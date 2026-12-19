@@ -689,13 +689,14 @@ pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
 
 /// Renaming needs core's rename journal, which runs on Linux with GNU libc only.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-pub fn rename(_room_path: &Path, _name: &str) -> Result<Renamed, String> {
+pub fn rename(_room_path: &Path, name: &str) -> Result<Renamed, String> {
+    check_name("", name)?;
     Err("Renaming a room needs Linux with GNU libc.".into())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
 
     use chrono::Utc;
 
@@ -1121,7 +1122,7 @@ mod tests {
         assert_eq!((renamed.sessions, renamed.warning), (1, None));
 
         // While the app runs, the open panes follow the room in place.
-        let mut ids = HashMap::new();
+        let mut ids = std::collections::HashMap::new();
         let open = [other.path().to_owned(), old.clone()];
         let moved = panes::resolve_open_rooms(&open, &RoomPaths::read(), &mut ids);
         let mut live = layout.clone();

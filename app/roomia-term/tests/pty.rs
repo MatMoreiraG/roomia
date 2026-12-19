@@ -119,8 +119,14 @@ fn printf_grid_and_debounced_resize() {
 #[test]
 fn replies_reach_the_program_through_the_pty() {
     let session = run("stty -echo -icanon min 1; printf '\\033[c'; head -c 5 | od -An -tx1");
+    // macOS' `od` pads with two spaces.
+    let bytes = session
+        .screen_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        session.screen_text().contains("1b 5b 3f 36 63"),
+        bytes.contains("1b 5b 3f 36 63"),
         "{}",
         session.screen_text()
     );
@@ -133,6 +139,8 @@ fn osc52_copy_reaches_the_session_clipboard_queue() {
     assert_eq!(session.take_clipboard(), None);
 }
 
+/// Reads `/proc/self/stat`, which only Linux has.
+#[cfg(target_os = "linux")]
 #[test]
 fn command_runs_under_a_session_leader_shell_with_a_foreground_tty() {
     let session = run("awk '{print \"STAT\", $1, $4, $5, $6, $7, $8}' /proc/self/stat");

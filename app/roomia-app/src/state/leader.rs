@@ -442,6 +442,7 @@ pub fn end_room_session(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
     #[cfg(target_os = "linux")]
     use std::thread;

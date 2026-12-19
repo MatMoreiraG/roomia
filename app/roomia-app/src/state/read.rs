@@ -244,6 +244,8 @@ mod tests {
         true
     }
 
+    /// Links the real Git into the fixture's PATH (Unix links).
+    #[cfg(unix)]
     fn isolated_rename(test: &str, dir: &Path) -> bool {
         if std::env::var_os("ROOMIA_APP_ISOLATED").is_some() {
             return false;
@@ -310,16 +312,9 @@ mod tests {
         assert_eq!((tree(dir.path()), tree(&home)), before);
     }
 
-    /// This process's start time (`/proc/self/stat` field 22), as core records a runner's birth.
+    /// This process's start time, as core records a runner's birth.
     fn own_birth() -> u64 {
-        let stat = fs::read_to_string("/proc/self/stat").unwrap();
-        let fields: Vec<&str> = stat
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .collect();
-        fields[19].parse().unwrap()
+        roomia_platform::process::birth(std::process::id()).unwrap()
     }
 
     /// Issue 108: a job in `merging`, under test at the head of the workspace queue, with a second
@@ -577,6 +572,7 @@ mod tests {
         assert!(!dir.path().join("gone").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn external_rename_keeps_the_room_and_its_app_state() {
         use crate::state::{job_read, panes, settings};
@@ -641,7 +637,8 @@ mod tests {
         leaders::remember_start(&leaders_dir, &record, None).unwrap();
         let project = temp.path().join("renamed-project");
         fs::rename(&old_project, &project).unwrap();
-        let new = project.join(".roomia");
+        // Rooms are listed by their real path (`/private/var` on macOS).
+        let new = fs::canonicalize(project.join(".roomia")).unwrap();
         let (entries, _) = rooms(false);
         let entries = entries.unwrap();
         assert_eq!(entries.len(), 1);

@@ -351,7 +351,8 @@ fn tree(
     found
 }
 
-#[cfg(test)]
+/// The stand-in leaders and the fake roomia are shell scripts.
+#[cfg(all(test, unix))]
 mod tests {
     use std::{
         fs,
@@ -404,15 +405,12 @@ mod tests {
 
         // READY is written before exec. Wait for the new command line and environment to be readable.
         let pid = child.id();
-        let cmdline = format!("/proc/{pid}/cmdline");
-        let environ = format!("/proc/{pid}/environ");
         if !wait_until(Duration::from_secs(5), || {
-            fs::read(&cmdline).is_ok_and(|cmdline| {
-                cmdline
-                    .split(|&byte| byte == 0)
-                    .next()
-                    .is_some_and(|program| program == b"sleep" || program.ends_with(b"/sleep"))
-            }) && fs::read(&environ).is_ok_and(|environ| !environ.is_empty())
+            roomia_platform::process::command_line(pid).is_some_and(|args| {
+                args.first().is_some_and(|program| {
+                    std::path::Path::new(program).file_name() == Some("sleep".as_ref())
+                })
+            }) && roomia_platform::process::environment(pid).is_ok_and(|env| !env.is_empty())
         }) {
             let _ = child.kill();
             let _ = child.wait();

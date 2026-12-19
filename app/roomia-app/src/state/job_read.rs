@@ -150,7 +150,8 @@ mod tests {
     #[test]
     fn reads_history_and_a_detail_with_its_reply_and_log() {
         let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
+        // The room is read by its real path (`/private/var` on macOS).
+        let project = fs::canonicalize(dir.path()).unwrap().join("project");
         let room = project.join(".roomia");
         let jobs = room.join("jobs");
         fs::create_dir_all(&jobs).unwrap();
