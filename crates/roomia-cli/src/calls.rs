@@ -3787,10 +3787,11 @@ reply_lines = 6
                 effort: effort.map(str::to_owned),
                 role: Some("viewer".into()),
                 allow_unknown_model: true,
+                interactive: true,
                 ..Options::default()
             })?;
             assert_eq!(preview["refusals"], json!([]), "{preview}");
-            assert_eq!(preview["approvals"], json!([]), "{preview}");
+            assert_eq!(preview["asks"], json!([]), "{preview}");
         }
 
         // Unlisted model still refuses without model_reason and asks for approval with it.
@@ -3811,11 +3812,12 @@ reply_lines = 6
             model_reason: Some("needs stronger model".into()),
             role: Some("viewer".into()),
             allow_unknown_model: true,
+            interactive: true,
             ..Options::default()
         })?;
         assert_eq!(unlisted_with_reason["refusals"], json!([]));
         assert!(
-            unlisted_with_reason["approvals"]
+            unlisted_with_reason["asks"]
                 .to_string()
                 .contains("call_defaults"),
             "{unlisted_with_reason}"
@@ -3824,7 +3826,7 @@ reply_lines = 6
         // Listed model at a non-default effort still asks.
         let bad_effort = run_dry(&Options {
             model: Some("gpt-6-mini".into()),
-            effort: Some("high".into()),
+            effort: Some("low".into()),
             role: Some("viewer".into()),
             allow_unknown_model: true,
             ..Options::default()
@@ -3837,15 +3839,16 @@ reply_lines = 6
         );
         let bad_effort_with_reason = run_dry(&Options {
             model: Some("gpt-6-mini".into()),
-            effort: Some("high".into()),
-            model_reason: Some("needs high effort".into()),
+            effort: Some("low".into()),
+            model_reason: Some("needs low effort".into()),
             role: Some("viewer".into()),
             allow_unknown_model: true,
+            interactive: true,
             ..Options::default()
         })?;
         assert_eq!(bad_effort_with_reason["refusals"], json!([]));
         assert!(
-            bad_effort_with_reason["approvals"]
+            bad_effort_with_reason["asks"]
                 .to_string()
                 .contains("call_defaults"),
             "{bad_effort_with_reason}"
@@ -3902,7 +3905,8 @@ reply_lines = 6
         let room = Room::init(dir.path().join("room"))?;
         let settings = Settings::load(room.path())?;
         let instance = Instance::resolve(&room, &settings, "local")?;
-        let cx = test_call_context(&room, settings, None)?;
+        let settings_file = load_general_settings(&dir, "{}")?;
+        let cx = test_call_context(&room, settings, settings_file)?;
         let agents = [instance];
         let options = Options {
             role: Some("viewer".into()),

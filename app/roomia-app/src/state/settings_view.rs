@@ -3601,6 +3601,7 @@ mod tests {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
                 models: Vec::new(),
+                approved_models: Vec::new(),
             }
         );
 
