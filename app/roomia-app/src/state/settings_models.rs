@@ -1145,7 +1145,7 @@ mod tests {
 
     fn table_catalog(account: &str) -> AccountCatalog {
         let program = models::program_of(account);
-        let choices = models::models_for(account, "Pro");
+        let choices = models::models_for_listed(account, "Pro", &[]);
         AccountCatalog {
             program: program.to_owned(),
             models: catalog_entries(&choices),
