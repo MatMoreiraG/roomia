@@ -55,7 +55,10 @@ mod words {
         t("room_menu.delete_title_named", "Delete room {name}").replace("{name}", name)
     }
     pub fn delete_name_hint() -> &'static str {
-        t("room_menu.delete_name_hint", "Type the room name to confirm")
+        t(
+            "room_menu.delete_name_hint",
+            "Type the room name to confirm",
+        )
     }
     pub fn delete_running() -> &'static str {
         t("room_menu.delete_running", "Deleting...")
@@ -67,7 +70,10 @@ mod words {
         t("room_menu.select_all", "Select all")
     }
     pub fn active_leader() -> &'static str {
-        t("room_menu.active_leader", "A leader is running in this room. End it first.")
+        t(
+            "room_menu.active_leader",
+            "A leader is running in this room. End it first.",
+        )
     }
     pub fn cancel() -> &'static str {
         t("room_menu.cancel", "Cancel")
@@ -88,13 +94,24 @@ mod words {
         .replace("{error}", error)
     }
     pub fn no_config_folder() -> &'static str {
-        t("room_menu.no_config_folder", "No config folder to save settings in.")
+        t(
+            "room_menu.no_config_folder",
+            "No config folder to save settings in.",
+        )
     }
     pub fn could_not_hide(error: &str) -> String {
-        t("room_menu.could_not_hide", "Could not hide the room: {error}").replace("{error}", error)
+        t(
+            "room_menu.could_not_hide",
+            "Could not hide the room: {error}",
+        )
+        .replace("{error}", error)
     }
     pub fn could_not_show(error: &str) -> String {
-        t("room_menu.could_not_show", "Could not show the room: {error}").replace("{error}", error)
+        t(
+            "room_menu.could_not_show",
+            "Could not show the room: {error}",
+        )
+        .replace("{error}", error)
     }
     pub fn room_and_folder(name: &str, path: &str) -> String {
         t("room_menu.room_and_folder", "{name}  {path}")
@@ -375,8 +392,7 @@ impl RoomiaApp {
         self.focus_pending = true;
         cx.notify();
         let Some(path) = self.settings_path.clone() else {
-            self.sidebar_state.creation_error =
-                Some(words::no_config_folder().into());
+            self.sidebar_state.creation_error = Some(words::no_config_folder().into());
             return;
         };
         let room = menu.room;
@@ -431,7 +447,9 @@ impl RoomiaApp {
                             || entry.room == std::path::Path::new(key)
                     })
                     .map(|entry| match &entry.project {
-                        Some(name) => words::room_and_folder(name, &entry.room.display().to_string()),
+                        Some(name) => {
+                            words::room_and_folder(name, &entry.room.display().to_string())
+                        }
                         None => entry.room.display().to_string(),
                     })
                     .unwrap_or_else(|| key.clone());
@@ -996,8 +1014,11 @@ impl DeleteDialog {
             .child(presets)
             .children(groups)
             .when(needs_name, |el| {
-                el.child(words::delete_name_hint())
-                    .child(room_input(theme, &self.fonts, &self.typed))
+                el.child(words::delete_name_hint()).child(room_input(
+                    theme,
+                    &self.fonts,
+                    &self.typed,
+                ))
             })
             .children(steps)
             .when_some(self.error.clone(), |el, error| {

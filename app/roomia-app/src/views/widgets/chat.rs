@@ -230,7 +230,11 @@ pub fn bubble(ctx: &ChatCtx, leader: bool, text: &str, final_: bool) -> AnyEleme
     } else {
         theme.agent_bubble()
     };
-    let who = if leader { words::who_leader() } else { ctx.agent_name };
+    let who = if leader {
+        words::who_leader()
+    } else {
+        ctx.agent_name
+    };
     let body = div()
         .w(px(width))
         .max_w_full()

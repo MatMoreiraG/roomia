@@ -332,21 +332,6 @@ mod words {
 
 /// The dialog's strings, in one place (the app has no text table).
 pub mod text {
-    pub const MENU_RENAME: &str = "Rename";
-    pub const MENU_HIDE: &str = "Hide";
-    pub const MENU_DELETE: &str = "Delete";
-    pub const RENAME_TITLE: &str = "Rename room";
-    pub const RENAME_HINT: &str = "New name for the project folder";
-    pub const RENAME_BUTTON: &str = "Rename";
-    pub const RENAMING: &str = "Renaming...";
-    pub const DELETE_TITLE: &str = "Delete room";
-    pub const DELETE_NAME_HINT: &str = "Type the room name to confirm";
-    pub const DELETE_RUNNING: &str = "Deleting...";
-    pub const DELETE_DONE: &str = "Done.";
-    pub const SELECT_ALL: &str = "Select all";
-    pub const ACTIVE_LEADER: &str = "A leader is running in this room. End it first.";
-    pub const CANCEL: &str = "Cancel";
-    pub const CLOSE: &str = "Close";
     pub const HIDDEN_ROOMS: &str = "Hidden rooms";
     pub const HIDDEN_NONE: &str = "No hidden rooms. Right click a room in the sidebar to hide it.";
     pub const SHOW: &str = "Show";
