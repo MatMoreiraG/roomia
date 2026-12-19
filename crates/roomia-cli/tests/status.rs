@@ -79,7 +79,7 @@ fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result
         status["rooms"]["rooms"],
         json!([{
             "room": room.path(), "project": "project", "exists": true, "temporary": false,
-            "last_event": null, "live_jobs": 0, "chairs_busy": 0, "spend_5h": 0, "leaders": [],
+            "last_event": null, "live_jobs": 0, "chairs_busy": 0, "agents": [], "spend_5h": 0, "leaders": [],
         }])
     );
     assert!(output.stderr.is_empty());

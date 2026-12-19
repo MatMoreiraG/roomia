@@ -841,7 +841,8 @@ entries spent in the five hours before the entry's last write, summed by
 tool) whenever `record` rewrites the entry; `#[serde(default)]` keeps older
 entries at 0, and the index passes it through per room. `roomia rooms` lists the same
 index one line per room (name, chairs busy of total, `spend_5h` shortened by
-`RoomEntry::spend_short`); `--json` prints the index, `--all` adds temporary rooms.
+`RoomEntry::spend_short`, then the agents seated from `RoomEntry::agents`, joined
+with `, `, when any); `--json` prints the index, `--all` adds temporary rooms.
 The room view projects stale
 jobs in memory, reads cached quota and caps progress reads at 64 KiB per running job.
 The command leaves files untouched, starts no processes and opens no sockets.

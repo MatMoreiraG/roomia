@@ -2031,8 +2031,8 @@ fn rooms_relink(workspace: Option<PathBuf>, room_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `roomia rooms`: one line per room of the index — name, chairs busy of total and the
-/// five-hour token spend. The seated-agents column waits on the index holding them.
+/// `roomia rooms`: one line per room of the index — name, chairs busy of total, the
+/// five-hour token spend and the agents seated, if any.
 fn rooms_list(json: bool, all: bool) -> Result<()> {
     // The same discovery as `status --json` and the app: moved rooms show where they are.
     let index = RoomsIndex::read_located(all, &RoomPaths::read())?;
@@ -2054,8 +2054,13 @@ fn rooms_list(json: bool, all: bool) -> Result<()> {
             entry.chairs_busy,
             total.map_or_else(|| "?".to_owned(), |total| total.to_string())
         );
+        let agents = if entry.agents.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", entry.agents.join(", "))
+        };
         println!(
-            "{}  {chairs}  {} tok",
+            "{}  {chairs}  {} tok{agents}",
             room_name(entry),
             entry.spend_short()
         );

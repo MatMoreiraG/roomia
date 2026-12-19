@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -20,6 +21,8 @@ pub struct RoomEntry {
     pub last_event: Option<DateTime<Utc>>,
     pub live_jobs: usize,
     pub chairs_busy: usize,
+    /// Names of the agents holding a chair, sorted, no duplicates.
+    pub agents: Vec<String>,
     /// Tokens the room's jobs spent in the five hours before the registry entry was written.
     pub spend_5h: u64,
     /// Leaders `roomia lead` recorded for this room whose process still runs (`leaders`),
@@ -138,6 +141,7 @@ impl RoomsIndex {
                 };
                 let mut live_jobs = 0;
                 let mut chairs_busy = 0;
+                let mut agents = BTreeSet::new();
                 for (id, process) in entry.jobs.into_iter().filter(|_| project.is_some()) {
                     if process.alive(&entry.room, &id) {
                         live_jobs += 1;
@@ -145,6 +149,7 @@ impl RoomsIndex {
                             && Jobs::owns_chair(&entry.room, &id, agent)
                         {
                             chairs_busy += 1;
+                            agents.insert(agent.clone());
                         }
                     }
                 }
@@ -157,6 +162,7 @@ impl RoomsIndex {
                     last_event: entry.updated,
                     live_jobs,
                     chairs_busy,
+                    agents: agents.into_iter().collect(),
                     spend_5h: entry.spend_5h,
                 })
             })
@@ -175,6 +181,7 @@ impl RoomsIndex {
                 last_event: None,
                 live_jobs: 0,
                 chairs_busy: 0,
+                agents: Vec::new(),
                 spend_5h: 0,
                 leaders: found.iter().map(RunningLeader::of).collect(),
                 room,
