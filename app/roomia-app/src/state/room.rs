@@ -18,6 +18,71 @@ use roomia_core::{
 
 use super::merge::MergeSummary;
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn working() -> &'static str {
+        t("room_state.working", "working")
+    }
+    pub fn waiting() -> &'static str {
+        t("room_state.waiting", "waiting")
+    }
+    pub fn queued() -> &'static str {
+        t("room_state.queued", "queued")
+    }
+    pub fn handoff() -> &'static str {
+        t("room_state.handoff", "handoff")
+    }
+    pub fn review() -> &'static str {
+        t("room_state.review", "waiting for leader review")
+    }
+    pub fn merging() -> &'static str {
+        t("room_state.merging", "merging")
+    }
+    pub fn testing() -> &'static str {
+        t("room_state.testing", "testing")
+    }
+    pub fn quota_unavailable() -> &'static str {
+        t("room_state.quota_unavailable", "Quota unavailable")
+    }
+    pub fn free_tier() -> &'static str {
+        t("room_state.free_tier", "Free tier")
+    }
+    pub fn not_available_until(time: &str) -> String {
+        t("room_state.not_available_until", "Not available until {time}").replace("{time}", time)
+    }
+    pub fn not_available() -> &'static str {
+        t("room_state.not_available", "Not available")
+    }
+    pub fn available() -> &'static str {
+        t("room_state.available", "Available")
+    }
+    pub fn available_tokens_today(tokens: &str) -> String {
+        t(
+            "room_state.available_tokens_today",
+            "Available · {tokens} tokens today",
+        )
+        .replace("{tokens}", tokens)
+    }
+    pub fn not_available_reason(reason: &str) -> String {
+        t("room_state.not_available_reason", "Not available: {reason}").replace("{reason}", reason)
+    }
+    pub fn quota_resets(time: &str) -> String {
+        t("room_state.quota_resets", "resets {time}").replace("{time}", time)
+    }
+    pub fn quota_credits(used: f64, cap: f64) -> String {
+        t("room_state.quota_credits", "{used}/{cap} credits")
+            .replace("{used}", &format!("{used:.1}"))
+            .replace("{cap}", &format!("{cap:.0}"))
+    }
+    pub fn unreadable(error: &str) -> String {
+        t("room_state.unreadable", "unreadable: {error}").replace("{error}", error)
+    }
+    pub fn untitled_job() -> &'static str {
+        t("room_state.untitled_job", "Untitled job")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomDetails {
     pub room: PathBuf,
@@ -107,12 +172,12 @@ impl JobState {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Working => "working",
-            Self::Waiting => "waiting",
-            Self::Queued => "queued",
-            Self::Handoff => "handoff",
-            Self::Review => roomia_core::jobs::REVIEW_PHASE,
-            Self::Merging => "merging",
+            Self::Working => words::working(),
+            Self::Waiting => words::waiting(),
+            Self::Queued => words::queued(),
+            Self::Handoff => words::handoff(),
+            Self::Review => words::review(),
+            Self::Merging => words::merging(),
             Self::Finished(status) => super::jobs::result_label(status),
         }
     }
@@ -184,7 +249,7 @@ impl JobLine {
     /// the state's word.
     pub fn state_text(&self) -> &str {
         match (&self.state, &self.phase) {
-            (JobState::Merging, Some(phase)) if phase.starts_with("testing") => "testing",
+            (JobState::Merging, Some(phase)) if phase.starts_with("testing") => words::testing(),
             (JobState::Merging, Some(phase)) if !phase.trim().is_empty() => phase,
             _ => self.state.label(),
         }
@@ -375,7 +440,7 @@ impl QuotaRow {
             && !has_reading
         {
             let first_line = error.lines().map(str::trim).find(|line| !line.is_empty());
-            QuotaStatus::Error(first_line.unwrap_or("Quota unavailable").to_owned())
+            QuotaStatus::Error(first_line.unwrap_or(words::quota_unavailable()).to_owned())
         } else {
             QuotaStatus::Windows(
                 quota
@@ -416,18 +481,18 @@ impl QuotaRow {
         now: &DateTime<impl TimeZone<Offset: Display>>,
     ) -> Self {
         let class = match class {
-            ProviderClass::FreeTier => "Free tier",
+            ProviderClass::FreeTier => words::free_tier(),
             _ => class.label(),
         };
         let (available, text) = match state {
             ProviderState::Until(until) if *until > now.to_utc() => (
                 false,
-                format!("Not available until {}", short_time(*until, now)),
+                words::not_available_until(&short_time(*until, now)),
             ),
-            ProviderState::Unavailable => (false, "Not available".to_owned()),
+            ProviderState::Unavailable => (false, words::not_available().to_owned()),
             ProviderState::Until(_) | ProviderState::Available => (
                 true,
-                format!("Available · {} tokens today", short_tokens(tokens)),
+                words::available_tokens_today(&short_tokens(tokens)),
             ),
         };
         Self {
@@ -516,12 +581,14 @@ impl QuotaStatus {
         let (available, text) = match allowance {
             FreeAllowance::Until(until) if *until > now.to_utc() => (
                 false,
-                format!("Not available until {}", short_time(*until, now)),
+                words::not_available_until(&short_time(*until, now)),
             ),
-            FreeAllowance::Until(_) | FreeAllowance::Open => (true, "Available".to_owned()),
+            FreeAllowance::Until(_) | FreeAllowance::Open => {
+                (true, words::available().to_owned())
+            }
             FreeAllowance::Unreadable(error) => {
                 let line = error.lines().map(str::trim).find(|line| !line.is_empty());
-                return Self::Error(line.unwrap_or("Quota unavailable").to_owned());
+                return Self::Error(line.unwrap_or(words::quota_unavailable()).to_owned());
             }
         };
         Self::Availability(Availability { available, text })
@@ -535,13 +602,13 @@ impl QuotaStatus {
         let reasons = local_reasons(&local.reason);
         let own_reason = local.setup.as_ref().and_then(|setup| setup.reason());
         let text = if ready {
-            "Available".to_owned()
+            words::available().to_owned()
         } else if let Some(line) = own_reason {
-            format!("Not available: {line}")
+            words::not_available_reason(line)
         } else if reasons.is_empty() {
-            "Not available".to_owned()
+            words::not_available().to_owned()
         } else {
-            format!("Not available: {}", reasons.join(", "))
+            words::not_available_reason(&reasons.join(", "))
         };
         Self::Availability(Availability {
             available: ready,
@@ -586,7 +653,7 @@ impl QuotaWindow {
         };
         let reset = window
             .resets_at
-            .map(|reset| format!("resets {}", reset_text(reset, now)));
+            .map(|reset| words::quota_resets(&reset_text(reset, now)));
         Self {
             name: window.name.clone(),
             used_percent,
@@ -594,7 +661,7 @@ impl QuotaWindow {
             reset,
             credits: window
                 .credits
-                .map(|credits| format!("{:.1}/{:.0} credits", credits.used, credits.cap)),
+                .map(|credits| words::quota_credits(credits.used, credits.cap)),
             age: window.short_age(now.to_utc()),
             ask: limit.and_then(|limit| limit.ask),
             cap,
@@ -766,7 +833,7 @@ impl RoomDetails {
     pub fn from_view(view: &RoomView, now: DateTime<Utc>) -> Self {
         let profile = view.profile.as_ref().map(|profile| match profile {
             Ok(profile) => profile.label.clone(),
-            Err(error) => format!("unreadable: {error}"),
+            Err(error) => words::unreadable(error),
         });
         let leader = match (&view.leader, &view.leader_issue) {
             (_, Some(issue)) => Leader::Problem(issue.clone()),
@@ -970,7 +1037,7 @@ pub fn short_path(path: &Path, home: Option<&Path>) -> String {
 
 fn job_title(task: &str) -> String {
     let Some(line) = task.lines().find(|line| !line.trim().is_empty()) else {
-        return "Untitled job".into();
+        return words::untitled_job().into();
     };
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }

@@ -565,6 +565,26 @@
 "memory_graph.preview_unreadable" = "Cofre ilegível"
 "memory_graph.preview_reading" = "Lendo cofre…"
 
+# Room state
+"room_state.available" = "Disponível"
+"room_state.available_tokens_today" = "Disponível · {tokens} tokens hoje"
+"room_state.free_tier" = "Plano gratuito"
+"room_state.handoff" = "Encaminhando"
+"room_state.merging" = "Integrando"
+"room_state.not_available" = "Indisponível"
+"room_state.not_available_reason" = "Indisponível: {reason}"
+"room_state.not_available_until" = "Indisponível até {time}"
+"room_state.quota_credits" = "{used}/{cap} créditos"
+"room_state.quota_resets" = "Redefine {time}"
+"room_state.quota_unavailable" = "Cota indisponível"
+"room_state.queued" = "Na fila"
+"room_state.review" = "Aguardando revisão do líder"
+"room_state.testing" = "Testando"
+"room_state.unreadable" = "Não foi possível ler: {error}"
+"room_state.untitled_job" = "Tarefa sem título"
+"room_state.waiting" = "Aguardando"
+"room_state.working" = "Em andamento"
+
 # Plugin activity log
 "plugin_log.unreadable_lines" = "Linhas ilegíveis: {count}"
 "plugin_log.no_activity" = "Nenhuma atividade ainda"
