@@ -299,6 +299,10 @@ fn main() -> ExitCode {
                 eprintln!("GPU={}", gpu_choice.report(adapter.as_deref()));
                 let app = cx.new(|cx| {
                     crash::watch_window(window, cx);
+                    // Gaining or losing focus repaints at once, so the globe ticker (which stops while
+                    // the window is unfocused or on battery) starts again when the window comes back.
+                    cx.observe_window_activation(window, |_, _, cx| cx.notify())
+                        .detach();
                     views::RoomiaApp::new(
                         theme,
                         source,
