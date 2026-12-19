@@ -416,7 +416,7 @@ fn run_step(room: &Room, project: &Path, item: Item) -> Result<String, String> {
 
 fn project_of(room: &Room) -> Result<PathBuf, String> {
     let workspace = room.workspace();
-    let workspace = workspace.canonicalize().map_err(|error| {
+    let workspace = roomia_platform::fs::canonicalize(&workspace).map_err(|error| {
         format!(
             "Could not resolve project folder {}: {error}",
             workspace.display()
@@ -472,8 +472,7 @@ pub fn check_in_room(room: &Path, project: &Path, target: &Path) -> Result<(), S
 
 /// Refuses a state-folder path that is in, or holds, the project or the room.
 fn check_outside_project(room: &Room, project: &Path, target: &Path) -> Result<(), String> {
-    let actual = target
-        .canonicalize()
+    let actual = roomia_platform::fs::canonicalize(target)
         .map_err(|error| format!("Could not resolve {}: {error}", target.display()))?;
     if actual != target
         || actual.starts_with(project)
@@ -489,9 +488,14 @@ fn check_outside_project(room: &Room, project: &Path, target: &Path) -> Result<(
     Ok(())
 }
 
+/// Whether `path` is still its own real path (no link swapped in on the way).
+fn unchanged(path: &Path) -> bool {
+    roomia_platform::fs::canonicalize(path).ok().as_deref() == Some(path)
+}
+
 /// Removes the named entries of the room folder that exist.
 fn remove_in_room(room: &Room, project: &Path, names: &[&str]) -> Result<(), String> {
-    if room.path().canonicalize().ok().as_deref() != Some(room.path()) {
+    if !unchanged(room.path()) {
         return Err(format!("Room folder changed at {}.", room.path().display()));
     }
     let mut removed = Vec::new();
@@ -530,7 +534,7 @@ fn remove_path(target: &Path) -> Result<bool, String> {
 fn reset_settings(room: &Room, project: &Path) -> Result<(), String> {
     let config = room.path().join("room.toml");
     check_in_room(room.path(), project, &config)?;
-    if room.path().canonicalize().ok().as_deref() != Some(room.path()) {
+    if !unchanged(room.path()) {
         return Err(format!("Room folder changed at {}.", room.path().display()));
     }
     let kept = match fs::read_to_string(&config) {
@@ -899,7 +903,7 @@ mod tests {
             room_id: room.id().unwrap().map(|id| id.to_string()),
         };
         leaders::remember_start(&dir, &record, None).unwrap();
-        (project.canonicalize().unwrap(), room)
+        (roomia_platform::fs::canonicalize(&project).unwrap(), room)
     }
 
     /// The owner's rule: no delete option removes or changes a path inside the project outside
@@ -956,7 +960,10 @@ mod tests {
             }
             assert_eq!(checkout.exists(), !choice.ticked(Item::Jobs));
             let reopened = Room::open(inside).unwrap();
-            assert_eq!(reopened.workspace().canonicalize().unwrap(), project);
+            assert_eq!(
+                roomia_platform::fs::canonicalize(reopened.workspace()).unwrap(),
+                project
+            );
             assert_eq!(
                 trust::entries().unwrap().contains(&project),
                 !choice.ticked(Item::Settings)
@@ -994,7 +1001,7 @@ mod tests {
         write(&checkout.join("src/main.rs"), "checkout");
         assert_eq!(
             workspace::job_checkout_dirs(room).unwrap(),
-            [checkout.canonicalize().unwrap()]
+            [roomia_platform::fs::canonicalize(&checkout).unwrap()]
         );
         checkout
     }

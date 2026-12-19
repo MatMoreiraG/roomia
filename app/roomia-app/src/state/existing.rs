@@ -212,7 +212,7 @@ fn resolve(room: &Path, leftovers: Vec<LeftoverProcess>) -> Resume {
 }
 
 /// Split leftovers using the app's process tree and the known live job runner pids.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn filter_leftovers(
     own: u32,
     runners: &[u32],

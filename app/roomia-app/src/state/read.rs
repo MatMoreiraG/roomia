@@ -180,12 +180,17 @@ mod tests {
         fs::write(&path, b"").unwrap();
         assert_eq!(leader_status(&path, started), None);
         fs::write(&path, br#"{"model":{"display_name":"Opus"}}"#).unwrap();
-        File::open(&path)
+        // Windows sets a time only through a handle opened for writing.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(started - Duration::from_secs(1))
             .unwrap();
         assert_eq!(leader_status(&path, started), None);
-        File::open(&path)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(started + Duration::from_secs(1))
             .unwrap();
@@ -638,7 +643,7 @@ mod tests {
         let project = temp.path().join("renamed-project");
         fs::rename(&old_project, &project).unwrap();
         // Rooms are listed by their real path (`/private/var` on macOS).
-        let project = fs::canonicalize(&project).unwrap();
+        let project = roomia_platform::fs::canonicalize(&project).unwrap();
         let new = project.join(".roomia");
         let (entries, _) = rooms(false);
         let entries = entries.unwrap();

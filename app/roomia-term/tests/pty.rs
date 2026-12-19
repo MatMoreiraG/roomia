@@ -1,4 +1,6 @@
 //! Headless PTY tests: real programs on a real PTY, read back through the grid. No GUI.
+//! The programs are POSIX shell lines, so these run on Unix.
+#![cfg(unix)]
 
 use roomia_term::{
     GridSize, Program, Session, SpawnOptions, alacritty_terminal::grid::Dimensions,
