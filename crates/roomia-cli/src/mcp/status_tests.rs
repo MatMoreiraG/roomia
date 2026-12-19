@@ -209,7 +209,18 @@ fn room_status_sections_jobs_omits_quotas_and_roles_and_keeps_alerts() {
             let room = Room::init(home.join("room")).unwrap();
             let config = home.join(".config/roomia");
             fs::create_dir_all(&config).unwrap();
-            fs::write(config.join("budgets.toml"), "[codex]\nfive_hour_cap = 0\n").unwrap();
+            fs::write(config.join("budgets.toml"), "[codex]\nfive_hour_cap = 50\n").unwrap();
+            let sessions = home.join(".codex/sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            fs::write(
+                sessions.join("rollout-quota.jsonl"),
+                json!({"rate_limits": {
+                    "primary": {"used_percent": 80},
+                    "secondary": {"used_percent": 20}
+                }})
+                .to_string(),
+            )
+            .unwrap();
 
             let jobs = room.path().join("jobs");
             fs::create_dir_all(&jobs).unwrap();
@@ -229,7 +240,8 @@ fn room_status_sections_jobs_omits_quotas_and_roles_and_keeps_alerts() {
 
             let blocked = json!({
                 "id": "blocked1", "chair": 2, "agent": "codex", "status": "blocked",
-                "started": started, "finished": Utc::now(), "task": "Blocked task",
+                "started": started, "finished": Utc::now(), "pid": u32::MAX - 1,
+                "task": "Blocked task",
             });
             fs::write(
                 jobs.join("blocked1.json"),
@@ -239,7 +251,8 @@ fn room_status_sections_jobs_omits_quotas_and_roles_and_keeps_alerts() {
 
             let failed = json!({
                 "id": "failed1", "chair": 3, "agent": "codex", "status": "failed",
-                "started": started, "finished": Utc::now(), "task": "Failed task",
+                "started": started, "finished": Utc::now(), "pid": u32::MAX - 1,
+                "task": "Failed task",
             });
             fs::write(
                 jobs.join("failed1.json"),
