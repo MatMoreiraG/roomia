@@ -1542,8 +1542,7 @@ mod tests {
             );
         }
         limit.cap = 0;
-        let view =
-            QuotaWindow::from_window(&quota_window(Reading::Exact(0.0)), Some(&limit), &now);
+        let view = QuotaWindow::from_window(&quota_window(Reading::Exact(0.0)), Some(&limit), &now);
         assert_eq!((view.cap, view.level), (Some(0), QuotaLevel::AtCap));
     }
 
@@ -1797,11 +1796,8 @@ mod tests {
             opencode: check(false, provider),
             power: check(false, "on battery"),
         });
-        let rows = QuotaRow::from_accounts(
-            std::slice::from_ref(&account),
-            &Utc::now(),
-            Some(&view),
-        );
+        let rows =
+            QuotaRow::from_accounts(std::slice::from_ref(&account), &Utc::now(), Some(&view));
         assert_eq!(
             availability(&rows[0]),
             (false, format!("Not available: {provider}").as_str())
@@ -1825,8 +1821,7 @@ mod tests {
             })
             .collect();
         rows.extend([
-            QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &Utc::now())
-                .unwrap(),
+            QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &Utc::now()).unwrap(),
             windows_row("codex", &["5 h"]),
             windows_row("claude2", &["5 h"]),
             windows_row("agy", &["5 h"]),
@@ -1986,11 +1981,8 @@ mod tests {
     }
 
     fn named_window(name: &str, percent: f32) -> QuotaWindow {
-        let mut window = QuotaWindow::from_window(
-            &quota_window(Reading::Exact(percent)),
-            None,
-            &Utc::now(),
-        );
+        let mut window =
+            QuotaWindow::from_window(&quota_window(Reading::Exact(percent)), None, &Utc::now());
         window.name = name.into();
         window
     }
