@@ -988,33 +988,17 @@ pub mod shell {
     }
 }
 
-/// Programs roomia runs itself, outside any sandbox, found by a fixed search rather than the
-/// first match on `PATH`.
-///
-/// A sandboxed agent can write some folders (its workspace, its provider's state). If such a
-/// folder were on `PATH` before Git's own, a `git` the agent put there would run unsandboxed the
-/// next time roomia calls Git. So the search looks in folders outside the home first (where
-/// system installs live: `/usr/bin`, `/opt/homebrew/bin`, `C:\Program Files\Git\cmd`), and in
-/// the home only when nothing outside has it; the sandbox checks that none of the folders the
-/// search looked in is writable from inside (see `searched`).
+/// Programs roomia runs itself, outside any sandbox. They come from fixed install folders, never
+/// from `PATH`, so a folder an agent can write (a venv, a project's `bin`, a provider's state) can
+/// never hold the one that runs.
 pub mod programs {
     use std::{
-        ffi::OsStr,
+        ffi::OsString,
         path::{Path, PathBuf},
         process::Command,
-        sync::OnceLock,
     };
 
-    /// Where a search found a program, and every folder it looked in up to and including that
-    /// one, in order.
-    #[derive(Clone, Debug, Default, PartialEq, Eq)]
-    pub struct Found {
-        pub path: Option<PathBuf>,
-        pub searched: Vec<PathBuf>,
-    }
-
-    /// The file name of `name` on this system: `git.exe` on Windows. Only that name is tried,
-    /// never a `.bat` or `.cmd` of the same stem.
+    /// The file name of `name` on this system: `git.exe` on Windows, never a `.cmd` or `.bat`.
     pub fn file_name(name: &str) -> String {
         if cfg!(windows) {
             format!("{name}.exe")
@@ -1023,180 +1007,142 @@ pub mod programs {
         }
     }
 
-    /// Search `path` (a `PATH` value) for the file `file`: absolute folders outside `home`
-    /// first, in their order, then those inside it. Folders are compared by their real path;
-    /// relative or missing ones are skipped.
-    pub fn search(file: &str, path: &OsStr, home: Option<&Path>) -> Found {
-        let home = home.and_then(|home| crate::fs::canonicalize(home).ok());
-        let mut outside = Vec::new();
-        let mut inside = Vec::new();
-        // A folder that doesn't exist yet still counts: whoever can create it can put a program
-        // in it.
-        for dir in path_dirs(path) {
-            if home.as_ref().is_some_and(|home| dir.starts_with(home)) {
-                inside.push(dir);
-            } else {
-                outside.push(dir);
-            }
-        }
-        let mut found = Found::default();
-        for dir in outside.into_iter().chain(inside) {
-            let candidate =
-                crate::fs::program_in(&dir, OsStr::new(file)).filter(|program| program.is_file());
-            found.searched.push(dir);
-            if let Some(program) = candidate {
-                found.path = Some(crate::fs::canonicalize(&program).unwrap_or(program));
-                return found;
-            }
-        }
-        found
-    }
-
-    /// `path` as it resolves once the folders that don't exist yet are made: its longest
-    /// existing start resolved to its real path and the rest kept as written. A dangling link is
-    /// followed to where it points. Past a `..` that follows a missing folder, nothing can be
-    /// known yet, so it is the deepest existing folder above it, which holds whatever the rest
-    /// becomes. `None` where nothing resolves or links loop.
-    pub fn real_path(path: &Path) -> Option<PathBuf> {
-        real_path_within(path, 0)
-    }
-
-    fn real_path_within(path: &Path, hops: u32) -> Option<PathBuf> {
-        if hops > 40 {
-            return None;
-        }
-        let mut rest: Vec<std::ffi::OsString> = Vec::new();
-        let mut climbed = false;
-        for start in path.ancestors() {
-            if let Ok(mut real) = crate::fs::canonicalize(start) {
-                if !climbed {
-                    for part in rest.iter().rev() {
-                        real.push(part);
-                    }
-                }
-                return Some(real);
-            }
-            if !climbed
-                && std::fs::symlink_metadata(start).is_ok_and(|meta| meta.file_type().is_symlink())
-            {
-                let target = std::fs::read_link(start).ok()?;
-                let mut full = if target.is_absolute() {
-                    target
-                } else {
-                    start.parent()?.join(target)
-                };
-                for part in rest.iter().rev() {
-                    full.push(part);
-                }
-                return real_path_within(&full, hops + 1);
-            }
-            match start.file_name() {
-                Some(name) => rest.push(name.to_owned()),
-                None => climbed = true,
-            }
-        }
-        None
-    }
-
-    /// Where every link met on the way to `path` sits, by its folder's real path and its own
-    /// name, following each link and the links in its target (at most 40 hops). Whoever can
-    /// write the folder of one can repoint it.
-    pub fn links_on_the_way(path: &Path) -> Vec<PathBuf> {
-        let mut links = Vec::new();
-        links_within(path, 0, &mut links);
-        links
-    }
-
-    fn links_within(path: &Path, hops: u32, links: &mut Vec<PathBuf>) {
-        if hops > 40 {
-            return;
-        }
-        let parts: Vec<_> = path.components().collect();
-        let mut prefix = PathBuf::new();
-        for (index, part) in parts.iter().enumerate() {
-            prefix.push(part);
-            if !std::fs::symlink_metadata(&prefix).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                continue;
-            }
-            let (Some(parent), Some(name)) = (prefix.parent(), prefix.file_name()) else {
-                return;
-            };
-            let parent = real_path(parent).unwrap_or_else(|| parent.to_owned());
-            links.push(parent.join(name));
-            let Ok(target) = std::fs::read_link(&prefix) else {
-                return;
-            };
-            let mut next = if target.is_absolute() {
-                target
-            } else {
-                prefix
-                    .parent()
-                    .map_or(target.clone(), |dir| dir.join(&target))
-            };
-            for rest in &parts[index + 1..] {
-                next.push(rest);
-            }
-            links_within(&next, hops + 1, links);
-            return;
+    /// Where the system and the usual package managers install programs, in the order searched.
+    /// On Windows, the places Git for Windows installs to (for everyone, for one user, Scoop).
+    pub fn install_dirs() -> Vec<PathBuf> {
+        let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        if cfg!(windows) {
+            [
+                ("ProgramW6432", r"Git\cmd"),
+                ("ProgramFiles", r"Git\cmd"),
+                ("ProgramFiles(x86)", r"Git\cmd"),
+                ("LOCALAPPDATA", r"Programs\Git\cmd"),
+                ("USERPROFILE", r"scoop\apps\git\current\cmd"),
+            ]
+            .into_iter()
+            .filter_map(|(base, dir)| Some(var(base)?.join(dir)))
+            .collect()
+        } else {
+            let mut dirs: Vec<PathBuf> = [
+                "/usr/bin",
+                "/bin",
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+                "/run/current-system/sw/bin",
+                "/nix/var/nix/profiles/default/bin",
+                "/home/linuxbrew/.linuxbrew/bin",
+            ]
+            .map(PathBuf::from)
+            .into();
+            dirs.extend(var("HOME").map(|home| home.join(".nix-profile/bin")));
+            dirs
         }
     }
 
-    /// Every absolute folder on `path`, as [`real_path`] resolves it, in order.
-    pub fn path_dirs(path: &OsStr) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
-            if let Some(dir) = real_path(&dir)
-                && !dirs.contains(&dir)
-            {
-                dirs.push(dir);
-            }
-        }
-        dirs
+    /// The first `name` in `dirs`, as its real path (links and junctions followed).
+    pub fn find(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+        let file = file_name(name);
+        dirs.iter()
+            .map(|dir| dir.join(&file))
+            .filter(|path| path.is_file())
+            .find_map(|path| crate::fs::canonicalize(&path).ok())
     }
 
-    /// The entries of `path` that name no fixed folder: relative ones, and on Unix empty ones,
-    /// which mean the current folder. A program started outside the sandbox in a workspace would
-    /// look there. Windows' trailing `;` (an empty entry) is common and ignored there.
-    pub fn relative_entries(path: &OsStr) -> Vec<PathBuf> {
-        if path.is_empty() {
-            return Vec::new();
+    /// The Git roomia runs: the absolute path in `ROOMIA_GIT` when set, else the first in
+    /// [`install_dirs`].
+    pub fn git_path() -> Option<PathBuf> {
+        git_from(std::env::var_os("ROOMIA_GIT"), &install_dirs())
+    }
+
+    fn git_from(chosen: Option<OsString>, dirs: &[PathBuf]) -> Option<PathBuf> {
+        match chosen.map(PathBuf::from) {
+            Some(path) => (path.is_absolute() && path.is_file()).then_some(path),
+            None => find("git", dirs),
         }
-        std::env::split_paths(path)
-            .filter(|dir| {
-                if dir.as_os_str().is_empty() {
-                    !cfg!(windows)
-                } else {
-                    !dir.is_absolute()
-                }
-            })
+    }
+
+    /// A command for [`git_path`], or for a path that doesn't exist (so it fails clearly) when
+    /// there is none. The programs Git starts itself (`ssh`, `gpg`, `git-lfs`, hooks) are looked
+    /// up in Git's own folder and the install folders before the rest of `PATH`, whose relative
+    /// and empty entries (the current folder) are dropped.
+    pub fn git() -> Command {
+        let missing = if cfg!(windows) {
+            r"C:\roomia-found-no-git\git.exe"
+        } else {
+            "/roomia-found-no-git/git"
+        };
+        let git = git_path().unwrap_or_else(|| PathBuf::from(missing));
+        let mut cmd = Command::new(&git);
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(git_search_path(&git, &install_dirs(), &inherited)) {
+            cmd.env("PATH", path);
+        }
+        cmd
+    }
+
+    fn git_search_path(git: &Path, dirs: &[PathBuf], inherited: &std::ffi::OsStr) -> Vec<PathBuf> {
+        git.parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(dirs.iter().cloned())
+            .chain(std::env::split_paths(inherited).filter(|dir| dir.is_absolute()))
             .collect()
     }
 
-    /// [`search`] over this process's `PATH` and home.
-    pub fn find(name: &str) -> Found {
-        search(
-            &file_name(name),
-            &std::env::var_os("PATH").unwrap_or_default(),
-            crate::dirs::home().as_deref(),
-        )
-    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
 
-    /// Git, searched once per process.
-    pub fn git_search() -> &'static Found {
-        static GIT: OnceLock<Found> = OnceLock::new();
-        GIT.get_or_init(|| find("git"))
-    }
+        fn program(dir: &Path, name: &str) -> PathBuf {
+            std::fs::create_dir_all(dir).unwrap();
+            let path = dir.join(file_name(name));
+            std::fs::write(&path, "").unwrap();
+            path
+        }
 
-    /// A command running Git by the path [`git_search`] found. Where none was, a path that
-    /// doesn't exist, so starting it fails rather than finding a `git` by a relative `PATH`
-    /// entry in the folder it runs in.
-    pub fn git() -> Command {
-        let missing = if cfg!(windows) {
-            Path::new(r"C:\git-not-found-on-PATH\git.exe")
-        } else {
-            Path::new("/git-not-found-on-PATH/git")
-        };
-        Command::new(git_search().path.as_deref().unwrap_or(missing))
+        #[test]
+        fn git_comes_from_the_install_folders_or_roomia_git_never_from_path() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = crate::fs::canonicalize(temp.path()).unwrap();
+            let (first, second) = (root.join("first"), root.join("second"));
+            let planted = program(&root.join("venv/bin"), "git");
+            let installed = program(&second, "git");
+            let dirs = [first.clone(), second.clone()];
+            // A missing or empty folder is skipped; PATH plays no part.
+            assert_eq!(git_from(None, &dirs), Some(installed.clone()));
+            assert_eq!(git_from(None, &[]), None);
+            // ROOMIA_GIT wins when it is an absolute path to a file, else nothing runs.
+            assert_eq!(git_from(Some(planted.clone().into()), &dirs), Some(planted));
+            assert_eq!(git_from(Some("git".into()), &dirs), None);
+            assert_eq!(git_from(Some(root.join("none").into()), &dirs), None);
+            // Git's own programs: its folder, then the install folders, then PATH without its
+            // relative and empty entries.
+            let inherited = std::env::join_paths([
+                PathBuf::from(""),
+                PathBuf::from("bin"),
+                root.join("venv/bin"),
+            ])
+            .unwrap();
+            assert_eq!(
+                git_search_path(&installed, &dirs, &inherited),
+                [second.clone(), first, second, root.join("venv/bin")]
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_linked_program_is_found_where_it_really_is() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = crate::fs::canonicalize(temp.path()).unwrap();
+            let real = program(&root.join("cellar/git/bin"), "git");
+            std::fs::create_dir(root.join("bin")).unwrap();
+            std::os::unix::fs::symlink(&real, root.join("bin/git")).unwrap();
+            // A dangling link is no program.
+            std::os::unix::fs::symlink(root.join("gone"), root.join("bin/roomwrap")).unwrap();
+            let dirs = [root.join("bin")];
+            assert_eq!(find("git", &dirs), Some(real));
+            assert_eq!(find("roomwrap", &dirs), None);
+        }
     }
 }
 
@@ -1311,87 +1257,6 @@ pub(crate) fn find_in_paths(name: &str, paths: &std::ffi::OsStr) -> Option<std::
 #[cfg(test)]
 mod tests {
     use std::{ffi::OsString, path::Path};
-
-    /// An executable file named `name` in `dir`.
-    fn program(dir: &Path, name: &str) {
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, "").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-
-    #[test]
-    fn programs_are_searched_outside_the_home_first_and_missing_folders_count() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap();
-        let home = root.join("home");
-        let planted = home.join("work/bin");
-        let system = root.join("usr/bin");
-        let missing = root.join("not-yet/bin");
-        let file = programs::file_name("git");
-        program(&planted, &file);
-        program(&system, &file);
-        let path =
-            std::env::join_paths([planted.clone(), missing.clone(), system.clone()]).unwrap();
-        let found = programs::search(&file, &path, Some(&home));
-        // The folder in the home comes first on PATH, but the one outside it wins.
-        assert_eq!(found.path, Some(system.join(&file)));
-        assert_eq!(found.searched, [missing.clone(), system.clone()]);
-        // Only in the home: found there, after every folder outside it was searched.
-        let path = std::env::join_paths([planted.clone(), missing.clone()]).unwrap();
-        let found = programs::search(&file, &path, Some(&home));
-        assert_eq!(found.path, Some(planted.join(&file)));
-        assert_eq!(found.searched, [missing.clone(), planted.clone()]);
-        // Relative folders are never searched, but they are reported.
-        let path = std::env::join_paths(["bin", ""]).unwrap();
-        let found = programs::search(&file, &path, Some(&home));
-        assert_eq!(found, programs::Found::default());
-        let relative = programs::relative_entries(&path);
-        assert_eq!(relative.len(), if cfg!(windows) { 1 } else { 2 });
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn real_paths_follow_dangling_links_and_stop_at_a_climb_past_a_missing_folder() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap();
-        // A link on PATH to a folder the agent may make later is checked where it points.
-        std::fs::create_dir_all(root.join("opt/tools")).unwrap();
-        std::os::unix::fs::symlink(root.join("work/.bin"), root.join("opt/tools/bin")).unwrap();
-        std::fs::create_dir(root.join("work")).unwrap();
-        assert_eq!(
-            programs::real_path(&root.join("opt/tools/bin")),
-            Some(root.join("work/.bin"))
-        );
-        // A relative link resolves from its own folder.
-        std::os::unix::fs::symlink("../../work/x", root.join("opt/tools/rel")).unwrap();
-        assert_eq!(
-            programs::real_path(&root.join("opt/tools/rel/bin")),
-            Some(root.join("work/x/bin"))
-        );
-        // `missing/../x` is the deepest folder that exists above it.
-        assert_eq!(
-            programs::real_path(&root.join("work/missing/../x")),
-            Some(root.join("work"))
-        );
-        // Every link on the way is reported where it sits.
-        std::fs::create_dir_all(root.join("work/deep/real/bin")).unwrap();
-        std::os::unix::fs::symlink(root.join("work/deep/real"), root.join("work/nm")).unwrap();
-        std::os::unix::fs::symlink(root.join("work/nm"), root.join("opt/tools/two")).unwrap();
-        assert_eq!(
-            programs::links_on_the_way(&root.join("opt/tools/two/bin")),
-            [root.join("opt/tools/two"), root.join("work/nm")]
-        );
-        assert!(programs::links_on_the_way(&root.join("work/deep/real/bin")).is_empty());
-        // Links that loop resolve to nothing.
-        std::os::unix::fs::symlink(root.join("loop-b"), root.join("loop-a")).unwrap();
-        std::os::unix::fs::symlink(root.join("loop-a"), root.join("loop-b")).unwrap();
-        assert_eq!(programs::real_path(&root.join("loop-a/bin")), None);
-    }
 
     use super::*;
 

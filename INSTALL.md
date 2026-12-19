@@ -194,7 +194,7 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
 
 On Windows the senior role runs inside [roomwrap](https://github.com/MatMoreiraG/roomwrap), a bubblewrap for Windows: the agent sees your home read-only, with credential folders hidden, and writes only to its own checkout. The installer script sets up the CLI and roomwrap together. The desktop app is not covered yet.
 
-1. Install Git for Windows (https://git-scm.com/download/win) and Rust with rustup (https://rustup.rs). rustup asks for the Visual Studio C++ build tools; accept them. Open a new terminal afterwards, so both are on PATH.
+1. Install Git for Windows (https://git-scm.com/download/win) and Rust with rustup (https://rustup.rs). rustup asks for the Visual Studio C++ build tools; accept them. Open a new terminal afterwards, so both are on PATH. roomia runs Git from Git for Windows' own folder (`Program Files\Git`, your user's `Programs\Git`, or Scoop's), not the first `git` on PATH; set `ROOMIA_GIT` to the full path of `git.exe` to use another.
 
 2. Clone the repo and run the installer from it:
 

@@ -585,22 +585,22 @@ pub(crate) fn interactive_shell() -> OsString {
     std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into())
 }
 
-/// The `sh.exe` that ships with Git for Windows, found next to the `git.exe` that
-/// [`crate::programs::git_search`] found, so a `sh.exe` or `git.exe` put in a folder earlier on
-/// `PATH` is never the one that runs.
+/// The `sh.exe` that ships with Git for Windows, beside the `git.exe` that
+/// [`crate::programs::git_path`] picked. Never one from `PATH`.
 pub(crate) fn posix_shell() -> io::Result<Command> {
-    if let Some(git) = &crate::programs::git_search().path {
-        if let Some(root) = git.parent().and_then(Path::parent) {
-            for relative in ["usr/bin/sh.exe", "bin/sh.exe"] {
-                let sh = root.join(relative);
-                if sh.is_file() {
-                    return Ok(Command::new(sh));
-                }
-            }
+    if let Some(git) = crate::programs::git_path() {
+        if let Some(sh) = git
+            .ancestors()
+            .skip(2)
+            .take(1)
+            .flat_map(|root| ["usr/bin/sh.exe", "bin/sh.exe"].map(|sh| root.join(sh)))
+            .find(|sh| sh.is_file())
+        {
+            return Ok(Command::new(sh));
         }
-        // A `git.exe` that is a shim (Scoop, a wrapper) has no shell beside it: ask Git where it
-        // lives, `<root>\mingw64\libexec\git-core`, and look above that.
-        if let Ok(output) = Command::new(git).arg("--exec-path").output()
+        // A `git.exe` that is a shim has no shell beside it: ask Git where it lives,
+        // `<root>\mingw64\libexec\git-core`, and look above that.
+        if let Ok(output) = Command::new(&git).arg("--exec-path").output()
             && output.status.success()
         {
             let exec = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
@@ -612,9 +612,6 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
                 return Ok(Command::new(sh));
             }
         }
-    }
-    if let Some(sh) = crate::programs::find("sh").path {
-        return Ok(Command::new(sh));
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
