@@ -461,7 +461,7 @@ impl SettingsWindow {
     fn misc_source(&self) -> MiscSource {
         let room = match self.misc_tab {
             MiscTab::Budgets | MiscTab::Routing => self.room.clone(),
-            MiscTab::Accounts | MiscTab::Trust | MiscTab::Debug => None,
+            MiscTab::Accounts | MiscTab::Names | MiscTab::Trust | MiscTab::Debug => None,
         };
         MiscSource {
             tab: self.misc_tab,
@@ -1156,13 +1156,16 @@ impl SettingsWindow {
                 }))
         });
         let body = match self.view.sub {
-            SubTab::AppAndRooms => self.file_page(self.view.sub, cx),
+            SubTab::AppAndRooms
+            | SubTab::NotificationsAndTerminal
+            | SubTab::AdvancedAppSettings => self.file_page(self.view.sub, cx),
             SubTab::Models => self.models_page(cx),
             SubTab::ThemeSelection | SubTab::SelectedTheme => self.file_page(self.view.sub, cx),
             SubTab::GraphicsCard | SubTab::Hardware => self.performance_page(self.view.sub, cx),
             SubTab::ThisRoom | SubTab::ProfileFile => self.room_page_view(self.view.sub, cx),
             SubTab::AgentRouting
             | SubTab::Accounts
+            | SubTab::DisplayNames
             | SubTab::Budgets
             | SubTab::TrustedFolders
             | SubTab::Diagnostics => self.misc_page(cx),
@@ -1449,6 +1452,7 @@ impl SettingsWindow {
         };
         let command = match self.misc_tab {
             MiscTab::Accounts => Some("roomia account"),
+            MiscTab::Names => Some("roomia account rename <id> <name>"),
             MiscTab::Trust => Some("roomia trust"),
             _ => None,
         };
@@ -2341,6 +2345,11 @@ impl SettingsWindow {
         .filter(|(_, row)| match sub {
             SubTab::ThemeSelection => row.key == THEME_FILE_KEY,
             SubTab::SelectedTheme => row.key != THEME_FILE_KEY,
+            // The settings.json rows split by key prefix (`settings_key_sub_tab`), so a split
+            // keeps every row's id.
+            SubTab::AppAndRooms
+            | SubTab::NotificationsAndTerminal
+            | SubTab::AdvancedAppSettings => settings_view::settings_key_sub_tab(row.key) == sub,
             _ => true,
         })
         .collect();
@@ -2523,7 +2532,10 @@ impl SettingsWindow {
                         path.is_some()
                             && matches!(
                                 self.misc_tab,
-                                MiscTab::Budgets | MiscTab::Routing | MiscTab::Debug
+                                MiscTab::Budgets
+                                    | MiscTab::Routing
+                                    | MiscTab::Names
+                                    | MiscTab::Debug
                             )
                     }
                     _ => true,
