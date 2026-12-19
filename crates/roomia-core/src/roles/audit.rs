@@ -480,6 +480,18 @@ impl Audit {
     }
 }
 
+/// What lets Git or `gh` push: removed for a role that may not push. A removal after the
+/// adapter's allow list, which may have set them explicitly, wins.
+pub(crate) const NO_PUSH_VARS: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+];
+
 const HOOK: &str = r#"#!/bin/sh
 case "${0##*/}" in
   pre-push) action=push ;;
@@ -584,15 +596,7 @@ pub(crate) fn git_hooks(
             roomia_platform::fs::os_str_from_bytes(&parameters),
         );
     if !role.capabilities.can.contains(&Action::Push) {
-        for key in [
-            "SSH_AUTH_SOCK",
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "GH_ENTERPRISE_TOKEN",
-            "GITHUB_ENTERPRISE_TOKEN",
-            "GIT_ASKPASS",
-            "SSH_ASKPASS",
-        ] {
+        for key in NO_PUSH_VARS {
             cmd.env_remove(key);
         }
     }

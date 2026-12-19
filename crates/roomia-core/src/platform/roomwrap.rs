@@ -281,7 +281,7 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
     // roomwrap hands its whole environment to the command, and the wrapper would inherit all of
     // roomia's (provider keys, tokens): as with bubblewrap on Linux, only the base allow list,
     // the sandbox's own variables and what the command sets explicitly go through.
-    crate::adapter::restrict_env(&mut wrapper, &[]);
+    crate::adapter::restrict_env(&mut wrapper, &[], &[]);
     for (key, value) in &mounts.env {
         wrapper.env(key, value);
     }
@@ -383,6 +383,7 @@ fn hidden_paths(
         .iter()
         .chain(os::SECRET_PATHS)
         .map(|path| base.join(path))
+        .chain(super::extra_secret_paths())
         .chain(home.hide.iter().map(|path| match path.strip_prefix("~") {
             Ok(relative) => base.join(relative),
             Err(_) => base.join(path),

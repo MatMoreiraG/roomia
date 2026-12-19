@@ -477,8 +477,8 @@ const BASE_ENV: &[&str] = &[
     "LOCALAPPDATA",
     "PATHEXT",
     "COMSPEC",
-    // Where Windows and its programs find the system, shared program folders and the user's
-    // name; none of them holds a secret.
+    // Where Windows and its programs find the system and the shared program folders; none of
+    // them holds a secret.
     "WINDIR",
     "SYSTEMDRIVE",
     "PROGRAMDATA",
@@ -492,46 +492,104 @@ const BASE_ENV: &[&str] = &[
     "PUBLIC",
     "HOMEDRIVE",
     "HOMEPATH",
-    "USERNAME",
-    "USERDOMAIN",
-    "COMPUTERNAME",
     "OS",
     "PROCESSOR_ARCHITECTURE",
     "PROCESSOR_IDENTIFIER",
     "NUMBER_OF_PROCESSORS",
 ];
 
-/// Prefixes of the variables an adapter's own CLI reads (its provider settings and login).
-fn adapter_env_prefixes(adapter: &str) -> Vec<String> {
-    let mut prefixes = vec!["ROOMIA_".to_owned()];
-    let extra: &[&str] = match adapter {
+/// The roomia variables that a called agent, its Git hooks or roomia inside the sandbox read,
+/// by name: a prefix would also pass an unrelated `ROOMIA_TOKEN`.
+pub(crate) const ROOMIA_VARS: &[&str] = &[
+    "ROOMIA_CALLS_RUNNER",
+    "ROOMIA_CAN",
+    "ROOMIA_CHANNEL_ROOM",
+    "ROOMIA_DELEGATE",
+    "ROOMIA_GIT_SCOPE",
+    "ROOMIA_JOB",
+    "ROOMIA_JOB_DRAFT",
+    "ROOMIA_JOB_ROOM",
+    "ROOMIA_LEADER_RUN",
+    "ROOMIA_PRIMARY_CLAUDE_DIR",
+    "ROOMIA_PRIMARY_CODEX_DIR",
+    "ROOMIA_ROLE",
+    "ROOMIA_ROOM_WRITES",
+];
+
+/// What an adapter's own CLI reads besides [`BASE_ENV`]: prefixes of its provider settings and
+/// login, and single names. A local model gets no provider's key.
+pub(crate) fn adapter_env_allow(
+    adapter: &str,
+) -> (&'static [&'static str], &'static [&'static str]) {
+    let prefixes: &[&str] = match adapter {
         "claude" => &["CLAUDE_", "ANTHROPIC_"],
         "codex" => &["CODEX_", "OPENAI_"],
         "gemini" | "antigravity" => &["GEMINI_", "GOOGLE_"],
         "copilot" => &["COPILOT_", "GH_", "GITHUB_"],
-        "opencode" | "local" => &["OPENCODE_", "OPENAI_", "ANTHROPIC_", "LOCAL_"],
+        "opencode" => &["OPENCODE_", "OPENAI_", "ANTHROPIC_", "LOCAL_"],
+        "local" => &["LOCAL_"],
         "cursor" => &["CURSOR_"],
         "devin" => &["DEVIN_", "WINDSURF_"],
         _ => &[],
     };
-    prefixes.extend(extra.iter().map(|prefix| (*prefix).to_owned()));
-    prefixes
+    let names: &[&str] = match adapter {
+        "local" => &[
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG_CONTENT",
+        ],
+        _ => &[],
+    };
+    (prefixes, names)
 }
 
-/// Restrict the inherited environment of `cmd` to `BASE_ENV` and the variables starting with
-/// one of `prefixes`. Variables already set (or removed) on `cmd` stay as they are.
+/// Proxy variables, whose URL may carry a user name and password.
+const PROXY_VARS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+
+/// `url` without the user name and password before its host, or `None` when it has none.
+fn without_userinfo(url: &str) -> Option<String> {
+    let (scheme, rest) = match url.find("://") {
+        Some(at) => url.split_at(at + 3),
+        None => ("", url),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let at = rest[..end].rfind('@')?;
+    Some(format!("{scheme}{}{}", &rest[at + 1..end], &rest[end..]))
+}
+
+/// Restrict the inherited environment of `cmd` to `BASE_ENV`, the variables starting with one of
+/// `prefixes` and those named in `names`. Variables already set (or removed) on `cmd` stay as they
+/// are. A proxy URL keeps its host but loses any user name and password (one that isn't text is
+/// dropped).
 ///
-/// The variables kept by a prefix are set on `cmd` explicitly, so a sandbox that wraps it (which
-/// passes on only `BASE_ENV` and what the command sets) hands them on too.
-pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[String]) {
+/// The variables kept by a prefix or a name are set on `cmd` explicitly, so a sandbox that wraps
+/// it (which passes on only `BASE_ENV` and what the command sets) hands them on too.
+pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[&str], names: &[&str]) {
     let windows = cfg!(windows);
     let explicit: Vec<std::ffi::OsString> = cmd.get_envs().map(|(key, _)| key.to_owned()).collect();
     // Removing (not `env_clear`) keeps each removal visible in `get_envs`, which `wrap` copies.
     for (key, value) in env::vars_os() {
-        if env_allowed(&key, &[], &explicit, windows) {
+        if explicit.iter().any(|name| same_var(&key, name, windows)) {
             continue;
         }
-        if env_allowed(&key, prefixes, &[], windows) {
+        let proxy = PROXY_VARS.iter().any(|name| key.eq_ignore_ascii_case(name));
+        if proxy {
+            match value.to_str() {
+                Some(url) => {
+                    if let Some(clean) = without_userinfo(url) {
+                        cmd.env(key, clean);
+                    }
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+            continue;
+        }
+        if env_allowed(&key, &[], &[], &[], windows) {
+            continue;
+        }
+        if env_allowed(&key, prefixes, names, &[], windows) {
             cmd.env(key, value);
         } else {
             cmd.env_remove(key);
@@ -550,11 +608,12 @@ fn same_var(a: &std::ffi::OsStr, b: &std::ffi::OsStr, windows: bool) -> bool {
 }
 
 /// Whether the inherited variable `key` may stay: it is on `BASE_ENV`, starts with one of
-/// `prefixes` (an empty one matches nothing) or was set on the command. On Windows names compare
-/// without case.
+/// `prefixes` (an empty one matches nothing), is one of `names` or was set on the command. On
+/// Windows names compare without case.
 fn env_allowed(
     key: &std::ffi::OsStr,
-    prefixes: &[String],
+    prefixes: &[&str],
+    names: &[&str],
     explicit: &[std::ffi::OsString],
     windows: bool,
 ) -> bool {
@@ -570,10 +629,13 @@ fn env_allowed(
                         key.get(..prefix.len())
                             .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
                     } else {
-                        key.starts_with(prefix.as_str())
+                        key.starts_with(prefix)
                     }
                 })
         })
+        || names
+            .iter()
+            .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
         || explicit.iter().any(|name| same_var(key, name, windows))
 }
 
@@ -741,7 +803,9 @@ impl Config {
 
     pub fn env_args(&self, cmd: &mut Command, adapter: &str) {
         // Agents get an allow list, never the caller's whole environment (credentials).
-        restrict_env(cmd, &adapter_env_prefixes(adapter));
+        let (prefixes, names) = adapter_env_allow(adapter);
+        let names: Vec<&str> = names.iter().chain(ROOMIA_VARS).copied().collect();
+        restrict_env(cmd, prefixes, &names);
         for key in &self.env_remove {
             cmd.env_remove(key);
         }
@@ -3431,7 +3495,7 @@ mod tests {
     #[test]
     fn windows_variable_names_compare_without_case() {
         let os = |name: &str| std::ffi::OsString::from(name);
-        let prefixes = ["CLAUDE_".to_owned()];
+        let prefixes = ["CLAUDE_"];
         let explicit = [os("PATH")];
         for (key, windows, allowed) in [
             ("Path", true, true),
@@ -3447,7 +3511,13 @@ mod tests {
             ("PATH", false, true),
         ] {
             assert_eq!(
-                env_allowed(std::ffi::OsStr::new(key), &prefixes, &explicit, windows),
+                env_allowed(
+                    std::ffi::OsStr::new(key),
+                    &prefixes,
+                    &[],
+                    &explicit,
+                    windows
+                ),
                 allowed,
                 "{key} on windows={windows}"
             );
@@ -3455,10 +3525,19 @@ mod tests {
         // An empty prefix matches nothing.
         assert!(!env_allowed(
             std::ffi::OsStr::new("GH_TOKEN"),
-            &[String::new()],
+            &[""],
+            &[],
             &[],
             false
         ));
+        // Names match whole, never as a start.
+        for (key, allowed) in [("ROOMIA_ROLE", true), ("ROOMIA_ROLE_TOKEN", false)] {
+            assert_eq!(
+                env_allowed(std::ffi::OsStr::new(key), &[], &["ROOMIA_ROLE"], &[], false),
+                allowed,
+                "{key}"
+            );
+        }
     }
 
     /// cargo sets `CARGO_PKG_NAME` for every test: kept by a prefix, it must be set on the
@@ -3467,7 +3546,7 @@ mod tests {
     fn variables_kept_by_a_prefix_are_set_explicitly() {
         let inherited = std::env::var_os("CARGO_PKG_NAME").unwrap();
         let mut cmd = Command::new("true");
-        restrict_env(&mut cmd, &["CARGO_PKG_".to_owned()]);
+        restrict_env(&mut cmd, &["CARGO_PKG_"], &[]);
         let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         assert_eq!(
             envs[std::ffi::OsStr::new("CARGO_PKG_NAME")],
@@ -3477,7 +3556,7 @@ mod tests {
         // A value the caller set wins over the inherited one.
         let mut cmd = Command::new("true");
         cmd.env("CARGO_PKG_NAME", "mine");
-        restrict_env(&mut cmd, &["CARGO_PKG_".to_owned()]);
+        restrict_env(&mut cmd, &["CARGO_PKG_"], &[]);
         let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         assert_eq!(
             envs[std::ffi::OsStr::new("CARGO_PKG_NAME")],
@@ -3491,7 +3570,7 @@ mod tests {
     #[test]
     fn restrict_env_keeps_the_windows_system_variables_in_any_case() {
         let mut cmd = Command::new("cmd.exe");
-        restrict_env(&mut cmd, &[]);
+        restrict_env(&mut cmd, &[], &[]);
         for (key, value) in cmd.get_envs() {
             let key = key.to_string_lossy().to_ascii_uppercase();
             assert!(
@@ -3511,10 +3590,141 @@ mod tests {
     }
 
     #[test]
+    fn proxy_urls_lose_their_user_name_and_password() {
+        for (url, clean) in [
+            ("http://user:pass@proxy:8080", Some("http://proxy:8080")),
+            (
+                "http://user:p%40ss@proxy:8080/x?y#z",
+                Some("http://proxy:8080/x?y#z"),
+            ),
+            ("user:pass@proxy:3128", Some("proxy:3128")),
+            ("socks5://a@b@proxy", Some("socks5://proxy")),
+            ("http://proxy:8080", None),
+            ("http://proxy/path@x", None),
+        ] {
+            assert_eq!(without_userinfo(url).as_deref(), clean, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_local_model_gets_no_providers_key() {
+        let (prefixes, names) = adapter_env_allow("local");
+        for key in ["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENCODE_API_KEY"] {
+            assert!(
+                !env_allowed(std::ffi::OsStr::new(key), prefixes, names, &[], false),
+                "{key}"
+            );
+        }
+        assert!(env_allowed(
+            std::ffi::OsStr::new("OPENCODE_CONFIG"),
+            prefixes,
+            names,
+            &[],
+            false
+        ));
+    }
+
+    /// The whole path through a real child process: this test runs itself again with secrets in
+    /// its environment (and on Unix a variable whose name isn't UTF-8), builds the command the
+    /// way a call does, then the account and no-push removals that follow it, runs it and reads
+    /// what the child got.
+    #[test]
+    fn a_real_child_gets_none_of_the_callers_secrets() {
+        const CHILD: &str = "ROOMIA_ENV_CHILD_TEST";
+        let secrets = [
+            ("GH_TOKEN", "secret-gh"),
+            ("GITHUB_TOKEN", "secret-github"),
+            ("AWS_SECRET_ACCESS_KEY", "secret-aws"),
+            ("ROOMIA_TOKEN", "secret-roomia"),
+            ("RUSTUP_TOKEN", "secret-rustup"),
+            ("OPENAI_API_KEY", "secret-openai"),
+            ("ANTHROPIC_AUTH_TOKEN", "secret-auth"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "secret-oauth"),
+            ("HTTPS_PROXY", "http://user:secret-proxy@proxy.invalid:8080"),
+        ];
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "adapter::tests::a_real_child_gets_none_of_the_callers_secrets",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("ROOMIA_ROLE", "intern")
+                .envs(secrets);
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                child.env(
+                    std::ffi::OsStr::from_bytes(b"ROOMIA_ROLE\xff"),
+                    "secret-bytes",
+                );
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let printer = || {
+            if cfg!(windows) {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/d", "/c", "set"]);
+                cmd
+            } else {
+                Command::new("/usr/bin/env")
+            }
+        };
+        let run = |cmd: &mut Command| {
+            let output = cmd.output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        // A local model, a Claude account instance and a copilot role that may not push.
+        let mut local = printer();
+        Config::default().env_args(&mut local, "local");
+        let instance = Config {
+            env_remove: crate::accounts::AUTH_VARS
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect(),
+            ..Config::default()
+        };
+        let mut claude = printer();
+        instance.env_args(&mut claude, "claude");
+        let mut copilot = printer();
+        Config::default().env_args(&mut copilot, "copilot");
+        for key in crate::roles::NO_PUSH_VARS {
+            copilot.env_remove(key);
+        }
+        for (name, cmd) in [
+            ("local", &mut local),
+            ("claude", &mut claude),
+            ("copilot", &mut copilot),
+        ] {
+            let out = run(cmd);
+            for (_, value) in secrets {
+                assert!(!out.contains(value), "{name} got {value}:\n{out}");
+            }
+            assert!(!out.contains("secret-bytes"), "{name}:\n{out}");
+            assert!(out.contains("ROOMIA_ROLE=intern"), "{name}:\n{out}");
+            assert!(
+                out.to_ascii_uppercase()
+                    .contains("HTTPS_PROXY=HTTP://PROXY.INVALID:8080"),
+                "{name}:\n{out}"
+            );
+        }
+    }
+
+    #[test]
     fn restrict_env_keeps_only_the_allow_list_and_explicit_values() {
         let mut cmd = Command::new("true");
         cmd.env("ROOMIA_TEST_EXPLICIT", "yes");
-        restrict_env(&mut cmd, &["ROOMIA_TEST_PREFIX_".to_owned()]);
+        restrict_env(&mut cmd, &["ROOMIA_TEST_PREFIX_"], &[]);
         let envs: std::collections::BTreeMap<_, _> = cmd
             .get_envs()
             .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))

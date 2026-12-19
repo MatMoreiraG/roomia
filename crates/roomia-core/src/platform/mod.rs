@@ -48,7 +48,24 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".netrc",
     ".git-credentials",
     ".password-store",
+    // Package registry logins.
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
+    ".npmrc",
+    ".yarnrc.yml",
+    ".pypirc",
+    ".gem/credentials",
 ];
+
+/// Secrets outside the home's usual places: Cargo's login under a custom `CARGO_HOME`.
+pub(crate) fn extra_secret_paths() -> Vec<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .into_iter()
+        .flat_map(|dir| [dir.join("credentials.toml"), dir.join("credentials")])
+        .collect()
+}
 
 /// Bytes of memory the system can give new work without swapping (`MemAvailable`), or `None`
 /// where roomia cannot read it. Used by the chair memory admission (comms C12).

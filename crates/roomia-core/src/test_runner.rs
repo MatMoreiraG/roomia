@@ -1141,7 +1141,17 @@ struct Execution {
 /// Keep from the caller's environment only the base allow list and the toolchain variables a
 /// build needs, never its credentials. For commands from the room's own files (tests, checks).
 pub(crate) fn restrict_build_env(command: &mut Command) {
-    crate::adapter::restrict_env(command, &["ROOMIA_".to_owned(), "RUSTUP_".to_owned()]);
+    let names: Vec<&str> = [
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_DIST_SERVER",
+        "RUSTUP_UPDATE_ROOT",
+    ]
+    .iter()
+    .chain(crate::adapter::ROOMIA_VARS)
+    .copied()
+    .collect();
+    crate::adapter::restrict_env(command, &[], &names);
     for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
