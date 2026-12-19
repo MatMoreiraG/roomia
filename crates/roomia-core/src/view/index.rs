@@ -27,6 +27,13 @@ pub struct RoomEntry {
     pub leaders: Vec<RunningLeader>,
 }
 
+impl RoomEntry {
+    /// `spend_5h` shortened for a one-line listing: `3.3M`, `360k`, `950`.
+    pub fn spend_short(&self) -> String {
+        crate::jobs::tokens_short(self.spend_5h)
+    }
+}
+
 /// A running leader as the rooms list shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RunningLeader {
