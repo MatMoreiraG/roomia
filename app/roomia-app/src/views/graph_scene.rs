@@ -85,6 +85,15 @@ impl CableDraw {
     fn width(&self) -> f32 {
         0.8 + 0.65 * (self.links as f32).sqrt()
     }
+
+    /// Whether the trunk path made for `self` also fits `other`: the colour is applied when
+    /// painting, so only the endpoints, tie and width (`links`) matter.
+    fn same_trunk(&self, other: &Self) -> bool {
+        self.from == other.from
+            && self.to == other.to
+            && self.tie == other.tie
+            && self.links == other.links
+    }
 }
 
 #[derive(Debug)]
@@ -191,11 +200,11 @@ struct ScenePaths {
     land_outlines: Vec<Option<gpui::Path>>,
 }
 
-/// The land paths of `prior` at `origin`, with its lands, if it was painted there.
-fn painted_lands(prior: &Scene, origin: Point<Pixels>) -> Option<(Rc<ScenePaths>, &[LandDraw])> {
+/// The paths of `prior` at `origin`, with `prior` itself, if it was painted there.
+fn painted_prior(prior: &Scene, origin: Point<Pixels>) -> Option<(Rc<ScenePaths>, &Scene)> {
     let kept = prior.paths.borrow();
     let (at, paths) = kept.as_ref()?;
-    (*at == origin).then(|| (paths.clone(), prior.lands.as_slice()))
+    (*at == origin).then(|| (paths.clone(), prior))
 }
 
 impl ScenePaths {
@@ -204,13 +213,16 @@ impl ScenePaths {
     fn land(
         scene: &Scene,
         index: usize,
-        prior: Option<&(Rc<ScenePaths>, &[LandDraw])>,
+        prior: Option<&(Rc<ScenePaths>, &Scene)>,
         pick: fn(&ScenePaths) -> &[Option<gpui::Path>],
         make: impl FnOnce(&LandDraw) -> Option<gpui::Path>,
     ) -> Option<gpui::Path> {
         let land = &scene.lands[index];
-        if let Some((paths, lands)) = prior
-            && lands.get(index).is_some_and(|old| old.same_shape(land))
+        if let Some((paths, old_scene)) = prior
+            && old_scene
+                .lands
+                .get(index)
+                .is_some_and(|old| old.same_shape(land))
             && let Some(path) = pick(paths).get(index)
         {
             return path.clone();
@@ -219,17 +231,39 @@ impl ScenePaths {
     }
 
     fn build(scene: &Scene, origin: Point<Pixels>, prior: Option<&Scene>) -> Self {
-        let prior = prior.and_then(|old| painted_lands(old, origin));
+        let prior = prior.and_then(|old| painted_prior(old, origin));
         Self {
             edges: scene
                 .edges
                 .iter()
-                .map(|batch| edge_path(batch, origin))
+                .enumerate()
+                .map(|(index, batch)| {
+                    if let Some((paths, old_scene)) = &prior
+                        && old_scene
+                            .edges
+                            .get(index)
+                            .is_some_and(|old| old.edges == batch.edges)
+                        && let Some(path) = paths.edges.get(index)
+                    {
+                        return path.clone();
+                    }
+                    edge_path(batch, origin)
+                })
                 .collect(),
             fans: scene
                 .cables
                 .iter()
-                .map(|cable| {
+                .enumerate()
+                .map(|(index, cable)| {
+                    if let Some((paths, old_scene)) = &prior
+                        && old_scene
+                            .cables
+                            .get(index)
+                            .is_some_and(|old| old.fan == cable.fan)
+                        && let Some(path) = paths.fans.get(index)
+                    {
+                        return path.clone();
+                    }
                     (!cable.fan.is_empty())
                         .then(|| edge_shapes_path(&cable.fan, origin))
                         .flatten()
@@ -238,7 +272,19 @@ impl ScenePaths {
             cables: scene
                 .cables
                 .iter()
-                .map(|cable| cable_path(cable, origin))
+                .enumerate()
+                .map(|(index, cable)| {
+                    if let Some((paths, old_scene)) = &prior
+                        && old_scene
+                            .cables
+                            .get(index)
+                            .is_some_and(|old| old.same_trunk(cable))
+                        && let Some(path) = paths.cables.get(index)
+                    {
+                        return path.clone();
+                    }
+                    cable_path(cable, origin)
+                })
                 .collect(),
             land_fills: (0..scene.lands.len())
                 .map(|index| {
@@ -307,6 +353,7 @@ struct BaseEntry {
 
 struct BaseKey {
     stamp: memory::SceneBaseStamp,
+    level: Level,
     selected: Option<usize>,
     theme: Arc<crate::theme::Theme>,
     budget: Budget,
@@ -316,11 +363,13 @@ impl BaseKey {
     fn matches(
         &self,
         stamp: &memory::SceneBaseStamp,
+        level: Level,
         selected: Option<usize>,
         theme: &Arc<crate::theme::Theme>,
         budget: &Budget,
     ) -> bool {
-        self.selected == selected
+        self.level == level
+            && self.selected == selected
             && Arc::ptr_eq(&self.theme, theme)
             && self.budget == *budget
             && self.stamp == *stamp
@@ -362,8 +411,13 @@ impl SceneCache {
         theme: &Arc<crate::theme::Theme>,
         budget: &Budget,
     ) -> (u64, Rc<SceneBase>) {
+        let level = if graph.map_level.is_some() {
+            graph.level()
+        } else {
+            Level::Region
+        };
         if let Some(entry) = &self.base
-            && entry.key.matches(stamp, selected, theme, budget)
+            && entry.key.matches(stamp, level, selected, theme, budget)
         {
             return (entry.generation, entry.shared.clone());
         }
@@ -372,6 +426,7 @@ impl SceneCache {
         self.base = Some(BaseEntry {
             key: BaseKey {
                 stamp: stamp.clone(),
+                level,
                 selected,
                 theme: theme.clone(),
                 budget: *budget,
@@ -2250,6 +2305,11 @@ mod tests {
         graph.hover_region = Some(0);
         let (lit, _) = cache.scene(&graph, None, &theme, &high);
         assert!(calm.lands[0].same_shape(&lit.lands[0]));
+        assert_eq!(calm.cables.len(), lit.cables.len());
+        for (before, after) in calm.cables.iter().zip(&lit.cables) {
+            assert!(before.same_trunk(after));
+            assert_eq!(before.fan, after.fan);
+        }
         let lent = lit.paths_at(origin);
         assert!(lit.prior.0.borrow().is_none(), "the prior scene is let go");
         let fresh = ScenePaths::build(&lit, origin, None);
@@ -2262,6 +2322,95 @@ mod tests {
         let again = moved.paths_at(origin);
         let fresh = ScenePaths::build(&moved, origin, None);
         assert_eq!(format!("{again:?}"), format!("{fresh:?}"));
+    }
+
+    #[test]
+    fn cache_key_reuses_across_pan_same_tier_zoom_and_hover_and_rebuilds_on_geometry_changes() {
+        let (mut graph, mut cache, theme, _) = map_cache();
+        let high = budget(Density::High);
+        assert_eq!(cache.base_builds, 1);
+        assert_eq!(graph.level(), Level::Map);
+
+        // Pan, zoom within the same level tier, and hover all reuse the base.
+        graph.camera.pan_by([30.0, -15.0]);
+        settle_camera(&mut graph);
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 1, "pan within Map tier");
+
+        graph.camera.zoom_at([600.0, 400.0], 1.1);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Map);
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 1, "zoom within Map tier");
+
+        graph.hover_region = Some(0);
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 1, "hover within Map tier");
+        graph.hover_region = None;
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 1, "unhover within Map tier");
+
+        // Crossing the zoom level tier forces a base rebuild.
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], 1.5 / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Region);
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 2, "changed level tier to Region");
+
+        // Pan, same-tier zoom, and hover at the Region tier keep the base at 2.
+        graph.camera.pan_by([-20.0, 10.0]);
+        settle_camera(&mut graph);
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 2, "pan within Region tier");
+
+        graph.camera.zoom_at([600.0, 400.0], 1.2);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Region);
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 2, "zoom within Region tier");
+
+        graph.hover = Some(0);
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 2, "hover within Region tier");
+        graph.hover = None;
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 2, "unhover within Region tier");
+
+        // A moved node forces a rebuild.
+        let before = graph.positions()[0];
+        graph.pin(0, [before[0] + 60.0, before[1] + 60.0]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while graph.positions()[0] == before && Instant::now() < deadline {
+            graph.advance(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        graph.release();
+        assert_ne!(graph.positions()[0], before, "pinned node moved");
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 3, "a moved node");
+
+        // A changed filter forces a rebuild.
+        let mut mask = vec![true; graph.len()];
+        mask[0] = false;
+        graph.set_visible_mask(mask);
+        cached(&mut cache, &graph, None, &theme, &high);
+        assert_eq!(cache.base_builds, 4, "a changed filter");
+
+        // A changed theme forces a rebuild.
+        let other = Arc::new(crate::theme::Theme::default());
+        cached(&mut cache, &graph, None, &other, &high);
+        assert_eq!(cache.base_builds, 5, "a changed theme");
+
+        // Crossing back to the Map level tier forces a rebuild.
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Map);
+        cached(&mut cache, &graph, None, &other, &high);
+        assert_eq!(cache.base_builds, 6, "changed level tier back to Map");
     }
 
     #[test]
