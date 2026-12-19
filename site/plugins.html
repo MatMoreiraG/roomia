@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#1f2335">
+  <meta name="description" content="Roomia plugin markets: verified and community listings with module hashes and source links.">
+  <title>Plugins | roomia</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="canonical" href="https://roomia.dev/plugins.html">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header wrap">
+    <a class="wordmark" href="./"><img src="favicon.svg" width="30" height="30" alt=""><span>roomia</span></a>
+    <nav aria-label="Main navigation">
+      <a href="docs.html">Documentation</a>
+      <a href="faq.html">FAQ</a>
+      <a href="forum.html">Forum</a>
+      <a href="changelog.html">Changelog</a>
+      <a aria-current="page" href="plugins.html">Plugins</a>
+    </nav>
+    <a class="header-github" href="https://github.com/MatMoreiraG/roomia">GitHub</a>
+  </header>
+  <main class="plugins wrap">
+    <h1>Plugins</h1>
+    <p class="lead">A listing means the rules were met, not that the code is safe.</p>
+
+    <section id="verified">
+      <h2>Verified</h2>
+      <p class="empty" hidden>No plugins listed yet.</p>
+      <table class="plugin-table" hidden>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Name</th>
+            <th>Version</th>
+            <th>Source</th>
+            <th>Module hash</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <p class="error" hidden>The list could not be loaded.</p>
+    </section>
+
+    <section id="community">
+      <h2>Community (unverified)</h2>
+      <p class="empty" hidden>No plugins listed yet.</p>
+      <table class="plugin-table" hidden>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Name</th>
+            <th>Version</th>
+            <th>Source</th>
+            <th>Module hash</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <p class="error" hidden>The list could not be loaded.</p>
+    </section>
+
+    <p class="submit-note">To submit a plugin, open an issue on the roomia-plugins repository.</p>
+
+    <noscript>
+      <p>View the raw data: <a href="/plugins/verified.toml">verified.toml</a>, <a href="/plugins/community.toml">community.toml</a></p>
+    </noscript>
+  </main>
+  <footer class="site-footer wrap">
+    <a class="wordmark" href="./"><img src="favicon.svg" width="24" height="24" alt=""><span>roomia</span></a>
+    <a class="text-link" href="https://github.com/MatMoreiraG/roomia">GitHub</a>
+  </footer>
+  <script src="plugins.js"></script>
+</body>
+</html>
