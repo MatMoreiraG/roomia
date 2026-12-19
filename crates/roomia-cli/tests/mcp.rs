@@ -1858,11 +1858,15 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
     let called = data(&response[3]);
     assert_eq!(called["agent"], "codex");
     assert_eq!(called["session_id"], "review-thread");
-    // Without job history the estimate says so in one line, in route and in call_agent.
-    for reply in [data(&response[0]), called] {
-        let estimate = reply["cost_estimate"].as_str().unwrap();
-        assert!(estimate.contains("no finished jobs"), "{estimate}");
-    }
+    // Without job history route carries the full estimate; default call_agent returns a one-line cost_summary.
+    let route_estimate = data(&response[0])["cost_estimate"].as_str().unwrap();
+    assert!(
+        route_estimate.contains("no finished jobs"),
+        "{route_estimate}"
+    );
+    assert!(called.get("cost_estimate").is_none(), "{called}");
+    let summary = called["cost_summary"].as_str().unwrap();
+    assert!(!summary.is_empty() && !summary.contains('\n'), "{summary}");
     Ok(())
 }
 
@@ -1955,7 +1959,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         &[tool(
             3,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files","full_estimate":true}),
         )],
         false,
     )?;
@@ -1973,7 +1977,8 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
             "call_agent",
             json!({"plan":"none","agent":"opencode","task":"Format files","model":"example/paid",
                    "model_reason": "Compare against the paid model.",
-                   "session_hours": 3, "reason": "standalone: This formatting comparison needs the paid model."}),
+                   "session_hours": 3, "reason": "standalone: This formatting comparison needs the paid model.",
+                   "full_estimate": true}),
         )],
         false,
     )?;
@@ -2008,6 +2013,131 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     );
     assert_eq!(decision["session_hours"], 3.0);
     assert!(decision["at"].is_string() && decision["windows"].is_array());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn call_agent_default_receipt_is_short_and_keeps_warnings_and_refusals() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 40)?;
+    fs::write(
+        room.path().join("costs.log"),
+        format!(
+            "{}\n",
+            json!({"time": Utc::now(), "agent": "codex", "model": null, "effort": null,
+                   "input_tokens": 100_000, "cached_tokens": 0, "output_tokens": 0,
+                   "seconds": 120.0, "session": "s", "job": "prev"})
+        ),
+    )?;
+    let init = request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "codex"}}),
+    );
+    let replies = transcript(
+        &room,
+        home,
+        &[
+            init.clone(),
+            tool(
+                2,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Check receipt",
+                       "role":"senior","estimate":5,"background":true}),
+            ),
+        ],
+        false,
+    )?;
+    let receipt = data(&replies[1]);
+    assert!(receipt.get("cost_estimate").is_none(), "{receipt}");
+    assert!(receipt["id"].is_string(), "{receipt}");
+    assert!(receipt["status"].is_string(), "{receipt}");
+    assert!(receipt["label"].is_string(), "{receipt}");
+    assert_eq!(receipt["agent"], "codex", "{receipt}");
+    assert_eq!(receipt["role"], "junior", "{receipt}");
+    assert_eq!(receipt["estimate"], 5.0, "{receipt}");
+    let summary = receipt["cost_summary"].as_str().unwrap();
+    assert!(
+        summary.contains("codex: ~100k tok") && !summary.contains('\n'),
+        "{summary}"
+    );
+    assert!(
+        receipt["role_downgraded"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("Runs as junior")),
+        "{receipt}"
+    );
+    assert!(
+        receipt["warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("this call spends the leader's own quota")),
+        "{receipt}"
+    );
+    let first_id = receipt["id"].as_str().unwrap().to_owned();
+    wait_until_settled(&room, &first_id)?;
+    let _ = transcript(
+        &room,
+        home,
+        &[tool(3, "job_result", json!({"id": first_id}))],
+        false,
+    )?;
+
+    let replies = transcript(
+        &room,
+        home,
+        &[
+            init.clone(),
+            tool(
+                4,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Check full estimate",
+                       "role":"junior","background":true,"full_estimate":true}),
+            ),
+        ],
+        false,
+    )?;
+    let full = data(&replies[1]);
+    let estimate = full["cost_estimate"].as_str().unwrap();
+    assert!(
+        estimate.contains("\nDo it:") && estimate.contains("\nDelegate:"),
+        "{estimate}"
+    );
+    let full_summary = full["cost_summary"].as_str().unwrap();
+    assert!(
+        full_summary.contains("codex: ~100k tok") && !full_summary.contains('\n'),
+        "{full_summary}"
+    );
+    let second_id = full["id"].as_str().unwrap().to_owned();
+    wait_until_settled(&room, &second_id)?;
+    let _ = transcript(
+        &room,
+        home,
+        &[tool(5, "job_result", json!({"id": second_id}))],
+        false,
+    )?;
+
+    // Refused cap still shows in the default short form.
+    fs::write(home.join(".config/roomia/budgets"), "codex 70 30\n")?;
+    let replies = transcript(
+        &room,
+        home,
+        &[
+            init,
+            tool(
+                6,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Over cap",
+                       "role":"junior","background":true}),
+            ),
+        ],
+        false,
+    )?;
+    assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
+    let refusal = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(refusal.contains("quota cap"), "{refusal}");
     Ok(())
 }
 
@@ -2073,14 +2203,15 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Format files"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Format files","full_estimate":true}),
             ),
             tool(
                 2,
                 "call_agent",
                 json!({"plan":"none","agent":"auto","tier":"light","task":"Design a cache","model":"opencode/iceman-free",
                        "model_reason": "Exercise the same explicit model on both attempts.",
-                       "reason":"standalone: Exercise the same explicit model on both attempts."}),
+                       "reason":"standalone: Exercise the same explicit model on both attempts.",
+                       "full_estimate": true}),
             ),
         ],
         false,
