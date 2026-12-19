@@ -820,6 +820,10 @@ mod tests {
     /// by this test) is ended and confirmed gone, then the fake `roomia` is started here with
     /// `lead work --resume ID` in the other leader's folder.
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "ending another leader needs Linux for now (core's leaders.rs)"
+    )]
     fn ends_the_other_leader_then_resumes_its_session_here() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("project");
@@ -869,6 +873,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "ending another leader needs Linux for now (core's leaders.rs)"
+    )]
     fn remaining_processes_require_confirmation() {
         let dir = tempfile::tempdir().unwrap();
         let run = leaders::new_run_id();
@@ -902,6 +910,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "ending another leader needs Linux for now (core's leaders.rs)"
+    )]
     fn an_unverified_leader_blocks_resume() {
         let dir = tempfile::tempdir().unwrap();
         let run = leaders::new_run_id();

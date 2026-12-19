@@ -57,8 +57,15 @@ fn grid_dims(session: &Session) -> (usize, usize) {
 /// own session, and the shell itself. Nothing is left running.
 #[test]
 fn ending_a_session_leaves_no_processes() {
-    let mut session =
-        spawn("(trap '' HUP; exec sleep 301) & setsid sleep 302 & sleep 303 & echo started; wait");
+    // macOS has no `setsid` command; Perl's POSIX module starts the new session there.
+    let own_session = if cfg!(target_os = "macos") {
+        "perl -MPOSIX -e 'POSIX::setsid(); exec \"sleep\", 302'"
+    } else {
+        "setsid sleep 302"
+    };
+    let mut session = spawn(&format!(
+        "(trap '' HUP; exec sleep 301) & {own_session} & sleep 303 & echo started; wait"
+    ));
     wait_for_text(&mut session, "started");
     let leader = session.pid().expect("pid");
     // The three sleeps start in the background; wait until all are listed.

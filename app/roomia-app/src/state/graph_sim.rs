@@ -1319,8 +1319,10 @@ fn run(sim: GraphSim, commands: &Receiver<Command>, frame: &Mutex<Frame>) {
         worker.stale = true;
         worker.publish(frame);
         next += worker.tick;
+        // A wait that ran long (timers are coarse on macOS) is made up by the next ticks, so the
+        // rate holds on average; only a long stall starts the schedule afresh.
         let now = Instant::now();
-        if next < now {
+        if next + worker.tick * 4 < now {
             next = now;
         }
         // Wait for the next tick, taking commands as they come.

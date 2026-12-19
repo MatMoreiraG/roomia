@@ -638,7 +638,8 @@ mod tests {
         let project = temp.path().join("renamed-project");
         fs::rename(&old_project, &project).unwrap();
         // Rooms are listed by their real path (`/private/var` on macOS).
-        let new = fs::canonicalize(project.join(".roomia")).unwrap();
+        let project = fs::canonicalize(&project).unwrap();
+        let new = project.join(".roomia");
         let (entries, _) = rooms(false);
         let entries = entries.unwrap();
         assert_eq!(entries.len(), 1);
