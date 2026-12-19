@@ -1579,13 +1579,20 @@ fn run_call(
             .to_mut()
             .push_str(&form.suffix(config.prompt.reply_lines));
     }
-    prompt.to_mut().push_str("\n\n");
-    prompt.to_mut().push_str(&capabilities_footer(
-        &role.name,
-        writes_workspace,
-        worktree.is_some(),
-        report.is_some(),
-    ));
+    if config.prompt.notes != Notes::None
+        || config.prompt.reply_lines > 0
+        || report.is_some()
+        || config.read_only
+        || worktree.is_some()
+    {
+        prompt.to_mut().push_str("\n\n");
+        prompt.to_mut().push_str(&capabilities_footer(
+            &role.name,
+            writes_workspace,
+            worktree.is_some(),
+            report.is_some(),
+        ));
+    }
     jobs::update_cli(|cli| *cli = Default::default());
     let before = Audit::capture(&role)?;
     let read_only_call = (!writes_workspace)
