@@ -36,6 +36,107 @@ use crate::{
     theme::Theme,
 };
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn tab_marketplace() -> &'static str {
+        t("plugins.tab_marketplace", "Marketplace")
+    }
+    pub fn tab_community() -> &'static str {
+        t("plugins.tab_community", "Community plugins")
+    }
+    pub fn tab_mine() -> &'static str {
+        t("plugins.tab_mine", "My plugins")
+    }
+    pub fn community_notice() -> &'static str {
+        t(
+            "plugins.community_notice",
+            "A listing here means the listing rules were met, not that the code is safe. No one at roomia has reviewed this code. It runs in a sandbox, but what you grant it can use.",
+        )
+    }
+    pub fn window_title() -> &'static str {
+        t("plugins.window_title", "Plugins")
+    }
+    pub fn could_not_start(id: &str, error: &str) -> String {
+        t("plugins.could_not_start", "Could not start {id}: {error}")
+            .replace("{id}", id)
+            .replace("{error}", error)
+    }
+    pub fn worker_stopped() -> &'static str {
+        t(
+            "plugins.worker_stopped",
+            "Plugin worker stopped unexpectedly",
+        )
+    }
+    pub fn installing_context() -> &'static str {
+        t("plugins.installing_context", "Installing plugin")
+    }
+    pub fn close() -> &'static str {
+        t("plugins.close", "Close")
+    }
+    pub fn refreshing() -> &'static str {
+        t("plugins.refreshing", "Refreshing…")
+    }
+    pub fn refresh() -> &'static str {
+        t("plugins.refresh", "Refresh")
+    }
+    pub fn revocation_list(problem: &str) -> String {
+        t("plugins.revocation_list", "Revocation list: {problem}").replace("{problem}", problem)
+    }
+    pub fn reading_cached_index() -> &'static str {
+        t("plugins.reading_cached_index", "Reading the cached index…")
+    }
+    pub fn nothing_read_yet() -> &'static str {
+        t("plugins.nothing_read_yet", "Nothing was read yet")
+    }
+    pub fn import_custom() -> &'static str {
+        t("plugins.import_custom", "Import custom plugin")
+    }
+    pub fn downloading() -> &'static str {
+        t("plugins.downloading", "Downloading...")
+    }
+    pub fn installing() -> &'static str {
+        t("plugins.installing", "Installing...")
+    }
+    pub fn paste_url() -> &'static str {
+        t("plugins.paste_url", "Paste custom plugin URL")
+    }
+    pub fn revoked_grants_error(error: &str) -> String {
+        t(
+            "plugins.revoked_grants_error",
+            "Could not remove the grants of revoked plugins: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn reading_plugins() -> &'static str {
+        t("plugins.reading_plugins", "Reading plugins…")
+    }
+    pub fn no_installed() -> &'static str {
+        t("plugins.no_installed", "No installed plugins")
+    }
+    pub fn running() -> &'static str {
+        t("plugins.running", "Running…")
+    }
+    pub fn run() -> &'static str {
+        t("plugins.run", "Run")
+    }
+    pub fn activity() -> &'static str {
+        t("plugins.activity", "Activity")
+    }
+    pub fn lease_expired() -> &'static str {
+        t("plugins.lease_expired", "Permission lease expired")
+    }
+    pub fn net_scope(hosts: &str, rpm: u64, mb: u64) -> String {
+        t(
+            "plugins.net_scope",
+            "Requested HTTPS scope · {hosts} · {rpm} requests/min · {mb} MiB/day",
+        )
+        .replace("{hosts}", hosts)
+        .replace("{rpm}", &rpm.to_string())
+        .replace("{mb}", &mb.to_string())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Marketplace,
@@ -46,20 +147,22 @@ enum Tab {
 impl Tab {
     const ALL: [Self; 3] = [Self::Marketplace, Self::Community, Self::Mine];
 
-    fn label(self) -> &'static str {
+    fn id(self) -> &'static str {
         match self {
             Self::Marketplace => "Marketplace",
             Self::Community => "Community plugins",
             Self::Mine => "My plugins",
         }
     }
-}
 
-/// Shown above the community feed. The first sentence says what a listing means; the second
-/// is the unverified warning of docs/plugin-design.md section 5 (consent flow, step 2).
-const COMMUNITY_NOTICE: &str = "A listing here means the listing rules were met, not that the \
-    code is safe. No one at roomia has reviewed this code. It runs in a sandbox, but what you \
-    grant it can use.";
+    fn label(self) -> &'static str {
+        match self {
+            Self::Marketplace => words::tab_marketplace(),
+            Self::Community => words::tab_community(),
+            Self::Mine => words::tab_mine(),
+        }
+    }
+}
 
 fn channel_name(channel: Channel) -> &'static str {
     match channel {
@@ -109,7 +212,7 @@ impl RoomiaApp {
                     px(s.plugins_window_min_height),
                 )),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Plugins".into()),
+                    title: Some(words::window_title().into()),
                     ..Default::default()
                 }),
                 kind: WindowKind::Floating,
@@ -286,7 +389,7 @@ impl PluginsWindow {
                     self.watch_runs(window, cx);
                 }
             }
-            Err(error) => self.error = Some(format!("Could not start {id}: {error}")),
+            Err(error) => self.error = Some(words::could_not_start(id, &error.to_string())),
         }
         cx.notify();
     }
@@ -305,7 +408,7 @@ impl PluginsWindow {
                     for id in finished {
                         if let Some(worker) = plugins.running.remove(&id) {
                             let result = worker.join().unwrap_or_else(|_| {
-                                Err(anyhow::anyhow!("Plugin worker stopped unexpectedly"))
+                                Err(anyhow::anyhow!("{}", words::worker_stopped()))
                             });
                             if let Err(error) = result {
                                 plugins.error = Some(format!("{id}: {error:#}"));
@@ -518,7 +621,9 @@ impl PluginsWindow {
         let install = cx.background_executor().spawn(async move {
             plugins::require_person()?;
             let paths = Paths::user()?;
-            review.install(&paths).context("Installing plugin")?;
+            review
+                .install(&paths)
+                .context(words::installing_context())?;
             Ok::<_, anyhow::Error>(plugins::read_rows(&paths, Utc::now()))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -564,7 +669,7 @@ impl PluginsWindow {
             .children(Tab::ALL.map(|tab| {
                 let active = tab == self.tab;
                 div()
-                    .id(tab.label())
+                    .id(tab.id())
                     .h(px(s.row_height))
                     .px(px(s.pad_small + s.tiny))
                     .rounded(px(theme.radii.row))
@@ -607,7 +712,7 @@ impl PluginsWindow {
                     .cursor_pointer()
                     .hover(|style| style.bg(hsla(c.hover)))
                     .tooltip(tip(
-                        "Close".into(),
+                        words::close().into(),
                         self.theme.clone(),
                         self.fonts.ui.clone(),
                     ))
@@ -662,9 +767,9 @@ impl PluginsWindow {
                     theme,
                     SharedString::from(format!("refresh-{}", channel_name(channel))),
                     if refreshing {
-                        "Refreshing…"
+                        words::refreshing()
                     } else {
-                        "Refresh"
+                        words::refresh()
                     },
                     false,
                 )
@@ -690,7 +795,7 @@ impl PluginsWindow {
             .revoked
             .as_ref()
             .filter(|problem| problem.kind != ProblemKind::NoKey)
-            .map(|problem| format!("Revocation list: {}", problem.text));
+            .map(|problem| words::revocation_list(&problem.text));
         let empty = status.empty_text().map(|text| {
             let bad = matches!(status, Status::Failed(_));
             let warn = matches!(status, Status::NoKey(_));
@@ -717,7 +822,7 @@ impl PluginsWindow {
                     div()
                         .text_size(px(s.text_label))
                         .text_color(hsla(c.warn))
-                        .child(COMMUNITY_NOTICE),
+                        .child(words::community_notice()),
                 )
             })
             .when_some(self.market_error.clone(), |el, error| {
@@ -733,9 +838,9 @@ impl PluginsWindow {
                 el.child(note(
                     theme,
                     if self.market_refreshing {
-                        "Reading the cached index…"
+                        words::reading_cached_index()
                     } else {
-                        "Nothing was read yet"
+                        words::nothing_read_yet()
                     },
                 ))
             })
@@ -861,7 +966,7 @@ impl PluginsWindow {
                     .cursor_pointer()
                     .hover(|style| style.bg(hsla(c.accent_2)))
                     .tooltip(tip(
-                        "Import custom plugin".into(),
+                        words::import_custom().into(),
                         self.theme.clone(),
                         self.fonts.ui.clone(),
                     ))
@@ -888,9 +993,9 @@ impl PluginsWindow {
         let editable = open && matches!(self.import, Import::Idle);
         let focused = editable && self.url_focus.is_focused(window);
         let import_label = match self.import {
-            Import::Downloading => "Downloading...",
-            Import::Installing => "Installing...",
-            _ => "Import custom plugin",
+            Import::Downloading => words::downloading(),
+            Import::Installing => words::installing(),
+            _ => words::import_custom(),
         };
         let field = div()
             .id("custom-plugin-url")
@@ -927,11 +1032,7 @@ impl PluginsWindow {
             })
             .child(after)
             .when(empty, |el| {
-                el.child(
-                    div()
-                        .text_color(hsla(c.faint))
-                        .child("Paste custom plugin URL"),
-                )
+                el.child(div().text_color(hsla(c.faint)).child(words::paste_url()))
             });
         let bottom = s.pad + s.bar_height + s.pad_small;
         let form = div()
@@ -1001,9 +1102,11 @@ impl PluginsWindow {
                         el.child(div().text_color(hsla(c.warn)).child(notice))
                     })
                     .when_some(self.quarantine_error.clone(), |el, error| {
-                        el.child(div().text_color(hsla(c.bad)).child(format!(
-                            "Could not remove the grants of revoked plugins: {error}"
-                        )))
+                        el.child(
+                            div()
+                                .text_color(hsla(c.bad))
+                                .child(words::revoked_grants_error(&error)),
+                        )
                     })
                     .when_some(self.error.clone(), |el, error| {
                         el.child(div().text_color(hsla(c.bad)).child(error))
@@ -1012,9 +1115,9 @@ impl PluginsWindow {
                         el.child(note(
                             theme,
                             if self.busy {
-                                "Reading plugins…"
+                                words::reading_plugins()
                             } else {
-                                "No installed plugins"
+                                words::no_installed()
                             },
                         ))
                     })
@@ -1053,7 +1156,11 @@ impl PluginsWindow {
                                                 button(
                                                     theme,
                                                     "run-plugin",
-                                                    if running { "Running…" } else { "Run" },
+                                                    if running {
+                                                        words::running()
+                                                    } else {
+                                                        words::run()
+                                                    },
                                                     false,
                                                 )
                                                 .when(running, |el| {
@@ -1069,18 +1176,19 @@ impl PluginsWindow {
                                                 }),
                                             )
                                             .child(
-                                                button(theme, "plugin-activity", "Activity", false)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            let theme = this.theme.clone();
-                                                            this.activity = Some(cx.new(|cx| {
-                                                                ActivityPanel::new(
-                                                                    &plugin, theme, cx,
-                                                                )
-                                                            }));
-                                                            cx.notify();
-                                                        },
-                                                    )),
+                                                button(
+                                                    theme,
+                                                    "plugin-activity",
+                                                    words::activity(),
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let theme = this.theme.clone();
+                                                    this.activity = Some(cx.new(|cx| {
+                                                        ActivityPanel::new(&plugin, theme, cx)
+                                                    }));
+                                                    cx.notify();
+                                                })),
                                             ),
                                     ),
                             )
@@ -1091,9 +1199,7 @@ impl PluginsWindow {
                             )
                             .when(row.lease_expired, |el| {
                                 el.child(
-                                    div()
-                                        .text_color(hsla(c.warn))
-                                        .child("Permission lease expired"),
+                                    div().text_color(hsla(c.warn)).child(words::lease_expired()),
                                 )
                             })
                             .children(
@@ -1123,11 +1229,10 @@ impl PluginsWindow {
             .as_ref()
             .filter(|_| name == "net")
             .map(|net| {
-                format!(
-                    "Requested HTTPS scope · {} · {} requests/min · {} MiB/day",
-                    net.hosts.join(", "),
+                words::net_scope(
+                    &net.hosts.join(", "),
                     net.requests_per_minute,
-                    net.megabytes_per_day
+                    net.megabytes_per_day,
                 )
             });
         let manifest = manifest.clone();
