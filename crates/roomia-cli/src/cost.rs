@@ -1,13 +1,17 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
     fmt::Write,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use clap::ValueEnum;
 use roomia_core::{
+    cost_summary::tokens,
+    leader_usage::{self, Entry},
     names::Names,
     room::{CostEntry, Room},
 };
@@ -67,7 +71,9 @@ impl Totals {
 }
 
 pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
-    named_table(room, since, by, &Names::load())
+    let mut output = named_table(room, since, by, &Names::load())?;
+    output.push_str(&leader_section(Utc::now()));
+    Ok(output)
 }
 
 fn named_table(room: &Room, since: Option<Duration>, by: By, names: &Names) -> Result<String> {
@@ -135,6 +141,85 @@ fn named_table(room: &Room, since: Option<Duration>, by: By, names: &Names) -> R
     }
     total.write(&mut output, "TOTAL", false)?;
     Ok(output)
+}
+
+#[derive(Default)]
+struct LeaderTotals {
+    input: u64,
+    cache_read: u64,
+    output: u64,
+}
+
+fn add_leader_tokens(totals: &mut LeaderTotals, entry: &Entry) {
+    totals.input = totals.input.saturating_add(entry.tokens.input_tokens);
+    totals.cache_read = totals
+        .cache_read
+        .saturating_add(entry.tokens.cache_read_input_tokens);
+    totals.output = totals.output.saturating_add(entry.tokens.output_tokens);
+}
+
+/// `(today, last 7 days)` token sums over `entries`, or `None` when there are no entries.
+fn leader_windows(entries: &[Entry], now: DateTime<Utc>) -> Option<(LeaderTotals, LeaderTotals)> {
+    if entries.is_empty() {
+        return None;
+    }
+    let today = now.date_naive().and_time(NaiveTime::MIN).and_utc();
+    let week = now - TimeDelta::days(7);
+    let mut day = LeaderTotals::default();
+    let mut seven = LeaderTotals::default();
+    for entry in entries {
+        let Some(at) = DateTime::from_timestamp(entry.updated_at, 0) else {
+            continue;
+        };
+        if at < week {
+            continue;
+        }
+        add_leader_tokens(&mut seven, entry);
+        if at >= today {
+            add_leader_tokens(&mut day, entry);
+        }
+    }
+    Some((day, seven))
+}
+
+fn leader_path() -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    if home.is_none()
+        && !env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute())
+    {
+        return None;
+    }
+    Some(leader_usage::path(
+        home.as_deref().unwrap_or_else(|| Path::new("")),
+    ))
+}
+
+/// A "Leader" section with the leader's own recorded tokens, today and the last 7 days.
+/// Prints nothing when `leader-usage.jsonl` has no entries.
+fn leader_section(now: DateTime<Utc>) -> String {
+    let Some(path) = leader_path() else {
+        return String::new();
+    };
+    let Some((today, week)) = leader_windows(&leader_usage::load(&path), now) else {
+        return String::new();
+    };
+    let line = |label: &str, totals: &LeaderTotals| {
+        format!(
+            "  {label:<7} {:>8} {:>10} {:>8}\n",
+            tokens(totals.input),
+            tokens(totals.cache_read),
+            tokens(totals.output),
+        )
+    };
+    format!(
+        "\nLeader\n  {:<7} {:>8} {:>10} {:>8}\n{}{}",
+        "",
+        "input",
+        "cache read",
+        "output",
+        line("today", &today),
+        line("7 days", &week),
+    )
 }
 
 #[cfg(test)]
@@ -271,5 +356,44 @@ mod tests {
                 && line.contains("4")
         }));
         Ok(())
+    }
+
+    fn leader_entry(session: &str, input: u64, cache_read: u64, output: u64, at: &str) -> Entry {
+        Entry {
+            session_id: session.into(),
+            adapter: "claude".into(),
+            account_key: "default".into(),
+            tokens: leader_usage::TokenTotals {
+                input_tokens: input,
+                cache_read_input_tokens: cache_read,
+                cache_creation_input_tokens: 0,
+                output_tokens: output,
+            },
+            updated_at: DateTime::parse_from_rfc3339(at).unwrap().timestamp(),
+        }
+    }
+
+    #[test]
+    fn leader_windows_sum_today_and_the_last_7_days() {
+        let now = DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let entries = vec![
+            // Today: counts in both windows.
+            leader_entry("s1", 100, 1_000, 10, "2026-12-19T08:00:00Z"),
+            // Inside the last 7 days but before today: counts in the week only.
+            leader_entry("s2", 200, 2_000, 20, "2026-12-17T12:00:00Z"),
+            // Older than 7 days: counts in neither.
+            leader_entry("s3", 9_999, 9_999, 9_999, "2026-12-01T12:00:00Z"),
+        ];
+
+        let (today, week) = leader_windows(&entries, now).unwrap();
+
+        assert_eq!(
+            (today.input, today.cache_read, today.output),
+            (100, 1_000, 10)
+        );
+        assert_eq!((week.input, week.cache_read, week.output), (300, 3_000, 30));
+        assert!(leader_windows(&[], now).is_none());
     }
 }
