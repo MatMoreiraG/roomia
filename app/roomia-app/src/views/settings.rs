@@ -2817,7 +2817,7 @@ impl SettingsWindow {
             (None, _) => words::no_config_folder_env().into(),
         };
         let (status, color): (Option<String>, _) = match self.view.status.clone() {
-            Some(Status::Saved(label)) => (Some(words::saved(&label)), c.good),
+            Some(Status::Saved(label)) => (Some(words::saved(label)), c.good),
             Some(Status::Done(done)) => (Some(words::saved(&done)), c.good),
             // A file read again that still fails says so, not only that it was read.
             Some(Status::Reloaded) => match self.file_problem(page) {
