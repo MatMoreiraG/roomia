@@ -294,13 +294,13 @@ pub fn estimate_inputs(room: &Room, client: Option<&str>) -> Result<(Setup, Vec<
 }
 
 /// The posture rules behind the leader's briefing and reminders: an untrusted room's
-/// `room.toml` stays unread, since its `[posture]` advice is room-authored text.
+/// `[posture]` advice strings stay unread, since they are room-authored text.
 fn rules(home: Option<&Path>, room: &Room) -> Rules {
     // An unreadable trust state counts as untrusted.
     if roomia_core::trust::is_trusted(room).unwrap_or(false) {
         Rules::load(home, room.path())
     } else {
-        Rules::load_user(home)
+        Rules::load_untrusted(home, room.path())
     }
 }
 

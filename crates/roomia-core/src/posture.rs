@@ -232,12 +232,19 @@ impl Rules {
         Self::load_from(dir.as_deref(), room)
     }
 
-    /// `posture` from `settings.json` only: a room that is not trusted keeps its `room.toml`
-    /// unread, since its advice strings are room-authored text.
+    /// `posture` from `settings.json` only.
     pub fn load_user(home: Option<&Path>) -> Self {
         let dir = home
             .map(|home| config_dir(home, std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)));
         Self::from_dir(dir.as_deref())
+    }
+
+    /// `load` for a room that is not trusted: the room's `[posture]` numbers still apply, but
+    /// its advice strings — room-authored text — do not.
+    pub fn load_untrusted(home: Option<&Path>, room: &Path) -> Self {
+        let mut rules = Self::load(home, room);
+        rules.texts = Self::load_user(home).texts;
+        rules
     }
 
     fn load_from(dir: Option<&Path>, room: &Path) -> Self {
@@ -1167,20 +1174,19 @@ mod tests {
     }
 
     #[test]
-    fn load_user_leaves_the_rooms_posture_table_unread() {
+    fn load_untrusted_keeps_the_rooms_numbers_but_not_its_advice() {
         let room = tempfile::tempdir().unwrap();
         fs::write(
             room.path().join("room.toml"),
-            "[posture]\nbalanced = \"Room text.\"\n",
+            "[posture]\nmode = 'spend'\nbalanced = 'Room text.'\n",
         )
         .unwrap();
+        let rules = Rules::load_untrusted(None, room.path());
+        assert_eq!(rules.mode, Some(Mode::Spend));
+        assert_eq!(rules.advice(Mode::Balanced), Mode::Balanced.advice());
         assert_eq!(
             Rules::load(None, room.path()).advice(Mode::Balanced),
             "Room text."
-        );
-        assert_eq!(
-            Rules::load_user(None).advice(Mode::Balanced),
-            Mode::Balanced.advice()
         );
     }
 
