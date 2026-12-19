@@ -24,6 +24,52 @@ use crate::state::{
     new_room,
 };
 
+/// User-facing strings for the New room dialog, routed through `roomia_i18n::t`.
+mod text {
+    use roomia_i18n::t;
+
+    pub fn source_builtin() -> &'static str {
+        t("new_room.source_builtin", "built in")
+    }
+    pub fn source_file() -> &'static str {
+        t("new_room.source_file", "your profile")
+    }
+    pub fn invalid_profile_name(name: &str) -> String {
+        t(
+            "new_room.invalid_profile_name",
+            "Invalid profile name {name}: use lowercase letters, digits, - and _",
+        )
+        .replace("{name}", &format!("{name:?}"))
+    }
+    pub fn profile_name_placeholder() -> &'static str {
+        t(
+            "new_room.profile_name_placeholder",
+            "Name for a copy of the standard profile",
+        )
+    }
+    pub fn profile_prompt() -> &'static str {
+        t("new_room.profile_prompt", "Profile for the new room:")
+    }
+    pub fn create_profile() -> &'static str {
+        t("new_room.create_profile", "Create profile")
+    }
+    pub fn cancel() -> &'static str {
+        t("new_room.cancel", "Cancel")
+    }
+    pub fn create_room() -> &'static str {
+        t("new_room.create_room", "Create room")
+    }
+    pub fn dont_trust() -> &'static str {
+        t("new_room.dont_trust", "Don't trust")
+    }
+    pub fn trust_folder() -> &'static str {
+        t("new_room.trust_folder", "Trust folder")
+    }
+    pub fn title() -> &'static str {
+        t("new_room.title", "New room")
+    }
+}
+
 /// One profile of the list.
 struct Choice {
     name: String,
@@ -39,8 +85,8 @@ impl Choice {
         Self {
             name,
             source: match source {
-                Source::Builtin => "built in",
-                Source::File(_) => "your profile",
+                Source::Builtin => text::source_builtin(),
+                Source::File(_) => text::source_file(),
             },
             description,
             error: None,
@@ -229,10 +275,7 @@ impl RoomiaApp {
         };
         let name = input.text();
         if !profile::valid_name(&name) {
-            dialog.error = Some(
-                format!("Invalid profile name {name:?}: use lowercase letters, digits, - and _")
-                    .into(),
-            );
+            dialog.error = Some(text::invalid_profile_name(&name).into());
             cx.notify();
             return;
         }
@@ -489,7 +532,7 @@ impl RoomiaApp {
                     el.child(
                         div()
                             .text_color(hsla(c.faint))
-                            .child("Name for a copy of the standard profile"),
+                            .child(text::profile_name_placeholder()),
                     )
                 })
         });
@@ -500,7 +543,7 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
-            .child("Profile for the new room:")
+            .child(text::profile_prompt())
             .child(
                 div()
                     .id("new-room-profiles")
@@ -526,18 +569,23 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(s.pad_small))
                     .child(
-                        button(theme, "new-room-create-profile", "Create profile", false)
-                            .when(busy, |el| el.cursor_default())
-                            .on_click(cx.listener(|this, _, _, cx| this.create_profile(cx))),
+                        button(
+                            theme,
+                            "new-room-create-profile",
+                            text::create_profile(),
+                            false,
+                        )
+                        .when(busy, |el| el.cursor_default())
+                        .on_click(cx.listener(|this, _, _, cx| this.create_profile(cx))),
                     )
                     .child(div().flex_1())
                     .child(
-                        button(theme, "new-room-cancel", "Cancel", false)
+                        button(theme, "new-room-cancel", text::cancel(), false)
                             .when(busy, |el| el.cursor_default())
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_new_room(cx))),
                     )
                     .child(
-                        button(theme, "new-room-create", "Create room", true)
+                        button(theme, "new-room-create", text::create_room(), true)
                             .when(busy, |el| el.cursor_default())
                             .on_click(cx.listener(|this, _, _, cx| this.advance_to_trust(cx))),
                     ),
@@ -562,17 +610,17 @@ impl RoomiaApp {
                     .gap(px(s.pad_small))
                     .child(div().flex_1())
                     .child(
-                        button(theme, "new-room-trust-cancel", "Cancel", false)
+                        button(theme, "new-room-trust-cancel", text::cancel(), false)
                             .when(busy, |el| el.cursor_default())
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_new_room(cx))),
                     )
                     .child(
-                        button(theme, "new-room-no-trust", "Don't trust", false)
+                        button(theme, "new-room-no-trust", text::dont_trust(), false)
                             .when(busy, |el| el.cursor_default())
                             .on_click(cx.listener(|this, _, _, cx| this.start_new_room(false, cx))),
                     )
                     .child(
-                        button(theme, "new-room-trust", "Trust folder", true)
+                        button(theme, "new-room-trust", text::trust_folder(), true)
                             .when(busy, |el| el.cursor_default())
                             .on_click(cx.listener(|this, _, _, cx| this.start_new_room(true, cx))),
                     ),
@@ -609,7 +657,7 @@ impl RoomiaApp {
                     .text_size(px(s.text_title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child("New room"),
+                    .child(text::title()),
             )
             .child(
                 div()
