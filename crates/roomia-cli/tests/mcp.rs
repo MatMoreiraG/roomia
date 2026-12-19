@@ -1859,7 +1859,8 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
     assert_eq!(called["agent"], "codex");
     assert_eq!(called["session_id"], "review-thread");
     // Without job history route carries the full estimate; default call_agent returns a one-line cost_summary.
-    let route_estimate = data(&response[0])["cost_estimate"].as_str().unwrap();
+    let route_reply = data(&response[0]);
+    let route_estimate = route_reply["cost_estimate"].as_str().unwrap();
     assert!(
         route_estimate.contains("no finished jobs"),
         "{route_estimate}"
@@ -2024,6 +2025,10 @@ fn call_agent_default_receipt_is_short_and_keeps_warnings_and_refusals() -> Resu
     let room = Room::init(home.join("room"))?;
     write_quota_fixture(&room, home, 40)?;
     fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nweight = 20\nsandbox = 'required'\nrole = 'senior'\n[claude]\nsandbox = 'off'\n",
+    )?;
+    fs::write(
         room.path().join("costs.log"),
         format!(
             "{}\n",
@@ -2046,7 +2051,7 @@ fn call_agent_default_receipt_is_short_and_keeps_warnings_and_refusals() -> Resu
                 2,
                 "call_agent",
                 json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Check receipt",
-                       "role":"senior","estimate":5,"background":true}),
+                       "role":"senior","shell_free":null,"estimate":5,"background":true}),
             ),
         ],
         false,

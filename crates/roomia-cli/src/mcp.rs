@@ -1605,12 +1605,15 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
                     .or_else(|| preset?.effort_for(settings.as_ref()?.adapter(agent)?, model))
                     .or_else(|| settings.as_ref()?.effort(agent)),
             };
-            if dry_run || full_estimate {
-                result["cost_estimate"] =
-                    action_cost::estimate(setup, costs, [delegate], task, ask, *now).into();
+            let estimate = (dry_run || full_estimate)
+                .then(|| action_cost::estimate(setup, costs, [delegate], task, ask, *now));
+            let summary = (!dry_run && result.get("cost_summary").is_none())
+                .then(|| action_cost::summary(setup, costs, delegate, *now));
+            if let Some(estimate) = estimate {
+                result["cost_estimate"] = estimate.into();
             }
-            if !dry_run && result.get("cost_summary").is_none() {
-                result["cost_summary"] = action_cost::summary(setup, costs, delegate, *now).into();
+            if let Some(summary) = summary {
+                result["cost_summary"] = summary.into();
             }
         }
         if let Some(agent) = result["agent"].as_str() {
