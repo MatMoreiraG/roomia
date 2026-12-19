@@ -35,9 +35,9 @@ use roomia_core::{
     room::Room,
     route, sandbox_ack,
     settings::{
-        self, APPEARANCE, Applies, BUDGET_FIELDS, CALL_DEFAULT_FIELDS, DEBUG_FIELDS, ICON_AGENTS,
-        ICON_STYLES, ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row, RowKind, SaveError,
-        Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
+        self, APPEARANCE, Applies, CALL_DEFAULT_FIELDS, DEBUG_FIELDS, ICON_AGENTS, ICON_STYLES,
+        ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row, RowKind, SaveError, Settings,
+        SettingsFile, THEME_FILE_KEY, TomlFile,
     },
     trust,
 };
@@ -70,6 +70,7 @@ pub enum Page {
 }
 
 impl Page {
+    #[cfg(test)]
     pub const ALL: [Page; 7] = [
         Page::General,
         Page::Room,
@@ -288,6 +289,7 @@ pub enum SubTab {
 }
 
 impl SubTab {
+    #[cfg(test)]
     pub const ALL: [SubTab; 17] = [
         SubTab::AppAndRooms,
         SubTab::NotificationsAndTerminal,
@@ -853,6 +855,7 @@ impl SettingsView {
     }
 
     /// Opens a tab on the sub-tab last open in it.
+    #[cfg(test)]
     pub fn show_tab(&mut self, tab: Tab) {
         self.show_sub(self.remembered_sub(tab));
     }
@@ -982,7 +985,7 @@ pub fn row_choices(row: &Row) -> Vec<Choice> {
             .map(|word| Choice::new(word, word, true))
             .collect(),
         RowKind::ThemeFile => vec![Choice::new("", DEFAULT_THEME_LABEL, true)],
-        RowKind::List => list_choices(&row.key).map_or_else(Vec::new, |words| {
+        RowKind::List => list_choices(row.key).map_or_else(Vec::new, |words| {
             words
                 .iter()
                 .map(|word| Choice::new(word, word, true))
@@ -1471,6 +1474,7 @@ pub enum MiscTab {
 }
 
 impl MiscTab {
+    #[cfg(test)]
     pub const ALL: [Self; 6] = [
         Self::Budgets,
         Self::Routing,
@@ -2831,6 +2835,7 @@ mod tests {
 
     use super::*;
     use crate::state::model_rows::RowEdit;
+    use roomia_core::settings::BUDGET_FIELDS;
 
     fn mapped_row(kind: RowKind) -> Row {
         Row {

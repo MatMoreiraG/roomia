@@ -644,7 +644,7 @@ impl RoomiaApp {
                     Ok(true) => {}
                     _ => return,
                 }
-                let check = beats % STATUS_EVERY == 0;
+                let check = beats.is_multiple_of(STATUS_EVERY);
                 beats += 1;
                 let result = {
                     let (tail, log) = (tail.clone(), log.clone());

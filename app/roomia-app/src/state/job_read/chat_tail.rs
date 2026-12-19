@@ -298,7 +298,7 @@ mod tests {
         let out = tail.read_new(&path);
         assert_eq!(out.items.len(), 1);
         assert!(!out.gap_before && !out.reset);
-        append(&path, second[20..].as_bytes());
+        append(&path, &second.as_bytes()[20..]);
         let out = tail.read_new(&path);
         assert_eq!(out.items.len(), 1);
         assert_eq!(out.items[0].offset, first.len() as u64);

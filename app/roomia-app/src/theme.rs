@@ -2162,13 +2162,15 @@ mod tests {
 
     #[test]
     fn chat_section_round_trips() {
-        let mut theme = Theme::default();
-        theme.chat = ChatTheme {
-            bubble_max_width: 640.0,
-            bubble_fraction: 0.5,
-            line_height: 22.0,
-            leader_fill_alpha: 0.3,
-            dot_ms: 120,
+        let theme = Theme {
+            chat: ChatTheme {
+                bubble_max_width: 640.0,
+                bubble_fraction: 0.5,
+                line_height: 22.0,
+                leader_fill_alpha: 0.3,
+                dot_ms: 120,
+            },
+            ..Theme::default()
         };
         let back = Theme::parse(&theme.to_toml()).unwrap();
         assert_eq!(back.chat, theme.chat);

@@ -365,7 +365,7 @@ impl NumberState {
             .into_iter()
             .filter_map(|unit| Some((unit, unit.seconds()?)))
             .filter(|(_, size)| *size >= base && size % base == 0)
-            .find(|(_, size)| stored % (size / base) == 0)
+            .find(|(_, size)| stored.is_multiple_of(size / base))
             .map_or(self.stored_unit, |(unit, _)| unit)
     }
 

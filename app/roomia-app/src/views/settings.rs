@@ -3288,7 +3288,7 @@ impl SettingsWindow {
                 .and_then(|page| page.as_ref().ok())
                 .and_then(|page| page.rows.iter().find(|setting| setting.key == *key))
                 .map_or_else(String::new, |setting| room_value(setting.value.as_ref())),
-            ControlKey::Fixed(page, key) => self.row_value(*page, *key).0,
+            ControlKey::Fixed(page, key) => self.row_value(*page, key).0,
             ControlKey::Misc(key, _) => self
                 .misc_read
                 .as_ref()
@@ -3340,7 +3340,7 @@ impl SettingsWindow {
             choices.extend(
                 self.theme_files
                     .iter()
-                    .map(|name| Choice::new(name, &theme::file_label(name), true)),
+                    .map(|name| Choice::new(name, theme::file_label(name), true)),
             );
         }
         let mut state = DropdownOtherState::new(value, &choices);
