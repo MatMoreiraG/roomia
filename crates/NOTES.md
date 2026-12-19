@@ -656,8 +656,12 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   the `occupies_chair` count of `schedule_with`); a batch that fails does not stop the others.
   Done: `garden::auto_batches` picks a batch by itself for each source folder with
   `AUTO_BATCH_NOTES` (8) queued file or module notes, within `garden.max_parallel`, the free
-  chairs and the day's tokens; the constant is not a setting yet, and no scheduling pass calls
-  it yet.
+  chairs and the day's tokens; the constant is not a setting yet. `roomia vault garden --auto`
+  (`vault::run_auto_batches`) feeds it `garden.max_parallel`, `Jobs::free_chairs`, the day's
+  tokens left and `Vault::garden_costs` estimates, then starts each picked batch through the
+  same `apply_batches` path `--apply` uses; it does nothing while `garden_daily_tokens` is 0.
+  No periodic hook exists (the vault is only worked on at job landings), so auto batches start
+  from the flag, not a timer.
   `--count N` keeps the first N notes in `garden::order_notes` order (`garden::take_notes`; each
   batch keeps its id, `Batch::only` when partly taken). The order, shared with reviews: group 1
   (anchored source committed after the note's last write or review, or under `[vault]

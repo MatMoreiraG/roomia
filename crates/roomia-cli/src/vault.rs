@@ -1059,8 +1059,23 @@ pub fn garden(
         budget.limit > 0,
         "[vault] garden_daily_tokens is 0 in room.toml: gardening is off"
     );
-    // Batches run side by side on up to `garden.max_parallel` workers, never more than the
-    // room's free chairs; each call still takes a chair through the job queue like any call.
+    apply_batches(room, &vault, &found, batches, &gardeners, budget, &mut out)?;
+    Ok(out)
+}
+
+/// Runs `batches` side by side on up to `garden.max_parallel` workers, never more than the
+/// room's free chairs; each call still takes a chair through the job queue like any call. Each
+/// batch gets the manual run's attempt, reviews and one retry, and appends its lines and the
+/// closing "Garden done" line to `out`.
+fn apply_batches(
+    room: &Room,
+    vault: &Vault,
+    found: &inventory::Inventory,
+    batches: Vec<Batch>,
+    gardeners: &[String],
+    budget: Budget,
+    out: &mut String,
+) -> Result<()> {
     let parallel = roomia_core::settings::SettingsFile::load_default()
         .context("reading settings.json")?
         .settings()
@@ -1087,7 +1102,7 @@ pub fn garden(
                         let Some(batch) = batches.get(index) else {
                             break;
                         };
-                        let report = garden_batch(room, &vault, &found, batch, &gardeners, &budget);
+                        let report = garden_batch(room, vault, found, batch, gardeners, &budget);
                         if report.is_err()
                             || report.as_ref().is_ok_and(|report| report.halt.is_some())
                         {
@@ -1153,6 +1168,71 @@ pub fn garden(
         "Garden done: {filed} filed, {failed} left as they were; today {spent} of {limit} tokens spent. Log: {}",
         room.path().join(garden::LOG_FILE).display()
     );
+    Ok(())
+}
+
+/// `roomia vault garden --auto`: the batches [`garden::auto_batches`] picks by itself — the
+/// first batch of each source folder with [`garden::AUTO_BATCH_NOTES`] or more queued file or
+/// module notes — each started exactly as `--apply` starts one, within `garden.max_parallel`,
+/// the room's free chairs and the day's tokens left. Does nothing while
+/// `[vault] garden_daily_tokens` is 0.
+pub fn run_auto_batches(room: &Room) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let spent = garden::spent_on(room.path(), &date);
+    let limit = vault.garden_daily_tokens();
+    if limit == 0 {
+        return Ok(
+            "Auto garden: [vault] garden_daily_tokens is 0 in room.toml: gardening is off.\n"
+                .to_owned(),
+        );
+    }
+    let found = inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE))
+        .context("run `roomia vault inventory` and `roomia vault scaffold --apply` first")?;
+    let batches = split_chunked(&vault, vault.garden_plan(&found, None)?)?;
+    let costs = vault.garden_costs(&batches, &found)?;
+    let estimates: std::collections::BTreeMap<String, u64> = batches
+        .iter()
+        .zip(&costs)
+        .map(|(batch, cost)| (batch.id.clone(), cost.estimate(batch.items.len())))
+        .collect();
+    let parallel = roomia_core::settings::SettingsFile::load_default()
+        .context("reading settings.json")?
+        .settings()
+        .garden
+        .max_parallel;
+    let free = Jobs::new(room).free_chairs()?;
+    let tokens_left = limit.saturating_sub(spent);
+    let picked = garden::auto_batches(&batches, parallel, free, tokens_left, &|batch| {
+        estimates.get(&batch.id).copied().unwrap_or(0)
+    });
+    let mut out = format!(
+        "Auto garden: {} of {} batches picked ({} free chairs, {tokens_left} tokens left today).\n",
+        picked.len(),
+        batches.len(),
+        free,
+    );
+    if picked.is_empty() {
+        out.push_str("No source folder has enough queued notes to start a batch by itself.\n");
+        return Ok(out);
+    }
+    let settings = roomia_core::route::Settings::load(room.path())?;
+    let gardeners = garden::gardeners(&settings);
+    ensure!(
+        !gardeners.is_empty(),
+        "no agent lists routes = [\"vault\"]; add it to a free or cheap agent in routing.toml"
+    );
+    apply_batches(
+        room,
+        &vault,
+        &found,
+        picked,
+        &gardeners,
+        Budget { date, spent, limit },
+        &mut out,
+    )?;
     Ok(out)
 }
 
