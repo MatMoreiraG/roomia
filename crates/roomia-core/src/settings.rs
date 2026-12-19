@@ -2322,7 +2322,11 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
             return Err(format!("{section} must be an object ({{ ... }})"));
         }
         if let Some(value) = get(root, field.key) {
-            check_value(field, value)?;
+            // `render.gpu` keeps a word an older version wrote: it loads as it is and the app
+            // shows it as Other. `set` still refuses a word outside the list.
+            if field.key != "render.gpu" {
+                check_value(field, value)?;
+            }
         }
     }
     for field in FLOAT_FIELDS {
@@ -3355,6 +3359,14 @@ report = false
         assert_eq!(file.settings().render.gpu, "auto");
         assert!(file.set("render.gpu", json!("fastest")).is_err());
         assert_eq!(field("render.gpu").unwrap().applies, Applies::Restart);
+        // A word outside the list, written by an older version, still loads.
+        let old_dir = tempfile::tempdir().unwrap();
+        let old = old_dir.path().join(FILE_NAME);
+        fs::write(&old, r#"{"render": {"gpu": "fastest"}}"#).unwrap();
+        assert_eq!(
+            SettingsFile::load(&old).unwrap().settings().render.gpu,
+            "fastest"
+        );
     }
 
     #[test]

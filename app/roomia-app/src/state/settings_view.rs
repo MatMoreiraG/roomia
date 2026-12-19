@@ -4506,6 +4506,38 @@ mod tests {
     }
 
     #[test]
+    fn the_graphics_card_row_offers_three_choices_and_keeps_an_unknown_value() -> anyhow::Result<()>
+    {
+        // The Graphics card sub-tab of the Performance tab owns the row.
+        assert_eq!(SubTab::GraphicsCard.tab(), Tab::Performance);
+        assert_eq!(SubTab::GraphicsCard.page(), Page::Performance);
+        let gpu = gpu_row();
+        assert_eq!(gpu.key, GPU_KEY);
+        let choices = row_choices(&gpu);
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["auto", "integrated", "discrete"]
+        );
+        assert_eq!(row_control(&gpu), Control::DropdownOther);
+
+        // A stored word the list does not know still loads, and the dropdown shows it as Other
+        // with its text kept, not dropped.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"render": {"gpu": "fastest"}}"#)?;
+        let file = SettingsFile::load(&path)?;
+        let value = gpu_value(file.settings());
+        assert_eq!(value, "fastest");
+        let state = crate::state::settings_controls::DropdownOtherState::new(&value, &choices);
+        assert!(state.is_other());
+        assert_eq!(state.value(), "fastest");
+        Ok(())
+    }
+
+    #[test]
     fn performance_values_come_from_the_config_in_use() {
         let config = hardware::parse("level = \"light\"\n[custom]\ngraph.label_limit = 42\n");
         assert_eq!(performance_value(&config, "level"), "light");
