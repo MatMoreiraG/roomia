@@ -34,6 +34,7 @@ pub const LEAD_SERVICES: [&str; 5] = ["claude", "codex", "opencode", "copilot", 
 pub const AUTH_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
 ];

@@ -647,6 +647,13 @@ fn verify(room: &Room, script: &str) -> (bool, String) {
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{script}"))
         .current_dir(room.workspace());
+    // The script runs files an agent may just have edited: it gets the same environment as the
+    // room's tests, never the caller's credentials.
+    crate::test_runner::restrict_build_env(&mut cmd);
+    // And the room's own test variables (`[tests] env`), as merge tests get them.
+    if let Ok(policy) = crate::call_policy::RoomPolicy::load(room.path()) {
+        cmd.envs(&policy.tests.env);
+    }
     let mut lines = VecDeque::new();
     let output = spawn(cmd, VERIFY_TIMEOUT, |line| {
         if lines.len() == 40 {

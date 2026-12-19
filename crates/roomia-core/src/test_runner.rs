@@ -1138,6 +1138,48 @@ struct Execution {
     failures: Option<String>,
 }
 
+/// Keep from the caller's environment only the base allow list and the toolchain variables a
+/// build needs, never its credentials. For commands from the room's own files (tests, checks).
+pub(crate) fn restrict_build_env(command: &mut Command) {
+    let names: Vec<&str> = [
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_DIST_SERVER",
+        "RUSTUP_UPDATE_ROOT",
+        // Other toolchains' homes, so a room's Java, Go, Python or Node tests still build.
+        "JAVA_HOME",
+        "GOPATH",
+        "GOROOT",
+        "GOFLAGS",
+        "GOMODCACHE",
+        "VIRTUAL_ENV",
+        "NVM_DIR",
+        "PYENV_ROOT",
+        // Compilers, linkers and the SDKs they look for.
+        "CI",
+        "CC",
+        "CXX",
+        "AR",
+        "RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "PKG_CONFIG_PATH",
+        "LD_LIBRARY_PATH",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "INCLUDE",
+        "LIB",
+        "LIBPATH",
+    ]
+    .to_vec();
+    crate::adapter::restrict_env(command, &[], &names);
+    for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
+
 fn execute(
     dir: &Path,
     script: &str,
@@ -1154,12 +1196,7 @@ fn execute(
         .current_dir(dir);
     // Merge tests must not see the caller's credentials: base allow list, the toolchain
     // variables a build needs, then the room's explicit `opts.env`.
-    crate::adapter::restrict_env(&mut command, &["ROOMIA_".to_owned(), "RUSTUP_".to_owned()]);
-    for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
+    restrict_build_env(&mut command);
     command.envs(&opts.env);
     if let Some(sandbox) = sandbox {
         command = sandbox(command);
