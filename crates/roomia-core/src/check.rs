@@ -12,6 +12,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -50,8 +51,11 @@ pub enum CheckRun {
         /// Commands whose output printed a skip note, see [`skip_notes`].
         skipped: Vec<String>,
     },
-    /// Failed twice in a row (or timed out); the digest is what the agent and the leader see.
+    /// Failed twice in a row; the digest is what the agent and the leader see.
     Failed { digest: String },
+    /// A command hit its time limit; the digest says so and is not a code failure. The agent
+    /// is resumed with "run it again" wording instead of a failure digest.
+    TimedOut { digest: String },
     /// The check did not run; the reason says why. The merge queue still tests the job.
     Skipped(String),
     /// A command was killed by a signal on its rerun too: not a code failure, so the agent is
@@ -72,6 +76,7 @@ pub fn run(
     from_outcome(
         &run_outcome(room, policy, checkout, changed, cancelled),
         error_lines,
+        policy.merge.test_timeout,
     )
 }
 
@@ -180,9 +185,9 @@ pub fn run_in(room: &Room, dir: Option<&Path>, base: Option<&str>) -> Result<Che
     ))
 }
 
-/// Turns a test runner outcome into a check run: passed, skipped with the runner's reason, or
-/// failed with a digest of the failures.
-pub fn from_outcome(outcome: &TestOutcome, error_lines: usize) -> CheckRun {
+/// Turns a test runner outcome into a check run: passed, skipped with the runner's reason,
+/// failed with a digest of the failures, or timed out with a digest that names the limit.
+pub fn from_outcome(outcome: &TestOutcome, error_lines: usize, timeout: Duration) -> CheckRun {
     match outcome.state {
         TestState::Passed | TestState::PassedOnRetry => CheckRun::Passed {
             on_retry: outcome.state == TestState::PassedOnRetry,
@@ -201,9 +206,45 @@ pub fn from_outcome(outcome: &TestOutcome, error_lines: usize) -> CheckRun {
              check again once memory is free"
                 .into(),
         ),
-        TestState::Failed | TestState::TimedOut => CheckRun::Failed {
+        TestState::Failed => CheckRun::Failed {
             digest: digest(outcome, error_lines),
         },
+        TestState::TimedOut => CheckRun::TimedOut {
+            digest: timeout_digest(outcome, timeout),
+        },
+    }
+}
+
+/// The digest of a timed-out check: one line per command that hit its limit, saying it is
+/// not a code failure. A timeout has no failing test to list, so no failure lines follow.
+fn timeout_digest(outcome: &TestOutcome, timeout: Duration) -> String {
+    let secs = timeout.as_secs();
+    let lines: Vec<String> = outcome
+        .commands
+        .iter()
+        .filter(|command| command.timed_out || command.state == TestState::TimedOut)
+        .map(|command| {
+            let place = if command.folder.as_os_str().is_empty() {
+                String::new()
+            } else {
+                format!(" in {}", command.folder.display())
+            };
+            format!(
+                "the check command `{}`{place} hit its time limit of {secs} s; this is not a \
+                 code failure unless the code made it slow; run it again, and only change code \
+                 if it times out again alone",
+                command.command
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        format!(
+            "the check command hit its time limit of {secs} s; this is not a code failure \
+             unless the code made it slow; run it again, and only change code if it times out \
+             again alone"
+        )
+    } else {
+        lines.join("\n")
     }
 }
 
@@ -953,6 +994,18 @@ pub fn fix_prompt(digest: &str, round: usize, max: usize) -> String {
     )
 }
 
+/// The prompt that resumes the agent after a check command hit its time limit: a timeout is
+/// not a code failure, so the agent runs the check again and only touches code on a repeat.
+pub fn timeout_prompt(digest: &str, round: usize, max: usize) -> String {
+    format!(
+        "Roomia ran the room's check in your checkout after you finished. A check command hit \
+         its time limit, which is not a code failure unless the code made it slow. Run the \
+         check again here and finish again; roomia runs the check after you (fix round \
+         {round} of {max}). Only change code if the same command times out again on its own.\n\n\
+         {digest}"
+    )
+}
+
 /// The `[check]` limits for one job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -1003,6 +1056,9 @@ pub struct GateOutcome {
     /// The fix-round allowance (`Limits::budget`), not a whole-job budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<u64>,
+    /// The block came from a check command's time limit, not a code failure.
+    #[serde(skip_serializing_if = "is_false")]
+    pub timed_out: bool,
     #[serde(skip)]
     pub(crate) passed: Option<PassedCheck>,
 }
@@ -1043,12 +1099,13 @@ pub fn gate(
         tokens,
         fix_tokens: 0,
         budget: limits.budget,
+        timed_out: false,
         passed: None,
     };
     let mut previous: Option<String> = None;
     loop {
         outcome.runs += 1;
-        let digest = match check() {
+        let (digest, timed_out) = match check() {
             CheckRun::Skipped(reason) => {
                 outcome.state = GateState::Skipped;
                 outcome.reason = reason;
@@ -1073,21 +1130,30 @@ pub fn gate(
                 outcome.reason = reason;
                 return Ok(outcome);
             }
-            CheckRun::Failed { digest } => digest,
+            CheckRun::Failed { digest } => (digest, false),
+            CheckRun::TimedOut { digest } => (digest, true),
         };
         let (resumes, spent) = (outcome.resumes, outcome.fix_tokens);
         let stop = if let Some(why) = cannot_resume {
-            Some(format!(
-                "the check failed twice in a row and the agent cannot fix it ({why})"
-            ))
+            Some(if timed_out {
+                format!("the check hit its time limit and the agent cannot try again ({why})")
+            } else {
+                format!("the check failed twice in a row and the agent cannot fix it ({why})")
+            })
         } else if limits.stop_without_progress && previous.as_deref() == Some(digest.as_str()) {
             Some(format!(
-                "no progress: the same failures after fix round {resumes} \
-                 (stop_without_progress)"
+                "no progress: the same {} after fix round {resumes} \
+                 (stop_without_progress)",
+                if timed_out { "timeout" } else { "failures" }
             ))
         } else if resumes >= limits.max_resumes {
             Some(format!(
-                "the check still fails after {resumes} fix round{} (max_resumes = {})",
+                "the check {} after {resumes} fix round{} (max_resumes = {})",
+                if timed_out {
+                    "still hit its time limit"
+                } else {
+                    "still fails"
+                },
                 plural(resumes),
                 limits.max_resumes
             ))
@@ -1095,9 +1161,14 @@ pub fn gate(
             && spent >= allowance
         {
             Some(format!(
-                "the check still fails after {resumes} fix round{} and they used {spent} of \
+                "the check {} after {resumes} fix round{} and they used {spent} of \
                  their {allowance}-token fix allowance (the larger of {FIX_ALLOWANCE_FLOOR} and \
                  the first run's tokens / {FIX_ALLOWANCE_DIVISOR}), so no further round started",
+                if timed_out {
+                    "still hit its time limit"
+                } else {
+                    "still fails"
+                },
                 plural(resumes)
             ))
         } else {
@@ -1107,10 +1178,15 @@ pub fn gate(
             outcome.state = GateState::Blocked;
             outcome.reason = reason;
             outcome.digest = Some(digest);
+            outcome.timed_out = timed_out;
             return Ok(outcome);
         }
         outcome.resumes += 1;
-        let prompt = fix_prompt(&digest, outcome.resumes, limits.max_resumes);
+        let prompt = if timed_out {
+            timeout_prompt(&digest, outcome.resumes, limits.max_resumes)
+        } else {
+            fix_prompt(&digest, outcome.resumes, limits.max_resumes)
+        };
         previous = Some(digest);
         let used = fix(&prompt)?;
         outcome.tokens = outcome.tokens.saturating_add(used);
@@ -1120,6 +1196,10 @@ pub fn gate(
 
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -1213,7 +1293,7 @@ mod tests {
                 admission: None,
             },
         );
-        let check = from_outcome(&run, 3);
+        let check = from_outcome(&run, 3, Duration::from_secs(600));
         assert_eq!(
             check,
             CheckRun::Passed {
@@ -1250,7 +1330,7 @@ mod tests {
                 admission: None,
             },
         );
-        let check = from_outcome(&run, 3);
+        let check = from_outcome(&run, 3, Duration::from_secs(600));
         assert!(matches!(check, CheckRun::Killed(_)), "{check:?}");
         let (outcome, prompts) = play(&limits(2), None, vec![check, passed()]);
         assert_eq!(outcome.state, GateState::Blocked);
@@ -1510,7 +1590,7 @@ mod tests {
                 command("make c", "1 test skipped"),
             ],
         };
-        let check = from_outcome(&run, 3);
+        let check = from_outcome(&run, 3, Duration::from_secs(600));
         let (outcome, _) = play(&limits(2), None, vec![check]);
         assert_eq!(outcome.state, GateState::Passed);
         assert_eq!(
@@ -1525,7 +1605,7 @@ mod tests {
         assert!(run.commands.is_empty());
         assert!(run.is_passed());
         assert!(matches!(
-            from_outcome(&run, 3),
+            from_outcome(&run, 3, Duration::from_secs(600)),
             CheckRun::Passed { commands: 0, .. }
         ));
         assert!(nothing_changed(&[PathBuf::from("a.rs")]).is_none());
@@ -1822,5 +1902,72 @@ Diff in /work/src/main.rs:12:
         timed_out.commands[0].status = None;
         let text = digest(&timed_out, 3);
         assert!(text.starts_with("`cargo test` timed out\n"), "{text}");
+    }
+
+    /// A command that sleeps past a tiny limit is a timeout, not a code failure: the digest
+    /// and the fix-round prompt say so, and a repeat timeout blocks with `timed_out` set.
+    #[test]
+    fn a_timed_out_command_gets_timeout_wording_not_a_failure_digest() -> Result<()> {
+        let timeout = Duration::from_secs(1);
+        let dir = tempfile::tempdir()?;
+        let run = test_runner::run(
+            dir.path(),
+            &[TestCmd {
+                folder: PathBuf::new(),
+                command: "sleep 5".into(),
+            }],
+            &RunOpts {
+                timeout,
+                retry_failed: true,
+                kill_pause: Duration::ZERO,
+                env: Default::default(),
+                tail_lines: PARSE_LINES,
+                admission: None,
+            },
+        );
+        assert_eq!(run.state, TestState::TimedOut);
+        let check = from_outcome(&run, 3, timeout);
+        let CheckRun::TimedOut { digest } = &check else {
+            panic!("expected a timeout, got {check:?}");
+        };
+        assert!(
+            digest.contains("the check command `sleep 5` hit its time limit of 1 s"),
+            "{digest}"
+        );
+        assert!(digest.contains("not a code failure"), "{digest}");
+        assert!(!digest.contains("failed twice"), "{digest}");
+
+        let (gate, prompts) = play(&limits(2), None, vec![check.clone(), passed()]);
+        assert_eq!(gate.state, GateState::Passed);
+        assert_eq!(gate.resumes, 1);
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("hit its time limit of 1 s"),
+            "{}",
+            prompts[0]
+        );
+        assert!(prompts[0].contains("not a code failure"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("failed twice"), "{}", prompts[0]);
+
+        // The same timeout again is no progress: the job blocks with the timeout flagged.
+        let (gate, _) = play(&limits(2), None, vec![check.clone(), check]);
+        assert_eq!(gate.state, GateState::Blocked);
+        assert!(gate.timed_out);
+        assert!(gate.reason.contains("timeout"), "{}", gate.reason);
+        assert!(
+            gate.blocked_text().contains("time limit of 1 s"),
+            "{}",
+            gate.blocked_text()
+        );
+
+        // An ordinary failure keeps its failure wording.
+        let failed_run = outcome(TestState::Failed, "cargo test", "failures:\nboom\n");
+        let check = from_outcome(&failed_run, 3, timeout);
+        assert!(matches!(check, CheckRun::Failed { .. }), "{check:?}");
+        let (gate, prompts) = play(&limits(2), None, vec![check, passed()]);
+        assert_eq!(gate.state, GateState::Passed);
+        assert!(prompts[0].contains("failed twice"), "{}", prompts[0]);
+        assert!(!gate.timed_out);
+        Ok(())
     }
 }

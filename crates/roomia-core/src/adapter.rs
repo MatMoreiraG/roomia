@@ -1924,7 +1924,16 @@ fn run_call(
             .as_ref()
             .filter(|check| check.state == crate::check::GateState::Blocked)
         {
-            return Err(CheckBlocked(check.blocked_text()).into());
+            let text = check.blocked_text();
+            return Err(CheckBlocked(if check.timed_out {
+                format!(
+                    "{text}\n`roomia merge retry {job}` is safe: the check hit its time limit, \
+                     which is not a code failure"
+                )
+            } else {
+                text
+            })
+            .into());
         }
         return Ok((turn, Some(head)));
     }
@@ -2099,7 +2108,11 @@ fn check_gate(
             // check's own output; it must not be committed with the job.
             match call.worktree.discard_check_leftovers() {
                 Ok(_) => {
-                    let check = crate::check::from_outcome(&run, policy.error_lines);
+                    let check = crate::check::from_outcome(
+                        &run,
+                        policy.error_lines,
+                        call.policy.merge.test_timeout,
+                    );
                     if run.is_passed() {
                         passed = Some(crate::check::PassedCheck {
                             run,
