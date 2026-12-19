@@ -118,20 +118,10 @@ fn table(code: &str) -> Option<toml::Table> {
 mod tests {
     use super::*;
 
-    /// Every key `lang/pt-BR.toml` carries.
-    const PT_BR_KEYS: &[&str] = &[
-        "settings.title",
-        "settings.language",
-        "settings.theme",
-        "settings.appearance",
-        "settings.notifications",
-        "settings.save",
-        "settings.cancel",
-    ];
-
     #[test]
     fn reports_missing_keys() {
-        let mut used = PT_BR_KEYS.to_vec();
+        let parsed = table("pt-BR").expect("pt-BR table");
+        let mut used: Vec<&str> = parsed.keys().map(String::as_str).collect();
         used.push("settings.unknown");
         let report = key_report("pt-BR", &used);
         assert_eq!(report.missing, ["settings.unknown"]);
@@ -140,19 +130,24 @@ mod tests {
 
     #[test]
     fn reports_extra_keys() {
-        let used = ["settings.title", "settings.language"];
-        let report = key_report("pt-BR", &used);
+        let parsed = table("pt-BR").expect("pt-BR table");
+        let mut keys: Vec<&str> = parsed.keys().map(String::as_str).collect();
+        let removed = keys.pop().expect("at least one key in pt-BR");
+        let report = key_report("pt-BR", &keys);
         assert!(report.missing.is_empty(), "missing: {:?}", report.missing);
-        assert_eq!(
-            report.extra,
-            [
-                "settings.appearance",
-                "settings.cancel",
-                "settings.notifications",
-                "settings.save",
-                "settings.theme",
-            ]
-        );
+        assert_eq!(report.extra, [removed]);
+    }
+
+    #[test]
+    fn no_empty_translations_in_pt_br() {
+        let parsed = table("pt-BR").expect("pt-BR table");
+        assert!(!parsed.is_empty());
+        for (key, value) in &parsed {
+            let text = value
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} is not a string"));
+            assert!(!text.trim().is_empty(), "{key} has an empty translation");
+        }
     }
 
     #[test]
