@@ -246,6 +246,8 @@ code { font: .9375rem/1.9 ui-monospace, "SFMono-Regular", Consolas, monospace; c
 .plugin-table th, .plugin-table td { padding: .75rem 1.5rem .75rem 0; border-bottom: 1px solid #414868; text-align: left; vertical-align: top; }
 .plugin-table thead th { color: var(--muted); font: .75rem/1.5 ui-monospace, monospace; padding-block: 0 1rem; }
 .plugin-table tbody tr:last-child td { border-bottom: none; }
+.plugins section { overflow-x: auto; }
+.plugin-table td:nth-child(n+4) { min-width: 12rem; overflow-wrap: anywhere; }
 .plugins .empty { color: var(--muted); margin-top: 1.5rem; }
 .plugins .error { color: #f47067; margin-top: 1.5rem; }
 .submit-note { margin-top: 3rem; color: var(--muted); font-size: .95rem; }

@@ -21,9 +21,10 @@
 
       if (!inEntry) continue;
 
-      const match = trimmed.match(/^(\w+)\s*=\s*"([^"]*)"$/);
+      // A value is a basic string, whose escapes JSON shares, or a literal 'string'.
+      const match = trimmed.match(/^(\w+)\s*=\s*(?:("(?:[^"\\]|\\.)*")|'([^']*)')$/);
       if (match) {
-        current[match[1]] = match[2];
+        current[match[1]] = match[2] ? JSON.parse(match[2]) : match[3];
       }
     }
 
@@ -54,7 +55,7 @@
     table.hidden = false;
     error.hidden = true;
 
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
     for (const entry of entries) {
       const row = document.createElement('tr');
 
