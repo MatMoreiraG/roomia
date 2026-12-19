@@ -429,6 +429,10 @@ impl RoomiaApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Gaining or losing focus repaints at once, so the globe ticker (which stops while the
+        // window is unfocused or on battery) starts again when the window comes back.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         let fonts = Fonts::resolve(&theme, cx);
         eprintln!("UI_FONT={}", fonts.ui_family);
         let settings_path = settings_source.path().map(Path::to_owned);
