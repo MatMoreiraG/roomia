@@ -407,9 +407,13 @@ const AUTH_VARS: &[(&str, &[&str])] = &[
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_CUSTOM_HEADERS",
+            "ANTHROPIC_BASE_URL",
         ],
     ),
-    ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
+    (
+        "codex",
+        &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
+    ),
 ];
 
 /// The built-in `claude` and `codex` always run on the primary login. When roomia was started from
@@ -3029,17 +3033,16 @@ pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<O
 pub(crate) fn login_check_command(program: &OsStr) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
-    let windows = cfg!(windows);
+    let names = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
     for (key, value) in env::vars_os() {
-        if env_allowed(
-            &key,
-            &[],
-            &["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"],
-            &[],
-            windows,
-        ) {
-            cmd.env(key, value);
+        if !env_allowed(&key, &[], &names, &[], cfg!(windows)) {
+            continue;
         }
+        match passed_value(&key, &value) {
+            Some(Some(clean)) => cmd.env(key, clean),
+            Some(None) => cmd.env(key, value),
+            None => continue,
+        };
     }
     cmd
 }
@@ -3798,6 +3801,12 @@ mod tests {
         crate::roles::remove_push_access(&mut copilot);
         let mut agy = printer();
         Config::default().env_args(&mut agy, "agy");
+        // A login check starts from an empty environment.
+        let mut login = login_check_command(printer().get_program());
+        if cfg!(windows) {
+            login.args(["/d", "/c", "set"]);
+        }
+        Config::default().env_args(&mut login, "local");
         // A merge test or the worker's verify script.
         let mut build = printer();
         crate::test_runner::restrict_build_env(&mut build);
@@ -3806,6 +3815,7 @@ mod tests {
             ("claude", &mut claude),
             ("copilot", &mut copilot),
             ("agy", &mut agy),
+            ("login", &mut login),
             ("build", &mut build),
         ] {
             let out = run(cmd);
@@ -3819,10 +3829,10 @@ mod tests {
                 );
             }
             assert!(!out.contains("secret-bytes"), "{name}:\n{out}");
-            // The session bus address is for Copilot's keyring; nobody else is handed it.
+            // The session bus address is for keyrings: Copilot's and the login checks'.
             assert_eq!(
                 out.contains("bus-socket"),
-                name == "copilot",
+                matches!(name, "copilot" | "login"),
                 "{name}:\n{out}"
             );
             if name != "build" {
