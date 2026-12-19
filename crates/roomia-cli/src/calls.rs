@@ -253,6 +253,9 @@ pub struct Options {
     /// The call comes from `call_agent` or `roomia call`, which take `expected_shell`: a senior
     /// call that declares neither a list nor `shell_free` runs as junior when the agent can.
     pub shell_rule: bool,
+    /// Additional warnings from the caller (such as calling the leader's own account) attached to
+    /// the job and its receipt.
+    pub extra_warnings: Vec<String>,
 }
 
 /// What a `dry_run` call collects instead of acting: every refusal (not only the first) and
@@ -683,6 +686,7 @@ pub fn choose_model_row(
         model: Some(model),
         effort: default.effort.clone(),
         models: Vec::new(),
+        approved_models: default.approved_models.clone(),
     })
 }
 
@@ -1736,6 +1740,7 @@ fn collect_notices(
                 .first()
                 .and_then(|attempt| output_path_note(room, attempt, task)),
         )
+        .chain(options.extra_warnings.iter().cloned())
         .collect::<Vec<_>>();
     Notices {
         background,
@@ -3176,6 +3181,7 @@ reply_lines = 6
             model: Some("sonnet".into()),
             effort: None,
             models: Vec::new(),
+            approved_models: Vec::new(),
         };
         // Refusal without model_reason.
         let err = roomia_core::call_policy::check_call_default(
@@ -3255,6 +3261,7 @@ reply_lines = 6
             model: None,
             effort: Some("high".into()),
             models: Vec::new(),
+            approved_models: Vec::new(),
         };
         assert!(
             roomia_core::call_policy::check_call_default(
@@ -3731,6 +3738,203 @@ reply_lines = 6
         );
         assert_eq!(preview["would_start"], false);
         assert_eq!(preview["refusals"], json!([refusal]));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_attempts_approved_models_skips_reason_and_card() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "codex")?;
+        let settings_file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "codex": {
+                        "model": "gpt-6-astra",
+                        "effort": "medium",
+                        "approved_models": ["gpt-6-mini"]
+                    }
+                }
+            }"#,
+        )?;
+        let cx = test_call_context(&room, settings, settings_file)?;
+        let agents = [instance];
+        let run_dry = |options: &Options| -> Result<Value> {
+            let mut dry = Some(DryRun::default());
+            let planned = plan_attempts(
+                &cx,
+                &agents,
+                options,
+                &Budgets::default(),
+                roomia_core::view::Mode::ReadOnly,
+                &mut dry,
+            )?;
+            Ok(dry.unwrap().result(
+                &planned.attempts,
+                Vec::new(),
+                None,
+                planned.background,
+                Vec::new(),
+            ))
+        };
+
+        // Listed model with no effort or default effort skips model_reason and approval card.
+        for effort in [None, Some("medium")] {
+            let preview = run_dry(&Options {
+                model: Some("gpt-6-mini".into()),
+                effort: effort.map(str::to_owned),
+                role: Some("viewer".into()),
+                allow_unknown_model: true,
+                ..Options::default()
+            })?;
+            assert_eq!(preview["refusals"], json!([]), "{preview}");
+            assert_eq!(preview["approvals"], json!([]), "{preview}");
+        }
+
+        // Unlisted model still refuses without model_reason and asks for approval with it.
+        let unlisted = run_dry(&Options {
+            model: Some("gpt-6-pro".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        })?;
+        assert!(
+            unlisted["refusals"]
+                .to_string()
+                .contains("add a model_reason"),
+            "{unlisted}"
+        );
+        let unlisted_with_reason = run_dry(&Options {
+            model: Some("gpt-6-pro".into()),
+            model_reason: Some("needs stronger model".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        })?;
+        assert_eq!(unlisted_with_reason["refusals"], json!([]));
+        assert!(
+            unlisted_with_reason["approvals"]
+                .to_string()
+                .contains("call_defaults"),
+            "{unlisted_with_reason}"
+        );
+
+        // Listed model at a non-default effort still asks.
+        let bad_effort = run_dry(&Options {
+            model: Some("gpt-6-mini".into()),
+            effort: Some("high".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        })?;
+        assert!(
+            bad_effort["refusals"]
+                .to_string()
+                .contains("add a model_reason"),
+            "{bad_effort}"
+        );
+        let bad_effort_with_reason = run_dry(&Options {
+            model: Some("gpt-6-mini".into()),
+            effort: Some("high".into()),
+            model_reason: Some("needs high effort".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        })?;
+        assert_eq!(bad_effort_with_reason["refusals"], json!([]));
+        assert!(
+            bad_effort_with_reason["approvals"]
+                .to_string()
+                .contains("call_defaults"),
+            "{bad_effort_with_reason}"
+        );
+
+        // Empty approved_models list changes nothing.
+        let empty_dir = tempfile::tempdir()?;
+        let empty_file = load_general_settings(
+            &empty_dir,
+            r#"{
+                "call_defaults": {
+                    "codex": {
+                        "model": "gpt-6-astra",
+                        "effort": "medium",
+                        "approved_models": []
+                    }
+                }
+            }"#,
+        )?;
+        let empty_cx = test_call_context(&room, Settings::load(room.path())?, empty_file)?;
+        let mut dry = Some(DryRun::default());
+        let planned = plan_attempts(
+            &empty_cx,
+            &agents,
+            &Options {
+                model: Some("gpt-6-mini".into()),
+                role: Some("viewer".into()),
+                allow_unknown_model: true,
+                ..Options::default()
+            },
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut dry,
+        )?;
+        let preview = dry.unwrap().result(
+            &planned.attempts,
+            Vec::new(),
+            None,
+            planned.background,
+            Vec::new(),
+        );
+        assert!(
+            preview["refusals"]
+                .to_string()
+                .contains("add a model_reason"),
+            "{preview}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collect_notices_carries_extra_warnings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "local")?;
+        let cx = test_call_context(&room, settings, None)?;
+        let agents = [instance];
+        let options = Options {
+            role: Some("viewer".into()),
+            extra_warnings: vec!["this call spends the leader's own quota".into()],
+            ..Options::default()
+        };
+        let planned = plan_attempts(
+            &cx,
+            &agents,
+            &options,
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut None,
+        )?;
+        let notices = collect_notices(
+            &cx,
+            &agents,
+            &planned.attempts,
+            &options,
+            true,
+            planned.background,
+            planned.total,
+            planned.quota_warnings,
+        );
+        assert!(
+            notices
+                .warnings
+                .iter()
+                .any(|warning| warning == "this call spends the leader's own quota"),
+            "{:?}",
+            notices.warnings
+        );
         Ok(())
     }
 }

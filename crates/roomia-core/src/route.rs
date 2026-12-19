@@ -1702,6 +1702,7 @@ effort = "max"
                 model: Some("opencode/deepseek-v4.1-flash-free".into()),
                 effort: None,
                 models: Vec::new(),
+                approved_models: Vec::new(),
             },
         )]);
         let decision = route_with_defaults(
@@ -2198,6 +2199,7 @@ model = 'example/claude' # Legacy key, ignored
                 model: Some("gemini-4-carbon-high".into()),
                 effort: None,
                 models: Vec::new(),
+                approved_models: Vec::new(),
             },
         )]);
         let decision = route_with_defaults(
@@ -2224,6 +2226,7 @@ model = 'example/claude' # Legacy key, ignored
                 model: Some("claude-opus-5-5-high".into()),
                 effort: None,
                 models: Vec::new(),
+                approved_models: Vec::new(),
             },
         )]);
         let decision = route_with_defaults(
