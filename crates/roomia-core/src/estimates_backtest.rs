@@ -175,16 +175,17 @@ fn parse_changes(text: &str) -> (Vec<String>, usize) {
         return (Vec::new(), 0);
     }
     let (claimed, list) = match line.split_once(" paths: ") {
-        Some((count, rest)) if count.parse::<usize>().is_ok() => {
-            (count.parse().unwrap_or(0), rest)
-        }
+        Some((count, rest)) if count.parse::<usize>().is_ok() => (count.parse().unwrap_or(0), rest),
         _ => (0, line),
     };
     let list = match list.rfind(" and ") {
         Some(at) if claimed > 0 && list[at..].contains(" more (see ") => &list[..at],
         _ => list,
     };
-    let files: Vec<String> = list.split(", ").map(|path| path.trim().to_owned()).collect();
+    let files: Vec<String> = list
+        .split(", ")
+        .map(|path| path.trim().to_owned())
+        .collect();
     let total = claimed.max(files.len());
     (files, total)
 }
@@ -1016,7 +1017,9 @@ mod tests {
     #[test]
     fn category_rule_has_one_case_per_category() {
         let code = ["crates/a/src/x.rs", "crates/a/src/y.rs"];
-        let many: Vec<String> = (0..LONG_CODE_FILES).map(|i| format!("src/f{i}.rs")).collect();
+        let many: Vec<String> = (0..LONG_CODE_FILES)
+            .map(|i| format!("src/f{i}.rs"))
+            .collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
 
         let mut review = sample("r", "a", "add x", &code, 500);
@@ -1029,14 +1032,29 @@ mod tests {
         kind.kind = Some("review".into());
         assert_eq!(category(&kind), Category::Review);
 
-        assert_eq!(category(&sample("p", "a", "fix x", &[], 500)), Category::Report);
         assert_eq!(
-            category(&sample("v", "a", "add note", &["vault/n.md", "docs/a.md"], 500)),
+            category(&sample("p", "a", "fix x", &[], 500)),
+            Category::Report
+        );
+        assert_eq!(
+            category(&sample(
+                "v",
+                "a",
+                "add note",
+                &["vault/n.md", "docs/a.md"],
+                500
+            )),
             Category::Vault
         );
         // Mixed paths are not vault content.
         assert_ne!(
-            category(&sample("v", "a", "add note", &["vault/n.md", "src/a.rs"], 500)),
+            category(&sample(
+                "v",
+                "a",
+                "add note",
+                &["vault/n.md", "src/a.rs"],
+                500
+            )),
             Category::Vault
         );
         assert_eq!(
@@ -1068,14 +1086,21 @@ mod tests {
     #[test]
     fn changes_text_gives_paths_and_count() {
         assert_eq!(parse_changes(""), (vec![], 0));
-        assert_eq!(parse_changes("a.rs, b.rs"), (vec!["a.rs".into(), "b.rs".into()], 2));
+        assert_eq!(
+            parse_changes("a.rs, b.rs"),
+            (vec!["a.rs".into(), "b.rs".into()], 2)
+        );
         let (files, total) = parse_changes("9 paths: a, b and 7 more (see `git -C /w status`)");
         assert_eq!((files, total), (vec!["a".into(), "b".into()], 9));
     }
 
     /// Prior jobs for the category method: `(id, agent, category-deciding files, seconds)`.
     fn cat_job(id: &str, agent: &str, vault: bool, seconds: f64, at: i64) -> Sample {
-        let files: &[&str] = if vault { &["vault/n.md"] } else { &["src/a.rs"] };
+        let files: &[&str] = if vault {
+            &["vault/n.md"]
+        } else {
+            &["src/a.rs"]
+        };
         let mut s = sample(id, agent, "add x", files, 500);
         s.duration_s = seconds;
         s.dispatched = DateTime::from_timestamp_secs(T0 + at).unwrap();
@@ -1093,12 +1118,20 @@ mod tests {
         jobs.push(cat_job("vb", "b", true, 1000.0, 310));
         // Code jobs of agent a: 500, 600, 700.
         for (i, s) in [500.0, 600.0, 700.0].into_iter().enumerate() {
-            jobs.push(cat_job(&format!("ca{i}"), "a", false, s, 1000 + i as i64 * 1000));
+            jobs.push(cat_job(
+                &format!("ca{i}"),
+                "a",
+                false,
+                s,
+                1000 + i as i64 * 1000,
+            ));
         }
         sort(&mut jobs);
         let at = |id: &str| jobs.iter().position(|s| s.id == id).unwrap();
         let prior_of = |job: &Sample| -> Vec<&Sample> {
-            jobs.iter().filter(|s| s.finished <= job.dispatched).collect()
+            jobs.iter()
+                .filter(|s| s.finished <= job.dispatched)
+                .collect()
         };
 
         // Same category and agent: median of 10, 20, 30.
@@ -1110,7 +1143,10 @@ mod tests {
         // A category nobody has: the overall median of all seven priors, 500.
         let mut review = cat_job("n2", "a", false, 1.0, 10_000);
         review.read_only = true;
-        assert_eq!(Algo::Category.predict(&review, &prior_of(&review)), Some(500.0));
+        assert_eq!(
+            Algo::Category.predict(&review, &prior_of(&review)),
+            Some(500.0)
+        );
 
         // No leakage: a job in the middle sees only what finished before it was dispatched,
         // and a later job with a huge duration changes nothing.
@@ -1123,7 +1159,10 @@ mod tests {
         let after = predictions(&more);
         for (j, job) in jobs.iter().enumerate() {
             let i = more.iter().position(|s| s.id == job.id).unwrap();
-            assert_eq!(after[i].get(&Algo::Category), before[j].get(&Algo::Category));
+            assert_eq!(
+                after[i].get(&Algo::Category),
+                before[j].get(&Algo::Category)
+            );
         }
         // The third vault job sees only the first two: too few, so no prediction.
         assert!(!before[at("va2")].contains_key(&Algo::Category));
