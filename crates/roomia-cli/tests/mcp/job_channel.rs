@@ -6,7 +6,12 @@ use std::{
     time::Instant,
 };
 
-use roomia_core::{jobs::Jobs, leader_switch, room::atomic_write};
+use roomia_core::{
+    jobs::Jobs,
+    leader_switch,
+    platform::os::fs::{FileLock as _, open_dir_lock},
+    room::atomic_write,
+};
 
 use super::*;
 
@@ -238,6 +243,15 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     assert_eq!(capabilities["tools"], json!({}));
     assert_eq!(capabilities["experimental"], json!({"claude/channel": {}}));
     record(&room, "before-init", "done", json!({}))?;
+    // Read and dismiss before the channel poller starts so neither races with the batch window.
+    record(&room, "read", "done", json!({}))?;
+    record(&room, "dismissed", "failed", json!({}))?;
+    client.send(tool(3, "job_result", json!({"id":"read"})))?;
+    client.send(tool(4, "job_dismiss", json!({"id":"dismissed"})))?;
+    for _ in 0..2 {
+        let response = client.receive()?;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
     client.expect_quiet();
     client.initialized()?;
     client.initialized()?; // A duplicate handshake must leave just one sender.
@@ -282,18 +296,17 @@ fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> R
     record(&room, "foreground", "done", json!({"background":false}))?;
     record(&other, "elsewhere", "done", json!({}))?;
 
-    // Both finishes are recorded back to back, so one batch window covers them.
-    let done = record(&room, "ready-done", "done", json!({}))?;
-    let failed = record(&room, "ready-failed", "failed", json!({}))?;
-    record(&room, "read", "done", json!({}))?;
-    record(&room, "dismissed", "failed", json!({}))?;
-    client.send(tool(3, "job_result", json!({"id":"read"})))?;
-    client.send(tool(4, "job_dismiss", json!({"id":"dismissed"})))?;
-    for _ in 0..2 {
-        let response = client.receive()?;
-        assert_eq!(response["result"]["isError"], false, "{response}");
-    }
-    let before = (fs::read(&done)?, fs::read(&failed)?);
+    // Hold the jobs lock while writing both finishes so the channel poller cannot observe
+    // `ready-done` and start or close its batch window before `ready-failed` is on disk.
+    let (done, failed, before) = {
+        let lock = open_dir_lock(&room.path().join("jobs"))?;
+        lock.lock_file()?;
+        let done = record(&room, "ready-done", "done", json!({}))?;
+        let failed = record(&room, "ready-failed", "failed", json!({}))?;
+        let before = (fs::read(&done)?, fs::read(&failed)?);
+        lock.unlock_file()?;
+        (done, failed, before)
+    };
 
     let notice = client.receive()?;
     assert_eq!(notice["method"], "notifications/claude/channel");
