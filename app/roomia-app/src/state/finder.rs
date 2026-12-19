@@ -154,9 +154,7 @@ pub fn reason_labels(hit: &Hit) -> impl Iterator<Item = String> + '_ {
 /// The text reason includes where it first matched and how many times it matched.
 fn reason_label(reason: Reason, text: Option<TextMatch>) -> String {
     match (reason, text) {
-        (Reason::Text, Some(found)) => {
-            words::text_match(reason.label(), found.line, found.count)
-        }
+        (Reason::Text, Some(found)) => words::text_match(reason.label(), found.line, found.count),
         _ => reason.label().to_owned(),
     }
 }

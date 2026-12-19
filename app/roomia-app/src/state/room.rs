@@ -49,7 +49,11 @@ mod words {
         t("room_state.free_tier", "Free tier")
     }
     pub fn not_available_until(time: &str) -> String {
-        t("room_state.not_available_until", "Not available until {time}").replace("{time}", time)
+        t(
+            "room_state.not_available_until",
+            "Not available until {time}",
+        )
+        .replace("{time}", time)
     }
     pub fn not_available() -> &'static str {
         t("room_state.not_available", "Not available")
@@ -485,15 +489,13 @@ impl QuotaRow {
             _ => class.label(),
         };
         let (available, text) = match state {
-            ProviderState::Until(until) if *until > now.to_utc() => (
-                false,
-                words::not_available_until(&short_time(*until, now)),
-            ),
+            ProviderState::Until(until) if *until > now.to_utc() => {
+                (false, words::not_available_until(&short_time(*until, now)))
+            }
             ProviderState::Unavailable => (false, words::not_available().to_owned()),
-            ProviderState::Until(_) | ProviderState::Available => (
-                true,
-                words::available_tokens_today(&short_tokens(tokens)),
-            ),
+            ProviderState::Until(_) | ProviderState::Available => {
+                (true, words::available_tokens_today(&short_tokens(tokens)))
+            }
         };
         Self {
             account: format!("{} · {class}", capitalize(name)),
@@ -579,13 +581,10 @@ impl QuotaStatus {
     /// OpenCode's free plan has no number, only a time when the credits come back.
     fn opencode(allowance: &FreeAllowance, now: &DateTime<impl TimeZone<Offset: Display>>) -> Self {
         let (available, text) = match allowance {
-            FreeAllowance::Until(until) if *until > now.to_utc() => (
-                false,
-                words::not_available_until(&short_time(*until, now)),
-            ),
-            FreeAllowance::Until(_) | FreeAllowance::Open => {
-                (true, words::available().to_owned())
+            FreeAllowance::Until(until) if *until > now.to_utc() => {
+                (false, words::not_available_until(&short_time(*until, now)))
             }
+            FreeAllowance::Until(_) | FreeAllowance::Open => (true, words::available().to_owned()),
             FreeAllowance::Unreadable(error) => {
                 let line = error.lines().map(str::trim).find(|line| !line.is_empty());
                 return Self::Error(line.unwrap_or(words::quota_unavailable()).to_owned());
