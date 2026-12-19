@@ -537,6 +537,19 @@
 "new_room.trust_folder" = "Confiar na pasta"
 "new_room.title" = "Nova sala"
 
+# Finder
+"finder.reason.title" = "título"
+"finder.reason.alias" = "apelido"
+"finder.reason.author" = "autor"
+"finder.reason.tag" = "etiqueta"
+"finder.reason.heading" = "cabeçalho"
+"finder.reason.link" = "link"
+"finder.reason.text" = "texto"
+"finder.reason.text_match" = "{reason} · linha {line} · {count}x"
+
+# Models and defaults
+"settings_models.save_error" = "{action}: {error}"
+
 # Close jobs dialog
 "close_jobs.title_cancelling" = "Cancelando as tarefas..."
 "close_jobs.title" = "Há tarefas em execução"

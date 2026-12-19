@@ -24,6 +24,16 @@ use crate::state::{
     settings_view::{Page, Status, room_folder},
 };
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn save_error(action: &str, error: &str) -> String {
+        t("settings_models.save_error", "{action}: {error}")
+            .replace("{action}", action)
+            .replace("{error}", error)
+    }
+}
+
 impl SettingsWindow {
     /// Applies a freshly completed background catalog refresh from the main window.
     pub(super) fn sync_model_catalogs(
@@ -132,8 +142,10 @@ impl SettingsWindow {
                     }
                     Err(error) => {
                         if app.view.page == Page::Models {
+                            let action_label = action.label();
+                            let error = error.to_string();
                             app.view.status =
-                                Some(Status::Problem(format!("{}: {error}", action.label())));
+                                Some(Status::Problem(words::save_error(&action_label, &error)));
                         }
                     }
                 }
