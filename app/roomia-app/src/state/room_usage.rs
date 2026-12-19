@@ -119,7 +119,7 @@ mod tests {
     /// A room folder `Room::open` accepts: `sessions.json`, an optional `jobs/` of records and
     /// a `costs.log`.
     fn room(name: &str) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let dir = crate::state::test_temp_dir();
         let room = dir.path().join(name);
         fs::create_dir_all(room.join("jobs")).unwrap();
         fs::write(room.join("sessions.json"), "{}").unwrap();
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn unreadable_or_missing_inputs_count_as_zero() {
-        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let dir = crate::state::test_temp_dir();
         // Not a room at all: no sessions.json.
         let bare = dir.path().join("bare");
         fs::create_dir_all(bare.join("jobs")).unwrap();

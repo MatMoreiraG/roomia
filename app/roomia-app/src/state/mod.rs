@@ -276,6 +276,14 @@ impl Shell {
     }
 }
 
+/// A temporary folder under /var/tmp, or the system temp folder when /var/tmp cannot be written.
+#[cfg(test)]
+pub(crate) fn test_temp_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/var/tmp")
+        .or_else(|_| tempfile::tempdir())
+        .expect("temporary folder")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{room::Leader, *};
