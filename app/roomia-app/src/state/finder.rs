@@ -11,6 +11,41 @@
 //! one weighted score, see [`score`]: match strength first, then notes the person opened or wrote,
 //! then the most recent, with the number of mentions as a minor term. Equal scores go to the path.
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn reason_title() -> &'static str {
+        t("finder.reason.title", "title")
+    }
+    pub fn reason_alias() -> &'static str {
+        t("finder.reason.alias", "alias")
+    }
+    pub fn reason_author() -> &'static str {
+        t("finder.reason.author", "author")
+    }
+    pub fn reason_tag() -> &'static str {
+        t("finder.reason.tag", "tag")
+    }
+    pub fn reason_heading() -> &'static str {
+        t("finder.reason.heading", "heading")
+    }
+    pub fn reason_link() -> &'static str {
+        t("finder.reason.link", "link")
+    }
+    pub fn reason_text() -> &'static str {
+        t("finder.reason.text", "text")
+    }
+    pub fn text_match(reason: &str, line: usize, count: usize) -> String {
+        t(
+            "finder.reason.text_match",
+            "{reason} · line {line} · {count}x",
+        )
+        .replace("{reason}", reason)
+        .replace("{line}", &line.to_string())
+        .replace("{count}", &count.to_string())
+    }
+}
+
 /// Notes the recent list keeps.
 pub const RECENT_LIMIT: usize = 8;
 
@@ -56,13 +91,13 @@ impl Reason {
     /// The word the row's tag shows.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Title => "title",
-            Self::Alias => "alias",
-            Self::Author => "author",
-            Self::Tag => "tag",
-            Self::Heading => "heading",
-            Self::Link => "link",
-            Self::Text => "text",
+            Self::Title => words::reason_title(),
+            Self::Alias => words::reason_alias(),
+            Self::Author => words::reason_author(),
+            Self::Tag => words::reason_tag(),
+            Self::Heading => words::reason_heading(),
+            Self::Link => words::reason_link(),
+            Self::Text => words::reason_text(),
         }
     }
 
@@ -119,9 +154,7 @@ pub fn reason_labels(hit: &Hit) -> impl Iterator<Item = String> + '_ {
 /// The text reason includes where it first matched and how many times it matched.
 fn reason_label(reason: Reason, text: Option<TextMatch>) -> String {
     match (reason, text) {
-        (Reason::Text, Some(found)) => {
-            format!("text · line {} · {}x", found.line, found.count)
-        }
+        (Reason::Text, Some(found)) => words::text_match(reason.label(), found.line, found.count),
         _ => reason.label().to_owned(),
     }
 }
@@ -203,7 +236,7 @@ fn normalize(text: &str) -> String {
         .collect()
 }
 
-fn words(text: &str) -> impl Iterator<Item = &str> {
+fn split_words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
 }
@@ -246,7 +279,7 @@ fn within_one_edit(a: &str, b: &str) -> bool {
 fn typo_match(term: &str, text: &str) -> bool {
     let size = term.chars().count();
     size >= TYPO_MIN_CHARS
-        && words(text).any(|word| {
+        && split_words(text).any(|word| {
             within_one_edit(word, term) || {
                 let start: String = word.chars().take(size).collect();
                 start.chars().count() == size && within_one_edit(&start, term)
@@ -357,7 +390,7 @@ impl Folded {
                 .lines
                 .iter()
                 .map(|line| {
-                    words(line)
+                    split_words(line)
                         .filter(|word| {
                             within_one_edit(word, term)
                                 || (word.chars().count() > size && typo_match(term, word))
