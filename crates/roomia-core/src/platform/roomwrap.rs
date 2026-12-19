@@ -171,12 +171,15 @@ pub(super) fn prepare_test_sandbox(
     })
 }
 
-/// roomia's own folder and roomwrap's must not be writable from inside: a program put there would
-/// run outside the sandbox on the next call (roomwrap.exe and git.exe are looked up next to
-/// roomia first).
+/// The folders of roomia, roomwrap and Git must not be writable from inside: a program put there
+/// would run outside the sandbox on the next call.
 fn ensure_programs_stay_read_only(roomwrap: &Path, mounts: &Mounts) -> Result<()> {
     let own = std::env::current_exe()?;
-    for program in [own.as_path(), roomwrap] {
+    let git = roomia_platform::programs::git_path();
+    for program in [Some(own.as_path()), Some(roomwrap), git.as_deref()]
+        .into_iter()
+        .flatten()
+    {
         let Some(dir) = program.parent() else {
             continue;
         };

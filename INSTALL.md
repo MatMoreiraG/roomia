@@ -9,6 +9,7 @@ What you are setting up:
 - The core and the CLI (`roomia`). This is all you need to use roomia from a terminal.
 - The desktop app (`roomia-app`). Optional, and still early. It is a separate workspace in `app/` that builds GPUI (Zed's UI framework).
 - At least one agent CLI, such as Claude Code, to lead a room. See "The agent CLIs" below.
+- Git, from your system's packages. roomia runs Git outside the sandbox, so it takes it only from the system's program folders (`/usr/bin`, Homebrew, Nix profiles; Git for Windows' own folders), never from PATH, where an agent's writable folder could hold another `git`. `ROOMIA_GIT` set to Git's full path picks another one.
 
 Requirements in short:
 

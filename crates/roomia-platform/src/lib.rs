@@ -973,10 +973,10 @@ pub mod shell {
     }
 
     /// The POSIX shell as a command without arguments: `/bin/sh`, or on Windows the `sh.exe`
-    /// of Git for Windows. Where none is found it is `sh`, so running it reports the program
-    /// as missing.
+    /// of Git for Windows. Where none is found it is a path that doesn't exist, so running it
+    /// reports the program as missing; never an `sh` from `PATH`.
     pub fn posix() -> Command {
-        imp::posix_shell().unwrap_or_else(|_| Command::new("sh"))
+        imp::posix_shell().unwrap_or_else(|_| Command::new(r"C:\roomia-found-no-git\sh.exe"))
     }
 
     /// A command that runs `script` with a POSIX shell (`/bin/sh -c`; on Windows, the `sh.exe`
@@ -1011,32 +1011,52 @@ pub mod programs {
     /// On Windows, the places Git for Windows installs to (for everyone, for one user, Scoop).
     pub fn install_dirs() -> Vec<PathBuf> {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
-        if cfg!(windows) {
+        let mut dirs: Vec<PathBuf> = if cfg!(windows) {
             [
                 ("ProgramW6432", r"Git\cmd"),
                 ("ProgramFiles", r"Git\cmd"),
                 ("ProgramFiles(x86)", r"Git\cmd"),
                 ("LOCALAPPDATA", r"Programs\Git\cmd"),
+                ("SCOOP", r"apps\git\current\cmd"),
                 ("USERPROFILE", r"scoop\apps\git\current\cmd"),
+                ("ProgramData", r"scoop\apps\git\current\cmd"),
+                ("ChocolateyToolsLocation", r"git\cmd"),
             ]
             .into_iter()
             .filter_map(|(base, dir)| Some(var(base)?.join(dir)))
             .collect()
         } else {
-            let mut dirs: Vec<PathBuf> = [
-                "/usr/bin",
-                "/bin",
-                "/usr/local/bin",
-                "/opt/homebrew/bin",
-                "/run/current-system/sw/bin",
-                "/nix/var/nix/profiles/default/bin",
-                "/home/linuxbrew/.linuxbrew/bin",
-            ]
-            .map(PathBuf::from)
-            .into();
-            dirs.extend(var("HOME").map(|home| home.join(".nix-profile/bin")));
+            // macOS's own /usr/bin/git only works with the command line tools, so the package
+            // managers' come first there.
+            let first: &[&str] = if cfg!(target_os = "macos") {
+                &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"]
+            } else {
+                &[]
+            };
+            let mut dirs: Vec<PathBuf> = first
+                .iter()
+                .chain(&[
+                    "/usr/bin",
+                    "/bin",
+                    "/usr/local/bin",
+                    "/run/current-system/sw/bin",
+                    "/nix/var/nix/profiles/default/bin",
+                    "/home/linuxbrew/.linuxbrew/bin",
+                ])
+                .map(PathBuf::from)
+                .collect();
+            if let Some(user) = var("USER") {
+                dirs.push(Path::new("/etc/profiles/per-user").join(user).join("bin"));
+            }
+            if let Some(home) = var("HOME") {
+                dirs.push(home.join(".nix-profile/bin"));
+                dirs.push(home.join(".local/state/nix/profile/bin"));
+            }
             dirs
-        }
+        };
+        // A relative folder would be looked up from wherever roomia runs.
+        dirs.retain(|dir| dir.is_absolute());
+        dirs
     }
 
     /// The first `name` in `dirs`, as its real path (links and junctions followed).
