@@ -835,7 +835,7 @@ fn room_chairs_queue_in_order_and_reuse_the_lowest_free_seat() -> Result<()> {
     let room = Room::init(fixture.join("room"))?;
     fs::write(
         room.path().join("room.toml"),
-        "[calls]\nnotes = 'none'\nreply_lines = 0\n[leader]\nmax_unread = 6\n",
+        "[room]\nchairs = 4\n[calls]\nnotes = 'none'\nreply_lines = 0\n[leader]\nmax_unread = 6\n",
     )?;
     fs::write(
         room.path().join("routing.toml"),
@@ -3873,7 +3873,7 @@ impl WorktreeFixture {
             format!(
                 // MCP and CLI calls share this room; with `[calls] runner = "detached"` the CLI
                 // meets the unread lock too, which `leader_call_limit_*` tests on its own.
-                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n[leader]\nmax_unread = 100\n",
+                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n[leader]\nmax_unread = 100\n[room]\nchairs = 4\n[merge]\nreview = 'none'\n",
                 serde_json::to_string(&project)?,
             ),
         )?;
@@ -4094,10 +4094,15 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
     fn set_tests(&self, command: &str) -> Result<()> {
         let path = self.room.path().join("room.toml");
+        let text = fs::read_to_string(&path)?.replace(
+            "review = 'none'\n",
+            "review = 'none'\nsandbox_tests = false\n",
+        );
+        fs::write(&path, text)?;
         let mut config = fs::OpenOptions::new().append(true).open(path)?;
         writeln!(
             config,
-            "\n[merge]\nsandbox_tests = false\n[tests]\ncommand = {}",
+            "\n[tests]\ncommand = {}",
             serde_json::to_string(command)?
         )?;
         Ok(())
@@ -5782,10 +5787,9 @@ fn a_merging_job_keeps_its_chair_until_it_is_accepted() -> Result<()> {
 fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let room = &fixture.room;
-    let mut config = fs::OpenOptions::new()
-        .append(true)
-        .open(room.path().join("room.toml"))?;
-    writeln!(config, "\n[merge]\nreview = 'leader'")?;
+    let path = room.path().join("room.toml");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    fs::write(&path, text)?;
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -5899,10 +5903,9 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
 fn leader_review_send_back_reuses_the_job_and_rejection_keeps_saved_work() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let room = &fixture.room;
-    let mut config = fs::OpenOptions::new()
-        .append(true)
-        .open(room.path().join("room.toml"))?;
-    writeln!(config, "\n[room]\nchairs = 1\n[merge]\nreview = 'leader'")?;
+    let path = room.path().join("room.toml");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    fs::write(&path, text.replace("chairs = 4", "chairs = 1"))?;
     let started = fixture.call(&["chair-a", "dirty", "--background"])?;
     let id = started["id"].as_str().context("missing job ID")?;
     let parked = wait_for_job_status(room, id, "review")?;
@@ -6141,6 +6144,10 @@ fn isolated_merge_cleans_job_files_and_preserves_main_ignored_files() -> Result<
 fn workspace_lock_fixture(root: &Path) -> Result<Room> {
     let room = Room::init(root.join("room"))?;
     trust_fixture(&room, root)?;
+    // The chair count is automatic when unset; these jobs need three at once.
+    let toml = room.path().join("room.toml");
+    let text = fs::read_to_string(&toml)?;
+    fs::write(&toml, format!("[room]\nchairs = 4\n{text}"))?;
     fs::write(
         room.path().join("routing.toml"),
         r#"[codex]
