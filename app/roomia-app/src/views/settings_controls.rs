@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement, KeyDownEvent, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, deferred, div,
     prelude::FluentBuilder, px,
 };
 
@@ -364,7 +364,9 @@ pub fn dropdown_other(
             div()
                 .relative()
                 .child(button)
-                .when(open, |el| el.child(menu)),
+                // Deferred so the list's hitboxes land after the window's click-away backdrop,
+                // which would otherwise occlude them (`menu_card` alone is not enough).
+                .when(open, |el| el.child(deferred(menu).with_priority(1))),
         )
         .when(state.is_other(), |el| {
             let field = text_box(
