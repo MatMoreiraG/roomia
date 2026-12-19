@@ -4166,9 +4166,9 @@ mod tests {
     #[test]
     fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General: 45 rows, 25 of them advanced; `render.gpu` lives on Performance.
-        assert_eq!(every_general_row().len(), 45);
-        assert_eq!(general_rows(None).len(), 20);
+        // General: 47 rows, 25 of them advanced; `render.gpu` lives on Performance.
+        assert_eq!(every_general_row().len(), 47);
+        assert_eq!(general_rows(None).len(), 22);
         // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
         assert_eq!(APPEARANCE.len(), 18);
         assert_eq!(appearance_rows(None).len(), 16);
@@ -4184,7 +4184,7 @@ mod tests {
             .map(|group| CALL_DEFAULT_FIELDS.len() + routing_fields(&group.name).count())
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
-        assert_eq!(room.rows.len(), 53);
+        assert_eq!(room.rows.len(), 55);
         // 151 before the effort dropdown, which claude and codex now show without the key.
         // 252 = 8 accounts * (3 call_defaults rows + routing rows); approved_models is advanced.
         assert_eq!((before, after), (252, 153));
