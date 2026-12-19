@@ -49,6 +49,7 @@ use super::{
     model_rows::ModelRows,
     plan_label,
     settings_budgets::{self, BudgetInputs, BudgetRow, RoomInput},
+    settings_controls::{Choice, Control, NumberState, Unit, ValueKind, pick_control_free},
     settings_models::{self, ModelAction},
     settings_roles::{
         self, AgentRoleInput, AgentRoleSetting, Outcome, RoleMenu, RolesPolicy, SeniorConfirmation,
@@ -757,6 +758,8 @@ pub struct SettingsView {
     /// The files the confirmation was last asked about (room.toml and routing.toml, hashed), so a
     /// file edit asks once, not on every reload.
     pub senior_asked: Option<String>,
+    /// Whether each checkbox group's rows are open, by row key; absent means open.
+    pub expanded: BTreeMap<String, bool>,
 }
 
 impl SettingsView {
@@ -773,6 +776,7 @@ impl SettingsView {
             switch_to: None,
             senior: None,
             senior_asked: None,
+            expanded: BTreeMap::new(),
         }
     }
 
@@ -893,6 +897,113 @@ pub fn marker(row: &RoomFieldValue) -> Option<&'static str> {
         FieldOrigin::Custom => Some("(custom)"),
         FieldOrigin::Leader => Some("(leader)"),
     }
+}
+
+/// The theme chooser's first entry: the empty value means the default theme file. The view adds
+/// the theme files it found after it.
+pub const DEFAULT_THEME_LABEL: &str = "Default (theme.toml)";
+
+/// The closed set a List row's values come from, when there is one; `None` leaves the row an
+/// ordered list of free entries.
+fn list_choices(key: &str) -> Option<&'static [&'static str]> {
+    // `routing.AGENT.roles`: the role names; aliases a file may still hold stay as extra rows.
+    (key == "roles" || key.ends_with(".roles")).then_some(&["intern", "junior", "senior"])
+}
+
+/// The choices a row's typed control lists. `ThemeFile` gets only the default entry here; the
+/// view appends the theme files it found.
+pub fn row_choices(row: &Row) -> Vec<Choice> {
+    match row.kind {
+        RowKind::Choice(words) => words
+            .iter()
+            .map(|word| Choice::new(word, word, true))
+            .collect(),
+        RowKind::ThemeFile => vec![Choice::new("", DEFAULT_THEME_LABEL, true)],
+        RowKind::List => list_choices(&row.key).map_or_else(Vec::new, |words| {
+            words
+                .iter()
+                .map(|word| Choice::new(word, word, true))
+                .collect()
+        }),
+        _ => Vec::new(),
+    }
+}
+
+/// A List row's text as items: comma-separated, trimmed, empties dropped.
+pub fn list_items(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The unit a Whole row's number is stored in, when it is a size or a duration the number field
+/// can show. Rows with no unit (counts) and units it does not know keep the text field.
+fn number_unit(row: &Row) -> Option<Unit> {
+    // The one size whose unit lives in the help text, not `Row::unit`.
+    if row.key == "custom.build.scratch_ram_mb" {
+        return Some(Unit::Megabytes);
+    }
+    match row.unit {
+        "s" => Some(Unit::Seconds),
+        "min" => Some(Unit::Minutes),
+        "ms" => Some(Unit::Milliseconds),
+        "%" => Some(Unit::Percent),
+        "KiB" => Some(Unit::KibiBytes),
+        "bytes" => Some(Unit::Bytes),
+        _ => None,
+    }
+}
+
+/// The bounds a Whole row's number field enforces, from its settings field when there is one.
+fn number_bounds(row: &Row) -> (u64, u64) {
+    match settings::field(row.key).map(|field| field.kind) {
+        Some(Kind::Number { min, max, .. }) => (min, max),
+        _ => (0, u64::MAX),
+    }
+}
+
+/// The typed control for `row`: `pick_control_free` over the row's value kind and choices, with
+/// the number field's bounds and unit filled in. `Control::Text` keeps the plain text field —
+/// free text, decimals, and numbers that are no size or duration.
+pub fn row_control(row: &Row) -> Control {
+    let (kind, choices) = match row.kind {
+        RowKind::Toggle => (ValueKind::Bool, Vec::new()),
+        RowKind::Choice(_) | RowKind::ThemeFile => (ValueKind::Text, row_choices(row)),
+        RowKind::List => (ValueKind::TextList, row_choices(row)),
+        RowKind::Whole => {
+            let Some(unit) = number_unit(row) else {
+                return Control::Text;
+            };
+            let (min, max) = number_bounds(row);
+            return match pick_control_free(ValueKind::Number, &[], false) {
+                Control::Number { .. } => Control::Number {
+                    min,
+                    max,
+                    unit: Some(unit),
+                },
+                other => other,
+            };
+        }
+        RowKind::Decimal | RowKind::Text => return Control::Text,
+    };
+    pick_control_free(kind, &choices, true)
+}
+
+/// The NumberState for a number-control row whose saved `value` is a whole number; `None` keeps
+/// the row's text field (a count, "none", or empty).
+pub fn number_state(row: &Row, value: &str) -> Option<NumberState> {
+    let Control::Number {
+        min,
+        max,
+        unit: Some(unit),
+    } = row_control(row)
+    else {
+        return None;
+    };
+    let stored = value.trim().parse().ok()?;
+    Some(NumberState::new(stored, unit, min, max))
 }
 
 /// The room folder (the one holding room.toml) for a room the sidebar selected: the folder
@@ -2551,6 +2662,81 @@ mod tests {
 
     use super::*;
     use crate::state::model_rows::RowEdit;
+
+    fn mapped_row(kind: RowKind) -> Row {
+        Row {
+            key: "test.key",
+            label: "Test",
+            kind,
+            advanced: false,
+            default: "",
+            restart: false,
+            help: "",
+            unit: "",
+        }
+    }
+
+    #[test]
+    fn a_toggle_row_gets_the_switch() {
+        assert_eq!(row_control(&mapped_row(RowKind::Toggle)), Control::Switch);
+    }
+
+    #[test]
+    fn a_fixed_choice_row_gets_the_dropdown() {
+        let row = mapped_row(RowKind::Choice(&["a", "b"]));
+        assert_eq!(row_control(&row), Control::DropdownOther);
+        let theme = mapped_row(RowKind::ThemeFile);
+        assert_eq!(row_control(&theme), Control::DropdownOther);
+    }
+
+    #[test]
+    fn a_closed_list_gets_checkboxes() {
+        let mut row = mapped_row(RowKind::List);
+        row.key = "roles";
+        assert_eq!(row_control(&row), Control::Checkboxes);
+    }
+
+    #[test]
+    fn a_free_list_gets_the_ordered_list() {
+        let row = mapped_row(RowKind::List);
+        assert_eq!(row_control(&row), Control::OrderedList);
+    }
+
+    #[test]
+    fn a_sized_whole_gets_the_number_field() {
+        let mut row = mapped_row(RowKind::Whole);
+        row.unit = "s";
+        assert_eq!(
+            row_control(&row),
+            Control::Number {
+                min: 0,
+                max: u64::MAX,
+                unit: Some(Unit::Seconds),
+            }
+        );
+        row.key = "custom.build.scratch_ram_mb";
+        assert_eq!(
+            row_control(&row),
+            Control::Number {
+                min: 0,
+                max: u64::MAX,
+                unit: Some(Unit::Megabytes),
+            }
+        );
+    }
+
+    #[test]
+    fn kinds_without_a_typed_control_keep_the_text_field() {
+        assert_eq!(row_control(&mapped_row(RowKind::Text)), Control::Text);
+        assert_eq!(row_control(&mapped_row(RowKind::Decimal)), Control::Text);
+        // A count has no unit, so no number field either.
+        assert_eq!(row_control(&mapped_row(RowKind::Whole)), Control::Text);
+        // A number the field cannot hold ("none") keeps the text field too.
+        let mut row = mapped_row(RowKind::Whole);
+        row.unit = "s";
+        assert!(number_state(&row, "none").is_none());
+        assert!(number_state(&row, "30").is_some());
+    }
 
     #[test]
     fn every_sub_tab_belongs_to_one_tab_and_maps_to_one_page() {
