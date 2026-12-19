@@ -43,6 +43,7 @@ fn rooms_lists_each_room_and_json_prints_the_index() -> Result<()> {
     let line = text.lines().next().expect("one line per room");
     assert!(line.starts_with("project  0/"), "{line}");
     assert!(line.contains(" chairs  3.3M tok"), "{line}");
+    assert!(line.ends_with(" tok"), "{line}");
 
     let (_, json_out) = run(&["rooms", "--json"])?;
     let index: Value = serde_json::from_str(&json_out)?;
