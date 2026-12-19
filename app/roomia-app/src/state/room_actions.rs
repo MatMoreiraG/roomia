@@ -300,6 +300,8 @@ mod words {
             "Use one folder name, without /.",
         )
     }
+    // Only the rename that needs Linux with GNU libc uses it.
+    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
     pub fn moved_outside(from: &str, to: &str) -> String {
         t(
             "room_actions.moved_outside",
@@ -308,12 +310,16 @@ mod words {
         .replace("{from}", from)
         .replace("{to}", to)
     }
+    // Only the rename that needs Linux with GNU libc uses it.
+    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
     pub fn no_parent_folder() -> &'static str {
         t(
             "room_actions.no_parent_folder",
             "The project folder has no parent folder.",
         )
     }
+    // Only the rename that needs Linux with GNU libc uses it.
+    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
     pub fn sessions_move_warning(error: &str) -> String {
         t(
             "room_actions.sessions_move_warning",

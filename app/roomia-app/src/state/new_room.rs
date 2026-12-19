@@ -70,8 +70,7 @@ fn canonical_folder(folder: &Path) -> Result<PathBuf, NewRoomError> {
     if !metadata.is_dir() {
         return Err(NewRoomError::NotDirectory(folder.to_owned()));
     }
-    folder
-        .canonicalize()
+    roomia_platform::fs::canonicalize(folder)
         .map_err(|error| initialization_error(folder, error.into()))
 }
 
@@ -240,9 +239,17 @@ mod tests {
         }
         let project = git_project();
         let room = create_room(project.path()).unwrap();
-        assert_eq!(room, project.path().canonicalize().unwrap().join(".roomia"));
+        assert_eq!(
+            room,
+            roomia_platform::fs::canonicalize(project.path())
+                .unwrap()
+                .join(".roomia")
+        );
         let opened = Room::open(&room).unwrap();
-        assert_eq!(opened.workspace(), project.path().canonicalize().unwrap());
+        assert_eq!(
+            opened.workspace(),
+            roomia_platform::fs::canonicalize(project.path()).unwrap()
+        );
         assert!(
             fs::read_to_string(room.join("room.toml"))
                 .unwrap()
