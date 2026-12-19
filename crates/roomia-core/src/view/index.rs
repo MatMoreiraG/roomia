@@ -20,6 +20,8 @@ pub struct RoomEntry {
     pub last_event: Option<DateTime<Utc>>,
     pub live_jobs: usize,
     pub chairs_busy: usize,
+    /// Tokens the room's jobs spent in the five hours before the registry entry was written.
+    pub spend_5h: u64,
     /// Leaders `roomia lead` recorded for this room whose process still runs (`leaders`),
     /// oldest first. Stale records are left out.
     pub leaders: Vec<RunningLeader>,
@@ -148,6 +150,7 @@ impl RoomsIndex {
                     last_event: entry.updated,
                     live_jobs,
                     chairs_busy,
+                    spend_5h: entry.spend_5h,
                 })
             })
             .collect();
@@ -165,6 +168,7 @@ impl RoomsIndex {
                 last_event: None,
                 live_jobs: 0,
                 chairs_busy: 0,
+                spend_5h: 0,
                 leaders: found.iter().map(RunningLeader::of).collect(),
                 room,
             });

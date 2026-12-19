@@ -152,6 +152,7 @@ mod tests {
             last_event: None,
             live_jobs,
             chairs_busy: 0,
+            spend_5h: 0,
             leaders: Vec::new(),
         }
     }
