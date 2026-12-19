@@ -535,7 +535,9 @@ impl ProviderStatus {
                 .busy
                 .get(model)
                 .filter(|until| **until > now)
-                .map_or(ProviderState::Available, |until| ProviderState::Until(*until)),
+                .map_or(ProviderState::Available, |until| {
+                    ProviderState::Until(*until)
+                }),
             state => state,
         })
     }
@@ -555,7 +557,9 @@ impl ProviderStatus {
         let seconds = text.find("retry_after_seconds").and_then(|at| {
             let rest = &text[at + "retry_after_seconds".len()..];
             let rest = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
-            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
             rest[..end].parse::<i64>().ok()
         });
         now + seconds.map_or(MODEL_BUSY_WAIT, |seconds| {
@@ -687,11 +691,14 @@ pub(crate) fn record_model_busy(
     };
     let folder = cache_folder(config);
     std::fs::create_dir_all(&folder)?;
-    edit_json(&provider_path(&folder, provider), |cache: &mut ProviderCache| {
-        cache.busy.retain(|_, until| *until > now);
-        cache.busy.insert(model.to_owned(), until);
-        Ok(())
-    })
+    edit_json(
+        &provider_path(&folder, provider),
+        |cache: &mut ProviderCache| {
+            cache.busy.retain(|_, until| *until > now);
+            cache.busy.insert(model.to_owned(), until);
+            Ok(())
+        },
+    )
 }
 
 fn record_limit_sample(

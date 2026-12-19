@@ -211,7 +211,9 @@ pub(super) fn call(
                 if provider.is_some() && ProviderStatus::model_busy(&text) {
                     let until = ProviderStatus::busy_until(&text, Utc::now());
                     model_busy_until = Some(until);
-                    return Err(FreeLimit::busy(provider_model.as_deref(), until, before_work).into());
+                    return Err(
+                        FreeLimit::busy(provider_model.as_deref(), until, before_work).into(),
+                    );
                 }
                 if provider.is_some() && ProviderStatus::limit_error(&text) {
                     no_balance = out_of_balance(&text);
