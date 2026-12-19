@@ -4146,7 +4146,7 @@ mod tests {
         let row = row.unwrap();
         assert_eq!(marker(row), Some("(custom)"));
         assert_eq!(row.value, Some(toml::Value::Integer(7)));
-        assert_eq!(row.profile_default, Some(toml::Value::Integer(4)));
+        assert_eq!(row.profile_default, None);
         assert!(room.join(custom::FILE).is_file());
         assert!(page.last_change["room.chairs"].contains("user (app)"));
 

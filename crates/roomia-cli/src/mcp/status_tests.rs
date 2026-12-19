@@ -63,6 +63,8 @@ fn compare_status(home: &Path) -> Result<()> {
     )?;
     let empty = Room::init(home.join("empty"))?;
     fs::write(empty.path().join("routing.toml"), "")?;
+    // The chair count is automatic when unset, which depends on the machine; pin it.
+    fs::write(empty.path().join("room.toml"), "[room]\nchairs = 4\n")?;
 
     let room = Room::init(home.join("room"))?;
     let workspace = home.join("project");

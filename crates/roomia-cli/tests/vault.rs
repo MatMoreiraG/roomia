@@ -50,7 +50,10 @@ impl Project {
         fs::write(path.join(".roomia/sessions.json"), "{}")?;
         fs::write(
             path.join(".roomia/room.toml"),
-            format!("workspace = {:?}\n", path.display().to_string()),
+            format!(
+                "workspace = {:?}\n[merge]\nreview = 'none'\n",
+                path.display().to_string()
+            ),
         )?;
         Ok(project)
     }
@@ -832,7 +835,7 @@ fn vault_garden_dispatches_in_background_and_waits_by_id() -> Result<()> {
     fs::write(
         room.join("room.toml"),
         format!(
-            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
             project.path().display().to_string()
         ),
     )?;
@@ -1016,7 +1019,7 @@ fn vault_garden_runs_two_batches_at_once_when_two_chairs_are_free() -> Result<()
     garden_fixture(
         &project,
         &format!(
-            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
             project.path().display().to_string()
         ),
         Some(r#"{"garden": {"max_parallel": 2}}"#),
@@ -1058,7 +1061,7 @@ fn vault_garden_runs_one_batch_at_a_time_when_one_chair_is_free() -> Result<()> 
     garden_fixture(
         &project,
         &format!(
-            "workspace = {:?}\n[room]\nchairs = 1\n[calls]\nhard_timeout = '10s'\n",
+            "workspace = {:?}\n[room]\nchairs = 1\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
             project.path().display().to_string()
         ),
         None,
@@ -1100,7 +1103,7 @@ fn vault_garden_max_parallel_1_restores_the_sequential_order() -> Result<()> {
     garden_fixture(
         &project,
         &format!(
-            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
             project.path().display().to_string()
         ),
         Some(r#"{"garden": {"max_parallel": 1}}"#),
@@ -1153,7 +1156,7 @@ fn vault_garden_a_failing_batch_does_not_stop_its_neighbour() -> Result<()> {
     garden_fixture(
         &project,
         &format!(
-            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
             project.path().display().to_string()
         ),
         None,

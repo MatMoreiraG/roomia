@@ -564,8 +564,8 @@ impl FromStr for LandWhenDirty {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
-    #[default]
     None,
+    #[default]
     Leader,
 }
 
@@ -606,7 +606,7 @@ fn default_max_parallel_gates() -> usize {
 impl Default for MergePolicy {
     fn default() -> Self {
         Self {
-            review: ReviewMode::None,
+            review: ReviewMode::default(),
             on_conflict: OnConflict::AskLeader,
             resolver_agent: String::new(),
             test_timeout: Duration::from_secs(600),
@@ -623,7 +623,7 @@ impl Default for MergePolicy {
 impl MergePolicy {
     fn take(table: &mut toml::Table) -> Result<Self> {
         let mut policy = Self::default();
-        policy.review = parsed(table, "review")?.unwrap_or_default();
+        policy.review = parsed(table, "review")?.unwrap_or(policy.review);
         policy.on_conflict = parsed(table, "on_conflict")?.unwrap_or(policy.on_conflict);
         policy.resolver_agent = field(table, "resolver_agent")?.unwrap_or(policy.resolver_agent);
         policy.test_timeout = duration(table, "test_timeout")?.unwrap_or(policy.test_timeout);
@@ -819,6 +819,25 @@ impl Default for LeaderPolicy {
     }
 }
 
+/// The chairs a room gets when `[room] chairs` is unset: 1 on a machine with less than 8 GiB of
+/// RAM or fewer than 4 CPU threads, otherwise 2.
+pub fn auto_chairs(ram_bytes: u64, threads: usize) -> usize {
+    if ram_bytes < 8 << 30 || threads < 4 {
+        1
+    } else {
+        2
+    }
+}
+
+/// `[room] min_free_mem` when unset: a quarter of the machine's RAM, in bytes.
+pub fn auto_min_free_mem(ram_bytes: u64) -> u64 {
+    ram_bytes / 4
+}
+
+fn machine_threads() -> usize {
+    std::thread::available_parallelism().map_or(usize::MAX, |threads| threads.get())
+}
+
 pub struct RoomPolicy {
     pub chairs: usize,
     /// `[room] min_free_mem`, in bytes: a queued job takes a chair only while the system has at
@@ -856,8 +875,11 @@ pub struct RoomPolicy {
 impl Default for RoomPolicy {
     fn default() -> Self {
         Self {
-            chairs: 4,
-            min_free_mem: None,
+            chairs: crate::platform::total_memory().map_or_else(
+                || auto_chairs(u64::MAX, machine_threads()),
+                |ram| auto_chairs(ram, machine_threads()),
+            ),
+            min_free_mem: crate::platform::total_memory().map(auto_min_free_mem),
             account_failover: false,
             timeout: DEFAULT_TIMEOUT,
             hard_timeout: DEFAULT_HARD_TIMEOUT,
@@ -921,9 +943,14 @@ impl RoomPolicy {
         let mut room = field(&mut root, "room")?.unwrap_or_default();
         policy.chairs = field(&mut room, "chairs")?.unwrap_or(policy.chairs);
         ensure!(policy.chairs > 0, "[room].chairs must be positive");
-        policy.min_free_mem = field::<String>(&mut room, "min_free_mem")?
-            .map(|value| parse_memory(&value).context("[room].min_free_mem"))
-            .transpose()?;
+        // Unset keeps the automatic default; an explicit value, "0" (no limit) included, wins.
+        if let Some(value) = field::<String>(&mut room, "min_free_mem")? {
+            policy.min_free_mem = Some(if value.trim() == "0" {
+                0
+            } else {
+                parse_memory(&value).context("[room].min_free_mem")?
+            });
+        }
         known_fields(&room, "room")?;
         let mut accounts = field(&mut root, "accounts")?.unwrap_or_default();
         policy.account_failover = field(&mut accounts, "failover")?.unwrap_or(false);
@@ -1533,7 +1560,7 @@ hide = [
         let policy = RoomPolicy::parse("")?;
         assert_eq!(policy.report_after_minutes, 10);
         assert_eq!(policy.merge, MergePolicy::default());
-        assert_eq!(policy.merge.review, ReviewMode::None);
+        assert_eq!(policy.merge.review, ReviewMode::Leader);
         assert_eq!(policy.tests, TestPolicy::default());
         assert_eq!(policy.merge.on_conflict, OnConflict::AskLeader);
         assert_eq!(policy.merge.resolver_agent, "");

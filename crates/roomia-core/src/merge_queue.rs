@@ -2614,8 +2614,19 @@ mod tests {
             Ok(fixture)
         }
 
+        /// Writes room.toml. The tests predate the `leader` review default, so a config that
+        /// leaves `[merge] review` out gets `none`; tests of the review ask for it explicitly.
         fn config(&self, text: &str) -> Result<()> {
-            fs::write(self.room.path().join("room.toml"), text)?;
+            let mut table: toml::Table = toml::from_str(text)?;
+            let merge = table
+                .entry("merge")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .expect("[merge] is a table");
+            merge
+                .entry("review")
+                .or_insert_with(|| toml::Value::String("none".into()));
+            fs::write(self.room.path().join("room.toml"), toml::to_string(&table)?)?;
             Ok(())
         }
 

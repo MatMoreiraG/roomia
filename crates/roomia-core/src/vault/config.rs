@@ -113,6 +113,7 @@ mod tests {
         std::fs::create_dir_all(&room)?;
         let vault = Vault::at(&room, temp.path());
         let default = crate::vault::garden::DEFAULT_DAILY_TOKENS;
+        assert_eq!(default, 0);
         assert_eq!(vault.garden_daily_tokens(), default);
         std::fs::write(
             room.join("room.toml"),
