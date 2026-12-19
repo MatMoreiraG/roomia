@@ -13,7 +13,10 @@ use crate::{
     theme::Theme,
 };
 
-const CHOICES: [(Answer, fn() -> &'static str); 3] = [
+/// Reads a button's text in the current language.
+type Label = fn() -> &'static str;
+
+const CHOICES: [(Answer, Label); 3] = [
     (Answer::AllowOnce, text::allow_once),
     (Answer::Deny, text::deny),
     (Answer::AllowForSession, text::allow_for_session),
