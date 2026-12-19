@@ -9,7 +9,7 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div,
     prelude::*, px,
 };
-use roomia_core::leaders::{Activity, Grace, TakeOver};
+use roomia_core::leaders::{Activity, Grace, LeftoverReason, TakeOver};
 
 use super::{
     RoomiaApp,
@@ -478,6 +478,16 @@ impl RoomiaApp {
                     _ => None,
                 },
                 |el, leftovers| {
+                    let from_old_leader: Vec<_> = leftovers
+                        .remaining
+                        .iter()
+                        .filter(|process| process.reason == LeftoverReason::OldLeader)
+                        .collect();
+                    let other: Vec<_> = leftovers
+                        .remaining
+                        .iter()
+                        .filter(|process| process.reason == LeftoverReason::Other)
+                        .collect();
                     el.child(
                         div()
                             .id("takeover-leftovers")
@@ -487,7 +497,7 @@ impl RoomiaApp {
                             .flex()
                             .flex_col()
                             .gap(px(s.small))
-                            .when(!leftovers.remaining.is_empty(), |el| {
+                            .when(!from_old_leader.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .text_size(px(s.text_small))
@@ -495,13 +505,24 @@ impl RoomiaApp {
                                         .child("started by the old leader:"),
                                 )
                                 .children(
-                                    leftovers.remaining.iter().map(|process| {
+                                    from_old_leader.into_iter().map(|process| {
                                         div().child(format!(
                                             "{} (PID {})",
                                             process.name, process.pid
                                         ))
                                     }),
                                 )
+                            })
+                            .when(!other.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.faint))
+                                        .child("other:"),
+                                )
+                                .children(other.into_iter().map(|process| {
+                                    div().child(format!("{} (PID {})", process.name, process.pid))
+                                }))
                             })
                             .when(!leftovers.jobs.is_empty(), |el| {
                                 el.child(
