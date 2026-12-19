@@ -2880,6 +2880,7 @@ mod note_refresh_tests {
                 BatchCost {
                     head: 4_000,
                     items: vec![400; 8],
+                    calls: vec![1; 8],
                 };
                 batches
             ],
