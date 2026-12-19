@@ -327,7 +327,8 @@ pub(crate) fn supports_compact(room: &Room, limit: u64, config: &Config) -> bool
 }
 
 /// A variable of the Claude Code session roomia runs in (`CLAUDECODE`, `CLAUDE_CODE_*`), which a
-/// child Claude must not inherit. Windows ignores case in variable names.
+/// child Claude must not inherit; where Git Bash is (`CLAUDE_CODE_GIT_BASH_PATH`) is the user's
+/// setting and stays. Windows ignores case in variable names.
 pub(crate) fn claude_session_var(key: &std::ffi::OsStr) -> bool {
     let key = key.to_string_lossy();
     let key = if cfg!(windows) {
@@ -335,7 +336,7 @@ pub(crate) fn claude_session_var(key: &std::ffi::OsStr) -> bool {
     } else {
         key.into_owned()
     };
-    key == "CLAUDECODE" || key.starts_with("CLAUDE_CODE_")
+    key == "CLAUDECODE" || key.starts_with("CLAUDE_CODE_") && key != "CLAUDE_CODE_GIT_BASH_PATH"
 }
 
 fn claude_command(room: &Room) -> Command {

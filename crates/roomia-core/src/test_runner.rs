@@ -1155,6 +1155,21 @@ pub(crate) fn restrict_build_env(command: &mut Command) {
         "VIRTUAL_ENV",
         "NVM_DIR",
         "PYENV_ROOT",
+        // Compilers, linkers and the SDKs they look for.
+        "CI",
+        "CC",
+        "CXX",
+        "AR",
+        "RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "PKG_CONFIG_PATH",
+        "LD_LIBRARY_PATH",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "INCLUDE",
+        "LIB",
+        "LIBPATH",
     ]
     .to_vec();
     crate::adapter::restrict_env(command, &[], &names);

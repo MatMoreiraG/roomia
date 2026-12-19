@@ -54,6 +54,12 @@ mod os {
     /// Where programs look for the home; the last is the one Windows programs use.
     pub const HOME_VARS: &[&str] = &["HOME", "USERPROFILE"];
 
+    /// Folders under the home that Windows programs find by their own variable.
+    pub const HOME_DIR_VARS: &[(&str, &str)] = &[
+        ("APPDATA", "AppData/Roaming"),
+        ("LOCALAPPDATA", "AppData/Local"),
+    ];
+
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
         let mut cmd = Command::new("cmd.exe");
@@ -95,6 +101,8 @@ mod os {
     ];
 
     pub const HOME_VARS: &[&str] = &["HOME"];
+
+    pub const HOME_DIR_VARS: &[(&str, &str)] = &[];
 
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
@@ -327,6 +335,11 @@ fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>) -> Result<(PathBuf, Op
             mounts.bind("--bind", &private);
             for key in os::HOME_VARS {
                 mounts.env.push((key.into(), private.clone().into()));
+            }
+            for (key, dir) in os::HOME_DIR_VARS {
+                let dir = private.join(dir);
+                std::fs::create_dir_all(&dir)?;
+                mounts.env.push((key.into(), dir.into()));
             }
             Ok((base, Some(private)))
         }
@@ -735,7 +748,12 @@ mod tests {
             .expect("a private home");
         let dir = Path::new(dir);
         assert_eq!(rule_at(&private.args, &dir.join("x")), Some("rw"));
-        assert_eq!(fs::read_dir(dir)?.count(), 0);
+        // Empty but for the program folders its variables point to.
+        for (key, sub) in os::HOME_DIR_VARS {
+            assert!(private.env.contains(&((*key).into(), dir.join(sub).into())));
+        }
+        let entries = fs::read_dir(dir)?.count();
+        assert_eq!(entries, usize::from(!os::HOME_DIR_VARS.is_empty()));
         Ok(())
     }
 

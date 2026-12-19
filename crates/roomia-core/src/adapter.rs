@@ -406,6 +406,7 @@ const AUTH_VARS: &[(&str, &[&str])] = &[
             "CLAUDE_CODE_OAUTH_TOKEN",
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_CUSTOM_HEADERS",
         ],
     ),
     ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
@@ -489,8 +490,6 @@ const BASE_ENV: &[&str] = &[
     "COMMONPROGRAMW6432",
     "ALLUSERSPROFILE",
     "PUBLIC",
-    "HOMEDRIVE",
-    "HOMEPATH",
     // Python's `getpass.getuser()` fails on Windows without it; the home's path names the user
     // anyway.
     "USERNAME",
@@ -512,6 +511,7 @@ pub(crate) const ROOMIA_VARS: &[&str] = &[
     "ROOMIA_JOB_DRAFT",
     "ROOMIA_JOB_ROOM",
     "ROOMIA_LEADER_RUN",
+    "ROOMIA_LOCAL_CTL",
     "ROOMIA_PRIMARY_CLAUDE_DIR",
     "ROOMIA_PRIMARY_CODEX_DIR",
     "ROOMIA_ROLE",
@@ -528,7 +528,7 @@ pub(crate) fn adapter_env_allow(
     match adapter {
         "claude" => (&["CLAUDE_", "ANTHROPIC_"], &[]),
         "codex" => (&["CODEX_", "OPENAI_"], &[]),
-        "agy" | "gemini" | "antigravity" => (
+        "agy" => (
             &["GEMINI_"],
             &[
                 "GOOGLE_API_KEY",
@@ -577,7 +577,13 @@ const URL_VARS: &[&str] = &[
 
 /// `url` without the user name and password before its host, or `None` when it has none.
 fn without_userinfo(url: &str) -> Option<String> {
-    let (scheme, rest) = match url.find("://") {
+    // Only a real scheme ends at `://`; a password may hold one too.
+    let scheme_end = url.find("://").filter(|&at| {
+        let mut chars = url[..at].chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    });
+    let (scheme, rest) = match scheme_end {
         Some(at) => url.split_at(at + 3),
         None => ("", url),
     };
@@ -3018,24 +3024,20 @@ pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<O
     )
 }
 
-/// Starts a CLI login check with only the environment needed to find the program and its config.
+/// Starts a CLI login check with only [`BASE_ENV`] and the session bus, where a login may sit in
+/// the desktop keyring.
 pub(crate) fn login_check_command(program: &OsStr) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
-    for key in [
-        "PATH",
-        "HOME",
-        "LANG",
-        "LC_ALL",
-        "TMPDIR",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_RUNTIME_DIR",
-        "XDG_STATE_HOME",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ] {
-        if let Some(value) = env::var_os(key) {
+    let windows = cfg!(windows);
+    for (key, value) in env::vars_os() {
+        if env_allowed(
+            &key,
+            &[],
+            &["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"],
+            &[],
+            windows,
+        ) {
             cmd.env(key, value);
         }
     }
@@ -3659,6 +3661,8 @@ mod tests {
                 Some(Some("https://mirror.invalid")),
             ),
             ("RUSTUP_DIST_SERVER", "https://mirror.invalid", Some(None)),
+            // A password holding `://` is no scheme.
+            ("https_proxy", "user:pw://x@proxy.invalid:3128", None),
             // An adapter's own variables are its login and pass as they are, JSON included.
             (
                 "ANTHROPIC_BASE_URL",
@@ -3815,7 +3819,7 @@ mod tests {
                 );
             }
             assert!(!out.contains("secret-bytes"), "{name}:\n{out}");
-            // The session bus is Copilot's keyring; nobody else gets it.
+            // The session bus address is for Copilot's keyring; nobody else is handed it.
             assert_eq!(
                 out.contains("bus-socket"),
                 name == "copilot",
