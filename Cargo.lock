@@ -1305,6 +1305,7 @@ dependencies = [
  "nix",
  "proc-macro2",
  "regex",
+ "roomia-i18n",
  "roomia-platform",
  "serde",
  "serde_json",

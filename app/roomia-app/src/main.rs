@@ -236,6 +236,10 @@ fn main() -> ExitCode {
     if let Err(problem) = &settings {
         eprintln!("settings: {problem}; using the default settings");
     }
+    let language = settings
+        .as_ref()
+        .map_or("", |file| file.settings().language.as_str());
+    roomia_i18n::select(language);
     // Read the theme before opening a window. Later changes come from the file watcher.
     let choice = settings
         .as_ref()

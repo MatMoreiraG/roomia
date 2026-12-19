@@ -227,14 +227,6 @@
 "terminal.closing_cancel" = "Cancelar"
 "terminal.closing_confirm" = "Encerrá-los e fechar"
 
-"settings.title" = "Configurações"
-"settings.language" = "Idioma"
-"settings.theme" = "Tema"
-"settings.appearance" = "Aparência"
-"settings.notifications" = "Notificações"
-"settings.save" = "Salvar"
-"settings.cancel" = "Cancelar"
-
 # Login dialog
 "login.could_not_start" = "Não foi possível iniciar o login: {error}"
 "login.checking" = "Verificando..."

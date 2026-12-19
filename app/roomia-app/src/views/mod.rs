@@ -1284,6 +1284,10 @@ impl RoomiaApp {
         }
         let old = std::mem::replace(&mut self.settings, Arc::new(new));
         let new = self.settings.clone();
+        if old.language != new.language {
+            roomia_i18n::select(&new.language);
+            cx.refresh_windows();
+        }
         if old.sidebar.show_missing != new.sidebar.show_missing {
             self.shell.set_show_missing(new.sidebar.show_missing);
         }

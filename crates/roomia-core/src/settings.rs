@@ -61,9 +61,13 @@ pub fn config_dir_for(home: &Path) -> PathBuf {
 }
 
 /// Every general setting, with its default when the file does not set it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Interface language code (for example `"en"` or `"pt-BR"`). Defaults to `"en"` so it matches
+    /// the `Kind::Choice(roomia_i18n::CODES)` validation; empty or unknown codes also fall back to
+    /// English when passed to `roomia_i18n::select`.
+    pub language: String,
     pub startup: Startup,
     /// A filename in the app's themes folder. Empty selects the default theme file.
     pub theme_file: String,
@@ -97,6 +101,36 @@ pub struct Settings {
     pub statusline: StatuslineSettings,
     pub on_finish: OnFinishSettings,
     pub garden: Garden,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: "en".into(),
+            startup: Startup::default(),
+            theme_file: String::new(),
+            roomia_binary: String::new(),
+            sidebar: Sidebar::default(),
+            poll: Poll::default(),
+            quota: Quota::default(),
+            jobs: Jobs::default(),
+            close: Close::default(),
+            leader: Leader::default(),
+            switch: Switch::default(),
+            terminal: Terminal::default(),
+            render: Render::default(),
+            editor: Editor::default(),
+            project_editor: String::new(),
+            profile: ProfileSettings::default(),
+            posture: PostureSettings::default(),
+            chairs: BTreeMap::new(),
+            call_defaults: BTreeMap::new(),
+            model_permissions: BTreeMap::new(),
+            statusline: StatuslineSettings::default(),
+            on_finish: OnFinishSettings::default(),
+            garden: Garden::default(),
+        }
+    }
 }
 
 /// What a model or effort may do when a call names it. A missing mark is `Ask`.
@@ -583,6 +617,14 @@ const fn number(min: u64, max: u64, unit: &'static str) -> Kind {
 
 /// The file's scalar settings, in display order.
 pub const FIELDS: &[Field] = &[
+    Field {
+        key: "language",
+        label: "Language",
+        kind: Kind::Choice(roomia_i18n::CODES),
+        applies: Applies::Live,
+        help: "Choose the interface language. English (`en`) is the default; a text without a translation is shown in English. See `docs/translations.md` for how to add a language.",
+        advanced: false,
+    },
     Field {
         key: THEME_FILE_KEY,
         label: "Theme file",
