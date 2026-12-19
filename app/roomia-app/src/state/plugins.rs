@@ -28,7 +28,10 @@ mod words {
     use roomia_i18n::t;
 
     pub fn enter_https_url() -> &'static str {
-        t("plugins_state.enter_https_url", "Enter an HTTPS plugin archive URL")
+        t(
+            "plugins_state.enter_https_url",
+            "Enter an HTTPS plugin archive URL",
+        )
     }
     pub fn require_person() -> &'static str {
         t(
@@ -37,10 +40,16 @@ mod words {
         )
     }
     pub fn no_cached_copy() -> &'static str {
-        t("plugins_state.no_cached_copy", "No cached copy yet. Press Refresh to fetch the feed.")
+        t(
+            "plugins_state.no_cached_copy",
+            "No cached copy yet. Press Refresh to fetch the feed.",
+        )
     }
     pub fn no_plugins_listed() -> &'static str {
-        t("plugins_state.no_plugins_listed", "No plugins are listed in this feed yet.")
+        t(
+            "plugins_state.no_plugins_listed",
+            "No plugins are listed in this feed yet.",
+        )
     }
     pub fn offline_showing(date: &str, problem: &str) -> String {
         // The problem text can hold braces, so it goes in last.
@@ -71,7 +80,10 @@ mod words {
         t("plugins_state.last_refreshed", "Last refreshed {time}").replace("{time}", time)
     }
     pub fn cached_copy_published(date: &str) -> String {
-        let text = t("plugins_state.cached_copy_published", "Cached copy published {date}");
+        let text = t(
+            "plugins_state.cached_copy_published",
+            "Cached copy published {date}",
+        );
         text.replace("{date}", date)
     }
     pub fn not_refreshed() -> &'static str {
@@ -99,7 +111,10 @@ mod words {
         text.replace("{id}", id)
     }
     pub fn no_activity_log() -> &'static str {
-        t("plugins_state.no_activity_log", "Could not locate the plugin activity log")
+        t(
+            "plugins_state.no_activity_log",
+            "Could not locate the plugin activity log",
+        )
     }
     pub fn no_host() -> &'static str {
         t("plugins_state.no_host", "Could not find roomia-plugin-host")
@@ -114,7 +129,10 @@ mod words {
         t("plugins_state.read_grants", "Reading plugin grants")
     }
     pub fn read_installed_plugin() -> &'static str {
-        t("plugins_state.read_installed_plugin", "Reading the installed plugin")
+        t(
+            "plugins_state.read_installed_plugin",
+            "Reading the installed plugin",
+        )
     }
     pub fn verify_module() -> &'static str {
         t("plugins_state.verify_module", "Verifying the plugin module")
@@ -123,7 +141,10 @@ mod words {
         t("plugins_state.update_grants", "Updating plugin grants")
     }
     pub fn unavailable_pending_review() -> &'static str {
-        t("plugins_state.unavailable_pending_review", "Unavailable pending review")
+        t(
+            "plugins_state.unavailable_pending_review",
+            "Unavailable pending review",
+        )
     }
     pub fn available_step_1() -> &'static str {
         t("plugins_state.available_step_1", "Available from step 1")
