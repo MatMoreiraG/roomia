@@ -243,14 +243,9 @@ impl EffortRow {
 
 #[cfg(test)]
 mod tests {
-    use roomia_core::models::models_for_listed;
+    use roomia_core::models::models_for;
 
     use super::*;
-
-    /// The fallback table: `models_for` would read this machine's cached CLI catalog.
-    fn models_for(agent: &str, plan: &str) -> Vec<ModelChoice> {
-        models_for_listed(agent, plan, &[])
-    }
 
     fn effort_row(program: &str, model: &str) -> EffortRow {
         EffortRow::new(

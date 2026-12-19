@@ -3220,7 +3220,7 @@ mod tests {
         let plan = roomia_core::plans::plan_label(name, None);
         let models = plan
             .as_deref()
-            .map(|plan| models::models_for_listed(name, plan, &[]))
+            .map(|plan| models::models_for(name, plan))
             .unwrap_or_default();
         AccountModels {
             listed: Vec::new(),
