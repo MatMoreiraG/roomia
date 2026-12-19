@@ -6,12 +6,7 @@ use std::{
     time::Instant,
 };
 
-use roomia_core::{
-    jobs::Jobs,
-    leader_switch,
-    platform::os::fs::{FileLock as _, open_dir_lock},
-    room::atomic_write,
-};
+use roomia_core::{jobs::Jobs, leader_switch, platform::os::fs::open_dir_lock, room::atomic_write};
 
 use super::*;
 
