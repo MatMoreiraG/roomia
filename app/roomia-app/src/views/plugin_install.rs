@@ -41,7 +41,7 @@ pub(super) fn dialog(
         .children(
             review
                 .source_url()
-                .map(|url| div().child(text::source_url(url))),
+                .map(|url| div().child(text::source_url(&url))),
         )
         .children(
             manifest
@@ -299,7 +299,7 @@ mod text {
         t("plugin_install.install", "Install")
     }
 
-    pub fn scope_net(hosts: &str, rpm: u32, mb: u32) -> String {
+    pub fn scope_net(hosts: &str, rpm: u64, mb: u64) -> String {
         t(
             "plugin_install.scope_net",
             "HTTPS to {hosts} · {rpm} requests/min · {mb} MiB/day",
@@ -309,7 +309,7 @@ mod text {
         .replace("{mb}", &mb.to_string())
     }
 
-    pub fn scope_jobs(agents: &str, max_per_day: u32) -> String {
+    pub fn scope_jobs(agents: &str, max_per_day: u64) -> String {
         t(
             "plugin_install.scope_jobs",
             "{agents} · {max_per_day} jobs/day",

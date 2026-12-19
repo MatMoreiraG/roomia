@@ -808,7 +808,8 @@ impl RoomiaApp {
             ChatEvent::StopJob => {
                 // The cancel question lives on the chair tile, which the chat covers: name the job
                 // and leave Cancel on the Jobs tab as the way.
-                self.chat_toast(text::cancel_in_jobs_tab(&chat.state.job_id), cx);
+                let text = text::cancel_in_jobs_tab(&chat.state.job_id);
+                self.chat_toast(text, cx);
             }
             ChatEvent::OpenDiff(_) => {}
         }
