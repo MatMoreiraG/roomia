@@ -564,11 +564,21 @@ pub enum Ended {
     },
 }
 
+/// Why a leftover process is listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftoverReason {
+    /// Its parent chain reaches the old leader's pid.
+    OldLeader,
+    /// It carries the run id, but its parent chain does not reach the old leader.
+    Other,
+}
+
 /// A process still carrying a leader's run id after the leader exited.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeftoverProcess {
     pub pid: u32,
     pub name: String,
+    pub reason: LeftoverReason,
 }
 
 /// End `record`'s leader: `SIGHUP`, then `SIGTERM`, then `SIGKILL`, each only after checking
@@ -595,7 +605,7 @@ pub fn end(record: &Record, grace: Grace) -> Result<Ended> {
     if !process::exited(record.pid, record.birth)? {
         anyhow::bail!("the leader (process {}) has not exited", record.pid);
     }
-    let left = wait_for_leftovers(&record.run, grace.children);
+    let left = wait_for_leftovers(&record.run, record.pid, grace.children);
     Ok(if left.is_empty() {
         Ended::Gone { signals }
     } else {
@@ -607,20 +617,21 @@ pub fn end(record: &Record, grace: Grace) -> Result<Ended> {
 }
 
 /// Wait for processes still carrying the run id after a leader exits. This only reads processes.
-pub fn wait_for_leftovers(run: &str, wait: Duration) -> Vec<LeftoverProcess> {
-    wait_for_leftovers_filtered(run, wait, |leftovers| !leftovers.is_empty())
+pub fn wait_for_leftovers(run: &str, old_leader: u32, wait: Duration) -> Vec<LeftoverProcess> {
+    wait_for_leftovers_filtered(run, old_leader, wait, |leftovers| !leftovers.is_empty())
 }
 
 /// Wait while `should_wait` finds a leftover that still needs attention, returning all processes
 /// carrying the run id at the end so callers can display processes they chose not to wait for.
 pub fn wait_for_leftovers_filtered(
     run: &str,
+    old_leader: u32,
     wait: Duration,
     mut should_wait: impl FnMut(&[LeftoverProcess]) -> bool,
 ) -> Vec<LeftoverProcess> {
     let mut left = Vec::new();
     wait_until(wait, || {
-        left = process::carrying(run);
+        left = process::carrying(run, old_leader);
         !should_wait(&left)
     });
     left
@@ -639,22 +650,70 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// `current` and every descendant of it in `processes` (each entry is `(pid, parent_pid)`).
+/// Whether walking `ppid` links from `pid` reaches `target`. Guards against cycles and treats
+/// `target == 0` as unreachable.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn self_and_descendants(processes: &[(u32, u32)], current: u32) -> BTreeSet<u32> {
-    let mut excluded = BTreeSet::from([current]);
-    loop {
-        let before = excluded.len();
-        for &(pid, parent) in processes {
-            if excluded.contains(&parent) {
-                excluded.insert(pid);
-            }
-        }
-        if excluded.len() == before {
-            break;
-        }
+fn parent_chain_reaches(parents: &BTreeMap<u32, u32>, pid: u32, target: u32) -> bool {
+    if target == 0 {
+        return false;
     }
-    excluded
+    let mut cur = pid;
+    let mut visited = BTreeSet::new();
+    loop {
+        if cur == target {
+            return true;
+        }
+        if !visited.insert(cur) {
+            return false;
+        }
+        let Some(&parent) = parents.get(&cur) else {
+            return false;
+        };
+        if parent == 0 {
+            return false;
+        }
+        cur = parent;
+    }
+}
+
+/// Drop `app_pid` and its descendants by walking `parents`, then classify each remaining
+/// `(pid, ppid, name)` candidate by whether its parent chain reaches `old_leader`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn filter_leftover_candidates(
+    parents: &BTreeMap<u32, u32>,
+    candidates: &[(u32, u32, String)],
+    app_pid: u32,
+    old_leader: u32,
+) -> Vec<LeftoverProcess> {
+    let mut processes: Vec<LeftoverProcess> = candidates
+        .iter()
+        .filter(|(pid, _, _)| !parent_chain_reaches(parents, *pid, app_pid))
+        .map(|(pid, _, name)| {
+            let reason = if parent_chain_reaches(parents, *pid, old_leader) {
+                LeftoverReason::OldLeader
+            } else {
+                LeftoverReason::Other
+            };
+            LeftoverProcess {
+                pid: *pid,
+                name: name.clone(),
+                reason,
+            }
+        })
+        .collect();
+    processes.sort_by_key(|process| process.pid);
+    processes
+}
+
+/// Filter a `(pid, ppid, name)` process table without reading `/proc`.
+#[cfg(test)]
+fn filter_process_table(
+    table: &[(u32, u32, String)],
+    app_pid: u32,
+    old_leader: u32,
+) -> Vec<LeftoverProcess> {
+    let parents: BTreeMap<u32, u32> = table.iter().map(|&(pid, ppid, _)| (pid, ppid)).collect();
+    filter_leftover_candidates(&parents, table, app_pid, old_leader)
 }
 
 #[cfg(target_os = "linux")]
@@ -767,17 +826,20 @@ mod process {
 
     /// Live processes carrying the run id, apart from the current process tree and known clipboard
     /// helpers.
-    pub(super) fn carrying(run: &str) -> Vec<LeftoverProcess> {
+    pub(super) fn carrying(run: &str, old_leader: u32) -> Vec<LeftoverProcess> {
         if run.is_empty() {
             return Vec::new();
         }
         let marker = marker(run);
         let all = os::list();
-        let pairs: Vec<(u32, u32)> = all.iter().map(|info| (info.pid, info.parent)).collect();
-        let excluded = super::self_and_descendants(&pairs, std::process::id());
-        let mut processes: Vec<_> = all
+        let parents: std::collections::BTreeMap<u32, u32> =
+            all.iter().map(|info| (info.pid, info.parent)).collect();
+        let app_pid = std::process::id();
+        let candidates: Vec<(u32, u32, String)> = all
             .into_iter()
-            .filter(|info| !info.exited && !excluded.contains(&info.pid))
+            .filter(|info| {
+                !info.exited && !super::parent_chain_reaches(&parents, info.pid, app_pid)
+            })
             .filter(|info| matches!(os::environ_has(info.pid, &marker), Ok(Some(true))))
             .filter_map(|info| {
                 let pid = info.pid;
@@ -788,11 +850,10 @@ mod process {
                 let name = name
                     .map(|name| name.chars().filter(|c| !c.is_control()).collect())
                     .unwrap_or_else(|| "unknown process".into());
-                Some(LeftoverProcess { pid, name })
+                Some((pid, info.parent, name))
             })
             .collect();
-        processes.sort_by_key(|process| process.pid);
-        processes
+        super::filter_leftover_candidates(&parents, &candidates, app_pid, old_leader)
     }
 }
 
@@ -872,7 +933,7 @@ mod process {
         vec![pid]
     }
 
-    pub(super) fn carrying(_run: &str) -> Vec<LeftoverProcess> {
+    pub(super) fn carrying(_run: &str, _old_leader: u32) -> Vec<LeftoverProcess> {
         Vec::new()
     }
 }
@@ -1232,10 +1293,10 @@ mod tests {
         assert_eq!(processes[0].name, "sleep");
         assert_eq!(liveness(&rec), Liveness::Gone);
         // It is still running: it was not signalled. It exits on its own.
-        assert_eq!(&process::carrying(&run), processes);
+        assert_eq!(&process::carrying(&run, rec.pid), processes);
         // The helper sleeps 4 s; give the loaded-machine margin room to see it exit.
         assert!(wait_until(Duration::from_secs(15), || process::carrying(
-            &run
+            &run, rec.pid
         )
         .is_empty()));
     }
@@ -1632,35 +1693,102 @@ mod tests {
     }
 
     #[test]
-    fn self_and_descendants_excludes_current_tree_and_keeps_others() {
-        // Deliberately unsorted so grandchildren appear before their parents.
-        let processes = [
-            (103, 102), // grandchild of current (e.g. MCP server)
-            (102, 101), // child of child
-            (101, 100), // direct child of current
-            (100, 50),  // current process
-            (50, 1),    // parent of current
-            (51, 50),   // sibling of current
-            (200, 1),   // unrelated leftover
-            (201, 200), // child of unrelated leftover
+    fn filter_process_table_drops_app_tree_and_groups_remaining() {
+        let table = vec![
+            (103, 102, "roomia".into()),    // new session's MCP server (under app)
+            (102, 101, "claude".into()),    // new session CLI (under app)
+            (101, 100, "sh".into()),        // child of app
+            (100, 50, "roomia-app".into()), // app itself
+            (202, 201, "cargo".into()),     // grandchild of old leader (200)
+            (201, 200, "sh".into()),        // child of old leader (200)
+            (300, 1, "sleep".into()),       // unrelated process
+            (301, 1, "roomia (deleted)".into()), // replaced binary, unrelated
+            (203, 201, "roomia (deleted)".into()), // replaced binary, under old leader
         ];
-        let excluded = self_and_descendants(&processes, 100);
-        assert_eq!(excluded, BTreeSet::from([100, 101, 102, 103]));
+        let result = filter_process_table(&table, 100, 200);
+        assert_eq!(
+            result,
+            vec![
+                LeftoverProcess {
+                    pid: 201,
+                    name: "sh".into(),
+                    reason: LeftoverReason::OldLeader,
+                },
+                LeftoverProcess {
+                    pid: 202,
+                    name: "cargo".into(),
+                    reason: LeftoverReason::OldLeader,
+                },
+                LeftoverProcess {
+                    pid: 203,
+                    name: "roomia (deleted)".into(),
+                    reason: LeftoverReason::OldLeader,
+                },
+                LeftoverProcess {
+                    pid: 300,
+                    name: "sleep".into(),
+                    reason: LeftoverReason::Other,
+                },
+                LeftoverProcess {
+                    pid: 301,
+                    name: "roomia (deleted)".into(),
+                    reason: LeftoverReason::Other,
+                },
+            ]
+        );
     }
 
     #[test]
-    fn self_and_descendants_handles_cycles_and_missing_current() {
-        let processes = [
-            (1, 0),
-            (5, 5),   // self-parented
-            (10, 11), // cycle
-            (11, 10),
-            (20, 1),
+    fn filter_process_table_handles_cycles_and_missing_pids() {
+        let table = vec![
+            (5, 5, "self-loop".into()),
+            (10, 11, "cycle-a".into()),
+            (11, 10, "cycle-b".into()),
+            (20, 1, "unrelated".into()),
         ];
-        assert_eq!(self_and_descendants(&processes, 999), BTreeSet::from([999]));
+        // Missing app_pid drops nothing; cycles do not hang and land in Other.
+        let result = filter_process_table(&table, 999, 0);
         assert_eq!(
-            self_and_descendants(&processes, 10),
-            BTreeSet::from([10, 11])
+            result,
+            vec![
+                LeftoverProcess {
+                    pid: 5,
+                    name: "self-loop".into(),
+                    reason: LeftoverReason::Other,
+                },
+                LeftoverProcess {
+                    pid: 10,
+                    name: "cycle-a".into(),
+                    reason: LeftoverReason::Other,
+                },
+                LeftoverProcess {
+                    pid: 11,
+                    name: "cycle-b".into(),
+                    reason: LeftoverReason::Other,
+                },
+                LeftoverProcess {
+                    pid: 20,
+                    name: "unrelated".into(),
+                    reason: LeftoverReason::Other,
+                },
+            ]
+        );
+        // When app_pid is part of a cycle, the whole cycle is dropped.
+        let result = filter_process_table(&table, 10, 0);
+        assert_eq!(
+            result,
+            vec![
+                LeftoverProcess {
+                    pid: 5,
+                    name: "self-loop".into(),
+                    reason: LeftoverReason::Other,
+                },
+                LeftoverProcess {
+                    pid: 20,
+                    name: "unrelated".into(),
+                    reason: LeftoverReason::Other,
+                },
+            ]
         );
     }
 }
