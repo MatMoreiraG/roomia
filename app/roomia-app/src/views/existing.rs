@@ -314,7 +314,7 @@ impl RoomiaApp {
         let session = record
             .session
             .as_deref()
-            .unwrap_or_else(text::session_unknown);
+            .unwrap_or_else(|| text::session_unknown());
         let facts = text::facts(
             record.pid,
             &started,

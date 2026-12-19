@@ -168,9 +168,12 @@ impl RoomiaApp {
                 text::why_quota_ask_percent(&pending.account, &percent)
             }
             (Kind::QuotaAsk, None) => text::why_quota_ask(&pending.account),
-            (Kind::Role, _) => {
-                text::why_role(request.role.as_deref().unwrap_or_else(text::unknown_role))
-            }
+            (Kind::Role, _) => text::why_role(
+                request
+                    .role
+                    .as_deref()
+                    .unwrap_or_else(|| text::unknown_role()),
+            ),
             (Kind::CallDefault, _) => text::why_call_default(&pending.account),
             (Kind::Other, _) => text::why_other(&pending.account),
         };
