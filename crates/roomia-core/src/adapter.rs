@@ -456,9 +456,7 @@ const BASE_ENV: &[&str] = &[
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
-    "XDG_RUNTIME_DIR",
     "XDG_STATE_HOME",
-    "DBUS_SESSION_BUS_ADDRESS",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -520,35 +518,62 @@ pub(crate) const ROOMIA_VARS: &[&str] = &[
     "ROOMIA_ROOM_WRITES",
 ];
 
-/// What an adapter's own CLI reads besides [`BASE_ENV`]: prefixes of its provider settings and
-/// login, and single names. A local model gets no provider's key.
+/// What an adapter's own CLI reads besides [`BASE_ENV`]: the prefixes of its provider's own
+/// namespace, and single names where a prefix would reach other services' secrets
+/// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). OpenCode and a local model get no
+/// provider's key: a paid provider set up in OpenCode gets its key from the instance's `env`.
 pub(crate) fn adapter_env_allow(
     adapter: &str,
 ) -> (&'static [&'static str], &'static [&'static str]) {
-    let prefixes: &[&str] = match adapter {
-        "claude" => &["CLAUDE_", "ANTHROPIC_"],
-        "codex" => &["CODEX_", "OPENAI_"],
-        "agy" | "gemini" | "antigravity" => &["GEMINI_", "GOOGLE_"],
-        "copilot" => &["COPILOT_", "GH_", "GITHUB_"],
-        "opencode" => &["OPENCODE_", "OPENAI_", "ANTHROPIC_", "LOCAL_"],
-        "local" => &["LOCAL_"],
-        "cursor" => &["CURSOR_"],
-        "devin" => &["DEVIN_", "WINDSURF_"],
-        _ => &[],
-    };
-    let names: &[&str] = match adapter {
-        "local" => &[
-            "OPENCODE_CONFIG",
-            "OPENCODE_CONFIG_DIR",
-            "OPENCODE_CONFIG_CONTENT",
-        ],
-        _ => &[],
-    };
-    (prefixes, names)
+    match adapter {
+        "claude" => (&["CLAUDE_", "ANTHROPIC_"], &[]),
+        "codex" => (&["CODEX_", "OPENAI_"], &[]),
+        "agy" | "gemini" | "antigravity" => (
+            &["GEMINI_"],
+            &[
+                "GOOGLE_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+                "GOOGLE_GENAI_USE_VERTEXAI",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+            ],
+        ),
+        // Its login can live in the desktop keyring, reached over the session bus.
+        "copilot" => (
+            &["COPILOT_"],
+            &[
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_HOST",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "XDG_RUNTIME_DIR",
+            ],
+        ),
+        "opencode" => (&["OPENCODE_"], &[]),
+        "local" => (
+            &[],
+            &[
+                "OPENCODE_CONFIG",
+                "OPENCODE_CONFIG_DIR",
+                "OPENCODE_CONFIG_CONTENT",
+            ],
+        ),
+        "cursor" => (&["CURSOR_"], &[]),
+        "devin" => (&["DEVIN_", "WINDSURF_"], &[]),
+        _ => (&[], &[]),
+    }
 }
 
-/// Proxy variables, which may hold a URL without a scheme (`user:pass@host:port`).
-const PROXY_VARS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+/// Variables that hold one URL roomia passes on for everyone (proxies, Rust's download mirrors),
+/// which may carry a user name and password. An adapter's own variables are its login and pass
+/// as they are.
+const URL_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "RUSTUP_DIST_SERVER",
+    "RUSTUP_UPDATE_ROOT",
+];
 
 /// `url` without the user name and password before its host, or `None` when it has none.
 fn without_userinfo(url: &str) -> Option<String> {
@@ -561,20 +586,15 @@ fn without_userinfo(url: &str) -> Option<String> {
     Some(format!("{scheme}{}{}", &rest[at + 1..end], &rest[end..]))
 }
 
-/// What a passed variable's value becomes: a URL (any value with `://`, and every proxy
-/// variable) loses the user name and password before its host, and fails closed when an `@`
-/// is still left (a password with an unencoded `/`, `?` or `#`). `None` drops the variable;
-/// `Some(None)` keeps the value as it is.
+/// What a passed variable's value becomes. One of [`URL_VARS`] loses the user name and password
+/// before its host, and is dropped (`None`) when an `@` is still left (a password with an
+/// unencoded `/`, `?` or `#`) or it isn't text. `Some(None)` keeps the value as it is.
 fn passed_value(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> Option<Option<String>> {
-    let proxy = PROXY_VARS.iter().any(|name| key.eq_ignore_ascii_case(name));
-    let Some(text) = value.to_str() else {
-        return if proxy { None } else { Some(None) };
-    };
-    if !proxy && !text.contains("://") {
+    if !URL_VARS.iter().any(|name| key.eq_ignore_ascii_case(name)) {
         return Some(None);
     }
-    let clean = without_userinfo(text);
-    match clean {
+    let text = value.to_str()?;
+    match without_userinfo(text) {
         Some(clean) if !clean.contains('@') => Some(Some(clean)),
         None if !text.contains('@') => Some(None),
         _ => None,
@@ -3627,20 +3647,29 @@ mod tests {
         let os = std::ffi::OsStr::new;
         for (key, value, passed) in [
             (
-                "ANTHROPIC_BASE_URL",
-                "https://u:p@api.invalid/v1",
-                Some(Some("https://api.invalid/v1")),
-            ),
-            ("RUSTUP_DIST_SERVER", "https://mirror.invalid", Some(None)),
-            (
                 "HTTPS_PROXY",
                 "user:pass@proxy:3128",
                 Some(Some("proxy:3128")),
             ),
             ("http_proxy", "http://bob:s3/cr@proxy:8080", None),
             ("ALL_PROXY", "socks5://bob:s#cr@proxy:1080", None),
-            ("OPENAI_BASE_URL", "https://api.invalid/x@y", None),
-            ("GIT_REMOTE", "git@github.com:a/b", Some(None)),
+            (
+                "RUSTUP_DIST_SERVER",
+                "https://u:p@mirror.invalid",
+                Some(Some("https://mirror.invalid")),
+            ),
+            ("RUSTUP_DIST_SERVER", "https://mirror.invalid", Some(None)),
+            // An adapter's own variables are its login and pass as they are, JSON included.
+            (
+                "ANTHROPIC_BASE_URL",
+                "https://u:p@litellm.invalid/v1",
+                Some(None),
+            ),
+            (
+                "OPENCODE_CONFIG_CONTENT",
+                r#"{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:8080"}}"#,
+                Some(None),
+            ),
         ] {
             assert_eq!(
                 passed_value(os(key), os(value)),
@@ -3692,6 +3721,8 @@ mod tests {
             ("GH_TOKEN", "secret-gh"),
             ("GITHUB_TOKEN", "secret-github"),
             ("GITHUB_PAT", "secret-pat"),
+            ("GITHUB_APP_PRIVATE_KEY", "secret-app-key"),
+            ("GOOGLE_CLIENT_SECRET", "secret-google"),
             ("AWS_SECRET_ACCESS_KEY", "secret-aws"),
             ("ROOMIA_TOKEN", "secret-roomia"),
             ("RUSTUP_TOKEN", "secret-rustup"),
@@ -3713,6 +3744,7 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .env("ROOMIA_ROLE", "intern")
+                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/bus-socket")
                 .envs(secrets);
             #[cfg(unix)]
             {
@@ -3760,6 +3792,8 @@ mod tests {
         let mut copilot = printer();
         Config::default().env_args(&mut copilot, "copilot");
         crate::roles::remove_push_access(&mut copilot);
+        let mut agy = printer();
+        Config::default().env_args(&mut agy, "agy");
         // A merge test or the worker's verify script.
         let mut build = printer();
         crate::test_runner::restrict_build_env(&mut build);
@@ -3767,6 +3801,7 @@ mod tests {
             ("local", &mut local),
             ("claude", &mut claude),
             ("copilot", &mut copilot),
+            ("agy", &mut agy),
             ("build", &mut build),
         ] {
             let out = run(cmd);
@@ -3780,7 +3815,15 @@ mod tests {
                 );
             }
             assert!(!out.contains("secret-bytes"), "{name}:\n{out}");
-            assert!(out.contains("ROOMIA_ROLE=intern"), "{name}:\n{out}");
+            // The session bus is Copilot's keyring; nobody else gets it.
+            assert_eq!(
+                out.contains("bus-socket"),
+                name == "copilot",
+                "{name}:\n{out}"
+            );
+            if name != "build" {
+                assert!(out.contains("ROOMIA_ROLE=intern"), "{name}:\n{out}");
+            }
             assert!(
                 out.to_ascii_uppercase()
                     .contains("HTTPS_PROXY=HTTP://PROXY.INVALID:8080"),

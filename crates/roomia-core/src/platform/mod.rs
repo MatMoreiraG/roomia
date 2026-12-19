@@ -47,6 +47,7 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".docker",
     ".netrc",
     ".git-credentials",
+    ".config/git/credentials",
     ".password-store",
     // Package registry logins.
     ".cargo/credentials.toml",

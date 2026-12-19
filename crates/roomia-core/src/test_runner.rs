@@ -1156,10 +1156,7 @@ pub(crate) fn restrict_build_env(command: &mut Command) {
         "NVM_DIR",
         "PYENV_ROOT",
     ]
-    .iter()
-    .chain(crate::adapter::ROOMIA_VARS)
-    .copied()
-    .collect();
+    .to_vec();
     crate::adapter::restrict_env(command, &[], &names);
     for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"] {
         if let Some(value) = std::env::var_os(key) {

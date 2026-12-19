@@ -481,9 +481,9 @@ impl Audit {
 }
 
 /// Take away what lets Git or `gh` push, for a role that may not push: the SSH agent, password
-/// prompts and every GitHub token (`GH_*` or `GITHUB_*` holding `TOKEN` or `PAT`, any case), but
-/// the Copilot CLI's own login (`COPILOT_GITHUB_TOKEN`). It runs after the adapter's allow list,
-/// which may have set a token explicitly, so the removal wins.
+/// prompts and every `GH_*` and `GITHUB_*` variable (any case). The Copilot CLI's own login
+/// (`COPILOT_GITHUB_TOKEN`) stays, as Copilot needs it. It runs after the adapter's allow list,
+/// which may have set one explicitly, so the removal wins.
 pub(crate) fn remove_push_access(cmd: &mut Command) {
     let names: Vec<std::ffi::OsString> = std::env::vars_os()
         .map(|(key, _)| key)
@@ -491,9 +491,10 @@ pub(crate) fn remove_push_access(cmd: &mut Command) {
         .collect();
     for key in names {
         let upper = key.to_string_lossy().to_ascii_uppercase();
-        let token = (upper.starts_with("GH_") || upper.starts_with("GITHUB_"))
-            && (upper.contains("TOKEN") || upper.contains("PAT"));
-        if token || matches!(&*upper, "SSH_AUTH_SOCK" | "GIT_ASKPASS" | "SSH_ASKPASS") {
+        if upper.starts_with("GH_")
+            || upper.starts_with("GITHUB_")
+            || matches!(&*upper, "SSH_AUTH_SOCK" | "GIT_ASKPASS" | "SSH_ASKPASS")
+        {
             cmd.env_remove(key);
         }
     }
