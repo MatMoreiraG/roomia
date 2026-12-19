@@ -83,12 +83,10 @@ impl RoomiaApp {
         let rows = self.jobs.rows();
         let count = self.jobs.row_list().len();
         let body = match (self.shell.selected(), rows) {
-            (None, _) => message("Select a room to see its jobs.".into(), c.faint),
-            (Some(_), None) => message("Reading jobs...".into(), c.faint),
+            (None, _) => message(text::select_room().into(), c.faint),
+            (Some(_), None) => message(text::reading().into(), c.faint),
             (Some(_), Some(Err(error))) => message(error.clone().into(), c.bad),
-            (Some(_), Some(Ok(_))) if count == 0 => {
-                message("No jobs in this room yet.".into(), c.faint)
-            }
+            (Some(_), Some(Ok(_))) if count == 0 => message(text::empty().into(), c.faint),
             _ => uniform_list(
                 "jobs",
                 count,
@@ -113,13 +111,13 @@ impl RoomiaApp {
             .pb(px(s.small))
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
-            .child("History, newest first")
+            .child(text::history_heading())
             .child(div().flex_1())
             .when(count > 0, |el| {
                 el.child(if count == 1 {
-                    "1 job".to_owned()
+                    text::count_one().to_owned()
                 } else {
-                    format!("{count} jobs")
+                    text::count_many(count)
                 })
             });
         let list = div()
@@ -248,7 +246,7 @@ impl RoomiaApp {
                                     .flex_none()
                                     .text_size(px(s.text_small))
                                     .text_color(hsla(c.good))
-                                    .child("landed outside"),
+                                    .child(text::landed_outside()),
                             )
                         },
                     )
@@ -303,7 +301,7 @@ impl RoomiaApp {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(if landed_outside {
-                            "landed outside"
+                            text::landed_outside()
                         } else {
                             result_label(status)
                         }),
@@ -334,7 +332,7 @@ impl RoomiaApp {
             .flex_col()
             .gap(px(s.pad_small + s.small));
         let body = match self.jobs.detail(&id) {
-            None | Some(Loaded::Loading) => body.child(note(&theme, "Reading job...")),
+            None | Some(Loaded::Loading) => body.child(note(&theme, text::reading_one())),
             Some(Loaded::Failed(error)) => body.child(
                 div()
                     .text_size(px(s.text_label))
@@ -420,12 +418,12 @@ impl RoomiaApp {
             .gap(px(s.small))
             .child({
                 let id = id.clone();
-                button(&theme, "job-open-chat", "Open chat", true)
+                button(&theme, "job-open-chat", text::open_chat(), true)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_job_chat(&id, cx)))
             })
             .child({
                 let id = id.clone();
-                button(&theme, "job-copy-id", "Copy id", false).on_click(cx.listener(
+                button(&theme, "job-copy-id", text::copy_id(), false).on_click(cx.listener(
                     move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id.clone())),
                 ))
             });
@@ -436,9 +434,9 @@ impl RoomiaApp {
                     &theme,
                     "job-cancel",
                     if cancelling {
-                        "Cancelling…"
+                        text::cancelling()
                     } else {
-                        "Cancel"
+                        text::cancel()
                     },
                     false,
                 )
@@ -456,7 +454,7 @@ impl RoomiaApp {
                         div()
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.faint))
-                            .child("Diagnostics:"),
+                            .child(text::diagnostics()),
                     )
                     .child(
                         div()
@@ -469,7 +467,7 @@ impl RoomiaApp {
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.muted))
                             .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                            .child("Open log")
+                            .child(text::open_log())
                             .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&log))),
                     ),
             );
@@ -512,39 +510,41 @@ impl RoomiaApp {
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.accent_2))
                     .hover(|style| style.underline())
-                    .child("see the chat")
+                    .child(text::see_chat())
                     .on_click(cx.listener(move |this, _, _, cx| this.open_job_chat(&job_id, cx))),
             )
         };
 
-        body.child(field("Agent", agent))
+        body.child(field(text::field_agent(), agent))
             .child(field(
-                "Model",
+                text::field_model(),
                 job.model.as_deref().map(display_name).unwrap_or_else(dash),
             ))
             .child(field(
-                "Effort",
+                text::field_effort(),
                 job.effort
                     .map(|effort| effort.name().to_owned())
                     .unwrap_or_else(dash),
             ))
-            .when_some(job.role.clone(), |el, role| el.child(field("Role", role)))
-            .child(field("Started", local_time(job.started)))
+            .when_some(job.role.clone(), |el, role| {
+                el.child(field(text::field_role(), role))
+            })
+            .child(field(text::field_started(), local_time(job.started)))
             .child(field(
-                "Finished",
+                text::field_finished(),
                 job.finished.map(local_time).unwrap_or_else(dash),
             ))
             .child(field(
-                "Duration",
+                text::field_duration(),
                 against_estimate(seconds, job.estimate_minutes),
             ))
             .child(actions)
             .when_some(merge_note, |el, (note, color)| {
-                el.child(section("Merge"))
+                el.child(section(text::section_merge()))
                     .child(text(note).text_color(hsla(color)))
             })
             .when_some(diff, |el, diff| {
-                el.child(section("Changes"))
+                el.child(section(text::section_changes()))
                     .child(self.job_changed_files(diff, cx))
             })
             .when_some(self.jobs.command_error(&id, now), |el, error| {
@@ -556,11 +556,11 @@ impl RoomiaApp {
                 )
             })
             .when_some(error, |el, error| {
-                el.child(section("Error"))
+                el.child(section(text::section_error()))
                     .child(text(error).text_color(hsla(c.bad)))
             })
             .when(!job.quota_attempts.is_empty(), |el| {
-                el.child(section("Quota")).children(
+                el.child(section(text::section_quota())).children(
                     job.quota_attempts
                         .iter()
                         .map(|attempt| text(quota_line(attempt)).font(self.fonts.mono.clone())),
@@ -581,17 +581,17 @@ impl RoomiaApp {
                         .font(self.fonts.mono.clone())
                 }))
             })
-            .child(section("Task"))
+            .child(section(text::section_task()))
             .child(text(task_preview))
             .child(chat_link("job-task-chat", id.clone(), cx))
             .when_some(reply_preview, |el, (reply, _)| {
-                el.child(section("Reply"))
+                el.child(section(text::section_reply()))
                     .child(text(reply))
                     .child(chat_link("job-reply-chat", id.clone(), cx))
             })
             .when(detail.reply.is_none() && !status.pending(), |el| {
-                el.child(section("Reply"))
-                    .child(note(&theme, "No final reply was saved."))
+                el.child(section(text::section_reply()))
+                    .child(note(&theme, text::no_reply()))
             })
     }
 
@@ -755,6 +755,126 @@ impl RoomiaApp {
         })
         .detach();
         cx.notify();
+    }
+}
+
+mod text {
+    use roomia_i18n::t;
+
+    pub fn select_room() -> &'static str {
+        t("jobs.select_room", "Select a room to see its jobs.")
+    }
+
+    pub fn reading() -> &'static str {
+        t("jobs.reading", "Reading jobs...")
+    }
+
+    pub fn empty() -> &'static str {
+        t("jobs.empty", "No jobs in this room yet.")
+    }
+
+    pub fn history_heading() -> &'static str {
+        t("jobs.history_heading", "History, newest first")
+    }
+
+    pub fn count_one() -> &'static str {
+        t("jobs.count_one", "1 job")
+    }
+
+    pub fn count_many(count: usize) -> String {
+        t("jobs.count_many", "{count} jobs").replace("{count}", &count.to_string())
+    }
+
+    pub fn landed_outside() -> &'static str {
+        t("jobs.landed_outside", "landed outside")
+    }
+
+    pub fn reading_one() -> &'static str {
+        t("jobs.reading_one", "Reading job...")
+    }
+
+    pub fn open_chat() -> &'static str {
+        t("jobs.open_chat", "Open chat")
+    }
+
+    pub fn copy_id() -> &'static str {
+        t("jobs.copy_id", "Copy id")
+    }
+
+    pub fn cancelling() -> &'static str {
+        t("jobs.cancelling", "Cancelling…")
+    }
+
+    pub fn cancel() -> &'static str {
+        t("jobs.cancel", "Cancel")
+    }
+
+    pub fn diagnostics() -> &'static str {
+        t("jobs.diagnostics", "Diagnostics:")
+    }
+
+    pub fn open_log() -> &'static str {
+        t("jobs.open_log", "Open log")
+    }
+
+    pub fn see_chat() -> &'static str {
+        t("jobs.see_chat", "see the chat")
+    }
+
+    pub fn field_agent() -> &'static str {
+        t("jobs.field.agent", "Agent")
+    }
+
+    pub fn field_model() -> &'static str {
+        t("jobs.field.model", "Model")
+    }
+
+    pub fn field_effort() -> &'static str {
+        t("jobs.field.effort", "Effort")
+    }
+
+    pub fn field_role() -> &'static str {
+        t("jobs.field.role", "Role")
+    }
+
+    pub fn field_started() -> &'static str {
+        t("jobs.field.started", "Started")
+    }
+
+    pub fn field_finished() -> &'static str {
+        t("jobs.field.finished", "Finished")
+    }
+
+    pub fn field_duration() -> &'static str {
+        t("jobs.field.duration", "Duration")
+    }
+
+    pub fn section_merge() -> &'static str {
+        t("jobs.section.merge", "Merge")
+    }
+
+    pub fn section_changes() -> &'static str {
+        t("jobs.section.changes", "Changes")
+    }
+
+    pub fn section_error() -> &'static str {
+        t("jobs.section.error", "Error")
+    }
+
+    pub fn section_quota() -> &'static str {
+        t("jobs.section.quota", "Quota")
+    }
+
+    pub fn section_task() -> &'static str {
+        t("jobs.section.task", "Task")
+    }
+
+    pub fn section_reply() -> &'static str {
+        t("jobs.section.reply", "Reply")
+    }
+
+    pub fn no_reply() -> &'static str {
+        t("jobs.no_reply", "No final reply was saved.")
     }
 }
 
