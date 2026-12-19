@@ -1276,6 +1276,10 @@ impl Step<'_> {
         );
         self.phase("merging");
         for command in &run.commands {
+            if let Some(first) = &command.first_failure {
+                self.log.line("first run failed:");
+                self.log.raw(first);
+            }
             self.log.line(format!(
                 "$ {} (in {}): {}{}{}",
                 command.command,
@@ -2543,6 +2547,7 @@ mod tests {
                 killed,
                 low_memory,
                 retried: false,
+                first_failure: None,
                 excerpt: String::new(),
                 counts: None,
             }],

@@ -1268,6 +1268,7 @@ mod tests {
                 status: Some(101),
                 timed_out: false,
                 retried: true,
+                first_failure: None,
                 excerpt: excerpt.into(),
                 counts: None,
             }],
@@ -1576,6 +1577,7 @@ mod tests {
             killed: false,
             low_memory: false,
             retried: false,
+            first_failure: None,
             excerpt: excerpt.into(),
             counts: None,
         };
