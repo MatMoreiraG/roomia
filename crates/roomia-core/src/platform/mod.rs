@@ -55,7 +55,31 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".yarnrc.yml",
     ".pypirc",
     ".gem/credentials",
+    ".m2/settings.xml",
+    ".gradle/gradle.properties",
+    ".config/pip/pip.conf",
+    ".terraform.d/credentials.tfrc.json",
+    ".config/hub",
+    ".config/github-copilot",
+    ".vault-token",
+    ".pgpass",
 ];
+
+/// Whether a secret path resolved to a device (a dotfile pointed at `/dev/null`): nothing to hide.
+pub(crate) fn is_device(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|meta| {
+            meta.file_type().is_char_device() || meta.file_type().is_block_device()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
 
 /// Secrets outside the home's usual places: Cargo's login under a custom `CARGO_HOME`.
 pub(crate) fn extra_secret_paths() -> Vec<PathBuf> {

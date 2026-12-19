@@ -392,6 +392,9 @@ fn hidden_paths(
         let Some(resolved) = canonical(&path)? else {
             continue;
         };
+        if super::is_device(&resolved) {
+            continue;
+        }
         valid_mount(&resolved)?;
         if agent_dirs.iter().any(|dir| resolved.starts_with(dir)) {
             continue;
@@ -764,6 +767,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("contains the room or workspace"));
+        Ok(())
+    }
+
+    /// A secret dotfile linked to a device (`.npmrc -> /dev/null`) has nothing to hide and must
+    /// not stop the sandbox.
+    #[cfg(unix)]
+    #[test]
+    fn secrets_linked_to_a_device_are_skipped() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::os::unix::fs::symlink("/dev/null", home.path().join(".npmrc"))?;
+        let mounts = HomeMounts {
+            home: home.path(),
+            mode: SandboxHome::HideSecrets,
+            hide: &[],
+        };
+        let hidden = hidden_paths(&mounts, &[], &[])?;
+        assert!(
+            !hidden.iter().any(|path| path.ends_with(".npmrc")),
+            "{hidden:?}"
+        );
         Ok(())
     }
 

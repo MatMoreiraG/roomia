@@ -328,7 +328,7 @@ pub(crate) fn supports_compact(room: &Room, limit: u64, config: &Config) -> bool
 
 /// A variable of the Claude Code session roomia runs in (`CLAUDECODE`, `CLAUDE_CODE_*`), which a
 /// child Claude must not inherit. Windows ignores case in variable names.
-fn claude_session_var(key: &std::ffi::OsStr) -> bool {
+pub(crate) fn claude_session_var(key: &std::ffi::OsStr) -> bool {
     let key = key.to_string_lossy();
     let key = if cfg!(windows) {
         key.to_ascii_uppercase()

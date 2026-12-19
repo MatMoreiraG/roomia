@@ -492,6 +492,9 @@ const BASE_ENV: &[&str] = &[
     "PUBLIC",
     "HOMEDRIVE",
     "HOMEPATH",
+    // Python's `getpass.getuser()` fails on Windows without it; the home's path names the user
+    // anyway.
+    "USERNAME",
     "OS",
     "PROCESSOR_ARCHITECTURE",
     "PROCESSOR_IDENTIFIER",
@@ -559,8 +562,8 @@ fn without_userinfo(url: &str) -> Option<String> {
 
 /// Restrict the inherited environment of `cmd` to `BASE_ENV`, the variables starting with one of
 /// `prefixes` and those named in `names`. Variables already set (or removed) on `cmd` stay as they
-/// are. A proxy URL keeps its host but loses any user name and password (one that isn't text is
-/// dropped).
+/// are. A proxy URL keeps its host but loses any user name and password; one that isn't text,
+/// or still holds an `@` after that, is dropped.
 ///
 /// The variables kept by a prefix or a name are set on `cmd` explicitly, so a sandbox that wraps
 /// it (which passes on only `BASE_ENV` and what the command sets) hands them on too.
@@ -574,13 +577,18 @@ pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[&str], names: &[&str])
         }
         let proxy = PROXY_VARS.iter().any(|name| key.eq_ignore_ascii_case(name));
         if proxy {
-            match value.to_str() {
-                Some(url) => {
-                    if let Some(clean) = without_userinfo(url) {
+            // Fail closed: an `@` left after cleaning may still be a login (a password with an
+            // unencoded `/`, `?` or `#`), so such a value is dropped.
+            match value
+                .to_str()
+                .map(|url| without_userinfo(url).unwrap_or(url.to_owned()))
+            {
+                Some(clean) if !clean.contains('@') => {
+                    if clean.as_str() != value {
                         cmd.env(key, clean);
                     }
                 }
-                None => {
+                _ => {
                     cmd.env_remove(key);
                 }
             }
@@ -3601,9 +3609,23 @@ mod tests {
             ("socks5://a@b@proxy", Some("socks5://proxy")),
             ("http://proxy:8080", None),
             ("http://proxy/path@x", None),
+            ("http://u:p@[::1]:8080", Some("http://[::1]:8080")),
         ] {
             assert_eq!(without_userinfo(url).as_deref(), clean, "{url}");
         }
+    }
+
+    /// A Claude Code session's variables, in any case on Windows.
+    #[test]
+    fn claude_session_variables_are_found_in_any_case_on_windows() {
+        use crate::adapters::claude::claude_session_var as session;
+        assert!(session(std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN")));
+        assert!(session(std::ffi::OsStr::new("CLAUDECODE")));
+        assert_eq!(
+            session(std::ffi::OsStr::new("claude_code_oauth_token")),
+            cfg!(windows)
+        );
+        assert!(!session(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR")));
     }
 
     #[test]
@@ -3641,6 +3663,9 @@ mod tests {
             ("ANTHROPIC_AUTH_TOKEN", "secret-auth"),
             ("CLAUDE_CODE_OAUTH_TOKEN", "secret-oauth"),
             ("HTTPS_PROXY", "http://user:secret-proxy@proxy.invalid:8080"),
+            // Passwords with an unencoded `?`, `/` or `#`: dropped whole.
+            ("http_proxy", "http://bob:secret-q?t@proxy.invalid:8080"),
+            ("ALL_PROXY", "socks5://bob:secret-h#t@proxy.invalid:1080"),
         ];
         if std::env::var_os(CHILD).is_none() {
             let mut child = Command::new(std::env::current_exe().unwrap());
@@ -3701,14 +3726,24 @@ mod tests {
         for key in crate::roles::NO_PUSH_VARS {
             copilot.env_remove(key);
         }
+        // A merge test or the worker's verify script.
+        let mut build = printer();
+        crate::test_runner::restrict_build_env(&mut build);
         for (name, cmd) in [
             ("local", &mut local),
             ("claude", &mut claude),
             ("copilot", &mut copilot),
+            ("build", &mut build),
         ] {
             let out = run(cmd);
             for (_, value) in secrets {
-                assert!(!out.contains(value), "{name} got {value}:\n{out}");
+                let secret = value
+                    .split(['@', ':'])
+                    .find(|part| part.starts_with("secret"));
+                assert!(
+                    !out.contains(secret.unwrap_or(value)),
+                    "{name} got {value}:\n{out}"
+                );
             }
             assert!(!out.contains("secret-bytes"), "{name}:\n{out}");
             assert!(out.contains("ROOMIA_ROLE=intern"), "{name}:\n{out}");

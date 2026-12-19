@@ -1011,6 +1011,9 @@ fn hidden_paths(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
+        if super::is_device(&resolved) {
+            continue;
+        }
         valid_mount(&resolved)?;
         if agent_dirs.iter().any(|dir| resolved.starts_with(dir)) {
             continue;
