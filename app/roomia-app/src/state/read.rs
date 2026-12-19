@@ -583,13 +583,15 @@ mod tests {
         use crate::state::{job_read, panes, settings};
 
         let temp = tempfile::tempdir().unwrap();
+        // Recorded paths are real paths (`/private/var` on macOS).
+        let base = roomia_platform::fs::canonicalize(temp.path()).unwrap();
         if isolated_rename(
             "state::read::tests::external_rename_keeps_the_room_and_its_app_state",
-            temp.path(),
+            base.as_path(),
         ) {
             return;
         }
-        let old_project = temp.path().join("old-project");
+        let old_project = base.as_path().join("old-project");
         fs::create_dir(&old_project).unwrap();
         let fixture =
             Room::init_with_workspace(old_project.join(".roomia"), Some(&old_project)).unwrap();
@@ -612,8 +614,8 @@ mod tests {
         let mut settings = roomia_core::settings::Settings::default();
         settings.startup.room = "last".to_owned();
         let layout_path = state.join("layout.toml");
-        let other = Room::init(temp.path().join("other")).unwrap();
-        let hidden = Room::init(temp.path().join("hidden")).unwrap();
+        let other = Room::init(base.as_path().join("other")).unwrap();
+        let hidden = Room::init(base.as_path().join("hidden")).unwrap();
         let mut layout = panes::Layout::single(other.path().to_owned());
         assert!(layout.open(hidden.path().to_owned(), 1));
         assert!(layout.minimize(1));
@@ -640,10 +642,8 @@ mod tests {
             room_id: None,
         };
         leaders::remember_start(&leaders_dir, &record, None).unwrap();
-        let project = temp.path().join("renamed-project");
+        let project = base.as_path().join("renamed-project");
         fs::rename(&old_project, &project).unwrap();
-        // Rooms are listed by their real path (`/private/var` on macOS).
-        let project = roomia_platform::fs::canonicalize(&project).unwrap();
         let new = project.join(".roomia");
         let (entries, _) = rooms(false);
         let entries = entries.unwrap();
