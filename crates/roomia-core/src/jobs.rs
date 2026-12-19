@@ -4570,6 +4570,9 @@ impl Jobs {
         if let Some(message) = stopped_message(job) {
             entry["message"] = message.into();
         }
+        if let Some(reason) = &job.outside_plan_reason {
+            entry["reason"] = reason.as_str().into();
+        }
         entry
     }
 
@@ -5059,6 +5062,9 @@ impl Jobs {
             result["id"] = job.id.clone().into();
             result["chair"] = job.chair.into();
             result["label"] = job.label().into();
+            if let Some(reason) = &job.outside_plan_reason {
+                result["reason"] = reason.as_str().into();
+            }
             if result["account"].is_null() && !job.handoff {
                 result["account"] = job.account.as_deref().unwrap_or(&job.agent).into();
             }
@@ -5774,6 +5780,7 @@ impl Jobs {
             "limit": (job.status == Status::Running).then(|| self.limit_info(job)).flatten(),
             "overrun": job.overrun, "decision": job.decision,
             "plan_id": job.plan_id, "plan_task": job.plan_task,
+            "reason": job.outside_plan_reason,
             "outside_plan_reason": job.outside_plan_reason,
             "model_reason": job.model_reason,
             "parent_session": job.parent_session,

@@ -1604,7 +1604,8 @@ fn call_tool(
 fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
     let (room, args, connection, write) = (cx.room, cx.args, cx.connection, cx.write);
     can_delegate()?;
-    let plan = calls::PlanMembership::from_mcp(&args["plan"], args["reason"].as_str())?;
+    let (ask, reason) = cx.ask()?;
+    let plan = calls::PlanMembership::from_mcp(&args["plan"], reason.as_deref())?;
     let model = args
         .get("model")
         .map(|_| cx.string("model").map(str::to_owned))
@@ -1701,7 +1702,6 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
         let instance = instances::Instance::resolve(room, &settings, name)?;
         settings.validate_call_role(&policy, instance.name(), role)?;
     }
-    let (ask, reason) = cx.ask()?;
     let mut extra_warnings = Vec::new();
     if let Some(name) = name.filter(|name| *name != "auto")
         && let Ok((setup, _)) = briefing::estimate_inputs(room, connection.client().as_deref())

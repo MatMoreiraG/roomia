@@ -449,9 +449,8 @@ impl PlanMembership {
     }
 
     fn outside(reason: Option<&str>) -> Option<Self> {
-        let reason = reason
-            .filter(|reason| !reason.contains(['\r', '\n']))?
-            .trim();
+        // The record and the lists show the reason on one line: keep its first.
+        let reason = reason?.lines().next()?.trim();
         let reason = roomia_core::call_policy::validate_outside_plan_reason(reason).ok()?;
         Some(Self::Outside(reason.to_owned()))
     }
@@ -1749,6 +1748,51 @@ fn collect_notices(
     }
 }
 
+/// What the receipt says about the values the call took from the account's `call_defaults`
+/// because it passed no `model` or `effort`: "model and effort inherited from call_defaults".
+fn inherited_defaults(cx: &CallContext, options: &Options, first: &Attempt) -> Option<String> {
+    let fallback;
+    let general = match &cx.settings_file {
+        Some(file) => file.settings(),
+        None => {
+            fallback = GeneralSettings::default();
+            &fallback
+        }
+    };
+    let call_defaults = &general.call_defaults;
+    let account = first.config.account_name(first.agent.name());
+    let name = first.instance_name();
+    let mut inherited = Vec::new();
+    if options.model.is_none() && first.config.model.is_some() {
+        let listed = [account, name].into_iter().any(|key| {
+            call_defaults
+                .get(key)
+                .and_then(|entry| entry.first_model())
+                .is_some_and(|model| Some(model) == first.config.model.as_deref())
+        });
+        if first.config.model_row.is_some() || listed {
+            inherited.push("model");
+        }
+    }
+    if options.effort.is_none() && first.config.effort.is_some() {
+        let default = call_defaults
+            .get(account)
+            .and_then(|entry| entry.effort.as_deref())
+            .and_then(|value| value.parse::<Effort>().ok());
+        if default.is_some() && default == first.config.effort {
+            inherited.push("effort");
+        }
+    }
+    match inherited.len() {
+        0 => None,
+        1 => Some(format!("{} inherited from call_defaults", inherited[0])),
+        _ => Some(format!(
+            "{} inherited from call_defaults",
+            inherited.join(" and ")
+        )),
+    }
+}
+
 /// Start the job, in the background or waiting for it, and attach the warnings to the reply.
 #[allow(clippy::too_many_arguments)]
 fn start_job(
@@ -1772,6 +1816,7 @@ fn start_job(
         ..
     } = *cx;
     let first = attempts.first().context("no agent to call")?;
+    let inherited = inherited_defaults(cx, &options, first);
     let model_reason = options.model_reason.as_deref().and_then(clean_model_reason);
     let warning = warnings
         .iter()
@@ -1843,6 +1888,9 @@ fn start_job(
     let mut result = result;
     if let Ok(value) = result.as_mut() {
         shell.add_to(value);
+        if let Some(note) = inherited {
+            value["inherited"] = note.into();
+        }
     }
     if background
         && let Ok(value) = result.as_mut()

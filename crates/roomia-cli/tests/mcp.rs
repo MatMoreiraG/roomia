@@ -10495,6 +10495,58 @@ fn direct_calls_take_optional_plan_membership_and_record_it_in_status() -> Resul
 }
 
 #[test]
+fn a_plain_reason_is_kept_and_inherited_defaults_are_named_on_the_receipt() -> Result<()> {
+    let fixture = WorktreeFixture::new(false, "off")?;
+    let room = &fixture.room;
+    let invoke = |name, args| -> Result<Value> {
+        Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    write_call_defaults(
+        fixture.root.path(),
+        json!({"chair-a": {"model": "default-model", "effort": "high", "approved_models": ["explicit-model"]}}),
+    )?;
+    let call = |args| invoke("call_agent", args);
+
+    // A plain reason is kept on the job record and shown as `reason` in the jobs list
+    // and in job_result.
+    let reason = "triage the flaky fixture test";
+    let started = data(&call(json!({
+        "agent": "chair-a", "task": "triage", "reason": reason, "background": true
+    }))?);
+    let id = started["id"].as_str().context("missing job id")?;
+    wait_until_settled(room, id)?;
+    let jobs = roomia_core::jobs::Jobs::new(room);
+    assert_eq!(jobs.status(Some(&format!("id {id}")))?["reason"], reason);
+    let listed = jobs
+        .overview()?
+        .into_iter()
+        .find(|job| job["id"] == id)
+        .context("job missing from the jobs list")?;
+    assert_eq!(listed["reason"], reason);
+    let result = data(&invoke("job_result", json!({"id": id}))?);
+    assert_eq!(result["reason"], reason);
+
+    // No model or effort: the account's call_defaults are used and the receipt says so.
+    let inherited = data(&call(json!({
+        "agent": "chair-a", "task": "triage", "background": true
+    }))?);
+    assert_eq!(inherited["model"], "default-model");
+    assert_eq!(inherited["effort"], "high");
+    assert_eq!(
+        inherited["inherited"],
+        "model and effort inherited from call_defaults"
+    );
+
+    // An explicit model is kept; only the effort is inherited.
+    let explicit = data(&call(json!({
+        "agent": "chair-a", "task": "triage", "model": "explicit-model", "background": true
+    }))?);
+    assert_eq!(explicit["model"], "explicit-model");
+    assert_eq!(explicit["inherited"], "effort inherited from call_defaults");
+    Ok(())
+}
+
+#[test]
 fn a_plan_runs_disjoint_parts_together_and_orders_the_overlapping_one() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let room_toml = fixture.room.path().join("room.toml");
