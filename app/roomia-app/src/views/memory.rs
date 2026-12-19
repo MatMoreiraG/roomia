@@ -1110,7 +1110,7 @@ impl RoomiaApp {
         {
             card = card
                 .child(line(words::stale_section(
-                    section,
+                    &section,
                     &thousands(count as u64),
                 )))
                 .child(
