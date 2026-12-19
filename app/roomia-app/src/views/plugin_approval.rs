@@ -13,10 +13,10 @@ use crate::{
     theme::Theme,
 };
 
-const CHOICES: [(Answer, &str); 3] = [
-    (Answer::AllowOnce, "Allow once"),
-    (Answer::Deny, "Deny"),
-    (Answer::AllowForSession, "Allow for this session"),
+const CHOICES: [(Answer, fn() -> &'static str); 3] = [
+    (Answer::AllowOnce, text::allow_once),
+    (Answer::Deny, text::deny),
+    (Answer::AllowForSession, text::allow_for_session),
 ];
 
 pub(super) struct ApprovalDialog {
@@ -40,7 +40,7 @@ impl ApprovalDialog {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Plugin approval".into()),
+                    title: Some(text::title().into()),
                     ..Default::default()
                 }),
                 kind: WindowKind::Dialog,
@@ -164,11 +164,11 @@ impl Render for ApprovalDialog {
                                         .text_color(hsla(c.muted))
                                         .child(request.plugin_id.clone()),
                                 )
-                                .child(format!("Permission: {}", request.permission))
+                                .child(text::permission(&request.permission))
                                 .child(request.summary.clone()),
                         ),
                 )
-                .child(format!("{} s left", self.seconds))
+                .child(text::seconds_left(self.seconds))
                 .child(
                     div().flex().flex_wrap().gap(px(s.small)).children(
                         CHOICES
@@ -176,7 +176,7 @@ impl Render for ApprovalDialog {
                             .enumerate()
                             .map(|(index, (answer, label))| {
                                 let focus = &self.focus[index];
-                                button(theme, ("plugin-approval-answer", index), label, false)
+                                button(theme, ("plugin-approval-answer", index), label(), false)
                                     .track_focus(focus)
                                     .when(focus.is_focused(window), |el| {
                                         el.border_color(hsla(c.accent))
@@ -188,5 +188,38 @@ impl Render for ApprovalDialog {
                     ),
                 )
             })
+    }
+}
+
+mod text {
+    use roomia_i18n::t;
+
+    pub fn allow_once() -> &'static str {
+        t("plugin_approval.allow_once", "Allow once")
+    }
+
+    pub fn deny() -> &'static str {
+        t("plugin_approval.deny", "Deny")
+    }
+
+    pub fn allow_for_session() -> &'static str {
+        t(
+            "plugin_approval.allow_for_session",
+            "Allow for this session",
+        )
+    }
+
+    pub fn title() -> &'static str {
+        t("plugin_approval.title", "Plugin approval")
+    }
+
+    pub fn permission(permission: &str) -> String {
+        t("plugin_approval.permission", "Permission: {permission}")
+            .replace("{permission}", permission)
+    }
+
+    pub fn seconds_left(seconds: u64) -> String {
+        t("plugin_approval.seconds_left", "{seconds} s left")
+            .replace("{seconds}", &seconds.to_string())
     }
 }

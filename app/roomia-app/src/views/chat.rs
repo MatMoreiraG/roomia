@@ -180,7 +180,7 @@ fn read_meta(room: &roomia_core::room::Room, job_id: &str) -> Result<Meta, Strin
     let job = view::job_view(room, job_id, Utc::now()).map_err(|error| format!("{error:#}"))?;
     Ok(Meta {
         info: Info {
-            chair: job.chair.map(|n| format!("Chair {n}")).unwrap_or_default(),
+            chair: job.chair.map(text::chair).unwrap_or_default(),
             agent: job.agent.clone(),
             role: job.role.clone().unwrap_or_default(),
         },
@@ -692,7 +692,7 @@ impl RoomiaApp {
                 }
             }
             Err(error) => {
-                self.chat_toast(format!("Could not read job {job_id}: {error}"), cx);
+                self.chat_toast(text::could_not_read_job(job_id, &error), cx);
                 None
             }
         };
@@ -803,20 +803,12 @@ impl RoomiaApp {
             ChatEvent::Back => self.close_chat(cx),
             ChatEvent::LoadEarlier => {
                 // The reader keeps the window it started with, so there is nothing more to read.
-                self.chat_toast(
-                    "Only the last part of a long log is kept; the full log is in the job folder"
-                        .into(),
-                    cx,
-                );
+                self.chat_toast(text::log_truncated().into(), cx);
             }
             ChatEvent::StopJob => {
                 // The cancel question lives on the chair tile, which the chat covers: name the job
                 // and leave Cancel on the Jobs tab as the way.
-                let text = format!(
-                    "Job {} can be cancelled from the Jobs tab",
-                    chat.state.job_id
-                );
-                self.chat_toast(text, cx);
+                self.chat_toast(text::cancel_in_jobs_tab(&chat.state.job_id), cx);
             }
             ChatEvent::OpenDiff(_) => {}
         }
@@ -939,6 +931,38 @@ impl RoomiaApp {
         } else {
             clip.child(view).into_any_element()
         })
+    }
+}
+
+mod text {
+    use roomia_i18n::t;
+
+    pub fn chair(n: usize) -> String {
+        t("chat.chair", "Chair {n}").replace("{n}", &n.to_string())
+    }
+
+    pub fn could_not_read_job(job_id: &str, error: &str) -> String {
+        t(
+            "chat.could_not_read_job",
+            "Could not read job {job_id}: {error}",
+        )
+        .replace("{job_id}", job_id)
+        .replace("{error}", error)
+    }
+
+    pub fn log_truncated() -> &'static str {
+        t(
+            "chat.log_truncated",
+            "Only the last part of a long log is kept; the full log is in the job folder",
+        )
+    }
+
+    pub fn cancel_in_jobs_tab(job_id: &str) -> String {
+        t(
+            "chat.cancel_in_jobs_tab",
+            "Job {job_id} can be cancelled from the Jobs tab",
+        )
+        .replace("{job_id}", job_id)
     }
 }
 
