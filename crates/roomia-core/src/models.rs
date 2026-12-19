@@ -786,21 +786,7 @@ pub(crate) fn capture_catalog_result<T>(
 }
 
 fn parse_cursor(text: &str) -> Option<Vec<String>> {
-    let mut models = Vec::new();
-    for line in text.lines() {
-        let Some((id, _)) = line.trim().split_once(" - ") else {
-            continue;
-        };
-        let id = id.trim();
-        if !id.is_empty()
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
-            && !models.iter().any(|known| known == id)
-        {
-            models.push(id.to_owned());
-        }
-    }
+    let models = cursor::parse_models(text);
     (!models.is_empty()).then_some(models)
 }
 

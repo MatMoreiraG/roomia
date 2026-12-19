@@ -348,7 +348,9 @@ fn main() -> ExitCode {
 /// out or reports no GPU, the app prints one line, undoes the variables it set and goes on with
 /// `integrated`; the `GPU=` line then says `probe failed`. At startup, `auto` uses `integrated` on battery
 /// and selects a discrete card on mains when one is available. In other cases the renderer
-/// chooses the card.
+/// chooses the card. The variables the app sets are recorded in `ROOMIA_GPU_SET` so a child
+/// instance started from an integrated terminal clears inherited app choices while keeping any
+/// the user set or changed.
 mod gpu {
     use std::{
         env, fs,
@@ -361,6 +363,7 @@ mod gpu {
     const INTEL: u32 = 0x8086;
     const NVIDIA: u32 = 0x10de;
     const AMD: u32 = 0x1002;
+    const MARKER: &str = "ROOMIA_GPU_SET";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Preference {
@@ -470,6 +473,7 @@ mod gpu {
 
     /// The process environment as `prepare` uses it; tests pass a fake.
     pub trait Vars {
+        fn get(&self, name: &str) -> Option<String>;
         fn is_set(&self, name: &str) -> bool;
         fn set(&mut self, name: &'static str, value: &str);
         fn remove(&mut self, name: &str);
@@ -478,6 +482,10 @@ mod gpu {
     struct ProcessVars;
 
     impl Vars for ProcessVars {
+        fn get(&self, name: &str) -> Option<String> {
+            env::var(name).ok()
+        }
+
         fn is_set(&self, name: &str) -> bool {
             env::var_os(name).is_some()
         }
@@ -610,7 +618,57 @@ mod gpu {
 
     type Wanted<'a> = &'a dyn Fn(&Card, Preference) -> Vec<(&'static str, String)>;
 
+    /// Removes GPU variables that an earlier roomia-app set and the user did not change.
+    fn clear_inherited(vars: &mut dyn Vars) {
+        let Some(raw) = vars.get(MARKER) else {
+            return;
+        };
+        if let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(&raw) {
+            for (name, recorded) in pairs {
+                if vars.get(&name).as_deref() == Some(recorded.as_str()) {
+                    vars.remove(&name);
+                }
+            }
+        }
+        vars.remove(MARKER);
+    }
+
+    /// Records the variables `choice` set so a child process can distinguish them from user edits.
+    fn write_marker(vars: &mut dyn Vars, choice: &Choice) {
+        if choice.set.is_empty() {
+            return;
+        }
+        let pairs: Vec<(&'static str, String)> = choice
+            .set
+            .iter()
+            .filter_map(|&name| vars.get(name).map(|value| (name, value)))
+            .collect();
+        if !pairs.is_empty()
+            && let Ok(encoded) = serde_json::to_string(&pairs)
+        {
+            vars.set(MARKER, &encoded);
+        }
+    }
+
     fn decide(
+        requested: Preference,
+        cards: &[Card],
+        power: PowerInfo,
+        wanted: Wanted,
+        vars: &mut dyn Vars,
+        probe: Probe,
+    ) -> Choice {
+        if probe.is_some() {
+            clear_inherited(vars);
+        }
+        let choice = decide_choice(requested, cards, power, wanted, vars, probe);
+        if probe.is_some() {
+            write_marker(vars, &choice);
+        }
+        choice
+    }
+
+    fn decide_choice(
         requested: Preference,
         cards: &[Card],
         power: PowerInfo,
@@ -962,6 +1020,9 @@ mod gpu {
         struct FakeVars(std::collections::BTreeMap<String, String>);
 
         impl Vars for FakeVars {
+            fn get(&self, name: &str) -> Option<String> {
+                self.0.get(name).cloned()
+            }
             fn is_set(&self, name: &str) -> bool {
                 self.0.contains_key(name)
             }
@@ -1112,6 +1173,57 @@ mod gpu {
                 vars.0.get("ZED_DEVICE_ID").map(String::as_str),
                 Some("2d98")
             );
+        }
+
+        #[test]
+        fn inherited_variables_with_matching_marker_are_cleared_and_rechosen() {
+            let mut vars = FakeVars::default();
+            let (first, _) = run(Preference::Integrated, Power::Mains, &mut vars, &works);
+            assert_eq!(first.set, ["ZED_DEVICE_ID"]);
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("a7ab"));
+            assert!(vars.is_set(MARKER));
+
+            let (second, _) = run(Preference::Discrete, Power::Mains, &mut vars, &works);
+            assert!(second.kept.is_empty());
+            assert_eq!(second.set, ["ZED_DEVICE_ID"]);
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("2d98"));
+            assert_eq!(
+                vars.get(MARKER).as_deref(),
+                Some(r#"[["ZED_DEVICE_ID","2d98"]]"#)
+            );
+
+            let (fallback, _) = run(Preference::Discrete, Power::Mains, &mut vars, &fails);
+            assert!(fallback.probe_failed);
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("a7ab"));
+            assert_eq!(
+                vars.get(MARKER).as_deref(),
+                Some(r#"[["ZED_DEVICE_ID","a7ab"]]"#)
+            );
+        }
+
+        #[test]
+        fn variable_whose_value_differs_from_marker_is_kept() {
+            let mut vars = FakeVars::default();
+            run(Preference::Integrated, Power::Mains, &mut vars, &works);
+            vars.set("ZED_DEVICE_ID", "beef");
+
+            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &works);
+            assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
+            assert!(choice.set.is_empty());
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
+            assert!(!vars.is_set(MARKER));
+        }
+
+        #[test]
+        fn variables_with_no_marker_are_kept() {
+            let mut vars = FakeVars::default();
+            vars.set("ZED_DEVICE_ID", "beef");
+
+            let (choice, _) = run(Preference::Integrated, Power::Mains, &mut vars, &works);
+            assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
+            assert!(choice.set.is_empty());
+            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
+            assert!(!vars.is_set(MARKER));
         }
 
         #[test]
