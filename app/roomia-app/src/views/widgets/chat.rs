@@ -21,6 +21,53 @@ use crate::{
 };
 use roomia_core::chat::{ChatItem, ChatKind, CommandStatus, FileOp};
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn who_leader() -> &'static str {
+        t("widget_chat.who_leader", "Task")
+    }
+    pub fn thinking() -> &'static str {
+        t("widget_chat.thinking", "thinking")
+    }
+    pub fn unexpected() -> &'static str {
+        t("widget_chat.unexpected", "• unexpected")
+    }
+    pub fn exit_code(code: &str) -> String {
+        t("widget_chat.exit_code", "exit {code}").replace("{code}", code)
+    }
+    pub fn load_earlier() -> &'static str {
+        t("widget_chat.load_earlier", "Load earlier")
+    }
+    pub fn new_messages() -> &'static str {
+        t("widget_chat.new_messages", "New messages")
+    }
+    pub fn hide_content() -> &'static str {
+        t("widget_chat.hide_content", "Hide content")
+    }
+    pub fn stop_job() -> &'static str {
+        t("widget_chat.stop_job", "Stop job")
+    }
+    pub fn status_requested() -> &'static str {
+        t("widget_chat.status.requested", "requested")
+    }
+    pub fn status_running() -> &'static str {
+        t("widget_chat.status.running", "running")
+    }
+    pub fn status_completed() -> &'static str {
+        t("widget_chat.status.completed", "completed")
+    }
+    pub fn status_failed() -> &'static str {
+        t("widget_chat.status.failed", "failed")
+    }
+    pub fn status_denied() -> &'static str {
+        t("widget_chat.status.denied", "denied")
+    }
+    pub fn status_unknown() -> &'static str {
+        t("widget_chat.status.unknown", "unknown")
+    }
+}
+
 /// Below this usable width bubbles take the full width and carry a small label.
 pub const COMPACT_BELOW: f32 = 480.0;
 /// Number of typing dots.
@@ -101,12 +148,12 @@ pub fn status_glyph(status: CommandStatus) -> &'static str {
 
 pub fn status_label(status: CommandStatus) -> &'static str {
     match status {
-        CommandStatus::Requested => "requested",
-        CommandStatus::Running => "running",
-        CommandStatus::Completed => "completed",
-        CommandStatus::Failed => "failed",
-        CommandStatus::Denied => "denied",
-        CommandStatus::Unknown => "unknown",
+        CommandStatus::Requested => words::status_requested(),
+        CommandStatus::Running => words::status_running(),
+        CommandStatus::Completed => words::status_completed(),
+        CommandStatus::Failed => words::status_failed(),
+        CommandStatus::Denied => words::status_denied(),
+        CommandStatus::Unknown => words::status_unknown(),
     }
 }
 
@@ -183,7 +230,11 @@ pub fn bubble(ctx: &ChatCtx, leader: bool, text: &str, final_: bool) -> AnyEleme
     } else {
         theme.agent_bubble()
     };
-    let who = if leader { "Task" } else { ctx.agent_name };
+    let who = if leader {
+        words::who_leader()
+    } else {
+        ctx.agent_name
+    };
     let body = div()
         .w(px(width))
         .max_w_full()
@@ -232,7 +283,7 @@ fn line_of(item: &ChatItem) -> Option<Line> {
         } => {
             let mut meta = status_label(*status).to_owned();
             if let Some(code) = exit_code {
-                meta.push_str(&format!(" · exit {code}"));
+                meta.push_str(&format!(" · {}", words::exit_code(&code.to_string())));
             }
             Some(Line {
                 glyph: status_glyph(*status),
@@ -316,7 +367,7 @@ fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyEle
                     .flex_none()
                     .text_size(px(theme.sizes.text_small))
                     .text_color(hsla(c.warn))
-                    .child("• unexpected"),
+                    .child(words::unexpected()),
             )
         });
     let stand_out = line.alert.is_some();
@@ -458,7 +509,7 @@ pub fn thinking(ctx: &ChatCtx) -> AnyElement {
         .px(px(theme.sizes.pad_small))
         .text_size(px(theme.sizes.text_small))
         .text_color(hsla(c.muted))
-        .child("thinking")
+        .child(words::thinking())
         .child(dots)
         .into_any_element()
 }
@@ -535,7 +586,7 @@ pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> Any
                                 .border_color(hsla(c.line))
                                 .hover(|style| style.bg(hsla(c.hover)))
                                 .on_click(ctx.click(ChatEvent::LoadEarlier))
-                                .child("Load earlier"),
+                                .child(words::load_earlier()),
                         ),
                     )
                 })
@@ -566,7 +617,7 @@ pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> Any
                     .flex()
                     .justify_center()
                     .child(
-                        super::button(theme, "chat-new-messages", "New messages", true)
+                        super::button(theme, "chat-new-messages", words::new_messages(), true)
                             .on_click(ctx.click(ChatEvent::ScrollToBottom)),
                     ),
             )
@@ -643,14 +694,14 @@ pub fn chat_header(ctx: &ChatCtx, state: &ChatState, info: &HeaderInfo) -> AnyEl
                 .gap(px(theme.sizes.icon_gap))
                 .text_size(px(theme.sizes.text_small))
                 .text_color(hsla(c.muted))
-                .child("Hide content")
+                .child(words::hide_content())
                 .child(
                     super::toggle(theme, "chat-hide-content", state.hide_content)
                         .on_click(ctx.click(ChatEvent::ToggleHideContent)),
                 ),
         )
         .child(
-            super::button(theme, "chat-stop-job", "Stop job", false)
+            super::button(theme, "chat-stop-job", words::stop_job(), false)
                 .on_click(ctx.click(ChatEvent::StopJob)),
         )
         .into_any_element()
