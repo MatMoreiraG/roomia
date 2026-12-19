@@ -331,6 +331,8 @@ fn stats_tokens(data: &Value) -> Option<u64> {
 const PROVIDER_PREFIX: &str = "opencode-provider-";
 /// How long a provider stays unavailable when its limit error names no return time.
 const PROVIDER_DEFAULT_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(60);
+/// How long a busy model is left alone when its error names no delay.
+const MODEL_BUSY_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
 /// Whether an OpenCode provider (the model name part before the first `/`) can be called.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -451,6 +453,10 @@ struct ProviderCache {
     cleared_at: Option<DateTime<Utc>>,
     samples: Vec<CapacitySample>,
     handled: Option<Handled>,
+    /// Models that are busy (a shared upstream pool or an overloaded model), with when each one is
+    /// tried again. Only that model is blocked, not the provider.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    busy: std::collections::BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -524,7 +530,37 @@ impl ProviderStatus {
     ) -> Option<ProviderState> {
         let provider = model_provider(model)?;
         let cache = read_provider(&provider_path(&cache_folder(config), provider));
-        Some(provider_state(&cache, now))
+        Some(match provider_state(&cache, now) {
+            ProviderState::Available => cache
+                .busy
+                .get(model)
+                .filter(|until| **until > now)
+                .map_or(ProviderState::Available, |until| ProviderState::Until(*until)),
+            state => state,
+        })
+    }
+
+    /// Whether a limit-like error is a busy model, not the account's own limit: a shared upstream
+    /// pool or an overloaded model.
+    pub(crate) fn model_busy(text: &str) -> bool {
+        let lower = text.to_lowercase();
+        limit_like(text)
+            && (lower.contains("upstream_provider_shared_pool")
+                || lower.contains("rate-limited upstream")
+                || (lower.contains("provider_error_code") && lower.contains("overloaded")))
+    }
+
+    /// When a busy model is tried again: `retry_after_seconds` from the error, else a minute.
+    pub(crate) fn busy_until(text: &str, now: DateTime<Utc>) -> DateTime<Utc> {
+        let seconds = text.find("retry_after_seconds").and_then(|at| {
+            let rest = &text[at + "retry_after_seconds".len()..];
+            let rest = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
+            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            rest[..end].parse::<i64>().ok()
+        });
+        now + seconds.map_or(MODEL_BUSY_WAIT, |seconds| {
+            chrono::TimeDelta::seconds(seconds.clamp(1, 86_400))
+        })
     }
 
     pub(crate) fn quota_for_model(
@@ -639,6 +675,25 @@ pub(crate) fn record_provider_outcome(
     Ok(())
 }
 
+/// Blocks `model` alone until `until`; the provider and its capacity samples stay as they are.
+pub(crate) fn record_model_busy(
+    config: &Config,
+    model: &str,
+    until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let Some(provider) = model_provider(model) else {
+        return Ok(());
+    };
+    let folder = cache_folder(config);
+    std::fs::create_dir_all(&folder)?;
+    edit_json(&provider_path(&folder, provider), |cache: &mut ProviderCache| {
+        cache.busy.retain(|_, until| *until > now);
+        cache.busy.insert(model.to_owned(), until);
+        Ok(())
+    })
+}
+
 fn record_limit_sample(
     path: &Path,
     now: DateTime<Utc>,
@@ -676,6 +731,7 @@ fn record_provider_success(
             cache.until = None;
             cache.cleared_at = Some(now);
         }
+        cache.busy.remove(model);
         if cache
             .handled
             .as_ref()
@@ -1070,6 +1126,59 @@ mod tests {
         assert_eq!(model_provider("opencode/deepseek-v4.1-flash-free"), None);
         assert_eq!(model_provider("deepseek"), None);
         assert_eq!(model_provider("../x/y"), None);
+    }
+
+    const BUSY_BODY: &str = r#"{"status":429,"message":"openrouter/z-ai/glm-5.3:free is temporarily rate-limited upstream","limit_source":"upstream_provider_shared_pool","provider_error_code":"overloaded","retry_after_seconds":5}"#;
+    const OWN_LIMIT_BODY: &str =
+        r#"{"status":429,"message":"You have reached your usage limit","limit_source":"account"}"#;
+
+    #[test]
+    fn a_busy_shared_model_blocks_only_that_model() -> Result<()> {
+        let now = at("2026-12-12T10:00:00Z");
+        assert!(ProviderStatus::limit_error(BUSY_BODY));
+        assert!(ProviderStatus::model_busy(BUSY_BODY));
+        assert!(!ProviderStatus::model_busy(OWN_LIMIT_BODY));
+        assert!(!ProviderStatus::model_busy("HTTP 429 Too Many Requests"));
+        assert_eq!(
+            ProviderStatus::busy_until(BUSY_BODY, now),
+            now + TimeDelta::seconds(5)
+        );
+        assert_eq!(
+            ProviderStatus::busy_until("429 overloaded", now),
+            now + MODEL_BUSY_WAIT
+        );
+
+        let dir = tempfile::tempdir()?;
+        let path = provider_path(dir.path(), "openrouter");
+        let mut cache = ProviderCache::default();
+        cache.busy.insert(
+            "openrouter/z-ai/glm-5.3:free".into(),
+            now + TimeDelta::seconds(5),
+        );
+        std::fs::write(&path, serde_json::to_vec(&cache)?)?;
+        let cache = read_provider(&path);
+        // The provider stays available and no capacity sample was taken.
+        assert_eq!(provider_state(&cache, now), ProviderState::Available);
+        assert!(cache.samples.is_empty());
+        assert!(cache.busy["openrouter/z-ai/glm-5.3:free"] > now);
+        Ok(())
+    }
+
+    #[test]
+    fn an_own_limit_error_still_limits_the_provider() -> Result<()> {
+        let now = at("2026-12-12T10:00:00Z");
+        assert!(ProviderStatus::limit_error(OWN_LIMIT_BODY));
+        assert!(!ProviderStatus::model_busy(OWN_LIMIT_BODY));
+        let dir = tempfile::tempdir()?;
+        let path = provider_path(dir.path(), "openrouter");
+        record_limit_sample(&path, now, None, Some(10))?;
+        let cache = read_provider(&path);
+        assert_eq!(
+            provider_state(&cache, now),
+            ProviderState::Until(now + PROVIDER_DEFAULT_WAIT)
+        );
+        assert_eq!(cache.samples.len(), 1);
+        Ok(())
     }
 
     #[test]
