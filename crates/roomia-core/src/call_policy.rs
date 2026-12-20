@@ -21,11 +21,11 @@ pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const DEFAULT_PROGRESS_CHARS: usize = 400;
 /// Writing jobs run in their own Git checkout unless the room turns it off (issue 72).
 pub const DEFAULT_WORKTREES: bool = true;
+/// Days a blocked, failed or cancelled job keeps its build folders after its record ended
+/// (#232); `[workspace] build_retention_days = 0` keeps them until the job is dismissed.
+pub const DEFAULT_BUILD_RETENTION_DAYS: u32 = 7;
 /// The leader must have read an agent's card within this many minutes to call it (issue 142).
 pub const DEFAULT_CARD_READ_MINUTES: u64 = 30;
-
-/// The only prefixes a plan-none call may use to say why it is outside a plan.
-pub const OUTSIDE_PLAN_PREFIXES: [&str; 3] = ["standalone:", "follow-up:", "outside this goal:"];
 
 /// What differs between a call's requested model/effort and the account's `call_defaults`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,8 +52,9 @@ impl CallDefaultDiff {
 
 /// Compare a call's model and effort with the account's default (`call_defaults` in
 /// settings.json). No default, or a field the default leaves out, accepts anything and returns
-/// `Ok(None)`. A difference without a `model_reason` is refused; with a `model_reason`, returns
-/// `Ok(Some(diff))` so the caller can ask for approval in the app.
+/// `Ok(None)`. A model listed in `approved_models` (exact match), at the account's default effort
+/// (or no effort), also returns `Ok(None)`. A difference without a `model_reason` is refused; with
+/// a `model_reason`, returns `Ok(Some(diff))` so the caller can ask for approval in the app.
 pub fn check_call_default(
     account: &str,
     default: Option<&crate::settings::CallDefault>,
@@ -64,6 +65,16 @@ pub fn check_call_default(
     let Some(default) = default else {
         return Ok(None);
     };
+    let approved_model =
+        model.is_some_and(|got| default.approved_models.iter().any(|entry| entry == got));
+    let at_default_or_no_effort = match (default.effort.as_deref(), effort) {
+        (_, None) => true,
+        (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
+        (None, Some(_)) => false,
+    };
+    if approved_model && at_default_or_no_effort {
+        return Ok(None);
+    }
     let model_diff = default
         .first_model()
         .zip(model)
@@ -98,21 +109,80 @@ pub fn check_call_default(
     }))
 }
 
-/// Check a plan-none reason: a known prefix (case-insensitive) followed by text. Batches of jobs
-/// that share a goal belong in a plan, not in several outside calls with job-description reasons.
+/// What the model and effort marks of an account say about one call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallVerdict {
+    /// Both marks are Direct: the call may run without asking.
+    Direct,
+    /// The call needs approval; `reason` says why.
+    Ask { reason: String },
+    /// The call must not run; `reason` says what is blocked.
+    Refuse { reason: String },
+}
+
+/// Judge a call by the `model_permissions` marks of `account`. A model or effort the call leaves
+/// out falls back to the account's `call_defaults` (the "star"). The stricter mark wins: any
+/// Blocked refuses, Direct needs both Direct, anything else asks. An effort that is neither named
+/// nor defaulted counts as Direct; a missing model asks unless the effort is blocked.
+pub fn model_verdict(
+    settings: &crate::settings::Settings,
+    account: &str,
+    default: Option<&crate::settings::CallDefault>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> CallVerdict {
+    use crate::settings::ModelPermission;
+
+    let star_model = model.is_none();
+    let model = model.or_else(|| default.and_then(|default| default.first_model()));
+    let star_effort = effort.is_none();
+    let effort = effort.or_else(|| default.and_then(|default| default.effort.as_deref()));
+
+    let model_mark = model.map(|model| settings.model_mark(account, model));
+    let effort_mark = effort.map(|effort| settings.effort_mark(account, effort));
+
+    for (kind, name, mark, star) in [
+        ("model", model, model_mark, star_model),
+        ("effort", effort, effort_mark, star_effort),
+    ] {
+        if let (Some(name), Some(ModelPermission::Blocked)) = (name, mark) {
+            let reason = if star {
+                format!(
+                    "The default {kind} {name} of {account} is blocked. Pick another default {kind} for {account} in Settings."
+                )
+            } else {
+                format!("The {kind} {name} is blocked for {account}.")
+            };
+            return CallVerdict::Refuse { reason };
+        }
+    }
+
+    let Some(model) = model else {
+        return CallVerdict::Ask {
+            reason: format!("No model is set for {account}, so the call needs approval."),
+        };
+    };
+    let model_direct = model_mark == Some(ModelPermission::Direct);
+    let effort_direct = effort_mark.is_none_or(|mark| mark == ModelPermission::Direct);
+    if model_direct && effort_direct {
+        return CallVerdict::Direct;
+    }
+    let reason = match (model_direct, effort) {
+        (false, Some(effort)) if !effort_direct => {
+            format!("The model {model} and the effort {effort} need approval for {account}.")
+        }
+        (false, _) => format!("The model {model} needs approval for {account}."),
+        (true, Some(effort)) => format!("The effort {effort} needs approval for {account}."),
+        (true, None) => unreachable!("effort_direct is true without an effort"),
+    };
+    CallVerdict::Ask { reason }
+}
+
+/// Check the optional reason of a call outside a plan: any non-empty text is accepted and
+/// returned trimmed.
 pub fn validate_outside_plan_reason(reason: &str) -> Result<&str> {
     let reason = reason.trim();
-    let prefix = OUTSIDE_PLAN_PREFIXES.iter().find(|prefix| {
-        reason
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    });
-    ensure!(
-        prefix.is_some_and(|prefix| !reason[prefix.len()..].trim().is_empty()),
-        "An outside-plan reason must start with `standalone: <why>`, `follow-up: <job id>` or \
-         `outside this goal: <goal name>` and say something after the prefix. Several jobs \
-         sharing one goal belong in `plan` with linked calls."
-    );
+    ensure!(!reason.is_empty(), "A reason must not be empty");
     Ok(reason)
 }
 
@@ -505,8 +575,8 @@ impl FromStr for LandWhenDirty {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
-    #[default]
     None,
+    #[default]
     Leader,
 }
 
@@ -534,12 +604,20 @@ pub struct MergePolicy {
     pub excerpt_lines: usize,
     pub land_when_dirty: LandWhenDirty,
     pub sandbox_tests: bool,
+    /// `[merge] max_parallel_gates`: most gates that run at once, counting the integration
+    /// checkout (issue 245). At least 1.
+    #[serde(default = "default_max_parallel_gates")]
+    pub max_parallel_gates: usize,
+}
+
+fn default_max_parallel_gates() -> usize {
+    2
 }
 
 impl Default for MergePolicy {
     fn default() -> Self {
         Self {
-            review: ReviewMode::None,
+            review: ReviewMode::default(),
             on_conflict: OnConflict::AskLeader,
             resolver_agent: String::new(),
             test_timeout: Duration::from_secs(600),
@@ -548,6 +626,7 @@ impl Default for MergePolicy {
             excerpt_lines: 40,
             land_when_dirty: LandWhenDirty::IfDisjoint,
             sandbox_tests: true,
+            max_parallel_gates: default_max_parallel_gates(),
         }
     }
 }
@@ -555,7 +634,7 @@ impl Default for MergePolicy {
 impl MergePolicy {
     fn take(table: &mut toml::Table) -> Result<Self> {
         let mut policy = Self::default();
-        policy.review = parsed(table, "review")?.unwrap_or_default();
+        policy.review = parsed(table, "review")?.unwrap_or(policy.review);
         policy.on_conflict = parsed(table, "on_conflict")?.unwrap_or(policy.on_conflict);
         policy.resolver_agent = field(table, "resolver_agent")?.unwrap_or(policy.resolver_agent);
         policy.test_timeout = duration(table, "test_timeout")?.unwrap_or(policy.test_timeout);
@@ -566,6 +645,12 @@ impl MergePolicy {
         policy.land_when_dirty =
             parsed(table, "land_when_dirty")?.unwrap_or(policy.land_when_dirty);
         policy.sandbox_tests = field(table, "sandbox_tests")?.unwrap_or(policy.sandbox_tests);
+        policy.max_parallel_gates =
+            field(table, "max_parallel_gates")?.unwrap_or(policy.max_parallel_gates);
+        ensure!(
+            policy.max_parallel_gates > 0,
+            "[merge].max_parallel_gates must be at least 1 (it counts gates running at once, including the integration checkout)"
+        );
         ensure!(
             policy.on_conflict != OnConflict::Resolver || !policy.resolver_agent.trim().is_empty(),
             "[merge].resolver_agent must be non-empty when on_conflict = \"resolver\""
@@ -745,6 +830,25 @@ impl Default for LeaderPolicy {
     }
 }
 
+/// The chairs a room gets when `[room] chairs` is unset: 1 on a machine with less than 8 GiB of
+/// RAM or fewer than 4 CPU threads, otherwise 2.
+pub fn auto_chairs(ram_bytes: u64, threads: usize) -> usize {
+    if ram_bytes < 8 << 30 || threads < 4 {
+        1
+    } else {
+        2
+    }
+}
+
+/// `[room] min_free_mem` when unset: a quarter of the machine's RAM, in bytes.
+pub fn auto_min_free_mem(ram_bytes: u64) -> u64 {
+    ram_bytes / 4
+}
+
+fn machine_threads() -> usize {
+    std::thread::available_parallelism().map_or(usize::MAX, |threads| threads.get())
+}
+
 pub struct RoomPolicy {
     pub chairs: usize,
     /// `[room] min_free_mem`, in bytes: a queued job takes a chair only while the system has at
@@ -770,6 +874,8 @@ pub struct RoomPolicy {
     pub default_senior: Access,
     /// `[workspace] worktrees`; `None` when room.toml leaves it out (see [`Self::worktrees`]).
     pub worktrees: Option<bool>,
+    /// `[workspace] build_retention_days`: see [`DEFAULT_BUILD_RETENTION_DAYS`]; 0 is off.
+    pub build_retention_days: u32,
     pub merge: MergePolicy,
     pub tests: TestPolicy,
     pub check: CheckPolicy,
@@ -780,8 +886,11 @@ pub struct RoomPolicy {
 impl Default for RoomPolicy {
     fn default() -> Self {
         Self {
-            chairs: 4,
-            min_free_mem: None,
+            chairs: crate::platform::total_memory().map_or_else(
+                || auto_chairs(u64::MAX, machine_threads()),
+                |ram| auto_chairs(ram, machine_threads()),
+            ),
+            min_free_mem: crate::platform::total_memory().map(auto_min_free_mem),
             account_failover: false,
             timeout: DEFAULT_TIMEOUT,
             hard_timeout: DEFAULT_HARD_TIMEOUT,
@@ -797,6 +906,7 @@ impl Default for RoomPolicy {
             default_junior: Access::Exclusive,
             default_senior: Access::Shared,
             worktrees: None,
+            build_retention_days: DEFAULT_BUILD_RETENTION_DAYS,
             merge: MergePolicy::default(),
             tests: TestPolicy::default(),
             check: CheckPolicy::default(),
@@ -844,9 +954,14 @@ impl RoomPolicy {
         let mut room = field(&mut root, "room")?.unwrap_or_default();
         policy.chairs = field(&mut room, "chairs")?.unwrap_or(policy.chairs);
         ensure!(policy.chairs > 0, "[room].chairs must be positive");
-        policy.min_free_mem = field::<String>(&mut room, "min_free_mem")?
-            .map(|value| parse_memory(&value).context("[room].min_free_mem"))
-            .transpose()?;
+        // Unset keeps the automatic default; an explicit value, "0" (no limit) included, wins.
+        if let Some(value) = field::<String>(&mut room, "min_free_mem")? {
+            policy.min_free_mem = Some(if value.trim() == "0" {
+                0
+            } else {
+                parse_memory(&value).context("[room].min_free_mem")?
+            });
+        }
         known_fields(&room, "room")?;
         let mut accounts = field(&mut root, "accounts")?.unwrap_or_default();
         policy.account_failover = field(&mut accounts, "failover")?.unwrap_or(false);
@@ -892,6 +1007,8 @@ impl RoomPolicy {
             policy.default_senior =
                 field(&mut workspace, "default_senior")?.unwrap_or(policy.default_senior);
             policy.worktrees = field(&mut workspace, "worktrees")?;
+            policy.build_retention_days = field(&mut workspace, "build_retention_days")?
+                .unwrap_or(policy.build_retention_days);
             known_fields(&workspace, "workspace")?;
         }
         let mut merge = field(&mut root, "merge")?.unwrap_or_default();
@@ -1096,7 +1213,92 @@ mod tests {
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),
             models: Vec::new(),
+            approved_models: Vec::new(),
         }
+    }
+
+    #[test]
+    fn approved_models_skip_reason_and_card_at_default_or_no_effort() {
+        let mut with_effort = default_of(Some("sonnet"), Some("medium"));
+        with_effort.approved_models = vec!["haiku".into()];
+
+        // Listed model at default effort or with no effort skips model_reason and approval card.
+        assert_eq!(
+            check_call_default("claude2", Some(&with_effort), Some("haiku"), None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            check_call_default(
+                "claude2",
+                Some(&with_effort),
+                Some("haiku"),
+                Some("medium"),
+                None
+            )
+            .unwrap(),
+            None
+        );
+        // Exact match only: different case still asks.
+        assert!(
+            check_call_default("claude2", Some(&with_effort), Some("Haiku"), None, None).is_err()
+        );
+        // Unlisted model still asks.
+        assert!(
+            check_call_default("claude2", Some(&with_effort), Some("opus"), None, None).is_err()
+        );
+        assert!(
+            check_call_default(
+                "claude2",
+                Some(&with_effort),
+                Some("opus"),
+                None,
+                Some("needs deeper reasoning")
+            )
+            .unwrap()
+            .is_some()
+        );
+        // Listed model at a non-default effort still asks.
+        assert!(
+            check_call_default(
+                "claude2",
+                Some(&with_effort),
+                Some("haiku"),
+                Some("high"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            check_call_default(
+                "claude2",
+                Some(&with_effort),
+                Some("haiku"),
+                Some("high"),
+                Some("needs high effort")
+            )
+            .unwrap()
+            .is_some()
+        );
+        // No default effort: no effort skips, explicit effort still asks.
+        let mut no_effort = default_of(Some("sonnet"), None);
+        no_effort.approved_models = vec!["haiku".into()];
+        assert_eq!(
+            check_call_default("claude2", Some(&no_effort), Some("haiku"), None, None).unwrap(),
+            None
+        );
+        assert!(
+            check_call_default(
+                "claude2",
+                Some(&no_effort),
+                Some("haiku"),
+                Some("high"),
+                None
+            )
+            .is_err()
+        );
+        // Empty list changes nothing.
+        let empty = default_of(Some("sonnet"), Some("medium"));
+        assert!(check_call_default("claude2", Some(&empty), Some("haiku"), None, None).is_err());
     }
 
     #[test]
@@ -1158,33 +1360,173 @@ mod tests {
         assert_eq!(diff.detail(), "effort low (default high)");
     }
 
+    fn marked(
+        models: &[(&str, crate::settings::ModelPermission)],
+        efforts: &[(&str, crate::settings::ModelPermission)],
+    ) -> crate::settings::Settings {
+        let mut settings = crate::settings::Settings::default();
+        let account = settings
+            .model_permissions
+            .entry("claude2".into())
+            .or_default();
+        for (id, mark) in models {
+            account.models.insert((*id).into(), *mark);
+        }
+        for (id, mark) in efforts {
+            account.efforts.insert((*id).into(), *mark);
+        }
+        settings
+    }
+
+    fn refusal(verdict: CallVerdict) -> String {
+        match verdict {
+            CallVerdict::Refuse { reason } => reason,
+            other => panic!("expected Refuse, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn outside_plan_reasons_need_a_known_prefix_and_text() -> Result<()> {
+    fn model_verdict_combines_model_and_effort_marks() {
+        use crate::settings::ModelPermission::{Ask, Blocked, Direct};
+        let verdict = |settings: &crate::settings::Settings, model, effort| {
+            model_verdict(settings, "claude2", None, model, effort)
+        };
+        let both = marked(&[("opus", Direct)], &[("high", Direct)]);
+        assert_eq!(
+            verdict(&both, Some("opus"), Some("high")),
+            CallVerdict::Direct
+        );
+        // An effort with no name and no default does not weaken the verdict.
+        assert_eq!(verdict(&both, Some("opus"), None), CallVerdict::Direct);
+
+        let model_ask = marked(&[("opus", Ask)], &[("high", Direct)]);
+        let CallVerdict::Ask { reason } = verdict(&model_ask, Some("opus"), Some("high")) else {
+            panic!("expected Ask");
+        };
+        assert!(
+            reason.contains("opus") && reason.contains("claude2"),
+            "{reason}"
+        );
+
+        let effort_blocked = marked(&[("opus", Direct)], &[("max", Blocked)]);
+        let reason = refusal(verdict(&effort_blocked, Some("opus"), Some("max")));
+        assert!(
+            reason.contains("effort max") && reason.contains("claude2"),
+            "{reason}"
+        );
+
+        let model_blocked = marked(&[("opus", Blocked)], &[("max", Ask)]);
+        let reason = refusal(verdict(&model_blocked, Some("opus"), Some("max")));
+        assert!(reason.contains("model opus"), "{reason}");
+    }
+
+    #[test]
+    fn model_verdict_uses_the_star_when_the_call_names_nothing() {
+        use crate::settings::ModelPermission::{Blocked, Direct};
+        let settings = marked(
+            &[("sonnet", Direct), ("opus", Blocked)],
+            &[("high", Direct), ("max", Blocked)],
+        );
+        let star = default_of(Some("sonnet"), Some("high"));
+        // Nothing named: the star is used.
+        assert_eq!(
+            model_verdict(&settings, "claude2", Some(&star), None, None),
+            CallVerdict::Direct
+        );
+        // No model named and no default model: Ask.
+        for default in [None, Some(&default_of(None, Some("high")))] {
+            let CallVerdict::Ask { reason } =
+                model_verdict(&settings, "claude2", default, None, None)
+            else {
+                panic!("expected Ask");
+            };
+            assert!(reason.contains("No model is set"), "{reason}");
+        }
+        // A blocked star used by a call that names nothing points to Settings.
+        let blocked = default_of(Some("opus"), Some("high"));
+        let reason = refusal(model_verdict(
+            &settings,
+            "claude2",
+            Some(&blocked),
+            None,
+            None,
+        ));
+        assert!(
+            reason.contains("Settings") && reason.contains("opus"),
+            "{reason}"
+        );
+        let blocked = default_of(Some("sonnet"), Some("max"));
+        let reason = refusal(model_verdict(
+            &settings,
+            "claude2",
+            Some(&blocked),
+            None,
+            None,
+        ));
+        assert!(
+            reason.contains("Settings") && reason.contains("max"),
+            "{reason}"
+        );
+        // A named model overrides a blocked star; a named effort overrides a blocked star effort.
+        assert_eq!(
+            model_verdict(&settings, "claude2", Some(&blocked), None, Some("high")),
+            CallVerdict::Direct
+        );
+        let blocked_model = default_of(Some("opus"), None);
+        assert_eq!(
+            model_verdict(
+                &settings,
+                "claude2",
+                Some(&blocked_model),
+                Some("sonnet"),
+                None
+            ),
+            CallVerdict::Direct
+        );
+        // A named blocked model is refused without the Settings hint.
+        let reason = refusal(model_verdict(
+            &settings,
+            "claude2",
+            Some(&star),
+            Some("opus"),
+            None,
+        ));
+        assert!(!reason.contains("Settings"), "{reason}");
+        // An unlisted model asks; ids are matched exactly, so case matters.
+        assert!(matches!(
+            model_verdict(&settings, "claude2", Some(&star), Some("haiku"), None),
+            CallVerdict::Ask { .. }
+        ));
+        assert!(matches!(
+            model_verdict(&settings, "claude2", Some(&star), Some("Sonnet"), None),
+            CallVerdict::Ask { .. }
+        ));
+        assert!(matches!(
+            model_verdict(
+                &settings,
+                "claude2",
+                Some(&star),
+                Some("sonnet"),
+                Some("HIGH")
+            ),
+            CallVerdict::Ask { .. }
+        ));
+    }
+
+    #[test]
+    fn outside_plan_reasons_accept_any_non_empty_text() -> Result<()> {
         for reason in [
+            "refactor the parser",
             "standalone: refactor the parser",
             "Follow-up: job 123",
             "OUTSIDE THIS GOAL: launch checklist",
         ] {
             assert_eq!(validate_outside_plan_reason(reason)?, reason);
         }
-        for reason in [
-            "refactor the parser",
-            "standalone:",
-            "follow-up:   ",
-            "outside this goal:",
-            "standalone",
-            "",
-        ] {
+        assert_eq!(validate_outside_plan_reason("  padded  ")?, "padded");
+        for reason in ["", "   "] {
             let message = format!("{:#}", validate_outside_plan_reason(reason).unwrap_err());
-            for hint in [
-                "standalone:",
-                "follow-up:",
-                "outside this goal:",
-                "`plan`",
-                "linked calls",
-            ] {
-                assert!(message.contains(hint), "{message}");
-            }
+            assert!(message.contains("A reason must not be empty"), "{message}");
         }
         Ok(())
     }
@@ -1314,7 +1656,7 @@ hide = [
         let policy = RoomPolicy::parse("")?;
         assert_eq!(policy.report_after_minutes, 10);
         assert_eq!(policy.merge, MergePolicy::default());
-        assert_eq!(policy.merge.review, ReviewMode::None);
+        assert_eq!(policy.merge.review, ReviewMode::Leader);
         assert_eq!(policy.tests, TestPolicy::default());
         assert_eq!(policy.merge.on_conflict, OnConflict::AskLeader);
         assert_eq!(policy.merge.resolver_agent, "");
@@ -1358,6 +1700,18 @@ hide = [
             Some(true)
         );
         assert!(error("[workspace]\nworktrees = \"no\"").contains("worktrees"));
+        Ok(())
+    }
+
+    #[test]
+    fn build_retention_days_default_seven_and_zero_turns_it_off() -> Result<()> {
+        assert_eq!(RoomPolicy::default().build_retention_days, 7);
+        assert_eq!(RoomPolicy::parse("")?.build_retention_days, 7);
+        let set = RoomPolicy::parse("[workspace]\nbuild_retention_days = 3")?;
+        assert_eq!(set.build_retention_days, 3);
+        let off = RoomPolicy::parse("[workspace]\nbuild_retention_days = 0")?;
+        assert_eq!(off.build_retention_days, 0);
+        assert!(error("[workspace]\nbuild_retention_days = -1").contains("build_retention_days"));
         Ok(())
     }
 

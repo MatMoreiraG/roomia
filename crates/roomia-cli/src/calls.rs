@@ -7,7 +7,10 @@ use roomia_core::{
     adapter::{Config, Effort},
     adapters::opencode,
     call_approval,
-    call_policy::{CallPreset, Continue, Mode, PresetOverrides, RoomPolicy, Runner},
+    call_policy::{
+        CallDefaultDiff, CallPreset, CallVerdict, Continue, Mode, PresetOverrides, RoomPolicy,
+        Runner, check_call_default, model_verdict,
+    },
     instances::{self, Instance},
     jobs::{self, Jobs, Submission},
     merge_queue,
@@ -16,6 +19,7 @@ use roomia_core::{
     roles::{self, EditScope, Role},
     room::Room,
     route::{Settings, Tier, infer_tier},
+    settings::{CallDefault, Settings as GeneralSettings, SettingsFile},
     workspace::{self, LeftoverState},
 };
 use serde_json::{Value, json};
@@ -249,6 +253,9 @@ pub struct Options {
     /// The call comes from `call_agent` or `roomia call`, which take `expected_shell`: a senior
     /// call that declares neither a list nor `shell_free` runs as junior when the agent can.
     pub shell_rule: bool,
+    /// Additional warnings from the caller (such as calling the leader's own account) attached to
+    /// the job and its receipt.
+    pub extra_warnings: Vec<String>,
 }
 
 /// What a `dry_run` call collects instead of acting: every refusal (not only the first) and
@@ -414,8 +421,8 @@ impl PlanMembership {
     const MCP_HELP: &str = r#"Plan is optional. To link the call to a plan task, set plan to {"id":"PLAN_ID","task":1}. Use plan_dispatch to start ready tasks from a plan."#;
     const CLI_HELP: &str = "--plan is optional. To link the call to a plan task, pass --plan PLAN_ID:TASK. Use plan_dispatch (roomia plan dispatch) to start ready tasks from a plan.";
 
-    /// No plan, or a plan of `none`, is a call outside any plan. A `none` with a reason that
-    /// starts with a known prefix still records that reason.
+    /// No plan, or a plan of `none`, is a call outside any plan. A single-line reason is
+    /// recorded; no prefix is needed.
     pub fn from_mcp(plan: &Value, reason: Option<&str>) -> Result<Option<Self>> {
         if plan.is_null() || plan.as_str() == Some("none") {
             return Ok(Self::outside(reason));
@@ -442,9 +449,8 @@ impl PlanMembership {
     }
 
     fn outside(reason: Option<&str>) -> Option<Self> {
-        let reason = reason
-            .filter(|reason| !reason.contains(['\r', '\n']))?
-            .trim();
+        // The record and the lists show the reason on one line: keep its first.
+        let reason = reason?.lines().next()?.trim();
         let reason = roomia_core::call_policy::validate_outside_plan_reason(reason).ok()?;
         Some(Self::Outside(reason.to_owned()))
     }
@@ -679,6 +685,7 @@ pub fn choose_model_row(
         model: Some(model),
         effort: default.effort.clone(),
         models: Vec::new(),
+        approved_models: default.approved_models.clone(),
     })
 }
 
@@ -871,6 +878,8 @@ struct CallContext<'a> {
     room: &'a Room,
     task: &'a str,
     settings: Settings,
+    /// One settings.json snapshot for defaults, permissions and subscription plans.
+    settings_file: Option<SettingsFile>,
     policy: RoomPolicy,
     roles: roles::Policy,
     jobs: Jobs,
@@ -908,6 +917,7 @@ impl<'a> CallContext<'a> {
             room,
             task,
             settings,
+            settings_file: SettingsFile::load_default().ok(),
             policy,
             roles,
             jobs,
@@ -1052,6 +1062,26 @@ struct PlannedAttempts {
     shell: ShellNote,
 }
 
+/// Only an Ask override needs a model_reason and an approval card.
+fn check_model_permissions(
+    settings: &GeneralSettings,
+    account: &str,
+    default: Option<&CallDefault>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    model_reason: Option<&str>,
+) -> Result<Option<CallDefaultDiff>> {
+    match model_verdict(settings, account, default, model, effort) {
+        CallVerdict::Refuse { reason } => anyhow::bail!(reason),
+        CallVerdict::Direct => Ok(None),
+        // The user already chose the default. With no defaults or marks, Ask has
+        // nothing to compare against, so previously accepted calls still pass.
+        CallVerdict::Ask { .. } => {
+            check_call_default(account, default, model, effort, model_reason)
+        }
+    }
+}
+
 /// Build one attempt per agent that may take the call. The primary's refusals are the call's;
 /// a fallback that does not qualify is left out.
 fn plan_attempts(
@@ -1096,9 +1126,15 @@ fn plan_attempts(
     let mut primary_shell = ShellNote::default();
     let mut ordinary = 0;
     let model_reason = options.model_reason.as_deref().and_then(clean_model_reason);
-    let call_defaults = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
-        .unwrap_or_default();
+    let fallback;
+    let general = match &cx.settings_file {
+        Some(file) => file.settings(),
+        None => {
+            fallback = GeneralSettings::default();
+            &fallback
+        }
+    };
+    let call_defaults = &general.call_defaults;
     for (index, instance) in agents.iter().enumerate() {
         let (mut config, mode) = config(
             instance.name(),
@@ -1106,40 +1142,32 @@ fn plan_attempts(
             options,
             settings,
             policy,
-            &call_defaults,
+            call_defaults,
         );
         instance.configure(&mut config);
-        let preferred = choose_model_row(
+        let mut default = choose_model_row(
             &mut config,
             instance,
             options.model.as_deref(),
             auto,
-            &call_defaults,
-        );
+            call_defaults,
+        )
+        .or_else(|| call_defaults.get(instance.account_name()).cloned());
         let adapter = instance.adapter().name();
         if !Config::takes_effort(adapter, config.model.as_deref()) {
             config.effort = None;
+            // The verdict must not restore an effort this adapter ignores.
+            if let Some(default) = &mut default {
+                default.effort = None;
+            }
         }
         let preset_effort = apply_preset(&mut config, instance, settings, options);
-        if index == 0 {
-            primary_quota = (checked || read_ahead(instance)).then(|| {
-                instance.quota_for_call(
-                    room.path(),
-                    settings,
-                    budgets,
-                    quota_mode,
-                    config.model.as_deref(),
-                )
-            });
-        }
-        // Only `model_reason` satisfies the per-account `call_defaults` check; `reason` does not.
-        let call_default_diff = match roomia_core::call_policy::check_call_default(
+        let call_default_diff = match check_model_permissions(
+            general,
             instance.account_name(),
-            preferred
-                .as_ref()
-                .or_else(|| call_defaults.get(instance.account_name())),
+            default.as_ref(),
             options.model.as_deref(),
-            // A preset's effort is a requested one: it needs a reason like any other.
+            // A preset's effort counts as a requested level.
             options
                 .effort
                 .as_deref()
@@ -1159,6 +1187,17 @@ fn plan_attempts(
                 None
             }
         };
+        if index == 0 {
+            primary_quota = (checked || read_ahead(instance)).then(|| {
+                instance.quota_for_call(
+                    room.path(),
+                    settings,
+                    budgets,
+                    quota_mode,
+                    config.model.as_deref(),
+                )
+            });
+        }
         let (shell, role) = shell_role(settings, &cx.roles, options, instance.name(), adapter);
         if index == 0 {
             if let Some(dry) = dry.as_mut() {
@@ -1290,7 +1329,7 @@ fn authorize_attempt(
         let adapter = instance.adapter().name();
         let plan = DryRun::check(
             preview.as_deref_mut(),
-            refuse_model_above_plan(instance, config.model.as_deref()),
+            refuse_model_above_plan(cx.settings_file.as_ref(), instance, config.model.as_deref()),
         )?;
         let choices = Choices::load(instance, settings);
         let model = DryRun::check(
@@ -1322,6 +1361,17 @@ fn authorize_attempt(
         valid &= DryRun::check(
             preview.as_deref_mut(),
             config.check_sandbox_settings(adapter, cx.room, settings, roles, grant.role),
+        )?
+        .is_some();
+        valid &= DryRun::check(
+            preview.as_deref_mut(),
+            roomia_core::sandbox_ack::check_call(
+                instance.name(),
+                cx.room,
+                settings,
+                roles,
+                grant.role,
+            ),
         )?
         .is_some();
         // A fallback must already qualify for the requested role. Ask only for the primary.
@@ -1609,6 +1659,11 @@ fn collect_notices(
         .any(|attempt| uses_worktree(roles, policy, &attempt.config))
         .then(|| workspace::first_checkout_notice(room).ok().flatten())
         .flatten();
+    let disk_warning = attempts
+        .iter()
+        .any(|attempt| uses_worktree(roles, policy, &attempt.config))
+        .then(workspace::disk_warning)
+        .flatten();
     let mut displayed_warnings = Vec::new();
     if options.mcp {
         background |= policy.max_block.is_some_and(|limit| total > limit);
@@ -1662,6 +1717,7 @@ fn collect_notices(
         )
         .chain(quota_warnings)
         .chain(checkout_notice)
+        .chain(disk_warning)
         .chain(
             attempts
                 .first()
@@ -1683,11 +1739,57 @@ fn collect_notices(
                 .first()
                 .and_then(|attempt| output_path_note(room, attempt, task)),
         )
+        .chain(options.extra_warnings.iter().cloned())
         .collect::<Vec<_>>();
     Notices {
         background,
         warnings,
         displayed_warnings,
+    }
+}
+
+/// What the receipt says about the values the call took from the account's `call_defaults`
+/// because it passed no `model` or `effort`: "model and effort inherited from call_defaults".
+fn inherited_defaults(cx: &CallContext, options: &Options, first: &Attempt) -> Option<String> {
+    let fallback;
+    let general = match &cx.settings_file {
+        Some(file) => file.settings(),
+        None => {
+            fallback = GeneralSettings::default();
+            &fallback
+        }
+    };
+    let call_defaults = &general.call_defaults;
+    let account = first.config.account_name(first.agent.name());
+    let name = first.instance_name();
+    let mut inherited = Vec::new();
+    if options.model.is_none() && first.config.model.is_some() {
+        let listed = [account, name].into_iter().any(|key| {
+            call_defaults
+                .get(key)
+                .and_then(|entry| entry.first_model())
+                .is_some_and(|model| Some(model) == first.config.model.as_deref())
+        });
+        if first.config.model_row.is_some() || listed {
+            inherited.push("model");
+        }
+    }
+    if options.effort.is_none() && first.config.effort.is_some() {
+        let default = call_defaults
+            .get(account)
+            .and_then(|entry| entry.effort.as_deref())
+            .and_then(|value| value.parse::<Effort>().ok());
+        if default.is_some() && default == first.config.effort {
+            inherited.push("effort");
+        }
+    }
+    match inherited.len() {
+        0 => None,
+        1 => Some(format!("{} inherited from call_defaults", inherited[0])),
+        _ => Some(format!(
+            "{} inherited from call_defaults",
+            inherited.join(" and ")
+        )),
     }
 }
 
@@ -1714,6 +1816,7 @@ fn start_job(
         ..
     } = *cx;
     let first = attempts.first().context("no agent to call")?;
+    let inherited = inherited_defaults(cx, &options, first);
     let model_reason = options.model_reason.as_deref().and_then(clean_model_reason);
     let warning = warnings
         .iter()
@@ -1785,6 +1888,9 @@ fn start_job(
     let mut result = result;
     if let Ok(value) = result.as_mut() {
         shell.add_to(value);
+        if let Some(note) = inherited {
+            value["inherited"] = note.into();
+        }
     }
     if background
         && let Ok(value) = result.as_mut()
@@ -2028,12 +2134,12 @@ fn approve_role(
     }
 }
 
-/// An override of an account's `call_defaults` with a `model_reason` opens an approval card in the
+/// An Ask override of an account's `call_defaults` with a `model_reason` opens an approval card in the
 /// app for up to 60 s. No answer approves automatically; an explicit denial cancels the call.
 fn approve_call_default(
     room: &Room,
     instance: &Instance,
-    diff: &roomia_core::call_policy::CallDefaultDiff,
+    diff: &CallDefaultDiff,
     model_reason: &str,
     task: &str,
     options: &Options,
@@ -2542,16 +2648,17 @@ fn refuse_locked_role(adapter: &str, grant: &roles::Grant) -> Result<()> {
 
 /// Refuses a model the account's plan cannot use, before a chair or a worktree is taken. The
 /// rule is `plans::refused_on_plan`: a model the research does not list goes through.
-fn refuse_model_above_plan(instance: &Instance, model: Option<&str>) -> Result<()> {
-    let Some(model) = model else {
+fn refuse_model_above_plan(
+    settings: Option<&SettingsFile>,
+    instance: &Instance,
+    model: Option<&str>,
+) -> Result<()> {
+    let (Some(settings), Some(model)) = (settings, model) else {
         return Ok(());
     };
     let account = instance.account_name();
     let adapter = instance.adapter().name();
-    let Ok(settings) = roomia_core::settings::SettingsFile::load_default() else {
-        return Ok(());
-    };
-    let plan = roomia_core::plans::plan_label_in(&settings, account, Some(adapter));
+    let plan = roomia_core::plans::plan_label_in(settings, account, Some(adapter));
     if let Some(plan) =
         plan.filter(|plan| roomia_core::plans::refused_on_plan(plan, adapter, model))
     {
@@ -3122,6 +3229,7 @@ reply_lines = 6
             model: Some("sonnet".into()),
             effort: None,
             models: Vec::new(),
+            approved_models: Vec::new(),
         };
         // Refusal without model_reason.
         let err = roomia_core::call_policy::check_call_default(
@@ -3201,6 +3309,7 @@ reply_lines = 6
             model: None,
             effort: Some("high".into()),
             models: Vec::new(),
+            approved_models: Vec::new(),
         };
         assert!(
             roomia_core::call_policy::check_call_default(
@@ -3235,12 +3344,22 @@ reply_lines = 6
         }
     }
 
+    /// No agent is senior by default, so these tests raise the ceiling in routing.toml.
+    fn senior_settings(dir: &std::path::Path) -> Result<Settings> {
+        Settings::parse_at(
+            "[codex]\nrole = 'senior'\n[claude]\nrole = 'senior'\n[cursor]\nrole = 'senior'\n[devin]\nrole = 'senior'\n",
+            dir,
+        )
+    }
+
     #[test]
     fn a_senior_call_without_expected_shell_runs_as_junior_and_says_so() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let settings = Settings::load(dir.path())?;
-        let roles = roles::Policy::load(&room)?;
+        let settings = senior_settings(dir.path())?;
+        let mut roles = roles::Policy::load(&room)?;
+        // An untrusted folder ignores a ceiling above the built-in one.
+        roles.trusted = true;
         if !roles.senior {
             return Ok(());
         }
@@ -3280,8 +3399,10 @@ reply_lines = 6
     fn a_senior_call_with_a_list_or_shell_free_stays_senior() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let settings = Settings::load(dir.path())?;
-        let roles = roles::Policy::load(&room)?;
+        let settings = senior_settings(dir.path())?;
+        let mut roles = roles::Policy::load(&room)?;
+        // An untrusted folder ignores a ceiling above the built-in one.
+        roles.trusted = true;
         if !roles.senior {
             return Ok(());
         }
@@ -3316,8 +3437,10 @@ reply_lines = 6
     fn a_senior_only_agent_is_not_downgraded_and_the_missing_list_is_noted() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let settings = Settings::load(dir.path())?;
-        let roles = roles::Policy::load(&room)?;
+        let settings = senior_settings(dir.path())?;
+        let mut roles = roles::Policy::load(&room)?;
+        // An untrusted folder ignores a ceiling above the built-in one.
+        roles.trusted = true;
         if !roles.senior {
             return Ok(());
         }
@@ -3346,5 +3469,524 @@ reply_lines = 6
         assert!(ignores_effort("copilot", Some("auto"), "high"));
         assert!(!ignores_effort("copilot", Some("gpt"), "high"));
         assert!(!ignores_effort("codex", None, "high"));
+    }
+
+    fn load_general_settings(dir: &tempfile::TempDir, text: &str) -> Result<SettingsFile> {
+        let path = dir.path().join("settings.json");
+        fs::write(&path, text)?;
+        SettingsFile::load(&path)
+    }
+
+    fn test_call_context<'a>(
+        room: &'a Room,
+        settings: Settings,
+        settings_file: SettingsFile,
+    ) -> Result<CallContext<'a>> {
+        Ok(CallContext {
+            room,
+            task: "Check model permissions",
+            settings,
+            settings_file: Some(settings_file),
+            policy: RoomPolicy::load(room.path())?,
+            roles: roles::Policy::load(room)?,
+            jobs: Jobs::new(room),
+            test_request: None,
+            detached: false,
+            strict: false,
+            auto: false,
+            tier: Tier::Light,
+        })
+    }
+
+    #[test]
+    fn model_permissions_refuse_blocked_model_and_blocked_effort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = load_general_settings(
+            &dir,
+            r#"{
+                "model_permissions": {
+                    "accounts": {
+                        "claude": {
+                            "models": { "opus": "blocked", "sonnet": "direct" },
+                            "efforts": { "max": "blocked" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let settings = file.settings();
+
+        let err = check_model_permissions(settings, "claude", None, Some("opus"), None, None)
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("claude") && text.contains("opus"), "{text}");
+        assert_eq!(text, "The model opus is blocked for claude.");
+
+        let err =
+            check_model_permissions(settings, "claude", None, Some("sonnet"), Some("max"), None)
+                .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("claude") && text.contains("max"), "{text}");
+        assert_eq!(text, "The effort max is blocked for claude.");
+        Ok(())
+    }
+
+    #[test]
+    fn model_permissions_direct_passes_without_reason_even_when_differing_from_default()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "claude": { "model": "sonnet", "effort": "medium" }
+                },
+                "model_permissions": {
+                    "accounts": {
+                        "claude": {
+                            "models": { "opus": "direct" },
+                            "efforts": { "high": "direct" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let settings = file.settings();
+        let default = settings.call_defaults.get("claude");
+        assert!(
+            check_model_permissions(
+                settings,
+                "claude",
+                default,
+                Some("opus"),
+                Some("high"),
+                None
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn model_permissions_ask_on_differing_model_requires_reason_and_returns_diff() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "claude": { "model": "sonnet" }
+                },
+                "model_permissions": {
+                    "accounts": {
+                        "claude": {
+                            "models": { "opus": "ask" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let settings = file.settings();
+        let default = settings.call_defaults.get("claude");
+
+        let err = check_model_permissions(settings, "claude", default, Some("opus"), None, None)
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "claude defaults to sonnet in call_defaults. To call opus, add a model_reason with one or two lines explaining why this model is needed."
+        );
+
+        let diff = check_model_permissions(
+            settings,
+            "claude",
+            default,
+            Some("opus"),
+            None,
+            Some("Needs deeper reasoning"),
+        )?
+        .unwrap();
+        assert_eq!(
+            diff,
+            CallDefaultDiff {
+                default_model: Some("sonnet".into()),
+                requested_model: Some("opus".into()),
+                default_effort: None,
+                requested_effort: None,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn model_permissions_default_ask_passes_default_blocked_refuses_and_empty_passes() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "claude": { "model": "sonnet" },
+                    "codex": { "model": "gpt-5" }
+                },
+                "model_permissions": {
+                    "accounts": {
+                        "claude": { "models": { "sonnet": "ask" } },
+                        "codex": { "models": { "gpt-5": "blocked" } }
+                    }
+                }
+            }"#,
+        )?;
+        let settings = file.settings();
+
+        // Naming nothing with an Ask default passes without a reason.
+        assert!(
+            check_model_permissions(
+                settings,
+                "claude",
+                settings.call_defaults.get("claude"),
+                None,
+                None,
+                None,
+            )?
+            .is_none()
+        );
+
+        // Naming nothing with a Blocked default refuses.
+        let err = check_model_permissions(
+            settings,
+            "codex",
+            settings.call_defaults.get("codex"),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("codex") && text.contains("gpt-5"), "{text}");
+        assert_eq!(
+            text,
+            "The default model gpt-5 of codex is blocked. Pick another default model for codex in Settings."
+        );
+
+        // No call_defaults entry and no marks is accepted as before.
+        let empty_dir = tempfile::tempdir()?;
+        let empty = load_general_settings(&empty_dir, "{}")?;
+        assert!(
+            check_model_permissions(empty.settings(), "claude", None, None, None, None)?.is_none()
+        );
+        assert!(
+            check_model_permissions(
+                empty.settings(),
+                "claude",
+                None,
+                Some("opus"),
+                Some("high"),
+                None,
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_attempts_clears_blocked_default_effort_for_adapter_ignoring_effort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "local")?;
+        let settings_file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "local": { "model": "llama", "effort": "high" }
+                },
+                "model_permissions": {
+                    "accounts": {
+                        "local": {
+                            "models": { "llama": "direct" },
+                            "efforts": { "high": "blocked" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let cx = test_call_context(&room, settings, settings_file)?;
+        let options = Options {
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        };
+        let planned = plan_attempts(
+            &cx,
+            &[instance],
+            &options,
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut None,
+        )?;
+        assert_eq!(planned.attempts.len(), 1);
+        assert_eq!(planned.attempts[0].config.model.as_deref(), Some("llama"));
+        assert_eq!(planned.attempts[0].config.effort, None);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_attempts_dry_run_refuses_blocked_model_with_same_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "local")?;
+        let settings_file = load_general_settings(
+            &dir,
+            r#"{
+                "model_permissions": {
+                    "accounts": {
+                        "local": {
+                            "models": { "blocked-model": "blocked" }
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let cx = test_call_context(&room, settings, settings_file)?;
+        let options = Options {
+            model: Some("blocked-model".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        };
+        let agents = [instance];
+        let err = plan_attempts(
+            &cx,
+            &agents,
+            &options,
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut None,
+        )
+        .err()
+        .expect("blocked model should refuse");
+        let refusal = format!("{err:#}");
+        assert_eq!(refusal, "The model blocked-model is blocked for local.");
+
+        let mut dry = Some(DryRun::default());
+        let planned = plan_attempts(
+            &cx,
+            &agents,
+            &options,
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut dry,
+        )?;
+        let preview = dry.unwrap().result(
+            &planned.attempts,
+            Vec::new(),
+            None,
+            planned.background,
+            Vec::new(),
+        );
+        assert_eq!(preview["would_start"], false);
+        assert_eq!(preview["refusals"], json!([refusal]));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_attempts_approved_models_skips_reason_and_card() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "codex")?;
+        let settings_file = load_general_settings(
+            &dir,
+            r#"{
+                "call_defaults": {
+                    "codex": {
+                        "model": "gpt-6-astra",
+                        "effort": "medium",
+                        "approved_models": ["gpt-6-mini"]
+                    }
+                }
+            }"#,
+        )?;
+        let cx = test_call_context(&room, settings, settings_file)?;
+        let agents = [instance];
+        let run_dry = |options: &Options| -> Result<Value> {
+            let mut dry = Some(DryRun::default());
+            let planned = plan_attempts(
+                &cx,
+                &agents,
+                options,
+                &Budgets::default(),
+                roomia_core::view::Mode::ReadOnly,
+                &mut dry,
+            )?;
+            Ok(dry.unwrap().result(
+                &planned.attempts,
+                Vec::new(),
+                None,
+                planned.background,
+                Vec::new(),
+            ))
+        };
+
+        // Listed model with no effort or default effort skips model_reason and approval card.
+        for effort in [None, Some("medium")] {
+            let preview = run_dry(&Options {
+                model: Some("gpt-6-mini".into()),
+                effort: effort.map(str::to_owned),
+                role: Some("viewer".into()),
+                allow_unknown_model: true,
+                interactive: true,
+                ..Options::default()
+            })?;
+            assert_eq!(preview["refusals"], json!([]), "{preview}");
+            assert_eq!(preview["asks"], json!([]), "{preview}");
+        }
+
+        // Unlisted model still refuses without model_reason and asks for approval with it.
+        let unlisted = run_dry(&Options {
+            model: Some("gpt-6-pro".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        })?;
+        assert!(
+            unlisted["refusals"]
+                .to_string()
+                .contains("add a model_reason"),
+            "{unlisted}"
+        );
+        let unlisted_with_reason = run_dry(&Options {
+            model: Some("gpt-6-pro".into()),
+            model_reason: Some("needs stronger model".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            interactive: true,
+            ..Options::default()
+        })?;
+        assert_eq!(unlisted_with_reason["refusals"], json!([]));
+        assert!(
+            unlisted_with_reason["asks"]
+                .to_string()
+                .contains("call_defaults"),
+            "{unlisted_with_reason}"
+        );
+
+        // Listed model at a non-default effort still asks.
+        let bad_effort = run_dry(&Options {
+            model: Some("gpt-6-mini".into()),
+            effort: Some("low".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            ..Options::default()
+        })?;
+        assert!(
+            bad_effort["refusals"]
+                .to_string()
+                .contains("add a model_reason"),
+            "{bad_effort}"
+        );
+        let bad_effort_with_reason = run_dry(&Options {
+            model: Some("gpt-6-mini".into()),
+            effort: Some("low".into()),
+            model_reason: Some("needs low effort".into()),
+            role: Some("viewer".into()),
+            allow_unknown_model: true,
+            interactive: true,
+            ..Options::default()
+        })?;
+        assert_eq!(bad_effort_with_reason["refusals"], json!([]));
+        assert!(
+            bad_effort_with_reason["asks"]
+                .to_string()
+                .contains("call_defaults"),
+            "{bad_effort_with_reason}"
+        );
+
+        // Empty approved_models list changes nothing.
+        let empty_dir = tempfile::tempdir()?;
+        let empty_file = load_general_settings(
+            &empty_dir,
+            r#"{
+                "call_defaults": {
+                    "codex": {
+                        "model": "gpt-6-astra",
+                        "effort": "medium",
+                        "approved_models": []
+                    }
+                }
+            }"#,
+        )?;
+        let empty_cx = test_call_context(&room, Settings::load(room.path())?, empty_file)?;
+        let mut dry = Some(DryRun::default());
+        let planned = plan_attempts(
+            &empty_cx,
+            &agents,
+            &Options {
+                model: Some("gpt-6-mini".into()),
+                role: Some("viewer".into()),
+                allow_unknown_model: true,
+                ..Options::default()
+            },
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut dry,
+        )?;
+        let preview = dry.unwrap().result(
+            &planned.attempts,
+            Vec::new(),
+            None,
+            planned.background,
+            Vec::new(),
+        );
+        assert!(
+            preview["refusals"]
+                .to_string()
+                .contains("add a model_reason"),
+            "{preview}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collect_notices_carries_extra_warnings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "local")?;
+        let settings_file = load_general_settings(&dir, "{}")?;
+        let cx = test_call_context(&room, settings, settings_file)?;
+        let agents = [instance];
+        let options = Options {
+            role: Some("viewer".into()),
+            extra_warnings: vec!["this call spends the leader's own quota".into()],
+            ..Options::default()
+        };
+        let planned = plan_attempts(
+            &cx,
+            &agents,
+            &options,
+            &Budgets::default(),
+            roomia_core::view::Mode::ReadOnly,
+            &mut None,
+        )?;
+        let notices = collect_notices(
+            &cx,
+            &agents,
+            &planned.attempts,
+            &options,
+            true,
+            planned.background,
+            planned.total,
+            planned.quota_warnings,
+        );
+        assert!(
+            notices
+                .warnings
+                .iter()
+                .any(|warning| warning == "this call spends the leader's own quota"),
+            "{:?}",
+            notices.warnings
+        );
+        Ok(())
     }
 }

@@ -13,6 +13,46 @@ use super::{
 };
 use crate::state::{Details, closing, settings::secs};
 
+/// User-facing strings for the Close jobs dialog, routed through `roomia_i18n::t`.
+mod text {
+    use roomia_i18n::t;
+
+    pub fn title_cancelling() -> &'static str {
+        t("close_jobs.title_cancelling", "Cancelling the jobs...")
+    }
+    pub fn title() -> &'static str {
+        t("close_jobs.title", "Jobs are running")
+    }
+    pub fn prompt() -> &'static str {
+        t(
+            "close_jobs.prompt",
+            "Jobs are running. Cancel them and close, or leave them running and close?",
+        )
+    }
+    pub fn leader_one() -> &'static str {
+        t(
+            "close_jobs.leader_one",
+            "The leader running in this window ends either way.",
+        )
+    }
+    pub fn leader_many(count: usize) -> String {
+        t(
+            "close_jobs.leader_many",
+            "The {count} leaders running in this window end either way.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn stay() -> &'static str {
+        t("close_jobs.stay", "Stay")
+    }
+    pub fn leave() -> &'static str {
+        t("close_jobs.leave", "Leave running and close")
+    }
+    pub fn cancel() -> &'static str {
+        t("close_jobs.cancel", "Cancel jobs and close")
+    }
+}
+
 impl RoomiaApp {
     /// When any room the app knows has running, waiting or queued jobs, show the dialog and
     /// return true; the window stays open until the user picks.
@@ -83,9 +123,9 @@ impl RoomiaApp {
         let cancelling = self.closing == Closing::CancellingJobs;
         let leaders = self.live_count();
         let title = if cancelling {
-            "Cancelling the jobs..."
+            text::title_cancelling()
         } else {
-            "Jobs are running"
+            text::title()
         };
         let mut rooms: Vec<String> = self
             .close_rooms
@@ -120,7 +160,7 @@ impl RoomiaApp {
                     .text_color(hsla(c.text))
                     .child(title),
             )
-            .child("Jobs are running. Cancel them and close, or leave them running and close?")
+            .child(text::prompt())
             .children(rooms.into_iter().map(|room| {
                 div()
                     .font(self.fonts.mono.clone())
@@ -130,9 +170,9 @@ impl RoomiaApp {
             }))
             .when(leaders > 0, |el| {
                 el.child(if leaders == 1 {
-                    "The leader running in this window ends either way.".to_owned()
+                    text::leader_one().to_owned()
                 } else {
-                    format!("The {leaders} leaders running in this window end either way.")
+                    text::leader_many(leaders)
                 })
             })
             .when(!cancelling, |el| {
@@ -144,20 +184,22 @@ impl RoomiaApp {
                         .justify_end()
                         .gap(px(s.pad_small))
                         .child(
-                            button(theme, "close-jobs-stay", "Stay", false)
+                            button(theme, "close-jobs-stay", text::stay(), false)
                                 .on_click(cx.listener(|this, _, _, cx| this.stay_open(cx))),
                         )
                         .child(
-                            button(theme, "close-jobs-leave", "Leave running and close", false)
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            button(theme, "close-jobs-leave", text::leave(), false).on_click(
+                                cx.listener(|this, _, window, cx| {
                                     this.leave_jobs_and_close(window, cx)
-                                })),
+                                }),
+                            ),
                         )
                         .child(
-                            button(theme, "close-jobs-cancel", "Cancel jobs and close", true)
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            button(theme, "close-jobs-cancel", text::cancel(), true).on_click(
+                                cx.listener(|this, _, window, cx| {
                                     this.cancel_jobs_and_close(window, cx)
-                                })),
+                                }),
+                            ),
                         ),
                 )
             });

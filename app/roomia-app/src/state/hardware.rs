@@ -872,6 +872,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_build_group_is_read_by_the_sandbox_and_is_not_an_unknown_key() {
+        let config = parse("[custom.build]\nscratch = \"ram\"\nscratch_ram_mb = 2048\n");
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        let config = parse("[custom.build]\nspeed = 1\n");
+        assert!(
+            config
+                .warnings
+                .iter()
+                .any(|w| w.contains("custom.build.speed"))
+        );
+    }
+
     const KNOB_KEYS: [(&str, &str); 23] = [
         ("graph", "max_nodes"),
         ("graph", "label_limit"),

@@ -26,6 +26,64 @@ use crate::state::{
     settings::ms,
 };
 
+/// User-facing strings for the Sign in dialog, routed through `roomia_i18n::t`.
+mod text {
+    use roomia_i18n::t;
+
+    pub fn could_not_start(error: &dyn std::fmt::Display) -> String {
+        t(
+            "login.could_not_start",
+            "Could not start the login: {error}",
+        )
+        .replace("{error}", &error.to_string())
+    }
+    pub fn checking() -> &'static str {
+        t("login.checking", "Checking...")
+    }
+    pub fn intro() -> &'static str {
+        t(
+            "login.intro",
+            "Sign in to the AI providers your rooms will call. Each runs its own login.",
+        )
+    }
+    pub fn check_again() -> &'static str {
+        t("login.check_again", "Check again")
+    }
+    pub fn close() -> &'static str {
+        t("login.close", "Close")
+    }
+    pub fn continue_label() -> &'static str {
+        t("login.continue", "Continue")
+    }
+    pub fn signed_in_note(agent: &str) -> String {
+        t("login.signed_in_note", "{agent} is signed in.").replace("{agent}", agent)
+    }
+    pub fn waiting_note(agent: &str) -> String {
+        t(
+            "login.waiting_note",
+            "Finish the {agent} login in the terminal below. If no browser opens, copy the URL \
+             it prints into one.",
+        )
+        .replace("{agent}", agent)
+    }
+    pub fn exited_note(exit: &str) -> String {
+        t(
+            "login.exited_note",
+            "The login program {exit}. Still checking; press Back to try again.",
+        )
+        .replace("{exit}", exit)
+    }
+    pub fn back() -> &'static str {
+        t("login.back", "Back")
+    }
+    pub fn add_another() -> &'static str {
+        t("login.add_another", "Add another account")
+    }
+    pub fn done() -> &'static str {
+        t("login.done", "Done")
+    }
+}
+
 /// The open screen.
 pub(super) struct LoginScreen {
     /// The providers as last read; `None` until the first read is in.
@@ -250,7 +308,7 @@ impl RoomiaApp {
             Ok(started) => started,
             Err(error) => {
                 if let Some(screen) = &mut self.login {
-                    screen.error = Some(format!("Could not start the login: {error}"));
+                    screen.error = Some(text::could_not_start(&error));
                 }
                 cx.notify();
                 return;
@@ -470,7 +528,7 @@ impl RoomiaApp {
                                 .child(if read {
                                     provider.count_line()
                                 } else {
-                                    "Checking...".to_owned()
+                                    text::checking().to_owned()
                                 }),
                         ),
                 )
@@ -493,7 +551,7 @@ impl RoomiaApp {
             .flex_col()
             .gap(px(s.pad_small))
             .child(self.login_title(login::TITLE))
-            .child("Sign in to the AI providers your rooms will call. Each runs its own login.")
+            .child(text::intro())
             .child(
                 div()
                     .id("login-providers")
@@ -525,23 +583,30 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(s.pad_small))
                     .child(
-                        button(theme, "login-refresh", "Check again", false).on_click(cx.listener(
-                            |this, _, _, cx| this.read_login(LoginCheck::ForceRefresh, cx),
-                        )),
+                        button(theme, "login-refresh", text::check_again(), false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.read_login(LoginCheck::ForceRefresh, cx)
+                            }),
+                        ),
                     )
                     .child(div().flex_1())
                     .child(
-                        button(theme, "login-close", "Close", false)
+                        button(theme, "login-close", text::close(), false)
                             .on_click(cx.listener(|this, _, _, cx| this.close_login(cx))),
                     )
                     .child(
-                        button(theme, "login-continue", "Continue", can_continue)
-                            .when(!can_continue, |el| {
-                                el.cursor_default().text_color(hsla(c.faint))
-                            })
-                            .when(can_continue, |el| {
-                                el.on_click(cx.listener(|this, _, _, cx| this.close_login(cx)))
-                            }),
+                        button(
+                            theme,
+                            "login-continue",
+                            text::continue_label(),
+                            can_continue,
+                        )
+                        .when(!can_continue, |el| {
+                            el.cursor_default().text_color(hsla(c.faint))
+                        })
+                        .when(can_continue, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| this.close_login(cx)))
+                        }),
                     ),
             )
             .into_any_element()
@@ -559,22 +624,15 @@ impl RoomiaApp {
             login::WAITING_TITLE
         };
         let note = if signed {
-            format!("{} is signed in.", agent.name())
+            text::signed_in_note(agent.name())
         } else {
-            format!(
-                "Finish the {} login in the terminal below. If no browser opens, copy the URL \
-                 it prints into one.",
-                agent.name()
-            )
+            text::waiting_note(agent.name())
         };
         let exit = waiting.exit.as_ref().filter(|_| !signed).map(|exit| {
             div()
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.warn))
-                .child(format!(
-                    "The login program {}. Still checking; press Back to try again.",
-                    exit_text(exit)
-                ))
+                .child(text::exited_note(&exit_text(exit)))
         });
         div()
             .flex()
@@ -612,7 +670,7 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(s.pad_small))
                     .child(
-                        button(theme, "login-back", "Back", false).on_click(
+                        button(theme, "login-back", text::back(), false).on_click(
                             cx.listener(|this, _, window, cx| this.login_back(window, cx)),
                         ),
                     )
@@ -620,19 +678,66 @@ impl RoomiaApp {
                     .when(signed, |el| {
                         el.when(login::can_add_another(agent, signed), |el| {
                             el.child(
-                                button(theme, "login-another", "Add another account", false)
+                                button(theme, "login-another", text::add_another(), false)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.start_login(agent, Flow::Additional, window, cx)
                                     })),
                             )
                         })
                         .child(
-                            button(theme, "login-done", "Done", true).on_click(
+                            button(theme, "login-done", text::done(), true).on_click(
                                 cx.listener(|this, _, window, cx| this.login_back(window, cx)),
                             ),
                         )
                     }),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn collect_i18n_keys(src: &str) -> Vec<&str> {
+        let mut keys = Vec::new();
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while let Some(offset) = src[i..].find(concat!("t", "(")) {
+            let start = i + offset;
+            let preceded_by_ident =
+                start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            i = start + 2;
+            if preceded_by_ident {
+                continue;
+            }
+            let rest = src[i..].trim_start();
+            if let Some(after_quote) = rest.strip_prefix('"')
+                && let Some(end) = after_quote.find('"')
+            {
+                keys.push(&after_quote[..end]);
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn all_dialog_keys_exist_in_pt_br() {
+        let sources = [
+            include_str!("login.rs"),
+            include_str!("new_room_dialog.rs"),
+            include_str!("close_jobs.rs"),
+            include_str!("approvals.rs"),
+            include_str!("existing.rs"),
+        ];
+        let mut keys = Vec::new();
+        for src in sources {
+            keys.extend(collect_i18n_keys(src));
+        }
+        assert!(!keys.is_empty());
+        let report = roomia_i18n::key_report("pt-BR", &keys);
+        assert!(
+            report.missing.is_empty(),
+            "missing pt-BR keys: {:?}",
+            report.missing
+        );
     }
 }

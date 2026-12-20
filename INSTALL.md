@@ -1,5 +1,49 @@
 # Installing roomia
 
+## Quick start for a newcomer
+
+The shortest path on Ubuntu or Debian, reusing the README's commands. The full guide, with every distribution and the details, is below.
+
+1. Install Rust 1.89 or newer with rustup, and the system packages the README lists:
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   . "$HOME/.cargo/env"
+   sudo apt-get install -y git bubblewrap curl build-essential
+   ```
+
+2. bubblewrap is required, not optional. On Ubuntu 24.04 it also needs unprivileged user namespaces, which AppArmor blocks by default:
+
+   ```bash
+   sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+   ```
+
+3. Clone the repository and build:
+
+   ```bash
+   git clone https://github.com/MatMoreiraG/roomia.git
+   cd roomia
+   cargo build --release -p roomia-cli
+   cargo build --release --manifest-path app/Cargo.toml   # optional: the desktop app
+   ```
+
+4. Put the binaries on your PATH. The status line, the MCP server and the app all look for `roomia` on PATH:
+
+   ```bash
+   install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
+   ```
+
+   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH.
+
+5. Install and log in to at least one agent CLI, such as Claude Code or Codex.
+
+6. From your project folder, which must already be a git repository, run:
+
+   ```bash
+   roomia init
+   ```
+
 roomia runs several AI coding CLIs on one project at once: one leader delegates jobs to the others, each in its own checkout. This guide takes you from a fresh machine to a first delegated call. Pick the path for your system, follow its steps in order, then continue with "First run".
 
 Linux is the main platform for now. It is tested on Arch Linux with Hyprland, and about 90% of the testing uses Claude Code as the leader. Other distributions and other leaders should work but have had much less use. Windows support is new and checked only in CI so far (see "Path C: Windows"). macOS is not supported yet.
@@ -88,7 +132,7 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`). For the CLI alone you can run `cargo install --path crates/roomia-cli` instead and let cargo place it.
+   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` instead; cargo places it in `~/.cargo/bin`, which must be on your PATH too.
 
 8. Check that it works:
 
@@ -179,7 +223,7 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`; open a new login shell if the folder was just created). For the CLI alone you can run `cargo install --path crates/roomia-cli` instead and let cargo place it.
+   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`; open a new login shell if the folder was just created); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` instead; cargo places it in `~/.cargo/bin`, which must be on your PATH too.
 
 9. Check that it works:
 
@@ -189,6 +233,15 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    ```
 
 10. Install and sign in to at least one agent CLI (see "The agent CLIs"), then go to "First run".
+
+## Other distributions
+
+The build steps are the ones in Path B, from step 3 on: rustup, clone, `cargo build --release`, put the binaries on PATH. The AppArmor setting in step 2 of Path B is for Ubuntu 24.04. The packages CI installs are:
+
+- Debian stable: `sudo apt-get install -y git bubblewrap curl ca-certificates build-essential procps`.
+- Fedora: `sudo dnf install -y git bubblewrap curl gcc make tar gzip procps-ng /usr/bin/script`. The last entry is a file path; dnf installs the package that owns it (`util-linux`).
+
+For the desktop app, Debian uses the same development libraries as Ubuntu (step 6 of Path B). CI does not build the app on other systems.
 
 ## Path C: Windows
 
@@ -243,11 +296,13 @@ roomia drives the official CLIs with your own logins. It finds each one on `PATH
 | `copilot` | `copilot` | `copilot -p` |
 | `cursor` | `agent` (`cursor-agent` is the same program) | `agent -p` |
 | `devin` | `devin` | `devin -p` |
-| `local` | `opencode` plus `llm-local` | a local model through OpenCode |
+| `local` | `opencode`, plus an optional helper | a local model through OpenCode |
 
 Install and sign in to each CLI the way its own docs say. roomia never reads their credential files.
 
-You need at least one leader CLI to do anything useful: `claude`, `codex`, `agy`, `opencode` or `copilot` can all lead a room through `roomia lead`. `cursor` and `devin` only take delegated calls and cannot lead. `local` needs a running `llm-local` server (`llm-local ok` / `http://127.0.0.1:8085/health`); override the helper with `ROOMIA_LOCAL_CTL`.
+You need at least one leader CLI to do anything useful: `claude`, `codex`, `agy`, `opencode` or `copilot` can all lead a room through `roomia lead`. `cursor` and `devin` only take delegated calls and cannot lead.
+
+The `local` agent is optional; skip it unless you want to run a model on your own machine. It drives OpenCode against a local server you set up yourself; [docs/local-models.md](docs/local-models.md) has the steps and what roomia checks. roomia can also use a control command that starts and stops the server (`llm-local` by default, `ROOMIA_LOCAL_CTL` to name another). That command is not part of roomia: write or pick your own. Without it, roomia never starts or stops a server.
 
 Cursor and Devin count as installed only when their CLI is on PATH and logged in (`agent status` / `devin auth status` exit 0).
 

@@ -25,7 +25,69 @@ use roomia_core::vault::{
 
 use gpui::SharedString;
 
-use super::finder::{self, Candidate, Hit, Recents};
+mod words {
+    use roomia_i18n::t;
+
+    pub fn view_graph() -> &'static str {
+        t("memory.view_graph", "Graph")
+    }
+    pub fn view_last_note() -> &'static str {
+        t("memory_state.view_last_note", "Last note")
+    }
+    pub fn rebuild_pages() -> &'static str {
+        t("memory_state.rebuild_pages", "Rebuild day and agent pages")
+    }
+    pub fn rebuilding() -> &'static str {
+        t("memory_state.rebuilding", "Rebuilding...")
+    }
+    pub fn nothing_changed() -> &'static str {
+        t("memory_state.nothing_changed", "Nothing changed")
+    }
+    pub fn rebuilt_pages(days: usize, agents: usize) -> String {
+        t(
+            "memory_state.rebuilt_pages",
+            "Rebuilt {days} day pages and {agents} agent pages",
+        )
+        .replace("{days}", &days.to_string())
+        .replace("{agents}", &agents.to_string())
+    }
+    pub fn refresh_notes() -> &'static str {
+        t("memory_state.refresh_notes", "Refresh notes with AI")
+    }
+    pub fn refreshing() -> &'static str {
+        t("memory_state.refreshing", "Refreshing...")
+    }
+    pub fn refreshed_notes(filed: &str, failed: &str) -> String {
+        t(
+            "memory_state.refreshed_notes",
+            "Refreshed {filed} notes, {failed} failed",
+        )
+        .replace("{filed}", filed)
+        .replace("{failed}", failed)
+    }
+    pub fn top_level() -> &'static str {
+        t("memory_state.top_level", "(top level)")
+    }
+    pub fn review_notes() -> &'static str {
+        t("memory_state.review_notes", "Review pending notes")
+    }
+    pub fn reviewing() -> &'static str {
+        t("memory_state.reviewing", "Reviewing...")
+    }
+    pub fn reviewed_notes(reviewed: &str, failed: &str) -> String {
+        t(
+            "memory_state.reviewed_notes",
+            "Reviewed {reviewed} notes, {failed} failed",
+        )
+        .replace("{reviewed}", reviewed)
+        .replace("{failed}", failed)
+    }
+}
+
+use super::finder::{
+    self, Candidate, Hit, MISSING_CONCEPT_MIN_NOTES, MissingConcept, Recents, concept_suggestions,
+    missing_concepts,
+};
 use super::graph_density::{AutoDensity, Budget, Density, budget};
 use super::graph_filter::{GraphFilter, SessionAge};
 use super::graph_importance::{Importance, WORLD_RADIUS, world_radius};
@@ -2379,8 +2441,8 @@ impl VaultPreview {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Graph => "Graph",
-            Self::LastNote => "Last note",
+            Self::Graph => words::view_graph(),
+            Self::LastNote => words::view_last_note(),
         }
     }
 }
@@ -2492,9 +2554,6 @@ pub enum PageRebuild {
 }
 
 impl PageRebuild {
-    pub const LABEL: &'static str = "Rebuild day and agent pages";
-    pub const RUNNING_LABEL: &'static str = "Rebuilding...";
-
     /// Marks a click. `false` while a rebuild runs: the second click is ignored.
     pub fn start(&mut self) -> bool {
         if self.is_running() {
@@ -2528,9 +2587,9 @@ impl PageRebuild {
 
     pub fn label(&self) -> &'static str {
         if self.is_running() {
-            Self::RUNNING_LABEL
+            words::rebuilding()
         } else {
-            Self::LABEL
+            words::rebuild_pages()
         }
     }
 
@@ -2540,11 +2599,8 @@ impl PageRebuild {
             Self::Idle | Self::Running => None,
             Self::Done {
                 committed: false, ..
-            } => Some(("Nothing changed".to_owned(), false)),
-            Self::Done { days, agents, .. } => Some((
-                format!("Rebuilt {days} day pages and {agents} agent pages"),
-                false,
-            )),
+            } => Some((words::nothing_changed().to_owned(), false)),
+            Self::Done { days, agents, .. } => Some((words::rebuilt_pages(*days, *agents), false)),
             Self::Failed(error) => {
                 Some((error.split_whitespace().collect::<Vec<_>>().join(" "), true))
             }
@@ -2666,8 +2722,6 @@ pub enum NoteRefresh {
 }
 
 impl NoteRefresh {
-    pub const LABEL: &'static str = "Refresh notes with AI";
-    pub const RUNNING_LABEL: &'static str = "Refreshing...";
     /// The card's quick counts; `None` is "All".
     pub const CHOICES: [Option<usize>; 4] = [Some(100), Some(500), Some(1_000), None];
 
@@ -2808,9 +2862,9 @@ impl NoteRefresh {
 
     pub fn label(&self) -> &'static str {
         if self.is_running() {
-            Self::RUNNING_LABEL
+            words::refreshing()
         } else {
-            Self::LABEL
+            words::refresh_notes()
         }
     }
 
@@ -2818,11 +2872,7 @@ impl NoteRefresh {
     pub fn message(&self) -> Option<(String, bool)> {
         match self {
             Self::Done { filed, failed } => Some((
-                format!(
-                    "Refreshed {} notes, {} failed",
-                    thousands(*filed as u64),
-                    thousands(*failed as u64)
-                ),
+                words::refreshed_notes(&thousands(*filed as u64), &thousands(*failed as u64)),
                 false,
             )),
             Self::Failed(error) => {
@@ -2877,6 +2927,7 @@ mod note_refresh_tests {
                 BatchCost {
                     head: 4_000,
                     items: vec![400; 8],
+                    calls: vec![1; 8],
                 };
                 batches
             ],
@@ -3123,7 +3174,11 @@ pub fn stale_section(notes: &[MemoryNote]) -> Option<(String, usize)> {
         .into_iter()
         .max_by_key(|(name, count)| (*count, std::cmp::Reverse(*name)))
         .map(|(name, count)| {
-            let name = if name.is_empty() { "(top level)" } else { name };
+            let name = if name.is_empty() {
+                words::top_level()
+            } else {
+                name
+            };
             (name.to_owned(), count)
         })
 }
@@ -3133,8 +3188,6 @@ fn is_stale(note: &MemoryNote) -> bool {
 }
 
 impl NoteReview {
-    pub const LABEL: &'static str = "Review pending notes";
-    pub const RUNNING_LABEL: &'static str = "Reviewing...";
     /// The card's quick counts, as the refresh card's; `None` is "All".
     pub const CHOICES: [Option<usize>; 4] = NoteRefresh::CHOICES;
 
@@ -3321,9 +3374,9 @@ impl NoteReview {
 
     pub fn label(&self) -> &'static str {
         if self.is_running() {
-            Self::RUNNING_LABEL
+            words::reviewing()
         } else {
-            Self::LABEL
+            words::review_notes()
         }
     }
 
@@ -3331,11 +3384,7 @@ impl NoteReview {
     pub fn message(&self) -> Option<(String, bool)> {
         match self {
             Self::Done { reviewed, failed } => Some((
-                format!(
-                    "Reviewed {} notes, {} failed",
-                    thousands(*reviewed as u64),
-                    thousands(*failed as u64)
-                ),
+                words::reviewed_notes(&thousands(*reviewed as u64), &thousands(*failed as u64)),
                 false,
             )),
             Self::Failed(error) => {
@@ -4271,6 +4320,24 @@ impl MemoryTab {
 
     /// The Finder rows for the box text: the best notes, or the recent ones when it is empty.
     pub fn finder_hits(&self) -> Vec<Hit> {
+        self.with_finder_candidates(|candidates| {
+            finder::search(&self.finder_query, candidates, &self.recents, FINDER_ROWS)
+        })
+    }
+
+    /// The missing concepts (linked from several notes, explained by none) that fit the box text.
+    pub fn finder_concepts(&self) -> Vec<MissingConcept> {
+        self.with_finder_candidates(|candidates| {
+            let missing = missing_concepts(candidates, MISSING_CONCEPT_MIN_NOTES);
+            concept_suggestions(&self.finder_query, &missing, 3)
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// Builds the Finder's candidates from the notes and hands them to `f`.
+    fn with_finder_candidates<R>(&self, f: impl FnOnce(&[Candidate]) -> R) -> R {
         let notes = self.notes();
         let aliases: Vec<Vec<&str>> = notes.iter().map(|note| note.note.aliases()).collect();
         let tags: Vec<Vec<&str>> = notes.iter().map(|note| note.note.list("tags")).collect();
@@ -4293,7 +4360,7 @@ impl MemoryTab {
                 written: note.note.belongs_to_user(),
             })
             .collect();
-        finder::search(&self.finder_query, &candidates, &self.recents, FINDER_ROWS)
+        f(&candidates)
     }
 
     #[cfg(test)]

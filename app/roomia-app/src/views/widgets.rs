@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+pub mod chat;
+
 use gpui::{
     AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context, Div, Font, FontFallbacks,
     FontWeight, Hsla, IntoElement, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle,

@@ -45,6 +45,14 @@ impl OutsideKind {
 /// Opens the `was` text of a hand landing, so it no longer reads as if nothing landed.
 const HAND_PREFIX: &str = "landed by hand after: ";
 
+/// The end of a merge reason that says the queue landed nothing (`conflict ...; nothing landed`).
+const NOTHING_LANDED: &str = "nothing landed";
+
+/// `landed` over `records` as a percentage rounded to one decimal; `None` without job records.
+pub fn share_percent(landed: usize, records: usize) -> Option<f64> {
+    (records > 0).then(|| (landed as f64 * 1000.0 / records as f64).round() / 10.0)
+}
+
 /// Where and how a job's work reached the room branch outside the merge queue.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -111,13 +119,12 @@ impl OutsideLanding {
         }
     }
 
-    /// Fills `kind` when missing from `was` and the commit's mark, and makes a hand landing's
-    /// `was` say that the work landed.
+    /// Fills `kind` when missing: a hand landing when the job was blocked before the commit
+    /// (whoever made the commit, the leader or a person), a bypass otherwise. Also makes a hand
+    /// landing's `was` say that the work landed.
     pub(crate) fn settle_kind(&mut self) {
         let blocked = self.was.as_deref().is_some_and(blocked_before);
-        let marked =
-            self.leader.is_some() || self.job.is_some() || self.by.starts_with("Roomia chair job");
-        let kind = *self.kind.get_or_insert(if blocked && !marked {
+        let kind = *self.kind.get_or_insert(if blocked {
             OutsideKind::HandLanding
         } else {
             OutsideKind::Bypass
@@ -128,6 +135,16 @@ impl OutsideLanding {
         {
             *was = format!("{HAND_PREFIX}{was}");
         }
+    }
+
+    /// Whether a commit reached the branch for this record. A `was` that says nothing landed
+    /// needs the commit that carried the work; without that commit nothing is listed as landed.
+    pub(crate) fn reached_branch(&self) -> bool {
+        self.commit_known
+            || !self
+                .was
+                .as_deref()
+                .is_some_and(|was| was.contains(NOTHING_LANDED))
     }
 
     /// `landed outside the queue in 1a2b3c4d by leader session (claude2) at 2026-12-10 11:44;
@@ -230,6 +247,7 @@ pub fn recorded(merge: &Value) -> Option<OutsideLanding> {
     (merge["state"] == MergeState::LandedOutside.as_str())
         .then(|| serde_json::from_value(merge["outside"].clone()).ok())
         .flatten()
+        .filter(OutsideLanding::reached_branch)
 }
 
 /// How many lines of a hand-made diff the job's note keeps (the stat counts in them).
@@ -382,12 +400,12 @@ pub(crate) fn detect_at(
             evidence
         }
     };
-    Ok(evidence.map(|mut landing| {
+    Ok(evidence.and_then(|mut landing| {
         landing.gate_skipped = !landing.commit_known || !gate_passed_on(previous, &landing.commit);
         landing.was = previous.and_then(was);
         landing.kind = None;
         landing.settle_kind();
-        landing
+        landing.reached_branch().then_some(landing)
     }))
 }
 
@@ -663,6 +681,45 @@ mod tests {
             assert_eq!(bypass.kind, Some(OutsideKind::Bypass));
             assert_eq!(bypass.was.as_deref(), was);
         }
+    }
+
+    #[test]
+    fn a_leader_commit_after_a_blocked_job_is_a_hand_landing_too() {
+        let mut leader = landing(Some("tests_failed: red"), "leader session (claude2)");
+        leader.leader = Some("claude2".into());
+        leader.settle_kind();
+        assert_eq!(leader.kind, Some(OutsideKind::HandLanding));
+        let mut queued = landing(Some("queued"), "leader session (claude2)");
+        queued.leader = Some("claude2".into());
+        queued.settle_kind();
+        assert_eq!(queued.kind, Some(OutsideKind::Bypass));
+    }
+
+    #[test]
+    fn a_landing_that_says_nothing_landed_needs_its_commit() {
+        let mut none = landing(Some("conflict: a conflict remains; nothing landed"), "Test");
+        none.commit = "abc".into();
+        assert!(!none.reached_branch());
+        none.commit_known = true;
+        assert!(none.reached_branch());
+        let mut queued = landing(Some("queued"), "Test");
+        assert!(queued.reached_branch());
+        queued.commit_known = false;
+        assert!(queued.reached_branch());
+
+        let stored = serde_json::json!({"state": "landed_outside", "outside": {
+            "commit": "abc", "commit_known": false, "gate_skipped": true,
+            "by": "Test (no Roomia mark)", "was": "parked: nothing landed",
+        }});
+        assert_eq!(recorded(&stored), None);
+    }
+
+    #[test]
+    fn the_share_is_a_percentage_with_one_decimal() {
+        assert_eq!(share_percent(3, 1422), Some(0.2));
+        assert_eq!(share_percent(1, 2), Some(50.0));
+        assert_eq!(share_percent(0, 1422), Some(0.0));
+        assert_eq!(share_percent(0, 0), None);
     }
 
     #[test]

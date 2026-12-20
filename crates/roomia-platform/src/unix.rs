@@ -442,6 +442,20 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
+pub(crate) fn open_private_append(path: &Path, create: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .append(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    // `mode` only applies on creation; an older file may have looser permissions.
+    if file.metadata()?.mode() & 0o177 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 pub(crate) fn is_private(meta: &Metadata) -> bool {
     meta.mode() & 0o077 == 0
 }
@@ -549,6 +563,22 @@ pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
 
 pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
+}
+
+/// Bytes a non-root user can still write on the volume holding `path`; `None` when unknown.
+pub(crate) fn available_space(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` is a valid out pointer; it is read only
+    // after statvfs returns 0, which initializes it.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)
 }
 
 pub(crate) fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
@@ -1041,6 +1071,54 @@ mod tests {
     }
 
     #[test]
+    fn open_private_append_creates_private_and_tightens_existing_files() {
+        use nix::sys::stat::{Mode, umask};
+        use std::sync::{Mutex, MutexGuard};
+
+        static UMASK_LOCK: Mutex<()> = Mutex::new(());
+        struct UmaskGuard {
+            previous: Mode,
+            _lock: MutexGuard<'static, ()>,
+        }
+        impl Drop for UmaskGuard {
+            fn drop(&mut self) {
+                umask(self.previous);
+            }
+        }
+        let _guard = {
+            let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = umask(Mode::empty());
+            UmaskGuard {
+                previous,
+                _lock: lock,
+            }
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("private-dir");
+        pfs::create_private_dir(&dir).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+
+        let created = dir.join("fresh.log");
+        let mut file = pfs::open_private_append(&created, true).unwrap();
+        file.write_all(b"first\n").unwrap();
+        assert_eq!(fs::metadata(&created).unwrap().mode() & 0o777, 0o600);
+
+        let existing = dir.join("existing.log");
+        fs::write(&existing, b"old\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o644);
+        let mut file = pfs::open_private_append(&existing, false).unwrap();
+        file.write_all(b"new\n").unwrap();
+        assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&existing).unwrap(), b"old\nnew\n");
+
+        let link = dir.join("link.log");
+        symlink(&existing, &link).unwrap();
+        assert!(pfs::open_private_append(&link, false).is_err());
+    }
+
+    #[test]
     fn executables_are_regular_files_with_an_exec_bit() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("tool");
@@ -1127,6 +1205,13 @@ mod tests {
         pfs::replace(&tmp, &dest).unwrap();
         assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn available_space_reads_an_existing_folder_only() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(available_space(temp.path()).is_some());
+        assert_eq!(available_space(&temp.path().join("missing")), None);
     }
 
     #[test]

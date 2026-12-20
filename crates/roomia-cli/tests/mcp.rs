@@ -86,6 +86,37 @@ impl FixtureDir {
     }
 }
 
+/// Whether a nested `bwrap` can start here. Checked once; it cannot inside a sandbox that
+/// forbids new user namespaces (`Creating new namespace failed ... ENOSPC`).
+#[cfg(target_os = "linux")]
+fn nested_bwrap_works() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| {
+        Command::new("bwrap")
+            .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nested_bwrap_works() -> bool {
+    true
+}
+
+/// Return early from a test that starts `bwrap` when a nested one cannot start.
+macro_rules! skip_without_nested_bwrap {
+    () => {
+        if !nested_bwrap_works() {
+            eprintln!("skipped: a nested bwrap cannot start in this sandbox");
+            return Ok(());
+        }
+    };
+}
+
 #[test]
 fn sandbox_fixtures_avoid_the_directories_the_sandbox_masks() -> Result<()> {
     let dir = fixture_dir()?;
@@ -107,6 +138,8 @@ fn fixture_command(program: &str, fixture: &Path) -> Command {
         .env("TMPDIR", fixture)
         .env("PATH", fixture)
         .env("TZ", "UTC")
+        // The test disk may be small (tmpfs); the low-disk warning is tested in roomia-core.
+        .env("ROOMIA_MIN_FREE_DISK", "0")
         // The suite runs both ways: `ROOMIA_CALLS_RUNNER=detached cargo test` (comms C11).
         .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
         .stdin(Stdio::null())
@@ -186,6 +219,21 @@ fn fixture_git(workspace: &Path) -> Command {
     command
 }
 
+/// No agent is senior by default: this raises `agent`'s highest role to senior in routing.toml.
+/// The room must be trusted, or the ceiling is ignored.
+fn raise_to_senior(room: &Room, agent: &str) -> Result<()> {
+    let path = room.path().join("routing.toml");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let header = format!("[{agent}]\n");
+    let text = if text.contains(&header) {
+        text.replacen(&header, &format!("{header}role = \"senior\"\n"), 1)
+    } else {
+        format!("{text}\n[{agent}]\nrole = \"senior\"\n")
+    };
+    fs::write(path, text)?;
+    Ok(())
+}
+
 fn trust_fixture(room: &Room, fixture: &Path) -> Result<()> {
     let output = cli(room, fixture).arg("trust").output()?;
     anyhow::ensure!(
@@ -193,6 +241,60 @@ fn trust_fixture(room: &Room, fixture: &Path) -> Result<()> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    Ok(())
+}
+
+const CONFIRM_ROOM: &str = "ROOMIA_TEST_CONFIRM_ROOM";
+
+/// Use the fixture user's HOME for ~/account paths and the same isolated state as the CLI.
+/// The parent test process may itself be running under a Roomia leader or job.
+fn confirm_fixture_senior(room: &Room, fixture: &Path) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let output = fixture_command(exe.to_str().context("test executable path")?, fixture)
+        .args(["--exact", "senior_confirmation_is_shared_across_processes"])
+        .env(CONFIRM_ROOM, room.path())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    anyhow::ensure!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn senior_confirmation_is_shared_across_processes() -> Result<()> {
+    use roomia_core::{roles::Policy, route::Settings, sandbox_ack};
+
+    if let Some(path) = std::env::var_os(CONFIRM_ROOM) {
+        let fixture = roomia_core::platform::os::fs::canonicalize(".")?;
+        let _state = TestStateHome::set(fixture.join("state"));
+        let room = Room::open(path)?;
+        assert!(room.path().starts_with(&fixture));
+        let routing = Settings::load(room.path())?;
+        let policy = Policy::load(&room)?;
+        assert!(policy.trusted);
+        for agent in sandbox_ack::senior_without_sandbox(&routing, &policy, policy.trusted) {
+            sandbox_ack::confirm(&agent, &room, &routing, &policy)?;
+        }
+        return Ok(());
+    }
+
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(room.path().join("room.toml"), "[roles]\nsenior = true\n")?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[claude]\nrole = 'senior'\nsandbox = 'best-effort'\n",
+    )?;
+    let routing = Settings::load(room.path())?;
+    let policy = Policy::load(&room)?;
+    let needs = || sandbox_ack::needs_confirmation("claude", &room, &routing, &policy);
+    assert!(needs()?);
+    confirm_fixture_senior(&room, dir.path())?;
+    assert!(!needs()?);
     Ok(())
 }
 
@@ -452,6 +554,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn leader_call_limit_counts_unread_successes_and_failures() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let config = room.path().join("room.toml");
@@ -572,6 +675,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn detached_runner_sends_cli_calls_through_the_one_door() -> Result<()> {
+    skip_without_nested_bwrap!();
     for detached in [false, true] {
         let dir = fixture_dir()?;
         let room = Room::init(dir.path().join("room"))?;
@@ -663,6 +767,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_finish_survives_a_server_restart_and_reaches_the_inbox_once() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
@@ -764,12 +869,15 @@ fn room_chairs_queue_in_order_and_reuse_the_lowest_free_seat() -> Result<()> {
     let room = Room::init(fixture.join("room"))?;
     fs::write(
         room.path().join("room.toml"),
-        "[calls]\nnotes = 'none'\nreply_lines = 0\n[leader]\nmax_unread = 6\n",
+        "[room]\nchairs = 4\n[calls]\nnotes = 'none'\nreply_lines = 0\n[leader]\nmax_unread = 6\n",
     )?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nchairs = 1\n[codex2]\nadapter = 'codex'\n[codex3]\nadapter = 'codex'\n[codex4]\nadapter = 'codex'\n[codex5]\nadapter = 'codex'\n[codex6]\nadapter = 'codex'\n",
+        // The fake CLI writes into the room, so these calls are senior, which routing.toml has to
+        // ask for in a trusted room.
+        "[codex]\nchairs = 1\nrole = 'senior'\n[codex2]\nadapter = 'codex'\nrole = 'senior'\n[codex3]\nadapter = 'codex'\nrole = 'senior'\n[codex4]\nadapter = 'codex'\nrole = 'senior'\n[codex5]\nadapter = 'codex'\nrole = 'senior'\n[codex6]\nadapter = 'codex'\nrole = 'senior'\n",
     )?;
+    trust_fixture(&room, fixture)?;
     let fake = fixture.join("codex");
     fs::write(
         &fake,
@@ -1134,6 +1242,7 @@ fn scripted_conversation() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn delegates_and_refuses_exhausted_quota() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let fake = dir.path().join("codex");
@@ -1183,7 +1292,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
-        ["codex", "(senior)", "28", "6", "16", "-", "-"]
+        ["codex", "(junior)", "28", "6", "16", "-", "-"]
     );
     assert_eq!(room.session("codex").as_deref(), Some("test-thread"));
     let invocation = room.path().join("invocation");
@@ -1251,6 +1360,7 @@ fn job_records(room: &Room) -> Result<usize> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let fake = dir.path().join("codex");
@@ -1270,8 +1380,9 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
     assert_eq!(ok["refusals"], json!([]));
     assert_eq!(ok["agent"], "codex");
     assert_eq!(ok["contract"]["agent"], "codex");
-    assert_eq!(ok["contract"]["role"], "senior");
-    assert_eq!(ok["contract"]["shell"], true);
+    // No agent is senior by default.
+    assert_eq!(ok["contract"]["role"], "junior");
+    assert_eq!(ok["contract"]["shell"], false);
     let installed = ok["preflight"]
         .as_array()
         .unwrap()
@@ -1326,6 +1437,7 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     write_fixture_script(&dir.path().join("codex"), "#!/bin/sh\n: > ran\nexit 1\n")?;
@@ -1471,6 +1583,7 @@ fn a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists() -> Result<(
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn continues_jobs_and_reports_per_call_costs() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let workspace = dir.path().join("workspace");
     fs::create_dir(&workspace)?;
@@ -1639,7 +1752,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     assert_eq!(rows.len(), 3);
     assert_eq!(
         rows[1].split_whitespace().collect::<Vec<_>>(),
-        ["codex", "(senior)", "1000", "120", "28", "100->150", "8"]
+        ["codex", "(junior)", "1000", "120", "28", "100->150", "8"]
     );
     assert_eq!(
         rows[2].split_whitespace().collect::<Vec<_>>(),
@@ -1659,6 +1772,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn uses_claude_compaction_when_supported_and_records_fallback() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
@@ -1730,6 +1844,7 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn route_and_call_agent_accept_a_kind_listed_in_routes() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -1783,11 +1898,16 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
     let called = data(&response[3]);
     assert_eq!(called["agent"], "codex");
     assert_eq!(called["session_id"], "review-thread");
-    // Without job history the estimate says so in one line, in route and in call_agent.
-    for reply in [data(&response[0]), called] {
-        let estimate = reply["cost_estimate"].as_str().unwrap();
-        assert!(estimate.contains("no finished jobs"), "{estimate}");
-    }
+    // Without job history route carries the full estimate; default call_agent returns a one-line cost_summary.
+    let route_reply = data(&response[0]);
+    let route_estimate = route_reply["cost_estimate"].as_str().unwrap();
+    assert!(
+        route_estimate.contains("no finished jobs"),
+        "{route_estimate}"
+    );
+    assert!(called.get("cost_estimate").is_none(), "{called}");
+    let summary = called["cost_summary"].as_str().unwrap();
+    assert!(!summary.is_empty() && !summary.contains('\n'), "{summary}");
     Ok(())
 }
 
@@ -1880,7 +2000,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         &[tool(
             3,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files","full_estimate":true}),
         )],
         false,
     )?;
@@ -1898,7 +2018,8 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
             "call_agent",
             json!({"plan":"none","agent":"opencode","task":"Format files","model":"example/paid",
                    "model_reason": "Compare against the paid model.",
-                   "session_hours": 3, "reason": "standalone: This formatting comparison needs the paid model."}),
+                   "session_hours": 3, "reason": "standalone: This formatting comparison needs the paid model.",
+                   "full_estimate": true}),
         )],
         false,
     )?;
@@ -1938,11 +2059,141 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn call_agent_default_receipt_is_short_and_keeps_warnings_and_refusals() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 40)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nweight = 20\nsandbox = 'required'\nrole = 'senior'\n[claude]\nsandbox = 'off'\n",
+    )?;
+    fs::write(
+        room.path().join("costs.log"),
+        format!(
+            "{}\n",
+            json!({"time": Utc::now(), "agent": "codex", "model": null, "effort": null,
+                   "input_tokens": 100_000, "cached_tokens": 0, "output_tokens": 0,
+                   "seconds": 120.0, "session": "s", "job": "prev"})
+        ),
+    )?;
+    let init = request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "codex"}}),
+    );
+    let replies = transcript(
+        &room,
+        home,
+        &[
+            init.clone(),
+            tool(
+                2,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Check receipt",
+                       "role":"senior","shell_free":null,"estimate":5,"background":true}),
+            ),
+        ],
+        false,
+    )?;
+    let receipt = data(&replies[1]);
+    assert!(receipt.get("cost_estimate").is_none(), "{receipt}");
+    assert!(receipt["id"].is_string(), "{receipt}");
+    assert!(receipt["status"].is_string(), "{receipt}");
+    assert!(receipt["label"].is_string(), "{receipt}");
+    assert_eq!(receipt["agent"], "codex", "{receipt}");
+    assert_eq!(receipt["role"], "junior", "{receipt}");
+    assert_eq!(receipt["estimate"], 5.0, "{receipt}");
+    let summary = receipt["cost_summary"].as_str().unwrap();
+    assert!(
+        summary.contains("codex: ~100k tok") && !summary.contains('\n'),
+        "{summary}"
+    );
+    assert!(
+        receipt["role_downgraded"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("Runs as junior")),
+        "{receipt}"
+    );
+    assert!(
+        receipt["warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("this call spends the leader's own quota")),
+        "{receipt}"
+    );
+    let first_id = receipt["id"].as_str().unwrap().to_owned();
+    wait_until_settled(&room, &first_id)?;
+    let _ = transcript(
+        &room,
+        home,
+        &[tool(3, "job_result", json!({"id": first_id}))],
+        false,
+    )?;
+
+    let replies = transcript(
+        &room,
+        home,
+        &[
+            init.clone(),
+            tool(
+                4,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Check full estimate",
+                       "role":"junior","background":true,"full_estimate":true}),
+            ),
+        ],
+        false,
+    )?;
+    let full = data(&replies[1]);
+    let estimate = full["cost_estimate"].as_str().unwrap();
+    assert!(
+        estimate.contains("\nDo it:") && estimate.contains("\nDelegate:"),
+        "{estimate}"
+    );
+    let full_summary = full["cost_summary"].as_str().unwrap();
+    assert!(
+        full_summary.contains("codex: ~100k tok") && !full_summary.contains('\n'),
+        "{full_summary}"
+    );
+    let second_id = full["id"].as_str().unwrap().to_owned();
+    wait_until_settled(&room, &second_id)?;
+    let _ = transcript(
+        &room,
+        home,
+        &[tool(5, "job_result", json!({"id": second_id}))],
+        false,
+    )?;
+
+    // Refused cap still shows in the default short form.
+    fs::write(home.join(".config/roomia/budgets"), "codex 70 30\n")?;
+    let replies = transcript(
+        &room,
+        home,
+        &[
+            init,
+            tool(
+                6,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Over cap",
+                       "role":"junior","background":true}),
+            ),
+        ],
+        false,
+    )?;
+    assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
+    let refusal = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(refusal.contains("quota cap"), "{refusal}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn routes_and_retries_light_calls_with_scripted_agents() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -1998,14 +2249,15 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Format files"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Format files","full_estimate":true}),
             ),
             tool(
                 2,
                 "call_agent",
                 json!({"plan":"none","agent":"auto","tier":"light","task":"Design a cache","model":"opencode/iceman-free",
                        "model_reason": "Exercise the same explicit model on both attempts.",
-                       "reason":"standalone: Exercise the same explicit model on both attempts."}),
+                       "reason":"standalone: Exercise the same explicit model on both attempts.",
+                       "full_estimate": true}),
             ),
         ],
         false,
@@ -2919,7 +3171,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
         process.stdin.take().unwrap().write_all(b"{}")?;
         let output = process.wait_with_output()?;
         let text = String::from_utf8(output.stdout)?;
-        assert!(text.starts_with(&format!("\x1b[38;5;{color}m\u{f02ad}\x1b[0m")));
+        assert!(text.starts_with(&format!("\x1b[38;5;{color}mgm\x1b[0m")));
         assert!(text.contains(if color == 75 { "handoff" } else { "done" }));
         assert!(!text.contains(id));
         Ok(())
@@ -3598,6 +3850,7 @@ fn handoff_prompt_refuses_malformed_arguments_and_blank_tasks() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn job_status_and_quota_answer_while_a_sync_call_is_running() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     write_fixture_script(
@@ -3663,6 +3916,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn auto_does_not_retry_edits_replies_or_successful_processes() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -3798,7 +4052,7 @@ impl WorktreeFixture {
             format!(
                 // MCP and CLI calls share this room; with `[calls] runner = "detached"` the CLI
                 // meets the unread lock too, which `leader_call_limit_*` tests on its own.
-                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n[leader]\nmax_unread = 100\n",
+                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n[leader]\nmax_unread = 100\n[room]\nchairs = 4\n[merge]\nreview = 'none'\n",
                 serde_json::to_string(&project)?,
             ),
         )?;
@@ -3809,6 +4063,9 @@ impl WorktreeFixture {
         }
         fs::write(fixture.room.path().join("routing.toml"), routing)?;
         trust_fixture(&fixture.room, fixture.root.path())?;
+        if sandbox != "required" {
+            confirm_fixture_senior(&fixture.room, fixture.root.path())?;
+        }
         roomia_core::link_test_program(
             fixture.root.path(),
             "git",
@@ -4016,10 +4273,15 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
     fn set_tests(&self, command: &str) -> Result<()> {
         let path = self.room.path().join("room.toml");
+        let text = fs::read_to_string(&path)?.replace(
+            "review = 'none'\n",
+            "review = 'none'\nsandbox_tests = false\n",
+        );
+        fs::write(&path, text)?;
         let mut config = fs::OpenOptions::new().append(true).open(path)?;
         writeln!(
             config,
-            "\n[merge]\nsandbox_tests = false\n[tests]\ncommand = {}",
+            "\n[tests]\ncommand = {}",
             serde_json::to_string(command)?
         )?;
         Ok(())
@@ -4058,6 +4320,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn isolated_chairs_run_together_and_merge_distinct_files() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
     let test_runs = fixture.root.path().join("test-runs");
@@ -4124,6 +4387,7 @@ fn isolated_chairs_run_together_and_merge_distinct_files() -> Result<()> {
 )]
 fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_retesting()
 -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
     let runs = fixture.root.path().join("check-runs");
@@ -4518,6 +4782,7 @@ fn rooms_rename_keeps_the_worktree_queue_leader_history_and_trust() -> Result<()
 )]
 fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_the_digest()
 -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
     fixture.set_tests("echo 'error: never passes'; exit 1")?;
@@ -4556,6 +4821,7 @@ fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_th
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn isolated_merge_conflict_keeps_the_losing_branch_and_both_versions() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(false, "required")?;
     let project = fixture.room.workspace();
     let a = fixture.call(&["chair-a", "conflict", "--worktree", "--background"])?;
@@ -4613,6 +4879,7 @@ fn isolated_merge_conflict_keeps_the_losing_branch_and_both_versions() -> Result
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn isolated_merge_leaves_the_dirty_main_index_and_working_files_intact() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
     let head = fixture.git(&project, &["rev-parse", "HEAD"])?;
@@ -4664,6 +4931,7 @@ fn isolated_merge_leaves_the_dirty_main_index_and_working_files_intact() -> Resu
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     fixture.unset_worktrees()?;
     let project = fixture.room.workspace();
@@ -4732,6 +5000,7 @@ fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Res
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn the_first_mcp_writing_call_returns_the_disk_estimate_before_its_checkout() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     fixture.unset_worktrees()?;
     let mcp = |name: &str, args: Value| -> Result<Value> {
@@ -4805,6 +5074,7 @@ fn the_default_falls_back_quietly_outside_git() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_room_that_turns_worktrees_off_gets_no_estimate_and_shares_the_checkout() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(false, "required")?;
     let project = fixture.room.workspace();
     let output = fixture
@@ -4913,6 +5183,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
+    skip_without_nested_bwrap!();
     for enabled in [false, true] {
         let fixture = WorktreeFixture::new(enabled, "required")?;
         let project = fixture.room.workspace();
@@ -4954,6 +5225,7 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "off")?;
     let project = fixture.room.workspace();
     for name in ["chair-a", "chair-b"] {
@@ -5024,6 +5296,7 @@ fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Resul
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_non_git_writer_waits_for_the_shared_checkout_while_a_reader_runs() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "off")?;
     let project = fixture.room.workspace();
     fs::rename(project.join(".git"), fixture.root.path().join("git-backup"))?;
@@ -5132,6 +5405,7 @@ fn unsupported_git_checkouts_fall_back_to_the_workspace_lock() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_deliverables_only_role_keeps_the_shared_checkout_path() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "off")?;
     let result = fixture.call(&["chair-a", "deliverable", "--role", "intern"])?;
     assert_eq!(result["text"], "done");
@@ -5153,6 +5427,7 @@ fn a_deliverables_only_role_keeps_the_shared_checkout_path() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn an_agent_or_seal_failure_keeps_the_worktree_and_skips_the_queue() -> Result<()> {
+    skip_without_nested_bwrap!();
     for task in ["fail-agent", "seal-error write to requested.md"] {
         let fixture = WorktreeFixture::new(true, "off")?;
         let job = fixture.call(&["chair-a", task, "--role", "senior", "--background"])?;
@@ -5195,6 +5470,7 @@ fn an_agent_or_seal_failure_keeps_the_worktree_and_skips_the_queue() -> Result<(
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_failed_job_offers_salvage_and_salvage_lands_its_kept_checkout() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "off")?;
     let job = fixture.call(&["chair-a", "fail-agent", "--role", "senior", "--background"])?;
     assert!(fixture.wait(&job).is_err());
@@ -5245,6 +5521,7 @@ fn a_failed_job_offers_salvage_and_salvage_lands_its_kept_checkout() -> Result<(
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn job_continue_resumes_a_failed_jobs_session_with_a_cut_off_note() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(false, "off")?;
     let job = fixture.call(&["chair-a", "fail-late", "--role", "senior", "--background"])?;
     assert!(fixture.wait(&job).is_err());
@@ -5372,6 +5649,7 @@ fn job_ids(room: &Room) -> Result<Vec<String>> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn from_saved_starts_at_saved_commit_and_records_the_chain() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "off")?;
     save_stopped_job(&fixture, "parent1")?;
     let job = fixture.call(&[
@@ -5412,6 +5690,7 @@ fn from_saved_starts_at_saved_commit_and_records_the_chain() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn from_saved_without_work_refuses() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "off")?;
     stopped_record(&fixture, "nowork", Value::Null)?;
     save_stopped_job(&fixture, "gone")?;
@@ -5498,6 +5777,7 @@ fn from_saved_without_work_refuses() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn job_continue_with_from_saved_resumes_the_session_on_the_saved_work() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "off")?;
     let job = fixture.call(&["chair-a", "fail-late", "--role", "senior", "--background"])?;
     assert!(fixture.wait(&job).is_err());
@@ -5539,6 +5819,7 @@ fn job_continue_with_from_saved_resumes_the_session_on_the_saved_work() -> Resul
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn job_recover_prints_the_git_steps_for_a_kept_checkout() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "off")?;
     let job = fixture.call(&["chair-a", "fail-agent", "--role", "senior", "--background"])?;
     assert!(fixture.wait(&job).is_err());
@@ -5583,6 +5864,7 @@ fn job_recover_prints_the_git_steps_for_a_kept_checkout() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn dry_run_checks_sandbox_settings_before_approval_and_reports_dropped_effort() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -5704,10 +5986,9 @@ fn a_merging_job_keeps_its_chair_until_it_is_accepted() -> Result<()> {
 fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let room = &fixture.room;
-    let mut config = fs::OpenOptions::new()
-        .append(true)
-        .open(room.path().join("room.toml"))?;
-    writeln!(config, "\n[merge]\nreview = 'leader'")?;
+    let path = room.path().join("room.toml");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    fs::write(&path, text)?;
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))
     };
@@ -5821,10 +6102,9 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
 fn leader_review_send_back_reuses_the_job_and_rejection_keeps_saved_work() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let room = &fixture.room;
-    let mut config = fs::OpenOptions::new()
-        .append(true)
-        .open(room.path().join("room.toml"))?;
-    writeln!(config, "\n[room]\nchairs = 1\n[merge]\nreview = 'leader'")?;
+    let path = room.path().join("room.toml");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    fs::write(&path, text.replace("chairs = 4", "chairs = 1"))?;
     let started = fixture.call(&["chair-a", "dirty", "--background"])?;
     let id = started["id"].as_str().context("missing job ID")?;
     let parked = wait_for_job_status(room, id, "review")?;
@@ -5991,6 +6271,7 @@ fn cancelling_during_queue_tests_keeps_the_worktree_and_cancelling_after_landing
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn isolated_merge_refuses_to_overwrite_a_main_file_git_ignores() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
     fs::create_dir(project.join("ignored"))?;
@@ -6044,6 +6325,7 @@ fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()>
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn isolated_merge_cleans_job_files_and_preserves_main_ignored_files() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
     let main_ignored = project.join("ignored/data");
@@ -6063,6 +6345,10 @@ fn isolated_merge_cleans_job_files_and_preserves_main_ignored_files() -> Result<
 fn workspace_lock_fixture(root: &Path) -> Result<Room> {
     let room = Room::init(root.join("room"))?;
     trust_fixture(&room, root)?;
+    // The chair count is automatic when unset; these jobs need three at once.
+    let toml = room.path().join("room.toml");
+    let text = fs::read_to_string(&toml)?;
+    fs::write(&toml, format!("[room]\nchairs = 4\n{text}"))?;
     fs::write(
         room.path().join("routing.toml"),
         r#"[codex]
@@ -6135,6 +6421,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn read_only_jobs_run_while_a_writer_holds_the_workspace() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = workspace_lock_fixture(dir.path())?;
     let writer = data(
@@ -6231,6 +6518,7 @@ fn start_job(room: &Room, root: &Path, agent: &str, task: &str, read_only: bool)
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn workspace_waiter_lists_live_shared_holders_after_a_runner_crashes() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let root = dir.path();
     let room = workspace_lock_fixture(root)?;
@@ -6286,6 +6574,7 @@ fn workspace_waiter_lists_live_shared_holders_after_a_runner_crashes() -> Result
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn failing_reader_does_not_get_a_writers_changes_or_audit_findings() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let root = dir.path();
     let room = workspace_lock_fixture(root)?;
@@ -6352,6 +6641,7 @@ fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> R
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn local_intern_waits_for_the_lock_and_reports_its_deliverable() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let root = dir.path();
     let room = workspace_lock_fixture(root)?;
@@ -6424,6 +6714,7 @@ esac
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_second_workspace_writer_waits_and_is_audited() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let root = dir.path();
     let room = workspace_lock_fixture(root)?;
@@ -6465,6 +6756,7 @@ fn a_second_workspace_writer_waits_and_is_audited() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = workspace_lock_fixture(dir.path())?;
     let writer = data(
@@ -6574,6 +6866,9 @@ fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
         b.path().join("routing.toml"),
         "[opencode]\nsandbox = 'off'\n",
     )?;
+    // Senior codex calls share the workspace lock, which this test tracks.
+    raise_to_senior(&a, "codex")?;
+    raise_to_senior(&b, "codex")?;
     let codex = dir.path().join("codex");
     fs::write(
         &codex,
@@ -6716,6 +7011,7 @@ fn quota_reads_the_primary_codex_home_not_the_sessions() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
@@ -6736,9 +7032,11 @@ fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
     }
     fs::write(
         room.path().join("routing.toml"),
-        "[codex2]\nadapter = 'codex'\nconfig_dir = '~/codex2'\nsandbox = 'off'\n\
-         [codex3]\nadapter = 'codex'\nconfig_dir = '~/codex3'\nsandbox = 'off'\n",
+        // Senior calls share the workspace lock by default, and these two must run together.
+        "[codex2]\nadapter = 'codex'\nconfig_dir = '~/codex2'\nsandbox = 'off'\nrole = 'senior'\n\
+         [codex3]\nadapter = 'codex'\nconfig_dir = '~/codex3'\nsandbox = 'off'\nrole = 'senior'\n",
     )?;
+    confirm_fixture_senior(&room, home)?;
     write_call_defaults(home, json!({"codex2": {"model": "second-model"}}))?;
     let fake = home.join("codex");
     fs::write(
@@ -7214,6 +7512,7 @@ fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()>
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn untrusted_rooms_ignore_widening_and_ask_before_a_higher_role() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
@@ -7286,7 +7585,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         json!(["intern", "junior"])
     );
     assert_eq!(status["agents"][3]["approval_roles"], json!(["senior"]));
-    assert_eq!(data(&replies[1])["role"], "senior");
+    assert_eq!(data(&replies[1])["role"], "junior");
     assert!(
         data(&replies[1])["trust_notice"]
             .as_str()
@@ -7446,7 +7745,7 @@ fn a_disabled_senior_role_is_refused_without_asking() -> Result<()> {
     )?;
     let status = data(&replies[0]);
     assert_eq!(status["senior_enabled"], false);
-    assert_eq!(status["agents"][0]["max_role"], "senior");
+    assert_eq!(status["agents"][0]["max_role"], "junior");
     assert_eq!(status["agents"][0]["default_role"], "junior");
     assert_eq!(status["agents"][0]["disabled_roles"], json!(["senior"]));
     assert_eq!(replies[1]["result"]["isError"], true);
@@ -7467,6 +7766,7 @@ fn a_disabled_senior_role_is_refused_without_asking() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn an_senior_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -7478,6 +7778,7 @@ fn an_senior_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<
         room.path().join("room.toml"),
         "[workspace]\nworktrees = false\n",
     )?;
+    confirm_fixture_senior(&room, dir.path())?;
     roomia_core::link_test_program(dir.path(), "git", &roomia_core::test_git_program())?;
     let git = |args: &[&str]| -> Result<String> {
         let output = fixture_git(room.path()).args(args).output()?;
@@ -7550,6 +7851,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"output_tok
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn app_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -7676,6 +7978,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn opencode_free_limit_falls_back_and_learns_from_stats() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
@@ -8438,6 +8741,7 @@ limits = { five_hour = 75 }
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn named_and_auto_calls_observe_account_caps_even_in_an_untrusted_room() -> Result<()> {
+    skip_without_nested_bwrap!();
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -8518,6 +8822,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn senior_token_warning_shows_only_on_failure_and_old_role_tables_are_ignored() -> Result<()> {
+    skip_without_nested_bwrap!();
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -8592,6 +8897,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_job_that_fails_by_token_cap_timeout_or_a_429_names_the_files_it_wrote() -> Result<()> {
+    skip_without_nested_bwrap!();
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -9349,14 +9655,16 @@ fn limits_cli_migrates_legacy_keeps_unknown_keys_and_refuses_bad_ask() -> Result
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn native_workspace_role_cannot_write_roomia_config() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = fixture_dir()?;
     let home = fixture.path();
     let room = Room::init(home.join("room"))?;
     write_quota_fixture(&room, home, 40)?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nsandbox = 'required'\n",
+        "[codex]\nsandbox = 'required'\nrole = 'senior'\n",
     )?;
+    trust_fixture(&room, home)?;
     let xdg = home.join("custom-config");
     fs::create_dir_all(xdg.join("roomia"))?;
     let row = "codex 50 70 50 70\n";
@@ -9480,6 +9788,7 @@ printf '%s\n' '{"type":"result","session_id":"fixture","result":"claude reply"}'
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_rough_estimate_near_the_cap_warns_before_work_starts() -> Result<()> {
+    skip_without_nested_bwrap!();
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -9587,6 +9896,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn job_result_and_room_lessons_use_the_agents_cost_history() -> Result<()> {
+    skip_without_nested_bwrap!();
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -9655,7 +9965,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     assert_eq!(added["entry"]["job"], job);
     assert_eq!(added["entry"]["model"], "fixture");
     assert_eq!(added["entry"]["effort"], "high");
-    assert_eq!(added["entry"]["role"], "senior");
+    assert_eq!(added["entry"]["role"], "junior");
     assert!(added["entry"]["seconds"].is_number());
     assert_eq!(added["entry"]["input_tokens"], 300_000);
     assert_eq!(added["entry"]["cached_tokens"], 75_000);
@@ -9923,6 +10233,7 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn unverified_models_are_warned_on_the_job_start_and_saved_result() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
@@ -10267,6 +10578,58 @@ fn direct_calls_take_optional_plan_membership_and_record_it_in_status() -> Resul
 }
 
 #[test]
+fn a_plain_reason_is_kept_and_inherited_defaults_are_named_on_the_receipt() -> Result<()> {
+    let fixture = WorktreeFixture::new(false, "off")?;
+    let room = &fixture.room;
+    let invoke = |name, args| -> Result<Value> {
+        Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    write_call_defaults(
+        fixture.root.path(),
+        json!({"chair-a": {"model": "default-model", "effort": "high", "approved_models": ["explicit-model"]}}),
+    )?;
+    let call = |args| invoke("call_agent", args);
+
+    // A plain reason is kept on the job record and shown as `reason` in the jobs list
+    // and in job_result.
+    let reason = "triage the flaky fixture test";
+    let started = data(&call(json!({
+        "agent": "chair-a", "task": "triage", "reason": reason, "background": true
+    }))?);
+    let id = started["id"].as_str().context("missing job id")?;
+    wait_until_settled(room, id)?;
+    let jobs = roomia_core::jobs::Jobs::new(room);
+    assert_eq!(jobs.status(Some(&format!("id {id}")))?["reason"], reason);
+    let listed = jobs
+        .overview()?
+        .into_iter()
+        .find(|job| job["id"] == id)
+        .context("job missing from the jobs list")?;
+    assert_eq!(listed["reason"], reason);
+    let result = data(&invoke("job_result", json!({"id": id}))?);
+    assert_eq!(result["reason"], reason);
+
+    // No model or effort: the account's call_defaults are used and the receipt says so.
+    let inherited = data(&call(json!({
+        "agent": "chair-a", "task": "triage", "background": true
+    }))?);
+    assert_eq!(inherited["model"], "default-model");
+    assert_eq!(inherited["effort"], "high");
+    assert_eq!(
+        inherited["inherited"],
+        "model and effort inherited from call_defaults"
+    );
+
+    // An explicit model is kept; only the effort is inherited.
+    let explicit = data(&call(json!({
+        "agent": "chair-a", "task": "triage", "model": "explicit-model", "background": true
+    }))?);
+    assert_eq!(explicit["model"], "explicit-model");
+    assert_eq!(explicit["inherited"], "effort inherited from call_defaults");
+    Ok(())
+}
+
+#[test]
 fn a_plan_runs_disjoint_parts_together_and_orders_the_overlapping_one() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let room_toml = fixture.room.path().join("room.toml");
@@ -10585,6 +10948,7 @@ fn cursor_calls(home: &Path) -> Result<Vec<String>> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -> Result<()> {
+    skip_without_nested_bwrap!();
     let root = fixture_dir()?;
     let project = root.path().join("project");
     fs::create_dir(&project)?;
@@ -10597,6 +10961,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         ),
     )?;
     trust_fixture(&room, root.path())?;
+    raise_to_senior(&room, "cursor")?;
     write_fixture_script(&root.path().join("agent"), FAKE_CURSOR)?;
     let call = |args: &[&str]| {
         cli(&room, root.path())
@@ -10722,7 +11087,9 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_writing_cursor_call_works_in_the_job_checkout() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
+    raise_to_senior(&fixture.room, "cursor")?;
     let project = fixture.room.workspace();
     let home = fixture.root.path();
     write_fixture_script(&home.join("agent"), FAKE_CURSOR)?;
@@ -10837,6 +11204,7 @@ fn devin_calls(home: &Path) -> Result<Vec<String>> {
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart() -> Result<()> {
+    skip_without_nested_bwrap!();
     let root = fixture_dir()?;
     let project = root.path().join("project");
     fs::create_dir(&project)?;
@@ -10849,6 +11217,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         ),
     )?;
     trust_fixture(&room, root.path())?;
+    raise_to_senior(&room, "devin")?;
     write_fixture_script(&root.path().join("devin"), FAKE_DEVIN)?;
     let call = |args: &[&str]| {
         cli(&room, root.path())
@@ -10982,7 +11351,9 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
 fn a_writing_devin_call_works_in_the_job_checkout() -> Result<()> {
+    skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
+    raise_to_senior(&fixture.room, "devin")?;
     let project = fixture.room.workspace();
     let home = fixture.root.path();
     write_fixture_script(&home.join("devin"), FAKE_DEVIN)?;
@@ -11144,6 +11515,9 @@ mod compatibility {
             let dir = fixture_dir()?;
             let room = Room::init(dir.path().join("room"))?;
             trust_fixture(&room, dir.path())?;
+            // Cursor and Devin need senior, and no agent is senior by default.
+            raise_to_senior(&room, "cursor")?;
+            raise_to_senior(&room, "devin")?;
             Ok(Self { dir, room })
         }
 

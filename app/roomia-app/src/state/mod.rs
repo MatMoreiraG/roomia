@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod auto_driver;
 pub mod blame_cache;
 pub mod chair_x;
+pub mod chat;
 pub mod closing;
 pub mod dropdown;
 pub mod editor;
@@ -68,6 +69,10 @@ pub mod room_actions;
 pub mod room_usage;
 pub mod rooms;
 pub mod settings;
+pub mod settings_budgets;
+pub mod settings_controls;
+pub mod settings_models;
+pub mod settings_roles;
 pub mod settings_view;
 pub mod sysload;
 pub mod updates;
@@ -271,6 +276,12 @@ impl Shell {
     }
 }
 
+/// A temporary folder in the folder the environment gives (`TMPDIR`).
+#[cfg(test)]
+pub(crate) fn test_temp_dir() -> tempfile::TempDir {
+    tempfile::tempdir().expect("temporary folder")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{room::Leader, *};
@@ -284,6 +295,8 @@ mod tests {
             last_event: None,
             live_jobs: live,
             chairs_busy: 0,
+            agents: Vec::new(),
+            spend_5h: 0,
             leaders: Vec::new(),
         }
     }

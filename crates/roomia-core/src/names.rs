@@ -20,6 +20,11 @@ fn store() -> Option<PathBuf> {
     config_root().map(|root| root.join("names.json"))
 }
 
+/// Where the names are stored, when a config folder exists.
+pub fn path() -> Option<PathBuf> {
+    store()
+}
+
 impl Names {
     /// The user's names; an unreadable file counts as no names, so output never fails on it.
     pub fn load() -> Self {

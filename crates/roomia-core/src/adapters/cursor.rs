@@ -344,21 +344,41 @@ fn models_with(
     }
 }
 
-/// Ids from `id - Label` lines; headers, blank lines and anything else are skipped.
-fn parse_models(text: &str) -> Vec<String> {
-    let mut models: Vec<String> = text
-        .lines()
-        .filter_map(|line| {
-            let (id, _) = line.trim().split_once(" - ")?;
-            let id = id.trim();
-            (!id.is_empty()
-                && id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':')))
-            .then(|| id.to_owned())
-        })
-        .collect();
-    models.dedup();
+/// Ids from `Available models` lines in either the new bulleted format (`* id (default)`) or the
+/// legacy `id - Label` format; anything before the heading, blank lines, and tips are skipped.
+pub(crate) fn parse_models(text: &str) -> Vec<String> {
+    let mut in_section = false;
+    let mut models: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !in_section {
+            if trimmed.strip_suffix(':').unwrap_or(trimmed) == "Available models" {
+                in_section = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item = trimmed
+            .strip_prefix('*')
+            .or_else(|| trimmed.strip_prefix('-'))
+            .map_or(trimmed, str::trim_start);
+        let id = item.split_once(" - ").map_or(item, |(id, _)| id).trim_end();
+        let id = id
+            .strip_suffix(" (default)")
+            .or_else(|| id.strip_suffix(" (current)"))
+            .unwrap_or(id)
+            .trim();
+        if !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+            && !models.iter().any(|known| known == id)
+        {
+            models.push(id.to_owned());
+        }
+    }
     models
 }
 
@@ -377,14 +397,10 @@ mod tests {
     fn role(room: &Room, name: Option<&str>) -> Result<Resolved> {
         let mut policy = Policy::load(room)?;
         policy.senior = true;
-        policy.resolve(
-            room,
-            "cursor",
-            "cursor",
-            &Assignment::default(),
-            name,
-            false,
-        )
+        // No agent is senior by default: routing.toml raises the ceiling.
+        policy.trusted = true;
+        let senior = Assignment::take(&mut toml::from_str("role = 'senior'")?)?;
+        policy.resolve(room, "cursor", "cursor", &senior, name, false)
     }
 
     fn args(cmd: &Command) -> Vec<String> {
@@ -546,6 +562,10 @@ mod tests {
                 "cursor-grok-4.5-high"
             ]
         );
+        let new_text = "You are logged in with cursor.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n";
+        assert_eq!(parse_models(new_text), ["grok-4.7"]);
+        let multi_text = "You are logged in with cursor.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n    grok-4.7-fast\n";
+        assert_eq!(parse_models(multi_text), ["grok-4.7", "grok-4.7-fast"]);
     }
 
     #[test]

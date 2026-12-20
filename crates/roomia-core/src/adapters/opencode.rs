@@ -21,7 +21,7 @@ use crate::{
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
     quota::{
         ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
-        record_opencode_limit, record_provider_outcome,
+        record_model_busy, record_opencode_limit, record_provider_outcome,
     },
     room::Room,
     settings::CallDefault,
@@ -75,6 +75,7 @@ pub(super) fn call(
     let mut provider_model = None;
     let mut provider_limit = None;
     let mut no_balance = false;
+    let mut model_busy_until: Option<DateTime<Utc>> = None;
     let mut handled = None;
     let result = adapter::call(
         agent,
@@ -157,7 +158,13 @@ pub(super) fn call(
                         }
                         if provider.is_some() && event["type"] == "error" {
                             let error = event["error"].to_string();
-                            if free_limit(&event).is_some() || ProviderStatus::limit_error(&error) {
+                            if free_limit(&event).is_none() && ProviderStatus::model_busy(&error) {
+                                model_busy_until.get_or_insert_with(|| {
+                                    ProviderStatus::busy_until(&error, Utc::now())
+                                });
+                            } else if free_limit(&event).is_some()
+                                || ProviderStatus::limit_error(&error)
+                            {
                                 no_balance |= out_of_balance(&error);
                                 provider_limit.get_or_insert_with(|| {
                                     let now = Utc::now();
@@ -190,6 +197,9 @@ pub(super) fn call(
                 }
                 return Err(FreeLimit::new(None, until, before_work).into());
             }
+            if let Some(until) = model_busy_until {
+                return Err(FreeLimit::busy(provider_model.as_deref(), until, before_work).into());
+            }
             if let Some(until) = provider_limit {
                 return Err(FreeLimit::new(provider, until, before_work).into());
             }
@@ -198,6 +208,13 @@ pub(super) fn call(
             // An error event is the most precise message; otherwise fall back to the CLI's stderr.
             if let Err(error) = output.check_exit(agent, &parsed, ERROR_PREFIX) {
                 let text = format!("{error:#}");
+                if provider.is_some() && ProviderStatus::model_busy(&text) {
+                    let until = ProviderStatus::busy_until(&text, Utc::now());
+                    model_busy_until = Some(until);
+                    return Err(
+                        FreeLimit::busy(provider_model.as_deref(), until, before_work).into(),
+                    );
+                }
                 if provider.is_some() && ProviderStatus::limit_error(&text) {
                     no_balance = out_of_balance(&text);
                     let until = ProviderStatus::limit_return_time(&text, Utc::now());
@@ -217,6 +234,9 @@ pub(super) fn call(
             parsed
         },
     );
+    if let (Some(until), Some(model)) = (model_busy_until, provider_model.as_deref()) {
+        let _ = record_model_busy(config, model, until, Utc::now());
+    }
     if provider_limit.is_some() || handled.is_some() {
         let _ = record_provider_outcome(
             config,
@@ -981,15 +1001,25 @@ pub struct FreeLimit {
     /// Warnings and notes the call added around the limit; shown after it, never before.
     notes: Vec<String>,
     pub(crate) before_work: bool,
+    /// The model that is busy (a shared upstream pool); only it is blocked, not the provider.
+    busy_model: Option<String>,
 }
 
 impl FreeLimit {
+    fn busy(model: Option<&str>, until: DateTime<Utc>, before_work: bool) -> Self {
+        Self {
+            busy_model: Some(model.unwrap_or("model").to_owned()),
+            ..Self::new(None, Some(until), before_work)
+        }
+    }
+
     fn new(provider: Option<String>, until: Option<DateTime<Utc>>, before_work: bool) -> Self {
         Self {
             provider,
             until,
             notes: Vec::new(),
             before_work,
+            busy_model: None,
         }
     }
 }
@@ -1009,6 +1039,7 @@ pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
             until: limit.until,
             notes,
             before_work: limit.before_work,
+            busy_model: limit.busy_model.clone(),
         }
         .into();
     }
@@ -1020,7 +1051,9 @@ pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
 
 impl std::fmt::Display for FreeLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(provider) = &self.provider {
+        if let Some(model) = &self.busy_model {
+            write!(f, "OpenCode model {model} is busy")?;
+        } else if let Some(provider) = &self.provider {
             write!(f, "OpenCode provider {provider} usage limit reached")?;
         } else {
             f.write_str("OpenCode free usage limit reached")?;

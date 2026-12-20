@@ -32,7 +32,8 @@ pub use opencode::{
     model_provider, opencode_providers, read_opencode, read_opencode_cached, return_time,
 };
 pub(crate) use opencode::{
-    opencode_limited, out_of_balance, record_opencode_limit, record_provider_outcome,
+    opencode_limited, out_of_balance, record_model_busy, record_opencode_limit,
+    record_provider_outcome,
 };
 
 pub(crate) use cursor::record_cursor_limit;

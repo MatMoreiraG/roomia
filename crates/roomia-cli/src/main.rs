@@ -21,7 +21,7 @@ use roomia_core::{
     room::Room,
     route::{Decision, Settings, Tier, register_instance, unlink_instance},
     trust,
-    view::{Mode as ViewMode, Options as ViewOptions, RoomView, RoomsIndex},
+    view::{Mode as ViewMode, Options as ViewOptions, RoomEntry, RoomView, RoomsIndex},
     worker,
 };
 
@@ -44,6 +44,7 @@ mod plugin;
 mod preflight;
 mod profiles;
 mod providers;
+mod sandbox_cmd;
 mod statusline;
 mod vault;
 
@@ -76,10 +77,16 @@ enum Action {
         #[arg(long, requires = "json")]
         all: bool,
     },
-    /// Manage the rooms registry.
+    /// List the rooms, or manage the rooms registry.
     Rooms {
+        /// Print the room index as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Include temporary rooms in the listing.
+        #[arg(long)]
+        all: bool,
         #[command(subcommand)]
-        action: RoomsAction,
+        action: Option<RoomsAction>,
     },
     /// Prepare a task for the user to paste into Gemini.
     Handoff {
@@ -182,6 +189,11 @@ enum Action {
     Untrust {
         /// Workspace to remove; defaults to the room workspace or the current folder.
         path: Option<PathBuf>,
+    },
+    /// Check or confirm agents whose senior role can run without a required sandbox.
+    Sandbox {
+        #[command(subcommand)]
+        action: sandbox_cmd::Action,
     },
     /// Show or set quota caps for delegated calls.
     Limits {
@@ -742,7 +754,8 @@ enum VaultAction {
     /// (at most 3,000 source lines and 8 notes; large files as outlines), one read-only job per
     /// batch routed to the agents listing `routes = ["vault"]`, each reply validated before it
     /// is filed and failed notes retried once on another agent, within `[vault]
-    /// garden_daily_tokens`. Without `--apply` only the batches are shown.
+    /// garden_daily_tokens`. Without `--apply` only the batches are shown; `--auto` starts
+    /// only the batches the queue makes by itself.
     Garden {
         /// Show the batches and the day's budget; nothing is sent (the default).
         #[arg(long, conflicts_with = "apply")]
@@ -760,6 +773,11 @@ enum VaultAction {
         /// and critical notes first, then the others, the oldest first in each group.
         #[arg(long, value_name = "N")]
         count: Option<usize>,
+        /// Start only the batches the queue makes by itself: the first batch of each source
+        /// folder with enough queued notes, within the free chairs and the day's tokens.
+        /// Does nothing while `garden_daily_tokens` is 0.
+        #[arg(long, conflicts_with_all = ["plan", "apply", "only", "packet", "count"])]
+        auto: bool,
     },
     /// Review the notes never reviewed or changed since their last review, one read-only job
     /// per note, in the garden's order (changed and critical first, oldest first). A score of 7
@@ -1069,10 +1087,22 @@ enum BacklogAction {
     },
     /// Queue the standard documentation task for the local agent for each module (a .rs path
     /// from the workspace root). The draft goes to deliverables/docs/ and is checked by
-    /// scripts/check-doc.sh.
+    /// scripts/check-doc.sh. `--missing` finds tracked modules under crates/*/src and app/*/src
+    /// that have no draft and no queued task, and queues the longest ones, up to `--limit`
+    /// (default 5).
     AddDoc {
+        /// Queue undocumented modules instead of naming them.
+        #[arg(long, conflicts_with = "modules")]
+        missing: bool,
+        /// How many undocumented modules to queue (at least 1).
+        #[arg(
+            long,
+            default_value_t = 5,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        limit: u32,
         /// Module paths (such as src/lib.rs) to write a documentation task for.
-        #[arg(required = true)]
+        #[arg(required_unless_present = "missing", num_args = 1..)]
         modules: Vec<String>,
     },
 }
@@ -1293,6 +1323,7 @@ fn check_text(run: roomia_core::check::CheckRun) -> (String, i32) {
             0,
         ),
         CheckRun::Failed { digest } => (format!("Check failed.\n{digest}"), 1),
+        CheckRun::TimedOut { digest } => (format!("Check timed out.\n{digest}"), 1),
         CheckRun::Skipped(reason) => (format!("Check did not run: {reason}"), 2),
         CheckRun::Killed(reason) => (format!("Check did not finish: {reason}"), 2),
     }
@@ -1597,18 +1628,27 @@ fn run(
         Action::Status { json, all } => status_command(json, all, room_path)?,
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         Action::Rooms {
-            action: RoomsAction::Rename { name },
+            action: Some(RoomsAction::Rename { name }),
+            ..
         } => rooms_rename(name, room_path)?,
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         Action::Rooms {
-            action: RoomsAction::RecoverRename { operation },
+            action: Some(RoomsAction::RecoverRename { operation }),
+            ..
         } => rooms_recover_rename(operation)?,
         Action::Rooms {
-            action: RoomsAction::Relink { workspace },
+            action: Some(RoomsAction::Relink { workspace }),
+            ..
         } => rooms_relink(workspace, room_path)?,
         Action::Rooms {
-            action: RoomsAction::Prune { confirm },
+            action: Some(RoomsAction::Prune { confirm }),
+            ..
         } => rooms_prune(confirm)?,
+        Action::Rooms {
+            action: None,
+            json,
+            all,
+        } => rooms_list(json, all)?,
         Action::Handoff {
             command: HandoffAction::Gemini { task },
         } => handoff_gemini(task, room_path)?,
@@ -1655,6 +1695,7 @@ fn run(
         Action::Trust { path, list: false } => trust_command(path, explicit_room)?,
         Action::Trust { list: true, .. } => trust_list()?,
         Action::Untrust { path } => untrust_command(path, explicit_room)?,
+        Action::Sandbox { action } => sandbox_cmd::run(action, room_path)?,
         Action::Limits {
             action:
                 Some(LimitsAction::Set {
@@ -1876,8 +1917,13 @@ fn run(
                 },
         } => backlog_add(task, agent, verify, repeat, room_path)?,
         Action::Backlog {
-            command: BacklogAction::AddDoc { modules },
-        } => backlog_add_doc(modules, room_path)?,
+            command:
+                BacklogAction::AddDoc {
+                    modules,
+                    missing,
+                    limit,
+                },
+        } => backlog_add_doc(modules, missing, limit, room_path)?,
         Action::Backlog {
             command: BacklogAction::List,
         } => backlog_list(room_path)?,
@@ -1943,6 +1989,15 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
             "{} ({}/{} chairs busy)",
             view.project, view.chairs.busy, view.chairs.total
         );
+        if let Ok(queue) = &view.merge_queue {
+            let share = queue
+                .landed_outside_share
+                .map_or("n/a".to_owned(), |share| format!("{share:.1}%"));
+            println!(
+                "Landed outside the queue: {} of {} job records ({share})",
+                queue.landed_outside_count, queue.job_records
+            );
+        }
         for (id, reason) in view.outside_plan_reasons {
             println!("Job {id} is outside a plan. {reason}");
         }
@@ -1991,6 +2046,61 @@ fn rooms_relink(workspace: Option<PathBuf>, room_path: &Path) -> Result<()> {
     human_command()?;
     relink_room(&Room::open(room_path)?, workspace.as_deref())?;
     Ok(())
+}
+
+/// `roomia rooms`: one line per room of the index — name, chairs busy of total, the
+/// five-hour token spend and the agents seated, if any.
+fn rooms_list(json: bool, all: bool) -> Result<()> {
+    // The same discovery as `status --json` and the app: moved rooms show where they are.
+    let index = RoomsIndex::read_located(all, &RoomPaths::read())?;
+    if json {
+        println!("{}", serde_json::to_string(&index)?);
+        return Ok(());
+    }
+    for entry in &index.rooms {
+        let total = if entry.exists {
+            Room::open(&entry.room)
+                .ok()
+                .and_then(|room| RoomPolicy::load(room.path()).ok())
+                .map(|policy| policy.chairs)
+        } else {
+            None
+        };
+        let chairs = format!(
+            "{}/{} chairs",
+            entry.chairs_busy,
+            total.map_or_else(|| "?".to_owned(), |total| total.to_string())
+        );
+        let agents = if entry.agents.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", entry.agents.join(", "))
+        };
+        println!(
+            "{}  {chairs}  {} tok{agents}",
+            room_name(entry),
+            entry.spend_short()
+        );
+    }
+    Ok(())
+}
+
+/// The room's name for the listing: its project, or the folder around a bare `.roomia`/`room`
+/// directory (which `project_name` would report as `.roomia` or `room`).
+fn room_name(entry: &RoomEntry) -> String {
+    if let Some(project) = &entry.project
+        && !matches!(project.as_str(), ".roomia" | "room")
+    {
+        return project.clone();
+    }
+    let folder = match entry.room.file_name().and_then(|name| name.to_str()) {
+        Some(".roomia" | "room") => entry.room.parent().unwrap_or(&entry.room),
+        _ => &entry.room,
+    };
+    folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| entry.room.display().to_string())
 }
 
 fn rooms_prune(confirm: bool) -> Result<()> {
@@ -2698,10 +2808,17 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             only,
             packet,
             count,
-        } => print!(
-            "{}",
-            vault::garden(&room, cwd, apply, only.as_deref(), packet, count)?
-        ),
+            auto,
+        } => {
+            if auto {
+                print!("{}", vault::run_auto_batches(&room)?);
+            } else {
+                print!(
+                    "{}",
+                    vault::garden(&room, cwd, apply, only.as_deref(), packet, count)?
+                );
+            }
+        }
         VaultAction::Review {
             apply,
             count,
@@ -3060,9 +3177,35 @@ fn backlog_add(
     Ok(())
 }
 
-fn backlog_add_doc(modules: Vec<String>, room_path: &Path) -> Result<()> {
+fn backlog_add_doc(
+    modules: Vec<String>,
+    missing: bool,
+    limit: u32,
+    room_path: &Path,
+) -> Result<()> {
     // The prompt and verify command are fixed; only a checked module path varies.
     let room = Room::open(room_path)?;
+    if missing {
+        anyhow::ensure!(limit >= 1, "--limit must be at least 1");
+        let mut pending = worker::undocumented(&room)?;
+        if pending.is_empty() {
+            println!("every module has a draft");
+            return Ok(());
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let rest = if pending.len() > limit {
+            pending.split_off(limit)
+        } else {
+            Vec::new()
+        };
+        for module in &pending {
+            println!("{}", worker::add_doc(&room, module)?.display());
+        }
+        if !rest.is_empty() {
+            println!("{} more without a draft", rest.len());
+        }
+        return Ok(());
+    }
     for module in &modules {
         println!("{}", worker::add_doc(&room, module)?.display());
     }

@@ -280,6 +280,11 @@ struct Claude {
 impl Claude {
     fn new() -> Result<Self> {
         let fixture = Fixture::new()?;
+        // The job notices are off by default; these tests are about the channel.
+        let config = fixture.room.path().join("room.toml");
+        let mut text = fs::read_to_string(&config).unwrap_or_default();
+        text.push_str("\n[on_finish]\nchannel = true\n");
+        fs::write(&config, text)?;
         fixture.fake("claude")?;
         let executable = fixture.home().join("claude");
         let script = fs::read_to_string(&executable)?;

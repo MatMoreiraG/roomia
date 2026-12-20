@@ -18,6 +18,8 @@ use gpui::{
     prelude::*, pulsating_between, px, relative, size,
 };
 
+mod chat_preview;
+
 use roomia_core::models::display_name;
 
 use super::{
@@ -47,6 +49,284 @@ use crate::{
     theme::{Color, Theme},
 };
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn remove_from_layout() -> &'static str {
+        t("center.remove_from_layout", "Remove from layout")
+    }
+    pub fn end_session() -> &'static str {
+        t("center.end_session", "End session")
+    }
+    pub fn one_chair_working() -> &'static str {
+        t("center.one_chair_working", "1 chair is working")
+    }
+    pub fn chairs_working(count: usize) -> String {
+        t("center.chairs_working", "{count} chairs are working")
+            .replace("{count}", &count.to_string())
+    }
+    pub fn end_session_warning(chairs: &str) -> String {
+        t(
+            "center.end_session_warning",
+            "{chairs}. Ending the session can interrupt inline jobs. Detached jobs keep running.",
+        )
+        .replace("{chairs}", chairs)
+    }
+    pub fn chairs_meta(name: &str, total: usize, busy: usize) -> String {
+        t(
+            "center.chairs_meta",
+            "{name} · {total} chairs · {busy} working",
+        )
+        .replace("{name}", name)
+        .replace("{total}", &total.to_string())
+        .replace("{busy}", &busy.to_string())
+    }
+    pub fn chairs_in_gate(count: usize) -> String {
+        t("center.chairs_in_gate", ", {count} in gate").replace("{count}", &count.to_string())
+    }
+    pub fn chairs_waiting_review(count: usize) -> String {
+        t(
+            "center.chairs_waiting_review",
+            "{count} waiting for leader review",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn chairs_testing(count: usize) -> String {
+        t("center.chairs_testing", "{count} testing").replace("{count}", &count.to_string())
+    }
+    pub fn gate_testing(job_id: &str, minutes: i64) -> String {
+        t("center.gate_testing", "gate: {job_id} testing {minutes}m")
+            .replace("{job_id}", job_id)
+            .replace("{minutes}", &minutes.to_string())
+    }
+    pub fn gate_blocked(job_id: &str) -> String {
+        t("center.gate_blocked", "blocked: {job_id}").replace("{job_id}", job_id)
+    }
+    pub fn drop_open_room() -> &'static str {
+        t("center.drop_open_room", "Open room")
+    }
+    pub fn drop_split_left() -> &'static str {
+        t("center.drop_split_left", "Split left")
+    }
+    pub fn drop_split_right() -> &'static str {
+        t("center.drop_split_right", "Split right")
+    }
+    pub fn drop_above() -> &'static str {
+        t("center.drop_above", "Above")
+    }
+    pub fn drop_below() -> &'static str {
+        t("center.drop_below", "Below")
+    }
+    pub fn leader_process_unknown() -> &'static str {
+        t(
+            "center.leader_process_unknown",
+            "The leader’s terminal process is unknown.",
+        )
+    }
+    pub fn restore_pane(name: &str) -> String {
+        t("center.restore_pane", "Restore {name}").replace("{name}", name)
+    }
+    pub fn restore_pane_full(name: &str) -> String {
+        t(
+            "center.restore_pane_full",
+            "Close or minimize a pane to restore {name}",
+        )
+        .replace("{name}", name)
+    }
+    pub fn merge_queue() -> &'static str {
+        t("center.merge_queue", "Merge queue")
+    }
+    pub fn switch_leader() -> &'static str {
+        t("center.switch_leader", "Switch leader")
+    }
+    pub fn no_room_selected() -> &'static str {
+        t("center.no_room_selected", "No room selected")
+    }
+    pub fn no_room_hint() -> &'static str {
+        t(
+            "center.no_room_hint",
+            "Click a room in the sidebar to see it here.",
+        )
+    }
+    pub fn no_leader_set() -> &'static str {
+        t("center.no_leader_set", "no leader set")
+    }
+    pub fn leader_unreadable() -> &'static str {
+        t("center.leader_unreadable", "leader setting unreadable")
+    }
+    pub fn busy_pill(count: usize) -> String {
+        t("center.busy_pill", "{count} busy").replace("{count}", &count.to_string())
+    }
+    pub fn leader_running_elsewhere() -> &'static str {
+        t(
+            "center.leader_running_elsewhere",
+            "leader running elsewhere",
+        )
+    }
+    pub fn leader_exit(exit: &str) -> String {
+        t("center.leader_exit", "leader {exit}").replace("{exit}", exit)
+    }
+    pub fn no_live_jobs() -> &'static str {
+        t("center.no_live_jobs", "no live jobs")
+    }
+    pub fn minimize_pane() -> &'static str {
+        t("center.minimize_pane", "Minimize pane")
+    }
+    pub fn close_pane() -> &'static str {
+        t("center.close_pane", "Close pane")
+    }
+    pub fn last_pane_stays_open() -> &'static str {
+        t("center.last_pane_stays_open", "The last pane stays open")
+    }
+    pub fn reading_room() -> &'static str {
+        t("center.reading_room", "Reading the room...")
+    }
+    pub fn ending_session() -> &'static str {
+        t("center.ending_session", "Ending session…")
+    }
+    pub fn handoff_timed_out() -> &'static str {
+        t("center.handoff_timed_out", "No handoff yet")
+    }
+    pub fn switching_leader() -> &'static str {
+        t("center.switching_leader", "Switching leader...")
+    }
+    pub fn switch_leader_failed() -> &'static str {
+        t("center.switch_leader_failed", "Could not switch leader")
+    }
+    pub fn waiting_handoff(account: &str) -> String {
+        t(
+            "center.waiting_handoff",
+            "Waiting for {account}'s handoff...",
+        )
+        .replace("{account}", account)
+    }
+    pub fn cancel() -> &'static str {
+        t("center.cancel", "Cancel")
+    }
+    pub fn switch_now() -> &'static str {
+        t("center.switch_now", "Switch now")
+    }
+    pub fn switch_leader_of(name: &str) -> String {
+        t("center.switch_leader_of", "Switch leader of {name}").replace("{name}", name)
+    }
+    pub fn provider_default() -> &'static str {
+        t("center.provider_default", "provider default")
+    }
+    pub fn current_leader() -> &'static str {
+        t("center.current_leader", "current")
+    }
+    pub fn switch_leader_help() -> &'static str {
+        t(
+            "center.switch_leader_help",
+            "The current leader writes the handoff, then the new leader starts with it already read.",
+        )
+    }
+    pub fn leader_configured(account: &str, program: &str) -> String {
+        t(
+            "center.leader_configured",
+            "{account} ({program}), from the room settings",
+        )
+        .replace("{account}", account)
+        .replace("{program}", program)
+    }
+    pub fn leader_none_settings() -> &'static str {
+        t(
+            "center.leader_none_settings",
+            "none set in the room settings",
+        )
+    }
+    pub fn leader_problem(problem: &str) -> String {
+        t("center.leader_problem", "unreadable: {problem}").replace("{problem}", problem)
+    }
+    pub fn not_read() -> &'static str {
+        t("center.not_read", "Not read")
+    }
+    pub fn fact_workspace() -> &'static str {
+        t("center.fact_workspace", "Workspace")
+    }
+    pub fn fact_room_folder() -> &'static str {
+        t("center.fact_room_folder", "Room folder")
+    }
+    pub fn fact_leader() -> &'static str {
+        t("center.fact_leader", "Leader")
+    }
+    pub fn fact_profile() -> &'static str {
+        t("center.fact_profile", "Profile")
+    }
+    pub fn none() -> &'static str {
+        t("center.none", "none")
+    }
+    pub fn fact_trusted() -> &'static str {
+        t("center.fact_trusted", "Trusted")
+    }
+    pub fn yes() -> &'static str {
+        t("center.yes", "yes")
+    }
+    pub fn no() -> &'static str {
+        t("center.no", "no")
+    }
+    pub fn fact_chairs() -> &'static str {
+        t("center.fact_chairs", "Chairs")
+    }
+    pub fn chairs_busy_of_total(busy: usize, total: usize) -> String {
+        t("center.chairs_busy_of_total", "{busy} of {total} busy")
+            .replace("{busy}", &busy.to_string())
+            .replace("{total}", &total.to_string())
+    }
+    pub fn no_unfinished_jobs() -> &'static str {
+        t("center.no_unfinished_jobs", "No unfinished jobs.")
+    }
+    pub fn unfinished_jobs(count: usize) -> String {
+        t("center.unfinished_jobs", "Unfinished jobs ({count})")
+            .replace("{count}", &count.to_string())
+    }
+    pub fn unread_suffix(count: usize) -> String {
+        t("center.unread_suffix", " · {count} unread").replace("{count}", &count.to_string())
+    }
+    pub fn no_chairs_configured() -> &'static str {
+        t(
+            "center.no_chairs_configured",
+            "This room has no chairs configured.",
+        )
+    }
+    pub fn select_room_chairs() -> &'static str {
+        t(
+            "center.select_room_chairs",
+            "Select a room to see its chairs.",
+        )
+    }
+    pub fn chair_number(number: usize) -> String {
+        t("center.chair_number", "chair {number}").replace("{number}", &number.to_string())
+    }
+    pub fn chair_free() -> &'static str {
+        t("center.chair_free", "free")
+    }
+    pub fn freeing_chair() -> &'static str {
+        t("center.freeing_chair", "freeing the chair…")
+    }
+    pub fn cancelling() -> &'static str {
+        t("center.cancelling", "cancelling…")
+    }
+    pub fn cancel_job_tip() -> &'static str {
+        t("center.cancel_job_tip", "Cancel this job")
+    }
+    pub fn clear_chair_tip() -> &'static str {
+        t("center.clear_chair_tip", "Clear this result from the chair")
+    }
+    pub fn cancel_job_question() -> &'static str {
+        t("center.cancel_job_question", "Cancel this job?")
+    }
+    pub fn cancel_job_button() -> &'static str {
+        t("center.cancel_job_button", "Cancel job")
+    }
+    pub fn keep_job_button() -> &'static str {
+        t("center.keep_job_button", "Keep")
+    }
+    pub fn waiting_for_data() -> &'static str {
+        t("center.waiting_for_data", "waiting for data")
+    }
+}
+
 pub(super) struct Center {
     layout: Option<Layout>,
     prefer_saved_focus: bool,
@@ -68,18 +348,16 @@ struct PaneClosePrompt {
 }
 
 fn pane_close_choices(has_session: bool) -> Option<[&'static str; 2]> {
-    has_session.then_some(["Remove from layout", "End session"])
+    has_session.then_some([words::remove_from_layout(), words::end_session()])
 }
 
 fn pane_close_warning(busy: usize) -> Option<String> {
     let chairs = match busy {
         0 => return None,
-        1 => "1 chair is working".to_owned(),
-        _ => format!("{busy} chairs are working"),
+        1 => words::one_chair_working().to_owned(),
+        _ => words::chairs_working(busy),
     };
-    Some(format!(
-        "{chairs}. Ending the session can interrupt inline jobs. Detached jobs keep running."
-    ))
+    Some(words::end_session_warning(&chairs))
 }
 
 /// The Chairs card title. Every held chair counts as working, and those in the check gate are
@@ -92,16 +370,16 @@ fn chairs_meta(
     review: usize,
     gate: usize,
 ) -> String {
-    let mut meta = format!("{name} · {chairs_total} chairs · {chairs_busy} working");
+    let mut meta = words::chairs_meta(name, chairs_total, chairs_busy);
     if gate > 0 {
-        meta.push_str(&format!(", {gate} in gate"));
+        meta.push_str(&words::chairs_in_gate(gate));
     }
     let mut phases = Vec::new();
     if review > 0 {
-        phases.push(format!("{review} waiting for leader review"));
+        phases.push(words::chairs_waiting_review(review));
     }
     if testing > 0 {
-        phases.push(format!("{testing} testing"));
+        phases.push(words::chairs_testing(testing));
     }
     if phases.is_empty() {
         return meta;
@@ -118,8 +396,31 @@ struct LayoutSave {
 #[derive(PartialEq, Eq)]
 struct BusyChair {
     room: PathBuf,
+    job_id: String,
     number: usize,
     agent: String,
+}
+
+/// A chair-less row of the Chairs card; the job id stays so the row can open the job's chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GateRow {
+    Testing { job_id: String, minutes: i64 },
+    Blocked { job_id: String },
+}
+
+impl GateRow {
+    fn job_id(&self) -> &str {
+        match self {
+            Self::Testing { job_id, .. } | Self::Blocked { job_id } => job_id,
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Testing { job_id, minutes } => words::gate_testing(job_id, *minutes),
+            Self::Blocked { job_id } => words::gate_blocked(job_id),
+        }
+    }
 }
 
 impl Center {
@@ -237,13 +538,13 @@ enum DropEdge {
 impl DropEdge {
     fn label(self, count: usize) -> &'static str {
         if count == 0 {
-            return "Open room";
+            return words::drop_open_room();
         }
         match self {
-            Self::Left => "Split left",
-            Self::Right => "Split right",
-            Self::Top => "Above",
-            Self::Bottom => "Below",
+            Self::Left => words::drop_split_left(),
+            Self::Right => words::drop_split_right(),
+            Self::Top => words::drop_above(),
+            Self::Bottom => words::drop_below(),
         }
     }
 
@@ -480,7 +781,7 @@ impl RoomiaApp {
 
         let pid = match self.leaders.get(&room).filter(|pane| pane.live()) {
             Some(pane) if pane.pid.is_none() => {
-                prompt.error = Some("The leader’s terminal process is unknown.".into());
+                prompt.error = Some(words::leader_process_unknown().into());
                 cx.notify();
                 return;
             }
@@ -614,6 +915,7 @@ impl RoomiaApp {
                                 }
                                 Some(BusyChair {
                                     room: room.clone(),
+                                    job_id: job.id,
                                     number,
                                     agent: job.agent,
                                 })
@@ -812,9 +1114,9 @@ impl RoomiaApp {
                     .position(&room)
                     .is_some_and(|index| self.shell.list.rows[index].working > 0);
                 let tip = if can_restore {
-                    format!("Restore {name}")
+                    words::restore_pane(&name)
                 } else {
-                    format!("Close or minimize a pane to restore {name}")
+                    words::restore_pane_full(&name)
                 };
                 div()
                     .id(SharedString::from(format!("minimized-{}", room.display())))
@@ -1084,11 +1386,11 @@ impl RoomiaApp {
             _ => None,
         };
         let (name, id) = match which {
-            TopCard::MergeQueue => ("Merge queue", "top-card-merge"),
+            TopCard::MergeQueue => (words::merge_queue(), "top-card-merge"),
             TopCard::SwitchLeader
             | TopCard::Rooms
             | TopCard::VaultActions
-            | TopCard::Setting(_) => ("Switch leader", "switch-leader-card"),
+            | TopCard::Setting(_) => (words::switch_leader(), "switch-leader-card"),
         };
         let (line, line_color, has_items) = match (which, details) {
             (_, None) => (String::new(), c.muted, false),
@@ -1273,7 +1575,7 @@ impl RoomiaApp {
             TopCard::SwitchLeader
             | TopCard::Rooms
             | TopCard::VaultActions
-            | TopCard::Setting(_) => ("Switch leader".to_owned(), Vec::new(), None),
+            | TopCard::Setting(_) => (words::switch_leader().to_owned(), Vec::new(), None),
         };
         let caption = |text: String| {
             div()
@@ -1516,9 +1818,9 @@ impl RoomiaApp {
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(hsla(c.muted))
-                        .child("No room selected"),
+                        .child(words::no_room_selected()),
                 )
-                .child("Click a room in the sidebar to see it here.")
+                .child(words::no_room_hint())
                 .into_any_element();
         };
         let focused = self.shell.selected() == room;
@@ -1555,8 +1857,8 @@ impl RoomiaApp {
             .map(|account| account.clone().into())
             .unwrap_or_else(|| match ready.map(|details| &details.leader) {
                 Some(Leader::Configured { account, .. }) => account.clone().into(),
-                Some(Leader::None) if !elsewhere => "no leader set".into(),
-                Some(Leader::Problem(_)) if !elsewhere => "leader setting unreadable".into(),
+                Some(Leader::None) if !elsewhere => words::no_leader_set().into(),
+                Some(Leader::Problem(_)) if !elsewhere => words::leader_unreadable().into(),
                 _ => "".into(),
             });
         let leader_control = self
@@ -1625,7 +1927,7 @@ impl RoomiaApp {
             .when(split && busy > 0, |el| {
                 el.child(pill(
                     &theme,
-                    format!("{busy} busy"),
+                    words::busy_pill(busy),
                     c.warn,
                     c.warn.alpha(theme.opacity.pill_soft),
                 ))
@@ -1637,14 +1939,14 @@ impl RoomiaApp {
                 } else if elsewhere {
                     el.child(pill(
                         &theme,
-                        "leader running elsewhere",
+                        words::leader_running_elsewhere(),
                         c.warn,
                         c.warn.alpha(theme.opacity.pill_soft),
                     ))
                 } else if let Some(exit) = terminal.and_then(|pane| pane.exit.as_ref()) {
                     el.child(pill(
                         &theme,
-                        format!("leader {}", super::terminal::exit_text(exit)),
+                        words::leader_exit(&super::terminal::exit_text(exit)),
                         c.bad,
                         c.bad.alpha(theme.opacity.pill_soft),
                     ))
@@ -1656,7 +1958,7 @@ impl RoomiaApp {
                             .border_1()
                             .border_color(hsla(c.line))
                             .text_color(hsla(c.faint))
-                            .child("no live jobs"),
+                            .child(words::no_live_jobs()),
                     )
                 } else {
                     el
@@ -1696,7 +1998,7 @@ impl RoomiaApp {
                 el.child(
                     self.pane_header_button(
                         "minimize-pane",
-                        "Minimize pane",
+                        words::minimize_pane(),
                         div()
                             .w(px(s.icon_small * 0.6))
                             .h(px(s.card_border_width))
@@ -1713,9 +2015,9 @@ impl RoomiaApp {
                 self.pane_header_button(
                     "close-pane",
                     if split {
-                        "Close pane"
+                        words::close_pane()
                     } else {
-                        "The last pane stays open"
+                        words::last_pane_stays_open()
                     },
                     icon(Icon::Close, s.icon_small, c.faint),
                     split,
@@ -1738,7 +2040,7 @@ impl RoomiaApp {
             .flatten();
         let body: AnyElement = match (terminal_body, details) {
             (Some(terminal), _) => terminal,
-            (None, None | Some(Details::Loading)) => note(&theme, "Reading the room...")
+            (None, None | Some(Details::Loading)) => note(&theme, words::reading_room())
                 .px(px(s.pad))
                 .into_any_element(),
             (None, Some(Details::Failed(error))) => div()
@@ -1862,7 +2164,7 @@ impl RoomiaApp {
             })
             .map(|el| {
                 if prompt.ending {
-                    el.child("Ending session…")
+                    el.child(words::ending_session())
                 } else {
                     el.child(
                         div()
@@ -1895,10 +2197,10 @@ impl RoomiaApp {
     ) -> Div {
         let theme = &self.theme;
         let text = match phase {
-            SwitchPhase::TimedOut => "No handoff yet".to_owned(),
-            SwitchPhase::Ending => "Switching leader...".to_owned(),
-            SwitchPhase::Failed => "Could not switch leader".to_owned(),
-            _ => format!("Waiting for {current}'s handoff..."),
+            SwitchPhase::TimedOut => words::handoff_timed_out().to_owned(),
+            SwitchPhase::Ending => words::switching_leader().to_owned(),
+            SwitchPhase::Failed => words::switch_leader_failed().to_owned(),
+            _ => words::waiting_handoff(current),
         };
         let cancel_room = room.to_owned();
         let switch_room = room.to_owned();
@@ -1910,18 +2212,18 @@ impl RoomiaApp {
             .child(text)
             .when(phase != SwitchPhase::Ending, |el| {
                 el.child(
-                    button(theme, "handoff-cancel", "Cancel", false).on_click(cx.listener(
+                    button(theme, "handoff-cancel", words::cancel(), false).on_click(cx.listener(
                         move |this, _, window, cx| {
                             this.advance_switch(&cancel_room, SwitchEvent::Cancel, window, cx);
                         },
                     )),
                 )
                 .child(
-                    button(theme, "handoff-switch-now", "Switch now", false).on_click(cx.listener(
-                        move |this, _, window, cx| {
+                    button(theme, "handoff-switch-now", words::switch_now(), false).on_click(
+                        cx.listener(move |this, _, window, cx| {
                             this.advance_switch(&switch_room, SwitchEvent::SwitchNow, window, cx);
-                        },
-                    )),
+                        }),
+                    ),
                 )
             })
     }
@@ -2007,14 +2309,14 @@ impl RoomiaApp {
                     .py(px(s.tiny))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.faint))
-                    .child(format!("Switch leader of {}", details.name)),
+                    .child(words::switch_leader_of(&details.name)),
             );
         for (index, choice) in details.lead_choices.iter().enumerate() {
             let is_current = choice.account == current;
             let detail = choice
                 .model
                 .as_deref()
-                .map_or_else(|| "provider default".to_owned(), display_name);
+                .map_or_else(|| words::provider_default().to_owned(), display_name);
             let mut row = div()
                 .id(gpui::ElementId::NamedInteger(
                     "switch-leader-choice".into(),
@@ -2069,7 +2371,7 @@ impl RoomiaApp {
                                 div()
                                     .text_size(px(s.text_small))
                                     .text_color(hsla(c.faint))
-                                    .child("current"),
+                                    .child(words::current_leader()),
                             )
                         }),
                 )
@@ -2097,7 +2399,7 @@ impl RoomiaApp {
                 .text_color(hsla(c.faint))
                 .border_t_1()
                 .border_color(hsla(c.line_soft))
-                .child("The current leader writes the handoff, then the new leader starts with it already read."),
+                .child(words::switch_leader_help()),
         );
         menu.into_any_element()
     }
@@ -2120,15 +2422,13 @@ impl RoomiaApp {
         };
 
         let leader = match &details.leader {
-            Leader::Configured { account, program } => {
-                format!("{account} ({program}), from the room settings")
-            }
-            Leader::None => "none set in the room settings".to_owned(),
-            Leader::Problem(problem) => format!("unreadable: {problem}"),
+            Leader::Configured { account, program } => words::leader_configured(account, program),
+            Leader::None => words::leader_none_settings().to_owned(),
+            Leader::Problem(problem) => words::leader_problem(problem),
         };
         let skipped = (!details.account_issues.is_empty()).then(|| {
             (
-                "Not read",
+                words::not_read(),
                 details
                     .account_issues
                     .iter()
@@ -2138,20 +2438,28 @@ impl RoomiaApp {
             )
         });
         let facts = [
-            ("Workspace", self.short(&details.workspace)),
-            ("Room folder", self.short(&details.room)),
-            ("Leader", leader),
+            (words::fact_workspace(), self.short(&details.workspace)),
+            (words::fact_room_folder(), self.short(&details.room)),
+            (words::fact_leader(), leader),
             (
-                "Profile",
-                details.profile.clone().unwrap_or_else(|| "none".to_owned()),
+                words::fact_profile(),
+                details
+                    .profile
+                    .clone()
+                    .unwrap_or_else(|| words::none().to_owned()),
             ),
             (
-                "Trusted",
-                if details.trusted { "yes" } else { "no" }.to_owned(),
+                words::fact_trusted(),
+                if details.trusted {
+                    words::yes()
+                } else {
+                    words::no()
+                }
+                .to_owned(),
             ),
             (
-                "Chairs",
-                format!("{} of {} busy", details.chairs_busy, details.chairs_total),
+                words::fact_chairs(),
+                words::chairs_busy_of_total(details.chairs_busy, details.chairs_total),
             ),
         ];
         let label_width = s.sidebar_width * 0.36;
@@ -2190,9 +2498,9 @@ impl RoomiaApp {
                 }));
 
         let jobs_title = if details.jobs.is_empty() {
-            "No unfinished jobs.".to_owned()
+            words::no_unfinished_jobs().to_owned()
         } else {
-            format!("Unfinished jobs ({})", details.jobs.len())
+            words::unfinished_jobs(details.jobs.len())
         };
         let jobs = div()
             .flex()
@@ -2327,7 +2635,7 @@ impl RoomiaApp {
                     details.gate_jobs().count(),
                 );
                 if details.unread > 0 {
-                    meta.push_str(&format!(" · {} unread", details.unread));
+                    meta.push_str(&words::unread_suffix(details.unread));
                 }
                 let row_height = if details.chairs.iter().any(|chair| chair.job.is_some()) {
                     s.busy_chair_height()
@@ -2339,24 +2647,19 @@ impl RoomiaApp {
                     .busy_elsewhere
                     .iter()
                     .filter(|chair| chair.room != details.room);
-                let gate_rows: Vec<String> = details
+                let gate_rows: Vec<GateRow> = details
                     .gate_jobs()
-                    .map(|job| {
-                        format!(
-                            "gate: {} testing {}m",
-                            job.id,
-                            job.elapsed_seconds.max(0) / 60
-                        )
+                    .map(|job| GateRow::Testing {
+                        job_id: job.id.clone(),
+                        minutes: job.elapsed_seconds.max(0) / 60,
                     })
-                    .chain(
-                        details
-                            .blocked_merges()
-                            .map(|entry| format!("blocked: {}", entry.id)),
-                    )
+                    .chain(details.blocked_merges().map(|entry| GateRow::Blocked {
+                        job_id: entry.id.clone(),
+                    }))
                     .collect();
                 let tile_count = details.chairs.len() + foreign.clone().count() + gate_rows.len();
                 let body = if tile_count == 0 {
-                    self.chairs_note("This room has no chairs configured.")
+                    self.chairs_note(words::no_chairs_configured())
                 } else {
                     let tile = || {
                         div()
@@ -2385,13 +2688,12 @@ impl RoomiaApp {
                                     tile().child(self.chair(&details.room, chair, cx))
                                 }))
                                 .children(
-                                    foreign.map(|chair| tile().child(self.foreign_chair(chair))),
+                                    foreign
+                                        .map(|chair| tile().child(self.foreign_chair(chair, cx))),
                                 )
-                                .children(
-                                    gate_rows
-                                        .into_iter()
-                                        .map(|text| tile().child(self.gate_row(text))),
-                                ),
+                                .children(gate_rows.into_iter().map(|row| {
+                                    tile().child(self.gate_row(&details.room, row, cx))
+                                })),
                         )
                         .into_any_element()
                 };
@@ -2399,9 +2701,9 @@ impl RoomiaApp {
             }
             _ => {
                 let text = if room.is_some() {
-                    "Reading the room..."
+                    words::reading_room()
                 } else {
-                    "Select a room to see its chairs."
+                    words::select_room_chairs()
                 };
                 (String::new(), self.chairs_note(text), s.free_chair_height())
             }
@@ -2409,7 +2711,7 @@ impl RoomiaApp {
         card(
             theme,
             self.pane_tint(room, details),
-            card_head(theme, "Chairs", meta),
+            card_head(theme, words::fact_chairs(), meta),
             body,
         )
         // The height follows the content: one row of chairs, more only when they wrap.
@@ -2419,10 +2721,19 @@ impl RoomiaApp {
     }
 
     /// A chair-less row: a job in the check gate, or a merge blocked until a retry.
-    fn gate_row(&self, text: String) -> Div {
+    fn gate_row(&self, room: &Path, row: GateRow, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let s = &theme.sizes;
+        let label = row.text();
+        let messages = self.chat_recent(room, row.job_id(), chat_preview::HOVER_MESSAGES);
+        let (room, job_id) = (room.to_owned(), row.job_id().to_owned());
+        let origin = self.shown_tab();
         div()
+            .id(SharedString::from(format!("gate-row-{job_id}")))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_chat(room.clone(), job_id.clone(), origin, cx);
+            }))
             .h(px(s.free_chair_height()))
             .px(px(s.pad_small))
             .rounded(px(theme.radii.chair))
@@ -2435,10 +2746,16 @@ impl RoomiaApp {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .child(text)
+            .tooltip(chat_preview::balloon(
+                label.clone(),
+                messages,
+                theme.clone(),
+                self.fonts.ui.clone(),
+            ))
+            .child(label)
     }
 
-    fn foreign_chair(&self, chair: &BusyChair) -> impl IntoElement {
+    fn foreign_chair(&self, chair: &BusyChair, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let s = &theme.sizes;
         let mut name = self.room_name(&chair.room);
@@ -2451,12 +2768,25 @@ impl RoomiaApp {
             name.push_str(&format!(" ({hint})"));
         }
         let label = format!("{name} #{} · {}", chair.number, chair.agent);
+        let identity = format!(
+            "{} #{} · {}",
+            self.short(&chair.room),
+            chair.number,
+            chair.agent
+        );
+        let messages = self.chat_recent(&chair.room, &chair.job_id, chat_preview::HOVER_MESSAGES);
+        let (room, job_id) = (chair.room.clone(), chair.job_id.clone());
+        let origin = self.shown_tab();
         div()
             .id(SharedString::from(format!(
                 "foreign-chair-{}-{}",
                 chair.room.display(),
                 chair.number
             )))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_chat(room.clone(), job_id.clone(), origin, cx);
+            }))
             .h(px(s.free_chair_height()))
             .px(px(s.pad_small))
             .rounded(px(theme.radii.chair))
@@ -2469,17 +2799,11 @@ impl RoomiaApp {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .tooltip(wrapped_tip(
-                format!(
-                    "{} #{} · {}",
-                    self.short(&chair.room),
-                    chair.number,
-                    chair.agent
-                )
-                .into(),
+            .tooltip(chat_preview::balloon(
+                identity,
+                messages,
                 theme.clone(),
                 self.fonts.ui.clone(),
-                s.chair_tooltip_width,
             ))
             .child(label)
     }
@@ -2494,7 +2818,7 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn chair(&self, room: &Path, chair: &Chair, cx: &mut Context<Self>) -> Div {
+    fn chair(&self, room: &Path, chair: &Chair, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -2535,15 +2859,16 @@ impl RoomiaApp {
                         .items_center()
                         .gap(px(s.icon_gap))
                         .child(chair_glyph(theme, glyph, s.icon_small, icon_color))
-                        .child(format!("chair {}", chair.number))
+                        .child(words::chair_number(chair.number))
                         .child(div().flex_1())
                         .child(
                             div()
                                 .text_size(px(s.text_small))
                                 .text_color(hsla(c.faint))
-                                .child("free"),
+                                .child(words::chair_free()),
                         ),
-                );
+                )
+                .into_any_element();
         };
         let (fg, _) = state_colors(theme, job.state);
         let chair_group = SharedString::from(format!("chair-{}", chair.number));
@@ -2578,6 +2903,24 @@ impl RoomiaApp {
             }
             detail.push_str(&format!("({role})"));
         }
+        // Model, effort and role move to the hover once the job has something to show live.
+        let hover_identity = chat_preview::identity(job, job.model.as_deref().map(display_name));
+        if !finished {
+            if merging {
+                // Review, gate and blocked phases stay visible even when the agent is silent.
+                if let Some(phase) = job.phase.as_deref().filter(|phase| !phase.is_empty()) {
+                    detail = phase.to_owned();
+                }
+            } else {
+                let indent =
+                    2.0 * s.pad_small + s.icon_small + s.icon_gap + 2.0 * s.card_border_width;
+                let chars = chat_preview::activity_chars(s.chair_min_width, s.text_small, indent);
+                let activity = self.chat_activity(room, &job.id, chars);
+                if !activity.is_empty() {
+                    detail = activity;
+                }
+            }
+        }
         let focused = self.shell.selected() == Some(room);
         let running = focused && self.jobs.running.as_deref() == Some(job.id.as_str());
         let command_error = focused
@@ -2588,8 +2931,8 @@ impl RoomiaApp {
             focused && action == Some(JobCommand::Cancel) && self.chair_prompt.asks(&job.id);
         if running {
             detail = match action {
-                Some(JobCommand::Dismiss) => "freeing the chair…".into(),
-                _ => "cancelling…".into(),
+                Some(JobCommand::Dismiss) => words::freeing_chair().into(),
+                _ => words::cancelling().into(),
             };
         } else if let Some(error) = command_error {
             detail = error.lines().next().unwrap_or(error).to_owned();
@@ -2599,8 +2942,8 @@ impl RoomiaApp {
             let (id, state) = (job.id.clone(), job.state);
             let room = room.to_owned();
             let tip = match action {
-                JobCommand::Cancel => "Cancel this job",
-                JobCommand::Dismiss => "Clear this result from the chair",
+                JobCommand::Cancel => words::cancel_job_tip(),
+                JobCommand::Dismiss => words::clear_chair_tip(),
             };
             div()
                 .id(SharedString::from(format!("chair-x-{}", job.id)))
@@ -2627,6 +2970,8 @@ impl RoomiaApp {
                 ))
                 .child(icon(Icon::Close, s.icon_small * 0.8, c.muted))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    // The tile under it opens the chat; this click is only the cancel.
+                    cx.stop_propagation();
                     if this.shell.selected() == Some(room.as_path())
                         && let Some(command) = this.chair_prompt.press(&id, state)
                     {
@@ -2780,6 +3125,26 @@ impl RoomiaApp {
                         })))
                     }),
             )
+            .id(SharedString::from(format!("chair-tile-{}", job.id)))
+            .cursor_pointer()
+            // While the cancel question shows, a click on the tile must not open the chat.
+            .when_some(
+                chat_preview::opens_chat(Some(job)).filter(|_| !asking),
+                |el, job_id| {
+                    let (room, job_id) = (room.to_owned(), job_id.to_owned());
+                    let origin = self.shown_tab();
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_chat(room.clone(), job_id.clone(), origin, cx);
+                    }))
+                },
+            )
+            .tooltip(chat_preview::balloon(
+                hover_identity,
+                self.chat_recent(room, &job.id, chat_preview::HOVER_MESSAGES),
+                theme.clone(),
+                self.fonts.ui.clone(),
+            ))
+            .into_any_element()
     }
 }
 
@@ -2817,31 +3182,37 @@ impl RoomiaApp {
                 div()
                     .h(px(s.chair_line_height()))
                     .text_color(hsla(c.text))
-                    .child("Cancel this job?"),
+                    .child(words::cancel_job_question()),
             )
             .child(
                 div()
                     .flex()
                     .gap(px(s.small))
                     .child(
-                        small_button(format!("chair-cancel-{id}"), "Cancel job", c.bad).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if this.shell.selected() == Some(room.as_path())
-                                    && let Some(command) = this.chair_prompt.confirm(&id, state)
-                                {
-                                    this.run_job_command(command, &id, cx);
-                                }
-                                cx.notify();
-                            }),
-                        ),
+                        small_button(
+                            format!("chair-cancel-{id}"),
+                            words::cancel_job_button(),
+                            c.bad,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.shell.selected() == Some(room.as_path())
+                                && let Some(command) = this.chair_prompt.confirm(&id, state)
+                            {
+                                this.run_job_command(command, &id, cx);
+                            }
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        small_button(format!("chair-keep-{}", job.id), "Keep", c.text).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.chair_prompt.keep();
-                                cx.notify();
-                            }),
-                        ),
+                        small_button(
+                            format!("chair-keep-{}", job.id),
+                            words::keep_job_button(),
+                            c.text,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.chair_prompt.keep();
+                            cx.notify();
+                        })),
                     ),
             )
     }
@@ -2851,7 +3222,9 @@ fn leader_status(theme: &Theme, status: Option<&LeaderStatus>) -> Div {
     let c = &theme.colors;
     let s = &theme.sizes;
     let Some(status) = status else {
-        return div().text_color(hsla(c.muted)).child("waiting for data");
+        return div()
+            .text_color(hsla(c.muted))
+            .child(words::waiting_for_data());
     };
     let identity = match (&status.model, &status.effort) {
         (Some(model), Some(effort)) => Some(format!("{} · {effort}", display_name(model))),

@@ -112,6 +112,8 @@ pub struct TestCommandOutcome {
     /// only for a command that was killed or timed out.
     pub low_memory: bool,
     pub retried: bool,
+    /// The first run's failure excerpt when the command was retried.
+    pub first_failure: Option<String>,
     pub excerpt: String,
     pub counts: Option<TestCounts>,
 }
@@ -1071,6 +1073,7 @@ fn run_one(
         execution = execute(&folder, &cmd.command, opts, sandbox, cancelled, learn);
     }
     let mut retried = false;
+    let mut first_failure: Option<String> = None;
     if !execution.success
         && !execution.timed_out
         && !execution.killed
@@ -1078,6 +1081,7 @@ fn run_one(
         && !cancelled()
     {
         retried = true;
+        first_failure = Some(failure_excerpt(cargo, &execution));
         execution = execute(&folder, &cmd.command, opts, sandbox, cancelled, learn);
     }
 
@@ -1094,14 +1098,7 @@ fn run_one(
     };
 
     let counts = crate::test_output::counts(&cmd.command, &execution.tail);
-    let excerpt = if cargo && !execution.success {
-        execution
-            .failures
-            .clone()
-            .unwrap_or_else(|| execution.tail.clone())
-    } else {
-        execution.tail.clone()
-    };
+    let excerpt = failure_excerpt(cargo, &execution);
 
     TestCommandOutcome {
         folder: cmd.folder.clone(),
@@ -1112,8 +1109,22 @@ fn run_one(
         killed: execution.killed,
         low_memory: execution.low_memory,
         retried,
+        first_failure,
         excerpt,
         counts,
+    }
+}
+
+/// The excerpt for a run: for a failing cargo test command the `failures` block when there is
+/// one, otherwise the output tail.
+fn failure_excerpt(cargo: bool, execution: &Execution) -> String {
+    if cargo && !execution.success {
+        execution
+            .failures
+            .clone()
+            .unwrap_or_else(|| execution.tail.clone())
+    } else {
+        execution.tail.clone()
     }
 }
 
@@ -1949,6 +1960,7 @@ mod tests {
         assert_eq!(outcome.state, TestState::Passed);
         assert_eq!(outcome.commands.len(), 1);
         assert_eq!(outcome.commands[0].status, Some(0));
+        assert!(outcome.commands[0].first_failure.is_none());
         Ok(())
     }
 
@@ -1959,13 +1971,19 @@ mod tests {
             dir.path(),
             &[cmd(
                 "",
-                "if [ -f marker ]; then exit 0; else touch marker; exit 1; fi",
+                "if [ -f marker ]; then exit 0; else touch marker; echo first-broke; exit 1; fi",
             )],
             &opts(Duration::from_secs(5), true, 40),
         );
         assert_eq!(outcome.state, TestState::PassedOnRetry);
         assert!(outcome.commands[0].retried);
         assert_eq!(outcome.commands[0].status, Some(0));
+        let first = outcome.commands[0]
+            .first_failure
+            .clone()
+            .unwrap_or_default();
+        assert!(first.contains("first-broke"), "{first:?}");
+        assert!(!outcome.commands[0].excerpt.contains("first-broke"));
         Ok(())
     }
 

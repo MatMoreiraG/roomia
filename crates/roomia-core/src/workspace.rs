@@ -2699,6 +2699,32 @@ pub fn first_checkout_notice(room: &Room) -> Result<Option<String>> {
     Ok(Some(notice))
 }
 
+/// Free space on the worktrees volume below which a call warns before a job starts (#232).
+pub const LOW_DISK_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// The warning for `free` bytes available on the worktrees volume: `None` when unknown or at
+/// least [`LOW_DISK_BYTES`].
+fn low_disk_warning(free: Option<u64>) -> Option<String> {
+    let free = free.filter(|free| *free < LOW_DISK_BYTES)?;
+    Some(format!(
+        "free space on the worktrees disk is {}; stopped jobs keep build folders (roomia worktrees --clean frees them)",
+        human_bytes(free)
+    ))
+}
+
+/// A warning when the worktrees volume is low on space; `None` when it is fine or unknown.
+/// `ROOMIA_MIN_FREE_DISK=0` turns the warning off (the CLI test fixtures run on a small tmpfs).
+pub fn disk_warning() -> Option<String> {
+    if std::env::var("ROOMIA_MIN_FREE_DISK").is_ok_and(|value| value.trim() == "0") {
+        return None;
+    }
+    // Creates nothing: a call that ends up on the shared checkout leaves no worktrees folder.
+    // The volume is the one of the nearest folder that exists.
+    let worktrees = state::base_path().ok()?.join("worktrees");
+    let existing = worktrees.ancestors().find(|path| path.is_dir())?;
+    low_disk_warning(roomia_platform::fs::available_space(existing))
+}
+
 /// A detached checkout per workspace, reused across merges, where candidates are tested
 /// outside the user's folder. Its Git directory sits next to the checkout rather than in it,
 /// so code run in the checkout cannot plant Git configuration that Roomia would later run.
@@ -4318,6 +4344,18 @@ mod tests {
         let (_, complete) = disk_use(&project.join("target"), 2);
         assert!(!complete);
         Ok(())
+    }
+
+    #[test]
+    fn low_disk_warning_shows_below_the_threshold_only() {
+        let gib = 1024 * 1024 * 1024;
+        let warning = low_disk_warning(Some(6 * gib + gib / 5)).unwrap();
+        assert!(warning.starts_with("free space on the worktrees disk is 6.2 GiB;"));
+        assert!(warning.contains("roomia worktrees --clean"));
+        assert!(low_disk_warning(Some(LOW_DISK_BYTES - 1)).is_some());
+        assert_eq!(low_disk_warning(Some(LOW_DISK_BYTES)), None);
+        assert_eq!(low_disk_warning(Some(50 * gib)), None);
+        assert_eq!(low_disk_warning(None), None);
     }
 
     #[test]

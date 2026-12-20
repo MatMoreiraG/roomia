@@ -750,11 +750,14 @@ mod tests {
     }
 
     /// A claude role as a call gets it, with the senior role switched on whatever the
-    /// platform's default.
+    /// platform's default, and routing.toml raising the ceiling to senior (no agent is senior
+    /// by default).
     fn role(room: &Room, agent: &str, name: Option<&str>) -> Result<crate::roles::Resolved> {
         let mut policy = Policy::load(room)?;
         policy.senior = true;
-        policy.resolve(room, agent, "claude", &Assignment::default(), name, false)
+        policy.trusted = true;
+        let senior = Assignment::take(&mut toml::from_str("role = 'senior'")?)?;
+        policy.resolve(room, agent, "claude", &senior, name, false)
     }
 
     #[test]

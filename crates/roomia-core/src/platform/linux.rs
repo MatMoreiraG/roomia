@@ -1227,7 +1227,8 @@ mod tests {
             "codex",
             "codex",
             Some("senior"),
-            false,
+            // Senior is above the built-in junior ceiling: the user approved it.
+            true,
         )?;
         role.protection.use_worktree(&worktree);
         let wrapper = sandbox_command(
@@ -1391,7 +1392,8 @@ mod tests {
             "codex",
             "codex",
             Some("senior"),
-            false,
+            // Senior is above the built-in junior ceiling: the user approved it.
+            true,
         )?;
         let codex = Codex(Config::default());
         let add_dirs = |cmd: &Command| -> Vec<PathBuf> {
@@ -1497,7 +1499,8 @@ mod tests {
             "codex",
             "codex",
             Some("senior"),
-            false,
+            // Senior is above the built-in junior ceiling: the user approved it.
+            true,
         )?;
         role.protection.use_worktree(&worktree);
         let sandboxed = |role: &roles::Resolved| {

@@ -15,13 +15,11 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, ensure};
+use chrono::Utc;
 use roomia_core::{
     accounts::{self, account_dir},
     adapter::Config,
-    adapters::{
-        cursor,
-        opencode::{self, ListedModel},
-    },
+    adapters::opencode::{self, ListedModel},
     call_policy::{OnMaxContext, RoomPolicy},
     instances,
     models::{self, Catalog, ModelChoice, ModelState, display_name, fit_effort},
@@ -33,12 +31,13 @@ use roomia_core::{
         leader,
     },
     quota::{self, Budgets, BudgetsFile, Period},
+    roles,
     room::Room,
-    route,
+    route, sandbox_ack,
     settings::{
-        self, APPEARANCE, Applies, BUDGET_FIELDS, CALL_DEFAULT_FIELDS, DEBUG_FIELDS, ICON_AGENTS,
-        ICON_STYLES, ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row, RowKind, SaveError,
-        Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
+        self, APPEARANCE, Applies, CALL_DEFAULT_FIELDS, DEBUG_FIELDS, ICON_AGENTS, ICON_STYLES,
+        ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row, RowKind, SaveError, Settings,
+        SettingsFile, THEME_FILE_KEY, TomlFile,
     },
     trust,
 };
@@ -49,6 +48,12 @@ use super::{
     model_menu::{EffortMenu, EffortRow, selected_effort},
     model_rows::ModelRows,
     plan_label,
+    settings_budgets::{self, BudgetInputs, BudgetRow, RoomInput},
+    settings_controls::{Choice, Control, NumberState, Unit, ValueKind, pick_control_free},
+    settings_models::{self, ModelAction},
+    settings_roles::{
+        self, AgentRoleInput, AgentRoleSetting, Outcome, RoleMenu, RolesPolicy, SeniorConfirmation,
+    },
 };
 use crate::{theme::Theme, watch::FileWatch};
 
@@ -56,7 +61,7 @@ use crate::{theme::Theme, watch::FileWatch};
 pub enum Page {
     General,
     Room,
-    Rooms,
+    Models,
     Appearance,
     Performance,
     Misc,
@@ -65,10 +70,11 @@ pub enum Page {
 }
 
 impl Page {
+    #[cfg(test)]
     pub const ALL: [Page; 7] = [
         Page::General,
         Page::Room,
-        Page::Rooms,
+        Page::Models,
         Page::Appearance,
         Page::Performance,
         Page::Misc,
@@ -79,12 +85,487 @@ impl Page {
         match self {
             Page::General => "General",
             Page::Room => "Room",
-            Page::Rooms => "Rooms",
+            Page::Models => settings_models::text::page_title(),
             Page::Appearance => "Appearance",
             Page::Performance => "Performance",
             Page::Misc => "Misc",
             Page::About => "About",
         }
+    }
+}
+
+/// User-facing strings for the Settings tabs and sub-tabs, routed through `roomia_i18n::t`.
+pub mod text {
+    use roomia_i18n::t;
+
+    pub fn general() -> &'static str {
+        t("settings.tab.general", "General")
+    }
+    pub fn room() -> &'static str {
+        t("settings.tab.room", "Room")
+    }
+    pub fn agents() -> &'static str {
+        t("settings.tab.agents", "Agents")
+    }
+    pub fn appearance() -> &'static str {
+        t("settings.tab.appearance", "Appearance")
+    }
+    pub fn performance() -> &'static str {
+        t("settings.tab.performance", "Performance")
+    }
+    pub fn misc() -> &'static str {
+        t("settings.tab.misc", "Misc")
+    }
+    pub fn about() -> &'static str {
+        t("settings.tab.about", "About")
+    }
+    pub fn app_and_rooms() -> &'static str {
+        t("settings.sub.app_and_rooms", "App and rooms")
+    }
+    pub fn this_room() -> &'static str {
+        t("settings.sub.this_room", "This room")
+    }
+    pub fn agent_routing() -> &'static str {
+        t("settings.sub.agent_routing", "Agent routing")
+    }
+    pub fn profile_file() -> &'static str {
+        t("settings.sub.profile_file", "Profile file")
+    }
+    pub fn accounts() -> &'static str {
+        t("settings.sub.accounts", "Accounts")
+    }
+    pub fn theme_selection() -> &'static str {
+        t("settings.sub.theme_selection", "Theme selection")
+    }
+    pub fn selected_theme() -> &'static str {
+        t("settings.sub.selected_theme", "Selected theme")
+    }
+    pub fn graphics_card() -> &'static str {
+        t("settings.sub.graphics_card", "Graphics card")
+    }
+    pub fn hardware() -> &'static str {
+        t("settings.sub.hardware", "Hardware")
+    }
+    pub fn budgets() -> &'static str {
+        t("settings.sub.budgets", "Budgets")
+    }
+    pub fn trusted_folders() -> &'static str {
+        t("settings.sub.trusted_folders", "Trusted folders")
+    }
+    pub fn diagnostics() -> &'static str {
+        t("settings.sub.diagnostics", "Diagnostics")
+    }
+    pub fn notifications_and_terminal() -> &'static str {
+        t(
+            "settings.sub.notifications_and_terminal",
+            "Notifications and terminal",
+        )
+    }
+    pub fn advanced_app_settings() -> &'static str {
+        t(
+            "settings.sub.advanced_app_settings",
+            "Advanced app settings",
+        )
+    }
+    pub fn display_names() -> &'static str {
+        t("settings.sub.display_names", "Display names")
+    }
+    pub fn app_name() -> &'static str {
+        t("settings.about.app_name", "Roomia")
+    }
+    pub fn stage_label(stage: roomia_core::stage::Stage) -> &'static str {
+        match stage {
+            roomia_core::stage::Stage::Prototype => {
+                t("settings.about.stage.prototype", stage.label())
+            }
+            roomia_core::stage::Stage::Alpha => t("settings.about.stage.alpha", stage.label()),
+            roomia_core::stage::Stage::Beta => t("settings.about.stage.beta", stage.label()),
+            roomia_core::stage::Stage::Full => t("settings.about.stage.full", stage.label()),
+        }
+    }
+    pub fn about_version(version: &str) -> String {
+        format!("{} {version}", app_name())
+    }
+}
+
+mod words {
+    use roomia_i18n::t;
+
+    pub fn agent_icons_must_be(styles: &str) -> String {
+        t(
+            "settings_view.agent_icons_must_be",
+            "Agent icons must be one of {styles}.",
+        )
+        .replace("{styles}", styles)
+    }
+    pub fn no_default_to_write(label: &str) -> String {
+        t(
+            "settings_view.no_default_to_write",
+            "{label} has no value to write in place of its default. To remove the key, edit the file.",
+        )
+        .replace("{label}", label)
+    }
+    pub fn not_whole_number(text: &str) -> String {
+        t(
+            "settings_view.not_whole_number",
+            "{text} is not a whole number",
+        )
+        .replace("{text}", text)
+    }
+    pub fn not_number(text: &str) -> String {
+        t("settings_view.not_number", "{text} is not a number").replace("{text}", text)
+    }
+    pub fn use_true_or_false_lower() -> &'static str {
+        t("settings_view.use_true_or_false_lower", "use true or false")
+    }
+    pub fn no_reason_available() -> &'static str {
+        t("settings_view.no_reason_available", "No reason available.")
+    }
+    pub fn profile_invalid(name: &str, reason: &str) -> String {
+        t(
+            "settings_view.profile_invalid",
+            "Profile {name} is invalid: {reason}",
+        )
+        .replace("{name}", name)
+        .replace("{reason}", reason)
+    }
+    pub fn marker_custom() -> &'static str {
+        t("settings_view.marker_custom", "(custom)")
+    }
+    pub fn marker_leader() -> &'static str {
+        t("settings_view.marker_leader", "(leader)")
+    }
+    pub fn default_theme_label() -> &'static str {
+        t("settings_view.default_theme_label", "Default (theme.toml)")
+    }
+    pub fn no_profile_named() -> &'static str {
+        t(
+            "settings_view.no_profile_named",
+            "No profile: room.toml names none.",
+        )
+    }
+    pub fn profile_cannot_be_used(error: &str) -> String {
+        t(
+            "settings_view.profile_cannot_be_used",
+            "The room's profile cannot be used: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn reset_one(key: &str) -> String {
+        t(
+            "settings_view.reset_one",
+            "{key} back to the profile's value",
+        )
+        .replace("{key}", key)
+    }
+    pub fn reset_all() -> &'static str {
+        t(
+            "settings_view.reset_all",
+            "every setting back to the profile's value",
+        )
+    }
+    pub fn keep_profile(name: &str) -> String {
+        t(
+            "settings_view.keep_profile",
+            "room on profile {name}, its values kept",
+        )
+        .replace("{name}", name)
+    }
+    pub fn apply_profile(name: &str) -> String {
+        t(
+            "settings_view.apply_profile",
+            "profile {name} applied to the room",
+        )
+        .replace("{name}", name)
+    }
+    pub fn saved_as_profile(name: &str) -> String {
+        t("settings_view.saved_as_profile", "saved as profile {name}").replace("{name}", name)
+    }
+    pub fn default_models() -> &'static str {
+        t("settings_view.default_models", "Default models")
+    }
+    pub fn default_models_help() -> &'static str {
+        t(
+            "settings_view.default_models_help",
+            "A call that names no model takes the first row whose provider is available. Calling another model needs model_reason and approval.",
+        )
+    }
+    pub fn no_debug_options() -> &'static str {
+        t(
+            "settings_view.no_debug_options",
+            "No debug option is set. An option appears here once its key is in the theme file; `roomia settings list --all` names them.",
+        )
+    }
+    pub fn debug_options() -> &'static str {
+        t("settings_view.debug_options", "Debug options")
+    }
+    pub fn display_name() -> &'static str {
+        t("settings_view.display_name", "Display name")
+    }
+    pub fn display_name_help() -> &'static str {
+        t(
+            "settings_view.display_name_help",
+            "Shown instead of the account id in every room. Empty shows the id again.",
+        )
+    }
+    pub fn no_agent_or_account() -> &'static str {
+        t(
+            "settings_view.no_agent_or_account",
+            "No agent is installed and no account is registered.",
+        )
+    }
+    pub fn agents_and_accounts() -> &'static str {
+        t("settings_view.agents_and_accounts", "Agents and accounts")
+    }
+    pub fn unknown_plan() -> &'static str {
+        t("approvals.unknown_role", "unknown")
+    }
+    pub fn models_plan(plan: &str) -> String {
+        t(
+            "settings_view.models_plan",
+            "Models roomia knows. Plan: {plan}.",
+        )
+        .replace("{plan}", plan)
+    }
+    pub fn opencode_offline() -> &'static str {
+        t(
+            "settings_view.opencode_offline",
+            "The OpenCode catalog could not be read: the saved rows are shown as text.",
+        )
+    }
+    pub fn saved_in_model_id() -> &'static str {
+        t("settings_view.saved_in_model_id", "Saved in the model id.")
+    }
+    pub fn effort_reset(from: &str, to: &str, model: &str) -> String {
+        t(
+            "settings_view.effort_reset",
+            "Effort reset from {from} to {to}: {model} does not take {from}.",
+        )
+        .replace("{from}", from)
+        .replace("{to}", to)
+        .replace("{model}", model)
+    }
+    pub fn use_true_or_false() -> &'static str {
+        t("settings_view.use_true_or_false", "Use true or false.")
+    }
+}
+
+/// The top tabs of the Settings window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    General,
+    Room,
+    Agents,
+    Appearance,
+    Performance,
+    Misc,
+    About,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 7] = [
+        Tab::General,
+        Tab::Room,
+        Tab::Agents,
+        Tab::Appearance,
+        Tab::Performance,
+        Tab::Misc,
+        Tab::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::General => text::general(),
+            Tab::Room => text::room(),
+            Tab::Agents => text::agents(),
+            Tab::Appearance => text::appearance(),
+            Tab::Performance => text::performance(),
+            Tab::Misc => text::misc(),
+            Tab::About => text::about(),
+        }
+    }
+
+    /// The tab's sub-tabs in order; the first is the default.
+    pub fn subs(self) -> &'static [SubTab] {
+        match self {
+            Tab::General => &[SubTab::AppAndRooms, SubTab::NotificationsAndTerminal],
+            Tab::Room => &[SubTab::ThisRoom, SubTab::AgentRouting, SubTab::ProfileFile],
+            Tab::Agents => &[SubTab::Models, SubTab::Accounts, SubTab::DisplayNames],
+            Tab::Appearance => &[SubTab::ThemeSelection, SubTab::SelectedTheme],
+            Tab::Performance => &[SubTab::GraphicsCard, SubTab::Hardware],
+            Tab::Misc => &[
+                SubTab::Budgets,
+                SubTab::AdvancedAppSettings,
+                SubTab::TrustedFolders,
+                SubTab::Diagnostics,
+            ],
+            Tab::About => &[SubTab::About],
+        }
+    }
+
+    pub fn default_sub(self) -> SubTab {
+        self.subs()[0]
+    }
+
+    /// The sub-tab strip shows only when there is more than one to pick.
+    pub fn has_strip(self) -> bool {
+        self.subs().len() > 1
+    }
+}
+
+/// One sub-tab: a slice of an old [`Page`] (and of its [`MiscTab`] for the Misc page's files).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubTab {
+    /// The General rows for the app and the rooms, plus the hidden-rooms list. The
+    /// notification, status-line and remaining app rows are their own sub-tabs
+    /// ([`settings_key_sub_tab`]).
+    AppAndRooms,
+    /// The `on_finish` and `statusline` rows of settings.json.
+    NotificationsAndTerminal,
+    /// The room's rows (room.toml).
+    ThisRoom,
+    /// routing.toml (the old Misc page's Routing file).
+    AgentRouting,
+    /// The room's profile bar: the profile, Reset all and Save as profile.
+    ProfileFile,
+    Models,
+    /// The registered accounts (the old Misc page's Accounts file).
+    Accounts,
+    /// The display names of the installed agents and registered accounts (names.json).
+    DisplayNames,
+    /// The theme file row.
+    ThemeSelection,
+    /// The theme file's other rows.
+    SelectedTheme,
+    /// The Graphics card row.
+    GraphicsCard,
+    /// The hardware.toml rows.
+    Hardware,
+    /// Usage: budgets.toml.
+    Budgets,
+    /// The settings.json rows no other sub-tab claims.
+    AdvancedAppSettings,
+    TrustedFolders,
+    Diagnostics,
+    About,
+}
+
+impl SubTab {
+    #[cfg(test)]
+    pub const ALL: [SubTab; 17] = [
+        SubTab::AppAndRooms,
+        SubTab::NotificationsAndTerminal,
+        SubTab::ThisRoom,
+        SubTab::AgentRouting,
+        SubTab::ProfileFile,
+        SubTab::Models,
+        SubTab::Accounts,
+        SubTab::DisplayNames,
+        SubTab::ThemeSelection,
+        SubTab::SelectedTheme,
+        SubTab::GraphicsCard,
+        SubTab::Hardware,
+        SubTab::Budgets,
+        SubTab::AdvancedAppSettings,
+        SubTab::TrustedFolders,
+        SubTab::Diagnostics,
+        SubTab::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubTab::AppAndRooms => text::app_and_rooms(),
+            SubTab::NotificationsAndTerminal => text::notifications_and_terminal(),
+            SubTab::ThisRoom => text::this_room(),
+            SubTab::AgentRouting => text::agent_routing(),
+            SubTab::ProfileFile => text::profile_file(),
+            SubTab::Models => settings_models::text::page_title(),
+            SubTab::Accounts => text::accounts(),
+            SubTab::DisplayNames => text::display_names(),
+            SubTab::ThemeSelection => text::theme_selection(),
+            SubTab::SelectedTheme => text::selected_theme(),
+            SubTab::GraphicsCard => text::graphics_card(),
+            SubTab::Hardware => text::hardware(),
+            SubTab::Budgets => text::budgets(),
+            SubTab::AdvancedAppSettings => text::advanced_app_settings(),
+            SubTab::TrustedFolders => text::trusted_folders(),
+            SubTab::Diagnostics => text::diagnostics(),
+            SubTab::About => text::about(),
+        }
+    }
+
+    pub fn tab(self) -> Tab {
+        match self {
+            SubTab::AppAndRooms | SubTab::NotificationsAndTerminal => Tab::General,
+            SubTab::ThisRoom | SubTab::AgentRouting | SubTab::ProfileFile => Tab::Room,
+            SubTab::Models | SubTab::Accounts | SubTab::DisplayNames => Tab::Agents,
+            SubTab::ThemeSelection | SubTab::SelectedTheme => Tab::Appearance,
+            SubTab::GraphicsCard | SubTab::Hardware => Tab::Performance,
+            SubTab::Budgets
+            | SubTab::AdvancedAppSettings
+            | SubTab::TrustedFolders
+            | SubTab::Diagnostics => Tab::Misc,
+            SubTab::About => Tab::About,
+        }
+    }
+
+    /// The old page whose file, reload, save and watcher this sub-tab uses.
+    pub fn page(self) -> Page {
+        match self {
+            SubTab::AppAndRooms
+            | SubTab::NotificationsAndTerminal
+            | SubTab::AdvancedAppSettings => Page::General,
+            SubTab::ThisRoom | SubTab::ProfileFile => Page::Room,
+            SubTab::Models => Page::Models,
+            SubTab::ThemeSelection | SubTab::SelectedTheme => Page::Appearance,
+            SubTab::GraphicsCard | SubTab::Hardware => Page::Performance,
+            SubTab::AgentRouting
+            | SubTab::Accounts
+            | SubTab::DisplayNames
+            | SubTab::Budgets
+            | SubTab::TrustedFolders
+            | SubTab::Diagnostics => Page::Misc,
+            SubTab::About => Page::About,
+        }
+    }
+
+    /// Which of the Misc page's files this sub-tab shows, when its page is Misc.
+    pub fn misc_tab(self) -> Option<MiscTab> {
+        match self {
+            SubTab::AgentRouting => Some(MiscTab::Routing),
+            SubTab::Accounts => Some(MiscTab::Accounts),
+            SubTab::DisplayNames => Some(MiscTab::Names),
+            SubTab::Budgets => Some(MiscTab::Budgets),
+            SubTab::TrustedFolders => Some(MiscTab::Trust),
+            SubTab::Diagnostics => Some(MiscTab::Debug),
+            _ => None,
+        }
+    }
+}
+
+/// The one sub-tab that lists a settings.json key, by key prefix rather than row position, so a
+/// new field lands in exactly one place. `theme_file` and `render.gpu` belong to the Appearance
+/// and Performance sub-tabs that own them; `on_finish` and `statusline` are the notifications
+/// and terminal rows; the app-and-rooms keys are the startup, sidebar, close, editor and
+/// profile rows; every other settings.json key is an advanced app setting.
+pub fn settings_key_sub_tab(key: &str) -> SubTab {
+    if key == THEME_FILE_KEY {
+        SubTab::ThemeSelection
+    } else if key == GPU_KEY {
+        SubTab::GraphicsCard
+    } else if key.starts_with("on_finish.") || key.starts_with("statusline.") {
+        SubTab::NotificationsAndTerminal
+    } else if key.starts_with("startup.")
+        || key.starts_with("sidebar.")
+        || key.starts_with("close.")
+        || matches!(
+            key,
+            "language" | "profile.default" | "editor.command" | "project_editor"
+        )
+    {
+        SubTab::AppAndRooms
+    } else {
+        SubTab::AdvancedAppSettings
     }
 }
 
@@ -160,9 +641,8 @@ pub fn write_icons(
     if let Some(style) = style
         && !ICON_STYLES.contains(&style)
     {
-        return Err(SaveError::Invalid(format!(
-            "Agent icons must be one of {}.",
-            ICON_STYLES.join(", ")
+        return Err(SaveError::Invalid(words::agent_icons_must_be(
+            &ICON_STYLES.join(", "),
         )));
     }
     file.edit(
@@ -256,12 +736,7 @@ pub fn reset_change(page: Page, key: &str, hardware_text: Option<&str>) -> Resul
     };
     advanced_default(page, row, hardware_text)
         .map(Change::Set)
-        .ok_or_else(|| {
-            format!(
-                "{} has no value to write in place of its default. To remove the key, edit the file.",
-                row.label
-            )
-        })
+        .ok_or_else(|| words::no_default_to_write(row.label))
 }
 
 /// What an advanced row's default reads as, as a value for the file.
@@ -345,13 +820,13 @@ impl Value {
             RowKind::Whole => text
                 .parse()
                 .map(Value::Whole)
-                .map_err(|_| format!("{text:?} is not a whole number")),
+                .map_err(|_| words::not_whole_number(&format!("{text:?}"))),
             RowKind::Decimal => text
                 .parse::<f64>()
                 .ok()
                 .filter(|number| number.is_finite())
                 .map(Value::Decimal)
-                .ok_or_else(|| format!("{text:?} is not a number")),
+                .ok_or_else(|| words::not_number(&format!("{text:?}"))),
             RowKind::List => Ok(Value::List(
                 text.split(',')
                     .map(str::trim)
@@ -362,7 +837,7 @@ impl Value {
             RowKind::Toggle => match text {
                 "true" => Ok(Value::Bool(true)),
                 "false" => Ok(Value::Bool(false)),
-                _ => Err("use true or false".into()),
+                _ => Err(words::use_true_or_false_lower().into()),
             },
             RowKind::Choice(_) | RowKind::ThemeFile | RowKind::Text => {
                 Ok(Value::Text(text.to_owned()))
@@ -481,6 +956,7 @@ pub enum Status {
     /// The same for a Room page change: room.toml or routing.toml changed on disk.
     RoomConflict(RoomAction),
     MiscConflict(MiscAction),
+    ModelsConflict(ModelAction),
     Problem(String),
     Reloaded,
 }
@@ -488,6 +964,11 @@ pub enum Status {
 #[derive(Debug)]
 pub struct SettingsView {
     pub page: Page,
+    /// The open tab and sub-tab; `page` is always `sub.page()`.
+    pub tab: Tab,
+    pub sub: SubTab,
+    /// The sub-tab last open in each tab (in `Tab::ALL` order), kept while the window is open.
+    remembered: [SubTab; 7],
     /// The row whose text input is open, and its text.
     pub editing: Option<(String, LineInput)>,
     pub status: Option<Status>,
@@ -496,16 +977,30 @@ pub struct SettingsView {
     /// The profile picked in the Room page's dropdown, while the dialog asks whether to keep the
     /// room's values or apply the profile.
     pub switch_to: Option<String>,
+    /// The senior-without-sandbox confirmation that holds an edit, while it asks.
+    pub senior: Option<SeniorPrompt>,
+    /// The files the confirmation was last asked about (room.toml and routing.toml, hashed), so a
+    /// file edit asks once, not on every reload.
+    pub senior_asked: Option<String>,
+    /// Whether each checkbox group's rows are open, by row key; absent means open.
+    pub expanded: BTreeMap<String, bool>,
 }
 
 impl SettingsView {
     pub fn new() -> Self {
+        settings_models::spawn_refresh_if_stale();
         Self {
             page: Page::General,
+            tab: Tab::General,
+            sub: SubTab::AppAndRooms,
+            remembered: Tab::ALL.map(Tab::default_sub),
             editing: None,
             status: None,
             busy: false,
             switch_to: None,
+            senior: None,
+            senior_asked: None,
+            expanded: BTreeMap::new(),
         }
     }
 
@@ -518,14 +1013,46 @@ impl SettingsView {
         }
     }
 
+    /// Opens a tab on the sub-tab last open in it.
+    #[cfg(test)]
+    pub fn show_tab(&mut self, tab: Tab) {
+        self.show_sub(self.remembered_sub(tab));
+    }
+
+    /// The sub-tab last open in `tab`, or its default.
+    pub fn remembered_sub(&self, tab: Tab) -> SubTab {
+        let index = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
+        self.remembered[index]
+    }
+
+    /// Opens a sub-tab and remembers it for its tab. Another file's edit and status do not carry
+    /// over.
+    pub fn show_sub(&mut self, sub: SubTab) {
+        let tab = sub.tab();
+        if let Some(index) = Tab::ALL.iter().position(|t| *t == tab) {
+            self.remembered[index] = sub;
+        }
+        if self.sub != sub {
+            self.sub = sub;
+            self.tab = tab;
+            self.editing = None;
+            self.status = None;
+            self.switch_to = None;
+        }
+        self.show(sub.page());
+    }
+
     /// Picking an invalid profile reports its reason and leaves the switch dialog closed.
     pub fn pick_profile(&mut self, profile: &profile::State, chosen: bool) {
         if !profile.valid {
             self.switch_to = None;
-            let reason = profile.reason.as_deref().unwrap_or("No reason available.");
-            self.status = Some(Status::Problem(format!(
-                "Profile {} is invalid: {reason}",
-                profile.name
+            let reason = profile
+                .reason
+                .as_deref()
+                .unwrap_or_else(|| words::no_reason_available());
+            self.status = Some(Status::Problem(words::profile_invalid(
+                &profile.name,
+                reason,
             )));
         } else if !chosen {
             self.switch_to = Some(profile.name.clone());
@@ -554,7 +1081,7 @@ pub fn find_row(page: Page, key: &str) -> Option<Row> {
             .chain(std::iter::once(gpu_row()))
             .find(|row| row.key == key),
         Page::Room => fields::room_field(key).map(room_row),
-        Page::Rooms | Page::Misc | Page::About => None,
+        Page::Models | Page::Misc | Page::About => None,
     }
 }
 
@@ -595,9 +1122,116 @@ pub fn room_value(value: Option<&toml::Value>) -> String {
 pub fn marker(row: &RoomFieldValue) -> Option<&'static str> {
     match row.origin {
         FieldOrigin::Profile => None,
-        FieldOrigin::Custom => Some("(custom)"),
-        FieldOrigin::Leader => Some("(leader)"),
+        FieldOrigin::Custom => Some(words::marker_custom()),
+        FieldOrigin::Leader => Some(words::marker_leader()),
     }
+}
+
+/// The theme chooser's first entry: the empty value means the default theme file. The view adds
+/// the theme files it found after it.
+pub const DEFAULT_THEME_LABEL: &str = "Default (theme.toml)";
+
+/// The closed set a List row's values come from, when there is one; `None` leaves the row an
+/// ordered list of free entries.
+fn list_choices(key: &str) -> Option<&'static [&'static str]> {
+    // `routing.AGENT.roles`: the role names; aliases a file may still hold stay as extra rows.
+    (key == "roles" || key.ends_with(".roles")).then_some(&["intern", "junior", "senior"])
+}
+
+/// The choices a row's typed control lists. `ThemeFile` gets only the default entry here; the
+/// view appends the theme files it found.
+pub fn row_choices(row: &Row) -> Vec<Choice> {
+    match row.kind {
+        RowKind::Choice(words) => words
+            .iter()
+            .map(|word| Choice::new(word, word, true))
+            .collect(),
+        RowKind::ThemeFile => vec![Choice::new("", words::default_theme_label(), true)],
+        RowKind::List => list_choices(row.key).map_or_else(Vec::new, |words| {
+            words
+                .iter()
+                .map(|word| Choice::new(word, word, true))
+                .collect()
+        }),
+        _ => Vec::new(),
+    }
+}
+
+/// A List row's text as items: comma-separated, trimmed, empties dropped.
+pub fn list_items(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The unit a Whole row's number is stored in, when it is a size or a duration the number field
+/// can show. Rows with no unit (counts) and units it does not know keep the text field.
+fn number_unit(row: &Row) -> Option<Unit> {
+    // The one size whose unit lives in the help text, not `Row::unit`.
+    if row.key == "custom.build.scratch_ram_mb" {
+        return Some(Unit::Megabytes);
+    }
+    match row.unit {
+        "s" => Some(Unit::Seconds),
+        "min" => Some(Unit::Minutes),
+        "ms" => Some(Unit::Milliseconds),
+        "%" => Some(Unit::Percent),
+        "KiB" => Some(Unit::KibiBytes),
+        "bytes" => Some(Unit::Bytes),
+        _ => None,
+    }
+}
+
+/// The bounds a Whole row's number field enforces, from its settings field when there is one.
+fn number_bounds(row: &Row) -> (u64, u64) {
+    match settings::field(row.key).map(|field| field.kind) {
+        Some(Kind::Number { min, max, .. }) => (min, max),
+        _ => (0, u64::MAX),
+    }
+}
+
+/// The typed control for `row`: `pick_control_free` over the row's value kind and choices, with
+/// the number field's bounds and unit filled in. `Control::Text` keeps the plain text field —
+/// free text, decimals, and numbers that are no size or duration.
+pub fn row_control(row: &Row) -> Control {
+    let (kind, choices) = match row.kind {
+        RowKind::Toggle => (ValueKind::Bool, Vec::new()),
+        RowKind::Choice(_) | RowKind::ThemeFile => (ValueKind::Text, row_choices(row)),
+        RowKind::List => (ValueKind::TextList, row_choices(row)),
+        RowKind::Whole => {
+            let Some(unit) = number_unit(row) else {
+                return Control::Text;
+            };
+            let (min, max) = number_bounds(row);
+            return match pick_control_free(ValueKind::Number, &[], false) {
+                Control::Number { .. } => Control::Number {
+                    min,
+                    max,
+                    unit: Some(unit),
+                },
+                other => other,
+            };
+        }
+        RowKind::Decimal | RowKind::Text => return Control::Text,
+    };
+    pick_control_free(kind, &choices, true)
+}
+
+/// The NumberState for a number-control row whose saved `value` is a whole number; `None` keeps
+/// the row's text field (a count, "none", or empty).
+pub fn number_state(row: &Row, value: &str) -> Option<NumberState> {
+    let Control::Number {
+        min,
+        max,
+        unit: Some(unit),
+    } = row_control(row)
+    else {
+        return None;
+    };
+    let stored = value.trim().parse().ok()?;
+    Some(NumberState::new(stored, unit, min, max))
 }
 
 /// The room folder (the one holding room.toml) for a room the sidebar selected: the folder
@@ -645,11 +1279,8 @@ impl RoomPage {
                 }
                 (Some(profile), difference.label())
             }
-            Ok(None) => (None, "No profile: room.toml names none.".to_owned()),
-            Err(error) => (
-                None,
-                format!("The room's profile cannot be used: {error:#}"),
-            ),
+            Ok(None) => (None, words::no_profile_named().to_owned()),
+            Err(error) => (None, words::profile_cannot_be_used(&format!("{error:#}"))),
         };
         let rows = fields::for_room(room, profile.as_ref(), account_dir).map_err(text)?;
         let last_change = leader::history(room)
@@ -704,11 +1335,11 @@ impl RoomAction {
                 Some(field) => field.label.to_owned(),
                 None => (*key).to_owned(),
             },
-            RoomAction::Reset(key) => format!("{key} back to the profile's value"),
-            RoomAction::ResetAll => "every setting back to the profile's value".into(),
-            RoomAction::Keep(name) => format!("room on profile {name}, its values kept"),
-            RoomAction::Apply(name) => format!("profile {name} applied to the room"),
-            RoomAction::SaveAs(name) => format!("saved as profile {name}"),
+            RoomAction::Reset(key) => words::reset_one(key),
+            RoomAction::ResetAll => words::reset_all().into(),
+            RoomAction::Keep(name) => words::keep_profile(name),
+            RoomAction::Apply(name) => words::apply_profile(name),
+            RoomAction::SaveAs(name) => words::saved_as_profile(name),
         }
     }
 
@@ -766,22 +1397,248 @@ impl RoomAction {
     }
 }
 
+/// An edit held back until the user answers the senior-without-sandbox question.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingEdit {
+    Routing(MiscAction),
+    Room(RoomAction),
+    /// routing.toml or room.toml changed outside the app: nothing of the user's to save.
+    Disk,
+}
+
+/// Whose sandbox the edit puts in question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeniorScope {
+    Agent(String),
+    AllAgents,
+}
+
+const ROLE_KEYS: [&str; 4] = ["role", "default_role", "max_role", "roles"];
+
+/// `(agent, key)` of a routing role row (`routing.AGENT.role` and its siblings).
+fn role_row(key: &str) -> Option<(&str, &str)> {
+    let (agent, field) = key.strip_prefix("routing.")?.split_once('.')?;
+    ROLE_KEYS.contains(&field).then_some((agent, field))
+}
+
+impl PendingEdit {
+    /// Which edits can give an agent a senior ceiling: a role row of one agent, the room's
+    /// `[roles] senior` switch turned on, or a change already on disk.
+    pub fn senior_scope(&self) -> Option<SeniorScope> {
+        match self {
+            PendingEdit::Routing(action) => {
+                role_row(&action.key).map(|(agent, _)| SeniorScope::Agent(agent.to_owned()))
+            }
+            PendingEdit::Room(RoomAction::Set(key, toml::Value::Boolean(true)))
+                if *key == roles::SENIOR_SWITCH =>
+            {
+                Some(SeniorScope::AllAgents)
+            }
+            PendingEdit::Disk => Some(SeniorScope::AllAgents),
+            _ => None,
+        }
+    }
+}
+
+/// The question on screen: which agents, where the edit is in the dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeniorPrompt {
+    pub edit: PendingEdit,
+    pub agents: Vec<String>,
+    pub dialog: SeniorConfirmation,
+    /// The room files the edit was made on; the save refuses when they changed since.
+    pub seen: Option<Seen>,
+}
+
+impl SeniorPrompt {
+    pub fn new(edit: PendingEdit, agents: Vec<String>, seen: Option<Seen>) -> Self {
+        Self {
+            edit,
+            agents,
+            dialog: SeniorConfirmation::new(),
+            seen,
+        }
+    }
+}
+
+/// `text` with one routing key set (or removed), read the way the room reads routing.toml.
+fn routing_with(
+    text: &str,
+    agent: &str,
+    field: &str,
+    value: Option<&toml::Value>,
+) -> anyhow::Result<String> {
+    let mut document: toml_edit::DocumentMut = text.parse().context("reading routing.toml")?;
+    roles::canonicalize_routing(document.as_table_mut());
+    let table = document
+        .as_table_mut()
+        .entry(agent)
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .with_context(|| format!("routing.toml: {agent} is not a table"))?;
+    match value {
+        Some(value) => {
+            let value: toml_edit::Value = value.to_string().parse()?;
+            table.insert(field, toml_edit::Item::Value(value));
+        }
+        None => {
+            table.remove(field);
+        }
+    }
+    Ok(document.to_string())
+}
+
+/// The routing and role policy the room would have once `edit` is saved, with the sandbox of
+/// `sandbox_on` agents required.
+fn proposed_state(
+    room: &Path,
+    seen: &Seen,
+    edit: &PendingEdit,
+    sandbox_on: &[String],
+) -> anyhow::Result<(route::Settings, roles::Policy)> {
+    let mut text = seen.routing_text().to_owned();
+    if let PendingEdit::Routing(action) = edit
+        && let Some((agent, field)) = role_row(&action.key)
+    {
+        text = routing_with(&text, agent, field, action.value.as_ref())?;
+    }
+    let required = toml::Value::String("required".into());
+    for agent in sandbox_on {
+        text = routing_with(&text, agent, "sandbox", Some(&required))?;
+    }
+    let routing = route::Settings::parse_at(&text, room)?;
+    let mut policy = roles::Policy::load(&Room::open(room)?)?;
+    if let PendingEdit::Room(RoomAction::Set(_, toml::Value::Boolean(on))) = edit {
+        policy.senior = *on;
+    }
+    Ok((routing, policy))
+}
+
+/// The agents the edit would leave senior without a sandbox and without a recorded
+/// confirmation. Empty: save as usual.
+pub fn senior_gate(room: &Path, seen: &Seen, edit: &PendingEdit) -> anyhow::Result<Vec<String>> {
+    let Some(scope) = edit.senior_scope() else {
+        return Ok(Vec::new());
+    };
+    let (routing, policy) = proposed_state(room, seen, edit, &[])?;
+    let candidates = match scope {
+        SeniorScope::Agent(agent) => vec![agent],
+        SeniorScope::AllAgents => {
+            sandbox_ack::senior_without_sandbox(&routing, &policy, policy.trusted)
+        }
+    };
+    let room = Room::open(room)?;
+    let mut agents = Vec::new();
+    for agent in candidates {
+        if sandbox_ack::needs_confirmation(&agent, &room, &routing, &policy)? {
+            agents.push(agent);
+        }
+    }
+    Ok(agents)
+}
+
+/// A fingerprint of the two room files, to ask about one change once.
+pub fn senior_stamp(room: &Path) -> anyhow::Result<String> {
+    use std::hash::{Hash, Hasher};
+    let seen = Seen::read(room)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (room, seen.room_text(), seen.routing_text()).hash(&mut hasher);
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+fn record_difference(room: &Path) -> anyhow::Result<()> {
+    if let Some(profile) = leader::room_profile_of(room)? {
+        let difference = custom::compare(room, &profile, account_dir)?;
+        custom::record(room, &difference)?;
+    }
+    Ok(())
+}
+
+fn save_pending(room: &Path, seen: &Seen, edit: &PendingEdit) -> anyhow::Result<()> {
+    match edit {
+        PendingEdit::Disk => Ok(()),
+        PendingEdit::Routing(action) => {
+            match &action.value {
+                Some(value) => {
+                    custom::set_one(room, &action.key, value.clone(), seen, custom::BY_APP)?;
+                }
+                None => {
+                    custom::unset_routing(room, &action.key, seen, custom::BY_APP)?;
+                }
+            }
+            Ok(())
+        }
+        PendingEdit::Room(RoomAction::Set(key, value)) => {
+            custom::set_one(room, key, value.clone(), seen, custom::BY_APP)?;
+            Ok(())
+        }
+        PendingEdit::Room(other) => Err(anyhow!("{} waits for no confirmation", other.label())),
+    }
+}
+
+/// Carries out what the dialog decided. `seen` is the room as the edit was made on (`None`: read
+/// it now). Cancelled touches nothing. Turning the sandbox on writes each agent's `sandbox` row
+/// as required, then the held edit, each against files read just before. Continuing without it
+/// records the user's confirmation with core, then saves the held edit.
+pub fn run_senior(
+    room: &Path,
+    seen: Option<Seen>,
+    prompt: &SeniorPrompt,
+    outcome: Outcome,
+) -> anyhow::Result<()> {
+    if outcome == Outcome::Cancelled {
+        return Ok(());
+    }
+    let mut first = seen;
+    let mut next = || -> anyhow::Result<Seen> {
+        match first.take() {
+            Some(seen) => Ok(seen),
+            None => Seen::read(room),
+        }
+    };
+    match outcome {
+        Outcome::Cancelled => {}
+        Outcome::SeniorWithSandbox => {
+            let required = toml::Value::String("required".into());
+            for agent in &prompt.agents {
+                let key = format!("routing.{agent}.sandbox");
+                custom::set_one(room, &key, required.clone(), &next()?, custom::BY_APP)?;
+            }
+            save_pending(room, &next()?, &prompt.edit)?;
+        }
+        Outcome::SeniorWithoutSandbox => {
+            let seen = next()?;
+            let (routing, policy) = proposed_state(room, &seen, &prompt.edit, &[])?;
+            let opened = Room::open(room)?;
+            for agent in &prompt.agents {
+                sandbox_ack::confirm(agent, &opened, &routing, &policy)?;
+            }
+            save_pending(room, &seen, &prompt.edit)?;
+        }
+    }
+    record_difference(room)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MiscTab {
     #[default]
     Budgets,
     Routing,
     Accounts,
+    /// The display names of the installed agents and registered accounts (names.json).
+    Names,
     Trust,
     /// The home of every debug switch (saved in the theme file's `[debug]` table).
     Debug,
 }
 
 impl MiscTab {
-    pub const ALL: [Self; 5] = [
+    #[cfg(test)]
+    pub const ALL: [Self; 6] = [
         Self::Budgets,
         Self::Routing,
         Self::Accounts,
+        Self::Names,
         Self::Trust,
         Self::Debug,
     ];
@@ -791,6 +1648,7 @@ impl MiscTab {
             Self::Budgets => "Budgets",
             Self::Routing => "Routing",
             Self::Accounts => "Accounts",
+            Self::Names => "Display names",
             Self::Trust => "Trust",
             Self::Debug => "Debug",
         }
@@ -807,6 +1665,9 @@ impl MiscTab {
                 .map(|room| room.join("routing.toml"))
                 .or_else(settings::path),
             Self::Accounts => Some(accounts::store()?),
+            Self::Names => {
+                Some(roomia_core::names::path().context("HOME or XDG_CONFIG_HOME is required")?)
+            }
             Self::Trust => Some(trust::path()?),
             // The theme file's path is the app's choice (`--theme`): `MiscSource::theme`.
             Self::Debug => None,
@@ -827,7 +1688,9 @@ fn routing_fields(adapter: &str) -> impl Iterator<Item = Row> + '_ {
         })
 }
 
-fn budget_field(key: &str) -> Option<(Period, bool)> {
+/// The window and side (`true` for the ask threshold) a `<period>_cap` or `<period>_ask` key
+/// names.
+pub fn budget_field(key: &str) -> Option<(Period, bool)> {
     let (period, suffix) = key.rsplit_once('_')?;
     let period = Period::parse(period).ok()?;
     match suffix {
@@ -871,12 +1734,15 @@ pub enum MiscData {
 
 pub struct MiscEditable {
     pub groups: Vec<MiscGroup>,
+    /// Keys in the budget files that the reader ignores (Budgets page only), read-only.
+    pub notices: Vec<String>,
     file: MiscFile,
 }
 
 enum MiscFile {
     Budgets(Box<BudgetsFile>),
     Debug(Box<settings::TomlFile>),
+    Names,
     Routing {
         room: Option<(PathBuf, Seen)>,
         settings_file: Option<Box<settings::SettingsFile>>,
@@ -887,6 +1753,8 @@ pub struct MiscGroup {
     pub name: String,
     pub note: Option<String>,
     pub rows: Vec<MiscRow>,
+    /// The Budgets page's window rows of this account, in place of `rows`.
+    pub windows: Vec<BudgetRow>,
 }
 
 pub struct MiscRow {
@@ -907,19 +1775,23 @@ pub struct MiscRow {
     pub default: Option<toml::Value>,
     /// On OpenCode's Default models row: the rows editor, drawn in place of a control.
     pub rows: Option<ModelRows>,
+    /// On an agent's `role` row: its "Highest role without approval" dropdown and restrictions.
+    pub role: Option<RoleMenu>,
 }
 
 /// OpenCode's Default models row: the ordered list in place of the one model dropdown.
-const MODEL_ROWS: Row = Row {
-    key: "call_defaults.models",
-    label: "Default models",
-    kind: RowKind::Text,
-    restart: false,
-    help: "A call that names no model takes the first row whose provider is available. Calling another model needs model_reason and approval.",
-    advanced: false,
-    default: "unset",
-    unit: "",
-};
+fn model_rows() -> Row {
+    Row {
+        key: "call_defaults.models",
+        label: words::default_models(),
+        kind: RowKind::Text,
+        restart: false,
+        help: words::default_models_help(),
+        advanced: false,
+        default: "unset",
+        unit: "",
+    }
+}
 
 struct ModelAccount {
     program: String,
@@ -942,6 +1814,7 @@ impl MiscRow {
             effort: None,
             default: None,
             rows: None,
+            role: None,
         }
     }
 }
@@ -971,6 +1844,12 @@ impl MiscSource {
                     watch(path);
                 }
             }
+        }
+        // The Display names rows come from the account registry too, so a change there rereads.
+        if self.tab == MiscTab::Names
+            && let Ok(path) = accounts::store()
+        {
+            watch(path);
         }
         if matches!(self.tab, MiscTab::Budgets | MiscTab::Routing) {
             if let Ok(path) = accounts::store() {
@@ -1007,6 +1886,7 @@ impl MiscSource {
                     read_debug(path.as_deref().context("No theme path.")?).map(MiscData::Editable)
                 }
                 MiscTab::Accounts => read_accounts().map(MiscData::Entries),
+                MiscTab::Names => read_names().map(MiscData::Editable),
                 MiscTab::Trust => Ok(MiscData::Entries(
                     trust::entries()?
                         .into_iter()
@@ -1043,17 +1923,17 @@ fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
             )
         })
         .collect();
-    let note = rows.is_empty().then(|| {
-        "No debug option is set. An option appears here once its key is in the theme file; \
-         `roomia settings list --all` names them."
-            .to_owned()
-    });
+    let note = rows
+        .is_empty()
+        .then(|| words::no_debug_options().to_owned());
     Ok(MiscEditable {
         groups: vec![MiscGroup {
-            name: "Debug options".into(),
+            name: words::debug_options().into(),
             note,
             rows,
+            windows: Vec::new(),
         }],
+        notices: Vec::new(),
         file: MiscFile::Debug(Box::new(file)),
     })
 }
@@ -1079,6 +1959,79 @@ fn read_accounts() -> anyhow::Result<Vec<(String, String)>> {
             (label, detail)
         })
         .collect())
+}
+
+/// The row every Display names entry shares; the account id is the row's key.
+fn name_row() -> Row {
+    Row {
+        key: "name",
+        label: words::display_name(),
+        kind: RowKind::Text,
+        restart: false,
+        help: words::display_name_help(),
+        advanced: false,
+        default: "",
+        unit: "",
+    }
+}
+
+fn read_names() -> anyhow::Result<MiscEditable> {
+    let names = Names::load();
+    let rows = name_rows(&name_row_ids(), &names);
+    let note = rows
+        .is_empty()
+        .then(|| words::no_agent_or_account().to_owned());
+    Ok(MiscEditable {
+        groups: vec![MiscGroup {
+            name: words::agents_and_accounts().into(),
+            note,
+            rows,
+            windows: Vec::new(),
+        }],
+        notices: Vec::new(),
+        file: MiscFile::Names,
+    })
+}
+
+/// One editable row per account id, showing the name `names` gives it (the id itself when the
+/// account was never renamed).
+fn name_rows(ids: &[String], names: &Names) -> Vec<MiscRow> {
+    ids.iter()
+        .map(|id| MiscRow::plain(name_row(), id.clone(), names.show(id).to_owned(), true))
+        .collect()
+}
+
+/// The account ids a display name can be set for, in `roomia account` order: the installed
+/// built-in agents, then the registered accounts.
+fn name_row_ids() -> Vec<String> {
+    installed_agents()
+        .into_iter()
+        .chain(accounts::all().into_iter().map(|account| account.name))
+        .collect()
+}
+
+/// Every id `roomia account rename` accepts: all built-in agents, installed or not, and the
+/// registered accounts.
+fn account_ids() -> Vec<String> {
+    route::Settings::default()
+        .agents()
+        .map(str::to_owned)
+        .chain(accounts::all().into_iter().map(|account| account.name))
+        .collect()
+}
+
+/// The built-in agents whose commands are on PATH.
+fn installed_agents() -> Vec<String> {
+    let settings = route::Settings::default();
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    settings
+        .agents()
+        .filter(|name| {
+            instances::Instance::resolve_at(&workspace, &settings, name)
+                .is_ok_and(|instance| instance.commands_found(&workspace))
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable> {
@@ -1116,6 +2069,27 @@ fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable
     for name in file.budgets().accounts().chain(budgets.accounts()) {
         accounts.entry(name.to_owned()).or_default();
     }
+    let room_text = room.and_then(|room| std::fs::read_to_string(room.join("room.toml")).ok());
+    let room_limits = room_text
+        .as_deref()
+        .and_then(|text| text.parse::<toml::Table>().ok());
+    // A room that writes limits and is not trusted has its overrides skipped by the reader.
+    let trusted = room_limits
+        .as_ref()
+        .is_none_or(|table| !table.contains_key("limits"))
+        || room
+            .and_then(|room| Room::open(room).ok())
+            .and_then(|room| trust::is_trusted(&room).ok())
+            .unwrap_or(false);
+    let room_cap = |account: &str, period: Period| -> Option<u8> {
+        let value = room_limits
+            .as_ref()?
+            .get("limits")?
+            .get(account)?
+            .get(format!("{}_cap", period.key()))?
+            .as_integer()?;
+        u8::try_from(value).ok()
+    };
     let groups = accounts
         .into_iter()
         .map(|(name, (adapter, dir))| {
@@ -1129,43 +2103,64 @@ fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable
                 .error(&name)
                 .or_else(|| budgets.warning(&name))
                 .map(str::to_owned);
-            let rows = BUDGET_FIELDS
-                .iter()
-                .copied()
-                .map(|mut field| {
-                    field.unit = "%";
-                    let key = format!("{name}.{}", field.key);
-                    let value =
-                        file.configured(&name, field.key)
-                            .map_or_else(String::new, |value| {
-                                value
-                                    .as_integer()
-                                    .map_or_else(|| value.to_string(), |value| value.to_string())
-                            });
-                    let hint = budget_field(field.key).and_then(|(period, ask)| {
-                        if ask {
-                            return None;
-                        }
-                        let cap = budgets.room_override(&name, period)?;
-                        let applied = limits.as_ref().and_then(|limits| limits.for_period(period));
-                        Some(match applied {
-                            Some(limit) => {
-                                format!("Room override: {cap}% · Effective cap: {}%", limit.cap)
-                            }
-                            None => format!("Room override: {cap}% · Effective cap unavailable"),
-                        })
-                    });
-                    MiscRow {
-                        note: hint,
-                        ..MiscRow::plain(field, key, value, true)
-                    }
+            let periods = if adapter.is_empty() {
+                settings_budgets::PERIODS.to_vec()
+            } else {
+                settings_budgets::periods_for(&adapter)
+            };
+            let windows = periods
+                .into_iter()
+                .map(|period| {
+                    let applied = limits.as_ref().and_then(|limits| limits.for_period(period));
+                    let live = budgets.room_override(&name, period);
+                    let inputs = BudgetInputs {
+                        general_cap: file.budgets().cap(&name, period),
+                        general_ask: file.budgets().ask(&name, period),
+                        room: match live {
+                            Some(cap) => Some(RoomInput {
+                                cap,
+                                until_text: applied.and_then(|limit| limit.until.clone()),
+                                until: None,
+                            }),
+                            // A written override the reader skipped: only an untrusted room
+                            // counts, since an expired one just falls back.
+                            None if !trusted => room_cap(&name, period).map(|cap| RoomInput {
+                                cap,
+                                until_text: None,
+                                until: None,
+                            }),
+                            None => None,
+                        },
+                        trusted: live.is_some() || trusted,
+                        routing_cap: applied
+                            .filter(|limit| limit.routing_cap.is_some())
+                            .map(|limit| limit.cap),
+                    };
+                    BudgetRow::resolve(&name, period, &inputs, Utc::now())
                 })
                 .collect();
-            MiscGroup { name, note, rows }
+            MiscGroup {
+                name,
+                note,
+                rows: Vec::new(),
+                windows,
+            }
         })
         .collect();
+    let budget_text = std::fs::read_to_string(file.path()).unwrap_or_default();
+    let budget_name = file
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("budgets.toml");
+    let mut files = vec![(budget_name, budget_text.as_str())];
+    if let Some(text) = room_text.as_deref() {
+        files.push(("room.toml", text));
+    }
+    let notices = settings_budgets::ignored_key_notices(&files);
     Ok(MiscEditable {
         file: MiscFile::Budgets(Box::new(file)),
+        notices,
         groups,
     })
 }
@@ -1199,8 +2194,12 @@ impl AccountModels {
             return None;
         }
         let known = |plan: &&str| models::plan_kind(plan).is_some();
-        let plan = self.plan.as_deref().filter(known).unwrap_or("unknown");
-        Some(format!("Models roomia knows. Plan: {plan}."))
+        let plan = self
+            .plan
+            .as_deref()
+            .filter(known)
+            .unwrap_or_else(|| words::unknown_plan());
+        Some(words::models_plan(plan))
     }
 }
 
@@ -1225,15 +2224,10 @@ fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
     let catalog = if cfg!(test) {
         Catalog::default()
     } else {
-        Catalog::load(program, &config)
+        Catalog::cached(program, &config)
     };
     let plan_name = plan.as_deref().unwrap_or_default();
-    let models = if program == "cursor" && !cfg!(test) {
-        let listed = cursor::models(&config.home).unwrap_or_default();
-        models::models_for_listed(program, plan_name, &listed)
-    } else {
-        catalog.choices(program, plan_name)
-    };
+    let models = catalog.choices(program, plan_name);
     AccountModels {
         models,
         plan,
@@ -1277,6 +2271,31 @@ fn routing_default(key: &str, adapter: &str, policy: Option<&RoomPolicy>) -> Opt
     }
 }
 
+fn agent_role_setting(fields: Option<&toml::Table>) -> AgentRoleSetting {
+    let text = |key: &str| {
+        fields
+            .and_then(|table| table.get(key))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+    };
+    let roles = fields
+        .and_then(|table| table.get("roles"))
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    AgentRoleSetting {
+        role: text("role"),
+        default_role: text("default_role"),
+        max_role: text("max_role"),
+        roles,
+    }
+}
+
 fn read_routing_with(
     room: Option<&Path>,
     settings_path: Option<&Path>,
@@ -1313,8 +2332,8 @@ fn read_routing_with(
         let mut markers = BTreeMap::new();
         if let Some(difference) = difference {
             for (changes, marker) in [
-                (difference.custom, "(custom)"),
-                (difference.leader, "(leader)"),
+                (difference.custom, words::marker_custom()),
+                (difference.leader, words::marker_leader()),
             ] {
                 for setting in changes {
                     if setting
@@ -1350,6 +2369,15 @@ fn read_routing_with(
     }
 
     let policy = room.and_then(|room| RoomPolicy::load(room).ok());
+    let role_policy = room
+        .and_then(|room| Room::open(room).ok())
+        .and_then(|opened| roles::Policy::load(&opened).ok());
+    let roles_policy = RolesPolicy {
+        senior: role_policy
+            .as_ref()
+            .map_or(roles::SENIOR_DEFAULT, |policy| policy.senior),
+    };
+    let trusted = role_policy.as_ref().is_some_and(|policy| policy.trusted);
     let groups = accounts
         .into_iter()
         .map(|name| {
@@ -1372,23 +2400,32 @@ fn read_routing_with(
                     let explicit = settings_file.as_ref().and_then(|file| file.explicit(&key));
                     let writable = settings_file.is_some();
                     // OpenCode has one row per model, each with its own variant.
-                    if name == "opencode" {
+                    if name == "opencode" && sub != "approved_models" {
                         if sub != "model" {
                             return None;
                         }
                         let saved = entry.map_or(&[][..], |entry| entry.rows());
                         let editor = ModelRows::new(saved, account.listed.clone());
                         return Some(MiscRow {
-                            note: editor.offline().then(|| {
-                                "The OpenCode catalog could not be read: the saved rows are shown as text.".to_owned()
-                            }),
+                            note: editor
+                                .offline()
+                                .then(|| words::opencode_offline().to_owned()),
                             rows: Some(editor),
                             ..MiscRow::plain(
-                                MODEL_ROWS,
+                                model_rows(),
                                 settings::OPENCODE_MODELS_KEY.to_owned(),
                                 saved.join(", "),
                                 writable,
                             )
+                        });
+                    }
+                    if sub == "approved_models" {
+                        let saved = entry
+                            .map(|entry| entry.approved_models.join(", "))
+                            .unwrap_or_default();
+                        return field.shown(explicit.is_some()).then(|| MiscRow {
+                            default: field.advanced.then(|| "".into()),
+                            ..MiscRow::plain(field, key, saved, writable)
                         });
                     }
                     if sub == "model" {
@@ -1429,7 +2466,7 @@ fn read_routing_with(
                                 note: menu
                                     .model
                                     .as_ref()
-                                    .map(|_| "Saved in the model id.".to_owned()),
+                                    .map(|_| words::saved_in_model_id().to_owned()),
                                 effort: Some(menu.clone()),
                                 ..MiscRow::plain(field, key, value, writable && !locked)
                             })
@@ -1490,6 +2527,27 @@ fn read_routing_with(
                                     .map_or_else(String::new, |(_, _, weight)| weight.to_string()),
                                 _ => String::new(),
                             };
+                            let (field, role_menu) = if field.key == "role" {
+                                let menu = RoleMenu::new(
+                                    &AgentRoleInput {
+                                        agent: &name,
+                                        adapter: adapter.unwrap_or(&name),
+                                        setting: agent_role_setting(fields),
+                                    },
+                                    roles_policy,
+                                    trusted,
+                                );
+                                (
+                                    Row {
+                                        label: settings_roles::text::highest_role_label(),
+                                        help: settings_roles::text::highest_role_help(),
+                                        ..field
+                                    },
+                                    Some(menu),
+                                )
+                            } else {
+                                (field, None)
+                            };
                             Some(MiscRow {
                                 marker,
                                 default: field
@@ -1502,6 +2560,7 @@ fn read_routing_with(
                                         )
                                     })
                                     .flatten(),
+                                role: role_menu,
                                 ..MiscRow::plain(
                                     field,
                                     key,
@@ -1518,10 +2577,12 @@ fn read_routing_with(
                 name,
                 note: None,
                 rows,
+                windows: Vec::new(),
             }
         })
         .collect();
     Ok(MiscEditable {
+        notices: Vec::new(),
         file: MiscFile::Routing {
             room: seen,
             settings_file,
@@ -1547,7 +2608,7 @@ impl EffortReset {
         let Self {
             from, to, model, ..
         } = self;
-        format!("Effort reset from {from} to {to}: {model} does not take {from}.")
+        words::effort_reset(from, to, model)
     }
 }
 
@@ -1572,6 +2633,22 @@ pub struct MiscAction {
 }
 
 impl MiscAction {
+    /// The save of one budget window: cap and ask threshold written together, or the window
+    /// removed when both are empty.
+    pub fn budget_pair(account: &str, period: Period, cap: Option<i64>, ask: Option<i64>) -> Self {
+        let mut table = toml::Table::new();
+        if let Some(cap) = cap {
+            table.insert("cap".into(), toml::Value::Integer(cap));
+        }
+        if let Some(ask) = ask {
+            table.insert("ask".into(), toml::Value::Integer(ask));
+        }
+        Self {
+            key: format!("{account}.{}", period.key()),
+            value: Some(toml::Value::Table(table)),
+        }
+    }
+
     /// The save of OpenCode's Default models after a row edit.
     pub fn rows(rows: &[String]) -> Self {
         Self {
@@ -1696,6 +2773,34 @@ impl MiscAction {
         Ok(())
     }
 
+    /// The agents this edit would leave senior without a sandbox and without a recorded
+    /// confirmation, with the room files the edit was made on (`None`: read them at the save).
+    /// `None` when the edit is no role edit or nothing needs asking.
+    pub fn senior_gate(
+        &self,
+        page: &MiscEditable,
+        keep_mine: bool,
+    ) -> anyhow::Result<Option<(Vec<String>, Option<Seen>)>> {
+        let edit = PendingEdit::Routing(self.clone());
+        let MiscFile::Routing {
+            room: Some((room, seen)),
+            ..
+        } = &page.file
+        else {
+            return Ok(None);
+        };
+        if edit.senior_scope().is_none() {
+            return Ok(None);
+        }
+        let seen = if keep_mine { None } else { Some(seen.clone()) };
+        let read = match &seen {
+            Some(seen) => seen.clone(),
+            None => Seen::read(room)?,
+        };
+        let agents = senior_gate(room, &read, &edit)?;
+        Ok((!agents.is_empty()).then_some((agents, seen)))
+    }
+
     /// Saves the edit. Clearing an advanced row writes its default and keeps the key, so the row
     /// does not disappear; where there is no default to write, clearing is refused.
     pub fn run(&self, page: &MiscEditable, keep_mine: bool) -> anyhow::Result<()> {
@@ -1706,12 +2811,10 @@ impl MiscAction {
                 .flat_map(|group| &group.rows)
                 .find(|row| row.key == self.key && row.field.advanced)
         {
-            let value = row.default.clone().with_context(|| {
-                format!(
-                    "{} has no value to write in place of its default. To remove the key, edit the file.",
-                    row.field.label
-                )
-            })?;
+            let value = row
+                .default
+                .clone()
+                .with_context(|| words::no_default_to_write(row.field.label))?;
             return Self {
                 key: self.key.clone(),
                 value: Some(value),
@@ -1732,10 +2835,21 @@ impl MiscAction {
                 let check = |text: &str| crate::theme::Theme::parse(text).map(drop);
                 match &self.value {
                     Some(toml::Value::Boolean(flag)) => file.set(&self.key, (*flag).into(), check),
-                    Some(_) => Err(SaveError::Invalid("Use true or false.".into())),
+                    Some(_) => Err(SaveError::Invalid(words::use_true_or_false().into())),
                     None => file.unset(&self.key, check),
                 }?;
                 Ok(())
+            }
+            MiscFile::Names => {
+                // The row's key is the account id; an empty name shows the id again, which is
+                // what `roomia account rename` writes for it.
+                let name = self
+                    .value
+                    .as_ref()
+                    .map(|value| value.as_str().context("Display name must be text."))
+                    .transpose()?
+                    .unwrap_or(self.key.as_str());
+                roomia_core::names::rename(&self.key, name, &account_ids())
             }
             MiscFile::Budgets(file) => {
                 let mut file = if keep_mine {
@@ -1843,6 +2957,16 @@ impl MiscAction {
             return Err(SaveError::ChangedOnDisk.into());
         }
         let (account, field) = self.key.split_once('.').context("Missing budget field.")?;
+        // A window key (`account.weekly`) carries both values: one save writes the pair.
+        if let Ok(period) = Period::parse(field) {
+            let table = self
+                .value
+                .as_ref()
+                .and_then(toml::Value::as_table)
+                .context("Missing budget pair.")?;
+            let value = |key| table.get(key).and_then(toml::Value::as_integer);
+            return settings_budgets::save_pair(file, account, period, value("cap"), value("ask"));
+        }
         let (period, editing_ask) = budget_field(field).context("Unknown budget field.")?;
         let percent = |suffix, editing| {
             let key = format!("{}_{suffix}", period.key());
@@ -1869,10 +2993,247 @@ fn budget_percent(key: &str, value: Option<i64>) -> anyhow::Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::settings_roles::{SeniorWithoutSandbox, Step};
     use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
 
     use super::*;
     use crate::state::model_rows::RowEdit;
+    use roomia_core::settings::BUDGET_FIELDS;
+
+    fn mapped_row(kind: RowKind) -> Row {
+        Row {
+            key: "test.key",
+            label: "Test",
+            kind,
+            advanced: false,
+            default: "",
+            restart: false,
+            help: "",
+            unit: "",
+        }
+    }
+
+    #[test]
+    fn a_toggle_row_gets_the_switch() {
+        assert_eq!(row_control(&mapped_row(RowKind::Toggle)), Control::Switch);
+    }
+
+    #[test]
+    fn a_fixed_choice_row_gets_the_dropdown() {
+        let row = mapped_row(RowKind::Choice(&["a", "b"]));
+        assert_eq!(row_control(&row), Control::DropdownOther);
+        let theme = mapped_row(RowKind::ThemeFile);
+        assert_eq!(row_control(&theme), Control::DropdownOther);
+    }
+
+    #[test]
+    fn a_closed_list_gets_checkboxes() {
+        let mut row = mapped_row(RowKind::List);
+        row.key = "roles";
+        assert_eq!(row_control(&row), Control::Checkboxes);
+    }
+
+    #[test]
+    fn a_free_list_gets_the_ordered_list() {
+        let row = mapped_row(RowKind::List);
+        assert_eq!(row_control(&row), Control::OrderedList);
+    }
+
+    #[test]
+    fn a_sized_whole_gets_the_number_field() {
+        let mut row = mapped_row(RowKind::Whole);
+        row.unit = "s";
+        assert_eq!(
+            row_control(&row),
+            Control::Number {
+                min: 0,
+                max: u64::MAX,
+                unit: Some(Unit::Seconds),
+            }
+        );
+        row.key = "custom.build.scratch_ram_mb";
+        assert_eq!(
+            row_control(&row),
+            Control::Number {
+                min: 0,
+                max: u64::MAX,
+                unit: Some(Unit::Megabytes),
+            }
+        );
+    }
+
+    #[test]
+    fn kinds_without_a_typed_control_keep_the_text_field() {
+        assert_eq!(row_control(&mapped_row(RowKind::Text)), Control::Text);
+        assert_eq!(row_control(&mapped_row(RowKind::Decimal)), Control::Text);
+        // A count has no unit, so no number field either.
+        assert_eq!(row_control(&mapped_row(RowKind::Whole)), Control::Text);
+        // A number the field cannot hold ("none") keeps the text field too.
+        let mut row = mapped_row(RowKind::Whole);
+        row.unit = "s";
+        assert!(number_state(&row, "none").is_none());
+        assert!(number_state(&row, "30").is_some());
+    }
+
+    #[test]
+    fn every_sub_tab_belongs_to_one_tab_and_maps_to_one_page() {
+        let listed: Vec<SubTab> = Tab::ALL
+            .iter()
+            .flat_map(|tab| tab.subs().to_vec())
+            .collect();
+        assert_eq!(listed.len(), SubTab::ALL.len());
+        for sub in SubTab::ALL {
+            assert_eq!(listed.iter().filter(|s| **s == sub).count(), 1, "{sub:?}");
+            assert!(sub.tab().subs().contains(&sub), "{sub:?}");
+            assert!(!sub.label().is_empty());
+            // A Misc-page sub-tab names its file; no other sub-tab does.
+            assert_eq!(
+                sub.misc_tab().is_some(),
+                sub.page() == Page::Misc,
+                "{sub:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_old_page_or_misc_file_is_lost() {
+        for page in Page::ALL {
+            assert!(
+                SubTab::ALL.iter().any(|sub| sub.page() == page),
+                "{page:?} has no sub-tab"
+            );
+        }
+        for tab in MiscTab::ALL {
+            assert!(
+                SubTab::ALL.iter().any(|sub| sub.misc_tab() == Some(tab)),
+                "{tab:?} has no sub-tab"
+            );
+        }
+    }
+
+    #[test]
+    fn default_sub_tab_is_the_first_and_strips_show_for_several() {
+        assert_eq!(Tab::General.default_sub(), SubTab::AppAndRooms);
+        assert_eq!(Tab::Room.default_sub(), SubTab::ThisRoom);
+        assert_eq!(Tab::Agents.default_sub(), SubTab::Models);
+        assert_eq!(Tab::Appearance.default_sub(), SubTab::ThemeSelection);
+        assert_eq!(Tab::Performance.default_sub(), SubTab::GraphicsCard);
+        assert_eq!(Tab::Misc.default_sub(), SubTab::Budgets);
+        assert_eq!(Tab::Misc.default_sub().misc_tab(), Some(MiscTab::default()));
+        assert_eq!(Tab::About.default_sub(), SubTab::About);
+        assert!(!Tab::About.has_strip());
+        assert!(Tab::General.has_strip() && Tab::Room.has_strip() && Tab::Misc.has_strip());
+        assert_eq!(SettingsView::new().sub, Tab::General.default_sub());
+    }
+
+    #[test]
+    fn the_settings_json_rows_split_by_key_into_their_sub_tabs() {
+        // The split is by key prefix (`settings_key_sub_tab`), never row position.
+        assert_eq!(
+            settings_key_sub_tab("on_finish.report"),
+            SubTab::NotificationsAndTerminal
+        );
+        assert_eq!(
+            settings_key_sub_tab("statusline.icons"),
+            SubTab::NotificationsAndTerminal
+        );
+        assert_eq!(settings_key_sub_tab("startup.room"), SubTab::AppAndRooms);
+        assert_eq!(
+            settings_key_sub_tab("close.cancel_wait_s"),
+            SubTab::AppAndRooms
+        );
+        assert_eq!(settings_key_sub_tab(THEME_FILE_KEY), SubTab::ThemeSelection);
+        assert_eq!(settings_key_sub_tab(GPU_KEY), SubTab::GraphicsCard);
+        for key in [
+            "poll.room_ms",
+            "posture.mode",
+            "quota.refresh_timeout_s",
+            "terminal.quit_grace_ms",
+            "garden.max_parallel",
+        ] {
+            assert_eq!(
+                settings_key_sub_tab(key),
+                SubTab::AdvancedAppSettings,
+                "{key}"
+            );
+        }
+    }
+
+    /// Whether `sub` lists a settings.json key, mirroring the row filters of the file pages.
+    fn sub_tab_shows_key(sub: SubTab, key: &str) -> bool {
+        match sub {
+            SubTab::ThemeSelection => key == THEME_FILE_KEY,
+            SubTab::GraphicsCard => key == GPU_KEY,
+            SubTab::AppAndRooms
+            | SubTab::NotificationsAndTerminal
+            | SubTab::AdvancedAppSettings => {
+                key != THEME_FILE_KEY && key != GPU_KEY && settings_key_sub_tab(key) == sub
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn every_settings_field_is_claimed_by_exactly_one_sub_tab() {
+        for field in settings::FIELDS {
+            let subs: Vec<SubTab> = SubTab::ALL
+                .into_iter()
+                .filter(|sub| sub_tab_shows_key(*sub, field.key))
+                .collect();
+            assert_eq!(subs, [settings_key_sub_tab(field.key)], "{}", field.key);
+        }
+    }
+
+    #[test]
+    fn display_name_rows_show_the_name_each_id_resolves_to() {
+        let ids = vec!["claude".to_owned(), "claude2".to_owned()];
+        let names = Names::from_pairs([("claude2", "work")]);
+        let rows = name_rows(&ids, &names);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.editable));
+        assert_eq!(rows[0].key, "claude");
+        assert_eq!(rows[0].value, "claude");
+        assert_eq!(rows[1].key, "claude2");
+        assert_eq!(rows[1].value, "work");
+        // An empty field clears the name: the action saves no value.
+        let action = MiscAction::from_text(MiscTab::Names, "claude2", name_row(), "").unwrap();
+        assert_eq!(action.key, "claude2");
+        assert_eq!(action.value, None);
+        let action =
+            MiscAction::from_text(MiscTab::Names, "claude2", name_row(), "dayjob").unwrap();
+        assert_eq!(action.value, Some(toml::Value::String("dayjob".into())));
+    }
+
+    #[test]
+    fn about_version_and_stage_labels_match_core_stage() {
+        assert_eq!(text::about_version("0.13.0"), "Roomia 0.13.0");
+        assert_eq!(
+            text::stage_label(roomia_core::stage::Stage::Prototype),
+            "Prototype"
+        );
+        assert_eq!(text::stage_label(roomia_core::stage::Stage::Alpha), "Alpha");
+        assert_eq!(text::stage_label(roomia_core::stage::Stage::Beta), "Beta");
+        assert_eq!(text::stage_label(roomia_core::stage::Stage::Full), "Full");
+        assert_eq!(
+            text::stage_label(roomia_core::stage::CURRENT),
+            roomia_core::stage::CURRENT.label()
+        );
+    }
+
+    #[test]
+    fn each_tab_remembers_its_sub_tab() {
+        let mut view = SettingsView::new();
+        view.show_sub(SubTab::ProfileFile);
+        assert_eq!((view.tab, view.page), (Tab::Room, Page::Room));
+        view.show_tab(Tab::Appearance);
+        assert_eq!(view.sub, SubTab::ThemeSelection);
+        view.show_sub(SubTab::SelectedTheme);
+        view.show_tab(Tab::Room);
+        assert_eq!(view.sub, SubTab::ProfileFile);
+        view.show_tab(Tab::Appearance);
+        assert_eq!(view.sub, SubTab::SelectedTheme);
+        assert_eq!(view.page, Page::Appearance);
+    }
 
     #[test]
     fn misc_field_lists_cover_budget_windows_and_applicable_routing_options() {
@@ -1966,6 +3327,22 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_pair_action_writes_both_keys_or_none() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budgets.toml");
+        let mut file = BudgetsFile::load(&path)?;
+        MiscAction::budget_pair("codex", Period::Weekly, Some(80), Some(60))
+            .save_budget(&mut file)?;
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.contains("weekly_cap = 80") && saved.contains("weekly_ask = 60"));
+        let refused = MiscAction::budget_pair("codex", Period::Weekly, Some(50), Some(60))
+            .save_budget(&mut file);
+        assert!(format!("{:#}", refused.unwrap_err()).contains("must be less than"));
+        assert_eq!(fs::read_to_string(&path)?, saved);
+        Ok(())
+    }
+
+    #[test]
     fn routing_marks_profile_differences_and_refuses_a_stale_edit() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let profile = Profile::load(profile::STANDARD)?;
@@ -2007,7 +3384,7 @@ mod tests {
         let plan = roomia_core::plans::plan_label(name, None);
         let models = plan
             .as_deref()
-            .map(|plan| models::models_for(name, plan))
+            .map(|plan| models::models_for_listed(name, plan, &[]))
             .unwrap_or_default();
         AccountModels {
             listed: Vec::new(),
@@ -2402,6 +3779,7 @@ mod tests {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
                 models: Vec::new(),
+                approved_models: Vec::new(),
             }
         );
 
@@ -2957,9 +4335,9 @@ mod tests {
     #[test]
     fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General: 46 rows, 25 of them advanced; `render.gpu` lives on Performance.
-        assert_eq!(every_general_row().len(), 46);
-        assert_eq!(general_rows(None).len(), 21);
+        // General: 48 rows, 25 of them advanced; `render.gpu` lives on Performance.
+        assert_eq!(every_general_row().len(), 48);
+        assert_eq!(general_rows(None).len(), 23);
         // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
         assert_eq!(APPEARANCE.len(), 18);
         assert_eq!(appearance_rows(None).len(), 16);
@@ -2975,9 +4353,10 @@ mod tests {
             .map(|group| CALL_DEFAULT_FIELDS.len() + routing_fields(&group.name).count())
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
-        assert_eq!(room.rows.len(), 52);
+        assert_eq!(room.rows.len(), 55);
         // 151 before the effort dropdown, which claude and codex now show without the key.
-        assert_eq!((before, after), (244, 153));
+        // 252 = 8 accounts * (3 call_defaults rows + routing rows); approved_models is advanced.
+        assert_eq!((before, after), (252, 153));
         // Claude and Codex each previously had 29 routing rows and two call-default rows.
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
@@ -3126,7 +4505,7 @@ mod tests {
         )?;
         let bin = PathBuf::from(env::var_os("PATH").unwrap());
         fs::create_dir(&bin)?;
-        let cursor = bin.join(cursor::CLI);
+        let cursor = bin.join(roomia_core::adapters::cursor::CLI);
         fs::write(&cursor, "#!/bin/sh\nexit 1\n")?;
         fs::set_permissions(&cursor, fs::Permissions::from_mode(0o755))?;
         let cache = PathBuf::from(env::var_os("XDG_CACHE_HOME").unwrap());
@@ -3184,7 +4563,7 @@ mod tests {
         let row = row.unwrap();
         assert_eq!(marker(row), Some("(custom)"));
         assert_eq!(row.value, Some(toml::Value::Integer(7)));
-        assert_eq!(row.profile_default, Some(toml::Value::Integer(4)));
+        assert_eq!(row.profile_default, None);
         assert!(room.join(custom::FILE).is_file());
         assert!(page.last_change["room.chairs"].contains("user (app)"));
 
@@ -3307,6 +4686,38 @@ mod tests {
     }
 
     #[test]
+    fn the_graphics_card_row_offers_three_choices_and_keeps_an_unknown_value() -> anyhow::Result<()>
+    {
+        // The Graphics card sub-tab of the Performance tab owns the row.
+        assert_eq!(SubTab::GraphicsCard.tab(), Tab::Performance);
+        assert_eq!(SubTab::GraphicsCard.page(), Page::Performance);
+        let gpu = gpu_row();
+        assert_eq!(gpu.key, GPU_KEY);
+        let choices = row_choices(&gpu);
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["auto", "integrated", "discrete"]
+        );
+        assert_eq!(row_control(&gpu), Control::DropdownOther);
+
+        // A stored word the list does not know still loads, and the dropdown shows it as Other
+        // with its text kept, not dropped.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"render": {"gpu": "fastest"}}"#)?;
+        let file = SettingsFile::load(&path)?;
+        let value = gpu_value(file.settings());
+        assert_eq!(value, "fastest");
+        let state = crate::state::settings_controls::DropdownOtherState::new(&value, &choices);
+        assert!(state.is_other());
+        assert_eq!(state.value(), "fastest");
+        Ok(())
+    }
+
+    #[test]
     fn performance_values_come_from_the_config_in_use() {
         let config = hardware::parse("level = \"light\"\n[custom]\ngraph.label_limit = 42\n");
         assert_eq!(performance_value(&config, "level"), "light");
@@ -3390,5 +4801,174 @@ mod tests {
             performance_value(&config, "custom.graph.label_limit"),
             "300"
         );
+    }
+
+    fn role_edit(key: &str, value: &str) -> PendingEdit {
+        PendingEdit::Routing(MiscAction {
+            key: key.into(),
+            value: Some(value.into()),
+        })
+    }
+
+    #[test]
+    fn only_role_rows_and_the_senior_switch_ask() {
+        for field in ["role", "default_role", "max_role", "roles"] {
+            let edit = role_edit(&format!("routing.codex.{field}"), "senior");
+            assert_eq!(
+                edit.senior_scope(),
+                Some(SeniorScope::Agent("codex".into()))
+            );
+        }
+        assert_eq!(role_edit("routing.codex.weight", "3").senior_scope(), None);
+        assert_eq!(
+            role_edit("routing.codex.sandbox", "off").senior_scope(),
+            None
+        );
+        let switch = |on: bool| PendingEdit::Room(RoomAction::Set(roles::SENIOR_SWITCH, on.into()));
+        assert_eq!(switch(true).senior_scope(), Some(SeniorScope::AllAgents));
+        assert_eq!(switch(false).senior_scope(), None);
+        let chairs = PendingEdit::Room(RoomAction::Set("room.chairs", 7.into()));
+        assert_eq!(chairs.senior_scope(), None);
+        assert_eq!(PendingEdit::Room(RoomAction::ResetAll).senior_scope(), None);
+    }
+
+    #[test]
+    fn the_proposed_routing_has_the_edit_and_leaves_the_file_alone() -> anyhow::Result<()> {
+        let text = "[codex]\nweight = 2\n";
+        let with = routing_with(text, "codex", "role", Some(&"senior".into()))?;
+        let table: toml::Table = toml::from_str(&with)?;
+        assert_eq!(table["codex"]["role"].as_str(), Some("senior"));
+        assert_eq!(table["codex"]["weight"].as_integer(), Some(2));
+        let without = routing_with(&with, "codex", "role", None)?;
+        assert!(!without.contains("role"));
+        Ok(())
+    }
+
+    fn senior_room() -> anyhow::Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        let profile = Profile::load(profile::STANDARD)?;
+        let rendered = profile.render(dir.path(), |_| Ok(None))?;
+        fs::write(dir.path().join("room.toml"), rendered.room)?;
+        fs::write(dir.path().join("routing.toml"), rendered.routing)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn cancel_saves_nothing() -> anyhow::Result<()> {
+        let dir = senior_room()?;
+        let before = Seen::read(dir.path())?;
+        let mut prompt = SeniorPrompt::new(
+            role_edit("routing.codex.role", "senior"),
+            vec!["codex".into()],
+            Some(before.clone()),
+        );
+        prompt
+            .dialog
+            .choose(SeniorWithoutSandbox::ContinueWithoutSandbox);
+        assert!(prompt.dialog.needs_second_confirmation());
+        prompt.dialog.confirm_second(false);
+        let Step::Done(outcome) = prompt.dialog.step else {
+            panic!("the dialog decided");
+        };
+        assert_eq!(outcome, Outcome::Cancelled);
+        run_senior(dir.path(), Some(before.clone()), &prompt, outcome)?;
+        assert_eq!(Seen::read(dir.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn turning_the_sandbox_on_saves_it_with_the_role() -> anyhow::Result<()> {
+        let dir = senior_room()?;
+        let seen = Seen::read(dir.path())?;
+        let prompt = SeniorPrompt::new(
+            role_edit("routing.codex.role", "senior"),
+            vec!["codex".into()],
+            Some(seen.clone()),
+        );
+        run_senior(dir.path(), Some(seen), &prompt, Outcome::SeniorWithSandbox)?;
+        let saved: toml::Table = toml::from_str(Seen::read(dir.path())?.routing_text())?;
+        assert_eq!(saved["codex"]["sandbox"].as_str(), Some("required"));
+        assert_eq!(saved["codex"]["role"].as_str(), Some("senior"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_edit_is_refused_before_anything_is_written() -> anyhow::Result<()> {
+        let dir = senior_room()?;
+        let seen = Seen::read(dir.path())?;
+        let mut text = fs::read_to_string(dir.path().join("routing.toml"))?;
+        text.push_str("\n# edited outside\n");
+        fs::write(dir.path().join("routing.toml"), &text)?;
+        let prompt = SeniorPrompt::new(
+            role_edit("routing.codex.role", "senior"),
+            vec!["codex".into()],
+            Some(seen.clone()),
+        );
+        let error =
+            run_senior(dir.path(), Some(seen), &prompt, Outcome::SeniorWithSandbox).unwrap_err();
+        assert!(custom::changed_on_disk(&error), "{error:#}");
+        assert_eq!(fs::read_to_string(dir.path().join("routing.toml"))?, text);
+        Ok(())
+    }
+
+    #[test]
+    fn routing_role_dropdown_options_and_saved_key() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        standard_room(dir.path())?;
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+
+        let codex = routing_row(&page, "routing.codex.role").expect("codex role row");
+        assert_eq!(codex.field.label, "Highest role without approval");
+        let codex_menu = codex.role.as_ref().expect("codex role dropdown");
+        assert_eq!(
+            codex_menu.choices().collect::<Vec<_>>(),
+            [
+                ("Intern", "intern"),
+                ("Junior (default)", "junior"),
+                ("Senior", "senior"),
+            ]
+        );
+        assert_eq!(codex_menu.current_value(), "junior");
+
+        let agy = routing_row(&page, "routing.agy.role").expect("agy role row");
+        let agy_menu = agy.role.as_ref().expect("agy role dropdown");
+        assert_eq!(
+            agy_menu.choices().collect::<Vec<_>>(),
+            [("Intern (default)", "intern"), ("Senior", "senior")]
+        );
+        assert!(
+            agy_menu
+                .row
+                .restrictions
+                .iter()
+                .any(|line| line.starts_with("Cannot run as junior"))
+        );
+
+        // Picking a role writes the existing `routing.<agent>.role` key in routing.toml.
+        let save_intern = MiscAction {
+            key: codex.key.clone(),
+            value: Some("intern".into()),
+        };
+        save_intern.run(&page, false)?;
+        let saved: toml::Table =
+            toml::from_str(&fs::read_to_string(dir.path().join("routing.toml"))?)?;
+        assert_eq!(saved["codex"]["role"].as_str(), Some("intern"));
+
+        let reread = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
+        let codex_after = routing_row(&reread, "routing.codex.role").unwrap();
+        let after_menu = codex_after.role.as_ref().unwrap();
+        assert_eq!(after_menu.current_value(), "intern");
+        assert_eq!(after_menu.shown_label(), "Intern");
+
+        // Picking senior still enters the senior-without-sandbox gate for that agent.
+        let pick_senior = PendingEdit::Routing(MiscAction {
+            key: codex.key.clone(),
+            value: Some("senior".into()),
+        });
+        assert_eq!(
+            pick_senior.senior_scope(),
+            Some(SeniorScope::Agent("codex".into()))
+        );
+        Ok(())
     }
 }

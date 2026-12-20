@@ -137,10 +137,7 @@ mod tests {
 
         let last = read_at(dir.path(), at);
         assert!(!last.still_holds(&[], RoomRead::default(), at));
-        let other = RoomRead {
-            progress_bytes: 1,
-            ..RoomRead::default()
-        };
+        let other = RoomRead { progress_bytes: 1 };
         assert!(!last.still_holds(&[7], other, at));
 
         fs::remove_file(&events).unwrap();
