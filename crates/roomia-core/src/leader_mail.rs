@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(text.matches("- job a finished").count(), 1, "{text}");
         assert_eq!(text.matches("- job b finished").count(), 1, "{text}");
         // The delivered file points at the last message.
-        assert_eq!(delivered(&mailbox)?.map(|state| state.mail), Some(2));
+        assert_eq!(delivered(&mailbox).map(|state| state.mail), Some(2));
         Ok(())
     }
 
