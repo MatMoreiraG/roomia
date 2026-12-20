@@ -1789,6 +1789,22 @@ fn collect_notices(
                 .first()
                 .and_then(|attempt| output_path_note(room, attempt, task)),
         )
+        .chain(
+            attempts
+                .first()
+                .map(|attempt| {
+                    let read_only = attempt.config.read_only
+                        || attempt.config.role.as_deref().is_some_and(|role| {
+                            roles
+                                .capabilities(role)
+                                .ok()
+                                .is_some_and(|cap| cap.scope() == EditScope::ReadOnly)
+                        });
+                    crate::prompt_check::prompt_warnings(task, read_only)
+                })
+                .into_iter()
+                .flatten(),
+        )
         .chain(attempts.first().and_then(|attempt| {
             roomia_core::adapter::max_context_fresh_warning(
                 room,
@@ -1965,7 +1981,9 @@ fn start_job(
             Ok(result)
         }
         Err(error) => {
-            eprintln!("Warning: {warning}");
+            if !options.mcp {
+                eprintln!("Warning: {warning}");
+            }
             Err(error)
         }
     }
