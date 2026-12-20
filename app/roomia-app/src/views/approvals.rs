@@ -228,11 +228,13 @@ impl RoomiaApp {
             .when(!request.task.is_empty(), |el| {
                 el.child(mono(request.task.clone()))
             })
-            .child(if self.settings.approvals.timeout(request.kind) == ApprovalTimeout::Allow {
-                text::countdown_auto_approve(&left)
-            } else {
-                text::countdown_refuse(&left)
-            })
+            .child(
+                if self.settings.approvals.timeout(request.kind) == ApprovalTimeout::Allow {
+                    text::countdown_auto_approve(&left)
+                } else {
+                    text::countdown_refuse(&left)
+                },
+            )
             .when(others > 0, |el| {
                 el.child(
                     div()

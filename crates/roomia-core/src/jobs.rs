@@ -2747,9 +2747,7 @@ impl Jobs {
             if let Some(access) = &job.access {
                 let wait = working
                     .iter()
-                    .find_map(|(id, other)| {
-                        access.conflicts(other).map(|path| (id.clone(), path))
-                    })
+                    .find_map(|(id, other)| access.conflicts(other).map(|path| (id.clone(), path)))
                     .or_else(|| {
                         ahead.iter().find_map(|(id, other)| {
                             access
@@ -8487,7 +8485,10 @@ mod tests {
         let held = jobs.read("bbb")?;
         assert_eq!(held.status, Status::Queued);
         let wait = held.file_wait.expect("bbb names what it waits for");
-        assert_eq!((wait.job.as_str(), wait.paths), ("aaa", vec!["a.rs".into()]));
+        assert_eq!(
+            (wait.job.as_str(), wait.paths),
+            ("aaa", vec!["a.rs".into()])
+        );
         let passed = jobs.read("ccc")?;
         assert_eq!(passed.status, Status::Running);
         assert!(passed.file_wait.is_none());

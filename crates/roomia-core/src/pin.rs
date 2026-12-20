@@ -12,8 +12,7 @@
 use roomia_platform::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -141,7 +140,11 @@ impl Pin {
                  --remove` in that room"
             )
         };
-        Reservation { room: owner, reason, stale }
+        Reservation {
+            room: owner,
+            reason,
+            stale,
+        }
     }
 }
 
@@ -177,7 +180,10 @@ pub fn pinned_agents(room: &Room) -> Vec<String> {
 /// Reserves `agent` for `room`: writes the marker on the agent's `routing.toml` entry and records
 /// the pin. Refused when another room already holds the pin.
 pub fn set_pin(room: &Room, agent: &str) -> Result<Pin> {
-    ensure!(crate::route::valid_agent_name(agent), "invalid agent name {agent:?}");
+    ensure!(
+        crate::route::valid_agent_name(agent),
+        "invalid agent name {agent:?}"
+    );
     // Register the room first: it must be in the room registry to own a pin, and this also
     // enrolls it so the pin follows a later rename.
     crate::registry::register_room(room.path(), Utc::now())?;
@@ -188,7 +194,10 @@ pub fn set_pin(room: &Room, agent: &str) -> Result<Pin> {
     if let Some(existing) = pins.pins.get(agent) {
         let owner = existing.owner_room(&dir);
         if !existing.owns(&room_path, room_id.as_ref(), &owner) {
-            bail!("{agent} is {}", existing.reservation(agent, &dir, owner).reason);
+            bail!(
+                "{agent} is {}",
+                existing.reservation(agent, &dir, owner).reason
+            );
         }
     }
     set_routing_pinned(room.path(), agent, true)?;
@@ -205,7 +214,10 @@ pub fn set_pin(room: &Room, agent: &str) -> Result<Pin> {
 /// Removes the pin `room` holds on `agent`, clearing the `routing.toml` marker too. Refused when
 /// the pin belongs to another room (the owner must remove it there).
 pub fn clear_pin(room: &Room, agent: &str) -> Result<Pin> {
-    ensure!(crate::route::valid_agent_name(agent), "invalid agent name {agent:?}");
+    ensure!(
+        crate::route::valid_agent_name(agent),
+        "invalid agent name {agent:?}"
+    );
     let dir = registry_dir();
     let room_path = canonical(room.path());
     let room_id = room.id()?;
@@ -403,7 +415,11 @@ mod tests {
             .context("the stale pin is still listed")?;
         assert!(reservation.stale);
         assert!(!reservation.holds());
-        assert!(reservation.reason.contains("no longer in the room registry"));
+        assert!(
+            reservation
+                .reason
+                .contains("no longer in the room registry")
+        );
         // A stale pin never refuses a call.
         assert!(reserved_elsewhere(&other, "codex").is_none());
         Ok(())

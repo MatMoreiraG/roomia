@@ -1272,8 +1272,8 @@ fn route_task(
     // #218 step 2: the answer also carries the defaults a call to each ranked agent would get.
     // The policy is optional so a room whose room.toml cannot be read still routes as before.
     let policy = roles::Policy::load(room).ok();
-    let decision = decision
-        .map(|decision| decision.with_defaults(settings, policy.as_ref(), &call_defaults));
+    let decision =
+        decision.map(|decision| decision.with_defaults(settings, policy.as_ref(), &call_defaults));
     let hint = quotas.iter().find_map(|quota| {
         let is_agy = installed
             .iter()

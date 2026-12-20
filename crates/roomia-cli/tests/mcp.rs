@@ -144,7 +144,11 @@ fn fixture_command(program: &str, fixture: &Path) -> Command {
         // where the fixture holds a `mail-gate-on` file.
         .env(
             "ROOMIA_MAIL_GATE",
-            if fixture.join("mail-gate-on").exists() { "on" } else { "off" },
+            if fixture.join("mail-gate-on").exists() {
+                "on"
+            } else {
+                "off"
+            },
         )
         // The suite runs both ways: `ROOMIA_CALLS_RUNNER=detached cargo test` (comms C11).
         .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
@@ -2019,7 +2023,10 @@ fn route_lists_the_defaults_a_call_to_each_agent_would_get() -> Result<()> {
     assert_eq!(defaults["model"], "gpt-6.3-astra");
     assert_eq!(defaults["effort"], "high");
     assert!(defaults["role"].is_object(), "{defaults}");
-    assert!(defaults["role_budget"]["token_cap"].is_number(), "{defaults}");
+    assert!(
+        defaults["role_budget"]["token_cap"].is_number(),
+        "{defaults}"
+    );
     Ok(())
 }
 
