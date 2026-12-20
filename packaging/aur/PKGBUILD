@@ -19,9 +19,9 @@ license=('GPL-3.0-only')
 # Rust links the C shims of wayland-backend with rust-lld, which cannot read LTO objects.
 options=('!lto')
 
-# Runtime needs are set per package below. makepkg installs depends before
-# building too, so roomia-git's libraries are also its build libraries and are
-# not repeated in makedepends.
+# Runtime needs are set per package below. The app libraries are also needed to
+# build roomia-app, so they are repeated in makedepends (a split package has no
+# global depends that makepkg would install before building).
 # - git: job checkouts are git worktrees (INSTALL.md, "Requirements in short").
 # - bubblewrap: roomia calls the fixed path /usr/bin/bwrap
 #   (crates/roomia-core/src/platform/linux.rs, const BWRAP).
@@ -40,7 +40,9 @@ options=('!lto')
 # - pkgconf: in the INSTALL.md app list; the -sys crates find the system
 #   libraries with pkg-config.
 # - gcc and make come from base-devel, which makepkg assumes.
-makedepends=('git' 'pkgconf' 'rust>=1.89')
+makedepends=('git' 'pkgconf' 'rust>=1.89'
+             'fontconfig' 'freetype2' 'libx11' 'libxcb' 'libxkbcommon'
+             'vulkan-icd-loader' 'wayland')
 
 # Agent CLIs are found on PATH by name and run with the user's own login
 # (INSTALL.md, "The agent CLIs"), so none of them is a hard dependency. The
