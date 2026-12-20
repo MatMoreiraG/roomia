@@ -1651,6 +1651,7 @@ fn collect_notices(
         ref settings,
         ref policy,
         ref roles,
+        ref jobs,
         ..
     } = *cx;
     // The room's first job checkout gets a disk estimate, shown before the job starts.
@@ -1739,6 +1740,14 @@ fn collect_notices(
                 .first()
                 .and_then(|attempt| output_path_note(room, attempt, task)),
         )
+        .chain(attempts.first().and_then(|attempt| {
+            roomia_core::adapter::max_context_fresh_warning(
+                room,
+                jobs,
+                attempt.agent.name(),
+                &attempt.config,
+            )
+        }))
         .chain(options.extra_warnings.iter().cloned())
         .collect::<Vec<_>>();
     Notices {
