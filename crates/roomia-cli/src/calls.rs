@@ -2111,6 +2111,7 @@ fn dry_ask(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn approve_at_ask(
     room: &Room,
     instance: &Instance,
@@ -2161,6 +2162,7 @@ fn approve_at_ask(
 /// (#98): the leader's call files a request and waits up to 60 s, as at a quota ask level. A
 /// denial refuses the call and no answer follows the `approvals.role` setting (`timeout`);
 /// roomia never tries another role or agent in its place.
+#[allow(clippy::too_many_arguments)]
 fn approve_role(
     room: &Room,
     instance: &Instance,
@@ -2226,6 +2228,7 @@ fn approve_role(
 /// An Ask override of an account's `call_defaults` with a `model_reason` opens an approval card in the
 /// app for up to 60 s. No answer follows the `approvals.call_default` setting (`timeout`,
 /// `allow` by default); an explicit denial cancels the call.
+#[allow(clippy::too_many_arguments)]
 fn approve_call_default(
     room: &Room,
     instance: &Instance,
