@@ -3231,9 +3231,10 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
             let call_defaults = roomia_core::settings::SettingsFile::load_default()
                 .map(|file| file.settings().call_defaults.clone())
                 .unwrap_or_default();
-            let mut names = names.into_iter().peekable();
-            while let Some(name) = names.next() {
-                let instance = core_instances::Instance::resolve(&room, &settings, &name)?;
+            let mut candidates = resolve_worker_candidates(&room, &settings, names)?
+                .into_iter()
+                .peekable();
+            while let Some((name, instance)) = candidates.next() {
                 let (mut config, _) = calls::config(
                     &name,
                     instance.account_name(),
@@ -3253,7 +3254,7 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
                 instance.bind_login(&mut config)?;
                 let adapter = instance.adapter().adapter(config);
                 let result = adapter.call(&room, prompt);
-                if names.peek().is_none()
+                if candidates.peek().is_none()
                     || !result
                         .as_ref()
                         .is_err_and(|error| error.is::<roomia_core::quota::LimitReached>())
@@ -3265,6 +3266,38 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
         },
     )?;
     Ok(())
+}
+
+fn resolve_worker_candidates(
+    room: &Room,
+    settings: &Settings,
+    names: Vec<String>,
+) -> Result<Vec<(String, core_instances::Instance)>> {
+    let mut reserved = None;
+    let candidates = names
+        .into_iter()
+        .map(|name| {
+            let instance = core_instances::Instance::resolve(room, settings, &name)?;
+            Ok((name, instance))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter(
+            |(_, instance)| match roomia_core::pin::reserved_elsewhere(room, instance.name()) {
+                Some(reservation) => {
+                    let _ = reserved.get_or_insert(reservation);
+                    false
+                }
+                None => true,
+            },
+        )
+        .collect::<Vec<_>>();
+    if candidates.is_empty()
+        && let Some(reservation) = reserved
+    {
+        anyhow::bail!("{}", reservation.reason);
+    }
+    Ok(candidates)
 }
 
 fn backlog_add(
@@ -3787,5 +3820,34 @@ fn set_budget_writes_toml_and_migrates_legacy() {
             )
             .is_err()
         );
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn worker_candidates_skip_or_refuse_pinned_agents() {
+    with_test_home("worker_candidates_skip_or_refuse_pinned_agents", |home| {
+        let owner = Room::init(home.join("owner")).unwrap();
+        let other = Room::init(home.join("other")).unwrap();
+        let settings = Settings::load(other.path()).unwrap();
+
+        roomia_core::pin::set_pin(&owner, "codex").unwrap();
+
+        let kept =
+            resolve_worker_candidates(&other, &settings, vec!["codex".into(), "claude".into()])
+                .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].1.name(), "claude");
+
+        roomia_core::pin::set_pin(&owner, "claude").unwrap();
+        let expected = roomia_core::pin::reserved_elsewhere(&other, "codex")
+            .unwrap()
+            .reason;
+        let Err(err) =
+            resolve_worker_candidates(&other, &settings, vec!["codex".into(), "claude".into()])
+        else {
+            panic!("expected reserved candidates to be refused");
+        };
+        assert_eq!(err.to_string(), expected);
     });
 }
