@@ -126,24 +126,23 @@ mod os {
     }
 }
 
-/// roomwrap next to roomia's own executable, else the first one on `PATH`.
+/// roomwrap next to roomia's own executable, else in the system's install folders. Never from
+/// `PATH`, where a folder an agent can write could hold another one.
 pub fn find_roomwrap() -> Option<PathBuf> {
     let beside = std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.join(os::BINARY)));
-    let on_path = std::env::var_os("PATH").into_iter().flat_map(|path| {
-        std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(os::BINARY))
-            .collect::<Vec<_>>()
-    });
-    beside.into_iter().chain(on_path).find(|bin| bin.is_file())
+        .and_then(|exe| Some(exe.parent()?.to_path_buf()));
+    let dirs: Vec<PathBuf> = beside
+        .into_iter()
+        .chain(roomia_platform::programs::install_dirs())
+        .collect();
+    roomia_platform::programs::find("roomwrap", &dirs)
 }
 
 fn roomwrap() -> Result<PathBuf> {
     find_roomwrap().with_context(|| {
         format!(
-            "{}, roomia's sandbox, was not found next to roomia or on PATH (see INSTALL.md)",
+            "{}, roomia's sandbox, was not found next to roomia or in the system's program folders (see INSTALL.md)",
             os::BINARY
         )
     })
@@ -169,6 +168,7 @@ pub(super) fn prepare_test_sandbox(
 ) -> Result<impl Fn(Command) -> Command + use<>> {
     let roomwrap = roomwrap()?;
     let mounts = test_sandbox_args(checkout, home)?;
+    ensure_programs_stay_read_only(&roomwrap, &mounts)?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd: Command| {
         let mut mounts = mounts.clone();
@@ -180,16 +180,27 @@ pub(super) fn prepare_test_sandbox(
     })
 }
 
-/// roomia's own folder and roomwrap's must not be writable from inside: a program put there would
-/// run outside the sandbox on the next call (roomwrap.exe and git.exe are looked up next to
-/// roomia first).
+/// The folders roomia runs programs from outside the sandbox (its own, roomwrap's, Git's and every
+/// install folder searched, see `roomia_platform::programs`) must not be writable from inside: a
+/// program put there would run outside the sandbox on the next call. A folder that doesn't exist
+/// yet counts by the nearest one above it, where it could be made.
 fn ensure_programs_stay_read_only(roomwrap: &Path, mounts: &Mounts) -> Result<()> {
     let own = std::env::current_exe()?;
-    for program in [own.as_path(), roomwrap] {
-        let Some(dir) = program.parent() else {
+    let git = roomia_platform::programs::git_path();
+    let beside = [Some(own.as_path()), Some(roomwrap), git.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|program| program.parent().map(Path::to_path_buf));
+    for dir in roomia_platform::programs::install_dirs()
+        .into_iter()
+        .chain(beside)
+    {
+        let Some(dir) = dir
+            .ancestors()
+            .find_map(|dir| roomia_platform::fs::canonicalize(dir).ok())
+        else {
             continue;
         };
-        let dir = roomia_platform::fs::canonicalize(dir)?;
         ensure!(
             rule_at(&mounts.args, &dir) != Some("rw"),
             "{} would be writable inside the sandbox, so a program put there could run outside it \
@@ -613,10 +624,10 @@ pub(crate) fn sandbox_args(
                 mounts.bind("--bind", &path);
             }
         }
-        for path in role
-            .protection
-            .mounts(role.capabilities.can.contains(&Action::Commit))?
-        {
+        for path in role.protection.mounts(
+            role.capabilities.can.contains(&Action::Commit),
+            role.capabilities.scope() == EditScope::Workspace,
+        )? {
             valid_mount(&path)?;
             if !covered(&path) {
                 mounts.bind("--ro-bind", &path);
@@ -680,6 +691,22 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn a_writable_program_folder_is_refused() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        // roomwrap in a folder the run may write, or in one that doesn't exist yet inside it.
+        for roomwrap in [dir.join(os::BINARY), dir.join("later/bin").join(os::BINARY)] {
+            let mut mounts = Mounts::new();
+            mounts.bind("--bind", &dir);
+            assert!(ensure_programs_stay_read_only(&roomwrap, &mounts).is_err());
+            let mut mounts = Mounts::new();
+            mounts.bind("--ro-bind", &dir);
+            ensure_programs_stay_read_only(&roomwrap, &mounts)?;
+        }
+        Ok(())
+    }
 
     fn home_with_secrets() -> Result<tempfile::TempDir> {
         let home = tempfile::tempdir()?;
@@ -1073,7 +1100,7 @@ mod roomwrap_tests {
         }
         assert!(
             std::env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none(),
-            "roomwrap.exe is required here but was not found next to the test or on PATH"
+            "roomwrap.exe is required here but was not found next to the test or in the program folders"
         );
         eprintln!("skipping: roomwrap.exe not found");
         false

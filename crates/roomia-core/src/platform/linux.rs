@@ -127,15 +127,11 @@ const BWRAP: &str = "/usr/bin/bwrap";
 const PLUGIN_SANDBOX_HOST: &str = "/run/roomia-plugin-host";
 pub const PLUGIN_SANDBOX_DIR: &str = "/plugin";
 
-/// Find bubblewrap before the environment is cleared. Ignore entries relative to the workspace.
-pub fn find_bwrap(path: &OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("bwrap"))
-        .find(|bin| {
-            bin.metadata()
-                .is_ok_and(|meta| roomia_platform::fs::is_executable(bin, &meta))
-        })
+/// Bubblewrap from the system's program folders, never from `PATH`, where a folder an agent can
+/// write could hold another one.
+pub fn find_bwrap() -> Option<PathBuf> {
+    let dirs = roomia_platform::programs::install_dirs();
+    roomia_platform::programs::find("bwrap", &dirs)
 }
 
 /// Start the plugin host with a private root and only the mounts needed to load the component.
@@ -443,10 +439,10 @@ pub(crate) fn sandbox_command(
                 wrapper.arg("--bind").arg(&path).arg(&path);
             }
         }
-        for path in role
-            .protection
-            .mounts(role.capabilities.can.contains(&Action::Commit))?
-        {
+        for path in role.protection.mounts(
+            role.capabilities.can.contains(&Action::Commit),
+            role.capabilities.scope() == EditScope::Workspace,
+        )? {
             valid_mount(&path)?;
             if !hidden.keys().any(|mask| path.starts_with(mask)) {
                 wrapper.arg("--ro-bind").arg(&path).arg(&path);
@@ -737,7 +733,7 @@ fn codex_review_mounts(
     ]);
     let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[])?;
     // A hidden path needs no read-only bind. Keep checking account overlaps.
-    for path in role.protection.mounts(false)? {
+    for path in role.protection.mounts(false, false)? {
         if overlaps(&path, &account) || !hidden.keys().any(|mask| path.starts_with(mask)) {
             mounts.insert(path);
         }
@@ -1119,7 +1115,7 @@ mod tests {
 
     #[test]
     fn plugin_sandbox_isolates_network_home_and_plugin_writes() -> Result<()> {
-        let Some(bwrap) = std::env::var_os("PATH").as_deref().and_then(find_bwrap) else {
+        let Some(bwrap) = find_bwrap() else {
             eprintln!("skipping plugin sandbox probe: bwrap is missing");
             return Ok(());
         };
@@ -2316,6 +2312,65 @@ mod tests {
             "allowed"
         );
         assert!(!root.join(".git/illegal").exists());
+        Ok(())
+    }
+
+    /// A folder that is not a Git repository gets an empty read-only `.git` from the sandbox:
+    /// a writing agent cannot make a repository whose configuration host Git would use.
+    #[test]
+    fn a_workspace_without_git_keeps_an_empty_read_only_git_folder() -> Result<()> {
+        use crate::{adapter::Config, roles, room::Room, route::Settings};
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path().join("room"))?;
+        let root = room.path();
+        let mut probe = Command::new(BWRAP);
+        probe.args(["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"]);
+        if !spawn(probe, Duration::from_secs(5), |_| Ok(()))
+            .is_ok_and(|output| output.status.success())
+        {
+            return Ok(());
+        }
+        let settings = Settings::load(root)?;
+        let policy = roles::Policy::load(&room)?;
+        let role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "codex",
+            "codex",
+            Some("junior"),
+            false,
+        )?;
+        let config = Config {
+            home: temp.path().to_owned(),
+            ..Config::default()
+        };
+        let mut cmd = roomia_platform::shell::posix();
+        cmd.args([
+            "-c",
+            r#"
+          set -eu
+          ! (printf x > .git/config)
+          ! mkdir -p .git/info
+          ! rmdir .git
+          ! mv .git moved
+          printf done > work.txt
+          # The folder itself made into a repository without .git (bare).
+          mkdir objects refs
+          printf 'ref: refs/heads/main\n' > HEAD
+          printf '[core]\n\tworktree = %s\n\tbare = false\n' "$PWD" > config
+        "#,
+        ]);
+        let cmd = crate::adapter::role_command(cmd, "codex", &config, &room, &role, || Ok(vec![]))?;
+        spawn(cmd, Duration::from_secs(5), |_| Ok(()))?
+            .ensure_success("junior in a plain folder")?;
+        assert_eq!(fs::read_to_string(root.join("work.txt"))?, "done");
+        assert_eq!(fs::read_dir(root.join(".git"))?.count(), 0);
+        // Host Git does not take the folder for a repository.
+        let found = roomia_platform::programs::git()
+            .current_dir(root)
+            .args(["rev-parse", "--git-dir"])
+            .output()?;
+        assert!(!found.status.success(), "{found:?}");
         Ok(())
     }
 

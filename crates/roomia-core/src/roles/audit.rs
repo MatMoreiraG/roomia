@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -162,13 +162,45 @@ impl Protection {
         Ok(found)
     }
 
-    pub(crate) fn mounts(&self, can_commit: bool) -> Result<Vec<PathBuf>> {
+    pub(crate) fn mounts(&self, can_commit: bool, writes: bool) -> Result<Vec<PathBuf>> {
         let mut paths = self.paths()?;
         if self.isolated.is_some() {
             paths.insert(self.workspace.join(".git"));
         } else if !can_commit {
+            // Without a `.git` here, a repository a writing agent made would be used, with its
+            // configuration (filters, diff and merge programs), by every Git run on the host in
+            // this folder: roomia's, the leader's, the app's. An empty folder takes its place,
+            // read-only in the sandbox; Git skips an empty `.git` folder. It stays after the
+            // call, because removing it would also remove it from a sandbox still running.
             let marker = self.workspace.join(".git");
-            if marker.try_exists()? {
+            let placeholder = fs::read_dir(&marker).map_or_else(
+                |error| error.kind() == io::ErrorKind::NotFound,
+                |mut entries| entries.next().is_none(),
+            );
+            if writes && placeholder {
+                // Past the empty `.git`, Git would take the folder itself for a repository
+                // (bare) if the agent made one; `safe.bareRepository`, which roomia's Git
+                // passes, came with Git 2.38.
+                if let Some(version) = roomia_platform::programs::git_version() {
+                    ensure!(
+                        version >= (2, 38),
+                        "{} is not the top of a Git repository, and a call that writes there \
+                         needs Git 2.38 or newer on this machine (found {}.{}): an older Git \
+                         could use a repository the agent makes there. Update Git, or call a \
+                         read-only role",
+                        self.workspace.display(),
+                        version.0,
+                        version.1
+                    );
+                }
+                match fs::create_dir(&marker) {
+                    Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                        return Err(error.into());
+                    }
+                    _ => {}
+                }
+            }
+            if fs::symlink_metadata(&marker).is_ok() {
                 paths.insert(marker);
             }
             for args in [
@@ -237,16 +269,7 @@ fn git_output(
     workspace: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<Option<String>> {
-    #[cfg(test)]
-    let mut command = crate::test_git(workspace);
-    #[cfg(not(test))]
-    let mut command = Command::new("git");
-    let result = command
-        .args(args)
-        .current_dir(workspace)
-        .stdin(Stdio::null())
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output();
+    let result = crate::workspace::git_command(workspace).args(args).output();
     match result {
         Ok(output) if output.status.success() => Ok(Some(
             String::from_utf8_lossy(&output.stdout)

@@ -53,6 +53,7 @@ What you are setting up:
 - The core and the CLI (`roomia`). This is all you need to use roomia from a terminal.
 - The desktop app (`roomia-app`). Optional, and still early. It is a separate workspace in `app/` that builds GPUI (Zed's UI framework).
 - At least one agent CLI, such as Claude Code, to lead a room. See "The agent CLIs" below.
+- Git, from your system's packages. roomia runs Git outside the sandbox, so it takes it only from the system's program folders (`/usr/bin`, Homebrew, Nix profiles; Git for Windows' own folders), never from PATH, where an agent's writable folder could hold another `git`. `ROOMIA_GIT` set to Git's full path picks another one.
 
 Requirements in short:
 
@@ -247,7 +248,7 @@ For the desktop app, Debian uses the same development libraries as Ubuntu (step 
 
 On Windows the senior role runs inside [roomwrap](https://github.com/MatMoreiraG/roomwrap), a bubblewrap for Windows: the agent sees your home read-only, with credential folders hidden, and writes only to its own checkout. The installer script sets up the CLI and roomwrap together. The desktop app is not covered yet.
 
-1. Install Git for Windows (https://git-scm.com/download/win) and Rust with rustup (https://rustup.rs). rustup asks for the Visual Studio C++ build tools; accept them. Open a new terminal afterwards, so both are on PATH.
+1. Install Git for Windows (https://git-scm.com/download/win) and Rust with rustup (https://rustup.rs). rustup asks for the Visual Studio C++ build tools; accept them. Open a new terminal afterwards, so both are on PATH. roomia runs Git from Git for Windows' own folder (`Program Files\Git`, your user's `Programs\Git`, or Scoop's), not the first `git` on PATH; set `ROOMIA_GIT` to the full path of `git.exe` to use another.
 
 2. Clone the repo and run the installer from it:
 
