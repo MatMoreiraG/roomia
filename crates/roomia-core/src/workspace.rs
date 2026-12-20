@@ -3632,11 +3632,17 @@ pub(crate) fn git_command(path: &Path) -> Command {
             .find(|dir| dir.parent().and_then(Path::parent) == Some(worktrees.as_path()))
         && let Some(key) = dir.parent()
     {
-        let admin = key.join("git/worktrees/checkout");
         if dir == path && dir.file_name() == Some(OsStr::new("git")) {
             cmd.env("GIT_DIR", path);
-        } else if dir.file_name() == Some(OsStr::new("checkout")) && admin.is_dir() {
-            cmd.env("GIT_DIR", admin).env("GIT_WORK_TREE", dir);
+        } else if dir.file_name() == Some(OsStr::new("checkout")) {
+            // The integration checkout uses its bare repository directly. A job checkout
+            // without its admin folder fails instead of reading the `.git` file.
+            let git = if key.extension() == Some(OsStr::new("integration")) {
+                key.join("git")
+            } else {
+                key.join("git/worktrees/checkout")
+            };
+            cmd.env("GIT_DIR", git).env("GIT_WORK_TREE", dir);
         }
     }
     cmd

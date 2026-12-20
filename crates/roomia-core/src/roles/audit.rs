@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -269,16 +269,7 @@ fn git_output(
     workspace: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<Option<String>> {
-    #[cfg(test)]
-    let mut command = crate::test_git(workspace);
-    #[cfg(not(test))]
-    let mut command = roomia_platform::programs::git();
-    let result = command
-        .args(args)
-        .current_dir(workspace)
-        .stdin(Stdio::null())
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output();
+    let result = crate::workspace::git_command(workspace).args(args).output();
     match result {
         Ok(output) if output.status.success() => Ok(Some(
             String::from_utf8_lossy(&output.stdout)

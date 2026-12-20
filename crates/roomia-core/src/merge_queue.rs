@@ -21,7 +21,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{self, Command, Stdio},
+    process::{self, Command},
     thread,
     time::Duration,
 };
@@ -2452,31 +2452,9 @@ fn git_text(path: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
 }
 
-/// Git with hooks, fsmonitor and inherited Git variables off.
+/// Git with hooks, fsmonitor and inherited Git variables off, naming roomia's own folders.
 fn git(path: &Path) -> Command {
-    #[cfg(test)]
-    let mut cmd = crate::test_git(path);
-    #[cfg(not(test))]
-    let mut cmd = roomia_platform::programs::git();
-    cmd.current_dir(path)
-        .stdin(Stdio::null())
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-c", "core.fsmonitor=false"]);
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_NAMESPACE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-    ] {
-        cmd.env_remove(key);
-    }
-    cmd
+    workspace::git_command(path)
 }
 
 #[cfg(test)]

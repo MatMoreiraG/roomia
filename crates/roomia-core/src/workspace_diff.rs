@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     time::SystemTime,
 };
 
@@ -395,14 +395,7 @@ fn git_head(workspace: &Path) -> Option<String> {
 }
 
 fn git(workspace: &Path) -> Command {
-    #[cfg(test)]
-    let mut cmd = crate::test_git(workspace);
-    #[cfg(not(test))]
-    let mut cmd = roomia_platform::programs::git();
-    cmd.current_dir(workspace)
-        .stdin(Stdio::null())
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    cmd
+    crate::workspace::git_command(workspace)
 }
 
 #[cfg(test)]
