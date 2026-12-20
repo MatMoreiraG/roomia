@@ -2689,6 +2689,8 @@ mod tests {
                 let room = Room::init(home.join("room")).unwrap();
                 finished_fixture(&room, "dlv2");
                 finished_fixture(&room, "dlv3");
+                roomia_core::jobs::Jobs::new(&room).sync_events(true).unwrap();
+                roomia_core::leader_mail::read_text(room.path()).unwrap();
                 ask(&room, "job_result", json!({"id": "id dlv2"}), false);
                 ask(
                     &room,
@@ -2828,6 +2830,7 @@ mod tests {
                 finished_fixture(&room, "inb2");
                 finished_fixture(&room, "inb3");
                 Jobs::new(&room).sync_events(true).unwrap();
+                roomia_core::leader_mail::read_text(room.path()).unwrap();
                 ask(&room, "job_result", json!({"id": "id inb2"}), true);
                 let inbox = Jobs::new(&room).inbox(true).unwrap();
                 assert_eq!(inbox.already_delivered, ["inb2"]);
