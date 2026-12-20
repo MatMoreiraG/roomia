@@ -1067,8 +1067,8 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let model_reason = json!({"type": "string", "description": format!("One or two lines explaining why a model or effort different from the account's call_defaults is needed. Opens a 60 s approval card in the Roomia app (cancelled if denied; with no answer it is {}). Kept with the job.", unanswered(roomia_core::call_approval::Kind::CallDefault))});
     let call = tool(
         "call_agent",
-        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves. Returns a short receipt with a one-line cost_summary and any warnings; pass full_estimate or dry_run for the full cost_estimate.",
-        json!({"agent": call_agent, "task": string, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. A calls.mode set in the room or routing still wins."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}, "full_estimate": {"type": "boolean", "description": "Include the full multi-line cost_estimate text in the reply; by default only a one-line cost_summary is returned."}}),
+        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves. Declare the files the job may edit, move or read with access ({edit, move, read} arrays of workspace paths); the receipt and room_status show it. Returns a short receipt with a one-line cost_summary and any warnings; pass full_estimate or dry_run for the full cost_estimate.",
+        json!({"agent": call_agent, "task": string, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. A calls.mode set in the room or routing still wins."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "access": {"type": "object", "description": "Declared file access for the job: workspace paths (a trailing / marks a folder) the job may edit, move or rename, or only read. At most 200 entries across the three lists; a path in both move and edit counts as move, and edits of Cargo.lock, crates/NOTES.md, docs/themes.md or a mod.rs are recorded as shared.", "properties": {"edit": {"type": "array", "items": string}, "move": {"type": "array", "items": string}, "read": {"type": "array", "items": string}}}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}, "full_estimate": {"type": "boolean", "description": "Include the full multi-line cost_estimate text in the reply; by default only a one-line cost_summary is returned."}}),
         &["task"],
     );
     vec![
@@ -1758,6 +1758,36 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
                 .collect()
         })
         .unwrap_or_default();
+    let access = match args.get("access") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let object = value
+                .as_object()
+                .context("access must be an object with edit, move and read arrays")?;
+            let list = |key: &str| -> Result<Vec<String>> {
+                match object.get(key) {
+                    None | Some(Value::Null) => Ok(Vec::new()),
+                    Some(value) => value
+                        .as_array()
+                        .with_context(|| format!("access.{key} must be an array of paths"))?
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(str::to_owned)
+                                .with_context(|| format!("access.{key} must be strings"))
+                        })
+                        .collect(),
+                }
+            };
+            let workspace = room.workspace();
+            roomia_core::access::JobAccess::declare(
+                workspace.as_path(),
+                list("edit")?,
+                list("move")?,
+                list("read")?,
+            )?
+        }
+    };
     let expected_shell = args
         .get("expected_shell")
         .map(|value| {
@@ -1806,6 +1836,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             from_saved,
             plan,
             paths,
+            access,
             dry_run,
             leader_session: (!connection.called_agent).then(|| connection.session.clone()),
             expected_shell,

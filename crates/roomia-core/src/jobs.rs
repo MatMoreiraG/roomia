@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    access::JobAccess,
     adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
     adapters::{agy, claude, codex, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
@@ -307,6 +308,9 @@ pub(crate) struct Job {
     parent_session: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     paths: Vec<String>,
+    /// The file access the call declared (`--edit/--move/--read`, MCP `access`, #227).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access: Option<JobAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault: Option<JobVault>,
     #[serde(
@@ -783,6 +787,7 @@ impl Job {
             model_row: config.model_row,
             parent_session: None,
             paths: Vec::new(),
+            access: None,
             vault: None,
             result: None,
             overrun: None,
@@ -1459,6 +1464,8 @@ pub struct Submission {
     pub model_reason: Option<String>,
     pub warnings: Vec<String>,
     pub paths: Vec<String>,
+    /// The file access the call declared (#227), already validated against the workspace.
+    pub access: Option<JobAccess>,
     pub max_unread: Option<usize>,
     pub decision: Option<Value>,
     /// What a senior call declared about its shell use (#247).
@@ -2864,6 +2871,7 @@ impl Jobs {
             model_row: None,
             parent_session: None,
             paths: Vec::new(),
+            access: None,
             vault: None,
             result: None,
             overrun: None,
@@ -2972,6 +2980,7 @@ impl Jobs {
 
     fn apply_submission(job: &mut Job, submission: Submission, link: Option<&PlanLink>) {
         job.paths = submission.paths;
+        job.access = submission.access;
         job.decision = submission.decision;
         job.outside_plan_reason = submission.outside_plan_reason;
         job.model_reason = submission.model_reason;
@@ -3075,9 +3084,11 @@ impl Jobs {
         thread::spawn(move || {
             let _ = child.wait();
         });
-        Ok(
-            json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate}),
-        )
+        let mut receipt = json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate});
+        if let Some(access) = &job.access {
+            receipt["access"] = json!(access);
+        }
+        Ok(receipt)
     }
 
     pub fn run(&self, id: &str, execute: impl FnOnce(&str, Value) -> Result<Value>) -> Result<()> {
@@ -4210,6 +4221,7 @@ impl Jobs {
             unread: job.unread_at(options.now),
             chair_freed: job.chair_freed.is_some(),
             landed_outside: job.landed_outside(),
+            access: job.access,
             shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
                 .quota_attempts
@@ -5119,6 +5131,9 @@ impl Jobs {
             result["id"] = job.id.clone().into();
             result["chair"] = job.chair.into();
             result["label"] = job.label().into();
+            if let Some(access) = &job.access {
+                result["access"] = json!(access);
+            }
             if let Some(reason) = &job.outside_plan_reason {
                 result["reason"] = reason.as_str().into();
             }
@@ -6899,6 +6914,34 @@ mod tests {
         job.started = Utc::now() - chrono::Duration::minutes(100 - minute);
         job.finished = Some(job.started + chrono::Duration::minutes(1));
         jobs.save(&job)
+    }
+
+    #[test]
+    fn job_record_round_trips_declared_access() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let access = JobAccess::declare(
+            room.workspace().as_path(),
+            vec!["src/main.rs".into()],
+            vec!["old.txt".into()],
+            vec![],
+        )?
+        .unwrap();
+        let mut job = Job::running("a0001".into(), "claude", &Config::default(), "t", u32::MAX);
+        job.access = Some(access.clone());
+        jobs.save(&job)?;
+        assert_eq!(jobs.read("a0001")?.access, Some(access));
+        let raw = fs::read_to_string(jobs.path("a0001", "json")?)?;
+        assert!(raw.contains("\"access\""));
+        let mut plain = Job::running("a0002".into(), "claude", &Config::default(), "t", u32::MAX);
+        plain.access = None;
+        jobs.save(&plain)?;
+        assert_eq!(jobs.read("a0002")?.access, None);
+        let raw = fs::read_to_string(jobs.path("a0002", "json")?)?;
+        assert!(!raw.contains("\"access\""));
+        Ok(())
     }
 
     #[test]

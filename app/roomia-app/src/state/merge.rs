@@ -541,6 +541,7 @@ pub(crate) mod tests {
             quota_attempts: Vec::new(),
             landed_outside: None,
             shell_deviations: None,
+            access: None,
         }
     }
 

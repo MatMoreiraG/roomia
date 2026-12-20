@@ -238,6 +238,9 @@ pub struct Options {
     pub role: Option<String>,
     pub plan: Option<PlanMembership>,
     pub paths: Vec<String>,
+    /// The file access the call declared (`--edit/--move/--read`, MCP `access`, #227),
+    /// already validated against the workspace.
+    pub access: Option<roomia_core::access::JobAccess>,
     /// Check the call as a real one would (role, model, effort, quota caps, preflight, paths)
     /// and return what would happen. No job, no approval card, no agent run, no quota spent;
     /// quota is read from cached files only.
@@ -976,17 +979,19 @@ fn choose_agents(cx: &CallContext, name: &str, options: &mut Options) -> Result<
             .map(|candidate| Instance::resolve(room, settings, &candidate.agent))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
-            .filter(|instance| {
-                match roomia_core::pin::reserved_elsewhere(room, instance.name()) {
+            .filter(
+                |instance| match roomia_core::pin::reserved_elsewhere(room, instance.name()) {
                     Some(reservation) => {
                         let _ = reserved.get_or_insert(reservation);
                         false
                     }
                     None => true,
-                }
-            })
+                },
+            )
             .collect::<Vec<_>>();
-        if agents.is_empty() && let Some(reservation) = reserved {
+        if agents.is_empty()
+            && let Some(reservation) = reserved
+        {
             anyhow::bail!("{}", reservation.reason);
         }
         agents
@@ -1916,6 +1921,7 @@ fn start_job(
         model_reason,
         warnings,
         paths: options.paths,
+        access: options.access.clone(),
         max_unread: leader_lock.then_some(policy.leader.max_unread),
         decision: options.decision,
         shell: roomia_core::expected_shell::ShellDeclaration {
@@ -1961,6 +1967,9 @@ fn start_job(
     };
     let mut result = result;
     if let Ok(value) = result.as_mut() {
+        if let Some(access) = &options.access {
+            value["access"] = json!(access);
+        }
         shell.add_to(value);
         if let Some(note) = inherited {
             value["inherited"] = note.into();
