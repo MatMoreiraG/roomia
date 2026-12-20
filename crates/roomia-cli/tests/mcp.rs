@@ -11,7 +11,9 @@ mod job_channel;
 mod terminal;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use roomia_core::{TestStateHome, call_approval, room::Room, test_fixture_dir};
+use roomia_core::{
+    TestStateHome, call_approval, roles::SENIOR_DEFAULT, room::Room, test_fixture_dir,
+};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use terminal::terminal_output;
@@ -2090,8 +2092,11 @@ fn call_agent_default_receipt_is_short_and_keeps_warnings_and_refusals() -> Resu
             tool(
                 2,
                 "call_agent",
+                // Senior is off by default outside Linux and refused outright there; the
+                // downgrade to junior is checked only where senior is on.
                 json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Check receipt",
-                       "role":"senior","shell_free":null,"estimate":5,"background":true}),
+                       "role":if SENIOR_DEFAULT { "senior" } else { "junior" },
+                       "shell_free":null,"estimate":5,"background":true}),
             ),
         ],
         false,
@@ -2110,9 +2115,10 @@ fn call_agent_default_receipt_is_short_and_keeps_warnings_and_refusals() -> Resu
         "{summary}"
     );
     assert!(
-        receipt["role_downgraded"]
-            .as_str()
-            .is_some_and(|reason| reason.starts_with("Runs as junior")),
+        !SENIOR_DEFAULT
+            || receipt["role_downgraded"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("Runs as junior")),
         "{receipt}"
     );
     assert!(
