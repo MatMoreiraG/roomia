@@ -1159,6 +1159,17 @@ impl Worktree {
             !self.git_dir.join("config.worktree").try_exists()?,
             "the job added per-worktree Git configuration"
         );
+        // Worktrees are made only for checkouts without submodules, so a Git link in the index
+        // came from the job. Roomia's `git status` would run inside that repository, with its
+        // configuration.
+        let index = worktree_git(&self.path, ["ls-files", "--stage", "-z"])?;
+        ensure!(
+            !index
+                .stdout
+                .split(|byte| *byte == 0)
+                .any(|entry| entry.starts_with(b"160000 ")),
+            "the job added a Git repository (a submodule) to its checkout"
+        );
         Ok(())
     }
 
@@ -1203,7 +1214,11 @@ impl Worktree {
         let (take, keep): (Vec<PathBuf>, Vec<PathBuf>) = self
             .untracked_files()?
             .into_iter()
-            .partition(|path| inside_areas(path, &areas));
+            // `git add` would record a repository inside the checkout (listed as `dir/`) as a
+            // submodule; it stays a leftover for review instead.
+            .partition(|path| {
+                inside_areas(path, &areas) && !path.as_os_str().as_encoded_bytes().ends_with(b"/")
+            });
         if !take.is_empty() {
             let mut args: Vec<&OsStr> = vec![
                 OsStr::new("--literal-pathspecs"),
@@ -4787,6 +4802,30 @@ mod tests {
                 .contains("per-worktree")
         );
         fs::remove_file(git_dir.join("config.worktree"))?;
+
+        // A repository the job made inside its checkout and staged as a submodule: roomia's
+        // status would run Git in it, with its own configuration.
+        let inner = tree.path.join("inner");
+        fs::create_dir(&inner)?;
+        worktree_git(&inner, ["init", "-q"])?;
+        fs::write(inner.join("f"), "f\n")?;
+        worktree_git(&inner, ["add", "f"])?;
+        worktree_git(&inner, ["commit", "-qm", "inner"])?;
+        worktree_git(&inner, ["config", "filter.x.clean", "false"])?;
+        worktree_git(&tree.path, ["add", "inner"])?;
+        assert!(
+            tree.verify_admin()
+                .unwrap_err()
+                .to_string()
+                .contains("submodule")
+        );
+        worktree_git(&tree.path, ["rm", "-q", "--cached", "-f", "inner"])?;
+        tree.verify_admin()?;
+        // Not staged, it stays a leftover even inside the declared paths.
+        let head = tree.seal("admin", &["inner".into()])?;
+        let listed = git_text(&tree.path, &["ls-tree", "-r", "--name-only", &head])?;
+        assert!(!listed.contains("inner"), "{listed}");
+        tree.verify_admin()?;
 
         fs::write(git_dir.join("commondir"), "/elsewhere\n")?;
         assert!(tree.verify_admin().is_err());

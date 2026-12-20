@@ -2310,6 +2310,55 @@ mod tests {
         Ok(())
     }
 
+    /// A folder that is not a Git repository gets an empty read-only `.git` from the sandbox:
+    /// a writing agent cannot make a repository whose configuration host Git would use.
+    #[test]
+    fn a_workspace_without_git_keeps_an_empty_read_only_git_folder() -> Result<()> {
+        use crate::{adapter::Config, roles, room::Room, route::Settings};
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path().join("room"))?;
+        let root = room.path();
+        let mut probe = Command::new(BWRAP);
+        probe.args(["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"]);
+        if !spawn(probe, Duration::from_secs(5), |_| Ok(()))
+            .is_ok_and(|output| output.status.success())
+        {
+            return Ok(());
+        }
+        let settings = Settings::load(root)?;
+        let policy = roles::Policy::load(&room)?;
+        let role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "codex",
+            "codex",
+            Some("junior"),
+            false,
+        )?;
+        let config = Config {
+            home: temp.path().to_owned(),
+            ..Config::default()
+        };
+        let mut cmd = roomia_platform::shell::posix();
+        cmd.args([
+            "-c",
+            r#"
+          set -eu
+          ! (printf x > .git/config)
+          ! mkdir -p .git/info
+          ! rmdir .git
+          ! mv .git moved
+          printf done > work.txt
+        "#,
+        ]);
+        let cmd = crate::adapter::role_command(cmd, "codex", &config, &room, &role, || Ok(vec![]))?;
+        spawn(cmd, Duration::from_secs(5), |_| Ok(()))?
+            .ensure_success("junior in a plain folder")?;
+        assert_eq!(fs::read_to_string(root.join("work.txt"))?, "done");
+        assert_eq!(fs::read_dir(root.join(".git"))?.count(), 0);
+        Ok(())
+    }
+
     // Exercise the wrapper and the production timeout together.
     #[test]
     fn sandbox_limits_writes_and_kills_descendants_on_timeout() -> Result<()> {

@@ -167,10 +167,23 @@ impl Protection {
         if self.isolated.is_some() {
             paths.insert(self.workspace.join(".git"));
         } else if !can_commit {
+            // Without a `.git` here, a repository the agent made would be used, with its
+            // configuration (filters, diff and merge programs), by every Git run on the host in
+            // this folder: roomia's, the leader's, the app's. An empty folder takes its place,
+            // read-only in the sandbox; Git skips an empty `.git` folder. It stays after the
+            // call, because removing it would also remove it from a sandbox still running.
             let marker = self.workspace.join(".git");
-            if marker.try_exists()? {
-                paths.insert(marker);
+            if let Err(error) = fs::symlink_metadata(&marker)
+                && error.kind() == io::ErrorKind::NotFound
+            {
+                match fs::create_dir(&marker) {
+                    Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                        return Err(error.into());
+                    }
+                    _ => {}
+                }
             }
+            paths.insert(marker);
             for args in [
                 ["rev-parse", "--absolute-git-dir", ""],
                 ["rev-parse", "--path-format=absolute", "--git-common-dir"],
