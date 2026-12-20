@@ -190,7 +190,11 @@ mod tests {
         let working = access(&["b.rs"], &[], &[], &[]);
         assert_eq!(queued.conflicts(&working).as_deref(), Some("b.rs"));
         assert_eq!(queued.conflicts_in_queue(&working).as_deref(), Some("b.rs"));
-        assert!(queued.conflicts(&access(&["c.rs"], &[], &[], &[])).is_none());
+        assert!(
+            queued
+                .conflicts(&access(&["c.rs"], &[], &[], &[]))
+                .is_none()
+        );
     }
 
     #[test]
@@ -239,7 +243,11 @@ mod tests {
         assert_eq!(folder.conflicts(&inside).as_deref(), Some("src/"));
         assert_eq!(inside.conflicts(&folder).as_deref(), Some("src/a.rs"));
         assert!(folder.conflicts(&sibling).is_none());
-        assert!(folder.conflicts(&access(&["src/"], &[], &[], &[])).is_some());
+        assert!(
+            folder
+                .conflicts(&access(&["src/"], &[], &[], &[]))
+                .is_some()
+        );
         let deeper = access(&["src/deep/"], &[], &[], &[]);
         assert!(folder.conflicts(&deeper).is_some());
         // The same path without the slash is still the folder itself.
