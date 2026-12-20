@@ -1,33 +1,38 @@
-# roomia-git AUR package: notes
+# roomia-git AUR packages: notes
 
 This folder is the package source. It is not on the AUR yet: new registrations there are paused. Until then it is built from the repository with `makepkg -si` in this folder (see INSTALL.md).
 
-## What the package builds
+## What the packages build
 
-One package, `roomia-git`, built from the `main` branch. It builds both
-workspaces and installs:
+One split package (`pkgbase=roomia-git`), built from the `main` branch, makes
+two packages:
 
-- `/usr/bin/roomia`, the CLI, from the root workspace (`crates/*`).
-- `/usr/bin/roomia-app`, the desktop app, from the `app/` workspace (GPUI).
-  Both go in the same folder because the app looks for `roomia` next to
-  itself first, then on `PATH` (`app/roomia-app/src/state/leader.rs`).
-- `/usr/share/applications/roomia-app.desktop`, from
-  `packaging/roomia-app.desktop`.
-- `/usr/share/icons/hicolor/scalable/apps/roomia.svg` from `assets/icon.svg`,
-  and `/usr/share/icons/hicolor/512x512/apps/roomia.png` from
-  `assets/icon.png` (512x512, checked with `file`).
-- `/usr/share/roomia/channel-plugin/`, the `channel-plugin/` directory. The
-  binary embeds the same files and writes its own copy at run time, so this
-  copy is for reference or manual installation.
-- `README.md` and `INSTALL.md` in `/usr/share/doc/roomia-git/`, and `LICENSE`
-  (`GPL-3.0-only`) in `/usr/share/licenses/roomia-git/`.
+- `roomia-cli-git`, the CLI: `provides=(roomia-cli)`,
+  `conflicts=(roomia-cli)`, `depends=(bubblewrap git)`. It installs
+  `/usr/bin/roomia` from the root workspace (`crates/*`), the
+  `/usr/share/roomia/channel-plugin/` directory (the binary embeds the same
+  files and writes its own copy at run time, so this copy is for reference or
+  manual installation), `README.md` and `INSTALL.md` in
+  `/usr/share/doc/roomia-cli-git/`, and `LICENSE` (`GPL-3.0-only`) in
+  `/usr/share/licenses/roomia-cli-git/`.
+- `roomia-git`, the desktop app: `provides=(roomia)`, `conflicts=(roomia)`,
+  `depends=(roomia-cli-git fontconfig freetype2 libx11 libxcb libxkbcommon
+  vulkan-icd-loader wayland)`. It installs `/usr/bin/roomia-app` from the
+  `app/` workspace (GPUI), `/usr/share/applications/roomia-app.desktop` from
+  `packaging/roomia-app.desktop`, and the icons
+  `/usr/share/icons/hicolor/scalable/apps/roomia.svg` from `assets/icon.svg`
+  and `/usr/share/icons/hicolor/512x512/apps/roomia.png` from `assets/icon.png`
+  (512x512, checked with `file`).
 
-Users who want only the CLI build it from the repo with cargo (`INSTALL.md`).
-Splitting into a CLI package and an app package comes later.
+Both binaries go in `/usr/bin` because the app looks for `roomia` next to
+itself first, then on `PATH` (`app/roomia-app/src/state/leader.rs`).
+`roomia-git` depends on `roomia-cli-git` so the app always has its leader CLI.
+Users who want only the CLI can still build it from the repo with cargo
+(`INSTALL.md`).
 
-The name stays `roomia-git` while the package builds the `main` branch, with
-`provides=(roomia)` and `conflicts=(roomia)`. When the first tagged release
-exists, the package becomes `roomia`, built from the tag.
+The names keep the `-git` suffix while the packages build the `main` branch.
+When the first tagged release exists, the packages become `roomia-cli` and
+`roomia`, built from the tag.
 
 `prepare()` runs `cargo fetch --locked` for both manifests (the app one also
 clones GPUI at the revision pinned in `app/Cargo.toml`). `build()` runs
@@ -47,15 +52,16 @@ the variable (plain `cargo`, the GPUI development build) keeps "Coming later".
 
 ## Dependencies
 
-Runtime (`depends`):
+Runtime (`depends`), per package:
 
-- `git`: job checkouts are git worktrees.
-- `bubblewrap`: roomia calls `/usr/bin/bwrap` and sandboxes headless calls by
-  default (`INSTALL.md`; `crates/roomia-core/src/platform/linux.rs`).
-- `fontconfig`, `freetype2`, `wayland`, `libxcb`, `libx11`, `libxkbcommon`:
-  the app libraries from the Arch path in `INSTALL.md` (Path A, step 5).
-- `vulkan-icd-loader`: the Vulkan loader, named in the same step. The GPU
-  driver is left to the user, since it depends on the card.
+- `roomia-cli-git`: `git` (job checkouts are git worktrees) and `bubblewrap`
+  (roomia calls `/usr/bin/bwrap` and sandboxes headless calls by default;
+  `INSTALL.md`; `crates/roomia-core/src/platform/linux.rs`).
+- `roomia-git`: `roomia-cli-git`, plus `fontconfig`, `freetype2`, `wayland`,
+  `libxcb`, `libx11`, `libxkbcommon` (the app libraries from the Arch path in
+  `INSTALL.md`, Path A, step 5), and `vulkan-icd-loader` (the Vulkan loader,
+  named in the same step; the GPU driver is left to the user, since it depends
+  on the card).
 
 Build (`makedepends`):
 
@@ -77,7 +83,8 @@ quota, and `wl-clipboard` or `xclip` for copying the handoff text.
 - In a clean chroot with devtools: `extra-x86_64-build` from this folder, or
   `makechrootpkg -c -r "$CHROOT"` with a chroot made by `mkarchroot`.
 - Or copy `PKGBUILD` to a fresh empty folder and run `makepkg -si` there.
-- Then run `namcap PKGBUILD` and `namcap roomia-git-*.pkg.tar.zst`, check
+- Then run `namcap PKGBUILD` and `namcap roomia-cli-git-*.pkg.tar.zst
+  roomia-git-*.pkg.tar.zst`, check `pacman -Ql roomia-cli-git` and
   `pacman -Ql roomia-git`, run `roomia --help`, and start `roomia-app` from
   the application menu to see the icon and the desktop entry.
 
