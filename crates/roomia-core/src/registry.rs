@@ -719,6 +719,27 @@ fn seated_in(dir: &Path, own: &Path, agent: &str) -> usize {
         .sum()
 }
 
+/// The room folder recorded for `id` in the identity bindings, if one is recorded. Used by the
+/// agent pins (#178) to follow an owner room across a rename.
+pub fn room_path_for_id(dir: &Path, id: &RoomId) -> Result<Option<PathBuf>> {
+    Ok(Binding::read(&dir.join("by-id"), id)?.map(|binding| binding.room))
+}
+
+/// Whether a room is still in the room registry: an activity entry records it at `room` (or at
+/// the path its identity binding now names) and that folder exists. A pin whose owner is not
+/// registered does not hold (#178).
+pub fn room_registered(dir: &Path, room: &Path, id: Option<&RoomId>) -> bool {
+    if room.is_dir() && registered_at(dir, room) {
+        return true;
+    }
+    id.and_then(|id| room_path_for_id(dir, id).ok().flatten())
+        .is_some_and(|recorded| recorded.is_dir() && registered_at(dir, &recorded))
+}
+
+fn registered_at(dir: &Path, room: &Path) -> bool {
+    entries(dir).any(|entry| entry.room.as_path() == room && entry.room.is_dir())
+}
+
 /// Holds the user-wide chair lock, so two rooms cannot both take the last seat of a capped agent.
 /// Take it after the room's own lock, never before.
 pub(crate) fn lock_chairs() -> Result<fs::File> {

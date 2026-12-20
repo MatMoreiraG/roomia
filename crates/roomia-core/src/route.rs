@@ -229,6 +229,9 @@ struct Strength {
     routes: Vec<String>,
     enabled: bool,
     weight: i64,
+    /// The user reserved this agent for this room (issue #178), recorded here and in the
+    /// user-wide pin registry. The flag is the owner's record; other rooms read the registry.
+    pinned: bool,
     models: Option<Vec<String>>,
     calls: Overrides,
     args: Vec<String>,
@@ -277,6 +280,7 @@ impl Default for Settings {
                         routes: Vec::new(),
                         enabled: true,
                         weight,
+                        pinned: false,
                         models: None,
                         calls: Overrides::default(),
                         args: Vec::new(),
@@ -408,6 +412,11 @@ impl Settings {
 
     pub fn chairs(&self, agent: &str) -> Option<usize> {
         self.0.get(agent)?.chairs
+    }
+
+    /// Whether this room's `routing.toml` marks `agent` as reserved for this room (#178).
+    pub fn pinned(&self, agent: &str) -> bool {
+        self.0.get(agent).is_some_and(|entry| entry.pinned)
     }
 
     pub fn local_backend(&self) -> LocalBackend {
@@ -735,6 +744,7 @@ impl Settings {
                 );
                 strength.enabled = field(&mut table, "enabled")?.unwrap_or(strength.enabled);
                 strength.weight = field(&mut table, "weight")?.unwrap_or(strength.weight);
+                strength.pinned = field(&mut table, "pinned")?.unwrap_or(false);
                 if let Some(tiers) = field::<Vec<Tier>>(&mut table, "tiers")? {
                     strength.tiers = tiers;
                 } else {

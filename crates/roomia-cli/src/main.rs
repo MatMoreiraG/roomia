@@ -200,6 +200,14 @@ enum Action {
         #[command(subcommand)]
         action: Option<LimitsAction>,
     },
+    /// Reserve an agent for this room so no other room can call it.
+    Pin {
+        /// Agent or account to reserve.
+        agent: String,
+        /// Remove this room's reservation instead of adding one.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Start a delegated agent call and print its reply.
     Call {
         /// Agent or account to call; auto picks one.
@@ -1517,10 +1525,34 @@ fn can_delegate() -> Result<()> {
     Ok(())
 }
 
+/// `roomia pin AGENT [--remove]`: reserve an agent for this room (#178), or remove this room's
+/// reservation. The pin is written on the agent's `routing.toml` entry and in the user-wide
+/// registry every room reads.
+fn pin_command(agent: String, remove: bool, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    if remove {
+        let removed = roomia_core::pin::clear_pin(&room, &agent)?;
+        println!(
+            "Unreserved {agent} (this room held it since {}).",
+            removed.pinned_at.to_rfc3339()
+        );
+    } else {
+        roomia_core::pin::set_pin(&room, &agent)?;
+        println!(
+            "Reserved {agent} for this room. No other room can call it until the reservation is \
+             removed with `roomia pin {agent} --remove`."
+        );
+    }
+    Ok(())
+}
+
 fn agent_roles(room: &Room) -> Result<serde_json::Value> {
     let settings = Settings::load(room.path())?;
     let policy = RoomPolicy::load(room.path())?;
     let roles = roles::Policy::load(room)?;
+    // #178: an agent another room reserved is never hidden; each entry says so, and the owner
+    // room's entry is marked pinned.
+    let pins = roomia_core::pin::Registry::read();
     let agents = core_instances::names(&settings)
         .map(|name| {
             let mut value = match settings.agent_roles(name, &roles) {
@@ -1531,6 +1563,16 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
             value["adapter"] = settings.adapter(name).into();
             if let Some(label) = settings.label(name) {
                 value["label"] = label.into();
+            }
+            if let Some(reservation) = pins.reserved_for(room, name) {
+                value["reserved"] = reservation.reason.into();
+                value["reserved_for"] = serde_json::json!(reservation.room);
+                value["reserved_stale"] = reservation.stale.into();
+            }
+            // The registry is the cross-room authority; the room's own routing.toml marker is
+            // the owner's record and keeps the mark visible if the registry was removed.
+            if pins.pinned_for(room, name) || settings.pinned(name) {
+                value["pinned"] = true.into();
             }
             Ok(value)
         })
@@ -1605,6 +1647,7 @@ fn main() -> Result<()> {
         Action::Mcp { .. }
             | Action::JobRun { .. }
             | Action::Status { .. }
+            | Action::Pin { .. }
             | Action::Rooms { .. }
             | Action::Statusline { .. }
             | Action::Plugin { .. }
@@ -1721,6 +1764,7 @@ fn run(
             action: Some(LimitsAction::Clear { account, room: _ }),
         } => limits_clear(account, room_path)?,
         Action::Limits { action: None } => limits_show(room_path, explicit_room)?,
+        Action::Pin { agent, remove } => pin_command(agent, remove, room_path)?,
         Action::Call {
             agent,
             task,
@@ -1963,6 +2007,18 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
         // The same discovery as `rooms prune` and the app: moved rooms show where they are.
         let rooms = RoomsIndex::read_located(all, &RoomPaths::read())?;
         let mut room_json = serde_json::json!(view);
+        // #178: the pins this room sees, so another room's reservation is in the JSON too.
+        room_json["reservations"] = serde_json::json!(
+            roomia_core::pin::reservations(&room)
+                .into_iter()
+                .map(|(agent, reservation)| serde_json::json!({
+                    "agent": agent,
+                    "reserved": reservation.reason,
+                    "room": reservation.room,
+                    "stale": reservation.stale,
+                }))
+                .collect::<Vec<_>>()
+        );
         if all
             && let Ok(queue) = &view.merge_queue
             && !queue.acknowledged_outside.is_empty()
@@ -1989,6 +2045,12 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
             "{} ({}/{} chairs busy)",
             view.project, view.chairs.busy, view.chairs.total
         );
+        for (agent, reservation) in roomia_core::pin::reservations(&room) {
+            println!("{agent}: {}", reservation.reason);
+        }
+        for agent in roomia_core::pin::pinned_agents(&room) {
+            println!("{agent}: reserved for this room.");
+        }
         if let Ok(queue) = &view.merge_queue {
             let share = queue
                 .landed_outside_share

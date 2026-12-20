@@ -128,9 +128,9 @@ impl Difference {
 
 /// Settings the comparison leaves out because the room owns them: the profile link (`profile`
 /// or `[profile]`), `[languages]`, `[tests]`, `[limits]` (room quota overrides), the workspace path,
-/// `[posture] leader`, an agent's `config_dir` and legacy `limits`, and the `adapter` and `label`
-/// of an agent table that has a `config_dir` (a linked account, written by `roomia account
-/// link`). `linked` names those agents. A reset or apply never rewrites these.
+/// `[posture] leader`, an agent's `config_dir`, `pinned` (#178) and legacy `limits`, and the
+/// `adapter` and `label` of an agent table that has a `config_dir` (a linked account, written by
+/// `roomia account link`). `linked` names those agents. A reset or apply never rewrites these.
 fn owned_by_room(path: &[String], linked: &BTreeSet<String>) -> bool {
     let keys: Vec<&str> = path.iter().map(String::as_str).collect();
     match keys.as_slice() {
@@ -140,6 +140,7 @@ fn owned_by_room(path: &[String], linked: &BTreeSet<String>) -> bool {
         | ["workspace", "path"]
         | ["posture", "leader"]
         | ["routing", _, "config_dir"]
+        | ["routing", _, "pinned"]
         | ["routing", _, "limits", ..] => true,
         ["routing", agent, "adapter" | "label"] => linked.contains(*agent),
         _ => false,

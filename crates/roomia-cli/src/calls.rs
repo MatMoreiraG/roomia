@@ -967,11 +967,29 @@ fn choose_agents(cx: &CallContext, name: &str, options: &mut Options) -> Result<
             options.kind.as_deref(),
             settings,
         )?;
-        decision
+        // Auto skips an agent another room reserved (#178); when every candidate is reserved the
+        // call is refused with the first reason, the same words an explicit call gets.
+        let mut reserved = None;
+        let agents = decision
             .ranked
             .into_iter()
             .map(|candidate| Instance::resolve(room, settings, &candidate.agent))
             .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|instance| {
+                match roomia_core::pin::reserved_elsewhere(room, instance.name()) {
+                    Some(reservation) => {
+                        let _ = reserved.get_or_insert(reservation);
+                        false
+                    }
+                    None => true,
+                }
+            })
+            .collect::<Vec<_>>();
+        if agents.is_empty() && let Some(reservation) = reserved {
+            anyhow::bail!("{}", reservation.reason);
+        }
+        agents
     } else {
         vec![Instance::resolve(room, settings, name)?]
     };
@@ -1305,6 +1323,15 @@ fn plan_attempts(
     })
 }
 
+/// A call to an agent another room reserved for itself is refused with the reason (#178). The
+/// owner room is never refused, and a stale pin (its owner room is gone) does not hold.
+fn reservation_refusal(cx: &CallContext, instance: &Instance) -> Result<()> {
+    match roomia_core::pin::reserved_elsewhere(cx.room, instance.name()) {
+        Some(reservation) => anyhow::bail!("{}", reservation.reason),
+        None => Ok(()),
+    }
+}
+
 /// Check model and role for one attempt and put effort and role limits on `config`. `None` leaves
 /// a fallback out. The grant is missing only in a dry run whose primary was refused.
 /// `requested_role` is the call's role, or junior when the expected_shell rule lowered it.
@@ -1340,7 +1367,10 @@ fn authorize_attempt(
                 options.allow_unknown_model,
             ),
         )?;
-        let mut valid = plan.is_some() && model.is_some();
+        // A room reserved this agent for another room (#178): refuse with the reason the owner
+        // room can act on. An explicit call and a reserved fallback both stop here.
+        let reserved = DryRun::check(preview.as_deref_mut(), reservation_refusal(cx, instance))?;
+        let mut valid = plan.is_some() && model.is_some() && reserved.is_some();
         let mut model_warning = model.flatten();
         let grant = settings
             .authorize_role(roles, instance.name(), adapter, requested_role)

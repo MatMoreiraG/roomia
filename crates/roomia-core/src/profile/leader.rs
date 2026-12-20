@@ -41,6 +41,8 @@ const MERGE: &str = "commit or push permission is never offered: the merge rules
                      commits land";
 const ROOM_OWNED: &str = "it is not part of a profile";
 const MEMBERS: &str = "the agents in the room and the description are not offered";
+const RESERVATION: &str =
+    "the agent reservation is changed with `roomia pin`, not by a profile setting";
 
 /// Role settings the leader may be offered: budgets of time, effort and tokens.
 const ROLE_BUDGETS: [&str; 4] = ["max_time", "max_effort", "max_tokens", "hard_max_tokens"];
@@ -65,6 +67,7 @@ pub fn never_offered(setting: &str) -> Option<&'static str> {
             "limits" | "plan" | "monthly_cap" | "pace_credits" | "overage",
             ..,
         ] => Some(QUOTA),
+        ["routing", _, "pinned"] => Some(RESERVATION),
         ["tests", ..] | ["workspace", "path"] | ["posture", "leader"] | ["profile", ..] => {
             Some(ROOM_OWNED)
         }

@@ -33,6 +33,7 @@ pub mod mailbox;
 pub mod merge_queue;
 pub mod models;
 pub mod names;
+pub mod pin;
 pub mod plan;
 pub mod plans;
 pub mod platform;
