@@ -2,8 +2,10 @@
 //! takes an account past its quota ask level, files a request under `call-approvals/` in the
 //! room and waits up to [`WAIT`] for the answer. The app lists the pending requests of every room
 //! and writes the user's answer into the same file. Nothing else answers: no terminal prompt, no
-//! flag. With the app closed the request expires and the call is refused. The cap is never asked
-//! about; it stays a hard stop checked before any request is filed.
+//! flag. With the app closed the request expires; what that means is the card kind's
+//! `approvals.*` setting in settings.json ([`crate::settings::ApprovalTimeout`]), `deny` for the
+//! quota ask and role cards and `allow` for the model card. The cap is never asked about; it
+//! stays a hard stop checked before any request is filed.
 //!
 //! One JSON file per request. Its state moves once, from pending to approved, denied or expired,
 //! under the folder lock, so an answer and the expiry cannot both win. A pending request past its
@@ -11,8 +13,9 @@
 //! is harmless: no one waits on it, the app no longer shows it and a late answer does not land.
 //!
 //! `kind` says what is asked: a call past the quota ask level, or a call that asks for a role
-//! above the agent's highest one (#98). Both use the same files, dialog and wait. A kind written
-//! by a newer roomia reads as [`Kind::Other`], so an older app still shows and answers it.
+//! above the agent's highest one (#98), or a call that overrides `call_defaults`. All use the
+//! same files, dialog and wait. A kind written by a newer roomia reads as [`Kind::Other`], so an
+//! older app still shows and answers it.
 
 use roomia_platform::fs::FileLock as _;
 use std::{
@@ -26,7 +29,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{leaders::new_run_id, room::atomic_write, state::UnlockOnDrop};
+use crate::{
+    leaders::new_run_id, room::atomic_write, settings::ApprovalTimeout, state::UnlockOnDrop,
+};
 
 /// The folder under the room that holds the requests.
 pub const DIR: &str = "call-approvals";
@@ -46,7 +51,8 @@ pub enum Kind {
     /// The call asks for a role above the agent's highest role.
     Role,
     /// The call overrides the account's default model or effort (`call_defaults`).
-    /// No answer within the wait window approves automatically; explicit deny cancels the call.
+    /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default);
+    /// explicit deny cancels the call.
     CallDefault,
     /// A kind this build does not know, written by a newer roomia.
     #[serde(other)]
@@ -203,12 +209,12 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// The refusal for a request that ended in `state`, or `None` when it was approved.
-/// For [`Kind::CallDefault`], expiry (no answer in 60 s) counts as approved automatically; only
-/// an explicit denial refuses the call.
-pub fn refusal(request: &Request, state: State) -> Option<Refused> {
+/// The refusal for a request that ended in `state`, or `None` when it was approved. `timeout` is
+/// the card kind's `approvals.*` setting: with [`ApprovalTimeout::Allow`] an expired (or still
+/// pending) request counts as approved; with `Deny` it is refused like an explicit denial.
+pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Option<Refused> {
     if state == State::Approved
-        || (request.kind == Kind::CallDefault && matches!(state, State::Expired | State::Pending))
+        || (timeout == ApprovalTimeout::Allow && matches!(state, State::Expired | State::Pending))
     {
         return None;
     }
@@ -472,9 +478,19 @@ mod tests {
         assert_eq!(value["reason"], "Needs deeper architectural reasoning.");
         let state = wait(room, &request)?;
         assert_eq!(state, State::Expired);
-        assert!(refusal(&request, state).is_none());
-        assert!(refusal(&request, State::Approved).is_none());
-        let denied = refusal(&request, State::Denied).unwrap().to_string();
+        assert!(refusal(&request, state, ApprovalTimeout::Allow).is_none());
+        assert!(refusal(&request, State::Approved, ApprovalTimeout::Allow).is_none());
+        // The same expiry refuses when the card's setting is `deny`.
+        let denied_timeout = refusal(&request, state, ApprovalTimeout::Deny)
+            .unwrap()
+            .to_string();
+        assert!(
+            denied_timeout.contains("NOBODY ANSWERED"),
+            "{denied_timeout}"
+        );
+        let denied = refusal(&request, State::Denied, ApprovalTimeout::Allow)
+            .unwrap()
+            .to_string();
         assert!(denied.contains("DENIED"), "{denied}");
         assert!(denied.contains("model opus (default sonnet)"), "{denied}");
         assert!(denied.contains("claude2"), "{denied}");
@@ -489,12 +505,18 @@ mod tests {
         assert_eq!(value["role"], "senior");
         let read: Request = serde_json::from_value(value)?;
         assert_eq!(read.kind, Kind::Role);
-        let denied = refusal(&request, State::Denied).unwrap().to_string();
+        let denied = refusal(&request, State::Denied, ApprovalTimeout::Deny)
+            .unwrap()
+            .to_string();
         assert!(denied.contains("DENIED"), "{denied}");
         assert!(denied.contains("role senior"), "{denied}");
         assert!(denied.contains("Do not repeat the same call"), "{denied}");
-        let silent = refusal(&request, State::Expired).unwrap().to_string();
+        let silent = refusal(&request, State::Expired, ApprovalTimeout::Deny)
+            .unwrap()
+            .to_string();
         assert!(silent.contains("NOBODY ANSWERED"), "{silent}");
+        // An explicit denial refuses even when the setting would allow an unanswered card.
+        assert!(refusal(&request, State::Denied, ApprovalTimeout::Allow).is_some());
         // A quota request leaves the role out of the file.
         let quota = serde_json::to_value(Request::new(new(), Utc::now(), WAIT))?;
         assert!(quota.get("role").is_none());
@@ -552,11 +574,15 @@ mod tests {
     #[test]
     fn the_refusal_says_whether_the_user_denied_or_nobody_answered() {
         let request = Request::new(new(), Utc::now(), WAIT);
-        assert!(refusal(&request, State::Approved).is_none());
-        let denied = refusal(&request, State::Denied).unwrap().to_string();
+        assert!(refusal(&request, State::Approved, ApprovalTimeout::Deny).is_none());
+        let denied = refusal(&request, State::Denied, ApprovalTimeout::Deny)
+            .unwrap()
+            .to_string();
         assert!(denied.contains("the user DENIED it"), "{denied}");
         assert!(!denied.contains("NOBODY ANSWERED"), "{denied}");
-        let silent = refusal(&request, State::Expired).unwrap().to_string();
+        let silent = refusal(&request, State::Expired, ApprovalTimeout::Deny)
+            .unwrap()
+            .to_string();
         assert!(silent.contains("NOBODY ANSWERED"), "{silent}");
         assert!(silent.contains("within 60 s"), "{silent}");
         assert!(!silent.contains("DENIED"), "{silent}");

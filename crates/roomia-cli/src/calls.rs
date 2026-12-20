@@ -19,7 +19,7 @@ use roomia_core::{
     roles::{self, EditScope, Role},
     room::Room,
     route::{Settings, Tier, infer_tier},
-    settings::{CallDefault, Settings as GeneralSettings, SettingsFile},
+    settings::{ApprovalTimeout, CallDefault, Settings as GeneralSettings, SettingsFile},
     workspace::{self, LeftoverState},
 };
 use serde_json::{Value, json};
@@ -1246,7 +1246,16 @@ fn plan_attempts(
                         dry_ask(dry, instance, &quota, forecast, now, options);
                         false
                     }
-                    None => approve_at_ask(room, instance, &quota, forecast, now, task, options)?,
+                    None => approve_at_ask(
+                        room,
+                        instance,
+                        &quota,
+                        forecast,
+                        now,
+                        task,
+                        options,
+                        general.approvals.timeout(call_approval::Kind::QuotaAsk),
+                    )?,
                 };
             }
             add_quota_warnings(&mut quota_warnings, index, &quota, forecast, now, options);
@@ -1265,6 +1274,7 @@ fn plan_attempts(
                 task,
                 options,
                 dry.as_mut(),
+                general.approvals.timeout(call_approval::Kind::Role),
             )?;
             config.role_approved = true;
         }
@@ -1272,7 +1282,16 @@ fn plan_attempts(
             && let Some(diff) = &call_default_diff
             && let Some(reason) = model_reason.as_deref()
         {
-            approve_call_default(room, instance, diff, reason, task, options, dry.as_mut())?;
+            approve_call_default(
+                room,
+                instance,
+                diff,
+                reason,
+                task,
+                options,
+                dry.as_mut(),
+                general.approvals.timeout(call_approval::Kind::CallDefault),
+            )?;
         }
         if let Some(warning) = budgets.warning(instance.account_name())
             && !quota_warnings.iter().any(|existing| existing == warning)
@@ -1992,10 +2011,11 @@ fn wait_submitted(jobs: &Jobs, started: &Value, shown: &[String]) -> Result<Valu
 }
 
 /// At a quota ask level the leader's call files an approval request for the app and waits up to
-/// 60 s for the answer (`call_approval`). Returns whether the user approved it. The cap is
-/// checked first and never asked about: an explicit call at its cap was already refused, and an
-/// auto pick at its cap is left to dispatch, which moves on. A denial or no answer refuses the
-/// call; no other agent is tried in its place.
+/// 60 s for the answer (`call_approval`). Returns whether the user approved it; with no answer
+/// the `approvals.quota_ask` setting decides (`timeout`). The cap is checked first and never
+/// asked about: an explicit call at its cap was already refused, and an auto pick at its cap is
+/// left to dispatch, which moves on. A denial refuses the call; no other agent is tried in its
+/// place.
 /// What [`approve_at_ask`] would do, for a dry run: the approval it would wait for, or the
 /// refusal of an unattended call. Asks nothing.
 fn dry_ask(
@@ -2033,6 +2053,7 @@ fn approve_at_ask(
     now: DateTime<Utc>,
     task: &str,
     options: &Options,
+    timeout: ApprovalTimeout,
 ) -> Result<bool> {
     let Ok(Some(ask)) = quota.check_gate(forecast, now) else {
         return Ok(false);
@@ -2064,7 +2085,7 @@ fn approve_at_ask(
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state) {
+    match call_approval::refusal(&request, state, timeout) {
         Some(refused) => Err(refused.into()),
         None => Ok(true),
     }
@@ -2072,7 +2093,8 @@ fn approve_at_ask(
 
 /// A role above the agent's highest role starts only after the user approved it in the app
 /// (#98): the leader's call files a request and waits up to 60 s, as at a quota ask level. A
-/// denial or no answer refuses the call; roomia never tries another role or agent in its place.
+/// denial refuses the call and no answer follows the `approvals.role` setting (`timeout`);
+/// roomia never tries another role or agent in its place.
 fn approve_role(
     room: &Room,
     instance: &Instance,
@@ -2081,6 +2103,7 @@ fn approve_role(
     task: &str,
     options: &Options,
     dry: Option<&mut DryRun>,
+    timeout: ApprovalTimeout,
 ) -> Result<()> {
     let detail = format!("above {}'s highest role, {ceiling}", instance.name());
     let unattended = || {
@@ -2128,14 +2151,15 @@ fn approve_role(
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state) {
+    match call_approval::refusal(&request, state, timeout) {
         Some(refused) => Err(refused.into()),
         None => Ok(()),
     }
 }
 
 /// An Ask override of an account's `call_defaults` with a `model_reason` opens an approval card in the
-/// app for up to 60 s. No answer approves automatically; an explicit denial cancels the call.
+/// app for up to 60 s. No answer follows the `approvals.call_default` setting (`timeout`,
+/// `allow` by default); an explicit denial cancels the call.
 fn approve_call_default(
     room: &Room,
     instance: &Instance,
@@ -2144,16 +2168,21 @@ fn approve_call_default(
     task: &str,
     options: &Options,
     dry: Option<&mut DryRun>,
+    timeout: ApprovalTimeout,
 ) -> Result<()> {
     if !options.interactive {
         return Ok(());
     }
     let detail = diff.detail();
     let wait = options.call_default_wait.unwrap_or(call_approval::WAIT);
+    let unanswered = match timeout {
+        ApprovalTimeout::Allow => "approved if unanswered",
+        ApprovalTimeout::Deny => "refused if unanswered",
+    };
     if let Some(dry) = dry {
         dry.asks.push(format!(
             "{} overrides {}'s call_defaults ({detail}): the call would open an approval card \
-             for up to {} s (approved if unanswered)",
+             for up to {} s ({unanswered})",
             instance.name(),
             instance.account_name(),
             wait.num_seconds()
@@ -2177,14 +2206,14 @@ fn approve_call_default(
     if !options.mcp {
         eprintln!(
             "{} overrides {}'s call_defaults ({detail}). Waiting up to {} s for approval in the \
-             Roomia app (approved automatically if unanswered).",
+             Roomia app ({unanswered}).",
             instance.name(),
             instance.account_name(),
             wait.num_seconds()
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state) {
+    match call_approval::refusal(&request, state, timeout) {
         Some(refused) => Err(refused.into()),
         None => Ok(()),
     }
@@ -3266,6 +3295,7 @@ reply_lines = 6
             "Design the scheduler",
             &short_options,
             None,
+            ApprovalTimeout::Allow,
         )?;
         // Explicit deny cancels the call.
         let room_path = room.path().to_owned();
@@ -3300,6 +3330,7 @@ reply_lines = 6
             "Design the scheduler",
             &deny_options,
             None,
+            ApprovalTimeout::Allow,
         )
         .unwrap_err();
         denier.join().unwrap();
