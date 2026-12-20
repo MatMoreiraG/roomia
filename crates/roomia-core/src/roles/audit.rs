@@ -480,6 +480,26 @@ impl Audit {
     }
 }
 
+/// Take away what lets Git or `gh` push, for a role that may not push: the SSH agent, password
+/// prompts and every `GH_*` and `GITHUB_*` variable (any case). The Copilot CLI's own login
+/// (`COPILOT_GITHUB_TOKEN`) stays, as Copilot needs it. It runs after the adapter's allow list,
+/// which may have set one explicitly, so the removal wins.
+pub(crate) fn remove_push_access(cmd: &mut Command) {
+    let names: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(key, _)| key)
+        .chain(cmd.get_envs().map(|(key, _)| key.to_owned()))
+        .collect();
+    for key in names {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("GH_")
+            || upper.starts_with("GITHUB_")
+            || matches!(&*upper, "SSH_AUTH_SOCK" | "GIT_ASKPASS" | "SSH_ASKPASS")
+        {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 const HOOK: &str = r#"#!/bin/sh
 case "${0##*/}" in
   pre-push) action=push ;;
@@ -584,15 +604,7 @@ pub(crate) fn git_hooks(
             roomia_platform::fs::os_str_from_bytes(&parameters),
         );
     if !role.capabilities.can.contains(&Action::Push) {
-        for key in [
-            "SSH_AUTH_SOCK",
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "GIT_ASKPASS",
-            "SSH_ASKPASS",
-        ] {
-            cmd.env_remove(key);
-        }
+        remove_push_access(cmd);
     }
     Ok(directory)
 }

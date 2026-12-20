@@ -997,6 +997,7 @@ fn hidden_paths(
     for path in super::SECRET_PATHS
         .iter()
         .map(|path| base.join(path))
+        .chain(super::extra_secret_paths())
         .chain(home.hide.iter().map(|path| {
             if let Ok(relative) = path.strip_prefix("~") {
                 base.join(relative)
@@ -1010,6 +1011,9 @@ fn hidden_paths(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
+        if super::is_device(&resolved) {
+            continue;
+        }
         valid_mount(&resolved)?;
         if agent_dirs.iter().any(|dir| resolved.starts_with(dir)) {
             continue;
@@ -1044,13 +1048,14 @@ fn mount_hidden(wrapper: &mut Command, hidden: &std::collections::BTreeMap<PathB
 fn copy_env(wrapper: &mut Command, cmd: &Command) {
     // bwrap would hand its whole environment to the agent; only what the agent's command sets
     // explicitly (see `Config::env_args`) and the base allow list go through.
-    crate::adapter::restrict_env(wrapper, &[]);
     for (key, value) in cmd.get_envs() {
         match value {
             Some(value) => wrapper.env(key, value),
             None => wrapper.env_remove(key),
         };
     }
+    // Last, so what was set on the command loses a proxy login too.
+    crate::adapter::restrict_env(wrapper, &[], &[]);
 }
 
 fn wrap(mut wrapper: Command, cmd: Command) -> Command {

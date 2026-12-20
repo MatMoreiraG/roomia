@@ -813,6 +813,7 @@ fn read_with(
 fn usage() -> Result<Vec<FamilyReading>> {
     let mut cmd = Command::new("agy");
     cmd.current_dir(std::env::temp_dir());
+    crate::adapter::restrict_for(&mut cmd, "agy");
     read_usage(cmd, Duration::from_secs(30))
 }
 
@@ -890,6 +891,7 @@ fn probe() -> Result<Vec<FamilyReading>> {
     let mut cmd = Command::new("agy");
     cmd.current_dir(std::env::temp_dir())
         .args(["-p", PROMPT, "--effort", "low"]);
+    crate::adapter::restrict_for(&mut cmd, "agy");
     let output = capture(cmd, Duration::from_secs(120))?;
     if !output.status.success() {
         return Err(io::Error::other("agy quota command failed").into());

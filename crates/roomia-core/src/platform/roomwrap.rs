@@ -54,6 +54,12 @@ mod os {
     /// Where programs look for the home; the last is the one Windows programs use.
     pub const HOME_VARS: &[&str] = &["HOME", "USERPROFILE"];
 
+    /// Folders under the home that Windows programs find by their own variable.
+    pub const HOME_DIR_VARS: &[(&str, &str)] = &[
+        ("APPDATA", "AppData/Roaming"),
+        ("LOCALAPPDATA", "AppData/Local"),
+    ];
+
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
         let mut cmd = Command::new("cmd.exe");
@@ -95,6 +101,8 @@ mod os {
     ];
 
     pub const HOME_VARS: &[&str] = &["HOME"];
+
+    pub const HOME_DIR_VARS: &[(&str, &str)] = &[];
 
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
@@ -278,6 +286,9 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
         wrapper.arg("--ro-bind-try").arg(&dir).arg(&dir);
     }
     wrapper.args(&mounts.args);
+    // roomwrap hands its whole environment to the command, and the wrapper would inherit all of
+    // roomia's (provider keys, tokens): as with bubblewrap on Linux, only the base allow list,
+    // the sandbox's own variables and what the command sets explicitly go through.
     for (key, value) in &mounts.env {
         wrapper.env(key, value);
     }
@@ -287,6 +298,8 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
             None => wrapper.env_remove(key),
         };
     }
+    // Last, so what was set on the command loses a proxy login too.
+    crate::adapter::restrict_env(&mut wrapper, &[], &[]);
     wrapper
         .arg("--")
         .arg(cmd.get_program())
@@ -323,6 +336,11 @@ fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>) -> Result<(PathBuf, Op
             mounts.bind("--bind", &private);
             for key in os::HOME_VARS {
                 mounts.env.push((key.into(), private.clone().into()));
+            }
+            for (key, dir) in os::HOME_DIR_VARS {
+                let dir = private.join(dir);
+                std::fs::create_dir_all(&dir)?;
+                mounts.env.push((key.into(), dir.into()));
             }
             Ok((base, Some(private)))
         }
@@ -379,6 +397,7 @@ fn hidden_paths(
         .iter()
         .chain(os::SECRET_PATHS)
         .map(|path| base.join(path))
+        .chain(super::extra_secret_paths())
         .chain(home.hide.iter().map(|path| match path.strip_prefix("~") {
             Ok(relative) => base.join(relative),
             Err(_) => base.join(path),
@@ -387,6 +406,9 @@ fn hidden_paths(
         let Some(resolved) = canonical(&path)? else {
             continue;
         };
+        if super::is_device(&resolved) {
+            continue;
+        }
         valid_mount(&resolved)?;
         if agent_dirs.iter().any(|dir| resolved.starts_with(dir)) {
             continue;
@@ -664,7 +686,16 @@ mod tests {
         for dir in [".ssh", ".codex", os::SECRET_PATHS[0], "code"] {
             fs::create_dir_all(home.path().join(dir))?;
         }
-        fs::write(home.path().join(".claude.json"), "{}")?;
+        fs::create_dir_all(home.path().join(".cargo"))?;
+        fs::create_dir_all(home.path().join(".config/git"))?;
+        for file in [
+            ".claude.json",
+            ".npmrc",
+            ".cargo/credentials.toml",
+            ".config/git/credentials",
+        ] {
+            fs::write(home.path().join(file), "{}")?;
+        }
         Ok(home)
     }
 
@@ -685,7 +716,15 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--unshare-net"));
         assert_eq!(rule_at(args, &base.join("notes.txt")), Some("ro"));
         assert_eq!(rule_at(args, &checkout.join("src")), Some("rw"));
-        for secret in [".ssh", ".codex", ".claude.json", os::SECRET_PATHS[0]] {
+        for secret in [
+            ".ssh",
+            ".codex",
+            ".claude.json",
+            os::SECRET_PATHS[0],
+            ".npmrc",
+            ".cargo/credentials.toml",
+            ".config/git/credentials",
+        ] {
             let path = roomia_platform::fs::canonicalize(base.join(secret))?;
             assert_eq!(rule_at(args, &path), Some("hidden"), "{secret}");
         }
@@ -727,7 +766,12 @@ mod tests {
             .expect("a private home");
         let dir = Path::new(dir);
         assert_eq!(rule_at(&private.args, &dir.join("x")), Some("rw"));
-        assert_eq!(fs::read_dir(dir)?.count(), 0);
+        // Empty but for the program folders its variables point to.
+        for (key, sub) in os::HOME_DIR_VARS {
+            assert!(private.env.contains(&((*key).into(), dir.join(sub).into())));
+        }
+        let entries = fs::read_dir(dir)?.count();
+        assert_eq!(entries, usize::from(!os::HOME_DIR_VARS.is_empty()));
         Ok(())
     }
 
@@ -759,6 +803,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("contains the room or workspace"));
+        Ok(())
+    }
+
+    /// A secret dotfile linked to a device (`.npmrc -> /dev/null`) has nothing to hide and must
+    /// not stop the sandbox.
+    #[cfg(unix)]
+    #[test]
+    fn secrets_linked_to_a_device_are_skipped() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::os::unix::fs::symlink("/dev/null", home.path().join(".npmrc"))?;
+        let mounts = HomeMounts {
+            home: home.path(),
+            mode: SandboxHome::HideSecrets,
+            hide: &[],
+        };
+        let hidden = hidden_paths(&mounts, &[], &[])?;
+        assert!(
+            !hidden.iter().any(|path| path.ends_with(".npmrc")),
+            "{hidden:?}"
+        );
         Ok(())
     }
 
@@ -798,6 +862,15 @@ mod tests {
         assert_eq!(envs[OsStr::new("HOME")], Some(OsStr::new("h")));
         assert_eq!(envs[OsStr::new("KEY")], Some(OsStr::new("value")));
         assert_eq!(envs[OsStr::new("GONE")], None);
+        // Inherited variables off the allow list never reach roomwrap or the command, even when
+        // the caller left them in place; cargo sets this one for every test.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        assert_eq!(envs[OsStr::new("CARGO_MANIFEST_DIR")], None);
+        assert!(
+            !envs
+                .iter()
+                .any(|(key, value)| value.is_none() && key.eq_ignore_ascii_case("PATH"))
+        );
     }
 
     #[test]
