@@ -80,7 +80,13 @@ pub fn never_offered(setting: &str) -> Option<&'static str> {
         [
             "routing",
             _,
-            "role" | "default_role" | "max_role" | "lock_role" | "roles" | "args",
+            "role"
+            | "default_role"
+            | "max_role"
+            | "lock_role"
+            | "roles"
+            | "args"
+            | "allow_connected_apps",
         ] => Some(PERMISSION),
         ["merge", key] if !MERGE_TESTS.contains(key) => Some(MERGE),
         _ => None,

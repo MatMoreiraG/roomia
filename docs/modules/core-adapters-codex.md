@@ -61,6 +61,10 @@ per-account value (home, config dir, model, effort, extra args) lives in `Config
 - A role whose shell is not unrestricted gets `features.shell_tool=false`; a Linux private review
   sets `features.shell_tool=true` because it runs in disposable mounts.
 - A role that may not delegate gets `features.multi_agent=false` and `features.multi_agent_v2=false`.
+- A read-only call (`Config::read_only`, or a role scoped `ReadOnly` without `Commit`) also gets
+  `features.apps=false` and `features.browser_use_external=false`: connected apps and
+  account-level MCP tools can send room content to outside services. `allow_connected_apps =
+  true` in the agent's routing.toml entry lifts this, and only in a trusted room (#279).
 - `review::Supervisor` reads only a regular file with `nlink() == 1` and under `MAX_ROLLOUT`,
   validates the rollout name with `validate_name`, and refuses to replace existing session history.
 - It bounds the scratch session tree to depth 3 and 256 entries and refuses a symlinked `sessions` or

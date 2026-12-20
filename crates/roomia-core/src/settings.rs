@@ -1888,6 +1888,14 @@ pub const ROUTING_FIELDS: &[Row] = &[
         "the adapter’s default login directory",
     )
     .advanced(),
+    row(
+        "allow_connected_apps",
+        "Connected apps",
+        RowKind::Toggle,
+        "Lets a read-only call use the logged-in account's connected apps and account-level MCP tools, which can send room content to outside services.",
+        "false",
+    )
+    .advanced(),
 ];
 
 /// The Debug tab's rows: one section, "Debug options". Every future debug switch is a row here
