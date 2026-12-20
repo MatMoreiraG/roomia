@@ -1857,11 +1857,9 @@ mod tests {
     #[test]
     fn sandbox_root_isolates_ipc_and_session() {
         for (native, native_workspace) in [(false, false), (true, false), (true, true)] {
-            let args: Vec<_> = sandbox_root(native, native_workspace, BuildScratch::Disk)
-                .get_args()
-                .collect();
-            assert!(args.iter().any(|arg| *arg == "--unshare-ipc"));
-            assert!(args.iter().any(|arg| *arg == "--new-session"));
+            let wrapper = sandbox_root(native, native_workspace, BuildScratch::Disk);
+            assert!(wrapper.get_args().any(|arg| arg == "--unshare-ipc"));
+            assert!(wrapper.get_args().any(|arg| arg == "--new-session"));
         }
     }
 
