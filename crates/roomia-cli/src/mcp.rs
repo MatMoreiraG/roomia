@@ -403,7 +403,12 @@ fn dispatch(
         "tools/call" => {
             let mut reply = tool_reply.expect("tool ran before locking replies");
             // A wait first finds jobs, then reads their results once the reply can be sent.
-            if is_wait && let Ok(reply) = &mut reply {
+            // The unread-mail gate answers a wait with a string, not the wait's object; send
+            // that as it is instead of reading results from it.
+            if is_wait
+                && let Ok(reply @ Value::Object(_)) = &mut reply
+                && reply["finished"].is_array()
+            {
                 complete_wait(&Jobs::new(room), reply);
                 delivered = reply["finished"]
                     .as_array()
@@ -2742,6 +2747,47 @@ mod tests {
                     true,
                 );
                 assert_eq!(unread(&room), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn an_unread_mail_gate_answer_to_a_wait_is_sent_as_it_is() {
+        crate::with_test_home(
+            "mcp::tests::an_unread_mail_gate_answer_to_a_wait_is_sent_as_it_is",
+            |home| {
+                use roomia_core::mailbox::Envelope;
+                let room = Room::init(home.join("room")).unwrap();
+                // The gate is on unless ROOMIA_MAIL_GATE is off, and with_test_home clears the
+                // environment, so it fires here.
+                let mailbox = leader_mail::open(room.path()).unwrap();
+                assert_eq!(mailbox.deliver(Envelope::new("a job finished")).unwrap(), 1);
+
+                let connection = Connection::default();
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": "job_wait",
+                        "arguments": {"ids": ["id gate1"], "timeout_seconds": 0},
+                    },
+                });
+                let reply = std::cell::RefCell::new(Value::Null);
+                dispatch(&room, request, &connection, &|written| {
+                    *reply.borrow_mut() = written.unwrap();
+                    true
+                });
+                let text = reply.borrow()["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(
+                    text.starts_with(
+                        "Your call to job_wait was not run because you had unread mail"
+                    ),
+                    "{text}"
+                );
+                assert!(text.contains("a job finished"), "{text}");
+                assert_eq!(mailbox.mark().unwrap(), 1);
             },
         );
     }
