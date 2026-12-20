@@ -29,8 +29,9 @@ pub struct Account {
 /// CLI's primary; a registered account of one of these services leads in its own directory.
 pub const LEAD_SERVICES: [&str; 5] = ["claude", "codex", "opencode", "copilot", "agy"];
 
-/// Provider sign-in variables (subscription tokens and API keys) that roomia removes from a
-/// built-in call so another account's sign-in does not leak.
+/// Provider sign-in variables (subscription tokens, API keys, and the gateway and headers they go
+/// to) that roomia removes where a session of another account must not hand on its sign-in: the
+/// leader it starts and `claude setup-token`.
 pub const AUTH_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",

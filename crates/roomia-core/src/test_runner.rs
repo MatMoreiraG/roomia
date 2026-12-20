@@ -1203,8 +1203,9 @@ fn execute(
         .arg("-c")
         .arg(format!("{OOM_FIRST}exec 2>&1\n{script}"))
         .current_dir(dir);
-    // Merge tests must not see the caller's credentials: base allow list, the toolchain
-    // variables a build needs, then the room's explicit `opts.env`.
+    // Merge tests must not see the caller's credentials: the room's own `opts.env`, then the
+    // filter (base allow list and the toolchain variables a build needs), which also strips a
+    // proxy login from the room's values.
     command.envs(&opts.env);
     restrict_build_env(&mut command);
     if let Some(sandbox) = sandbox {

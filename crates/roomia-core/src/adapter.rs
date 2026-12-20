@@ -612,9 +612,9 @@ fn passed_value(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> Option<Option
 }
 
 /// Restrict the inherited environment of `cmd` to `BASE_ENV`, the variables starting with one of
-/// `prefixes` and those named in `names`. Variables already set (or removed) on `cmd` stay as they
-/// are. A URL among them keeps its host but loses any user name and password, see
-/// [`passed_value`].
+/// `prefixes` and those named in `names`. Variables already set (or removed) on `cmd` stay, but a
+/// proxy or mirror URL, inherited or set, keeps its host and loses any user name and password,
+/// see [`passed_value`]. Call it after everything else is set on `cmd`.
 ///
 /// The variables kept by a prefix or a name are set on `cmd` explicitly, so a sandbox that wraps
 /// it (which passes on only `BASE_ENV` and what the command sets) hands them on too.
@@ -663,7 +663,7 @@ pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[&str], names: &[&str])
 }
 
 /// Restricts `cmd` to what `adapter`'s own CLI reads, for a command roomia runs outside an agent
-/// call (a quota, catalog or login check), as [`Config::env_args`] does for a call.
+/// call (a quota or catalog check), as [`Config::env_args`] does for a call.
 pub(crate) fn restrict_for(cmd: &mut Command, adapter: &str) {
     let (prefixes, names) = adapter_env_allow(adapter);
     restrict_env(cmd, prefixes, names);
@@ -877,16 +877,16 @@ impl Config {
         // Agents get an allow list, never the caller's whole environment (credentials).
         let (prefixes, names) = adapter_env_allow(adapter);
         let names: Vec<&str> = names.iter().chain(ROOMIA_VARS).copied().collect();
-        restrict_env(cmd, prefixes, &names);
+        // Another account's directory gets none of the provider variables of the session roomia
+        // runs in (its sign-ins, gateway, Bedrock or Vertex settings), only what the account sets
+        // in `env` below. The primary's own directory keeps them.
+        let other_account = self.config_dir.as_deref().is_some_and(|dir| {
+            let dir = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+            quota::primary_dir(adapter).as_deref() != Some(dir.as_path())
+        });
+        restrict_env(cmd, if other_account { &[] } else { prefixes }, &names);
         for key in &self.env_remove {
             cmd.env_remove(key);
-        }
-        // Another account's directory: no sign-in of the session roomia runs in reaches it, only
-        // what the account sets in `env` below.
-        if self.config_dir.is_some() {
-            for key in crate::accounts::AUTH_VARS {
-                cmd.env_remove(key);
-            }
         }
         for (key, value) in &self.env.0 {
             cmd.env(key, value);
@@ -3905,6 +3905,16 @@ mod tests {
                     .contains("HTTPS_PROXY=HTTP://PROXY.INVALID:8080"),
                 "{name}:\n{out}"
             );
+        }
+        // The primary's own directory keeps the session's sign-in.
+        if let Some(dir) = quota::primary_dir("claude") {
+            let mut primary = printer();
+            Config {
+                config_dir: Some(dir),
+                ..Config::default()
+            }
+            .env_args(&mut primary, "claude");
+            assert!(run(&mut primary).contains("secret-oauth"));
         }
     }
 
