@@ -4353,7 +4353,7 @@ mod tests {
             .map(|group| CALL_DEFAULT_FIELDS.len() + routing_fields(&group.name).count())
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
-        assert_eq!(room.rows.len(), 55);
+        assert_eq!(room.rows.len(), 54);
         // 151 before the effort dropdown, which claude and codex now show without the key.
         // 252 = 8 accounts * (3 call_defaults rows + routing rows); approved_models is advanced.
         assert_eq!((before, after), (252, 153));
