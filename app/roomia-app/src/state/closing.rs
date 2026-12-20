@@ -191,6 +191,7 @@ mod tests {
             landed_outside: None,
             shell_deviations: None,
             access: None,
+            file_wait: None,
         }
     }
 

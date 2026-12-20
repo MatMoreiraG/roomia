@@ -2775,6 +2775,7 @@ impl Jobs {
             job.started = Utc::now();
             job.status = Status::Running;
             self.save(job)?;
+            remember_ahead(&mut working, job);
             *active += 1;
             remaining -= 1;
             busy += 1;
