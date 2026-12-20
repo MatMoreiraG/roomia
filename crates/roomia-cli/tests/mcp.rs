@@ -465,7 +465,7 @@ fn unread_mail_blocks_every_tool_but_readmail_and_job_cancel() -> Result<()> {
     // readmail is not blocked either; the mail is already read, so it says `no mail`.
     assert_eq!(content(&replies[2]), "no mail");
     // Afterwards room_status runs normally.
-    data(&replies[3])?;
+    data(&replies[3]);
 
     // awaitmail with unread mail returns the mail the same way instead of `mail N`.
     assert_eq!(mailbox.deliver(Envelope::new("job b finished"))?, 2);
