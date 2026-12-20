@@ -101,7 +101,8 @@ pub fn execute(action: Action) -> Result<()> {
 }
 
 /// `roomia plugin market refresh`: fetch the signed feeds with the keys pinned in this
-/// build, keep the verified copies and quarantine installed plugins that are revoked.
+/// build, keep the verified copies, quarantine installed plugins that are revoked and
+/// renew the lease of every other installed plugin.
 pub fn market_refresh(base: Option<&str>) -> Result<()> {
     let paths = Paths::user()?;
     let dir = paths.market();
@@ -137,6 +138,13 @@ pub fn market_refresh(base: Option<&str>) -> Result<()> {
             Err(error) => {
                 failures += 1;
                 eprintln!("could not remove the grants of revoked plugins: {error:#}");
+            }
+        }
+        match client::renew_installed(&paths, list, Utc::now()) {
+            Ok(renewed) => println!("renewed {} plugin lease(s)", renewed.len()),
+            Err(error) => {
+                failures += 1;
+                eprintln!("could not renew the plugin leases: {error:#}");
             }
         }
     }

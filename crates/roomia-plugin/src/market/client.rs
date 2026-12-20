@@ -514,6 +514,33 @@ pub fn quarantine_installed(
     })
 }
 
+/// Renew the lease of every installed plugin the list does not ban. The lease means
+/// "checked recently against the revocation list"; the grants themselves never change.
+/// A revoked plugin keeps its old lease and is never renewed. Returns the renewed
+/// plugin ids, in install order.
+pub fn renew_installed(
+    paths: &Paths,
+    revocations: &Revocations,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Vec<String>> {
+    let installed = install::list(paths)?;
+    let kept: Vec<_> = installed
+        .iter()
+        .filter(|plugin| revocations.check(plugin).is_ok())
+        .collect();
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    Grants::update(&paths.grants(), |grants| {
+        let mut done = Vec::new();
+        for plugin in kept {
+            grants.renew(plugin, now)?;
+            done.push(plugin.id.clone());
+        }
+        Ok(done)
+    })
+}
+
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -936,6 +963,71 @@ mod tests {
         server.publish(1, now());
         let report = refresh(&config(&keys, dir.path()), &server, now()).unwrap();
         assert!(report.errors().is_empty(), "{:?}", report.errors());
+    }
+
+    #[test]
+    fn a_verified_list_renews_the_leases_of_unbanned_installs_only() {
+        use crate::{grants::By, install::tests::folder};
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            install::Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        let hello = folder().unwrap();
+        install::Package::open(hello.path().as_os_str())
+            .unwrap()
+            .install(&paths, By::Terminal, &[])
+            .unwrap();
+        let bye = folder().unwrap();
+        let manifest_path = bye.path().join(crate::manifest::FILE_NAME);
+        let text = fs::read_to_string(&manifest_path)
+            .unwrap()
+            .replace("id = \"hello\"", "id = \"bye\"");
+        fs::write(&manifest_path, text).unwrap();
+        install::Package::open(bye.path().as_os_str())
+            .unwrap()
+            .install(&paths, By::Terminal, &[])
+            .unwrap();
+
+        let now = now();
+        let old = now - TimeDelta::days(10);
+        let installed = install::list(&paths).unwrap();
+        assert_eq!(installed.len(), 2);
+        Grants::update(&paths.grants(), |grants| {
+            for plugin in &installed {
+                grants.renew(plugin, old)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let text = format!(
+            "generated = 1\ntimestamp = '{}'\n[[revocations]]\nid = 'hello'\n\
+             reason = 'withdrawn'\n",
+            stamp(now)
+        );
+        let signature = key().sign(text.as_bytes()).to_bytes();
+        let list = revocation::verify(
+            &key().verifying_key(),
+            text.as_bytes(),
+            &signature,
+            State::Initialize(&state.path().join("revoked.state")),
+        )
+        .unwrap();
+
+        assert_eq!(quarantine_installed(&paths, &list).unwrap().len(), 1);
+        assert_eq!(
+            renew_installed(&paths, &list, now).unwrap(),
+            ["bye".to_owned()]
+        );
+        let grants = Grants::read(&paths.grants()).unwrap();
+        let installed = install::list(&paths).unwrap();
+        let manifest = |id: &str| installed.iter().find(|plugin| plugin.id == id).unwrap();
+        assert_eq!(grants.lease(manifest("bye")).unwrap().last_check, now);
+        assert!(grants.is_granted(manifest("bye"), "settings", now));
+        let hello = manifest("hello");
+        assert_eq!(grants.lease(hello).unwrap().last_check, old);
+        assert!(!grants.has_consent(hello, "settings"));
     }
 
     #[test]
