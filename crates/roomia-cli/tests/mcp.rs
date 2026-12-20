@@ -140,6 +140,12 @@ fn fixture_command(program: &str, fixture: &Path) -> Command {
         .env("TZ", "UTC")
         // The test disk may be small (tmpfs); the low-disk warning is tested in roomia-core.
         .env("ROOMIA_MIN_FREE_DISK", "0")
+        // Most tests drive tools while job finishes sit in the mailbox; the mail rule is tested
+        // where the fixture holds a `mail-gate-on` file.
+        .env(
+            "ROOMIA_MAIL_GATE",
+            if fixture.join("mail-gate-on").exists() { "on" } else { "off" },
+        )
         // The suite runs both ways: `ROOMIA_CALLS_RUNNER=detached cargo test` (comms C11).
         .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
         .stdin(Stdio::null())
@@ -424,6 +430,7 @@ fn unread_mail_blocks_every_tool_but_readmail_and_job_cancel() -> Result<()> {
 
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
+    fs::write(dir.path().join("mail-gate-on"), "")?;
     let mailbox = leader_mail::open(room.path())?;
     assert_eq!(mailbox.deliver(Envelope::new("job a finished"))?, 1);
 

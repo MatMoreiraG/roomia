@@ -1398,6 +1398,7 @@ fn call_tool(
     // (ROOMIA_ROLE set, as human_command checks) are not the leader and are not blocked.
     if !matches!(name, "readmail" | "job_cancel")
         && env::var_os("ROOMIA_ROLE").is_none()
+        && env::var("ROOMIA_MAIL_GATE").as_deref() != Ok("off")
         && leader_mail::has_unread(room.path())
     {
         let mail = leader_mail::read_text(room.path())?;
