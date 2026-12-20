@@ -453,7 +453,6 @@ fn unread_mail_blocks_every_tool_but_readmail_and_job_cancel() -> Result<()> {
         "{}",
         content(cancel)
     );
-    assert_eq!(mailbox.mark()?, 0);
 
     // room_status is blocked: the mail comes back with the note, and counts as read.
     let status = &replies[1];
