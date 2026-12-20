@@ -908,7 +908,12 @@ fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> 
     if !native {
         wrapper.arg("--disable-userns");
     }
-    wrapper.args(["--unshare-pid", "--die-with-parent"]);
+    wrapper.args([
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--die-with-parent",
+        "--new-session",
+    ]);
     if native_workspace {
         // Keep the provider's own workspace sandbox and login/session paths available.
         wrapper.args(["--bind", "/", "/", "--dev-bind", "/dev", "/dev"]);
@@ -1850,6 +1855,17 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_root_isolates_ipc_and_session() {
+        for (native, native_workspace) in [(false, false), (true, false), (true, true)] {
+            let args: Vec<_> = sandbox_root(native, native_workspace, BuildScratch::Disk)
+                .get_args()
+                .collect();
+            assert!(args.iter().any(|arg| *arg == "--unshare-ipc"));
+            assert!(args.iter().any(|arg| *arg == "--new-session"));
+        }
+    }
+
+    #[test]
     fn builds_bwrap_arguments() -> Result<()> {
         let mut cmd = Command::new("opencode");
         cmd.args(["run", "a prompt"])
@@ -1880,7 +1896,9 @@ mod tests {
                 "--unshare-user",
                 "--disable-userns",
                 "--unshare-pid",
+                "--unshare-ipc",
                 "--die-with-parent",
+                "--new-session",
                 "--ro-bind",
                 "/",
                 "/",
