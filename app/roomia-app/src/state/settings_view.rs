@@ -4355,12 +4355,12 @@ mod tests {
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
         assert_eq!(room.rows.len(), 54);
         // 151 before the effort dropdown, which claude and codex now show without the key.
-        // 252 = 8 accounts * (3 call_defaults rows + routing rows); approved_models is advanced.
-        assert_eq!((before, after), (252, 153));
-        // Claude and Codex each previously had 29 routing rows and two call-default rows.
+        // 260 = 8 accounts * (3 call_defaults rows + routing rows); approved_models is advanced.
+        assert_eq!((before, after), (260, 153));
+        // Claude and Codex each previously had 30 routing rows and two call-default rows.
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
-            assert_eq!(2 + routing_fields(name).count(), 31);
+            assert_eq!(2 + routing_fields(name).count(), 32);
             assert_eq!(group.rows.len(), 19, "{name}");
         }
         Ok(())
