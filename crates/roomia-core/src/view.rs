@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::{
+    access::JobAccess,
     accounts,
     adapter::{Effort, Usage},
     adapters::local::{Local, LocalSetup, LocalStatus},
@@ -167,6 +168,9 @@ pub struct JobView {
     /// are not seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_deviations: Option<crate::expected_shell::ShellDeviations>,
+    /// The file access the call declared (#227); absent when it declared none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<JobAccess>,
 }
 
 /// One job of a conversation: a session continued over several jobs reads as one history.

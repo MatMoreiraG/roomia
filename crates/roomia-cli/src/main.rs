@@ -259,6 +259,15 @@ enum Action {
         /// committed only inside these; others hold the merge for your review.
         #[arg(long = "path", value_name = "PATH")]
         paths: Vec<String>,
+        /// Workspace file or folder the job may edit. Repeatable.
+        #[arg(long = "edit", value_name = "PATH")]
+        edit: Vec<String>,
+        /// Workspace file or folder the job may move or rename. Repeatable.
+        #[arg(long = "move", value_name = "PATH")]
+        moved: Vec<String>,
+        /// Workspace file or folder the job may only read. Repeatable.
+        #[arg(long = "read", value_name = "PATH")]
+        read: Vec<String>,
         /// For a senior call: a shell command the agent is expected to run, as a prefix with a
         /// trailing * such as "cargo fmt*". Repeatable. A senior call with neither this nor
         /// --shell-free runs as junior when the agent accepts junior.
@@ -1781,6 +1790,9 @@ fn run(
             no_report,
             timeout,
             paths,
+            edit,
+            moved,
+            read,
             expected_shell,
             shell_free,
             background,
@@ -1806,6 +1818,7 @@ fn run(
             no_report,
             timeout,
             paths,
+            (edit, moved, read),
             (expected_shell, shell_free),
             background,
             continuation,
@@ -3051,6 +3064,7 @@ fn call_command(
     no_report: bool,
     timeout: Option<Duration>,
     paths: Vec<String>,
+    (edit, moved, read): (Vec<String>, Vec<String>, Vec<String>),
     (expected_shell, shell_free): (Vec<String>, Option<String>),
     background: bool,
     continuation: Option<Continue>,
@@ -3064,6 +3078,8 @@ fn call_command(
     can_delegate()?;
     let plan = calls::PlanMembership::from_cli(plan.as_deref(), reason.as_deref())?;
     let room = Room::open(room_path)?;
+    let workspace = room.workspace();
+    let access = roomia_core::access::JobAccess::declare(workspace.as_path(), edit, moved, read)?;
     let permissions = agent_roles(&room)?;
     if let Some(notice) = permissions["trust_notice"].as_str() {
         eprintln!(
@@ -3106,6 +3122,7 @@ fn call_command(
             no_report,
             timeout,
             paths,
+            access,
             background: background.then_some(true),
             continuation,
             from_saved,

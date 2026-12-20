@@ -555,6 +555,17 @@ On a pass, the queue skips its tests when the candidate is a fast-forward to the
 passed, 1 failed, 2 did not run. Fix rounds run under the same quota share watch as the first round (`GateCall::watch`). Left open: shared
 checkout jobs (`worktrees = false`) are not gated. Progress shows as the job's phase (`testing ...`, `fixing round N`). A job that changed no tracked file passes the check gate with 0 commands (`nothing_changed` in `crates/roomia-core/src/check.rs`); `roomia check` run by hand still keeps the root command fallback.
 
+Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace
+paths it may touch, separate from `paths` (which still only names new files a job checkout may
+commit). `roomia call` takes repeatable `--edit`, `--move` and `--read`; MCP `call_agent` takes an
+optional `access` object with `edit`, `move` and `read` arrays. Paths are validated like plan
+paths (relative inside the workspace, a trailing `/` marks a folder, at most 200 entries); a path
+in both `move` and `edit` counts as a move. The job record keeps `access: {edit, move, read,
+shared}`; a declared edit of `Cargo.lock`, `crates/NOTES.md`, `docs/themes.md` or any `mod.rs`
+lands in `shared` (`SHARED_FILES`), the hot-file class the merge resolves without holding other
+jobs back. The receipt and each `room_status` job entry show `access` when one was declared. Only
+the declaration is recorded so far; scheduling reads it in a later slice.
+
 ## Goal plans
 
 `roomia plan propose GOAL PATH...` and MCP `plan {goal, paths, tier?, kind?, max_tasks?}`

@@ -54,6 +54,9 @@ pub fn job_entry(job: &JobView) -> Value {
     if let Some(phase) = &job.phase {
         entry["phase"] = json!(phase);
     }
+    if let Some(access) = job.access.as_ref().filter(|access| !access.is_empty()) {
+        entry["access"] = json!(access);
+    }
     entry
 }
 
