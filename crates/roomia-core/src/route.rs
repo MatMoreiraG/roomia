@@ -39,6 +39,8 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # config_dir = "~/path/to/login" gives an instance a separate account.
 # allow_connected_apps = true lets a read-only call use the logged-in account's connected
 # apps and account-level MCP tools, which can send room content to outside services.
+# conversation = true allows a declared back-and-forth conversation between leader and agent.
+# conversation_round_trips = 8 sets the round-trip limit (1..=200); conversation_on_limit = "cancel" or "ask".
 # limits caps account usage at the start of a call. Omitted windows have no cap.
 
 [opencode]
@@ -218,6 +220,41 @@ pub enum LocalPower {
     Always,
 }
 
+pub const DEFAULT_CONVERSATION_ROUND_TRIPS: u32 = 8;
+pub const MIN_CONVERSATION_ROUND_TRIPS: u32 = 1;
+pub const MAX_CONVERSATION_ROUND_TRIPS: u32 = 200;
+
+/// What happens when a conversation reaches its `conversation_round_trips` limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConversationOnLimit {
+    /// Stop the conversation when the limit is reached.
+    #[default]
+    Cancel,
+    /// Open an approval card for each extra round trip.
+    Ask,
+}
+
+impl ConversationOnLimit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Ask => "ask",
+        }
+    }
+}
+
+impl FromStr for ConversationOnLimit {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "cancel" => Ok(Self::Cancel),
+            "ask" => Ok(Self::Ask),
+            _ => bail!("conversation_on_limit must be cancel or ask"),
+        }
+    }
+}
+
 pub const NO_AGENTS_INSTALLED: &str = "No agent is installed; no eligible installed agent CLI was found. Roomia looked for these agent CLIs: claude, codex, agy, opencode, copilot, cursor, devin. See the README for installation instructions.";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,6 +272,9 @@ struct Strength {
     /// user-wide pin registry. The flag is the owner's record; other rooms read the registry.
     pinned: bool,
     allow_connected_apps: bool,
+    conversation: bool,
+    conversation_round_trips: u32,
+    conversation_on_limit: ConversationOnLimit,
     models: Option<Vec<String>>,
     calls: Overrides,
     args: Vec<String>,
@@ -285,6 +325,9 @@ impl Default for Settings {
                         weight,
                         pinned: false,
                         allow_connected_apps: false,
+                        conversation: false,
+                        conversation_round_trips: DEFAULT_CONVERSATION_ROUND_TRIPS,
+                        conversation_on_limit: ConversationOnLimit::default(),
                         models: None,
                         calls: Overrides::default(),
                         args: Vec::new(),
@@ -449,6 +492,32 @@ impl Settings {
             .is_some_and(|entry| entry.allow_connected_apps)
     }
 
+    /// `conversation` in the agent's table: this account allows a declared back-and-forth
+    /// conversation between the leader and the agent.
+    pub fn conversation(&self, agent: &str) -> bool {
+        self.0.get(agent).is_some_and(|entry| entry.conversation)
+    }
+
+    /// `conversation_round_trips` in the agent's table: round trips allowed before the limit
+    /// triggers (`1..=200`, default `8`).
+    pub fn conversation_round_trips(&self, agent: &str) -> u32 {
+        self.0
+            .get(agent)
+            .map_or(DEFAULT_CONVERSATION_ROUND_TRIPS, |entry| {
+                entry.conversation_round_trips
+            })
+    }
+
+    /// `conversation_on_limit` in the agent's table: what happens when the round-trip limit is
+    /// reached (`cancel` or `ask`, default `cancel`).
+    pub fn conversation_on_limit(&self, agent: &str) -> ConversationOnLimit {
+        self.0
+            .get(agent)
+            .map_or(ConversationOnLimit::default(), |entry| {
+                entry.conversation_on_limit
+            })
+    }
+
     pub fn effort(&self, agent: &str) -> Option<Effort> {
         self.0.get(agent)?.effort
     }
@@ -594,6 +663,9 @@ impl Settings {
             }
             if entry.allow_connected_apps && entry.adapter == "codex" {
                 ignored.push(format!("{agent}.allow_connected_apps"));
+            }
+            if entry.conversation {
+                ignored.push(format!("{agent}.conversation"));
             }
         }
         if room.default_junior == Access::Shared {
@@ -762,6 +834,19 @@ impl Settings {
                 strength.pinned = field(&mut table, "pinned")?.unwrap_or(false);
                 strength.allow_connected_apps = field(&mut table, "allow_connected_apps")?
                     .unwrap_or(strength.allow_connected_apps);
+                strength.conversation =
+                    field(&mut table, "conversation")?.unwrap_or(strength.conversation);
+                if let Some(round_trips) = field::<i64>(&mut table, "conversation_round_trips")? {
+                    ensure!(
+                        (i64::from(MIN_CONVERSATION_ROUND_TRIPS)
+                            ..=i64::from(MAX_CONVERSATION_ROUND_TRIPS))
+                            .contains(&round_trips),
+                        "conversation_round_trips must be an integer from {MIN_CONVERSATION_ROUND_TRIPS} to {MAX_CONVERSATION_ROUND_TRIPS}"
+                    );
+                    strength.conversation_round_trips = round_trips as u32;
+                }
+                strength.conversation_on_limit = parsed(&mut table, "conversation_on_limit")?
+                    .unwrap_or(strength.conversation_on_limit);
                 if let Some(tiers) = field::<Vec<Tier>>(&mut table, "tiers")? {
                     strength.tiers = tiers;
                 } else {
@@ -2280,5 +2365,62 @@ model = 'example/claude' # Legacy key, ignored
         )?;
         assert_eq!(decision.agent, "codex");
         Ok(())
+    }
+
+    #[test]
+    fn conversation_settings_default_and_parse_valid_values() -> Result<()> {
+        let defaults = Settings::parse("")?;
+        assert!(!defaults.conversation("codex"));
+        assert_eq!(defaults.conversation_round_trips("codex"), 8);
+        assert_eq!(
+            defaults.conversation_on_limit("codex"),
+            ConversationOnLimit::Cancel
+        );
+
+        let configured = Settings::parse(
+            "[codex]\nconversation = true\nconversation_round_trips = 25\nconversation_on_limit = \"ask\"\n\
+             [claude]\nconversation = true\nconversation_round_trips = 1\nconversation_on_limit = \"cancel\"\n\
+             [agy]\nconversation_round_trips = 200\n",
+        )?;
+        assert!(configured.conversation("codex"));
+        assert_eq!(configured.conversation_round_trips("codex"), 25);
+        assert_eq!(
+            configured.conversation_on_limit("codex"),
+            ConversationOnLimit::Ask
+        );
+        assert!(configured.conversation("claude"));
+        assert_eq!(configured.conversation_round_trips("claude"), 1);
+        assert_eq!(
+            configured.conversation_on_limit("claude"),
+            ConversationOnLimit::Cancel
+        );
+        assert!(!configured.conversation("agy"));
+        assert_eq!(configured.conversation_round_trips("agy"), 200);
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_settings_refuse_invalid_values() {
+        let bad_on_limit = Settings::parse("[codex]\nconversation_on_limit = \"pause\"\n")
+            .err()
+            .expect("unknown conversation_on_limit must fail");
+        let message = format!("{bad_on_limit:#}");
+        assert!(message.contains("conversation_on_limit"), "{message}");
+        assert!(
+            message.contains("cancel") && message.contains("ask"),
+            "{message}"
+        );
+
+        for invalid in [0, -1, 201] {
+            let err = Settings::parse(&format!("[codex]\nconversation_round_trips = {invalid}\n"))
+                .err()
+                .expect("out-of-range conversation_round_trips must fail");
+            let message = format!("{err:#}");
+            assert!(message.contains("conversation_round_trips"), "{message}");
+            assert!(
+                message.contains("1") && message.contains("200"),
+                "{message}"
+            );
+        }
     }
 }

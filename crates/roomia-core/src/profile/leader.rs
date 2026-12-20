@@ -89,7 +89,10 @@ pub fn never_offered(setting: &str) -> Option<&'static str> {
             | "lock_role"
             | "roles"
             | "args"
-            | "allow_connected_apps",
+            | "allow_connected_apps"
+            | "conversation"
+            | "conversation_round_trips"
+            | "conversation_on_limit",
         ] => Some(PERMISSION),
         ["merge", key] if !MERGE_TESTS.contains(key) => Some(MERGE),
         _ => None,

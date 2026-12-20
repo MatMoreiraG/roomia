@@ -1896,6 +1896,30 @@ pub const ROUTING_FIELDS: &[Row] = &[
         "false",
     )
     .advanced(),
+    row(
+        "conversation",
+        "Conversation mode",
+        RowKind::Toggle,
+        "Allow a declared back-and-forth conversation between the leader and this agent.",
+        "false",
+    )
+    .advanced(),
+    row(
+        "conversation_round_trips",
+        "Conversation round trips",
+        RowKind::Whole,
+        "Maximum leader-and-agent round trips allowed in a conversation (1 to 200).",
+        "8",
+    )
+    .advanced(),
+    row(
+        "conversation_on_limit",
+        "At conversation limit",
+        RowKind::Choice(&["cancel", "ask"]),
+        "What happens when a conversation reaches its round-trip limit: cancel, or ask for approval per extra round trip.",
+        "cancel",
+    )
+    .advanced(),
 ];
 
 /// The Debug tab's rows: one section, "Debug options". Every future debug switch is a row here
