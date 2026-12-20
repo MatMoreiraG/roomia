@@ -1173,7 +1173,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "readmail",
-            "Leader only. Read your unread mail: the job, spend and other notices roomia put in your mailbox, in order, then they count as read. Replies `no mail` when there is none. Run it when a notice says `mail N`.",
+            "Leader only. Read your unread mail: the job, spend and other notices roomia put in your mailbox, in order, then they count as read. Replies `no mail` when there is none. Run it when a notice says `mail N`. While mail is unread, every other tool except job_cancel returns the mail first instead of running.",
             json!({}),
             &[],
         ),
@@ -1392,6 +1392,21 @@ fn call_tool(
         write,
         rpc_id,
     };
+
+    // While the leader's mailbox holds unread mail, every tool but readmail and job_cancel
+    // returns the mail instead of running; returning it counts as reading it. Called agents
+    // (ROOMIA_ROLE set, as human_command checks) are not the leader and are not blocked.
+    if !matches!(name, "readmail" | "job_cancel")
+        && env::var_os("ROOMIA_ROLE").is_none()
+        && env::var("ROOMIA_MAIL_GATE").as_deref() != Ok("off")
+        && leader_mail::has_unread(room.path())
+    {
+        let mail = leader_mail::read_text(room.path())?;
+        return Ok(Value::String(format!(
+            "Your call to {name} was not run because you had unread mail. \
+             Read it above, then call again.\n{mail}"
+        )));
+    }
 
     if name == "job_continue" {
         // One door (C11): continuing is a call_agent call with `continue` set to the job.
@@ -2675,6 +2690,8 @@ mod tests {
                 let room = Room::init(home.join("room")).unwrap();
                 finished_fixture(&room, "dlv2");
                 finished_fixture(&room, "dlv3");
+                roomia_core::jobs::Jobs::new(&room).sync_events(true).unwrap();
+                roomia_core::leader_mail::read_text(room.path()).unwrap();
                 ask(&room, "job_result", json!({"id": "id dlv2"}), false);
                 ask(
                     &room,
@@ -2814,6 +2831,7 @@ mod tests {
                 finished_fixture(&room, "inb2");
                 finished_fixture(&room, "inb3");
                 Jobs::new(&room).sync_events(true).unwrap();
+                roomia_core::leader_mail::read_text(room.path()).unwrap();
                 ask(&room, "job_result", json!({"id": "id inb2"}), true);
                 let inbox = Jobs::new(&room).inbox(true).unwrap();
                 assert_eq!(inbox.already_delivered, ["inb2"]);

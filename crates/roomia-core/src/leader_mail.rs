@@ -111,6 +111,13 @@ pub fn mail_for(room: &Path, seq: u64) -> Option<u64> {
     (state.seq >= seq && state.mail > mailbox.mark().ok()?).then_some(state.mail)
 }
 
+/// True while the mailbox holds unread messages.
+pub fn has_unread(room: &Path) -> bool {
+    open(room)
+        .and_then(|mailbox| mailbox.pending_number())
+        .is_ok_and(|pending| pending.is_some())
+}
+
 /// `roomia mail read` and the MCP tool `readmail`: the unread messages as text, or `no mail`.
 pub fn read_text(room: &Path) -> Result<String> {
     let messages = open(room)?.read()?;

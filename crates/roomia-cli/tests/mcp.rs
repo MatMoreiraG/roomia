@@ -140,6 +140,12 @@ fn fixture_command(program: &str, fixture: &Path) -> Command {
         .env("TZ", "UTC")
         // The test disk may be small (tmpfs); the low-disk warning is tested in roomia-core.
         .env("ROOMIA_MIN_FREE_DISK", "0")
+        // Most tests drive tools while job finishes sit in the mailbox; the mail rule is tested
+        // where the fixture holds a `mail-gate-on` file.
+        .env(
+            "ROOMIA_MAIL_GATE",
+            if fixture.join("mail-gate-on").exists() { "on" } else { "off" },
+        )
         // The suite runs both ways: `ROOMIA_CALLS_RUNNER=detached cargo test` (comms C11).
         .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
         .stdin(Stdio::null())
@@ -415,6 +421,79 @@ fn awaitmail_and_the_cli_share_the_waiter_and_leave_mail_for_readmail() -> Resul
     assert_eq!(content(&bad_args), "awaitmail takes no arguments");
     drop(input);
     assert!(child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn unread_mail_blocks_every_tool_but_readmail_and_job_cancel() -> Result<()> {
+    use roomia_core::{leader_mail, mailbox::Envelope};
+
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(dir.path().join("mail-gate-on"), "")?;
+    let mailbox = leader_mail::open(room.path())?;
+    assert_eq!(mailbox.deliver(Envelope::new("job a finished"))?, 1);
+
+    // job_cancel is not blocked: it runs and fails on the unknown job, leaving the mail unread.
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "job_cancel", json!({"id": "no-such-job"})),
+            tool(2, "room_status", json!({"compact": true})),
+            tool(3, "readmail", json!({})),
+            tool(4, "room_status", json!({"compact": true})),
+        ],
+        false,
+    )?;
+    let cancel = &replies[0];
+    assert_eq!(cancel["result"]["isError"], true);
+    assert!(
+        !content(cancel).contains("unread mail"),
+        "{}",
+        content(cancel)
+    );
+
+    // room_status is blocked: the mail comes back with the note, and counts as read.
+    let status = &replies[1];
+    assert_eq!(status["result"]["isError"], false);
+    let text = content(status);
+    assert!(
+        text.starts_with(
+            "Your call to room_status was not run because you had unread mail. \
+             Read it above, then call again.\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("job a finished"), "{text}");
+    assert_eq!(mailbox.mark()?, 1);
+
+    // readmail is not blocked either; the mail is already read, so it says `no mail`.
+    assert_eq!(content(&replies[2]), "no mail");
+    // Afterwards room_status runs normally.
+    data(&replies[3]);
+
+    // awaitmail with unread mail returns the mail the same way instead of `mail N`.
+    assert_eq!(mailbox.deliver(Envelope::new("job b finished"))?, 2);
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "awaitmail", json!({})),
+            tool(2, "readmail", json!({})),
+        ],
+        false,
+    )?;
+    let awaited = content(&replies[0]);
+    assert!(
+        awaited.starts_with(
+            "Your call to awaitmail was not run because you had unread mail. \
+             Read it above, then call again.\n"
+        ),
+        "{awaited}"
+    );
+    assert!(awaited.contains("job b finished"), "{awaited}");
+    assert_eq!(content(&replies[1]), "no mail");
     Ok(())
 }
 
