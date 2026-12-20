@@ -1031,6 +1031,7 @@ impl Worktree {
                 "-z",
                 "--untracked-files=all",
                 "--no-renames",
+                "--ignore-submodules=dirty",
             ],
         )?;
         let mut paths = Vec::new();
@@ -1176,48 +1177,46 @@ impl Worktree {
         // Worktrees are made only for checkouts without submodules, so a Git link came from the
         // job. A plain `git status` in the checkout, as the recovery text suggests, would run
         // Git inside that repository with its configuration.
-        let committed = [
-            "diff-tree",
-            "-r",
-            "-z",
-            "--raw",
-            "--no-renames",
-            &self.base,
-            "HEAD",
-        ];
+        // The starting commit has neither, so a diff against it finds every committed link
+        // without listing the whole tree. On the command line, `--ignore-submodules=none` wins
+        // over a `.gitmodules` that would hide one.
+        let committed = worktree_git(
+            &self.path,
+            [
+                "diff-tree",
+                "-r",
+                "-z",
+                "--raw",
+                "--no-renames",
+                "--ignore-submodules=none",
+                &self.base,
+                "HEAD",
+            ],
+        )?;
         ensure!(
-            self.gitlinks(&committed)?.is_empty() && self.staged_gitlinks()?.is_empty(),
+            !self.path.join(".gitmodules").exists()
+                && !committed
+                    .stdout
+                    .split(|byte| *byte == 0)
+                    .any(|field| field.starts_with(b":") && field.get(8..15) == Some(b"160000 "))
+                && self.staged_gitlinks()?.is_empty(),
             "the job put a Git repository (a submodule) in its checkout"
         );
         Ok(())
     }
 
-    /// The paths a raw diff (`args`, with `-z`) gives a Git link. The starting commit has none,
-    /// so comparing against it finds every one without listing the whole tree.
-    fn gitlinks(&self, args: &[&str]) -> Result<Vec<PathBuf>> {
-        let output = worktree_git(&self.path, args)?;
-        let mut fields = output.stdout.split(|byte| *byte == 0);
-        let mut links = Vec::new();
-        while let Some(header) = fields.next() {
-            if header.starts_with(b":") {
-                let path = fields.next().unwrap_or_default();
-                if header.split(|byte| *byte == b' ').nth(1) == Some(b"160000") {
-                    links.push(roomia_platform::fs::path_from_bytes(path).into_owned());
-                }
-            }
-        }
-        Ok(links)
-    }
-
+    /// Paths with a Git link in the index, conflict stages included.
     fn staged_gitlinks(&self) -> Result<Vec<PathBuf>> {
-        self.gitlinks(&[
-            "diff-index",
-            "--cached",
-            "-z",
-            "--raw",
-            "--no-renames",
-            "HEAD",
-        ])
+        let output = worktree_git(&self.path, ["ls-files", "--stage", "-z"])?;
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| entry.starts_with(b"160000 "))
+            .filter_map(|entry| {
+                let tab = entry.iter().position(|byte| *byte == b'\t')?;
+                Some(roomia_platform::fs::path_from_bytes(&entry[tab + 1..]).into_owned())
+            })
+            .collect())
     }
 
     /// Puts back the HEAD version of each path roomia's own `git add` just recorded as a Git
@@ -1723,6 +1722,8 @@ impl Worktree {
     /// kept for review and ignored ones (build output). Returns whether anything had to be
     /// undone.
     pub(crate) fn discard_check_leftovers(&self) -> Result<bool> {
+        // The check's test commands could write the whole checkout.
+        self.verify_git()?;
         let kept: BTreeSet<PathBuf> = self.kept_paths().into_iter().collect();
         let output = status(&self.path, false)?;
         let mut dirty = false;
@@ -3008,6 +3009,7 @@ fn dirty_tracked(project: &Path) -> Result<BTreeSet<Vec<u8>>> {
             "--porcelain=v1",
             "-z",
             "--untracked-files=no",
+            "--ignore-submodules=dirty",
             "--no-renames",
         ],
     )?;
@@ -3384,7 +3386,14 @@ fn ensure_idle(git_dir: &Path) -> Result<()> {
 }
 
 fn status(path: &Path, ignored: bool) -> Result<Vec<u8>> {
-    let mut args = vec!["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+    // `.gitmodules` can name a submodule's own `ignore`; only the command line wins over it.
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=dirty",
+    ];
     if ignored {
         args.push("--ignored=matching");
     }
@@ -3472,7 +3481,15 @@ pub fn changed_in_checkout(dir: &Path, base: Option<&str>) -> Result<Vec<PathBuf
     let base = base.unwrap_or("HEAD");
     let tracked = worktree_git(
         dir,
-        ["diff", "--name-only", "-z", "--no-renames", base, "--"],
+        [
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            base,
+            "--",
+        ],
     )?;
     let untracked = worktree_git(dir, ["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut paths = nul_paths(&tracked.stdout);
@@ -3602,16 +3619,25 @@ pub(crate) fn git_command(path: &Path) -> Command {
     ] {
         cmd.env_remove(key);
     }
-    // `programs::git` finds a repository without `.git` (bare) only when it is named. Roomia's
-    // own are exactly `<state>/worktrees/<key>/git`: a job's common Git directory and the
-    // integration repository. Nothing inside a job checkout has that shape.
-    if path.file_name() == Some(OsStr::new("git"))
-        && let Some(key) = path.parent()
-        && state::base_path()
-            .and_then(|base| Ok(roomia_platform::fs::canonicalize(base.join("worktrees"))?))
-            .is_ok_and(|worktrees| key.parent() == Some(worktrees.as_path()))
+    // Roomia names its own Git folders under `<state>/worktrees/<key>/` instead of letting
+    // Git look for them. `git` is a job's common Git directory or the integration repository,
+    // both bare, which `programs::git` finds only when named. In a job `checkout` the `.git`
+    // file is the job's to write (the check's test commands too), so its admin folder is
+    // named directly; verify_admin checks what that folder points to.
+    let worktrees = state::base_path()
+        .and_then(|base| Ok(roomia_platform::fs::canonicalize(base.join("worktrees"))?));
+    if let Ok(worktrees) = worktrees
+        && let Some(dir) = path
+            .ancestors()
+            .find(|dir| dir.parent().and_then(Path::parent) == Some(worktrees.as_path()))
+        && let Some(key) = dir.parent()
     {
-        cmd.env("GIT_DIR", path);
+        let admin = key.join("git/worktrees/checkout");
+        if dir == path && dir.file_name() == Some(OsStr::new("git")) {
+            cmd.env("GIT_DIR", path);
+        } else if dir.file_name() == Some(OsStr::new("checkout")) && admin.is_dir() {
+            cmd.env("GIT_DIR", admin).env("GIT_WORK_TREE", dir);
+        }
     }
     cmd
 }
@@ -4894,11 +4920,24 @@ mod tests {
         // `git status` would run Git in it, with its own configuration.
         let inner = tree.path.join("inner");
         fs::create_dir(&inner)?;
-        worktree_git(&inner, ["init", "-q"])?;
+        // The job's own Git, which finds the repository it made (roomia's names the checkout).
+        let job_git = |args: &[&str]| -> Result<()> {
+            let output = crate::test_git(&inner)
+                .current_dir(&inner)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@localhost")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@localhost")
+                .args(args)
+                .output()?;
+            ensure!(output.status.success(), "git {args:?} failed");
+            Ok(())
+        };
+        job_git(&["init", "-q"])?;
         fs::write(inner.join("f"), "f\n")?;
-        worktree_git(&inner, ["add", "f"])?;
-        worktree_git(&inner, ["commit", "-qm", "inner"])?;
-        worktree_git(&inner, ["config", "filter.x.clean", "false"])?;
+        job_git(&["add", "f"])?;
+        job_git(&["commit", "-qm", "inner"])?;
+        job_git(&["config", "filter.x.clean", "false"])?;
         worktree_git(&tree.path, ["add", "inner"])?;
         let refused = |tree: &Worktree| {
             tree.verify_admin()
@@ -4921,6 +4960,22 @@ mod tests {
         );
         assert!(!tree_of("HEAD")?.contains("160000"));
         tree.verify_admin()?;
+        // A `.gitmodules` that would hide a link, and a `.git` file redirected by the job:
+        // roomia's own Git still names the checkout's admin folder.
+        fs::write(
+            tree.path.join(".gitmodules"),
+            "[submodule \"x\"]\n\tpath = x\n",
+        )?;
+        assert!(refused(&tree));
+        fs::remove_file(tree.path.join(".gitmodules"))?;
+        let link = fs::read_to_string(tree.path.join(".git"))?;
+        fs::write(tree.path.join(".git"), "gitdir: /elsewhere\n")?;
+        assert_eq!(
+            Path::new(&git_text(&tree.path, &["rev-parse", "--absolute-git-dir"])?),
+            git_dir
+        );
+        assert!(tree.verify_admin().is_err());
+        fs::write(tree.path.join(".git"), link)?;
         // A link the job committed itself.
         worktree_git(&tree.path, ["add", "seed"])?;
         worktree_git(&tree.path, ["commit", "-qm", "link"])?;
@@ -6108,10 +6163,12 @@ mod tests {
         fs::create_dir_all(job.path.join("docs/target"))?;
         fs::write(job.path.join("docs/target/page.md"), "a page\n")?;
         // A clone the agent made inside its checkout: never added, only reported.
-        let nested = job.path.join("vendor/lib");
-        fs::create_dir_all(&nested)?;
-        worktree_git(&nested, ["init", "-q", "-b", "main"])?;
-        commit_file(&nested, "lib.rs", "nested\n")?;
+        // Made outside: roomia's own Git in the checkout names the checkout's repository.
+        let outside = tempfile::tempdir()?;
+        worktree_git(outside.path(), ["init", "-q", "-b", "main"])?;
+        commit_file(outside.path(), "lib.rs", "nested\n")?;
+        fs::create_dir_all(job.path.join("vendor"))?;
+        fs::rename(outside.path(), job.path.join("vendor/lib"))?;
 
         let work = job.save_stop_with(&room, "nested", Duration::ZERO)?;
 
@@ -6138,7 +6195,7 @@ mod tests {
         );
         // Left in the checkout untouched.
         assert!(job.path.join("target/debug/out").is_file());
-        assert!(nested.join(".git").is_dir());
+        assert!(job.path.join("vendor/lib/.git").is_dir());
         Ok(())
     }
 

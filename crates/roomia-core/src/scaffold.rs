@@ -1197,6 +1197,7 @@ fn git_renames(workspace: &Path, base: &str) -> Vec<(String, String)> {
                 "-z",
                 "-M",
                 "--no-ext-diff",
+                "--ignore-submodules=dirty",
                 "--relative",
             ])
             .arg(base)
