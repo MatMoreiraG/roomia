@@ -409,7 +409,6 @@ pub struct OnFinishSettings {
     pub leave_after: f64,
     /// `short`, `normal` (the default), or `full`.
     pub verbosity: String,
-    pub phone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,7 +554,6 @@ impl Default for OnFinishSettings {
             channel: false,
             leave_after: 2.0,
             verbosity: "normal".into(),
-            phone: false,
         }
     }
 }
@@ -999,14 +997,6 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["short", "normal", "full"]),
         applies: Applies::Live,
         help: "Sets how much detail background-job notices carry: `short` (job id and state on one line), `normal` (the default), or `full` (normal plus diff stat and check counts).",
-        advanced: false,
-    },
-    Field {
-        key: "on_finish.phone",
-        label: "Send job notices to phone",
-        kind: Kind::Bool,
-        applies: Applies::Live,
-        help: "Also sends background-job completion notices to the phone channel; the default is `false`.",
         advanced: false,
     },
     Field {
@@ -3317,7 +3307,7 @@ report = false
                 "must be one of short, normal, full",
             ),
             (
-                "{\"on_finish\": {\"phone\": \"yes\"}}",
+                "{\"on_finish\": {\"report\": \"yes\"}}",
                 "must be true or false",
             ),
             ("[1, 2]", "one JSON object"),
@@ -3412,7 +3402,7 @@ report = false
                 "chairs": {"claude": 2},
                 "statusline": {"keep_prompts": 3, "keep_minutes": 8.5, "icons": "text",
                     "default_models": {"claude": "sonnet"}},
-                "on_finish": {"report": false, "leave_after": 4.5, "verbosity": "short", "phone": true}}"#,
+                "on_finish": {"report": false, "leave_after": 4.5, "verbosity": "short"}}"#,
         );
         let file = SettingsFile::load(&path).unwrap();
         assert!(file.unknown().is_empty());
@@ -3424,9 +3414,7 @@ report = false
         assert_eq!(file.settings().statusline.keep_minutes, 8.5);
         assert_eq!(file.settings().statusline.icons, "text");
         assert_eq!(file.settings().on_finish.verbosity, "short");
-        assert!(file.settings().on_finish.phone);
         assert_eq!(OnFinishSettings::default().verbosity, "normal");
-        assert!(!OnFinishSettings::default().phone);
         assert_eq!(
             file.settings()
                 .statusline

@@ -67,8 +67,6 @@ pub struct Config {
     pub on_finish_channel: bool,
     /// `[on_finish] verbosity`: detail level for background-job notices.
     pub on_finish_verbosity: NoticeVerbosity,
-    /// `[on_finish] phone`: also send background-job notices to the phone channel.
-    pub on_finish_phone: bool,
     /// `[on_finish] leave_after`: with `report` on, minutes a finished job stays on the status
     /// line after the leader read its result.
     pub leave_after_read_minutes: f64,
@@ -99,7 +97,6 @@ impl Default for Config {
             on_finish_report: true,
             on_finish_channel: false,
             on_finish_verbosity: NoticeVerbosity::Normal,
-            on_finish_phone: false,
             leave_after_read_minutes: 2.0,
             show_quota: true,
             show_role: true,
@@ -196,9 +193,6 @@ impl Config {
             && let Some(verbosity) = NoticeVerbosity::parse(&value)
         {
             self.on_finish_verbosity = verbosity;
-        }
-        if let Ok(Some(value)) = field(&mut table, "phone") {
-            self.on_finish_phone = value;
         }
         if let Ok(Some(value)) = field::<f64>(&mut table, "leave_after")
             && value.is_finite()
@@ -599,12 +593,8 @@ mod tests {
             .unwrap();
         assert!(config.on_finish_report && config.leave_after_read_minutes == 5.0);
         assert_eq!(config.on_finish_verbosity, NoticeVerbosity::Normal);
-        assert!(!config.on_finish_phone);
-        config
-            .apply("[on_finish]\nverbosity = \"full\"\nphone = true")
-            .unwrap();
+        config.apply("[on_finish]\nverbosity = \"full\"").unwrap();
         assert_eq!(config.on_finish_verbosity, NoticeVerbosity::Full);
-        assert!(config.on_finish_phone);
         config
             .apply("[on_finish]\nverbosity = \"unknown\"")
             .unwrap();

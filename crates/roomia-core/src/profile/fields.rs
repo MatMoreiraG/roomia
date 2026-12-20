@@ -502,15 +502,6 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Detail level of background-job completion notices.",
     },
     RoomField {
-        key: "on_finish.phone",
-        section: "on_finish",
-        label: "Send job notices to phone",
-        kind: FieldKind::Bool,
-        applies: Applies::Live,
-        default: DefaultValue::Bool(false),
-        help: "Also send background-job completion notices to the phone channel (off by default).",
-    },
-    RoomField {
         key: "statusline.dismiss",
         section: "statusline",
         label: "Status line dismiss mode",
