@@ -238,7 +238,7 @@ fn line_count(bytes: &[u8]) -> usize {
 }
 
 fn tracked_paths(workspace: &Path) -> Result<Vec<String>> {
-    let output = std::process::Command::new("git")
+    let output = roomia_platform::programs::git()
         .args(["ls-files", "-z"])
         .current_dir(workspace)
         .output()

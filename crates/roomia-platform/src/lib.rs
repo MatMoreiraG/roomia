@@ -1114,9 +1114,11 @@ pub mod programs {
     /// - the programs Git starts itself (`ssh`, `gpg`, `git-lfs`) come from Git's own folder and
     ///   the install folders only, never from `PATH` or `GIT_EXEC_PATH`;
     /// - hooks and the file-system monitor, both programs a checkout can name, are turned off.
+    ///   The hooks folder is an absolute path no user can create (Git would read a relative one,
+    ///   such as Windows' `NUL`, inside the checkout).
     ///
-    /// A checkout's diff drivers are turned off where Git would run them (`--no-ext-diff`,
-    /// `--no-textconv` on each `git diff`).
+    /// Diff drivers run only for a patch, and every `git diff` that prints one passes
+    /// `--no-ext-diff --no-textconv`.
     pub fn git() -> Command {
         let missing = if cfg!(windows) {
             r"C:\roomia-found-no-git\git.exe"
@@ -1129,16 +1131,35 @@ pub mod programs {
             cmd.env("PATH", path);
         }
         cmd.env_remove("GIT_EXEC_PATH");
-        let hooks = format!("core.hooksPath={}", crate::dirs::null_device().display());
+        let hooks = format!("core.hooksPath={}", no_hooks().display());
         cmd.args(["-c", &hooks, "-c", "core.fsmonitor=false"]);
         cmd
     }
 
+    /// `/dev/null` on Unix; on Windows a folder under the system folder that doesn't exist and
+    /// only an administrator could create.
+    fn no_hooks() -> PathBuf {
+        if cfg!(windows) {
+            std::env::var_os("SystemRoot")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+                .join("roomia-no-git-hooks")
+        } else {
+            PathBuf::from("/dev/null")
+        }
+    }
+
+    /// Git's folder, then the install folders; on Windows also the system folder, which Git's own
+    /// programs need.
     fn git_search_path(git: &Path, dirs: &[PathBuf]) -> Vec<PathBuf> {
+        let system = cfg!(windows)
+            .then(|| std::env::var_os("SystemRoot"))
+            .flatten()
+            .map(|root| PathBuf::from(root).join("System32"));
         git.parent()
             .map(Path::to_path_buf)
             .into_iter()
             .chain(dirs.iter().cloned())
+            .chain(system)
             .collect()
     }
 
@@ -1180,7 +1201,11 @@ pub mod programs {
                     .any(|(key, value)| key == "GIT_EXEC_PATH" && value.is_none())
             );
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
-            assert!(args.iter().any(|arg| arg.starts_with("core.hooksPath=")));
+            // An absolute hooks folder: a relative one would be read inside the checkout.
+            assert!(args.iter().any(|arg| {
+                arg.strip_prefix("core.hooksPath=")
+                    .is_some_and(|dir| Path::new(dir).is_absolute())
+            }));
             assert!(args.contains(&"core.fsmonitor=false".into()));
         }
 

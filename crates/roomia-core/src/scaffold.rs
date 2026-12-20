@@ -1641,8 +1641,6 @@ fn vault_git(root: &Path) -> std::process::Command {
         .env("GIT_COMMITTER_EMAIL", "roomia@roomia.invalid")
         .args([
             "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
             "core.fsmonitor=false",
             "-c",
             "core.quotePath=false",

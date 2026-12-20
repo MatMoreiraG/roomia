@@ -962,8 +962,6 @@ impl Vault {
             .env("GIT_COMMITTER_EMAIL", "roomia@roomia.invalid")
             .args([
                 "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
                 "core.fsmonitor=false",
                 "-c",
                 "core.quotePath=false",
@@ -1358,8 +1356,6 @@ pub(crate) fn project_git(workspace: &Path) -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
-            "-c",
-            "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
             "-c",

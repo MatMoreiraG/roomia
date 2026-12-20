@@ -2455,12 +2455,7 @@ fn git(path: &Path) -> Command {
         .stdin(Stdio::null())
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-        ]);
+        .args(["-c", "core.fsmonitor=false"]);
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
