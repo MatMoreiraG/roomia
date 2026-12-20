@@ -1048,13 +1048,14 @@ fn mount_hidden(wrapper: &mut Command, hidden: &std::collections::BTreeMap<PathB
 fn copy_env(wrapper: &mut Command, cmd: &Command) {
     // bwrap would hand its whole environment to the agent; only what the agent's command sets
     // explicitly (see `Config::env_args`) and the base allow list go through.
-    crate::adapter::restrict_env(wrapper, &[], &[]);
     for (key, value) in cmd.get_envs() {
         match value {
             Some(value) => wrapper.env(key, value),
             None => wrapper.env_remove(key),
         };
     }
+    // Last, so what was set on the command loses a proxy login too.
+    crate::adapter::restrict_env(wrapper, &[], &[]);
 }
 
 fn wrap(mut wrapper: Command, cmd: Command) -> Command {

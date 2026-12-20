@@ -289,7 +289,6 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
     // roomwrap hands its whole environment to the command, and the wrapper would inherit all of
     // roomia's (provider keys, tokens): as with bubblewrap on Linux, only the base allow list,
     // the sandbox's own variables and what the command sets explicitly go through.
-    crate::adapter::restrict_env(&mut wrapper, &[], &[]);
     for (key, value) in &mounts.env {
         wrapper.env(key, value);
     }
@@ -299,6 +298,8 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
             None => wrapper.env_remove(key),
         };
     }
+    // Last, so what was set on the command loses a proxy login too.
+    crate::adapter::restrict_env(&mut wrapper, &[], &[]);
     wrapper
         .arg("--")
         .arg(cmd.get_program())
@@ -685,7 +686,16 @@ mod tests {
         for dir in [".ssh", ".codex", os::SECRET_PATHS[0], "code"] {
             fs::create_dir_all(home.path().join(dir))?;
         }
-        fs::write(home.path().join(".claude.json"), "{}")?;
+        fs::create_dir_all(home.path().join(".cargo"))?;
+        fs::create_dir_all(home.path().join(".config/git"))?;
+        for file in [
+            ".claude.json",
+            ".npmrc",
+            ".cargo/credentials.toml",
+            ".config/git/credentials",
+        ] {
+            fs::write(home.path().join(file), "{}")?;
+        }
         Ok(home)
     }
 
@@ -706,7 +716,15 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--unshare-net"));
         assert_eq!(rule_at(args, &base.join("notes.txt")), Some("ro"));
         assert_eq!(rule_at(args, &checkout.join("src")), Some("rw"));
-        for secret in [".ssh", ".codex", ".claude.json", os::SECRET_PATHS[0]] {
+        for secret in [
+            ".ssh",
+            ".codex",
+            ".claude.json",
+            os::SECRET_PATHS[0],
+            ".npmrc",
+            ".cargo/credentials.toml",
+            ".config/git/credentials",
+        ] {
             let path = roomia_platform::fs::canonicalize(base.join(secret))?;
             assert_eq!(rule_at(args, &path), Some("hidden"), "{secret}");
         }

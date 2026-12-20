@@ -644,6 +644,29 @@ pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[&str], names: &[&str])
             Some(None) => {}
         }
     }
+    // A value set on the command is kept, but a proxy in it loses its login like an inherited one.
+    let set: Vec<_> = cmd
+        .get_envs()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+        .collect();
+    for (key, value) in set {
+        match passed_value(&key, &value) {
+            None => {
+                cmd.env_remove(key);
+            }
+            Some(Some(clean)) => {
+                cmd.env(key, clean);
+            }
+            Some(None) => {}
+        }
+    }
+}
+
+/// Restricts `cmd` to what `adapter`'s own CLI reads, for a command roomia runs outside an agent
+/// call (a quota, catalog or login check), as [`Config::env_args`] does for a call.
+pub(crate) fn restrict_for(cmd: &mut Command, adapter: &str) {
+    let (prefixes, names) = adapter_env_allow(adapter);
+    restrict_env(cmd, prefixes, names);
 }
 
 /// Whether `a` and `b` name the same variable. Windows ignores case in variable names (its own
@@ -857,6 +880,13 @@ impl Config {
         restrict_env(cmd, prefixes, &names);
         for key in &self.env_remove {
             cmd.env_remove(key);
+        }
+        // Another account's directory: no sign-in of the session roomia runs in reaches it, only
+        // what the account sets in `env` below.
+        if self.config_dir.is_some() {
+            for key in crate::accounts::AUTH_VARS {
+                cmd.env_remove(key);
+            }
         }
         for (key, value) in &self.env.0 {
             cmd.env(key, value);
@@ -1259,40 +1289,34 @@ fn checkout_call_config(
     // that would normally make an adapter start fresh with a summary.
     config.sessions.max_context = 0;
     instance.configure(&mut config);
-    if instance.dir().is_some() {
-        config.env_remove = crate::accounts::AUTH_VARS
-            .iter()
-            .map(|&key| key.to_owned())
-            .collect();
-        if let Some(login) = instance.login() {
-            let account = crate::accounts::find(login)?
-                .with_context(|| format!("account {login} no longer exists"))?;
-            let variables: &[&str] = match (adapter, account.auth.as_str()) {
-                ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
-                ("claude", "key") => &["ANTHROPIC_API_KEY"],
-                ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-                _ => &[],
-            };
-            if !variables.is_empty() {
-                let path = account.dir.join(".roomia-secret");
-                let mut file = crate::platform::os::fs::open_nofollow(
-                    &path,
-                    fs::OpenOptions::new().read(true),
-                )
-                .with_context(|| format!("account {login} has no saved {}", account.auth))?;
-                let metadata = file.metadata()?;
-                anyhow::ensure!(
-                    metadata.is_file() && crate::platform::os::fs::is_private(&metadata),
-                    "the saved credential for {login} must be a private regular file"
-                );
-                let mut secret = String::new();
-                file.read_to_string(&mut secret)?;
-                config.env.0.extend(
-                    variables
-                        .iter()
-                        .map(|name| ((*name).to_owned(), secret.trim().to_owned())),
-                );
-            }
+    if instance.dir().is_some()
+        && let Some(login) = instance.login()
+    {
+        let account = crate::accounts::find(login)?
+            .with_context(|| format!("account {login} no longer exists"))?;
+        let variables: &[&str] = match (adapter, account.auth.as_str()) {
+            ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
+            ("claude", "key") => &["ANTHROPIC_API_KEY"],
+            ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            _ => &[],
+        };
+        if !variables.is_empty() {
+            let path = account.dir.join(".roomia-secret");
+            let mut file =
+                crate::platform::os::fs::open_nofollow(&path, fs::OpenOptions::new().read(true))
+                    .with_context(|| format!("account {login} has no saved {}", account.auth))?;
+            let metadata = file.metadata()?;
+            anyhow::ensure!(
+                metadata.is_file() && crate::platform::os::fs::is_private(&metadata),
+                "the saved credential for {login} must be a private regular file"
+            );
+            let mut secret = String::new();
+            file.read_to_string(&mut secret)?;
+            config.env.0.extend(
+                variables
+                    .iter()
+                    .map(|name| ((*name).to_owned(), secret.trim().to_owned())),
+            );
         }
     }
     config.hidden_account_dirs = crate::accounts::all()
@@ -3770,6 +3794,7 @@ mod tests {
             ("OPENAI_API_KEY", "secret-openai"),
             ("ANTHROPIC_AUTH_TOKEN", "secret-auth"),
             ("CLAUDE_CODE_OAUTH_TOKEN", "secret-oauth"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "x-secret-header"),
             ("HTTPS_PROXY", "http://user:secret-proxy@proxy.invalid:8080"),
             // Passwords with an unencoded `?`, `/` or `#`: dropped whole.
             ("http_proxy", "http://bob:secret-q?t@proxy.invalid:8080"),
@@ -3821,11 +3846,9 @@ mod tests {
         // A local model, a Claude account instance and a copilot role that may not push.
         let mut local = printer();
         Config::default().env_args(&mut local, "local");
+        // Another Claude account, by its own directory.
         let instance = Config {
-            env_remove: crate::accounts::AUTH_VARS
-                .iter()
-                .map(|key| (*key).to_owned())
-                .collect(),
+            config_dir: Some(std::env::temp_dir().join("roomia-second-account")),
             ..Config::default()
         };
         let mut claude = printer();
@@ -3840,9 +3863,13 @@ mod tests {
         if cfg!(windows) {
             login.args(["/d", "/c", "set"]);
         }
-        Config::default().env_args(&mut login, "local");
-        // A merge test or the worker's verify script.
+        instance.env_args(&mut login, "claude");
+        // A quota check run outside any call.
+        let mut quota = printer();
+        restrict_for(&mut quota, "devin");
+        // A merge test or the worker's verify script, with a proxy the room set itself.
         let mut build = printer();
+        build.env("HTTPS_PROXY", "http://u:secret-room@proxy.invalid:8080");
         crate::test_runner::restrict_build_env(&mut build);
         for (name, cmd) in [
             ("local", &mut local),
@@ -3850,6 +3877,7 @@ mod tests {
             ("copilot", &mut copilot),
             ("agy", &mut agy),
             ("login", &mut login),
+            ("quota", &mut quota),
             ("build", &mut build),
         ] {
             let out = run(cmd);
@@ -3869,7 +3897,7 @@ mod tests {
                 matches!(name, "copilot" | "login"),
                 "{name}:\n{out}"
             );
-            if name != "build" {
+            if !matches!(name, "build" | "quota") {
                 assert!(out.contains("ROOMIA_ROLE=intern"), "{name}:\n{out}");
             }
             assert!(
@@ -3878,24 +3906,6 @@ mod tests {
                 "{name}:\n{out}"
             );
         }
-    }
-
-    #[test]
-    fn restrict_env_keeps_only_the_allow_list_and_explicit_values() {
-        let mut cmd = Command::new("true");
-        cmd.env("ROOMIA_TEST_EXPLICIT", "yes");
-        restrict_env(&mut cmd, &["ROOMIA_TEST_PREFIX_"], &[]);
-        let envs: std::collections::BTreeMap<_, _> = cmd
-            .get_envs()
-            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))
-            .collect();
-        assert_eq!(envs.get("ROOMIA_TEST_EXPLICIT"), Some(&true));
-        // Everything inherited and not allowed is removed (`false`), never passed on.
-        assert!(
-            envs.iter()
-                .all(|(key, set)| !*set || key.starts_with("ROOMIA_TEST_")),
-            "{envs:?}"
-        );
     }
 
     fn intern_effort(

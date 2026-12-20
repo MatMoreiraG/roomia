@@ -1181,14 +1181,12 @@ pub(crate) fn restrict_build_env(command: &mut Command) {
         "INCLUDE",
         "LIB",
         "LIBPATH",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_JOBS",
     ]
     .to_vec();
     crate::adapter::restrict_env(command, &[], &names);
-    for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
 }
 
 fn execute(
@@ -1207,8 +1205,8 @@ fn execute(
         .current_dir(dir);
     // Merge tests must not see the caller's credentials: base allow list, the toolchain
     // variables a build needs, then the room's explicit `opts.env`.
-    restrict_build_env(&mut command);
     command.envs(&opts.env);
+    restrict_build_env(&mut command);
     if let Some(sandbox) = sandbox {
         command = sandbox(command);
     }

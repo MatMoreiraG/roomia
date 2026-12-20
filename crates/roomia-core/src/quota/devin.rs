@@ -78,6 +78,7 @@ fn usage(workspace: &Path) -> Result<Usage> {
         .current_dir(workspace)
         .env("TERM", "xterm-256color")
         .env_remove("DEVIN_SANDBOX");
+    crate::adapter::restrict_for(&mut cmd, "devin");
     let text = read_screen(cmd, "/usage", TIMEOUT, |text| {
         parse(text, Utc::now()).is_ok()
     })?;

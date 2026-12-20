@@ -301,6 +301,7 @@ pub fn models(home: &Path) -> Option<Vec<String>> {
         cmd.arg("--list-models")
             .env("NO_COLOR", "1")
             .env_remove("CURSOR_API_KEY");
+        adapter::restrict_for(&mut cmd, "cursor");
         let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
         output
             .status

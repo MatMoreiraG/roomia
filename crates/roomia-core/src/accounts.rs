@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -37,6 +37,10 @@ pub const AUTH_VARS: &[&str] = &[
     "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
+    // Where a session sends its requests and with which headers: another account's gateway.
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
 ];
 
 fn config_root() -> Result<PathBuf> {
@@ -130,7 +134,7 @@ pub fn canonical(path: &Path) -> PathBuf {
 /// `~/.claude-NAME` or `~/.codex-NAME`: by convention, the interactive config directory of account
 /// NAME (the one a `claude2` launcher script uses), kept apart from the directory jobs use.
 pub fn conventional_dir(service: &str, name: &str) -> Option<PathBuf> {
-    env::var_os("HOME").map(|home| PathBuf::from(home).join(format!(".{service}-{name}")))
+    roomia_platform::dirs::home().map(|home| home.join(format!(".{service}-{name}")))
 }
 
 impl Account {
