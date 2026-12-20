@@ -18,6 +18,75 @@ use roomia_core::{
 
 use super::merge::MergeSummary;
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn working() -> &'static str {
+        t("room_state.working", "working")
+    }
+    pub fn waiting() -> &'static str {
+        t("room_state.waiting", "waiting")
+    }
+    pub fn queued() -> &'static str {
+        t("room_state.queued", "queued")
+    }
+    pub fn handoff() -> &'static str {
+        t("room_state.handoff", "handoff")
+    }
+    pub fn review() -> &'static str {
+        t("room_state.review", "waiting for leader review")
+    }
+    pub fn merging() -> &'static str {
+        t("room_state.merging", "merging")
+    }
+    pub fn testing() -> &'static str {
+        t("room_state.testing", "testing")
+    }
+    pub fn quota_unavailable() -> &'static str {
+        t("room_state.quota_unavailable", "Quota unavailable")
+    }
+    pub fn free_tier() -> &'static str {
+        t("room_state.free_tier", "Free tier")
+    }
+    pub fn not_available_until(time: &str) -> String {
+        t(
+            "room_state.not_available_until",
+            "Not available until {time}",
+        )
+        .replace("{time}", time)
+    }
+    pub fn not_available() -> &'static str {
+        t("room_state.not_available", "Not available")
+    }
+    pub fn available() -> &'static str {
+        t("room_state.available", "Available")
+    }
+    pub fn available_tokens_today(tokens: &str) -> String {
+        t(
+            "room_state.available_tokens_today",
+            "Available · {tokens} tokens today",
+        )
+        .replace("{tokens}", tokens)
+    }
+    pub fn not_available_reason(reason: &str) -> String {
+        t("room_state.not_available_reason", "Not available: {reason}").replace("{reason}", reason)
+    }
+    pub fn quota_resets(time: &str) -> String {
+        t("room_state.quota_resets", "resets {time}").replace("{time}", time)
+    }
+    pub fn quota_credits(used: f64, cap: f64) -> String {
+        t("room_state.quota_credits", "{used}/{cap} credits")
+            .replace("{used}", &format!("{used:.1}"))
+            .replace("{cap}", &format!("{cap:.0}"))
+    }
+    pub fn unreadable(error: &str) -> String {
+        t("room_state.unreadable", "unreadable: {error}").replace("{error}", error)
+    }
+    pub fn untitled_job() -> &'static str {
+        t("room_state.untitled_job", "Untitled job")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomDetails {
     pub room: PathBuf,
@@ -107,12 +176,12 @@ impl JobState {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Working => "working",
-            Self::Waiting => "waiting",
-            Self::Queued => "queued",
-            Self::Handoff => "handoff",
-            Self::Review => roomia_core::jobs::REVIEW_PHASE,
-            Self::Merging => "merging",
+            Self::Working => words::working(),
+            Self::Waiting => words::waiting(),
+            Self::Queued => words::queued(),
+            Self::Handoff => words::handoff(),
+            Self::Review => words::review(),
+            Self::Merging => words::merging(),
             Self::Finished(status) => super::jobs::result_label(status),
         }
     }
@@ -184,7 +253,7 @@ impl JobLine {
     /// the state's word.
     pub fn state_text(&self) -> &str {
         match (&self.state, &self.phase) {
-            (JobState::Merging, Some(phase)) if phase.starts_with("testing") => "testing",
+            (JobState::Merging, Some(phase)) if phase.starts_with("testing") => words::testing(),
             (JobState::Merging, Some(phase)) if !phase.trim().is_empty() => phase,
             _ => self.state.label(),
         }
@@ -322,13 +391,10 @@ pub enum QuotaLevel {
 }
 
 impl QuotaRow {
-    /// `near_cap` is `quota.near_cap_points`; the bar colours are fixed now (50, 80 and 95%), so
-    /// it no longer changes anything.
     /// `local` is the room's local readiness; without it the local agent has no row.
     fn from_accounts(
         accounts: &[AccountQuota],
         now: &DateTime<impl TimeZone<Offset: Display>>,
-        near_cap: f32,
         local: Option<&LocalView>,
     ) -> Vec<Self> {
         let mut rows: Vec<_> = accounts
@@ -340,7 +406,7 @@ impl QuotaRow {
                         .into_iter()
                         .collect::<Vec<_>>();
                 }
-                Self::from_account(account, now, near_cap)
+                Self::from_account(account, now)
                     .into_iter()
                     .chain(Self::providers(account, now))
                     .collect()
@@ -353,7 +419,6 @@ impl QuotaRow {
     fn from_account(
         account: &AccountQuota,
         now: &DateTime<impl TimeZone<Offset: Display>>,
-        near_cap: f32,
     ) -> Option<Self> {
         let quota = &account.quota;
         if let Some(allowance) = &account.free_allowance {
@@ -379,15 +444,13 @@ impl QuotaRow {
             && !has_reading
         {
             let first_line = error.lines().map(str::trim).find(|line| !line.is_empty());
-            QuotaStatus::Error(first_line.unwrap_or("Quota unavailable").to_owned())
+            QuotaStatus::Error(first_line.unwrap_or(words::quota_unavailable()).to_owned())
         } else {
             QuotaStatus::Windows(
                 quota
                     .windows
                     .iter()
-                    .map(|window| {
-                        QuotaWindow::from_window(window, quota.limit_for(window), now, near_cap)
-                    })
+                    .map(|window| QuotaWindow::from_window(window, quota.limit_for(window), now))
                     .collect(),
             )
         };
@@ -422,19 +485,17 @@ impl QuotaRow {
         now: &DateTime<impl TimeZone<Offset: Display>>,
     ) -> Self {
         let class = match class {
-            ProviderClass::FreeTier => "Free tier",
+            ProviderClass::FreeTier => words::free_tier(),
             _ => class.label(),
         };
         let (available, text) = match state {
-            ProviderState::Until(until) if *until > now.to_utc() => (
-                false,
-                format!("Not available until {}", short_time(*until, now)),
-            ),
-            ProviderState::Unavailable => (false, "Not available".to_owned()),
-            ProviderState::Until(_) | ProviderState::Available => (
-                true,
-                format!("Available · {} tokens today", short_tokens(tokens)),
-            ),
+            ProviderState::Until(until) if *until > now.to_utc() => {
+                (false, words::not_available_until(&short_time(*until, now)))
+            }
+            ProviderState::Unavailable => (false, words::not_available().to_owned()),
+            ProviderState::Until(_) | ProviderState::Available => {
+                (true, words::available_tokens_today(&short_tokens(tokens)))
+            }
         };
         Self {
             account: format!("{} · {class}", capitalize(name)),
@@ -520,14 +581,13 @@ impl QuotaStatus {
     /// OpenCode's free plan has no number, only a time when the credits come back.
     fn opencode(allowance: &FreeAllowance, now: &DateTime<impl TimeZone<Offset: Display>>) -> Self {
         let (available, text) = match allowance {
-            FreeAllowance::Until(until) if *until > now.to_utc() => (
-                false,
-                format!("Not available until {}", short_time(*until, now)),
-            ),
-            FreeAllowance::Until(_) | FreeAllowance::Open => (true, "Available".to_owned()),
+            FreeAllowance::Until(until) if *until > now.to_utc() => {
+                (false, words::not_available_until(&short_time(*until, now)))
+            }
+            FreeAllowance::Until(_) | FreeAllowance::Open => (true, words::available().to_owned()),
             FreeAllowance::Unreadable(error) => {
                 let line = error.lines().map(str::trim).find(|line| !line.is_empty());
-                return Self::Error(line.unwrap_or("Quota unavailable").to_owned());
+                return Self::Error(line.unwrap_or(words::quota_unavailable()).to_owned());
             }
         };
         Self::Availability(Availability { available, text })
@@ -541,13 +601,13 @@ impl QuotaStatus {
         let reasons = local_reasons(&local.reason);
         let own_reason = local.setup.as_ref().and_then(|setup| setup.reason());
         let text = if ready {
-            "Available".to_owned()
+            words::available().to_owned()
         } else if let Some(line) = own_reason {
-            format!("Not available: {line}")
+            words::not_available_reason(line)
         } else if reasons.is_empty() {
-            "Not available".to_owned()
+            words::not_available().to_owned()
         } else {
-            format!("Not available: {}", reasons.join(", "))
+            words::not_available_reason(&reasons.join(", "))
         };
         Self::Availability(Availability {
             available: ready,
@@ -565,7 +625,6 @@ impl QuotaWindow {
         window: &Window,
         limit: Option<&Limit>,
         now: &DateTime<impl TimeZone<Offset: Display>>,
-        _near_cap: f32,
     ) -> Self {
         let (used_percent, label) = match window.used {
             Reading::Exact(value) => (Some(value), format!("{value:.0}%")),
@@ -593,7 +652,7 @@ impl QuotaWindow {
         };
         let reset = window
             .resets_at
-            .map(|reset| format!("resets {}", reset_text(reset, now)));
+            .map(|reset| words::quota_resets(&reset_text(reset, now)));
         Self {
             name: window.name.clone(),
             used_percent,
@@ -601,7 +660,7 @@ impl QuotaWindow {
             reset,
             credits: window
                 .credits
-                .map(|credits| format!("{:.1}/{:.0} credits", credits.used, credits.cap)),
+                .map(|credits| words::quota_credits(credits.used, credits.cap)),
             age: window.short_age(now.to_utc()),
             ask: limit.and_then(|limit| limit.ask),
             cap,
@@ -770,10 +829,10 @@ impl RoomDetails {
             .filter(|entry| matches!(entry.state, super::merge::QueueState::Parked(_)))
     }
 
-    pub fn from_view(view: &RoomView, now: DateTime<Utc>, near_cap: f32) -> Self {
+    pub fn from_view(view: &RoomView, now: DateTime<Utc>) -> Self {
         let profile = view.profile.as_ref().map(|profile| match profile {
             Ok(profile) => profile.label.clone(),
-            Err(error) => format!("unreadable: {error}"),
+            Err(error) => words::unreadable(error),
         });
         let leader = match (&view.leader, &view.leader_issue) {
             (_, Some(issue)) => Leader::Problem(issue.clone()),
@@ -810,7 +869,6 @@ impl RoomDetails {
         details.quotas = QuotaRow::from_accounts(
             &view.quotas,
             &now.with_timezone(&Local),
-            near_cap,
             view.local.as_ref(),
         );
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
@@ -978,7 +1036,7 @@ pub fn short_path(path: &Path, home: Option<&Path>) -> String {
 
 fn job_title(task: &str) -> String {
     let Some(line) = task.lines().find(|line| !line.trim().is_empty()) else {
-        return "Untitled job".into();
+        return words::untitled_job().into();
     };
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1481,7 +1539,7 @@ mod tests {
                 QuotaLevel::AtCap,
             ),
         ] {
-            let window = QuotaWindow::from_window(&quota_window(used), None, &now, 5.0);
+            let window = QuotaWindow::from_window(&quota_window(used), None, &now);
             assert_eq!(
                 (window.used_percent, window.label.as_str(), window.level),
                 (percent, label, level)
@@ -1499,7 +1557,7 @@ mod tests {
             ("2026-12-03T10:14:00Z", "resets Thu 05:14"),
         ] {
             window.resets_at = Some(utc.parse().unwrap());
-            let view = QuotaWindow::from_window(&window, None, &now, 5.0);
+            let view = QuotaWindow::from_window(&window, None, &now);
             assert_eq!(view.reset.as_deref(), Some(label));
         }
     }
@@ -1517,7 +1575,7 @@ mod tests {
         let now = Utc::now();
         let mut window = quota_window(Reading::Exact(42.0));
         window.read_at = Some(now - TimeDelta::minutes(1));
-        let view = QuotaWindow::from_window(&window, None, &now, 5.0);
+        let view = QuotaWindow::from_window(&window, None, &now);
         assert_eq!(view.age.as_deref(), Some("1m ago"));
     }
 
@@ -1543,15 +1601,14 @@ mod tests {
             (Reading::Range(68.0, 85.0), QuotaLevel::AtCap),
             (Reading::Unknown, QuotaLevel::Good),
         ] {
-            let view = QuotaWindow::from_window(&quota_window(used), Some(&limit), &now, 5.0);
+            let view = QuotaWindow::from_window(&quota_window(used), Some(&limit), &now);
             assert_eq!(
                 (view.ask, view.cap, view.level),
                 (Some(70), Some(85), level)
             );
         }
         limit.cap = 0;
-        let view =
-            QuotaWindow::from_window(&quota_window(Reading::Exact(0.0)), Some(&limit), &now, 5.0);
+        let view = QuotaWindow::from_window(&quota_window(Reading::Exact(0.0)), Some(&limit), &now);
         assert_eq!((view.cap, view.level), (Some(0), QuotaLevel::AtCap));
     }
 
@@ -1583,7 +1640,7 @@ mod tests {
 
     #[test]
     fn account_quota_uses_the_mapped_name_and_keeps_monthly_credits() {
-        let row = QuotaRow::from_account(&monthly_account(), &Utc::now(), 5.0).unwrap();
+        let row = QuotaRow::from_account(&monthly_account(), &Utc::now()).unwrap();
         assert_eq!(row.account, "work");
         let QuotaStatus::Windows(windows) = row.status else {
             panic!("expected the monthly window");
@@ -1630,11 +1687,11 @@ mod tests {
             ),
             account_quota("empty", Agent::Codex, &[], None),
         ] {
-            assert!(QuotaRow::from_account(&account, &now, 5.0).is_none());
+            assert!(QuotaRow::from_account(&account, &now).is_none());
         }
         let mut renamed = account_quota("local", Agent::Codex, &[Reading::Exact(30.0)], None);
         renamed.account = "work".into();
-        assert!(QuotaRow::from_account(&renamed, &now, 5.0).is_none());
+        assert!(QuotaRow::from_account(&renamed, &now).is_none());
     }
 
     fn local_view(ready: bool, reason: &str) -> LocalView {
@@ -1682,7 +1739,7 @@ mod tests {
     fn opencode_is_available_without_a_limit() {
         let now = Utc::now();
         let account = opencode_account(FreeAllowance::Open);
-        let row = QuotaRow::from_account(&account, &now, 5.0).unwrap();
+        let row = QuotaRow::from_account(&account, &now).unwrap();
         assert_eq!(row.account, "Zen");
         assert_eq!(availability(&row), (true, "Available"));
     }
@@ -1692,12 +1749,12 @@ mod tests {
         let now = Local.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
         let later = now + TimeDelta::hours(3);
         let account = opencode_account(FreeAllowance::Until(later.to_utc()));
-        let row = QuotaRow::from_account(&account, &now, 5.0).unwrap();
+        let row = QuotaRow::from_account(&account, &now).unwrap();
         assert_eq!(availability(&row), (false, "Not available until 15:00"));
 
         let other_day = Local.with_ymd_and_hms(2026, 12, 13, 3, 4, 0).unwrap();
         let account = opencode_account(FreeAllowance::Until(other_day.to_utc()));
-        let row = QuotaRow::from_account(&account, &now, 5.0).unwrap();
+        let row = QuotaRow::from_account(&account, &now).unwrap();
         assert_eq!(
             availability(&row),
             (
@@ -1708,14 +1765,14 @@ mod tests {
 
         let past = now - TimeDelta::minutes(1);
         let account = opencode_account(FreeAllowance::Until(past.to_utc()));
-        let row = QuotaRow::from_account(&account, &now, 5.0).unwrap();
+        let row = QuotaRow::from_account(&account, &now).unwrap();
         assert_eq!(availability(&row), (true, "Available"));
     }
 
     #[test]
     fn opencode_shows_an_error_only_when_the_cache_is_unreadable() {
         let account = opencode_account(FreeAllowance::Unreadable("cache broken\nmore".into()));
-        let row = QuotaRow::from_account(&account, &Utc::now(), 5.0).unwrap();
+        let row = QuotaRow::from_account(&account, &Utc::now()).unwrap();
         assert_eq!(row.status, QuotaStatus::Error("cache broken".into()));
     }
 
@@ -1762,7 +1819,7 @@ mod tests {
     fn local_row_follows_readiness_and_a_stopped_server_does_not_block() {
         let account = account_quota("local", Agent::Local, &[], None);
         let rows = |local: Option<&LocalView>| {
-            QuotaRow::from_accounts(std::slice::from_ref(&account), &Utc::now(), 5.0, local)
+            QuotaRow::from_accounts(std::slice::from_ref(&account), &Utc::now(), local)
         };
         assert!(rows(None).is_empty());
         let ready = local_view(true, "server offline, starts on demand");
@@ -1805,12 +1862,8 @@ mod tests {
             opencode: check(false, provider),
             power: check(false, "on battery"),
         });
-        let rows = QuotaRow::from_accounts(
-            std::slice::from_ref(&account),
-            &Utc::now(),
-            5.0,
-            Some(&view),
-        );
+        let rows =
+            QuotaRow::from_accounts(std::slice::from_ref(&account), &Utc::now(), Some(&view));
         assert_eq!(
             availability(&rows[0]),
             (false, format!("Not available: {provider}").as_str())
@@ -1834,8 +1887,7 @@ mod tests {
             })
             .collect();
         rows.extend([
-            QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &Utc::now(), 5.0)
-                .unwrap(),
+            QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &Utc::now()).unwrap(),
             windows_row("codex", &["5 h"]),
             windows_row("claude2", &["5 h"]),
             windows_row("agy", &["5 h"]),
@@ -1872,7 +1924,7 @@ mod tests {
                 0,
                 &now,
             ),
-            QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &now, 5.0).unwrap(),
+            QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &now).unwrap(),
             QuotaRow::provider(
                 "google",
                 ProviderClass::FreeTier,
@@ -1941,7 +1993,7 @@ mod tests {
             account_quota("empty-error", Agent::Codex, &[], Some("Unavailable")),
             account_quota("empty", Agent::Codex, &[], None),
         ];
-        let rows = QuotaRow::from_accounts(&accounts, &Utc::now(), 5.0, None);
+        let rows = QuotaRow::from_accounts(&accounts, &Utc::now(), None);
         let names: Vec<_> = rows.iter().map(|row| row.account.as_str()).collect();
         assert_eq!(names, ["zeta", "alpha", "unknown", "error", "empty-error"]);
     }
@@ -1968,7 +2020,7 @@ mod tests {
                 used,
                 Some("\n  Quota cache unavailable\nMore details"),
             );
-            let row = QuotaRow::from_account(&account, &Utc::now(), 5.0).unwrap();
+            let row = QuotaRow::from_account(&account, &Utc::now()).unwrap();
             assert_eq!(
                 row.status,
                 QuotaStatus::Error("Quota cache unavailable".into())
@@ -1984,7 +2036,7 @@ mod tests {
             &[Reading::Limited, Reading::Unknown],
             Some("Quota exhausted"),
         );
-        let row = QuotaRow::from_account(&account, &Utc::now(), 5.0).unwrap();
+        let row = QuotaRow::from_account(&account, &Utc::now()).unwrap();
         let QuotaStatus::Windows(windows) = row.status else {
             panic!("expected Gemini's quota windows");
         };
@@ -1995,12 +2047,8 @@ mod tests {
     }
 
     fn named_window(name: &str, percent: f32) -> QuotaWindow {
-        let mut window = QuotaWindow::from_window(
-            &quota_window(Reading::Exact(percent)),
-            None,
-            &Utc::now(),
-            5.0,
-        );
+        let mut window =
+            QuotaWindow::from_window(&quota_window(Reading::Exact(percent)), None, &Utc::now());
         window.name = name.into();
         window
     }
@@ -2026,7 +2074,7 @@ mod tests {
         let titles: Vec<_> = tree[0].blocks.iter().map(|b| b.title.as_str()).collect();
         assert_eq!(titles, ["claude", "work"]);
         // And the row built from an account takes the program from the real agent name.
-        let row = QuotaRow::from_account(&monthly_account(), &Utc::now(), 5.0).unwrap();
+        let row = QuotaRow::from_account(&monthly_account(), &Utc::now()).unwrap();
         assert_eq!(
             (row.account.as_str(), row.program.as_str()),
             ("work", "copilot")

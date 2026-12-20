@@ -71,9 +71,8 @@ Each agent has one setting, its highest role (`role` in `routing.toml`). The def
 
 | Agent | Highest role by default |
 | --- | --- |
-| Claude Code, Codex | `senior` |
-| Cursor, Devin | `senior`, because their CLIs cannot turn the shell off in a headless call |
-| OpenCode, Copilot | `junior` |
+| Claude Code, Codex, OpenCode, Copilot | `junior` |
+| Cursor, Devin | `junior`, but their CLIs cannot turn the shell off in a headless call, so every call asks for approval until you set `role = "senior"` (or `max_role`) in `routing.toml` |
 | Local model | `intern` |
 | agy | `intern`; `senior` runs tools headless with `--dangerously-skip-permissions`, only inside the sandbox, and `junior` is refused |
 
@@ -172,7 +171,7 @@ The Cursor CLI is now Grok Build. Its Free plan reports one usage percent from `
 
 When OpenCode, agy or Devin answers that it hit a usage limit, roomia counts that as a limit and not as a failure, and an automatic call moves to the next agent. Cursor works the same way: a usage-limit failure is recorded as a limit, and its quota reads as limited until the saved reset.
 
-The local model runs from the backlog. `roomia backlog add "task" --agent local --repeat` queues a task, and a background worker feeds approved tasks to the model one at a time. Before every job roomia asks your control command (`llm-local ok`) whether the machine may run it, and that is where your power and temperature checks live. Attach a verify command (`backlog add --verify`): a local model on a narrow task is fine most of the time, and once it wrote the wrong output file.
+The local model runs from the backlog. `roomia backlog add "task" --agent local --repeat` queues a task, and a background worker feeds approved tasks to the model one at a time. Before every job roomia checks whether the machine may run it. A control command can decide (`llm-local ok`, optional; it is where power and temperature checks live). Without one, roomia runs the checks in [local models](docs/local-models.md) and never starts or stops the server itself. Attach a verify command (`backlog add --verify`): a local model on a narrow task is fine most of the time, and once it wrote the wrong output file.
 
 ## Dry prompts
 
@@ -186,7 +185,15 @@ The settings behind this live under `[calls]` in `room.toml`: `session = "fresh"
 
 Early. The core and the CLI work on Linux. The desktop app is being built: the leader terminal, the Jobs, Memory and Project tabs and the approval dialog exist, and it is not ready for everyday use yet.
 
-Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy) and other distributions should work, but they have had much less use, so expect rough edges and please report them. macOS and Windows are not supported yet.
+Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy) and other distributions should work, but they have had much less use, so expect rough edges and please report them. Windows works through an installer script, new and checked only in CI so far (see "Install" below). macOS builds and its tests run in CI, but it is not supported yet.
+
+The app has a Settings window with top tabs (General, Room, Agents, Appearance, Performance, Misc, About) and sub-tabs. Agents > Models marks each model and effort as Blocked, Ask or Direct and sets a default with a star. Room > Agent routing sets the highest role an agent may take without your approval. Misc > Budgets sets a cap and an ask level per account and period. Clicking a chair opens that job's chat in the centre panel; Back or Esc returns. `crates/NOTES.md` describes each page, and `docs/themes.md` covers the `[chat]` section of a theme.
+
+Some defaults: `close.cancel_wait_s` is 35, `garden.max_parallel` 1, `posture.remind_minutes` 0, `statusline.icons` `text`, `on_finish.channel` false, `poll.files_ms` 2000 and `poll.memory_ms` 5000. `quota.near_cap_points` has no effect.
+
+If a senior agent would run without a required sandbox, `roomia sandbox status` lists it and `roomia sandbox confirm AGENT` confirms it from a terminal. The app asks the same question in a dialog.
+
+Versions are plain semantic versions, 0.y.z, while the project is in the Prototype stage. The stage (Prototype, Alpha, Beta or Full) is a label next to the number and is not part of it. No version tag exists yet.
 
 ## Install
 
@@ -273,7 +280,7 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 
 A `roomia call` or MCP `call_agent` may name the plan it belongs to. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
 
-Without `plan`, the call is standalone. A `--reason` is optional. A reason that starts with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>` is still recorded and shows in room status under `outside_plan_reasons`, keyed by job ID.
+The `plan` field is no longer needed. A `--reason` is optional: any single line is recorded and shows in room status under `outside_plan_reasons`, keyed by job ID.
 
 ## What else it does
 
@@ -351,7 +358,7 @@ roomia-app --check FILE      # exit 0 when the theme loads, 1 when not
 
 When a theme file is wrong, the active theme stays on reload, and at startup the app falls back to `theme.toml` or the built-in Tokyo Night Storm. A profile that fails is never applied silently: `roomia init` refuses and points at `roomia profile check`. `roomia-app --theme FILE` wins over the choice in Settings > Appearance.
 
-Guides for the files you are most likely to edit: [themes](docs/themes.md), [languages](docs/languages.md), [local models](docs/local-models.md) and [crash reports](docs/crash-report.md).
+Guides for the files you are most likely to edit: [themes](docs/themes.md), [translations](docs/translations.md), [languages](docs/languages.md), [local models](docs/local-models.md) and [crash reports](docs/crash-report.md).
 
 ### Advanced settings
 
@@ -367,8 +374,8 @@ Roles are separate from routing tiers:
 
 | Role | What it can do | Highest role by default for |
 | --- | --- | --- |
-| `senior` | Edit its own copy of the workspace and run a shell to build and test | Claude, Codex, Cursor, Devin |
-| `junior` | Edit its own copy of the workspace, including dependency files; no shell | OpenCode, Copilot |
+| `senior` | Edit its own copy of the workspace and run a shell to build and test | none; raise it with `role` in `routing.toml` |
+| `junior` | Edit its own copy of the workspace, including dependency files; no shell | Claude, Codex, Cursor, Devin, OpenCode, Copilot |
 | `intern` | Read the workspace and write its report under `deliverables/`; no shell, no room writes, no session continuation | local, agy |
 
 No role commits, pushes or lands. Set an agent's highest role with `role` in `routing.toml`. A call above it needs your approval in the app. `[protect].paths` in `room.toml` lists globs no called agent may change; `.env*` is protected by default.
@@ -409,4 +416,4 @@ Platform-specific code lives behind `crates/roomia-core/src/platform/`.
 ## Notes
 
 - `crates/NOTES.md` has setup and adapter details. `REFERENCES.md` lists the projects this learned from.
-- Linux only for now. Bubblewrap is required (roomia looks for it at `/usr/bin/bwrap`). systemd is optional but recommended.
+- Linux is the main platform. Bubblewrap is required (roomia looks for it at `/usr/bin/bwrap`). Windows builds and installs through a script, new and checked only in CI. macOS is not supported yet.

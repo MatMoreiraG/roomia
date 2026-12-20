@@ -34,6 +34,79 @@ use super::vault_index_sync::{
 /// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.
 const ROOT_MAPS: [&str; 2] = ["Start.md", "Guide.md"];
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn no_vault() -> &'static str {
+        t(
+            "memory_read.no_vault",
+            "No vault yet: run `roomia vault init`.",
+        )
+    }
+    pub fn no_inventory(error: &str) -> String {
+        t(
+            "memory_read.no_inventory",
+            "{error}: run `roomia vault inventory` and `roomia vault scaffold --apply` first",
+        )
+        .replace("{error}", error)
+    }
+    pub fn no_binary(error: &str) -> String {
+        t("memory_read.no_binary", "No roomia binary: {error}").replace("{error}", error)
+    }
+    pub fn could_not_run(error: &str) -> String {
+        t("memory_read.could_not_run", "could not run roomia: {error}").replace("{error}", error)
+    }
+    pub fn command_failed(what: &str) -> String {
+        t("memory_read.command_failed", "{what} failed").replace("{what}", what)
+    }
+    pub fn could_not_create(path: &str, error: &str) -> String {
+        t(
+            "memory_read.could_not_create",
+            "Could not create {path}: {error}",
+        )
+        .replace("{path}", path)
+        .replace("{error}", error)
+    }
+    pub fn no_unused_filename() -> &'static str {
+        t(
+            "memory_read.no_unused_filename",
+            "Could not find an unused user-note filename.",
+        )
+    }
+    pub fn could_not_remove(path: &str, error: &str) -> String {
+        t(
+            "room_actions.could_not_remove",
+            "Could not remove {path}: {error}",
+        )
+        .replace("{path}", path)
+        .replace("{error}", error)
+    }
+    pub fn could_not_read(path: &str, error: &str) -> String {
+        t(
+            "room_actions.could_not_read",
+            "Could not read {path}: {error}",
+        )
+        .replace("{path}", path)
+        .replace("{error}", error)
+    }
+    pub fn only_user_notes() -> &'static str {
+        t(
+            "memory_read.only_user_notes",
+            "Only notes directly inside the vault's user folder can be saved.",
+        )
+    }
+    pub fn vault_gone() -> &'static str {
+        t("memory_read.vault_gone", "The room vault no longer exists.")
+    }
+    pub fn room_folder_gone(path: &str) -> String {
+        t(
+            "memory_read.room_folder_gone",
+            "The room folder {path} no longer exists.",
+        )
+        .replace("{path}", path)
+    }
+}
+
 static NEW_NOTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
@@ -507,7 +580,7 @@ pub fn rebuild_pages(room_path: &Path) -> Result<RebuildReport, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
-        return Err("No vault yet: run `roomia vault init`.".to_owned());
+        return Err(words::no_vault().to_owned());
     }
     vault.rebuild().map_err(|error| format!("{error:#}"))
 }
@@ -519,16 +592,11 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
-        return Err("No vault yet: run `roomia vault init`.".to_owned());
+        return Err(words::no_vault().to_owned());
     }
     let error = |error: anyhow::Error| format!("{error:#}");
-    let found = inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE)).map_err(
-        |error| {
-            format!(
-                "{error:#}: run `roomia vault inventory` and `roomia vault scaffold --apply` first"
-            )
-        },
-    )?;
+    let found = inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE))
+        .map_err(|error| words::no_inventory(&format!("{error:#}")))?;
     let batches = vault.garden_plan(&found, None).map_err(error)?;
     let costs = vault.garden_costs(&batches, &found).map_err(error)?;
     let ages = vault.plan_ages(&batches);
@@ -551,7 +619,7 @@ pub fn review_plan(room_path: &Path) -> Result<ReviewPlan, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
-        return Err("No vault yet: run `roomia vault init`.".to_owned());
+        return Err(words::no_vault().to_owned());
     }
     let error = |error: anyhow::Error| format!("{error:#}");
     let mut plan = vault.review_plan().map_err(error)?;
@@ -620,7 +688,7 @@ pub fn run_review(
     run: &super::memory::ReviewRun,
     log_start: usize,
 ) -> Result<(usize, usize), String> {
-    let binary = binary.map_err(|error| format!("No roomia binary: {error}"))?;
+    let binary = binary.map_err(|error| words::no_binary(&error))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
     let stdout = run_cli(
         review_command(&binary, room_path, run),
@@ -636,7 +704,7 @@ pub fn run_review(
 fn run_cli(mut command: std::process::Command, what: &str) -> Result<String, String> {
     let output = command
         .output()
-        .map_err(|error| format!("could not run roomia: {error}"))?;
+        .map_err(|error| words::could_not_run(&error.to_string()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let error = stderr
@@ -645,7 +713,7 @@ fn run_cli(mut command: std::process::Command, what: &str) -> Result<String, Str
             .find(|line| line.starts_with("Error"))
             .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
             .map(|line| line.trim_start_matches("Error: ").to_owned())
-            .unwrap_or_else(|| format!("{what} failed"));
+            .unwrap_or_else(|| words::command_failed(what));
         return Err(error);
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -693,7 +761,7 @@ pub fn run_garden(
     count: usize,
     log_start: usize,
 ) -> Result<(usize, usize), String> {
-    let binary = binary.map_err(|error| format!("No roomia binary: {error}"))?;
+    let binary = binary.map_err(|error| words::no_binary(&error))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
     let stdout = run_cli(
         garden_command(&binary, room_path, count),
@@ -713,8 +781,9 @@ pub fn create_user_note(room_path: &Path) -> Result<String, String> {
         Vault::init(room.path(), &workspace).map_err(|error| format!("{error:#}"))?
     };
     let user_dir = vault.root().join("user");
-    fs::create_dir_all(&user_dir)
-        .map_err(|error| format!("Could not create {}: {error}", user_dir.display()))?;
+    fs::create_dir_all(&user_dir).map_err(|error| {
+        words::could_not_create(&user_dir.display().to_string(), &error.to_string())
+    })?;
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
     for _ in 0..100 {
         let sequence = NEW_NOTE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -727,11 +796,14 @@ pub fn create_user_note(room_path: &Path) -> Result<String, String> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {
-                return Err(format!("Could not create {}: {error}", path.display()));
+                return Err(words::could_not_create(
+                    &path.display().to_string(),
+                    &error.to_string(),
+                ));
             }
         }
     }
-    Err("Could not find an unused user-note filename.".into())
+    Err(words::no_unused_filename().into())
 }
 
 /// `user/NAME.md`: the only notes the app writes.
@@ -756,24 +828,29 @@ pub fn discard_empty_note(room_path: &Path, relative: &str) -> Result<bool, Stri
         .root()
         .join(relative);
     match fs::metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() == 0 => fs::remove_file(&path)
-            .map(|()| true)
-            .map_err(|error| format!("Could not remove {}: {error}", path.display())),
+        Ok(meta) if meta.is_file() && meta.len() == 0 => {
+            fs::remove_file(&path).map(|()| true).map_err(|error| {
+                words::could_not_remove(&path.display().to_string(), &error.to_string())
+            })
+        }
         Ok(_) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("Could not read {}: {error}", path.display())),
+        Err(error) => Err(words::could_not_read(
+            &path.display().to_string(),
+            &error.to_string(),
+        )),
     }
 }
 
 pub fn save_user_note(room_path: &Path, relative: &str, content: &str) -> Result<(), String> {
     if !is_user_note(relative) {
-        return Err("Only notes directly inside the vault's user folder can be saved.".into());
+        return Err(words::only_user_notes().into());
     }
     let room = open_room(room_path)?;
     let workspace = room.workspace();
     let vault = Vault::at(room.path(), &workspace);
     if !vault.exists() {
-        return Err("The room vault no longer exists.".into());
+        return Err(words::vault_gone().into());
     }
     vault
         .save_user_note(NoteActor::User, relative, content)
@@ -794,10 +871,7 @@ pub fn find_obsidian() -> Option<PathBuf> {
 
 fn open_room(path: &Path) -> Result<Room, String> {
     if !path.exists() {
-        return Err(format!(
-            "The room folder {} no longer exists.",
-            path.display()
-        ));
+        return Err(words::room_folder_gone(&path.display().to_string()));
     }
     Room::open(path).map_err(|error| format!("{error:#}"))
 }

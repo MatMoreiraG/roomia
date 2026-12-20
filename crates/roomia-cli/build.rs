@@ -8,8 +8,12 @@ fn git_output(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+// Keep in sync with `roomia_core::stage::CURRENT` in `crates/roomia-core/src/stage.rs`
+// (verified by `crates/roomia-cli/tests/status.rs`).
+const STAGE_LABEL: &str = "Prototype";
+
 fn main() {
-    let version = "V2p.4.12 (prototype)";
+    let version = format!("{} ({STAGE_LABEL})", env!("CARGO_PKG_VERSION"));
     if let (Some(root), Some(head)) = (
         git_output(&["rev-parse", "--show-toplevel"]),
         git_output(&["rev-parse", "--git-path", "HEAD"]),

@@ -54,6 +54,16 @@ Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The 
   links are drawn under the fill, so a higher value fades them more. `region_name_size` scales the region names on the Map level as a multiplier
   (default 1.0, from 0.5 to 4). `region_name_halo` is the alpha of the dark backing behind a
   region name (default 0.85, from 0 to 1).
+- chat: the bubbles in the chair chat. `bubble_max_width` is the widest a bubble gets, in pixels
+  (default 720). `bubble_fraction` is the share of the usable width a bubble may take (0.80,
+  above 0 and up to 1), so a bubble is the smaller of the two: 720 px in a 1120 px chat and 624
+  px in a 780 px one. `line_height` is the height of one text line in pixels (20).
+  `leader_fill_alpha` is how strongly `colors.accent_2` tints the leader's bubble over
+  `colors.card_base` (0.16, from 0 to 1). `dot_ms` is one step of the typing dots in
+  milliseconds (350). The widths, `line_height` and `dot_ms` must be positive. There are no
+  colour keys: the leader's bubble is that blend, an agent's bubble is `colors.raised` and the
+  text is `colors.text`. A theme without a `[chat]` section, including the old files, uses the
+  defaults.
 - finder: the small tag at the right edge of a Memory Finder row, which names why the note
   matched (`title`, `alias`, `author`, `tag`, `heading`, `link` or `text`; a text match also
   shows `line 42 · 7x`). `tag_size` is the text size in pixels (default 10.5), `tag_pad` the
@@ -95,6 +105,11 @@ chair_marquee = false
 
 [graph]
 density = "medium"
+
+[chat]
+bubble_max_width = 640
+bubble_fraction = 0.9
+leader_fill_alpha = 0.22
 
 [icons]
 claude = "ai"

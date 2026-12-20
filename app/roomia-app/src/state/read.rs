@@ -62,7 +62,7 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
     }
     // A read-only view leaves this empty; the quota card shows the local agent from it.
     view.local = view::local_view(&room);
-    let mut details = RoomDetails::from_view(&view, now, settings.near_cap_points);
+    let mut details = RoomDetails::from_view(&view, now);
     if let Ok(costs) = room.cost_history() {
         let free = super::free_tokens::free_names(&view.quotas);
         details.free_tokens = super::free_tokens::by_agent(&costs, &free);

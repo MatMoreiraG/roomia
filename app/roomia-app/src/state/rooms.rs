@@ -194,6 +194,8 @@ mod tests {
             last_event: Some(Utc.with_ymd_and_hms(2026, 12, 1, hour, 0, 0).unwrap()),
             live_jobs: live,
             chairs_busy: busy,
+            agents: Vec::new(),
+            spend_5h: 0,
             leaders: Vec::new(),
         }
     }

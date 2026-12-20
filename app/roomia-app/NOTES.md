@@ -62,7 +62,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 
 - Every read runs on GPUI's background executor; the UI thread only applies the result.
 - The rooms registry is read every 3 s, the selected room every 1 s (and at once on a click),
-  the theme and settings files are checked every 1 s. These and the other times in this file are
+  the theme and settings files are checked every 2 s. These and the other times in this file are
   the defaults of settings.json (`poll.*`, `quota.*`, `jobs.*`, `close.*`); see Settings below.
   A result that equals the previous one does not redraw.
 - `RoomsIndex::read` and `RoomView::build` in `Mode::ReadOnly` are core's read-only paths: no
@@ -142,7 +142,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   says "Jobs are running. Cancel them and close, or leave them running and close?", lists the
   rooms and, when leaders run here, says they end either way. **Cancel jobs and close** reads
   each room's history and runs `roomia job cancel` for every running, waiting and queued job
-  (`job_read::cancel`, one thread each), waits up to 10 s for them to stop, then closes anyway.
+  (`job_read::cancel`, one thread each), waits up to `close.cancel_wait_s` (default 35 s: 30 s per-job cancellation plus a final check) for them to stop, then closes anyway.
   **Leave running and close** closes at once; job runners are not in any leader's process tree,
   so they keep running. **Stay**, Escape or a click outside the card keeps the window. Both close
   choices end this window's leaders as the leader confirmation does. A platform quit cannot be
@@ -359,7 +359,8 @@ Misc (budgets, routing, accounts, trust) are placeholders until plan slices 5 to
   it), numbers and text are a single-line input (Enter saves, Escape cancels).
 - `startup.room = "last"` reopens the room selected when the app closed; the app remembers it in
   `$XDG_STATE_HOME/roomia/app-last-room` (default `~/.local/state/roomia`). `--room` wins.
-- `quota.near_cap_points` (default 5): a quota bar turns amber that many points below the cap.
+- `quota.near_cap_points` is retired: old files may still hold it, and it has no effect. The quota bar
+  colours use fixed thresholds (50, 80 and 95%).
 
 ## A leader that already runs elsewhere
 

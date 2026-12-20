@@ -20,9 +20,6 @@ use crate::{
     theme::{Color, Theme},
 };
 
-const REFRESH_TOOLTIP: &str =
-    "Reads quota again now. Each Claude account costs one tiny paid call; Codex is free.";
-
 impl RoomiaApp {
     pub(super) fn quota_card(&self, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
@@ -44,7 +41,7 @@ impl RoomiaApp {
                             div()
                                 .py(px(s.tiny))
                                 .text_color(hsla(theme.colors.faint))
-                                .child("No quota yet."),
+                                .child(text::empty()),
                         )
                     })
                     .children(
@@ -65,13 +62,17 @@ impl RoomiaApp {
         let enabled = !running && self.shell.selected().is_some();
         let refresh = pill(
             theme,
-            if running { "Refreshing…" } else { "Refresh" },
+            if running {
+                text::refreshing()
+            } else {
+                text::refresh()
+            },
             if enabled { c.text } else { c.muted },
             c.line_soft,
         )
         .id("refresh-quota")
         .tooltip(tip(
-            REFRESH_TOOLTIP.into(),
+            text::refresh_tooltip().into(),
             theme.clone(),
             self.fonts.ui.clone(),
         ))
@@ -90,7 +91,7 @@ impl RoomiaApp {
                 div()
                     .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Quota"),
+                    .child(text::title()),
             )
             .child(div().flex_1().min_w_0().when_some(
                 self.quota_refresh.error(Instant::now()),
@@ -121,11 +122,11 @@ impl RoomiaApp {
                         .text_size(px(s.quota_text))
                         .text_color(hsla(c.faint))
                         .tooltip(tip(
-                            "Time since the newest quota reading.".into(),
+                            text::age_tooltip().into(),
                             theme.clone(),
                             self.fonts.ui.clone(),
                         ))
-                        .child(format!("updated {}", clock(age))),
+                        .child(text::updated(&clock(age))),
                 )
             })
             .child(refresh)
@@ -314,10 +315,10 @@ impl RoomiaApp {
             QuotaLevel::Orange => c.quota_orange,
             QuotaLevel::AtCap => c.quota_red,
         };
-        let age = reading.age.as_ref().map(|age| format!("Read {age}"));
+        let age = reading.age.as_ref().map(|age| text::read_age(age));
         let levels = match (reading.ask, reading.cap) {
-            (Some(ask), Some(cap)) => Some(format!("asks at {ask}%, cap {cap}%")),
-            (None, Some(cap)) => Some(format!("cap {cap}%")),
+            (Some(ask), Some(cap)) => Some(text::asks_and_cap(ask, cap)),
+            (None, Some(cap)) => Some(text::cap(cap)),
             _ => None,
         };
         let tooltip = [
@@ -428,4 +429,53 @@ fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl In
     .h(px(s.quota_mark_height))
     .min_w(px(s.quota_bar_min_width))
     .flex_1()
+}
+
+mod text {
+    use roomia_i18n::t;
+
+    pub fn refresh_tooltip() -> &'static str {
+        t(
+            "quota.refresh_tooltip",
+            "Reads quota again now. Each Claude account costs one tiny paid call; Codex is free.",
+        )
+    }
+
+    pub fn empty() -> &'static str {
+        t("quota.empty", "No quota yet.")
+    }
+
+    pub fn refreshing() -> &'static str {
+        t("quota.refreshing", "Refreshing…")
+    }
+
+    pub fn refresh() -> &'static str {
+        t("quota.refresh", "Refresh")
+    }
+
+    pub fn title() -> &'static str {
+        t("quota.title", "Quota")
+    }
+
+    pub fn age_tooltip() -> &'static str {
+        t("quota.age_tooltip", "Time since the newest quota reading.")
+    }
+
+    pub fn updated(age: &str) -> String {
+        t("quota.updated", "updated {age}").replace("{age}", age)
+    }
+
+    pub fn read_age(age: &str) -> String {
+        t("quota.read_age", "Read {age}").replace("{age}", age)
+    }
+
+    pub fn asks_and_cap(ask: u8, cap: u8) -> String {
+        t("quota.asks_and_cap", "asks at {ask}%, cap {cap}%")
+            .replace("{ask}", &ask.to_string())
+            .replace("{cap}", &cap.to_string())
+    }
+
+    pub fn cap(cap: u8) -> String {
+        t("quota.cap", "cap {cap}%").replace("{cap}", &cap.to_string())
+    }
 }

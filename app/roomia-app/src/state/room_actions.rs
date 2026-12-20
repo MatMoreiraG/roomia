@@ -20,23 +20,318 @@ use roomia_core::{
     trust, workspace,
 };
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn item_list_entry_text() -> &'static str {
+        t(
+            "room_actions.item_list_entry_text",
+            "The room's entry in the sidebar list. Opening the folder again brings it back.",
+        )
+    }
+    pub fn item_settings_text() -> &'static str {
+        t(
+            "room_actions.item_settings_text",
+            "Room settings and profile (room.toml, routing.toml), trust record and usage history. Defaults apply after; cannot come back.",
+        )
+    }
+    pub fn item_sessions_text() -> &'static str {
+        t(
+            "room_actions.item_sessions_text",
+            "Saved leader sessions and leader history. Cannot come back.",
+        )
+    }
+    pub fn item_jobs_text() -> &'static str {
+        t(
+            "room_actions.item_jobs_text",
+            "Job records, logs and kept job checkouts. Cannot come back.",
+        )
+    }
+    pub fn item_vault_text() -> &'static str {
+        t(
+            "room_actions.item_vault_text",
+            "Vault notes, memory graph, minutes and deliverables. Cannot come back.",
+        )
+    }
+    pub fn item_list_entry_label() -> &'static str {
+        t("room_actions.item_list_entry_label", "Remove from the list")
+    }
+    pub fn item_settings_label() -> &'static str {
+        t("room_actions.item_settings_label", "Reset room settings")
+    }
+    pub fn item_sessions_label() -> &'static str {
+        t(
+            "room_actions.item_sessions_label",
+            "Delete saved leader sessions",
+        )
+    }
+    pub fn item_jobs_label() -> &'static str {
+        t(
+            "room_actions.item_jobs_label",
+            "Delete jobs and kept checkouts",
+        )
+    }
+    pub fn item_vault_label() -> &'static str {
+        t("room_actions.item_vault_label", "Delete vault data")
+    }
+    pub fn item_list_entry_done() -> &'static str {
+        t(
+            "room_actions.item_list_entry_done",
+            "Removed from the sidebar list.",
+        )
+    }
+    pub fn item_settings_done() -> &'static str {
+        t(
+            "room_actions.item_settings_done",
+            "Settings reset; trust record and usage history removed.",
+        )
+    }
+    pub fn item_sessions_done() -> &'static str {
+        t(
+            "room_actions.item_sessions_done",
+            "Saved leader sessions removed.",
+        )
+    }
+    pub fn item_jobs_done() -> &'static str {
+        t(
+            "room_actions.item_jobs_done",
+            "Job records and kept checkouts removed.",
+        )
+    }
+    pub fn item_vault_done() -> &'static str {
+        t(
+            "room_actions.item_vault_done",
+            "Vault notes, memory graph, minutes and deliverables removed.",
+        )
+    }
+    pub fn group_room() -> &'static str {
+        t("room_actions.group_room", "Room")
+    }
+    pub fn group_vault() -> &'static str {
+        t("room_actions.group_vault", "Vault")
+    }
+    pub fn preset_forget_only() -> &'static str {
+        t("room_actions.preset_forget_only", "Forget only")
+    }
+    pub fn preset_reset() -> &'static str {
+        t("room_actions.preset_reset", "Reset the room")
+    }
+    pub fn preset_remove_all() -> &'static str {
+        t(
+            "room_actions.preset_remove_all",
+            "Remove the room and its data",
+        )
+    }
+    pub fn button_delete() -> &'static str {
+        t("room_actions.button_delete", "Delete")
+    }
+    pub fn button_delete_room() -> &'static str {
+        t("room_actions.button_delete_room", "Delete room data")
+    }
+    pub fn button_delete_room_vault() -> &'static str {
+        t(
+            "room_actions.button_delete_room_vault",
+            "Delete room and vault data",
+        )
+    }
+    pub fn button_remove_delete_room() -> &'static str {
+        t(
+            "room_actions.button_remove_delete_room",
+            "Remove and delete room data",
+        )
+    }
+    pub fn button_remove_delete_vault() -> &'static str {
+        t(
+            "room_actions.button_remove_delete_vault",
+            "Remove and delete vault data",
+        )
+    }
+    pub fn button_remove_delete_room_vault() -> &'static str {
+        t(
+            "room_actions.button_remove_delete_room_vault",
+            "Remove and delete room and vault data",
+        )
+    }
+    pub fn could_not_read_jobs(error: &str) -> String {
+        t(
+            "room_actions.could_not_read_jobs",
+            "Could not read the room's jobs: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn jobs_busy(count: usize) -> String {
+        t(
+            "room_actions.jobs_busy",
+            "{count} job(s) of this room run, wait or are queued. Let them finish or cancel them first.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn leader_pid(pid: u32, program: &str) -> String {
+        t("room_actions.leader_pid", "PID {pid} ({program})")
+            .replace("{pid}", &pid.to_string())
+            .replace("{program}", program)
+    }
+    pub fn leader_running(leaders: &str) -> String {
+        t(
+            "room_actions.leader_running",
+            "A leader of this room runs: {leaders}. End it first.",
+        )
+        .replace("{leaders}", leaders)
+    }
+    pub fn not_in_list() -> &'static str {
+        t("room_actions.not_in_list", "It was not in the list.")
+    }
+    pub fn sessions_removed(count: usize) -> String {
+        t(
+            "room_actions.sessions_removed",
+            "{count} saved leader session(s) removed.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn jobs_partial(count: usize, error: &str) -> String {
+        t(
+            "room_actions.jobs_partial",
+            "Job records and {count} kept checkout(s) removed. {error}",
+        )
+        .replace("{count}", &count.to_string())
+        .replace("{error}", error)
+    }
+    pub fn jobs_removed(count: usize) -> String {
+        t(
+            "room_actions.jobs_removed",
+            "Job records removed; {count} kept checkout(s) removed.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn could_not_resolve_project(path: &str, error: &str) -> String {
+        t(
+            "room_actions.could_not_resolve_project",
+            "Could not resolve project folder {path}: {error}",
+        )
+        .replace("{path}", path)
+        .replace("{error}", error)
+    }
+    pub fn room_or_project_moved() -> &'static str {
+        t(
+            "room_actions.room_or_project_moved",
+            "The room or project moved. Relink the room before deleting its data.",
+        )
+    }
+    pub fn room_holds_project(path: &str) -> String {
+        t(
+            "room_actions.room_holds_project",
+            "The room folder {path} holds the project, so Roomia deletes nothing in it.",
+        )
+        .replace("{path}", path)
+    }
+    pub fn room_inside_project(path: &str) -> String {
+        t(
+            "room_actions.room_inside_project",
+            "The room folder {path} is inside the project outside .roomia.",
+        )
+        .replace("{path}", path)
+    }
+    pub fn not_inside_room(path: &str) -> String {
+        t(
+            "room_actions.not_inside_room",
+            "Refused to remove {path}: it is not inside the room folder.",
+        )
+        .replace("{path}", path)
+    }
+    pub fn could_not_resolve_path(path: &str, error: &str) -> String {
+        t(
+            "room_actions.could_not_resolve_path",
+            "Could not resolve {path}: {error}",
+        )
+        .replace("{path}", path)
+        .replace("{error}", error)
+    }
+    pub fn inside_project_or_room(path: &str) -> String {
+        t(
+            "room_actions.inside_project_or_room",
+            "Refused to remove {path}: it is inside the project or the room.",
+        )
+        .replace("{path}", path)
+    }
+    pub fn room_folder_changed(path: &str) -> String {
+        t(
+            "room_actions.room_folder_changed",
+            "Room folder changed at {path}.",
+        )
+        .replace("{path}", path)
+    }
+    pub fn removed_partial(names: &str, error: &str) -> String {
+        t("room_actions.removed_partial", "Removed {names}. {error}")
+            .replace("{names}", names)
+            .replace("{error}", error)
+    }
+    pub fn could_not_remove(path: &str, error: &str) -> String {
+        t(
+            "room_actions.could_not_remove",
+            "Could not remove {path}: {error}",
+        )
+        .replace("{path}", path)
+        .replace("{error}", error)
+    }
+    pub fn could_not_read(path: &str, error: &str) -> String {
+        t(
+            "room_actions.could_not_read",
+            "Could not read {path}: {error}",
+        )
+        .replace("{path}", path)
+        .replace("{error}", error)
+    }
+    pub fn could_not_parse_room_toml(error: &str) -> String {
+        t(
+            "room_actions.could_not_parse_room_toml",
+            "Could not parse room.toml: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn type_a_name() -> &'static str {
+        t("room_actions.type_a_name", "Type a name.")
+    }
+    pub fn name_unchanged() -> &'static str {
+        t("room_actions.name_unchanged", "The name is unchanged.")
+    }
+    pub fn one_folder_name() -> &'static str {
+        t(
+            "room_actions.one_folder_name",
+            "Use one folder name, without /.",
+        )
+    }
+    pub fn moved_outside(from: &str, to: &str) -> String {
+        t(
+            "room_actions.moved_outside",
+            "This room was moved outside Roomia, from {from} to {to}. Run `roomia rooms relink` in its new folder first.",
+        )
+        .replace("{from}", from)
+        .replace("{to}", to)
+    }
+    pub fn no_parent_folder() -> &'static str {
+        t(
+            "room_actions.no_parent_folder",
+            "The project folder has no parent folder.",
+        )
+    }
+    pub fn sessions_move_warning(error: &str) -> String {
+        t(
+            "room_actions.sessions_move_warning",
+            "The project was renamed, but moving saved leader sessions could not finish: {error}",
+        )
+        .replace("{error}", error)
+    }
+    #[allow(dead_code)]
+    pub fn rename_linux_only() -> &'static str {
+        t(
+            "room_actions.rename_linux_only",
+            "Renaming a room needs Linux with GNU libc.",
+        )
+    }
+}
+
 /// The dialog's strings, in one place (the app has no text table).
 pub mod text {
-    pub const MENU_RENAME: &str = "Rename";
-    pub const MENU_HIDE: &str = "Hide";
-    pub const MENU_DELETE: &str = "Delete";
-    pub const RENAME_TITLE: &str = "Rename room";
-    pub const RENAME_HINT: &str = "New name for the project folder";
-    pub const RENAME_BUTTON: &str = "Rename";
-    pub const RENAMING: &str = "Renaming...";
-    pub const DELETE_TITLE: &str = "Delete room";
-    pub const DELETE_NAME_HINT: &str = "Type the room name to confirm";
-    pub const DELETE_RUNNING: &str = "Deleting...";
-    pub const DELETE_DONE: &str = "Done.";
-    pub const SELECT_ALL: &str = "Select all";
-    pub const ACTIVE_LEADER: &str = "A leader is running in this room. End it first.";
-    pub const CANCEL: &str = "Cancel";
-    pub const CLOSE: &str = "Close";
     pub const HIDDEN_ROOMS: &str = "Hidden rooms";
     pub const HIDDEN_NONE: &str = "No hidden rooms. Right click a room in the sidebar to hide it.";
     pub const SHOW: &str = "Show";
@@ -77,27 +372,22 @@ impl Item {
     /// One line: what goes, and whether it can come back.
     pub fn text(self) -> &'static str {
         match self {
-            Item::ListEntry => {
-                "The room's entry in the sidebar list. Opening the folder again brings it back."
-            }
-            Item::Settings => {
-                "Room settings and profile (room.toml, routing.toml), trust record and usage \
-                 history. Defaults apply after; cannot come back."
-            }
-            Item::Sessions => "Saved leader sessions and leader history. Cannot come back.",
-            Item::Jobs => "Job records, logs and kept job checkouts. Cannot come back.",
-            Item::Vault => "Vault notes, memory graph, minutes and deliverables. Cannot come back.",
+            Item::ListEntry => words::item_list_entry_text(),
+            Item::Settings => words::item_settings_text(),
+            Item::Sessions => words::item_sessions_text(),
+            Item::Jobs => words::item_jobs_text(),
+            Item::Vault => words::item_vault_text(),
         }
     }
 
     /// Short name used when this step fails.
     pub fn label(self) -> &'static str {
         match self {
-            Item::ListEntry => "Remove from the list",
-            Item::Settings => "Reset room settings",
-            Item::Sessions => "Delete saved leader sessions",
-            Item::Jobs => "Delete jobs and kept checkouts",
-            Item::Vault => "Delete vault data",
+            Item::ListEntry => words::item_list_entry_label(),
+            Item::Settings => words::item_settings_label(),
+            Item::Sessions => words::item_sessions_label(),
+            Item::Jobs => words::item_jobs_label(),
+            Item::Vault => words::item_vault_label(),
         }
     }
 
@@ -115,11 +405,11 @@ impl Item {
     /// What a finished step reports when it has no count to give.
     fn done(self) -> &'static str {
         match self {
-            Item::ListEntry => "Removed from the sidebar list.",
-            Item::Settings => "Settings reset; trust record and usage history removed.",
-            Item::Sessions => "Saved leader sessions removed.",
-            Item::Jobs => "Job records and kept checkouts removed.",
-            Item::Vault => "Vault notes, memory graph, minutes and deliverables removed.",
+            Item::ListEntry => words::item_list_entry_done(),
+            Item::Settings => words::item_settings_done(),
+            Item::Sessions => words::item_sessions_done(),
+            Item::Jobs => words::item_jobs_done(),
+            Item::Vault => words::item_vault_done(),
         }
     }
 }
@@ -136,8 +426,8 @@ impl Group {
 
     pub fn title(self) -> &'static str {
         match self {
-            Group::Room => "Room",
-            Group::Vault => "Vault",
+            Group::Room => words::group_room(),
+            Group::Vault => words::group_vault(),
         }
     }
 
@@ -171,9 +461,9 @@ impl Preset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Preset::ForgetOnly => "Forget only",
-            Preset::Reset => "Reset the room",
-            Preset::RemoveAll => "Remove the room and its data",
+            Preset::ForgetOnly => words::preset_forget_only(),
+            Preset::Reset => words::preset_reset(),
+            Preset::RemoveAll => words::preset_remove_all(),
         }
     }
 
@@ -268,14 +558,14 @@ impl Choice {
             .any(|item| item.group() == Group::Room && *item != Item::ListEntry);
         let vault = self.ticked.iter().any(|item| item.group() == Group::Vault);
         match (list, room, vault) {
-            (false, false, false) => "Delete",
-            (true, false, false) => "Remove from the list",
-            (false, true, false) => "Delete room data",
-            (false, false, true) => "Delete vault data",
-            (false, true, true) => "Delete room and vault data",
-            (true, true, false) => "Remove and delete room data",
-            (true, false, true) => "Remove and delete vault data",
-            (true, true, true) => "Remove and delete room and vault data",
+            (false, false, false) => words::button_delete(),
+            (true, false, false) => words::item_list_entry_label(),
+            (false, true, false) => words::button_delete_room(),
+            (false, false, true) => words::item_vault_label(),
+            (false, true, true) => words::button_delete_room_vault(),
+            (true, true, false) => words::button_remove_delete_room(),
+            (true, false, true) => words::button_remove_delete_vault(),
+            (true, true, true) => words::button_remove_delete_room_vault(),
         }
     }
 }
@@ -330,26 +620,18 @@ pub fn busy(room: &Room, registry_live_jobs: usize) -> Option<String> {
             Ok(rows) => {
                 running = running.max(rows.iter().filter(|job| job.status.pending()).count())
             }
-            Err(error) => return Some(format!("Could not read the room's jobs: {error:#}")),
+            Err(error) => return Some(words::could_not_read_jobs(&format!("{error:#}"))),
         }
     }
-    (running > 0).then(|| {
-        format!(
-            "{running} job(s) of this room run, wait or are queued. Let them finish or cancel \
-             them first."
-        )
-    })
+    (running > 0).then(|| words::jobs_busy(running))
 }
 
 fn leader_refusal(blocking: &[leaders::BlockingLeader]) -> String {
     let list: Vec<String> = blocking
         .iter()
-        .map(|leader| format!("PID {} ({})", leader.pid, leader.program))
+        .map(|leader| words::leader_pid(leader.pid, &leader.program))
         .collect();
-    format!(
-        "A leader of this room runs: {}. End it first.",
-        list.join(", ")
-    )
+    words::leader_running(&list.join(", "))
 }
 
 /// Runs the ticked steps for the room at `room_path`. Refused as a whole while the room is busy;
@@ -383,14 +665,14 @@ fn run_step(room: &Room, project: &Path, item: Item) -> Result<String, String> {
             if removed {
                 done()
             } else {
-                "It was not in the list.".to_owned()
+                words::not_in_list().to_owned()
             }
         }),
         Item::Sessions => {
             let dir = leaders::directory().map_err(text_of)?;
             let removed =
                 leaders::forget_history_located(&dir, room, &RoomPaths::read()).map_err(text_of)?;
-            Ok(format!("{removed} saved leader session(s) removed."))
+            Ok(words::sessions_removed(removed))
         }
         Item::Jobs => {
             let checkouts = workspace::job_checkout_dirs(room).map_err(text_of)?;
@@ -398,14 +680,9 @@ fn run_step(room: &Room, project: &Path, item: Item) -> Result<String, String> {
             for (removed, checkout) in checkouts.iter().enumerate() {
                 check_outside_project(room, project, checkout)
                     .and_then(|()| remove_path(checkout).map(|_| ()))
-                    .map_err(|error| {
-                        format!("Job records and {removed} kept checkout(s) removed. {error}")
-                    })?;
+                    .map_err(|error| words::jobs_partial(removed, &error))?;
             }
-            Ok(format!(
-                "Job records removed; {} kept checkout(s) removed.",
-                checkouts.len()
-            ))
+            Ok(words::jobs_removed(checkouts.len()))
         }
         Item::Vault => {
             remove_in_room(room, project, &["vault", "minutes.md", "deliverables"]).map(|_| done())
@@ -417,10 +694,7 @@ fn run_step(room: &Room, project: &Path, item: Item) -> Result<String, String> {
 fn project_of(room: &Room) -> Result<PathBuf, String> {
     let workspace = room.workspace();
     let workspace = workspace.canonicalize().map_err(|error| {
-        format!(
-            "Could not resolve project folder {}: {error}",
-            workspace.display()
-        )
+        words::could_not_resolve_project(&workspace.display().to_string(), &error.to_string())
     })?;
     if let Some(id) = room.id().map_err(text_of)? {
         let location = roomia_core::room_locator::locate(
@@ -432,9 +706,7 @@ fn project_of(room: &Room) -> Result<PathBuf, String> {
         )
         .map_err(text_of)?;
         if location.moved() {
-            return Err(
-                "The room or project moved. Relink the room before deleting its data.".into(),
-            );
+            return Err(words::room_or_project_moved().into());
         }
     }
     Ok(workspace)
@@ -445,16 +717,10 @@ fn project_of(room: &Room) -> Result<PathBuf, String> {
 /// the project, including when the room and project paths coincide.
 pub fn check_in_room(room: &Path, project: &Path, target: &Path) -> Result<(), String> {
     if project.starts_with(room) {
-        return Err(format!(
-            "The room folder {} holds the project, so Roomia deletes nothing in it.",
-            room.display()
-        ));
+        return Err(words::room_holds_project(&room.display().to_string()));
     }
     if room.starts_with(project) && !room.starts_with(project.join(".roomia")) {
-        return Err(format!(
-            "The room folder {} is inside the project outside .roomia.",
-            room.display()
-        ));
+        return Err(words::room_inside_project(&room.display().to_string()));
     }
     if target == room
         || !target.starts_with(room)
@@ -462,29 +728,23 @@ pub fn check_in_room(room: &Path, project: &Path, target: &Path) -> Result<(), S
             .components()
             .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
     {
-        return Err(format!(
-            "Refused to remove {}: it is not inside the room folder.",
-            target.display()
-        ));
+        return Err(words::not_inside_room(&target.display().to_string()));
     }
     Ok(())
 }
 
 /// Refuses a state-folder path that is in, or holds, the project or the room.
 fn check_outside_project(room: &Room, project: &Path, target: &Path) -> Result<(), String> {
-    let actual = target
-        .canonicalize()
-        .map_err(|error| format!("Could not resolve {}: {error}", target.display()))?;
+    let actual = target.canonicalize().map_err(|error| {
+        words::could_not_resolve_path(&target.display().to_string(), &error.to_string())
+    })?;
     if actual != target
         || actual.starts_with(project)
         || actual.starts_with(room.path())
         || project.starts_with(&actual)
         || room.path().starts_with(&actual)
     {
-        return Err(format!(
-            "Refused to remove {}: it is inside the project or the room.",
-            target.display()
-        ));
+        return Err(words::inside_project_or_room(&target.display().to_string()));
     }
     Ok(())
 }
@@ -492,7 +752,9 @@ fn check_outside_project(room: &Room, project: &Path, target: &Path) -> Result<(
 /// Removes the named entries of the room folder that exist.
 fn remove_in_room(room: &Room, project: &Path, names: &[&str]) -> Result<(), String> {
     if room.path().canonicalize().ok().as_deref() != Some(room.path()) {
-        return Err(format!("Room folder changed at {}.", room.path().display()));
+        return Err(words::room_folder_changed(
+            &room.path().display().to_string(),
+        ));
     }
     let mut removed = Vec::new();
     for name in names {
@@ -501,7 +763,7 @@ fn remove_in_room(room: &Room, project: &Path, names: &[&str]) -> Result<(), Str
             Ok(true) => removed.push(*name),
             Ok(false) => {}
             Err(error) if removed.is_empty() => return Err(error),
-            Err(error) => return Err(format!("Removed {}. {error}", removed.join(", "))),
+            Err(error) => return Err(words::removed_partial(&removed.join(", "), &error)),
         }
     }
     Ok(())
@@ -510,7 +772,9 @@ fn remove_in_room(room: &Room, project: &Path, names: &[&str]) -> Result<(), Str
 /// Removes a file, a folder with its content, or a link (never what it points to). `false` when
 /// there was nothing.
 fn remove_path(target: &Path) -> Result<bool, String> {
-    let failed = |error: io::Error| format!("Could not remove {}: {error}", target.display());
+    let failed = |error: io::Error| {
+        words::could_not_remove(&target.display().to_string(), &error.to_string())
+    };
     let metadata = match fs::symlink_metadata(target) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -531,12 +795,19 @@ fn reset_settings(room: &Room, project: &Path) -> Result<(), String> {
     let config = room.path().join("room.toml");
     check_in_room(room.path(), project, &config)?;
     if room.path().canonicalize().ok().as_deref() != Some(room.path()) {
-        return Err(format!("Room folder changed at {}.", room.path().display()));
+        return Err(words::room_folder_changed(
+            &room.path().display().to_string(),
+        ));
     }
     let kept = match fs::read_to_string(&config) {
         Ok(text) => workspace_only(&text)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("Could not read {}: {error}", config.display())),
+        Err(error) => {
+            return Err(words::could_not_read(
+                &config.display().to_string(),
+                &error.to_string(),
+            ));
+        }
     };
     match kept {
         Some(text) => roomia_core::room::atomic_write(&config, text.as_bytes()).map_err(text_of)?,
@@ -554,9 +825,10 @@ fn reset_settings(room: &Room, project: &Path) -> Result<(), String> {
 /// The room.toml text that keeps only the project setting (`workspace = "..."` or the `path`
 /// of `[workspace]`), `None` when it has none.
 fn workspace_only(text: &str) -> Result<Option<String>, String> {
-    let document: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|error| format!("Could not parse room.toml: {error}"))?;
+    let document: toml_edit::DocumentMut =
+        text.parse().map_err(|error: toml_edit::TomlError| {
+            words::could_not_parse_room_toml(&error.to_string())
+        })?;
     let mut kept = toml_edit::DocumentMut::new();
     match document.get("workspace") {
         Some(item) if item.is_table_like() => {
@@ -591,13 +863,13 @@ pub struct Renamed {
 pub fn check_name(current: &str, name: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("Type a name.".into());
+        return Err(words::type_a_name().into());
     }
     if name == current {
-        return Err("The name is unchanged.".into());
+        return Err(words::name_unchanged().into());
     }
     if name == "." || name == ".." || name.contains(['/', '\0']) {
-        return Err("Use one folder name, without /.".into());
+        return Err(words::one_folder_name().into());
     }
     Ok(())
 }
@@ -624,11 +896,9 @@ pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
     )
     .map_err(text_of)?;
     if location.moved() {
-        return Err(format!(
-            "This room was moved outside Roomia, from {} to {}. Run `roomia rooms relink` in its \
-             new folder first.",
-            location.recorded_room.display(),
-            location.room.display()
+        return Err(words::moved_outside(
+            &location.recorded_room.display().to_string(),
+            &location.room.display().to_string(),
         ));
     }
     let current = location
@@ -648,7 +918,7 @@ pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
     let target = location
         .workspace
         .parent()
-        .ok_or_else(|| "The project folder has no parent folder.".to_owned())?
+        .ok_or_else(|| words::no_parent_folder().to_owned())?
         .join(name);
     let new_room = match location.room.strip_prefix(&location.workspace) {
         Ok(relative) if relative.as_os_str().is_empty() => target.clone(),
@@ -672,12 +942,7 @@ pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
     })();
     let (sessions, warning) = match history_result {
         Ok(repaired) => (staged.len() + repaired, None),
-        Err(error) => (
-            0,
-            Some(format!(
-                "The project was renamed, but moving saved leader sessions could not finish: {error:#}"
-            )),
-        ),
+        Err(error) => (0, Some(words::sessions_move_warning(&format!("{error:#}")))),
     };
     Ok(Renamed {
         room: new_room,
@@ -690,7 +955,7 @@ pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
 /// Renaming needs core's rename journal, which runs on Linux with GNU libc only.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn rename(_room_path: &Path, _name: &str) -> Result<Renamed, String> {
-    Err("Renaming a room needs Linux with GNU libc.".into())
+    Err(words::rename_linux_only().into())
 }
 
 #[cfg(test)]

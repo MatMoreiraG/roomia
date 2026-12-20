@@ -42,6 +42,7 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         );
     }
     report_session(&input);
+    record_leader_usage(&input, home.as_deref(), now);
     let Some(room) = discover(explicit, &input) else {
         return;
     };
@@ -111,6 +112,35 @@ fn report_session(input: &Value) {
     if let Ok(dir) = roomia_core::leaders::directory() {
         let _ = roomia_core::leaders::report_session(&dir, std::process::id(), session, transcript);
     }
+}
+
+fn record_leader_usage(input: &Value, home: Option<&Path>, now: DateTime<Utc>) {
+    if home.is_none()
+        && !env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute())
+    {
+        return;
+    }
+    let Some(session_id) = input["session_id"].as_str().filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let Some(transcript) = input["transcript_path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(Path::new)
+    else {
+        return;
+    };
+    let (_, dir) = session_account("claude");
+    let base = home.unwrap_or_else(|| Path::new(""));
+    let account_key = roomia_core::leader_usage::account_key(dir.as_deref());
+    let _ = roomia_core::leader_usage::record_transcript(
+        &roomia_core::leader_usage::path(base),
+        transcript,
+        session_id,
+        "claude",
+        &account_key,
+        now.timestamp(),
+    );
 }
 
 fn claude_quota(home: &Path, room: &Path, settings: &Settings, now: DateTime<Utc>) -> String {

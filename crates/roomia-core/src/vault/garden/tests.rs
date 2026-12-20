@@ -586,15 +586,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let base = Path::new("/var/tmp");
-        let dir = if base.is_dir() {
-            tempfile::Builder::new()
-                .prefix("roomia-garden-")
-                .tempdir_in(base)
-        } else {
-            tempfile::Builder::new().prefix("roomia-garden-").tempdir()
-        }
-        .expect("temporary folder");
+        let dir = tempfile::Builder::new()
+            .prefix("roomia-garden-")
+            .tempdir()
+            .expect("temporary folder");
         let workspace = roomia_platform::fs::canonicalize(dir.path()).expect("canonical folder");
         let room = workspace.join(".roomia");
         fs::create_dir_all(&room).expect("room");
@@ -935,6 +930,7 @@ fn plan(sizes: &[usize], spent: u64, limit: u64) -> GardenPlan {
             .map(|&size| BatchCost {
                 head: 4_000,
                 items: vec![400; size],
+                calls: vec![1; size],
             })
             .collect(),
         spent,
@@ -1174,10 +1170,12 @@ fn take_notes_follows_the_order_and_keeps_batch_ids() {
         BatchCost {
             head: 4_000,
             items: vec![400; 2],
+            calls: vec![1; 2],
         },
         BatchCost {
             head: 4_000,
             items: vec![400; 3],
+            calls: vec![1; 3],
         },
     ];
     let order = plan_order(&batches, &ages);
@@ -1498,6 +1496,74 @@ fn a_refresh_within_the_cap_stays_one_chunk() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_diff_of_two_and_a_half_times_the_cap_is_three_ordered_chunks() {
+    // 2.5 * DIFF_LINES diff lines and no hunk or file boundary inside: three chunks of
+    // 300, 300 and 150 lines, in order, with no line lost or repeated.
+    let mut diff = String::from("diff --git a/src/x.rs b/src/x.rs\n");
+    for n in 0..(DIFF_LINES * 5 / 2 - 1) {
+        diff.push_str(&format!("+line {n}\n"));
+    }
+    assert_eq!(diff.lines().count(), DIFF_LINES * 5 / 2);
+    let chunks = diff_chunks(&diff);
+    assert_eq!(chunks.len(), 3, "{chunks:?}");
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk.lines().count() <= DIFF_LINES),
+        "{chunks:?}"
+    );
+    assert_eq!(chunks.join("\n"), diff.trim_end_matches('\n'));
+
+    // A diff under the cap is still one chunk, byte for byte.
+    let small = diff.lines().take(DIFF_LINES).collect::<Vec<_>>().join("\n");
+    assert_eq!(diff_chunks(&small), vec![small]);
+}
+
+#[test]
+fn the_plan_estimate_counts_every_chunk_of_a_large_refresh() -> Result<()> {
+    let fixture = refresh_fixture(700)?;
+    let mut item = merge_item();
+    item.refresh = true;
+    let batch = batch(vec![item]);
+    let chunks = fixture.vault.refresh_chunks(&batch.items[0])?;
+    assert!(chunks.len() > 1, "several chunks, got {chunks:?}");
+    let costs = fixture
+        .vault
+        .garden_costs(std::slice::from_ref(&batch), &inventory())?;
+    assert_eq!(costs[0].calls, vec![chunks.len()]);
+
+    // What the calls really cost: one estimate per chunk packet. The plan's estimate
+    // rounds once for all of them, so it is short by less than one chunk's rounding.
+    let text = fixture.read("files/merge_queue.rs.md");
+    let per_call: u64 = chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            fixture
+                .vault
+                .chunk_packet(
+                    &batch.items[0],
+                    &inventory(),
+                    &text,
+                    chunk,
+                    index + 1,
+                    chunks.len(),
+                )
+                .map(|packet| estimate_tokens(&packet, 1))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .sum();
+    let estimate = costs[0].estimate(1);
+    assert!(
+        estimate <= per_call && per_call - estimate < chunks.len() as u64,
+        "estimate {estimate}, the {per_call} tokens of {} calls",
+        chunks.len()
+    );
+    Ok(())
+}
+
 fn queued_in(folder: &str, count: usize) -> Vec<BatchItem> {
     (0..count)
         .map(|n| BatchItem {
@@ -1525,20 +1591,20 @@ fn folder_batch(folder: &str, count: usize) -> Batch {
 #[test]
 fn seven_queued_notes_of_a_folder_start_no_batch() {
     let batches = [folder_batch("src", AUTO_BATCH_NOTES - 1)];
-    assert!(auto_batches(&batches, 2, 4, DEFAULT_DAILY_TOKENS, &|_| 1).is_empty());
+    assert!(auto_batches(&batches, 2, 4, 300_000, &|_| 1).is_empty());
 }
 
 #[test]
 fn eight_queued_notes_of_a_folder_start_one_batch() {
     let batches = [folder_batch("src", AUTO_BATCH_NOTES)];
-    let started = auto_batches(&batches, 2, 4, DEFAULT_DAILY_TOKENS, &|_| 1);
+    let started = auto_batches(&batches, 2, 4, 300_000, &|_| 1);
     assert_eq!(started, batches);
 }
 
 #[test]
 fn queued_notes_in_different_folders_do_not_count_together() {
     let batches = [folder_batch("src", 5), folder_batch("lib", 5)];
-    assert!(auto_batches(&batches, 2, 4, DEFAULT_DAILY_TOKENS, &|_| 1).is_empty());
+    assert!(auto_batches(&batches, 2, 4, 300_000, &|_| 1).is_empty());
 }
 
 #[test]

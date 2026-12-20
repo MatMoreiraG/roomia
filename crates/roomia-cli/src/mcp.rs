@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     io::{BufRead, Write},
     sync::{
@@ -21,7 +21,7 @@ use roomia_core::{
     adapter::Effort,
     call_policy::{CALL_PRESETS, CallPreset, RoomPolicy, parse_duration},
     events, instances,
-    jobs::{JobPolls, JobWait, Jobs},
+    jobs::{JobPolls, JobWait, Jobs, Status},
     leader_mail::{self, Listen, WAIT_TIMEOUT},
     leader_switch,
     names::Names,
@@ -38,7 +38,7 @@ use roomia_core::{
     },
     worker,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     agent_roles, briefing, calls, can_delegate, handoff, human_command,
@@ -49,7 +49,7 @@ use crate::{
 };
 
 mod elicitation;
-mod server_log;
+pub(crate) mod server_log;
 use elicitation::Elicitation;
 
 /// Lock a mutex even after a request thread panicked while holding it: the guarded data are
@@ -80,6 +80,9 @@ fn guarded(request_id: Option<Value>, send: &impl Fn(Option<Value>) -> bool, run
 }
 
 pub(crate) const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Delegate with call_agent. Write prompts and ask for reports in English. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nUse the agent cards when delegating. Log fit and quality with agent_lesson.\nNever ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back.\nRequest only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.\nRun readmail when a channel notice, awaitmail, or roomia mail await says `mail N`. Without a mail channel, run roomia mail await in a background shell while jobs run. Start it again after reading mail or after a timeout if jobs are still running.\nWrite .roomia/deliverables/handoff-leader.md when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read .roomia/deliverables/handoff-leader.md, verify its state, then read your own account's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+/// What stands in for room text in the instructions while the room is not trusted.
+const UNTRUSTED_ROOM: &str =
+    "This room is not trusted, so its board and notes were not loaded; `roomia trust` loads them.";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -420,12 +423,16 @@ fn dispatch(
                 .collect();
             }
             let is_status = params["name"] == "room_status";
+            let has_sections = is_status
+                && params["arguments"]
+                    .get("sections")
+                    .is_some_and(|value| !value.is_null());
             let is_inbox = params["name"] == "inbox";
             if is_inbox && let Ok(reply) = &reply {
                 inbox_through = reply["through_seq"].as_u64();
             }
             let reminder = if is_status {
-                if let Ok(Value::Object(status)) = &mut reply {
+                if !has_sections && let Ok(Value::Object(status)) = &mut reply {
                     status.insert(
                         "briefing".into(),
                         connection.brief(room).unwrap_or_default().into(),
@@ -469,22 +476,22 @@ fn dispatch(
 
 const ON_FINISH: &str = "\nOn your next interaction, report unread finishes together. Use an active job_wait when needed. The merge queue check gate runs the checks.";
 
-/// A leader that calls the account it runs on pays about what doing the work costs and then
-/// waits, so the call must say why: a stronger model, work in parallel with its own, or reading
-/// that would fill its context.
+const OWN_ACCOUNT_WARNING: &str = "this call spends the leader's own quota";
+
+/// Warning attached when a leader calls the account it runs on; calling one's own account no
+/// longer requires a `reason`.
 /// `called` may be the name the user chose for the account; `own_agents` are ids.
-fn require_reason_for_own_account(
+fn own_account_warning(
     own_agents: &[String],
     settings: &Settings,
     names: &Names,
     called: &str,
-) -> Result<()> {
+) -> Option<&'static str> {
     let id = instances::id(settings, names, called);
-    ensure!(
-        !own_agents.iter().any(|agent| agent == id),
-        "{called} is the account you run on. Add a reason: a stronger model is needed, the work runs in parallel with yours, or it would fill your context with reading you do not need."
-    );
-    Ok(())
+    own_agents
+        .iter()
+        .any(|agent| agent == id)
+        .then_some(OWN_ACCOUNT_WARNING)
 }
 
 /// Leader instructions with the configured reporting rule and the live posture briefing.
@@ -523,6 +530,12 @@ fn instructions(room: &Room, connection: &Connection) -> String {
             text.push_str(&card);
         }
     }
+    // Room-authored text stays out until the room is trusted; an unreadable trust state counts
+    // as untrusted.
+    if !trust::is_trusted(room).unwrap_or(false) {
+        text.push_str("\n\n");
+        text.push_str(UNTRUSTED_ROOM);
+    }
     // A setup that cannot be read must not keep the leader from connecting.
     if let Some(briefing) = connection.brief(room) {
         text.push_str("\n\n");
@@ -553,6 +566,9 @@ fn card_body(section: &str) -> Option<&str> {
 pub(crate) fn startup_sections(room: &Room) -> Vec<String> {
     let mut sections = vec![INSTRUCTIONS.to_owned()];
     sections.extend(manual::startup_cards(room));
+    if !trust::is_trusted(room).unwrap_or(false) {
+        sections.push(format!("\n\n{UNTRUSTED_ROOM}"));
+    }
     sections
 }
 
@@ -610,6 +626,217 @@ fn clipped(text: &str, limit: usize) -> Option<String> {
     ))
 }
 
+const RETAINED_WORKTREE_PREFIX: &str = "Job worktree retained at ";
+
+fn parse_retained_path(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix(RETAINED_WORKTREE_PREFIX)?;
+    if let Some(after_quote) = rest.strip_prefix('\'') {
+        let mut i = 0;
+        let bytes = after_quote.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if after_quote[i..].starts_with("'\\''") {
+                    i += 4;
+                    continue;
+                }
+                let path = &after_quote[..i];
+                let tail = &after_quote[i + 1..];
+                return (!path.is_empty()).then_some((path, tail));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let end = rest
+        .find(" on ")
+        .or_else(|| rest.find(|ch: char| ch.is_whitespace()))
+        .unwrap_or(rest.len());
+    let path = rest[..end].trim_end_matches('.');
+    let tail = &rest[path.len()..];
+    (!path.is_empty()).then_some((path, tail))
+}
+
+fn recovery_key(block: &str) -> Option<(String, String)> {
+    let block = block.trim();
+    let (first, rest) = block.split_once('\n').unwrap_or((block, ""));
+    let (path, first_tail) = parse_retained_path(first)?;
+    let advice = if rest.is_empty() {
+        first_tail.trim().to_owned()
+    } else {
+        format!("{}\n{}", first_tail.trim(), rest.trim())
+    };
+    Some((path.to_owned(), advice))
+}
+
+fn error_contains_recovery(error: &str, block: &str) -> bool {
+    let block = block.trim();
+    if block.is_empty() {
+        return false;
+    }
+    let mut offset = 0;
+    while let Some(rel) = error[offset..].find(block) {
+        let start = offset + rel;
+        let end = start + block.len();
+        let boundary_before = start == 0 || error.as_bytes()[start - 1] == b'\n';
+        let boundary_after =
+            end == error.len() || error[end..].starts_with('\n') || error[end..].starts_with(": ");
+        if boundary_before && boundary_after {
+            return true;
+        }
+        offset = error[start..]
+            .chars()
+            .next()
+            .map_or(error.len(), |ch| start + ch.len_utf8());
+    }
+    false
+}
+
+fn strip_line_aligned_block(text: &str, block: &str) -> String {
+    let block = block.trim();
+    if block.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    let mut search_from = 0;
+    while let Some(rel) = out[search_from..].find(block) {
+        let start = search_from + rel;
+        let end = start + block.len();
+        let at_line_start = start == 0 || out.as_bytes()[start - 1] == b'\n';
+        let at_line_end = end == out.len() || out.as_bytes()[end] == b'\n';
+        if at_line_start && at_line_end {
+            let remove_start = if start > 0 && end == out.len() {
+                start - 1
+            } else {
+                start
+            };
+            let remove_end = if end < out.len() && out.as_bytes()[end] == b'\n' {
+                end + 1
+            } else {
+                end
+            };
+            out.replace_range(remove_start..remove_end, "");
+            search_from = remove_start;
+        } else {
+            search_from = out[start..]
+                .chars()
+                .next()
+                .map_or(out.len(), |ch| start + ch.len_utf8());
+        }
+    }
+    out
+}
+
+fn retained_blocks(text: &str) -> Vec<&str> {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with(RETAINED_WORKTREE_PREFIX) {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    let mut blocks = Vec::with_capacity(starts.len());
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(text.len());
+        let block = text[start..end].trim_end_matches('\n');
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+fn dedupe_recovery_field(
+    text: &str,
+    error: Option<&str>,
+    seen_keys: &mut HashSet<(String, String)>,
+    seen_blocks: &mut Vec<String>,
+) -> Option<String> {
+    let mut out = text.to_owned();
+    for block in seen_blocks.iter() {
+        out = strip_line_aligned_block(&out, block);
+    }
+    let blocks: Vec<String> = retained_blocks(&out)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for block in blocks {
+        let Some(key) = recovery_key(&block) else {
+            continue;
+        };
+        let duplicate = seen_keys.contains(&key)
+            || error.is_some_and(|err| error_contains_recovery(err, &block));
+        if duplicate {
+            out = strip_line_aligned_block(&out, &block);
+            if seen_keys.insert(key) {
+                seen_blocks.push(block);
+            }
+        } else {
+            seen_keys.insert(key);
+            seen_blocks.push(block);
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Emits one retained-worktree recovery block per `(path, advice)` across structured fields
+/// (`merge.recovery`, `workspace_warning`, `warning`, `warnings`) while leaving `error` untouched.
+fn dedupe_worktree_recovery(object: &mut Map<String, Value>) {
+    let error = object
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut seen_keys = HashSet::new();
+    let mut seen_blocks = Vec::new();
+
+    if let Some(merge) = object.get_mut("merge").and_then(Value::as_object_mut)
+        && let Some(recovery) = merge.get("recovery").and_then(Value::as_str)
+    {
+        match dedupe_recovery_field(recovery, error.as_deref(), &mut seen_keys, &mut seen_blocks) {
+            Some(cleaned) => {
+                merge.insert("recovery".into(), cleaned.into());
+            }
+            None => {
+                merge.remove("recovery");
+            }
+        }
+    }
+
+    for field in ["workspace_warning", "warning"] {
+        if let Some(text) = object.get(field).and_then(Value::as_str) {
+            match dedupe_recovery_field(text, error.as_deref(), &mut seen_keys, &mut seen_blocks) {
+                Some(cleaned) => {
+                    object.insert(field.into(), cleaned.into());
+                }
+                None => {
+                    object.remove(field);
+                }
+            }
+        }
+    }
+
+    if let Some(items) = object.get_mut("warnings").and_then(Value::as_array_mut) {
+        let mut kept = Vec::with_capacity(items.len());
+        for item in items.drain(..) {
+            if let Some(text) = item.as_str() {
+                if let Some(cleaned) =
+                    dedupe_recovery_field(text, error.as_deref(), &mut seen_keys, &mut seen_blocks)
+                {
+                    kept.push(cleaned.into());
+                }
+            } else {
+                kept.push(item);
+            }
+        }
+        if kept.is_empty() {
+            object.remove("warnings");
+        } else {
+            *items = kept;
+        }
+    }
+}
+
 fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
     let mut value = reply.map_err(|error| {
         if full {
@@ -622,6 +849,7 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
         }
     })?;
     if let Some(object) = value.as_object_mut() {
+        dedupe_worktree_recovery(object);
         if let Some(warning) = object.get("warning").and_then(Value::as_str)
             && object
                 .get("warnings")
@@ -828,29 +1056,27 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": properties, "required": required}
         })
     };
-    let plan = json!({
-        "description": "Optional. Plan and task number from plan, or none. A call without plan is accepted.",
-        "oneOf": [
-            {"type": "object", "properties": {
-                "id": {"type": "string", "minLength": 1},
-                "task": {"type": "integer", "minimum": 1}
-            }, "required": ["id", "task"], "additionalProperties": false},
-            {"type": "string", "enum": ["none"]}
-        ]
-    });
     let call_reason = json!({"type": "string", "description": "Optional. Why you are making the call. Kept with the job."});
     let model_reason = json!({"type": "string", "description": "One or two lines explaining why a model or effort different from the account's call_defaults is needed. Opens a 60 s approval card in the Roomia app (approved automatically if unanswered, cancelled if denied). Kept with the job."});
     let call = tool(
         "call_agent",
-        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Plan is optional; set it to link the call to a plan task. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
-        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. A calls.mode set in the room or routing still wins."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}}),
+        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves. Returns a short receipt with a one-line cost_summary and any warnings; pass full_estimate or dry_run for the full cost_estimate.",
+        json!({"agent": call_agent, "task": string, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. A calls.mode set in the room or routing still wins."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}, "full_estimate": {"type": "boolean", "description": "Include the full multi-line cost_estimate text in the reply; by default only a one-line cost_summary is returned."}}),
         &["task"],
     );
     vec![
         tool(
             "room_status",
-            "Read room state. Use compact for active jobs, unread finishes, outside-plan reasons, the merge queue, quotas, and paths to the board and minutes.",
-            json!({"n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES}, "compact": {"type": "boolean", "default": false}}),
+            "Read room state; pass compact for a short view or sections (jobs, chairs, unread, queue) for only those sections plus cap alerts and actionable warnings.",
+            json!({
+                "n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES},
+                "compact": {"type": "boolean", "default": false},
+                "sections": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["jobs", "chairs", "unread", "queue"]},
+                    "description": "Return only the named sections plus cap alerts and actionable warnings, omitting quota windows and role tables."
+                }
+            }),
             &[],
         ),
         call,
@@ -1192,8 +1418,9 @@ fn call_tool(
                     .context("n must be a non-negative integer")?,
                 None => DEFAULT_MINUTES,
             };
+            let sections = parse_status_sections(args.get("sections"))?;
             connection.ensure_trust(room, write)?;
-            room_status(room, compact, n)
+            room_status(room, compact, n, sections.as_deref())
         }
         "call_agent" => tool_call_agent(cx),
         "backlog_approve" => tool_backlog_approve(cx),
@@ -1377,7 +1604,8 @@ fn call_tool(
 fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
     let (room, args, connection, write) = (cx.room, cx.args, cx.connection, cx.write);
     can_delegate()?;
-    let plan = calls::PlanMembership::from_mcp(&args["plan"], args["reason"].as_str())?;
+    let (ask, reason) = cx.ask()?;
+    let plan = calls::PlanMembership::from_mcp(&args["plan"], reason.as_deref())?;
     let model = args
         .get("model")
         .map(|_| cx.string("model").map(str::to_owned))
@@ -1449,6 +1677,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
         .map(|value| value.as_bool().context("dry_run must be a boolean"))
         .transpose()?
         .unwrap_or_default();
+    let full_estimate = cx.flag("full_estimate")?;
     let continuation = args
         .get("continue")
         .map(|value| {
@@ -1473,9 +1702,8 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
         let instance = instances::Instance::resolve(room, &settings, name)?;
         settings.validate_call_role(&policy, instance.name(), role)?;
     }
-    let (ask, reason) = cx.ask()?;
-    if reason.is_none()
-        && let Some(name) = name.filter(|name| *name != "auto")
+    let mut extra_warnings = Vec::new();
+    if let Some(name) = name.filter(|name| *name != "auto")
         && let Ok((setup, _)) = briefing::estimate_inputs(room, connection.client().as_deref())
     {
         let own = setup
@@ -1483,7 +1711,9 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             .map(|leader| leader.agents.as_slice())
             .unwrap_or_default();
         let settings = Settings::load(room.path())?;
-        require_reason_for_own_account(own, &settings, &Names::load(), name)?;
+        if let Some(warning) = own_account_warning(own, &settings, &Names::load(), name) {
+            extra_warnings.push(warning.to_owned());
+        }
     }
     let trusted = connection.ensure_trust(room, write)?;
     let estimate_inputs = if matches!(
@@ -1559,6 +1789,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             expected_shell,
             shell_free,
             shell_rule: true,
+            extra_warnings,
         },
     );
     let result = result.map(|mut result| {
@@ -1586,8 +1817,16 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
                     .or_else(|| preset?.effort_for(settings.as_ref()?.adapter(agent)?, model))
                     .or_else(|| settings.as_ref()?.effort(agent)),
             };
-            result["cost_estimate"] =
-                action_cost::estimate(setup, costs, [delegate], task, ask, *now).into();
+            let estimate = (dry_run || full_estimate)
+                .then(|| action_cost::estimate(setup, costs, [delegate], task, ask, *now));
+            let summary = (!dry_run && result.get("cost_summary").is_none())
+                .then(|| action_cost::summary(setup, costs, delegate, *now));
+            if let Some(estimate) = estimate {
+                result["cost_estimate"] = estimate.into();
+            }
+            if let Some(summary) = summary {
+                result["cost_summary"] = summary.into();
+            }
         }
         if let Some(agent) = result["agent"].as_str() {
             result["agent"] = names.show(agent).into();
@@ -1968,8 +2207,203 @@ pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
     Ok(())
 }
 
-fn room_status(room: &Room, compact: bool, n: usize) -> Result<Value> {
-    let mut permissions = agent_roles(room)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusSection {
+    Jobs,
+    Chairs,
+    Unread,
+    Queue,
+}
+
+impl StatusSection {
+    const VALID: &str = "jobs, chairs, unread, queue";
+
+    fn parse(name: &str) -> Result<Self> {
+        match name {
+            "jobs" => Ok(Self::Jobs),
+            "chairs" => Ok(Self::Chairs),
+            "unread" => Ok(Self::Unread),
+            "queue" => Ok(Self::Queue),
+            other => bail!(
+                "unknown section {other:?}; valid sections are: {}",
+                Self::VALID
+            ),
+        }
+    }
+}
+
+fn parse_status_sections(value: Option<&Value>) -> Result<Option<Vec<StatusSection>>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let items = value.as_array().with_context(|| {
+        format!(
+            "sections must be an array of section names ({})",
+            StatusSection::VALID
+        )
+    })?;
+    items
+        .iter()
+        .map(|item| {
+            let name = item.as_str().with_context(|| {
+                format!(
+                    "sections must contain only strings ({})",
+                    StatusSection::VALID
+                )
+            })?;
+            StatusSection::parse(name)
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+fn reading_upper_used(reading: Reading) -> Option<f32> {
+    match reading {
+        Reading::Exact(value) | Reading::Estimate(value) | Reading::Range(_, value) => Some(value),
+        Reading::Limited => Some(100.0),
+        Reading::Unknown => None,
+    }
+}
+
+fn status_cap_alerts(view: &RoomView, now: DateTime<Utc>) -> Vec<Value> {
+    let mut alerts = Vec::new();
+    for group in &view.quotas {
+        if let Some(error) = group.quota.limits.error() {
+            alerts.push(json!({
+                "account": group.account,
+                "kind": "refused_cap",
+                "message": format!("{}: invalid quota limits: {error}", group.account),
+            }));
+        }
+        if let Some(warning) = group.quota.limits.warning() {
+            alerts.push(json!({
+                "account": group.account,
+                "kind": "cap_warning",
+                "message": format!("{}: {warning}", group.account),
+            }));
+        }
+        let windows = instances::account_windows(&group.quota, &group.providers, now);
+        for window in &windows {
+            if window.resets_at.is_some_and(|reset| reset <= now) {
+                continue;
+            }
+            if let Some(limit) = group.quota.limit_for(window) {
+                if limit.reached(window.used) {
+                    alerts.push(json!({
+                        "account": group.account,
+                        "window": window.name,
+                        "kind": "refused_cap",
+                        "cap": limit.cap,
+                        "message": format!(
+                            "{}: quota cap reached ({})",
+                            group.account,
+                            limit.display(window)
+                        ),
+                    }));
+                } else if limit.ask.is_some_and(|ask| {
+                    reading_upper_used(window.used).is_some_and(|used| used >= f32::from(ask))
+                }) {
+                    alerts.push(json!({
+                        "account": group.account,
+                        "window": window.name,
+                        "kind": "ask_reached",
+                        "ask": limit.ask,
+                        "cap": limit.cap,
+                        "message": format!(
+                            "{}: quota ask level reached ({})",
+                            group.account,
+                            limit.display(window)
+                        ),
+                    }));
+                }
+            } else if matches!(window.used, Reading::Limited)
+                || ((window.is_five_hour() || window.is_weekly())
+                    && reading_upper_used(window.used)
+                        .is_some_and(|used| used >= QUOTA_STOP_PERCENT))
+            {
+                alerts.push(json!({
+                    "account": group.account,
+                    "window": window.name,
+                    "kind": "refused_cap",
+                    "message": format!(
+                        "{}: {} quota is {}",
+                        group.account, window.name, window.used
+                    ),
+                }));
+            }
+        }
+    }
+    alerts
+}
+
+fn status_warnings(room: &Room, view: &RoomView, cap_alerts: &[Value]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !view.trusted {
+        warnings.push(trust::notice(room));
+    }
+    for alert in cap_alerts {
+        if alert["kind"] == "refused_cap"
+            && let Some(message) = alert["message"].as_str()
+        {
+            warnings.push(message.to_owned());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut blocked = 0usize;
+    let mut failed = 0usize;
+    for job in view.jobs.iter().chain(view.unread.iter()) {
+        if !seen.insert(job.id.as_str()) {
+            continue;
+        }
+        match job.status {
+            Status::Blocked => blocked += 1,
+            Status::Failed | Status::Timeout => failed += 1,
+            Status::LimitHit | Status::StoppedAtLimit => {
+                warnings.push(format!("{}: stopped or refused at limit", job.id));
+            }
+            _ => {}
+        }
+        for warning in &job.warnings {
+            warnings.push(format!("{}: {warning}", job.id));
+        }
+        if let Ok(raw) = std::fs::read(room.path().join("jobs").join(format!("{}.json", job.id)))
+            && let Ok(record) = serde_json::from_slice::<Value>(&raw)
+            && let Some(reason) = record["role_downgraded"].as_str()
+        {
+            warnings.push(format!("{}: role downgraded ({reason})", job.id));
+        }
+    }
+    if blocked > 0 || failed > 0 {
+        let mut parts = Vec::new();
+        if blocked > 0 {
+            parts.push(format!(
+                "{blocked} blocked {}",
+                if blocked == 1 { "job" } else { "jobs" }
+            ));
+        }
+        if failed > 0 {
+            parts.push(format!(
+                "{failed} failed {}",
+                if failed == 1 { "job" } else { "jobs" }
+            ));
+        }
+        warnings.push(parts.join(", "));
+    }
+    if let Some(issue) = &view.leader_issue {
+        warnings.push(issue.clone());
+    }
+    for issue in &view.account_issues {
+        warnings.push(format!("{}: {}", issue.account, issue.error));
+    }
+    warnings
+}
+
+fn room_status(
+    room: &Room,
+    compact: bool,
+    n: usize,
+    sections: Option<&[StatusSection]>,
+) -> Result<Value> {
     let now = Utc::now();
     // Refresh reconciles and reads the jobs under the same lock.
     let view = RoomView::build(
@@ -1980,6 +2414,47 @@ fn room_status(room: &Room, compact: bool, n: usize) -> Result<Value> {
             progress_bytes: 0,
         },
     )?;
+    if let Some(sections) = sections {
+        let mut reply = Map::new();
+        for section in sections {
+            match section {
+                StatusSection::Jobs => {
+                    let jobs: Vec<_> = view
+                        .jobs
+                        .iter()
+                        .filter(|job| !compact || job.status.pending())
+                        .map(view_json::job_entry)
+                        .collect();
+                    reply.insert("jobs".into(), json!(jobs));
+                }
+                StatusSection::Chairs => {
+                    reply.insert("chairs".into(), json!(view.chairs.total));
+                }
+                StatusSection::Unread => {
+                    let unread: Vec<_> = view
+                        .unread
+                        .iter()
+                        .take(10)
+                        .map(|job| view_json::unread_entry(job, now))
+                        .collect();
+                    reply.insert("unread_jobs".into(), json!(unread));
+                }
+                StatusSection::Queue => {
+                    let merge_queue = match &view.merge_queue {
+                        Ok(queue) => json!(queue),
+                        Err(error) => json!({"error": error}),
+                    };
+                    reply.insert("merge_queue".into(), merge_queue);
+                }
+            }
+        }
+        let cap_alerts = status_cap_alerts(&view, now);
+        let warnings = status_warnings(room, &view, &cap_alerts);
+        reply.insert("cap_alerts".into(), json!(cap_alerts));
+        reply.insert("warnings".into(), json!(warnings));
+        return Ok(Value::Object(reply));
+    }
+    let mut permissions = agent_roles(room)?;
     permissions
         .as_object_mut()
         .expect("agent status is an object")
@@ -2032,6 +2507,77 @@ mod tests {
     }
 
     #[test]
+    fn job_reply_emits_retained_worktree_recovery_once_and_keeps_failure_reason() -> Result<()> {
+        let path = "/tmp/roomia-worktrees/job-a/checkout";
+        let recovery = format!(
+            "Job worktree retained at '{path}' on 'roomia/job/a'.\n\
+             Inspect it with `git -C '{path}' status`."
+        );
+        let blocked = json!({
+            "status": "blocked",
+            "error": "tests failed: 2 failures in mcp",
+            "warning": format!("Automatic merge blocked: tests failed\n{recovery}"),
+            "workspace_warning": recovery,
+            "warnings": [recovery, "low quota on codex"],
+            "worktree_merge_blocked": true,
+            "merge": {
+                "state": "tests_failed",
+                "reason": "tests failed",
+                "recovery": recovery,
+            },
+        });
+        for full in [false, true] {
+            let reply = job_reply(Ok(blocked.clone()), full)?;
+            let serialized = serde_json::to_string(&reply)?;
+            assert_eq!(
+                serialized.matches(RETAINED_WORKTREE_PREFIX).count(),
+                1,
+                "full={full}: {reply:#}"
+            );
+            assert_eq!(reply["merge"]["recovery"], recovery);
+            assert_eq!(reply["warning"], "Automatic merge blocked: tests failed");
+            assert!(reply.get("workspace_warning").is_none());
+            assert_eq!(reply["warnings"], json!(["low quota on codex"]));
+            assert_eq!(reply["error"], "tests failed: 2 failures in mcp");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn job_reply_keeps_distinct_worktrees_and_never_alters_error_text() -> Result<()> {
+        let recovery_a = "Job worktree retained at '/tmp/wt/a' on 'roomia/job/a'.\n\
+                          Inspect it with `git -C '/tmp/wt/a' status`.";
+        let recovery_b = "Job worktree retained at '/tmp/wt/b' on 'roomia/job/b'.\n\
+                          Inspect it with `git -C '/tmp/wt/b' status`.";
+        let two_worktrees = json!({
+            "status": "blocked",
+            "error": "merge conflict in Cargo.toml",
+            "warning": format!("Automatic merge blocked: conflict\n{recovery_b}"),
+            "merge": {
+                "state": "conflict",
+                "recovery": recovery_a,
+            },
+        });
+        let reply = job_reply(Ok(two_worktrees), false)?;
+        let serialized = serde_json::to_string(&reply)?;
+        assert_eq!(serialized.matches(RETAINED_WORKTREE_PREFIX).count(), 2);
+        assert_eq!(reply["merge"]["recovery"], recovery_a);
+        assert!(reply["warning"].as_str().unwrap().contains("/tmp/wt/b"));
+        assert_eq!(reply["error"], "merge conflict in Cargo.toml");
+
+        let error_with_recovery = format!("{recovery_a}: codex exited with status 1");
+        let failed = json!({
+            "status": "failed",
+            "error": error_with_recovery,
+            "workspace_warning": recovery_a,
+        });
+        let reply = job_reply(Ok(failed), false)?;
+        assert_eq!(reply["error"], error_with_recovery);
+        assert!(reply.get("workspace_warning").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn room_status_includes_the_merge_queue_in_both_modes() {
         crate::with_test_home(
             "mcp::tests::room_status_includes_the_merge_queue_in_both_modes",
@@ -2047,7 +2593,11 @@ mod tests {
                         call_tool(&room, &params, &connection, &|_| {}, "1", &mut None).unwrap();
                     assert_eq!(
                         status["merge_queue"],
-                        json!({"length": 0, "testing": null, "parked": []})
+                        json!({
+                            "length": 0, "testing": null, "parked": [],
+                            "landed_outside_count": 0, "job_records": 0,
+                            "landed_outside_share": null,
+                        })
                     );
                     assert!(!home.join("state/roomia/workspaces").exists());
                 }
@@ -2319,31 +2869,35 @@ mod tests {
     }
 
     #[test]
-    fn calling_the_leaders_own_account_needs_a_reason() {
+    fn calling_the_leaders_own_account_warns_without_requiring_a_reason() {
         let own = vec!["claude2".to_owned()];
         let settings = Settings::default();
         let names = Names::default();
-        let check = |own: &[String], called| {
-            super::require_reason_for_own_account(own, &settings, &names, called)
-        };
-        let error = check(&own, "claude2").unwrap_err();
-        assert!(error.to_string().contains("Add a reason"));
-        assert!(check(&own, "copilot").is_ok());
-        assert!(check(&[], "claude2").is_ok());
+        let check =
+            |own: &[String], called| super::own_account_warning(own, &settings, &names, called);
+        assert_eq!(
+            check(&own, "claude2"),
+            Some("this call spends the leader's own quota")
+        );
+        assert_eq!(check(&own, "copilot"), None);
+        assert_eq!(check(&[], "claude2"), None);
     }
 
     #[test]
-    fn calling_the_leaders_own_account_by_its_chosen_name_needs_a_reason() {
+    fn calling_the_leaders_own_account_by_its_chosen_name_warns() {
         let own = vec!["claude2".to_owned()];
         let names = Names::from_pairs([("claude2", "work")]);
-        let error =
-            super::require_reason_for_own_account(&own, &Settings::default(), &names, "work")
-                .unwrap_err();
-        assert!(error.to_string().contains("Add a reason"));
+        assert_eq!(
+            super::own_account_warning(&own, &Settings::default(), &names, "work"),
+            Some("this call spends the leader's own quota")
+        );
         // A room instance by that name wins over the account name, as in `call`.
         let settings =
             Settings::parse_at("[work]\nadapter = 'codex'\n", std::path::Path::new(".")).unwrap();
-        assert!(super::require_reason_for_own_account(&own, &settings, &names, "work").is_ok());
+        assert_eq!(
+            super::own_account_warning(&own, &settings, &names, "work"),
+            None
+        );
     }
 
     use super::*;

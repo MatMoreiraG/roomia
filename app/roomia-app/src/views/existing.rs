@@ -9,7 +9,7 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div,
     prelude::*, px,
 };
-use roomia_core::leaders::{Activity, Grace, TakeOver};
+use roomia_core::leaders::{Activity, Grace, LeftoverReason, TakeOver};
 
 use super::{
     RoomiaApp,
@@ -20,6 +20,206 @@ use crate::state::{
     leader::Launch,
     room::RoomDetails,
 };
+
+/// User-facing strings for the existing leader / takeover dialog, routed through `roomia_i18n::t`.
+mod text {
+    use roomia_i18n::t;
+
+    pub fn title_one() -> &'static str {
+        t(
+            "existing.title_one",
+            "A leader is already running for this room",
+        )
+    }
+    pub fn title_many(count: usize) -> String {
+        t(
+            "existing.title_many",
+            "{count} leaders are already running for this room",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn intro() -> &'static str {
+        t(
+            "existing.intro",
+            "It was started outside this window (another terminal or session). Take it over \
+             here, or leave it running.",
+        )
+    }
+    pub fn session_unknown() -> &'static str {
+        t("existing.session_unknown", "not known to roomia")
+    }
+    pub fn facts(
+        pid: u32,
+        started: &dyn std::fmt::Display,
+        workspace: &str,
+        session: &str,
+    ) -> String {
+        t(
+            "existing.facts",
+            "process {pid} · started {started} · in {workspace} · session {session}",
+        )
+        .replace("{pid}", &pid.to_string())
+        .replace("{started}", &started.to_string())
+        .replace("{workspace}", workspace)
+        .replace("{session}", session)
+    }
+    pub fn picker_note(program: &str) -> String {
+        t(
+            "existing.picker_note",
+            "{program} does not report its session id, so it will show its own list of this \
+             folder's sessions to pick from.",
+        )
+        .replace("{program}", program)
+    }
+    pub fn resume_end() -> &'static str {
+        t("existing.resume_end", "Resume here and end the other")
+    }
+    pub fn resume_end_blocked(why: &dyn std::fmt::Display) -> String {
+        t(
+            "existing.resume_end_blocked",
+            "Resume here and end the other: not offered, {why}.",
+        )
+        .replace("{why}", &why.to_string())
+    }
+    pub fn resume_branch() -> &'static str {
+        t("existing.resume_branch", "Resume here as a branch")
+    }
+    pub fn resume_branch_blocked(why: &dyn std::fmt::Display) -> String {
+        t(
+            "existing.resume_branch_blocked",
+            "Resume here as a branch: not offered, {why}.",
+        )
+        .replace("{why}", &why.to_string())
+    }
+    pub fn takeover_who(account: &str, program: &str, pid: u32, workspace: &str) -> String {
+        t(
+            "existing.takeover_who",
+            "{account} ({program}), process {pid}, in {workspace}",
+        )
+        .replace("{account}", account)
+        .replace("{program}", program)
+        .replace("{pid}", &pid.to_string())
+        .replace("{workspace}", workspace)
+    }
+    pub fn checking_title() -> &'static str {
+        t("existing.checking_title", "Checking the other leader...")
+    }
+    pub fn checking_text() -> &'static str {
+        t(
+            "existing.checking_text",
+            "Looking at whether it is in the middle of a reply.",
+        )
+    }
+    pub fn busy_title() -> &'static str {
+        t("existing.busy_title", "The other leader looks mid-reply")
+    }
+    pub fn busy_text(evidence: &str) -> String {
+        t(
+            "existing.busy_text",
+            "It looks busy: {evidence}. Ending it now stops that reply; what it \
+             already wrote stays in the session. The session is resumed here once \
+             the other process is confirmed gone.",
+        )
+        .replace("{evidence}", evidence)
+    }
+    pub fn busy_confirm() -> &'static str {
+        t("existing.busy_confirm", "End it anyway and resume here")
+    }
+    pub fn confirm_title() -> &'static str {
+        t(
+            "existing.confirm_title",
+            "End the other leader and resume here?",
+        )
+    }
+    pub fn idle_text(evidence: &str) -> String {
+        t(
+            "existing.idle_text",
+            "It looks idle ({evidence}). The session is resumed here once the other \
+             process is confirmed gone; if it cannot be ended, nothing is resumed.",
+        )
+        .replace("{evidence}", evidence)
+    }
+    pub fn confirm_button() -> &'static str {
+        t("existing.confirm_button", "End it and resume here")
+    }
+    pub fn unknown_text(why: &str) -> String {
+        t(
+            "existing.unknown_text",
+            "The app could not tell whether it is replying ({why}). The session is \
+             resumed here once the other process is confirmed gone.",
+        )
+        .replace("{why}", why)
+    }
+    pub fn ending_title() -> &'static str {
+        t("existing.ending_title", "Ending the other leader...")
+    }
+    pub fn ending_text() -> &'static str {
+        t(
+            "existing.ending_text",
+            "Hangup first, then terminate, then kill, each only after checking it is \
+             still the recorded leader.",
+        )
+    }
+    pub fn checking_leftovers_title() -> &'static str {
+        t(
+            "existing.checking_leftovers_title",
+            "Checking remaining processes...",
+        )
+    }
+    pub fn checking_leftovers_text() -> &'static str {
+        t(
+            "existing.checking_leftovers_text",
+            "Giving the remaining processes time to exit.",
+        )
+    }
+    pub fn leftover_title() -> &'static str {
+        t("existing.leftover_title", "The other leader exited")
+    }
+    pub fn leftover_text() -> &'static str {
+        t(
+            "existing.leftover_text",
+            "These processes are still running and will be left alone.",
+        )
+    }
+    pub fn try_again() -> &'static str {
+        t("existing.try_again", "Try again")
+    }
+    pub fn failed_title() -> &'static str {
+        t("existing.failed_title", "Not resumed")
+    }
+    pub fn leftovers_old_leader() -> &'static str {
+        t(
+            "existing.leftovers_old_leader",
+            "started by the old leader:",
+        )
+    }
+    pub fn process_pid(name: &str, pid: u32) -> String {
+        t("existing.process_pid", "{name} (PID {pid})")
+            .replace("{name}", name)
+            .replace("{pid}", &pid.to_string())
+    }
+    pub fn leftovers_other() -> &'static str {
+        t("existing.leftovers_other", "other:")
+    }
+    pub fn leftovers_jobs() -> &'static str {
+        t(
+            "existing.leftovers_jobs",
+            "jobs running in this room (left alone):",
+        )
+    }
+    pub fn leftovers_replaced() -> &'static str {
+        t(
+            "existing.leftovers_replaced",
+            "older roomia processes (replaced by an install)",
+        )
+    }
+    pub fn cancel() -> &'static str {
+        t("existing.cancel", "Cancel")
+    }
+    pub fn continue_anyway() -> &'static str {
+        t("existing.continue_anyway", "Continue anyway")
+    }
+}
 
 /// "Resume here and end the other", from the click to the resumed terminal.
 pub struct Takeover {
@@ -75,15 +275,12 @@ impl RoomiaApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
                     .child(if count == 1 {
-                        "A leader is already running for this room".to_owned()
+                        text::title_one().to_owned()
                     } else {
-                        format!("{count} leaders are already running for this room")
+                        text::title_many(count)
                     }),
             )
-            .child(
-                "It was started outside this window (another terminal or session). Take it over \
-                 here, or leave it running.",
-            );
+            .child(text::intro());
         for (ix, other) in details.existing.iter().enumerate() {
             body = body.child(self.existing_row(details, other, ix, cx));
         }
@@ -114,20 +311,18 @@ impl RoomiaApp {
             .started
             .with_timezone(&chrono::Local)
             .format("%Y-%m-%d %H:%M");
-        let session = record.session.as_deref().unwrap_or("not known to roomia");
-        let facts = format!(
-            "process {} · started {started} · in {} · session {session}",
+        let session = record
+            .session
+            .as_deref()
+            .unwrap_or_else(|| text::session_unknown());
+        let facts = text::facts(
             record.pid,
-            self.short(&record.workspace)
+            &started,
+            &self.short(&record.workspace),
+            session,
         );
         let picker = |take: &TakeOver| {
-            matches!(take, TakeOver::Picker).then(|| {
-                format!(
-                    "{} does not report its session id, so it will show its own list of this \
-                     folder's sessions to pick from.",
-                    record.program
-                )
-            })
+            matches!(take, TakeOver::Picker).then(|| text::picker_note(&record.program))
         };
         let mut buttons = div().flex().flex_wrap().gap(px(s.pad_small));
         let mut reasons: Vec<String> = Vec::new();
@@ -139,7 +334,7 @@ impl RoomiaApp {
                     button(
                         &theme,
                         gpui::ElementId::NamedInteger("resume-end".into(), ix as u64),
-                        "Resume here and end the other",
+                        text::resume_end(),
                         false,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -147,9 +342,7 @@ impl RoomiaApp {
                     })),
                 );
             }
-            Some(why) => reasons.push(format!(
-                "Resume here and end the other: not offered, {why}."
-            )),
+            Some(why) => reasons.push(text::resume_end_blocked(&why)),
         }
         match other.fork_blocked() {
             None => {
@@ -159,7 +352,7 @@ impl RoomiaApp {
                     button(
                         &theme,
                         gpui::ElementId::NamedInteger("resume-branch".into(), ix as u64),
-                        "Resume here as a branch",
+                        text::resume_branch(),
                         true,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -167,7 +360,7 @@ impl RoomiaApp {
                     })),
                 );
             }
-            Some(why) => reasons.push(format!("Resume here as a branch: not offered, {why}.")),
+            Some(why) => reasons.push(text::resume_branch_blocked(&why)),
         }
         let notes: Vec<String> = [picker(&other.resume), picker(&other.fork)]
             .into_iter()
@@ -365,73 +558,62 @@ impl RoomiaApp {
         let c = &theme.colors;
         let s = &theme.sizes;
         let record = &takeover.other.record;
-        let who = format!(
-            "{} ({}), process {}, in {}",
-            record.account,
-            record.program,
+        let who = text::takeover_who(
+            &record.account,
+            &record.program,
             record.pid,
-            self.short(&record.workspace)
+            &self.short(&record.workspace),
         );
         let (title, text, color, confirm): (&str, SharedString, _, Option<&str>) =
             match &takeover.stage {
                 Stage::Checking => (
-                    "Checking the other leader...",
-                    "Looking at whether it is in the middle of a reply.".into(),
+                    text::checking_title(),
+                    text::checking_text().into(),
                     c.muted,
                     None,
                 ),
                 Stage::Confirm(Activity::Busy(evidence)) => (
-                    "The other leader looks mid-reply",
-                    format!(
-                        "It looks busy: {evidence}. Ending it now stops that reply; what it \
-                         already wrote stays in the session. The session is resumed here once \
-                         the other process is confirmed gone."
-                    )
-                    .into(),
+                    text::busy_title(),
+                    text::busy_text(evidence).into(),
                     c.bad,
-                    Some("End it anyway and resume here"),
+                    Some(text::busy_confirm()),
                 ),
                 Stage::Confirm(Activity::Idle(evidence)) => (
-                    "End the other leader and resume here?",
-                    format!(
-                        "It looks idle ({evidence}). The session is resumed here once the other \
-                         process is confirmed gone; if it cannot be ended, nothing is resumed."
-                    )
-                    .into(),
+                    text::confirm_title(),
+                    text::idle_text(evidence).into(),
                     c.muted,
-                    Some("End it and resume here"),
+                    Some(text::confirm_button()),
                 ),
                 Stage::Confirm(Activity::Unknown(why)) => (
-                    "End the other leader and resume here?",
-                    format!(
-                        "The app could not tell whether it is replying ({why}). The session is \
-                         resumed here once the other process is confirmed gone."
-                    )
-                    .into(),
+                    text::confirm_title(),
+                    text::unknown_text(why).into(),
                     c.warn,
-                    Some("End it and resume here"),
+                    Some(text::confirm_button()),
                 ),
                 Stage::Ending => (
-                    "Ending the other leader...",
-                    "Hangup first, then terminate, then kill, each only after checking it is \
-                     still the recorded leader."
-                        .into(),
+                    text::ending_title(),
+                    text::ending_text().into(),
                     c.muted,
                     None,
                 ),
                 Stage::CheckingLeftovers => (
-                    "Checking remaining processes...",
-                    "Giving the remaining processes time to exit.".into(),
+                    text::checking_leftovers_title(),
+                    text::checking_leftovers_text().into(),
                     c.muted,
                     None,
                 ),
                 Stage::LeftOver(_) => (
-                    "The other leader exited",
-                    "These processes are still running and will be left alone.".into(),
+                    text::leftover_title(),
+                    text::leftover_text().into(),
                     c.warn,
-                    Some("Try again"),
+                    Some(text::try_again()),
                 ),
-                Stage::Failed(why) => ("Not resumed", why.clone().into(), c.bad, Some("Try again")),
+                Stage::Failed(why) => (
+                    text::failed_title(),
+                    why.clone().into(),
+                    c.bad,
+                    Some(text::try_again()),
+                ),
             };
         let busy = matches!(
             takeover.stage,
@@ -478,6 +660,16 @@ impl RoomiaApp {
                     _ => None,
                 },
                 |el, leftovers| {
+                    let from_old_leader: Vec<_> = leftovers
+                        .remaining
+                        .iter()
+                        .filter(|process| process.reason == LeftoverReason::OldLeader)
+                        .collect();
+                    let other: Vec<_> = leftovers
+                        .remaining
+                        .iter()
+                        .filter(|process| process.reason == LeftoverReason::Other)
+                        .collect();
                     el.child(
                         div()
                             .id("takeover-leftovers")
@@ -487,22 +679,40 @@ impl RoomiaApp {
                             .flex()
                             .flex_col()
                             .gap(px(s.small))
-                            .children(leftovers.remaining.iter().map(|process| {
-                                div().child(format!("{} (PID {})", process.name, process.pid))
-                            }))
+                            .when(!from_old_leader.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.faint))
+                                        .child(text::leftovers_old_leader()),
+                                )
+                                .children(
+                                    from_old_leader.into_iter().map(|process| {
+                                        div().child(text::process_pid(&process.name, process.pid))
+                                    }),
+                                )
+                            })
+                            .when(!other.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.faint))
+                                        .child(text::leftovers_other()),
+                                )
+                                .children(other.into_iter().map(|process| {
+                                    div().child(text::process_pid(&process.name, process.pid))
+                                }))
+                            })
                             .when(!leftovers.jobs.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .text_size(px(s.text_small))
                                         .text_color(hsla(c.faint))
-                                        .child("jobs running in this room (left alone):"),
+                                        .child(text::leftovers_jobs()),
                                 )
                                 .children(
                                     leftovers.jobs.iter().map(|process| {
-                                        div().child(format!(
-                                            "{} (PID {})",
-                                            process.name, process.pid
-                                        ))
+                                        div().child(text::process_pid(&process.name, process.pid))
                                     }),
                                 )
                             }),
@@ -512,7 +722,7 @@ impl RoomiaApp {
                             div()
                                 .text_size(px(s.text_small))
                                 .text_color(hsla(c.faint))
-                                .child("older roomia processes (replaced by an install)"),
+                                .child(text::leftovers_replaced()),
                         )
                     })
                 },
@@ -525,12 +735,14 @@ impl RoomiaApp {
                         .flex_wrap()
                         .justify_end()
                         .gap(px(s.pad_small))
-                        .child(button(theme, "takeover-cancel", "Cancel", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.takeover = None;
-                                cx.notify();
-                            }),
-                        ))
+                        .child(
+                            button(theme, "takeover-cancel", text::cancel(), false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.takeover = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
                         .when_some(confirm, |el, label| {
                             el.child(
                                 button(theme, "takeover-confirm", label, !has_leftovers).on_click(
@@ -542,7 +754,7 @@ impl RoomiaApp {
                         })
                         .when(has_leftovers, |el| {
                             el.child(
-                                button(theme, "takeover-continue", "Continue anyway", true)
+                                button(theme, "takeover-continue", text::continue_anyway(), true)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.continue_anyway(window, cx)
                                     })),

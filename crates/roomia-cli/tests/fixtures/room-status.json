@@ -17,22 +17,22 @@
         {
           "adapter": "codex",
           "agent": "codex",
-          "allowed_roles": ["intern", "junior", "senior"],
-          "approval_roles": [],
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "junior"
         },
         {
           "adapter": "claude",
           "agent": "claude",
-          "allowed_roles": ["intern", "junior", "senior"],
-          "approval_roles": [],
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "junior"
         },
         {
           "adapter": "agy",
@@ -67,22 +67,22 @@
         {
           "adapter": "cursor",
           "agent": "cursor",
-          "allowed_roles": ["senior"],
-          "approval_roles": [],
+          "allowed_roles": [],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "junior"
         },
         {
           "adapter": "devin",
           "agent": "devin",
-          "allowed_roles": ["senior"],
-          "approval_roles": [],
+          "allowed_roles": [],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "junior"
         },
         {
           "adapter": "local",
@@ -100,7 +100,10 @@
       "merge_queue": {
         "length": 0,
         "parked": [],
-        "testing": null
+        "testing": null,
+        "landed_outside_count": 0,
+        "job_records": 0,
+        "landed_outside_share": null
       },
       "profile": null,
       "quotas": [
@@ -264,22 +267,22 @@
         {
           "adapter": "codex",
           "agent": "codex",
-          "allowed_roles": ["intern", "junior", "senior"],
-          "approval_roles": [],
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "junior"
         },
         {
           "adapter": "claude",
           "agent": "claude",
-          "allowed_roles": ["intern", "junior", "senior"],
-          "approval_roles": [],
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "junior"
         },
         {
           "adapter": "agy",
@@ -314,22 +317,22 @@
         {
           "adapter": "cursor",
           "agent": "cursor",
-          "allowed_roles": ["senior"],
-          "approval_roles": [],
+          "allowed_roles": [],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "junior"
         },
         {
           "adapter": "devin",
           "agent": "devin",
-          "allowed_roles": ["senior"],
-          "approval_roles": [],
+          "allowed_roles": [],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "junior"
         },
         {
           "adapter": "local",
@@ -344,16 +347,19 @@
         {
           "adapter": "codex",
           "agent": "review",
-          "allowed_roles": ["intern", "junior", "senior"],
-          "approval_roles": [],
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": ["senior"],
           "can": ["edit"],
-          "default_role": "senior",
+          "default_role": "junior",
           "disabled_roles": [],
-          "max_role": "senior"
+          "max_role": "junior"
         }
       ],
       "installed_agents": ["codex", "review"],
       "merge_queue": {
+        "landed_outside_count": 0,
+        "job_records": 6,
+        "landed_outside_share": 0.0,
         "length": 0,
         "parked": [
           {

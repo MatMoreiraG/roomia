@@ -40,6 +40,141 @@ use crate::{
     theme::{Color, CursorShape, Theme},
 };
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn exited() -> &'static str {
+        t("terminal.exited", "exited")
+    }
+    pub fn exited_code(code: &dyn std::fmt::Display) -> String {
+        t("terminal.exited_code", "exited with code {code}").replace("{code}", &code.to_string())
+    }
+    pub fn ended_by_signal(signal: &dyn std::fmt::Display) -> String {
+        t("terminal.ended_by_signal", "ended by {signal}").replace("{signal}", &signal.to_string())
+    }
+    pub fn could_not_request_handoff(error: &str) -> String {
+        t(
+            "terminal.could_not_request_handoff",
+            "Could not request a handoff: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn could_not_clear_handoff(error: &str) -> String {
+        t(
+            "terminal.could_not_clear_handoff",
+            "Could not clear the handoff request: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn unknown_process() -> &'static str {
+        t(
+            "terminal.unknown_process",
+            "The leader's terminal process is unknown.",
+        )
+    }
+    pub fn could_not_end_leader(error: &str) -> String {
+        t(
+            "terminal.could_not_end_leader",
+            "Could not end the leader: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn could_not_start_leader(error: &str) -> String {
+        t(
+            "terminal.could_not_start_leader",
+            "Could not start the leader: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn resume_picker() -> &'static str {
+        t(
+            "terminal.resume_picker",
+            "Resume last session (opens session list)",
+        )
+    }
+    pub fn resume_last() -> &'static str {
+        t("terminal.resume_last", "Resume last session")
+    }
+    pub fn leader_exited(status: &str, account: &str) -> String {
+        t("terminal.leader_exited", "Leader {status} ({account}).")
+            .replace("{status}", status)
+            .replace("{account}", account)
+    }
+    pub fn start_again() -> &'static str {
+        t("terminal.start_again", "Start again")
+    }
+    pub fn close() -> &'static str {
+        t("terminal.close", "Close")
+    }
+    pub fn title() -> &'static str {
+        t("terminal.title", "Leader terminal")
+    }
+    pub fn no_leader_set() -> &'static str {
+        t(
+            "terminal.no_leader_set",
+            "No leader is set for this room ([posture] leader in room.toml).",
+        )
+    }
+    pub fn leader_setting_problem(problem: &str) -> String {
+        t(
+            "terminal.leader_setting_problem",
+            "The room's leader setting cannot be used: {problem}",
+        )
+        .replace("{problem}", problem)
+    }
+    pub fn no_account_found() -> &'static str {
+        t(
+            "terminal.no_account_found",
+            "No account that roomia lead can start was found: no supported CLI is installed and no account of one is registered.",
+        )
+    }
+    pub fn no_leader_running(workspace: &str) -> String {
+        t(
+            "terminal.no_leader_running",
+            "No leader runs in this window for this room. Only sessions started by roomia are remembered. Start runs this in {workspace}:",
+        )
+        .replace("{workspace}", workspace)
+    }
+    pub fn start_room_leader(account: &str) -> String {
+        t(
+            "terminal.start_room_leader",
+            "Start {account} (room's leader)",
+        )
+        .replace("{account}", account)
+    }
+    pub fn start_account(account: &str) -> String {
+        t("terminal.start_account", "Start {account}").replace("{account}", account)
+    }
+    pub fn started_elsewhere_note() -> &'static str {
+        t(
+            "terminal.started_elsewhere_note",
+            "A leader started elsewhere with roomia lead shows here instead of Start; one started another way (a plain agent CLI) is not seen.",
+        )
+    }
+    pub fn closing_ending() -> &'static str {
+        t("terminal.closing_ending", "Ending the leaders...")
+    }
+    pub fn closing_one() -> &'static str {
+        t("terminal.closing_one", "A leader is still running")
+    }
+    pub fn closing_many(count: usize) -> String {
+        t("terminal.closing_many", "{count} leaders are still running")
+            .replace("{count}", &count.to_string())
+    }
+    pub fn closing_prompt() -> &'static str {
+        t(
+            "terminal.closing_prompt",
+            "Closing the window ends their terminals and every program they started. The conversations stay on disk and can be resumed.",
+        )
+    }
+    pub fn closing_cancel() -> &'static str {
+        t("terminal.closing_cancel", "Cancel")
+    }
+    pub fn closing_confirm() -> &'static str {
+        t("terminal.closing_confirm", "End them and close")
+    }
+}
+
 /// A room's leader terminal.
 pub struct LeaderPane {
     pub view: Entity<TerminalView>,
@@ -147,9 +282,9 @@ pub fn terminal_config(theme: &Theme, knobs: &Knobs, cx: &App) -> TerminalConfig
 /// How an exit reads in the pane.
 pub fn exit_text(exit: &Exit) -> String {
     match exit {
-        Exit::Code(0) => "exited".to_owned(),
-        Exit::Code(code) => format!("exited with code {code}"),
-        Exit::Signal(signal) => format!("ended by {signal}"),
+        Exit::Code(0) => words::exited().to_owned(),
+        Exit::Code(code) => words::exited_code(code),
+        Exit::Signal(signal) => words::ended_by_signal(signal),
     }
 }
 
@@ -217,7 +352,7 @@ impl RoomiaApp {
             Err(error) => {
                 self.start_error = Some((
                     path.clone(),
-                    format!("Could not request a handoff: {error:#}"),
+                    words::could_not_request_handoff(&format!("{error:#}")),
                 ));
                 cx.notify();
                 return;
@@ -281,7 +416,7 @@ impl RoomiaApp {
         if let Err(error) =
             Room::open(room).and_then(|room| leader_switch::cancel_if_current(&room, id))
         {
-            let message = format!("Could not clear the handoff request: {error:#}");
+            let message = words::could_not_clear_handoff(&format!("{error:#}"));
             if let Some((path, previous)) = &mut self.start_error
                 && path == room
             {
@@ -309,7 +444,7 @@ impl RoomiaApp {
                 .spawn(async move {
                     match pid {
                         Some(Some(pid)) => leader::end_for_switch(&end_path, pid, grace),
-                        Some(None) => Err("The leader's terminal process is unknown.".to_owned()),
+                        Some(None) => Err(words::unknown_process().to_owned()),
                         None => Ok(()),
                     }
                 })
@@ -322,7 +457,7 @@ impl RoomiaApp {
                     if let Some(switch) = this.switching.get_mut(&path) {
                         switch.phase = SwitchPhase::Failed;
                     }
-                    this.start_error = Some((path, format!("Could not end the leader: {error}")));
+                    this.start_error = Some((path, words::could_not_end_leader(&error)));
                     cx.notify();
                     return;
                 }
@@ -371,7 +506,7 @@ impl RoomiaApp {
         let (session, updates, status_record) = match started {
             Ok(started) => started,
             Err(error) => {
-                self.start_error = Some((room, format!("Could not start the leader: {error}")));
+                self.start_error = Some((room, words::could_not_start_leader(&error.to_string())));
                 cx.notify();
                 return;
             }
@@ -447,8 +582,8 @@ impl RoomiaApp {
 
     fn resume_last_button(&self, saved: &LastSession, cx: &mut Context<Self>) -> AnyElement {
         let action = match saved.resume_choice() {
-            TakeOver::Picker => "Resume last session (opens session list)",
-            _ => "Resume last session",
+            TakeOver::Picker => words::resume_picker(),
+            _ => words::resume_last(),
         };
         let last_used = saved
             .last_used
@@ -580,11 +715,7 @@ impl RoomiaApp {
                         } else {
                             c.bad
                         }))
-                        .child(format!(
-                            "Leader {} ({}).",
-                            exit_text(exit),
-                            pane.launch.account
-                        ))
+                        .child(words::leader_exited(&exit_text(exit), &pane.launch.account))
                         .when_some(restart_error.clone(), |el, error| {
                             el.child(div().text_color(hsla(c.bad)).child(error))
                         }),
@@ -598,7 +729,7 @@ impl RoomiaApp {
                         button(
                             theme,
                             "leader-restart",
-                            "Start again",
+                            words::start_again(),
                             last_session.is_none(),
                         )
                         .on_click(cx.listener(
@@ -608,7 +739,7 @@ impl RoomiaApp {
                         )),
                     )
                     .child(
-                        button(theme, "leader-close", "Close", false).on_click(
+                        button(theme, "leader-close", words::close(), false).on_click(
                             cx.listener(move |this, _, _, cx| this.close_leader(&close_room, cx)),
                         ),
                     )
@@ -674,19 +805,13 @@ impl RoomiaApp {
                     .text_size(px(s.text_title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child("Leader terminal"),
+                    .child(words::title()),
             );
         // Why the room's own leader is not among the choices, when it is not.
         let leader_note = match &details.leader {
             Leader::Configured { .. } => None,
-            Leader::None => Some((
-                "No leader is set for this room ([posture] leader in room.toml).".to_owned(),
-                c.faint,
-            )),
-            Leader::Problem(problem) => Some((
-                format!("The room's leader setting cannot be used: {problem}"),
-                c.bad,
-            )),
+            Leader::None => Some((words::no_leader_set().to_owned(), c.faint)),
+            Leader::Problem(problem) => Some((words::leader_setting_problem(problem), c.bad)),
         };
         let choices = &details.lead_choices;
         let resume = details.last_session.as_ref();
@@ -694,10 +819,7 @@ impl RoomiaApp {
             if let Some(saved) = resume {
                 body = body.child(div().child(self.resume_last_button(saved, cx)));
             }
-            body = body.child(
-                "No account that roomia lead can start was found: no supported CLI is \
-                 installed and no account of one is registered.",
-            );
+            body = body.child(words::no_account_found());
         } else {
             let example = Launch {
                 roomia: "roomia".into(),
@@ -708,10 +830,7 @@ impl RoomiaApp {
             }
             .display();
             body = body
-                .child(format!(
-                    "No leader runs in this window for this room. Only sessions started by roomia are remembered. Start runs this in {}:",
-                    self.short(&details.workspace)
-                ))
+                .child(words::no_leader_running(&self.short(&details.workspace)))
                 .child(
                     div()
                         .font(self.fonts.mono.clone())
@@ -734,9 +853,9 @@ impl RoomiaApp {
                             let details = details.clone();
                             let choice = choice.clone();
                             let label: SharedString = if choice.configured {
-                                format!("Start {} (room's leader)", choice.account)
+                                words::start_room_leader(&choice.account)
                             } else {
-                                format!("Start {}", choice.account)
+                                words::start_account(&choice.account)
                             }
                             .into();
                             button(
@@ -764,10 +883,7 @@ impl RoomiaApp {
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.faint))
-                        .child(
-                            "A leader started elsewhere with roomia lead shows here instead of \
-                             Start; one started another way (a plain agent CLI) is not seen.",
-                        ),
+                        .child(words::started_elsewhere_note()),
                 );
         }
         body = body.when_some(leader_note, |el, (text, color)| {
@@ -812,11 +928,11 @@ impl RoomiaApp {
         let count = rooms.len();
         let ending = self.closing == Closing::Ending;
         let title = if ending {
-            "Ending the leaders...".to_owned()
+            words::closing_ending().to_owned()
         } else if count == 1 {
-            "A leader is still running".to_owned()
+            words::closing_one().to_owned()
         } else {
-            format!("{count} leaders are still running")
+            words::closing_many(count)
         };
         let card = div()
             .w(px(s.sidebar_width * 1.8))
@@ -843,10 +959,7 @@ impl RoomiaApp {
                     .text_color(hsla(c.text))
                     .child(title),
             )
-            .child(
-                "Closing the window ends their terminals and every program they started. \
-                 The conversations stay on disk and can be resumed.",
-            )
+            .child(words::closing_prompt())
             .children(rooms.into_iter().map(|(room, account)| {
                 div()
                     .font(self.fonts.mono.clone())
@@ -861,16 +974,19 @@ impl RoomiaApp {
                         .flex()
                         .justify_end()
                         .gap(px(s.pad_small))
-                        .child(button(theme, "close-cancel", "Cancel", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.closing = Closing::Open;
-                                cx.notify();
-                            }),
-                        ))
                         .child(
-                            button(theme, "close-confirm", "End them and close", true).on_click(
-                                cx.listener(|this, _, window, cx| this.end_and_close(window, cx)),
+                            button(theme, "close-cancel", words::closing_cancel(), false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.closing = Closing::Open;
+                                    cx.notify();
+                                }),
                             ),
+                        )
+                        .child(
+                            button(theme, "close-confirm", words::closing_confirm(), true)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.end_and_close(window, cx)
+                                })),
                         ),
                 )
             });

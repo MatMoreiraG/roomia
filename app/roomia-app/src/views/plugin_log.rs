@@ -12,6 +12,61 @@ use crate::{
     theme::Theme,
 };
 
+/// User-facing strings for the plugin activity log panel, routed through `roomia_i18n::t`.
+mod words {
+    use roomia_i18n::t;
+
+    pub fn unreadable_lines(count: &dyn std::fmt::Display) -> String {
+        t("plugin_log.unreadable_lines", "Unreadable lines: {count}")
+            .replace("{count}", &count.to_string())
+    }
+    pub fn no_activity() -> &'static str {
+        t("plugin_log.no_activity", "No activity yet")
+    }
+    pub fn newer() -> &'static str {
+        t("plugin_log.newer", "Newer")
+    }
+    pub fn load_older() -> &'static str {
+        t("plugin_log.load_older", "Load older")
+    }
+    pub fn verifying() -> &'static str {
+        t("plugin_log.verifying", "Verifying…")
+    }
+    pub fn verify_log() -> &'static str {
+        t("plugin_log.verify_log", "Verify log")
+    }
+    pub fn title(name: &str) -> String {
+        t("plugin_log.title", "Activity · {name}").replace("{name}", name)
+    }
+    pub fn ok() -> &'static str {
+        t("plugin_log.ok", "OK")
+    }
+    pub fn bad_seq(seq: &dyn std::fmt::Display) -> String {
+        t("plugin_log.bad_seq", "First bad seq: {seq}").replace("{seq}", &seq.to_string())
+    }
+    pub fn bad_anchor(n: &dyn std::fmt::Display) -> String {
+        t("plugin_log.bad_anchor", "Bad anchor: {n}").replace("{n}", &n.to_string())
+    }
+    pub fn reading() -> &'static str {
+        t("plugin_log.reading", "Reading activity…")
+    }
+    pub fn outcome_allowed() -> &'static str {
+        t("plugin_log.outcome_allowed", "allowed")
+    }
+    pub fn outcome_denied() -> &'static str {
+        t("plugin_log.outcome_denied", "denied")
+    }
+    pub fn outcome_error() -> &'static str {
+        t("plugin_log.outcome_error", "error")
+    }
+    pub fn missing_log_dir() -> &'static str {
+        t(
+            "plugin_log.missing_log_dir",
+            "Could not locate the plugin log",
+        )
+    }
+}
+
 pub(super) struct ActivityPanel {
     id: String,
     name: String,
@@ -85,11 +140,11 @@ impl ActivityPanel {
                 el.child(
                     div()
                         .text_color(hsla(theme.colors.bad))
-                        .child(format!("Unreadable lines: {}", log.unreadable_lines)),
+                        .child(words::unreadable_lines(&log.unreadable_lines)),
                 )
             })
             .when(log.page().is_empty(), |el| {
-                el.child(note(theme, "No activity yet"))
+                el.child(note(theme, words::no_activity()))
             })
             .child(
                 div()
@@ -106,7 +161,7 @@ impl ActivityPanel {
                     .gap(px(s.pad_small))
                     .when(log.has_newer(), |el| {
                         el.child(
-                            button(theme, "plugin-activity-newer", "Newer", false).on_click(
+                            button(theme, "plugin-activity-newer", words::newer(), false).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(Ok(log)) = &mut this.log {
                                         log.load_newer();
@@ -118,14 +173,13 @@ impl ActivityPanel {
                     })
                     .when(log.has_older(), |el| {
                         el.child(
-                            button(theme, "plugin-activity-older", "Load older", false).on_click(
-                                cx.listener(|this, _, _, cx| {
+                            button(theme, "plugin-activity-older", words::load_older(), false)
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(Ok(log)) = &mut this.log {
                                         log.load_older();
                                         cx.notify();
                                     }
-                                }),
-                            ),
+                                })),
                         )
                     }),
             )
@@ -138,9 +192,9 @@ impl Render for ActivityPanel {
         let s = &theme.sizes;
         let c = &theme.colors;
         let verify_label = if self.verifying {
-            "Verifying…"
+            words::verifying()
         } else {
-            "Verify log"
+            words::verify_log()
         };
         div()
             .flex_1()
@@ -160,7 +214,7 @@ impl Render for ActivityPanel {
                             .min_w_0()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(s.text_title))
-                            .child(format!("Activity · {}", self.name)),
+                            .child(words::title(&self.name)),
                     )
                     .child(
                         button(theme, "plugin-verify-log", verify_label, false)
@@ -171,15 +225,15 @@ impl Render for ActivityPanel {
             )
             .when_some(self.verification.as_ref(), |el, result| {
                 let (message, color) = match result {
-                    Ok(Verification::Ok) => ("OK".into(), c.good),
-                    Ok(Verification::BadSeq(seq)) => (format!("First bad seq: {seq}"), c.bad),
-                    Ok(Verification::BadAnchor(n)) => (format!("Bad anchor: {n}"), c.bad),
+                    Ok(Verification::Ok) => (words::ok().into(), c.good),
+                    Ok(Verification::BadSeq(seq)) => (words::bad_seq(seq), c.bad),
+                    Ok(Verification::BadAnchor(n)) => (words::bad_anchor(n), c.bad),
                     Err(error) => (error.to_string(), c.bad),
                 };
                 el.child(div().text_color(hsla(color)).child(message))
             })
             .child(match &self.log {
-                None => note(theme, "Reading activity…"),
+                None => note(theme, words::reading()),
                 Some(Err(error)) => div().text_color(hsla(c.bad)).child(error.to_string()),
                 Some(Ok(log)) => self.records(log, cx),
             })
@@ -190,9 +244,9 @@ fn record(theme: &Theme, row: &Row) -> Div {
     let s = &theme.sizes;
     let c = &theme.colors;
     let (outcome, color) = match row.outcome {
-        Outcome::Allowed => ("allowed", c.good),
-        Outcome::Denied => ("denied", c.warn),
-        Outcome::Error => ("error", c.bad),
+        Outcome::Allowed => (words::outcome_allowed(), c.good),
+        Outcome::Denied => (words::outcome_denied(), c.warn),
+        Outcome::Error => (words::outcome_error(), c.bad),
     };
     div()
         .flex()
@@ -223,5 +277,5 @@ fn record(theme: &Theme, row: &Row) -> Div {
 }
 
 fn log_dir() -> Result<PathBuf> {
-    broker::default_log_dir().context("Could not locate the plugin log")
+    broker::default_log_dir().context(words::missing_log_dir())
 }

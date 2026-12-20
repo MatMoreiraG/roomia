@@ -50,7 +50,7 @@ fn a_manifest_can_declare_build_details_and_scoped_permissions() {
         .replace(
             "api = \"0.1\"",
             r#"api = "0.1"
-min_roomia = "3.10.0-prototype"
+min_roomia = "0.13.0"
 source = "https://example.org/plugins/hello.git"
 homepage = "https://example.org/hello"
 lease_days = 2"#,

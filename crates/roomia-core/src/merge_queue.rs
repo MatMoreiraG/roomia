@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -74,6 +74,12 @@ fn hold_gate(
     max_wait: Duration,
 ) -> bool {
     free.is_some_and(|free| free < floor) && running_gates > 0 && waited < max_wait
+}
+
+/// Whether a gate about to start waits for a slot: `running_gates` already reach `max_parallel`.
+/// With none running the gate starts, whatever the cap.
+fn hold_gate_slot(running_gates: usize, max_parallel: usize) -> bool {
+    running_gates > 0 && running_gates >= max_parallel
 }
 
 /// The blocked reason of a gate that was killed by SIGKILL or timed out while free memory was
@@ -283,6 +289,14 @@ pub struct MergeQueueView {
     /// path: left out of `landed_outside`, kept for `roomia status --all`.
     #[serde(skip)]
     pub acknowledged_outside: Vec<OutsideMerge>,
+    /// Every landing outside the queue of this room's jobs: `landed_outside` and
+    /// `acknowledged_outside` together.
+    pub landed_outside_count: usize,
+    /// Every job record of the room, the denominator of `landed_outside_share`.
+    pub job_records: usize,
+    /// `landed_outside_count` over `job_records` in percent, rounded to one decimal; `None`
+    /// when the room has no job records.
+    pub landed_outside_share: Option<f64>,
     /// Every entry of the workspace queue, first in line first, for in-process readers (the
     /// app's Merge queue card). Not part of the JSON output.
     #[serde(skip)]
@@ -326,6 +340,8 @@ pub struct OutsideMerge {
 pub(crate) struct MergeRecords {
     pub parked: Vec<ParkedMerge>,
     pub outside: Vec<OutsideMerge>,
+    /// Every job record of the room, read with the merges.
+    pub jobs: usize,
 }
 
 /// One entry of the workspace merge queue as a reader sees it.
@@ -379,6 +395,7 @@ pub(crate) fn snapshot_with_records(
     let queue = Queue {
         dir: snapshot_dir(room)?,
     };
+    let job_records = records.jobs;
     let mut outside = records.outside;
     let mut length = 0;
     let mut testing = None;
@@ -441,6 +458,7 @@ pub(crate) fn snapshot_with_records(
         .iter()
         .cloned()
         .partition(|known| known.outside.acknowledged.is_some());
+    let landed_outside_count = outside.len();
     Ok(MergeQueueView {
         length,
         testing,
@@ -451,6 +469,9 @@ pub(crate) fn snapshot_with_records(
             .collect(),
         landed_outside,
         acknowledged_outside,
+        landed_outside_count,
+        job_records,
+        landed_outside_share: landed_outside::share_percent(landed_outside_count, job_records),
         entries,
         branch: checkout_branch(&room.workspace()),
     })
@@ -1232,7 +1253,7 @@ impl Step<'_> {
         ));
         let admission = policy.admission.gate(self.room.path());
         if let Some(gate) = &admission {
-            self.hold_for_memory(gate);
+            self.hold_gate_slot(gate, policy.merge.max_parallel_gates);
         }
         let opts = RunOpts {
             timeout: policy.merge.test_timeout,
@@ -1255,6 +1276,10 @@ impl Step<'_> {
         );
         self.phase("merging");
         for command in &run.commands {
+            if let Some(first) = &command.first_failure {
+                self.log.line("first run failed:");
+                self.log.raw(first);
+            }
             self.log.line(format!(
                 "$ {} (in {}): {}{}{}",
                 command.command,
@@ -1274,25 +1299,39 @@ impl Step<'_> {
         })
     }
 
-    /// Holds this gate while free memory is under [`test_runner::GATE_MEM_FLOOR`] and another
-    /// gate runs (issue 245), for at most [`MEM_HOLD_MAX`]; then it starts anyway.
-    fn hold_for_memory(&self, gate: &admission::Gate) {
-        let began = Instant::now();
-        let mut noted = false;
-        while hold_gate(
-            roomia_platform::memory::available(),
-            test_runner::GATE_MEM_FLOOR,
-            admission::running_gates(gate),
-            began.elapsed(),
-            MEM_HOLD_MAX,
-        ) && !self.cancel.requested()
-        {
-            if !noted {
-                noted = true;
-                self.log
-                    .line("holding the gate: low free memory while another gate runs");
+    /// Holds this gate while `max_parallel` gates already run, without a time limit, and while
+    /// free memory is under [`test_runner::GATE_MEM_FLOOR`] and another gate runs (issue 245),
+    /// for at most [`MEM_HOLD_MAX`] of memory waiting (the slot wait does not count); then it starts anyway.
+    fn hold_gate_slot(&self, gate: &admission::Gate, max_parallel: usize) {
+        let mut mem_waited = Duration::ZERO;
+        let mut noted_slot = false;
+        let mut noted_mem = false;
+        while !self.cancel.requested() {
+            let running = admission::running_gates(gate);
+            if hold_gate_slot(running, max_parallel) {
+                if !noted_slot {
+                    noted_slot = true;
+                    self.log
+                        .line(format!("holding the gate: {running} gates already run"));
+                }
+                self.phase("waiting for a gate slot");
+            } else if hold_gate(
+                roomia_platform::memory::available(),
+                test_runner::GATE_MEM_FLOOR,
+                running,
+                mem_waited,
+                MEM_HOLD_MAX,
+            ) {
+                mem_waited += MEM_HOLD_SLEEP;
+                if !noted_mem {
+                    noted_mem = true;
+                    self.log
+                        .line("holding the gate: low free memory while another gate runs");
+                }
+                self.phase("waiting for memory");
+            } else {
+                break;
             }
-            self.phase("waiting for memory");
             thread::sleep(MEM_HOLD_SLEEP);
         }
     }
@@ -1922,12 +1961,9 @@ impl MergeLog {
         }
         let _ = (|| -> io::Result<()> {
             if let Some(parent) = self.path.parent() {
-                fs::create_dir_all(parent)?;
+                roomia_platform::fs::create_private_dir(parent)?;
             }
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
+            let mut file = roomia_platform::fs::open_private_append(&self.path, true)?;
             file.write_all(text.as_bytes())?;
             if !text.ends_with('\n') {
                 file.write_all(b"\n")?;
@@ -2454,6 +2490,7 @@ mod tests {
 
     use super::*;
     use crate::{adapter::Config, workspace::Holds};
+    use std::time::Instant;
 
     const FLOOR: u64 = test_runner::GATE_MEM_FLOOR;
     const SEC: Duration = Duration::from_secs(1);
@@ -2480,6 +2517,16 @@ mod tests {
         assert!(!hold_gate(Some(0), FLOOR, 1, max + SEC, max));
     }
 
+    #[test]
+    fn a_gate_waits_for_a_slot_only_at_the_cap() {
+        assert!(!hold_gate_slot(0, 2));
+        assert!(!hold_gate_slot(1, 2));
+        assert!(hold_gate_slot(2, 2));
+        assert!(hold_gate_slot(3, 2));
+        assert!(!hold_gate_slot(0, 1));
+        assert!(hold_gate_slot(1, 1));
+    }
+
     fn run_of(killed: bool, timed_out: bool, low_memory: bool) -> TestOutcome {
         let state = if timed_out {
             TestState::TimedOut
@@ -2500,6 +2547,7 @@ mod tests {
                 killed,
                 low_memory,
                 retried: false,
+                first_failure: None,
                 excerpt: String::new(),
                 counts: None,
             }],
@@ -2568,8 +2616,19 @@ mod tests {
             Ok(fixture)
         }
 
+        /// Writes room.toml. The tests predate the `leader` review default, so a config that
+        /// leaves `[merge] review` out gets `none`; tests of the review ask for it explicitly.
         fn config(&self, text: &str) -> Result<()> {
-            fs::write(self.room.path().join("room.toml"), text)?;
+            let mut table: toml::Table = toml::from_str(text)?;
+            let merge = table
+                .entry("merge")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .expect("[merge] is a table");
+            merge
+                .entry("review")
+                .or_insert_with(|| toml::Value::String("none".into()));
+            fs::write(self.room.path().join("room.toml"), toml::to_string(&table)?)?;
             Ok(())
         }
 
@@ -3064,6 +3123,11 @@ mod tests {
             "[room]\nchairs = 1\n[merge]\nsandbox_tests = false\nretry_failed_test = false\n\
              {merge_config}\n[tests]\ncommand = '{test_command}'\n"
         ))?;
+        // Cursor needs senior and no agent is senior by default: routing.toml raises it.
+        fs::write(
+            fx.room.path().join("routing.toml"),
+            "[cursor]\nrole = 'senior'\n",
+        )?;
         let calls = std::cell::Cell::new(0);
         let jobs = Jobs::new(&fx.room);
         let (id, outcome, parent) = jobs.run_sync(
@@ -3509,6 +3573,7 @@ mod tests {
             json!({
                 "length": 2, "testing": {"id": "other", "room": other_room.path()},
                 "parked": [{"id": id, "reason": parked.reason}],
+                "landed_outside_count": 0, "job_records": 1, "landed_outside_share": 0.0,
             })
         );
         queue.remove(&testing)?;
@@ -3522,7 +3587,10 @@ mod tests {
         assert_eq!(jobs.status(Some(&selector))?["status"], "done");
         assert_eq!(
             status(&fx.room)?,
-            json!({"length": 0, "testing": null, "parked": []})
+            json!({
+                "length": 0, "testing": null, "parked": [],
+                "landed_outside_count": 0, "job_records": 1, "landed_outside_share": 0.0,
+            })
         );
         let result = jobs.result(&selector)?;
         assert_eq!(result["merge"]["state"], "accepted_unverified");
@@ -3674,6 +3742,9 @@ mod tests {
             panic!("{view:?}");
         };
         assert_eq!(found.id, id);
+        assert_eq!(view.landed_outside_count, 1);
+        assert_eq!(view.job_records, 1);
+        assert_eq!(view.landed_outside_share, Some(100.0));
         assert_eq!(found.outside.commit, merged);
         assert_eq!(found.outside.how, Some(Holds::Commits));
         assert!(found.outside.gate_skipped);
@@ -4359,7 +4430,10 @@ mod tests {
         let checkout = workspace::integration_checkout(&fx.room)?;
         let build_file = checkout.path().join("checks/build-output");
         // The merge sandbox masks /tmp and the fixture cache. /var/tmp is visible read-only.
-        let host_dir = tempfile::tempdir_in("/var/tmp")?;
+        let var_tmp = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/tmp"));
+        let host_dir = tempfile::tempdir_in(var_tmp)?;
         let outside = host_dir.path().join("outside");
         fs::write(&outside, "host file")?;
         fx.config(&format!(
@@ -4664,6 +4738,33 @@ echo built > build-output
             "{id}"
         );
         assert!(checkout.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_logs_are_private_and_tighten_existing_files() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let _umask = crate::jobs::test_umask_zero();
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path().join("room"))?;
+        let jobs_dir = room.path().join("jobs");
+        assert!(!jobs_dir.exists());
+
+        MergeLog::new(&room, "m0001").raw("fresh merge log\n");
+        assert_eq!(fs::metadata(&jobs_dir)?.mode() & 0o777, 0o700);
+        let fresh = jobs_dir.join("m0001.merge.log");
+        assert_eq!(fs::metadata(&fresh)?.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&fresh)?, "fresh merge log\n");
+
+        let existing = jobs_dir.join("m0002.merge.log");
+        fs::write(&existing, "before\n")?;
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(fs::metadata(&existing)?.mode() & 0o777, 0o644);
+        MergeLog::new(&room, "m0002").raw("after\n");
+        assert_eq!(fs::metadata(&existing)?.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&existing)?, "before\nafter\n");
         Ok(())
     }
 }

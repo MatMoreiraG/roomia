@@ -24,6 +24,145 @@ use roomia_plugin::{
 
 use super::plugin_approval::{AppApprover, ApprovalSender};
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn enter_https_url() -> &'static str {
+        t(
+            "plugins_state.enter_https_url",
+            "Enter an HTTPS plugin archive URL",
+        )
+    }
+    pub fn require_person() -> &'static str {
+        t(
+            "plugins_state.require_person",
+            "Changing plugin grants requires a person outside a Roomia call",
+        )
+    }
+    pub fn no_cached_copy() -> &'static str {
+        t(
+            "plugins_state.no_cached_copy",
+            "No cached copy yet. Press Refresh to fetch the feed.",
+        )
+    }
+    pub fn no_plugins_listed() -> &'static str {
+        t(
+            "plugins_state.no_plugins_listed",
+            "No plugins are listed in this feed yet.",
+        )
+    }
+    pub fn offline_showing(date: &str, problem: &str) -> String {
+        // The problem text can hold braces, so it goes in last.
+        let text = t(
+            "plugins_state.offline_showing",
+            "Offline. Showing the cached copy published {date}. {problem}",
+        );
+        text.replace("{date}", date).replace("{problem}", problem)
+    }
+    pub fn refresh_failed(problem: &str, date: &str) -> String {
+        let text = t(
+            "plugins_state.refresh_failed",
+            "Refresh failed: {problem}. Showing the cached copy published {date}.",
+        );
+        text.replace("{date}", date).replace("{problem}", problem)
+    }
+    pub fn old_copy(date: &str, days: &str) -> String {
+        let text = t(
+            "plugins_state.old_copy",
+            "This copy was published {date}, over {days} days ago. Press Refresh.",
+        );
+        text.replace("{date}", date).replace("{days}", days)
+    }
+    pub fn refreshing() -> &'static str {
+        t("plugins_state.refreshing", "Refreshing…")
+    }
+    pub fn last_refreshed(time: &str) -> String {
+        t("plugins_state.last_refreshed", "Last refreshed {time}").replace("{time}", time)
+    }
+    pub fn cached_copy_published(date: &str) -> String {
+        let text = t(
+            "plugins_state.cached_copy_published",
+            "Cached copy published {date}",
+        );
+        text.replace("{date}", date)
+    }
+    pub fn not_refreshed() -> &'static str {
+        t("plugins_state.not_refreshed", "Not refreshed")
+    }
+    pub fn revoked_notice(ids: &str) -> String {
+        let text = t(
+            "plugins_state.revoked_notice",
+            "Revoked in the marketplace: {ids}. All their grants were removed.",
+        );
+        text.replace("{ids}", ids)
+    }
+    pub fn not_declared(id: &str, permission: &str) -> String {
+        let text = t(
+            "plugins_state.not_declared",
+            "{id} does not declare an available {permission} permission",
+        );
+        text.replace("{id}", id).replace("{permission}", permission)
+    }
+    pub fn changed_on_disk(id: &str) -> String {
+        let text = t(
+            "plugins_state.changed_on_disk",
+            "{id} changed on disk. Review its permissions again.",
+        );
+        text.replace("{id}", id)
+    }
+    pub fn no_activity_log() -> &'static str {
+        t(
+            "plugins_state.no_activity_log",
+            "Could not locate the plugin activity log",
+        )
+    }
+    pub fn no_host() -> &'static str {
+        t("plugins_state.no_host", "Could not find roomia-plugin-host")
+    }
+    pub fn resolve_host() -> &'static str {
+        t("plugins_state.resolve_host", "Resolving roomia-plugin-host")
+    }
+    pub fn read_installed() -> &'static str {
+        t("plugins_state.read_installed", "Reading installed plugins")
+    }
+    pub fn read_grants() -> &'static str {
+        t("plugins_state.read_grants", "Reading plugin grants")
+    }
+    pub fn read_installed_plugin() -> &'static str {
+        t(
+            "plugins_state.read_installed_plugin",
+            "Reading the installed plugin",
+        )
+    }
+    pub fn verify_module() -> &'static str {
+        t("plugins_state.verify_module", "Verifying the plugin module")
+    }
+    pub fn update_grants() -> &'static str {
+        t("plugins_state.update_grants", "Updating plugin grants")
+    }
+    pub fn unavailable_pending_review() -> &'static str {
+        t(
+            "plugins_state.unavailable_pending_review",
+            "Unavailable pending review",
+        )
+    }
+    pub fn available_step_1() -> &'static str {
+        t("plugins_state.available_step_1", "Available from step 1")
+    }
+    pub fn available_step_2() -> &'static str {
+        t("plugins_state.available_step_2", "Available from step 2")
+    }
+    pub fn available_step_3() -> &'static str {
+        t("plugins_state.available_step_3", "Available from step 3")
+    }
+    pub fn unavailable_in_version() -> &'static str {
+        t(
+            "plugins_state.unavailable_in_version",
+            "Unavailable in this version",
+        )
+    }
+}
+
 pub struct PluginRow {
     pub manifest: Arc<Manifest>,
     pub permissions: Vec<PermissionRow>,
@@ -48,7 +187,8 @@ impl InstallReview {
         ensure!(
             url.split_once("://")
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
-            "Enter an HTTPS plugin archive URL"
+            "{}",
+            words::enter_https_url()
         );
         Ok(Self::new(Package::open(OsStr::new(url))?))
     }
@@ -208,10 +348,8 @@ impl Status {
         match self {
             Self::Pending | Self::Listed { .. } => None,
             Self::NoKey(text) | Self::Failed(text) => Some(text.clone()),
-            Self::NotRefreshed => {
-                Some("No cached copy yet. Press Refresh to fetch the feed.".into())
-            }
-            Self::Empty { .. } => Some("No plugins are listed in this feed yet.".into()),
+            Self::NotRefreshed => Some(words::no_cached_copy().into()),
+            Self::Empty { .. } => Some(words::no_plugins_listed().into()),
         }
     }
 
@@ -230,20 +368,13 @@ impl Status {
         else {
             return None;
         };
-        let date = published.format("%Y-%m-%d");
+        let date = published.format("%Y-%m-%d").to_string();
         match problem {
-            Some(problem) if problem.kind == ProblemKind::Offline => Some(format!(
-                "Offline. Showing the cached copy published {date}. {}",
-                problem.text
-            )),
-            Some(problem) => Some(format!(
-                "Refresh failed: {}. Showing the cached copy published {date}.",
-                problem.text
-            )),
-            None if *stale => Some(format!(
-                "This copy was published {date}, over {} days ago. Press Refresh.",
-                client::MAX_AGE_DAYS
-            )),
+            Some(problem) if problem.kind == ProblemKind::Offline => {
+                Some(words::offline_showing(&date, &problem.text))
+            }
+            Some(problem) => Some(words::refresh_failed(&problem.text, &date)),
+            None if *stale => Some(words::old_copy(&date, &client::MAX_AGE_DAYS.to_string())),
             None => None,
         }
     }
@@ -301,12 +432,14 @@ impl Listing {
     /// The state line beside the Refresh button.
     pub fn refresh_line(&self, refreshing: bool) -> String {
         match (refreshing, self.refreshed, self.published) {
-            (true, ..) => "Refreshing…".into(),
-            (false, Some(at), _) => format!("Last refreshed {}", at.format("%Y-%m-%d %H:%M UTC")),
-            (false, None, Some(published)) => {
-                format!("Cached copy published {}", published.format("%Y-%m-%d"))
+            (true, ..) => words::refreshing().into(),
+            (false, Some(at), _) => {
+                words::last_refreshed(&at.format("%Y-%m-%d %H:%M UTC").to_string())
             }
-            (false, None, None) => "Not refreshed".into(),
+            (false, None, Some(published)) => {
+                words::cached_copy_published(&published.format("%Y-%m-%d").to_string())
+            }
+            (false, None, None) => words::not_refreshed().into(),
         }
     }
 
@@ -481,15 +614,14 @@ pub fn revoked_notice(quarantined: &[(String, String)]) -> Option<String> {
         .map(|(id, _)| id.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    Some(format!(
-        "Revoked in the marketplace: {ids}. All their grants were removed."
-    ))
+    Some(words::revoked_notice(&ids))
 }
 
 pub fn require_person() -> Result<()> {
     ensure!(
         std::env::var_os("ROOMIA_ROLE").is_none(),
-        "Changing plugin grants requires a person outside a Roomia call"
+        "{}",
+        words::require_person()
     );
     Ok(())
 }
@@ -504,7 +636,7 @@ pub fn run_installed(
     let paths = Paths::user()?;
     let (dir, manifest) = broker::installed(&paths.plugins, id)?;
     let host = plugin_host(roomia)?;
-    let log_dir = broker::default_log_dir().context("Could not locate the plugin activity log")?;
+    let log_dir = broker::default_log_dir().context(words::no_activity_log())?;
     let room = room
         .filter(|_| grants::declared(&manifest, "room-status"))
         .and_then(|path| Room::open(path).ok());
@@ -537,14 +669,14 @@ fn plugin_host(roomia: Option<&Path>) -> Result<PathBuf> {
             file.metadata()
                 .is_ok_and(|meta| platform_fs::is_executable(file, &meta))
         })
-        .context("Could not find roomia-plugin-host")?
+        .context(words::no_host())?
         .canonicalize()
-        .context("Resolving roomia-plugin-host")
+        .context(words::resolve_host())
 }
 
 pub fn read_rows(paths: &Paths, now: DateTime<Utc>) -> Result<Vec<PluginRow>> {
-    let installed = install::list(paths).context("Reading installed plugins")?;
-    let grants = Grants::read(&paths.grants()).context("Reading plugin grants")?;
+    let installed = install::list(paths).context(words::read_installed())?;
+    let grants = Grants::read(&paths.grants()).context(words::read_grants())?;
     Ok(rows(installed, &grants, now))
 }
 
@@ -572,11 +704,11 @@ fn permission_rows(manifest: &Manifest, granted: impl Fn(&str) -> bool) -> Vec<P
             dangerous,
             granted: granted(name),
             unavailable: (!grants::declared(manifest, name)).then_some(match name.as_str() {
-                "notes" | "jobs" | "files" => "Unavailable pending review",
-                "data" => "Available from step 1",
-                "surface" => "Available from step 2",
-                "ui.tab" | "ui.command" | "ui.status" => "Available from step 3",
-                _ => "Unavailable in this version",
+                "notes" | "jobs" | "files" => words::unavailable_pending_review(),
+                "data" => words::available_step_1(),
+                "surface" => words::available_step_2(),
+                "ui.tab" | "ui.command" | "ui.status" => words::available_step_3(),
+                _ => words::unavailable_in_version(),
             }),
         })
         .collect()
@@ -591,12 +723,12 @@ pub fn set_permission(
 ) -> Result<()> {
     ensure!(
         grants::declared(shown, permission),
-        "{} does not declare an available {permission} permission",
-        shown.id
+        "{}",
+        words::not_declared(&shown.id, permission)
     );
     if enabled {
         let (dir, current) =
-            broker::installed(&paths.plugins, &shown.id).context("Reading the installed plugin")?;
+            broker::installed(&paths.plugins, &shown.id).context(words::read_installed_plugin())?;
         ensure!(
             current.version == shown.version
                 && current.origin() == shown.origin()
@@ -604,15 +736,15 @@ pub fn set_permission(
                 && grants::declared(&current, permission)
                 && grants::requested_scope(&current, permission).to_string()
                     == grants::requested_scope(shown, permission).to_string(),
-            "{} changed on disk. Review its permissions again.",
-            shown.id
+            "{}",
+            words::changed_on_disk(&shown.id)
         );
-        broker::verified_component(&dir, &current).context("Verifying the plugin module")?;
+        broker::verified_component(&dir, &current).context(words::verify_module())?;
     }
     Grants::update(&paths.grants(), |grants| {
         change_permission(grants, shown, permission, enabled, now)
     })
-    .context("Updating plugin grants")
+    .context(words::update_grants())
 }
 
 fn change_permission(

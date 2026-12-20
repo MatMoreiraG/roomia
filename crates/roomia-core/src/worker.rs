@@ -176,6 +176,105 @@ pub fn add_doc(room: &Room, module: &str) -> Result<PathBuf> {
     )
 }
 
+/// Workspace-relative paths of tracked Rust modules that still need a draft.
+///
+/// Runs `git ls-files -z` in the workspace and keeps `.rs` files under `crates/*/src/` and
+/// `app/*/src/`. A file is left out when its [`doc_output`] already exists, a queued backlog
+/// task already writes that output, its name is `tests.rs` or ends in `_tests.rs`, it sits in
+/// a folder named `tests`, or it is under 40 lines. A path [`doc_output`] refuses is skipped.
+/// Longest file first, then by path.
+pub fn undocumented(room: &Room) -> Result<Vec<String>> {
+    let workspace = room.workspace();
+    let writing = queued_doc_targets(room)?;
+    let mut found = Vec::new();
+    for path in tracked_paths(&workspace)? {
+        if !documentation_candidate(&path) {
+            continue;
+        }
+        let Ok(output) = doc_output(&path) else {
+            continue;
+        };
+        if writing.contains(&output) || workspace.join(&output).try_exists()? {
+            continue;
+        }
+        let full = workspace.join(&path);
+        let bytes = match fs::read(&full) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let lines = line_count(&bytes);
+        if lines < 40 {
+            continue;
+        }
+        found.push((lines, path));
+    }
+    found.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    Ok(found.into_iter().map(|(_, path)| path).collect())
+}
+
+fn documentation_candidate(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() < 4 || !matches!(parts[0], "crates" | "app") || parts[2] != "src" {
+        return false;
+    }
+    let file = parts[parts.len() - 1];
+    file.ends_with(".rs")
+        && file != "tests.rs"
+        && !file.ends_with("_tests.rs")
+        && !parts[..parts.len() - 1].contains(&"tests")
+}
+
+fn line_count(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|byte| **byte == b'\n').count();
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+fn tracked_paths(workspace: &Path) -> Result<Vec<String>> {
+    let output = std::process::Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(workspace)
+        .output()
+        .with_context(|| format!("git ls-files in {}", workspace.display()))?;
+    ensure!(
+        output.status.success(),
+        "git ls-files failed in {}: {}",
+        workspace.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let mut paths = Vec::new();
+    for chunk in output.stdout.split(|byte| *byte == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let Ok(path) = String::from_utf8(chunk.to_vec()) else {
+            continue;
+        };
+        paths.push(path.replace('\\', "/"));
+    }
+    Ok(paths)
+}
+
+fn queued_doc_targets(room: &Room) -> Result<HashSet<String>> {
+    let mut targets = HashSet::new();
+    for path in queued(&room.path().join("backlog"))? {
+        let text = fs::read_to_string(&path)?;
+        for token in text.split_whitespace() {
+            if token.starts_with("deliverables/docs/") && token.ends_with(".md") {
+                targets.insert(token.to_owned());
+            }
+        }
+    }
+    Ok(targets)
+}
+
 fn timestamp() -> String {
     Utc::now().format(TIMESTAMP).to_string()
 }
@@ -1057,6 +1156,66 @@ mod tests {
         run_local(&room, LOCAL_WAIT_CAP, draft("`RoomState::open_room`"))?;
         let name = faithful.file_name().unwrap();
         assert!(room.path().join("backlog/done").join(name).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn undocumented_leaves_out_drafts_queued_and_tests_and_orders_by_length() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workspace = dir.path();
+        let room = Room::init_with_workspace(workspace.join("room"), Some(workspace))?;
+        doc_fixture(workspace)?;
+        let write = |rel: &str, lines: usize| -> Result<()> {
+            let path = workspace.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut text = String::new();
+            for index in 0..lines {
+                text.push_str(&format!("pub fn item_{index}() {{}}\n"));
+            }
+            fs::write(path, text)?;
+            Ok(())
+        };
+        write("crates/roomia-core/src/zeta.rs", 80)?;
+        write("crates/roomia-core/src/alpha.rs", 40)?;
+        write("crates/roomia-core/src/mid.rs", 40)?;
+        write("crates/roomia-core/src/drafted.rs", 100)?;
+        write("crates/roomia-core/src/queued.rs", 90)?;
+        write("crates/roomia-core/src/tests.rs", 70)?;
+        write("crates/roomia-core/src/foo_tests.rs", 70)?;
+        write("crates/roomia-core/src/tests/hidden.rs", 70)?;
+        write("crates/roomia-core/src/tiny.rs", 39)?;
+        write("crates/roomia-core/src/bad name.rs", 50)?;
+        write("app/ui/src/view.rs", 55)?;
+        write("top.rs", 120)?;
+        let git = |args: &[&str]| -> Result<()> {
+            let output = crate::test_git(workspace).args(args).output()?;
+            ensure!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        git(&["init"])?;
+        git(&["add", "-A"])?;
+        write("crates/roomia-core/src/untracked.rs", 200)?;
+        fs::write(
+            workspace.join(doc_output("crates/roomia-core/src/drafted.rs")?),
+            "draft\n",
+        )?;
+        add_doc(&room, "crates/roomia-core/src/queued.rs")?;
+
+        assert_eq!(
+            undocumented(&room)?,
+            vec![
+                "crates/roomia-core/src/zeta.rs".to_owned(),
+                "app/ui/src/view.rs".to_owned(),
+                "crates/roomia-core/src/alpha.rs".to_owned(),
+                "crates/roomia-core/src/mid.rs".to_owned(),
+            ]
+        );
         Ok(())
     }
 

@@ -115,18 +115,11 @@ mod tests {
 
     use super::*;
 
-    /// A workspace under /var/tmp, or the system temp folder when that one is not writable.
+    /// A workspace in the temp folder the environment gives.
     fn workspace() -> TempDir {
-        let base = Path::new("/var/tmp");
-        let base = if base.is_dir() {
-            base.to_owned()
-        } else {
-            std::env::temp_dir()
-        };
         tempfile::Builder::new()
             .prefix("roomia-install-")
-            .tempdir_in(base)
-            .or_else(|_| tempfile::Builder::new().prefix("roomia-install-").tempdir())
+            .tempdir()
             .expect("temporary folder")
     }
 

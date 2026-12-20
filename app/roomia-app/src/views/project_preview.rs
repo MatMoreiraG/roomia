@@ -14,6 +14,29 @@ use crate::{
     theme::Theme,
 };
 
+mod words {
+    use roomia_i18n::t;
+
+    pub fn select_file() -> &'static str {
+        t("project_preview.select_file", "Select a file to preview.")
+    }
+    pub fn reading() -> &'static str {
+        t("project_preview.reading", "Reading file…")
+    }
+    pub fn binary_file() -> &'static str {
+        t("project_preview.binary_file", "binary file")
+    }
+    pub fn empty_file() -> &'static str {
+        t("project.file_empty", "This file is empty.")
+    }
+    pub fn too_large() -> &'static str {
+        t(
+            "project_preview.too_large",
+            "file too large, showing the first 200 KB",
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ProjectPreview {
     path: Option<String>,
@@ -101,7 +124,7 @@ impl ProjectPreview {
             .border_l_1()
             .border_color(hsla(c.line));
         let Some(path) = &self.path else {
-            return pane.child(message("Select a file to preview.".into()));
+            return pane.child(message(words::select_file().into()));
         };
         let pane = pane.child(
             div()
@@ -119,17 +142,17 @@ impl ProjectPreview {
                 .children(actions),
         );
         match &self.result {
-            None => pane.child(message("Reading file…".into())),
+            None => pane.child(message(words::reading().into())),
             Some(Err(error)) => pane.child(message(error.clone().into())),
-            Some(Ok(Preview::Binary)) => pane.child(message("binary file".into())),
+            Some(Ok(Preview::Binary)) => pane.child(message(words::binary_file().into())),
             Some(Ok(Preview::Text { rows, .. })) if rows.is_empty() => {
-                pane.child(message("This file is empty.".into()))
+                pane.child(message(words::empty_file().into()))
             }
             Some(Ok(Preview::Text {
                 rows, truncated, ..
             })) => pane
                 .when(*truncated, |el| {
-                    el.child(message("file too large, showing the first 200 KB".into()))
+                    el.child(message(words::too_large().into()))
                 })
                 .child(
                     div()

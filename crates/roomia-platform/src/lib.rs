@@ -550,6 +550,13 @@ pub mod fs {
         imp::write_private(path, bytes)
     }
 
+    /// Open `path` for appending, private to the user (mode 0o600 on Unix, refusing a symlink
+    /// and tightening an existing wider file). When `create` is true, creates the file with mode
+    /// 0o600 at creation time. Windows keeps the folder's inherited ACL.
+    pub fn open_private_append(path: &Path, create: bool) -> io::Result<File> {
+        imp::open_private_append(path, create)
+    }
+
     /// Whether group and others have no access (`mode & 0o077 == 0`).
     pub fn is_private(meta: &Metadata) -> bool {
         imp::is_private(meta)
@@ -816,6 +823,12 @@ pub mod fs {
     /// violation.
     pub fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
         imp::replace(tmp, dest)
+    }
+
+    /// Bytes still available to this user on the volume holding `path`; `None` when unknown
+    /// (always on Windows).
+    pub fn available_space(path: &Path) -> Option<u64> {
+        imp::available_space(path)
     }
 
     /// The canonical path, without the `\\?\` prefix on Windows.

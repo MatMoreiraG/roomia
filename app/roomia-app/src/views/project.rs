@@ -32,6 +32,175 @@ use super::{
     project_preview::ProjectPreview,
     widgets::{Icon, button, hsla, icon},
 };
+
+mod words {
+    use roomia_i18n::t;
+
+    pub fn could_not_attribute_commits(error: &str) -> String {
+        t(
+            "project.could_not_attribute_commits",
+            "Could not attribute commits: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn uncommitted() -> &'static str {
+        t("project.uncommitted", "Uncommitted")
+    }
+    pub fn unknown_author() -> &'static str {
+        t("project.unknown_author", "Unknown author")
+    }
+    pub fn age_just_now() -> &'static str {
+        t("project.age_just_now", "just now")
+    }
+    pub fn age_year_one() -> &'static str {
+        t("project.age_year_one", "1 year ago")
+    }
+    pub fn age_year_many(count: i64) -> String {
+        t("project.age_year_many", "{count} years ago").replace("{count}", &count.to_string())
+    }
+    pub fn age_month_one() -> &'static str {
+        t("project.age_month_one", "1 month ago")
+    }
+    pub fn age_month_many(count: i64) -> String {
+        t("project.age_month_many", "{count} months ago").replace("{count}", &count.to_string())
+    }
+    pub fn age_day_one() -> &'static str {
+        t("project.age_day_one", "1 day ago")
+    }
+    pub fn age_day_many(count: i64) -> String {
+        t("project.age_day_many", "{count} days ago").replace("{count}", &count.to_string())
+    }
+    pub fn age_hour_one() -> &'static str {
+        t("project.age_hour_one", "1 hour ago")
+    }
+    pub fn age_hour_many(count: i64) -> String {
+        t("project.age_hour_many", "{count} hours ago").replace("{count}", &count.to_string())
+    }
+    pub fn age_minute_one() -> &'static str {
+        t("project.age_minute_one", "1 minute ago")
+    }
+    pub fn age_minute_many(count: i64) -> String {
+        t("project.age_minute_many", "{count} minutes ago").replace("{count}", &count.to_string())
+    }
+    pub fn copied_line(line: u32) -> String {
+        t("project.copied_line", "Copied line {line}").replace("{line}", &line.to_string())
+    }
+    pub fn copied_path_line(path: &str, line: u32) -> String {
+        t("project.copied_path_line", "Copied {path}:{line}")
+            .replace("{path}", path)
+            .replace("{line}", &line.to_string())
+    }
+    pub fn sub_files() -> &'static str {
+        t("project.sub_files", "Files")
+    }
+    pub fn sub_issues() -> &'static str {
+        t("project.sub_issues", "Issues")
+    }
+    pub fn open_file() -> &'static str {
+        t("project.open_file", "Open file")
+    }
+    pub fn open_in_editor() -> &'static str {
+        t("project.open_in_editor", "Open in editor")
+    }
+    pub fn mode_code() -> &'static str {
+        t("project.mode_code", "Code")
+    }
+    pub fn mode_blame() -> &'static str {
+        t("project.mode_blame", "Blame")
+    }
+    pub fn lines_count(count: &str) -> String {
+        t("project.lines_count", "{count} lines").replace("{count}", count)
+    }
+    pub fn large_file(size: &str, lines: &str) -> String {
+        t(
+            "project.large_file",
+            "Large file ({size}): showing the first {lines} lines",
+        )
+        .replace("{size}", size)
+        .replace("{lines}", lines)
+    }
+    pub fn binary_file() -> &'static str {
+        t("project.binary_file", "Binary file")
+    }
+    pub fn image_file() -> &'static str {
+        t("project.image_file", "Image")
+    }
+    pub fn shown_plain(reason: &str) -> String {
+        t("project.shown_plain", "shown plain: {reason}").replace("{reason}", reason)
+    }
+    pub fn not_utf8() -> &'static str {
+        t("project.not_utf8", "not UTF-8")
+    }
+    pub fn unknown_date() -> &'static str {
+        t("project.unknown_date", "Unknown date")
+    }
+    pub fn unpin_job() -> &'static str {
+        t("project.unpin_job", "Unpin job")
+    }
+    pub fn pin_job() -> &'static str {
+        t("project.pin_job", "Pin job")
+    }
+    pub fn file_removed() -> &'static str {
+        t(
+            "project.file_removed",
+            "This file was removed outside Roomia. Press Esc to go back.",
+        )
+    }
+    pub fn file_empty() -> &'static str {
+        t("project.file_empty", "This file is empty.")
+    }
+    pub fn blaming() -> &'static str {
+        t("project.blaming", "Blaming...")
+    }
+    pub fn go_to_line(lines: usize) -> String {
+        t("project.go_to_line", "Go to line (1–{lines}):").replace("{lines}", &lines.to_string())
+    }
+    pub fn binary_file_size(size: &str) -> String {
+        t("project.binary_file_size", "Binary file · {size}").replace("{size}", size)
+    }
+    pub fn show_in_folder() -> &'static str {
+        t("project.show_in_folder", "Show in folder")
+    }
+    pub fn image_failed() -> &'static str {
+        t("project.image_failed", "This image could not be drawn.")
+    }
+    pub fn select_room() -> &'static str {
+        t(
+            "project.select_room",
+            "Select a room to browse its project.",
+        )
+    }
+    pub fn reading_room() -> &'static str {
+        t("project.reading_room", "Reading the room…")
+    }
+    pub fn unavailable() -> &'static str {
+        t(
+            "project.unavailable",
+            "Could not read the room's workspace.",
+        )
+    }
+    pub fn reading_project() -> &'static str {
+        t("project.reading_project", "Reading project…")
+    }
+    pub fn folder_empty() -> &'static str {
+        t("project.folder_empty", "This folder is empty.")
+    }
+    pub fn showing_up_to(cap: usize) -> String {
+        t("project.showing_up_to", "Showing up to {cap} paths.").replace("{cap}", &cap.to_string())
+    }
+    pub fn workspace_unavailable() -> &'static str {
+        t(
+            "project.workspace_unavailable",
+            "The project workspace is unavailable.",
+        )
+    }
+    pub fn could_not_run_git(error: &str) -> String {
+        t("project.could_not_run_git", "Could not run git: {error}").replace("{error}", error)
+    }
+    pub fn changed_count(count: usize) -> String {
+        t("project.changed_count", "{count} changed").replace("{count}", &count.to_string())
+    }
+}
 use crate::{
     state::{
         editor,
@@ -209,7 +378,7 @@ fn read_blame(
     if !shas.is_empty() {
         let origins = Attributor::new(&request.repo)
             .and_then(|mut source| source.origins(&shas))
-            .map_err(|error| format!("Could not attribute commits: {error:#}"))?;
+            .map_err(|error| words::could_not_attribute_commits(&format!("{error:#}")))?;
         let mut jobs = JobFactsCache::new(room);
         for (sha, origin) in origins {
             if cancel.is_cancelled() {
@@ -239,7 +408,7 @@ fn save_blame_preference(path: &Path, on: bool) -> Result<(), String> {
 
 fn blame_label(commit: &BlameCommit, attribution: Option<&CommitAttribution>) -> String {
     if commit.is_uncommitted() {
-        return "Uncommitted".into();
+        return words::uncommitted().into();
     }
     let author = commit.author.trim();
     match attribution {
@@ -259,27 +428,33 @@ fn blame_label(commit: &BlameCommit, attribution: Option<&CommitAttribution>) ->
             author.into()
         }
         Some(attribution) => attribution.origin.label(),
-        None => "Unknown author".into(),
+        None => words::unknown_author().into(),
     }
 }
 
 const DAY: i64 = 24 * 60 * 60;
 
 fn relative_age(seconds: i64) -> String {
-    for (unit, length) in [
-        ("year", 365 * DAY),
-        ("month", 30 * DAY),
-        ("day", DAY),
-        ("hour", 3600),
-        ("minute", 60),
-    ] {
+    /// Seconds in the unit, then its text for one and for many.
+    type Unit = (i64, fn() -> &'static str, fn(i64) -> String);
+    let units: [Unit; 5] = [
+        (365 * DAY, words::age_year_one, words::age_year_many),
+        (30 * DAY, words::age_month_one, words::age_month_many),
+        (DAY, words::age_day_one, words::age_day_many),
+        (3600, words::age_hour_one, words::age_hour_many),
+        (60, words::age_minute_one, words::age_minute_many),
+    ];
+    for (length, one, many) in units {
         let count = seconds / length;
         if count > 0 {
-            let plural = if count == 1 { "" } else { "s" };
-            return format!("{count} {unit}{plural} ago");
+            return if count == 1 {
+                one().to_owned()
+            } else {
+                many(count)
+            };
         }
     }
-    "just now".into()
+    words::age_just_now().into()
 }
 
 fn heat_bucket(seconds: i64) -> usize {
@@ -832,12 +1007,12 @@ impl ProjectView {
                     .map(str::to_owned);
                 if let Some(text) = text {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.notice = Some(format!("Copied line {line}"));
+                    self.notice = Some(words::copied_line(line));
                 }
             }
             Action::CopyPathLine { path, line } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(format!("{path}:{line}")));
-                self.notice = Some(format!("Copied {path}:{line}"));
+                self.notice = Some(words::copied_path_line(&path, line));
             }
             Action::SetBlame(on) => self.apply_blame(on, cx),
             Action::GoToFile => {}
@@ -906,28 +1081,28 @@ impl ProjectView {
             .border_color(hsla(c.line))
             .text_size(px(s.text_small))
             .children(
-                [(ProjectSub::Files, "Files"), (ProjectSub::Issues, "Issues")].map(
-                    |(sub, label)| {
-                        let active = self.sub == sub;
-                        let second = sub == ProjectSub::Issues;
-                        div()
-                            .id(("project-sub-tab", usize::from(second)))
-                            .flex()
-                            .items_center()
-                            .px(px(s.pad_small))
-                            .cursor_pointer()
-                            .text_color(hsla(if active { c.text } else { c.muted }))
-                            .bg(hsla(if active { c.raised } else { c.bar }))
-                            .when(second, |el| el.border_l_1().border_color(hsla(c.line)))
-                            .hover(|el| el.bg(hsla(c.hover)))
-                            .child(label)
-                            .on_click(
-                                cx.listener(move |view, _, window, cx| {
-                                    view.set_sub(sub, window, cx)
-                                }),
-                            )
-                    },
-                ),
+                [
+                    (ProjectSub::Files, words::sub_files()),
+                    (ProjectSub::Issues, words::sub_issues()),
+                ]
+                .map(|(sub, label)| {
+                    let active = self.sub == sub;
+                    let second = sub == ProjectSub::Issues;
+                    div()
+                        .id(("project-sub-tab", usize::from(second)))
+                        .flex()
+                        .items_center()
+                        .px(px(s.pad_small))
+                        .cursor_pointer()
+                        .text_color(hsla(if active { c.text } else { c.muted }))
+                        .bg(hsla(if active { c.raised } else { c.bar }))
+                        .when(second, |el| el.border_l_1().border_color(hsla(c.line)))
+                        .hover(|el| el.bg(hsla(c.hover)))
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |view, _, window, cx| view.set_sub(sub, window, cx)),
+                        )
+                }),
             )
     }
 
@@ -1123,17 +1298,21 @@ impl ProjectView {
                 .items_center()
                 .gap(px(theme.sizes.pad_small))
                 .child(
-                    button(theme, "project-preview-open", "Open file", false).on_click(
+                    button(theme, "project-preview-open", words::open_file(), false).on_click(
                         cx.listener(move |view, _, _, cx| view.open_file(path.clone(), cx)),
                     ),
                 )
                 .child(
-                    button(theme, "project-preview-editor", "Open in editor", false).on_click(
-                        cx.listener(move |view, _, _, cx| {
-                            view.open_in_editor(&editor_path, 1, cx);
-                            cx.notify();
-                        }),
-                    ),
+                    button(
+                        theme,
+                        "project-preview-editor",
+                        words::open_in_editor(),
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.open_in_editor(&editor_path, 1, cx);
+                        cx.notify();
+                    })),
                 ),
         )
     }
@@ -1327,27 +1506,29 @@ impl ProjectView {
             .overflow_hidden()
             .border_1()
             .border_color(hsla(c.line))
-            .children([(false, "Code"), (true, "Blame")].map(|(on, label)| {
-                let active = self.listing.blame_on() == on;
-                div()
-                    .id(("project-blame-mode", usize::from(on)))
-                    .flex()
-                    .items_center()
-                    .px(px(s.pad_small))
-                    .cursor_pointer()
-                    .text_color(hsla(if active { c.text } else { c.muted }))
-                    .bg(hsla(if active { c.raised } else { c.bar }))
-                    .when(on, |el| el.border_l_1().border_color(hsla(c.line)))
-                    .hover(|el| el.bg(hsla(c.hover)))
-                    .child(label)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.focus(window, cx);
-                        if let Action::SetBlame(on) = view.listing.set_blame(on) {
-                            view.apply_blame(on, cx);
-                            cx.notify();
-                        }
-                    }))
-            }))
+            .children(
+                [(false, words::mode_code()), (true, words::mode_blame())].map(|(on, label)| {
+                    let active = self.listing.blame_on() == on;
+                    div()
+                        .id(("project-blame-mode", usize::from(on)))
+                        .flex()
+                        .items_center()
+                        .px(px(s.pad_small))
+                        .cursor_pointer()
+                        .text_color(hsla(if active { c.text } else { c.muted }))
+                        .bg(hsla(if active { c.raised } else { c.bar }))
+                        .when(on, |el| el.border_l_1().border_color(hsla(c.line)))
+                        .hover(|el| el.bg(hsla(c.hover)))
+                        .child(label)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.focus(window, cx);
+                            if let Action::SetBlame(on) = view.listing.set_blame(on) {
+                                view.apply_blame(on, cx);
+                                cx.notify();
+                            }
+                        }))
+                }),
+            )
     }
 
     /// The top line of the file pane: the file's name, what it is, and the buttons.
@@ -1358,19 +1539,20 @@ impl ProjectView {
         let size = |bytes: u64| project_file::human_bytes(bytes);
         let mut facts = match file {
             OpenFile::Text { lines, .. } => vec![
-                format!("{} lines", project_file::grouped(*lines as usize)),
+                words::lines_count(&project_file::grouped(*lines as usize)),
                 size(self.data.as_ref().map_or(0, |data| data.bytes)),
             ],
             OpenFile::TooLarge {
                 bytes, shown_lines, ..
-            } => vec![format!(
-                "Large file ({}): showing the first {} lines",
-                size(*bytes),
-                project_file::grouped(*shown_lines as usize)
+            } => vec![words::large_file(
+                &size(*bytes),
+                &project_file::grouped(*shown_lines as usize),
             )],
-            OpenFile::Binary { bytes, .. } => vec!["Binary file".to_owned(), size(*bytes)],
+            OpenFile::Binary { bytes, .. } => {
+                vec![words::binary_file().to_owned(), size(*bytes)]
+            }
             OpenFile::Image { bytes, .. } => {
-                let mut facts = vec!["Image".to_owned(), size(*bytes)];
+                let mut facts = vec![words::image_file().to_owned(), size(*bytes)];
                 facts.extend(
                     self.image_size
                         .map(|(width, height)| format!("{width} × {height} px")),
@@ -1381,10 +1563,10 @@ impl ProjectView {
         if let Some(data) = &self.data {
             facts.push(data.language_name().to_owned());
             if let Some(reason) = data.plain_reason {
-                facts.push(format!("shown plain: {reason}"));
+                facts.push(words::shown_plain(reason));
             }
             if data.lossy {
-                facts.push("not UTF-8".to_owned());
+                facts.push(words::not_utf8().to_owned());
             }
         }
         let name = file
@@ -1445,12 +1627,11 @@ impl ProjectView {
                         el.child(self.blame_toggle(cx))
                     })
                     .child(
-                        button(theme, "project-open-editor", "Open in editor", false).on_click(
-                            cx.listener(move |view, _, _, cx| {
+                        button(theme, "project-open-editor", words::open_in_editor(), false)
+                            .on_click(cx.listener(move |view, _, _, cx| {
                                 view.open_in_editor(&path, line, cx);
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     ),
             )
     }
@@ -1479,7 +1660,7 @@ impl ProjectView {
             return Some(card.child(title));
         }
         let date = DateTime::from_timestamp(commit.author_time, 0).map_or_else(
-            || "Unknown date".to_owned(),
+            || words::unknown_date().to_owned(),
             |date| date.format("%Y-%m-%d %H:%M UTC").to_string(),
         );
         let pin = attribution
@@ -1490,7 +1671,11 @@ impl ProjectView {
                 button(
                     theme,
                     "project-pin-job",
-                    if pinned { "Unpin job" } else { "Pin job" },
+                    if pinned {
+                        words::unpin_job()
+                    } else {
+                        words::pin_job()
+                    },
                     pinned,
                 )
                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -1523,14 +1708,10 @@ impl ProjectView {
         let s = &theme.sizes;
         let c = &theme.colors;
         if self.listing.removed() {
-            return self
-                .message("This file was removed outside Roomia. Press Esc to go back.")
-                .into_any_element();
+            return self.message(words::file_removed()).into_any_element();
         }
         match file {
-            OpenFile::Text { lines: 0, .. } => {
-                self.message("This file is empty.").into_any_element()
-            }
+            OpenFile::Text { lines: 0, .. } => self.message(words::file_empty()).into_any_element(),
             OpenFile::Text { .. } | OpenFile::TooLarge { .. } => {
                 let lines = file.line_count() as usize;
                 let cell = self.code.cell;
@@ -1544,7 +1725,7 @@ impl ProjectView {
                     .line_height(px(cell.height))
                     .text_color(hsla(c.text))
                     .children(match self.listing.blame() {
-                        BlameState::Loading(_) => Some(self.message("Blaming...")),
+                        BlameState::Loading(_) => Some(self.message(words::blaming())),
                         BlameState::Failed(reason) => {
                             Some(self.message(reason.clone()).text_color(hsla(c.warn)))
                         }
@@ -1577,7 +1758,7 @@ impl ProjectView {
                             .child(
                                 div()
                                     .text_color(hsla(c.faint))
-                                    .child(format!("Go to line (1–{lines}):")),
+                                    .child(words::go_to_line(lines)),
                             )
                             .child(
                                 div()
@@ -1597,12 +1778,13 @@ impl ProjectView {
                     .items_center()
                     .justify_center()
                     .gap(px(s.pad))
-                    .child(div().text_color(hsla(c.muted)).child(format!(
-                        "Binary file · {}",
-                        project_file::human_bytes(*bytes)
-                    )))
+                    .child(
+                        div()
+                            .text_color(hsla(c.muted))
+                            .child(words::binary_file_size(&project_file::human_bytes(*bytes))),
+                    )
                     .children(reveal.map(|target| {
-                        button(&theme, "project-reveal", "Show in folder", false)
+                        button(&theme, "project-reveal", words::show_in_folder(), false)
                             .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&target)))
                     }))
                     .into_any_element()
@@ -1613,7 +1795,7 @@ impl ProjectView {
                     move || {
                         div()
                             .text_color(faint)
-                            .child("This image could not be drawn.")
+                            .child(words::image_failed())
                             .into_any_element()
                     }
                 };
@@ -1710,17 +1892,15 @@ impl Render for ProjectView {
         };
 
         let list = match (&self.source, &self.read) {
-            (ProjectSource::NoRoom, _) => self
-                .message("Select a room to browse its project.")
-                .into_any_element(),
-            (ProjectSource::Loading, _) => self.message("Reading the room…").into_any_element(),
-            (ProjectSource::Unavailable, _) => self
-                .message("Could not read the room's workspace.")
-                .into_any_element(),
-            (_, None) => self.message("Reading project…").into_any_element(),
+            (ProjectSource::NoRoom, _) => self.message(words::select_room()).into_any_element(),
+            (ProjectSource::Loading, _) => self.message(words::reading_room()).into_any_element(),
+            (ProjectSource::Unavailable, _) => {
+                self.message(words::unavailable()).into_any_element()
+            }
+            (_, None) => self.message(words::reading_project()).into_any_element(),
             (_, Some(Err(error))) => self.message(error.clone()).into_any_element(),
             (_, Some(Ok(_))) if self.listing.rows().is_empty() => {
-                self.message("This folder is empty.").into_any_element()
+                self.message(words::folder_empty()).into_any_element()
             }
             (_, Some(Ok(_))) => uniform_list(
                 "project-rows",
@@ -1802,7 +1982,7 @@ impl Render for ProjectView {
             .bg(hsla(theme.backdrop(c.base)))
             .children(header)
             .when(index.is_some_and(|read| read.index.capped), |el| {
-                el.child(self.message(format!("Showing up to {} paths.", self.file_cap)))
+                el.child(self.message(words::showing_up_to(self.file_cap)))
             })
             .child(
                 div()
@@ -1902,7 +2082,7 @@ impl ProjectRead {
     fn load(root: &Path, repo: Option<&GitFolder>, cap: usize) -> Result<Self, String> {
         let start = Instant::now();
         if !root.is_dir() {
-            return Err("The project workspace is unavailable.".into());
+            return Err(words::workspace_unavailable().into());
         }
         let (index, git_label) = if let Some(repo) = repo {
             let paths = git(
@@ -1973,7 +2153,7 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .args(["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
         .args(args)
         .output()
-        .map_err(|error| format!("Could not run git: {error}"))?;
+        .map_err(|error| words::could_not_run_git(&error.to_string()))?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -2001,7 +2181,7 @@ fn git_label(status: &[u8], changes: usize) -> String {
             oid = Some(String::from_utf8_lossy(short));
         }
     }
-    let changed = (changes > 0).then(|| format!("{changes} changed"));
+    let changed = (changes > 0).then(|| words::changed_count(changes));
     branch
         .iter()
         .map(|value| value.as_ref())

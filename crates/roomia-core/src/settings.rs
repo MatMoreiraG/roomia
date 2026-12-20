@@ -61,9 +61,13 @@ pub fn config_dir_for(home: &Path) -> PathBuf {
 }
 
 /// Every general setting, with its default when the file does not set it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Interface language code (for example `"en"` or `"pt-BR"`). Defaults to `"en"` so it matches
+    /// the `Kind::Choice(roomia_i18n::CODES)` validation; empty or unknown codes also fall back to
+    /// English when passed to `roomia_i18n::select`.
+    pub language: String,
     pub startup: Startup,
     /// A filename in the app's themes folder. Empty selects the default theme file.
     pub theme_file: String,
@@ -90,14 +94,106 @@ pub struct Settings {
     /// Per account: the model and effort its calls are expected to use. See
     /// [`CALL_DEFAULTS_HELP`].
     pub call_defaults: BTreeMap<String, CallDefault>,
+    /// Per account id: the permission marks of models and efforts. Stored as
+    /// `{"model_permissions": {"accounts": {...}}}`; nothing reads it for decisions yet.
+    #[serde(with = "accounts_wrapper")]
+    pub model_permissions: BTreeMap<String, AccountPermissions>,
     pub statusline: StatuslineSettings,
     pub on_finish: OnFinishSettings,
     pub garden: Garden,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: "en".into(),
+            startup: Startup::default(),
+            theme_file: String::new(),
+            roomia_binary: String::new(),
+            sidebar: Sidebar::default(),
+            poll: Poll::default(),
+            quota: Quota::default(),
+            jobs: Jobs::default(),
+            close: Close::default(),
+            leader: Leader::default(),
+            switch: Switch::default(),
+            terminal: Terminal::default(),
+            render: Render::default(),
+            editor: Editor::default(),
+            project_editor: String::new(),
+            profile: ProfileSettings::default(),
+            posture: PostureSettings::default(),
+            chairs: BTreeMap::new(),
+            call_defaults: BTreeMap::new(),
+            model_permissions: BTreeMap::new(),
+            statusline: StatuslineSettings::default(),
+            on_finish: OnFinishSettings::default(),
+            garden: Garden::default(),
+        }
+    }
+}
+
+/// What a model or effort may do when a call names it. A missing mark is `Ask`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelPermission {
+    Blocked,
+    #[default]
+    Ask,
+    Direct,
+}
+
+impl ModelPermission {
+    pub const ALL: [Self; 3] = [Self::Blocked, Self::Ask, Self::Direct];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::Ask => "ask",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+/// The marks of one account, keyed by exact model id or effort id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountPermissions {
+    pub models: BTreeMap<String, ModelPermission>,
+    pub efforts: BTreeMap<String, ModelPermission>,
+}
+
+/// Serde for `model_permissions`: the accounts map lives under an `accounts` key in the file.
+mod accounts_wrapper {
+    use super::AccountPermissions;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    type Accounts = BTreeMap<String, AccountPermissions>;
+
+    #[derive(Serialize)]
+    struct Out<'a> {
+        accounts: &'a Accounts,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct In {
+        accounts: Accounts,
+    }
+
+    pub fn serialize<S: Serializer>(accounts: &Accounts, serializer: S) -> Result<S::Ok, S::Error> {
+        Out { accounts }.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Accounts, D::Error> {
+        Ok(In::deserialize(deserializer)?.accounts)
+    }
+}
+
 /// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
 /// rows.
-pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude2\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (approved automatically if unanswered, cancelled if denied); without `model_reason` it is refused. Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"kenari/glm-5\", \"opencode/big-pickle\"]}}`: a call that names no model takes the first one whose provider is available.";
+pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (approved automatically if unanswered, cancelled if denied); without `model_reason` it is refused. Models listed in `approved_models` skip `model_reason` and the approval card when called at the account's default effort (or no effort). Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"provider/model\", \"provider/model#variant\"]}}`: a call that names no model takes the first one whose provider is available.";
 
 /// The ordered model list of OpenCode, the only `call_defaults` value that is not text.
 pub const OPENCODE_MODELS_KEY: &str = "call_defaults.opencode.models";
@@ -113,6 +209,10 @@ pub struct CallDefault {
     /// for every other account.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// `call_defaults.<account>.approved_models`: exact model ids that skip `model_reason` and
+    /// the approval card when called at the account's default effort (or no effort).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub approved_models: Vec<String>,
 }
 
 impl CallDefault {
@@ -196,7 +296,6 @@ pub struct Poll {
 pub struct Quota {
     pub refresh_timeout_s: u64,
     pub error_visible_s: u64,
-    pub near_cap_points: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,7 +397,7 @@ pub struct StatuslineSettings {
     /// `auto`, `always` or `never`.
     pub model: String,
     pub default_models: BTreeMap<String, String>,
-    /// `nerd` or `text`.
+    /// `text` (the default) or `nerd`.
     pub icons: String,
 }
 
@@ -308,6 +407,9 @@ pub struct OnFinishSettings {
     pub report: bool,
     pub channel: bool,
     pub leave_after: f64,
+    /// `short`, `normal` (the default), or `full`.
+    pub verbosity: String,
+    pub phone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,9 +440,9 @@ impl Default for Poll {
         Self {
             registry_ms: 3000,
             room_ms: 1000,
-            files_ms: 1000,
+            files_ms: 2000,
             jobs_ms: 2000,
-            memory_ms: 2000,
+            memory_ms: 5000,
             activity_ms: 800,
         }
     }
@@ -351,7 +453,6 @@ impl Default for Quota {
         Self {
             refresh_timeout_s: 60,
             error_visible_s: 6,
-            near_cap_points: 5,
         }
     }
 }
@@ -371,7 +472,7 @@ impl Default for Close {
     fn default() -> Self {
         Self {
             confirm_running: true,
-            cancel_wait_s: 10,
+            cancel_wait_s: 35,
         }
     }
 }
@@ -419,7 +520,7 @@ impl Default for PostureSettings {
             spare_within: 0.15,
             avoid_used: 90.0,
             stale_minutes: 30,
-            remind_minutes: 30,
+            remind_minutes: 0,
             conserve: String::new(),
             balanced: String::new(),
             spend: String::new(),
@@ -442,7 +543,7 @@ impl Default for StatuslineSettings {
             account: true,
             model: "auto".into(),
             default_models: BTreeMap::new(),
-            icons: "nerd".into(),
+            icons: "text".into(),
         }
     }
 }
@@ -451,15 +552,17 @@ impl Default for OnFinishSettings {
     fn default() -> Self {
         Self {
             report: true,
-            channel: true,
+            channel: false,
             leave_after: 2.0,
+            verbosity: "normal".into(),
+            phone: false,
         }
     }
 }
 
 impl Default for Garden {
     fn default() -> Self {
-        Self { max_parallel: 2 }
+        Self { max_parallel: 1 }
     }
 }
 
@@ -514,6 +617,14 @@ const fn number(min: u64, max: u64, unit: &'static str) -> Kind {
 
 /// The file's scalar settings, in display order.
 pub const FIELDS: &[Field] = &[
+    Field {
+        key: "language",
+        label: "Language",
+        kind: Kind::Choice(roomia_i18n::CODES),
+        applies: Applies::Live,
+        help: "Choose the interface language. English (`en`) is the default; a text without a translation is shown in English. See `docs/translations.md` for how to add a language.",
+        advanced: false,
+    },
     Field {
         key: THEME_FILE_KEY,
         label: "Theme file",
@@ -591,7 +702,7 @@ pub const FIELDS: &[Field] = &[
         label: "Settings and theme files checked every",
         kind: number(200, 600_000, "ms"),
         applies: Applies::Live,
-        help: "Sets how often the app checks the settings and theme files for edits made outside the app; the Room page also uses this interval to notice file changes. Shorter intervals show edits sooner but check more often; the default is `1000` ms.",
+        help: "Sets how often the app checks the settings and theme files for edits made outside the app; the Room page also uses this interval to notice file changes. Shorter intervals show edits sooner but check more often; the default is `2000` ms.",
         advanced: true,
     },
     Field {
@@ -607,7 +718,7 @@ pub const FIELDS: &[Field] = &[
         label: "Memory tab read every",
         kind: number(500, 600_000, "ms"),
         applies: Applies::Live,
-        help: "Sets how often the app refreshes the selected room's memory while the Memory tab is open. Shorter intervals show changes sooner but read the memory more often; the default is `2000` ms.",
+        help: "Sets how often the app refreshes the selected room's memory while the Memory tab is open. Shorter intervals show changes sooner but read the memory more often; the default is `5000` ms.",
         advanced: true,
     },
     Field {
@@ -633,14 +744,6 @@ pub const FIELDS: &[Field] = &[
         applies: Applies::Live,
         help: "Controls how long a failed quota refresh stays visible. Increase it if the message disappears too quickly; the default is `6` seconds.",
         advanced: true,
-    },
-    Field {
-        key: "quota.near_cap_points",
-        label: "Quota bar turns amber within",
-        kind: number(0, 50, "points"),
-        applies: Applies::Live,
-        help: "Percentage points below an account's cap.",
-        advanced: false,
     },
     Field {
         key: "jobs.cancel_error_visible_s",
@@ -687,7 +790,7 @@ pub const FIELDS: &[Field] = &[
         label: "Close waits for cancels",
         kind: number(1, 120, "s"),
         applies: Applies::Live,
-        help: "When closing jobs from the close dialog, this is how long the app waits for cancellation before closing the window anyway. Increase it for slow cancellations; the default is `10` seconds.",
+        help: "When closing jobs from the close dialog, this is how long the app waits for cancellation before closing the window anyway. Increase it for slow cancellations; the default is `35` seconds (30 s per-job cancellation plus a final check).",
         advanced: true,
     },
     Field {
@@ -767,7 +870,7 @@ pub const FIELDS: &[Field] = &[
         label: "Posture reminder interval",
         kind: number(0, 43_200, "min"),
         applies: Applies::Live,
-        help: "Repeat the posture reminder after this many minutes. The default is `30`; set it to `0` to repeat only when the stance changes.",
+        help: "Repeat the posture reminder after this many minutes. The default is `0`, which repeats only when the stance changes; set a number of minutes to repeat it as well.",
         advanced: true,
     },
     Field {
@@ -871,7 +974,7 @@ pub const FIELDS: &[Field] = &[
         label: "Status line icons",
         kind: Kind::Choice(&["nerd", "text"]),
         applies: Applies::Live,
-        help: "Chooses `nerd` symbols that need a compatible font or `text` labels such as `cl` for Claude; the default is `nerd`. Use `text` if the symbols show incorrectly.",
+        help: "Chooses `text` labels such as `cl` for Claude or `nerd` symbols that need a compatible font; the default is `text`. Use `text` if the symbols show incorrectly.",
         advanced: false,
     },
     Field {
@@ -887,7 +990,23 @@ pub const FIELDS: &[Field] = &[
         label: "Claude Code job notices",
         kind: Kind::Bool,
         applies: Applies::Live,
-        help: "Controls whether a Claude Code leader receives completion notices for background jobs; the default is `true`. Turn it off with `false` if those notices are unwanted.",
+        help: "Controls whether a Claude Code leader receives completion notices for background jobs; the default is `false`. Turn it on with `true` to receive those notices.",
+        advanced: false,
+    },
+    Field {
+        key: "on_finish.verbosity",
+        label: "Job notice verbosity",
+        kind: Kind::Choice(&["short", "normal", "full"]),
+        applies: Applies::Live,
+        help: "Sets how much detail background-job notices carry: `short` (job id and state on one line), `normal` (the default), or `full` (normal plus diff stat and check counts).",
+        advanced: false,
+    },
+    Field {
+        key: "on_finish.phone",
+        label: "Send job notices to phone",
+        kind: Kind::Bool,
+        applies: Applies::Live,
+        help: "Also sends background-job completion notices to the phone channel; the default is `false`.",
         advanced: false,
     },
     Field {
@@ -895,7 +1014,7 @@ pub const FIELDS: &[Field] = &[
         label: "Garden batches at once",
         kind: number(1, 8, ""),
         applies: Applies::Live,
-        help: "Sets how many `roomia vault garden --apply` batches may call their gardeners at the same time; the room's free chairs still apply. The default is `2`.",
+        help: "Sets how many `roomia vault garden --apply` batches may call their gardeners at the same time; the room's free chairs still apply. The default is `1`, which runs batches one after another.",
         advanced: true,
     },
 ];
@@ -962,7 +1081,8 @@ fn parse_call_default_key(key: &str) -> Option<(&str, &str)> {
 }
 
 fn is_call_default_field(account: &str, field: &str) -> bool {
-    matches!(field, "model" | "effort") || (field == "models" && account == "opencode")
+    matches!(field, "model" | "effort" | "approved_models")
+        || (field == "models" && account == "opencode")
 }
 
 fn valid_call_default(field: &str, value: &Value) -> bool {
@@ -970,6 +1090,12 @@ fn valid_call_default(field: &str, value: &Value) -> bool {
         return value.as_array().is_some_and(|rows| {
             rows.iter()
                 .all(|row| row.as_str().is_some_and(valid_model_row))
+        });
+    }
+    if field == "approved_models" {
+        return value.as_array().is_some_and(|rows| {
+            rows.iter()
+                .all(|row| row.as_str().is_some_and(|text| !text.trim().is_empty()))
         });
     }
     value
@@ -980,13 +1106,22 @@ fn valid_call_default(field: &str, value: &Value) -> bool {
 fn call_default_problem(key: &str, field: &str) -> String {
     if field == "models" {
         format!("{key} must be a list of \"provider/model\" or \"provider/model#variant\" text")
+    } else if field == "approved_models" {
+        format!("{key} must be a list of non-empty model names")
     } else {
         format!("{key} must be text")
     }
 }
 
+/// Keys that older files may still hold. They are read without an error and are not reported as
+/// unknown, but they have no default, no help and no row in the settings listing.
+/// `quota.near_cap_points` is ignored since the quota bar colours use fixed 50, 80 and 95%
+/// thresholds.
+pub const RETIRED_KEYS: &[&str] = &["quota.near_cap_points"];
+
 fn is_known_key(key: &str) -> bool {
-    field(key).is_some()
+    RETIRED_KEYS.contains(&key)
+        || field(key).is_some()
         || float_field(key).is_some()
         || key == "statusline.default_models"
         || key == HIDDEN_ROOMS_KEY
@@ -1403,6 +1538,13 @@ pub const CALL_DEFAULT_FIELDS: &[Row] = &[
         "Default effort for this account in settings.json (empty: no default). Calling another effort needs model_reason and approval.",
         "\"\" (no default effort)",
     ).advanced(),
+    row(
+        "call_defaults.approved_models",
+        "Approved models",
+        RowKind::List,
+        "Model ids for this account in settings.json that skip model_reason and approval when called at the account's default effort (or no effort).",
+        "[]",
+    ).advanced(),
 ];
 
 pub const ROUTING_FIELDS: &[Row] = &[
@@ -1761,24 +1903,81 @@ pub fn listing(all: bool) -> Vec<Listed> {
                 })
         }),
     );
-    rows.extend(crate::profile::fields::ROOM_FIELDS.iter().map(|field| {
-        Listed {
-            file: "room.toml",
-            key: field.key.to_owned(),
-            advanced: false,
-            default: field
-                .default_value()
-                .map_or_else(|| "unset".to_owned(), |value| value.to_string()),
-            help: one_line(field.help),
-        }
-    }));
+    rows.extend(
+        crate::profile::fields::ROOM_FIELDS
+            .iter()
+            .map(|field| Listed {
+                file: "room.toml",
+                key: field.key.to_owned(),
+                advanced: false,
+                default: field.default.listing_text(),
+                help: one_line(field.help),
+            }),
+    );
+    rows.extend(
+        ROOM_TOML_DEFAULTS
+            .iter()
+            .map(|(key, default, help)| Listed {
+                file: "room.toml",
+                key: (*key).to_owned(),
+                advanced: false,
+                default: (*default).to_owned(),
+                help: one_line(help),
+            }),
+    );
     if !all {
         rows.retain(|row| !row.advanced);
     }
     rows
 }
 
+/// `room.toml` keys that have a default but no entry in `ROOM_FIELDS`: key, default, help.
+const ROOM_TOML_DEFAULTS: &[(&str, &str, &str)] = &[
+    (
+        "room.min_free_mem",
+        "auto: 25% of total RAM",
+        "A queued job takes a chair only while this much memory is available. Unset, roomia uses 25% of the machine's RAM; an explicit value, `\"0\"` for no limit, wins.",
+    ),
+    (
+        "vault.garden_daily_tokens",
+        "0",
+        "Tokens garden jobs may spend in one local day. The default `0` spends none, so gardening is off until you set it.",
+    ),
+];
+
+/// The built-in starting mark of `model` for `account`, if it has one. It applies only while the
+/// settings file has no mark for that model.
+pub fn builtin_model_mark(account: &str, model: &str) -> Option<ModelPermission> {
+    let direct = match crate::models::program_of(account) {
+        "codex" => model == "gpt-6.3-astra",
+        "claude" => matches!(model, "claude-sonnet-5-5" | "claude-haiku-5-5"),
+        "agy" => model == "gemini-4-neon" || model.starts_with("gemini-4-neon-"),
+        _ => false,
+    };
+    direct.then_some(ModelPermission::Direct)
+}
+
 impl Settings {
+    /// The mark of `model` (exact id) for `account`. A mark in the file wins, an explicit `Ask`
+    /// included; otherwise the built-in mark, else `Ask`.
+    pub fn model_mark(&self, account: &str, model: &str) -> ModelPermission {
+        self.model_permissions
+            .get(account)
+            .and_then(|entry| entry.models.get(model))
+            .copied()
+            .or_else(|| builtin_model_mark(account, model))
+            .unwrap_or_default()
+    }
+
+    /// The mark of `effort` (exact id) for `account`; `Ask` when missing.
+    pub fn effort_mark(&self, account: &str, effort: &str) -> ModelPermission {
+        self.model_permissions
+            .get(account)
+            .and_then(|entry| entry.efforts.get(effort))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// The default of one setting, as it would appear in the file.
     pub fn default_value(key: &str) -> Option<Value> {
         let defaults = serde_json::to_value(Self::default()).ok()?;
@@ -2001,6 +2200,79 @@ impl SettingsFile {
         self.save(root)
     }
 
+    /// Sets or removes `model_permissions.accounts.<account>.models.<model>` and saves.
+    /// Inserts directly by object key so model ids containing `.` stay intact.
+    pub fn set_model_permission(
+        &mut self,
+        account: &str,
+        model: &str,
+        permission: Option<ModelPermission>,
+    ) -> Result<(), SaveError> {
+        self.set_permission(account, "models", model, permission)
+    }
+
+    /// Sets or removes `model_permissions.accounts.<account>.efforts.<effort>` and saves.
+    pub fn set_effort_permission(
+        &mut self,
+        account: &str,
+        effort: &str,
+        permission: Option<ModelPermission>,
+    ) -> Result<(), SaveError> {
+        self.set_permission(account, "efforts", effort, permission)
+    }
+
+    fn set_permission(
+        &mut self,
+        account: &str,
+        kind: &str,
+        id: &str,
+        permission: Option<ModelPermission>,
+    ) -> Result<(), SaveError> {
+        if account.trim().is_empty() || id.trim().is_empty() {
+            return Err(SaveError::Invalid(format!(
+                "model_permissions.accounts.{account}.{kind}.{id} must not be empty"
+            )));
+        }
+        let mut root = self.root.clone();
+        match permission {
+            Some(mark) => {
+                fn object_mut<'a>(
+                    map: &'a mut Map<String, Value>,
+                    key: &str,
+                    path: &str,
+                ) -> Result<&'a mut Map<String, Value>, SaveError> {
+                    map.entry(key.to_owned())
+                        .or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut()
+                        .ok_or_else(|| {
+                            SaveError::Invalid(format!("{path} must be an object ({{ ... }})"))
+                        })
+                }
+                let perms = object_mut(&mut root, "model_permissions", "model_permissions")?;
+                let accounts = object_mut(perms, "accounts", "model_permissions.accounts")?;
+                let entry = object_mut(
+                    accounts,
+                    account,
+                    &format!("model_permissions.accounts.{account}"),
+                )?;
+                let table = object_mut(
+                    entry,
+                    kind,
+                    &format!("model_permissions.accounts.{account}.{kind}"),
+                )?;
+                table.insert(id.to_owned(), Value::String(mark.as_str().to_owned()));
+                self.save(root)
+            }
+            None => {
+                let removed = remove_permission(&mut root, account, kind, id);
+                if !removed {
+                    return Ok(());
+                }
+                self.save(root)
+            }
+        }
+    }
+
     /// One of the file's sections as a TOML table, when the file has it. JSON `null` has no TOML
     /// form and is left out.
     pub fn section_toml(&self, name: &str) -> Option<toml::Table> {
@@ -2133,7 +2405,11 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
             return Err(format!("{section} must be an object ({{ ... }})"));
         }
         if let Some(value) = get(root, field.key) {
-            check_value(field, value)?;
+            // `render.gpu` keeps a word an older version wrote: it loads as it is and the app
+            // shows it as Other. `set` still refuses a word outside the list.
+            if field.key != "render.gpu" {
+                check_value(field, value)?;
+            }
         }
     }
     for field in FLOAT_FIELDS {
@@ -2182,6 +2458,9 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
             }
         }
     }
+    if let Some(permissions) = root.get("model_permissions") {
+        check_model_permissions(permissions)?;
+    }
     if let Some(models) = get(root, "statusline.default_models") {
         let Some(table) = models.as_object() else {
             return Err("statusline.default_models must be an object ({ ... })".into());
@@ -2199,7 +2478,10 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
         serde_json::from_value(Value::Object(root.clone())).map_err(|error| error.to_string())?;
     let mut unknown = Vec::new();
     for (key, value) in root {
-        if key == "chairs" || key == "call_defaults" || FIELDS.iter().any(|field| field.key == key)
+        if key == "chairs"
+            || key == "call_defaults"
+            || key == "model_permissions"
+            || FIELDS.iter().any(|field| field.key == key)
         {
             continue;
         }
@@ -2214,6 +2496,40 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
         }
     }
     Ok((settings, unknown))
+}
+
+fn check_model_permissions(value: &Value) -> Result<(), String> {
+    let Some(table) = value.as_object() else {
+        return Err("model_permissions must be an object ({ ... })".into());
+    };
+    if let Some(key) = table.keys().find(|key| *key != "accounts") {
+        return Err(format!("model_permissions.{key} is not a setting"));
+    }
+    let Some(accounts) = table.get("accounts").and_then(Value::as_object) else {
+        return Err("model_permissions.accounts must be an object ({ ... })".into());
+    };
+    for (account, entry) in accounts {
+        let path = format!("model_permissions.accounts.{account}");
+        let Some(entry) = entry.as_object() else {
+            return Err(format!("{path} must be an object"));
+        };
+        for (key, marks) in entry {
+            if key != "models" && key != "efforts" {
+                return Err(format!("{path}.{key} is not a setting"));
+            }
+            let Some(marks) = marks.as_object() else {
+                return Err(format!("{path}.{key} must be an object"));
+            };
+            for (id, mark) in marks {
+                if !matches!(mark.as_str(), Some("blocked" | "ask" | "direct")) {
+                    return Err(format!(
+                        "{path}.{key}.{id} must be \"blocked\", \"ask\" or \"direct\""
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_value(field: &Field, value: &Value) -> Result<(), String> {
@@ -2387,6 +2703,39 @@ fn remove(root: &mut Map<String, Value>, key: &str) {
     }
 }
 
+/// Removes `model_permissions.accounts.<account>.<kind>.<id>` without splitting on `.`,
+/// pruning any tables left empty.
+fn remove_permission(root: &mut Map<String, Value>, account: &str, kind: &str, id: &str) -> bool {
+    let Some(Value::Object(perms)) = root.get_mut("model_permissions") else {
+        return false;
+    };
+    let Some(Value::Object(accounts)) = perms.get_mut("accounts") else {
+        return false;
+    };
+    let Some(Value::Object(entry)) = accounts.get_mut(account) else {
+        return false;
+    };
+    let Some(Value::Object(table)) = entry.get_mut(kind) else {
+        return false;
+    };
+    if table.remove(id).is_none() {
+        return false;
+    }
+    if table.is_empty() {
+        entry.remove(kind);
+    }
+    if entry.is_empty() {
+        accounts.remove(account);
+    }
+    if accounts.is_empty() {
+        perms.remove("accounts");
+    }
+    if perms.is_empty() {
+        root.remove("model_permissions");
+    }
+    true
+}
+
 fn to_toml(value: &Value) -> Option<toml::Value> {
     Some(match value {
         Value::Null => return None,
@@ -2429,6 +2778,53 @@ fn from_toml(value: toml::Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn builtin_model_marks() {
+        let mut settings = Settings::default();
+        for (account, model) in [
+            ("codex", "gpt-6.3-astra"),
+            ("claude", "claude-sonnet-5-5"),
+            ("claude", "claude-haiku-5-5"),
+            ("claude3", "claude-sonnet-5-5"),
+            ("claude2", "claude-haiku-5-5"),
+            ("agy", "gemini-4-neon"),
+            ("agy", "gemini-4-neon-high"),
+        ] {
+            assert_eq!(settings.model_mark(account, model), ModelPermission::Direct);
+            assert_eq!(
+                builtin_model_mark(account, model),
+                Some(ModelPermission::Direct)
+            );
+        }
+        for (account, model) in [
+            ("codex", "gpt-6.3"),
+            ("claude", "claude-opus-5-5"),
+            ("agy", "gemini-4-carbon"),
+            ("agy", "gemini-4-neonx"),
+            ("cursor", "claude-sonnet-5-5"),
+        ] {
+            assert_eq!(settings.model_mark(account, model), ModelPermission::Ask);
+            assert_eq!(builtin_model_mark(account, model), None);
+        }
+        assert_eq!(settings.effort_mark("claude", "high"), ModelPermission::Ask);
+        for (mark, wanted) in [
+            (ModelPermission::Ask, ModelPermission::Ask),
+            (ModelPermission::Blocked, ModelPermission::Blocked),
+        ] {
+            let entry = settings
+                .model_permissions
+                .entry("claude".into())
+                .or_default();
+            entry.models.insert("claude-sonnet-5-5".into(), mark);
+            assert_eq!(settings.model_mark("claude", "claude-sonnet-5-5"), wanted);
+            // Another model of the same account still gets its built-in mark.
+            assert_eq!(
+                settings.model_mark("claude", "claude-haiku-5-5"),
+                ModelPermission::Direct
+            );
+        }
+    }
+
     use serde_json::json;
 
     use super::*;
@@ -2515,6 +2911,7 @@ mod tests {
             "tiers",
             "limits.weekly",
             "call_defaults.ACCOUNT.effort",
+            "call_defaults.ACCOUNT.approved_models",
         ] {
             assert!(
                 all.iter().any(|row| row.key == key && row.advanced),
@@ -2657,7 +3054,31 @@ mod tests {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
                 models: Vec::new(),
+                approved_models: Vec::new(),
             }
+        );
+        file.set(
+            "call_defaults.claude2.approved_models",
+            json!(["haiku", "sonnet-4"]),
+        )
+        .unwrap();
+        assert_eq!(
+            file.settings().call_defaults["claude2"].approved_models,
+            ["haiku", "sonnet-4"]
+        );
+        assert!(
+            file.set("call_defaults.claude2.approved_models", json!("haiku"))
+                .is_err()
+        );
+        assert!(
+            file.set("call_defaults.claude2.approved_models", json!([""]))
+                .is_err()
+        );
+        file.unset("call_defaults.claude2.approved_models").unwrap();
+        assert!(
+            file.settings().call_defaults["claude2"]
+                .approved_models
+                .is_empty()
         );
         assert!(file.set("call_defaults.claude2.model", json!("")).is_err());
         assert!(file.set("call_defaults.claude2.other", json!("x")).is_err());
@@ -2816,12 +3237,12 @@ report = false
         assert_eq!(file.settings().poll.room_ms, 1500);
         assert!(!file.settings().close.confirm_running);
         assert_eq!(file.settings().poll.jobs_ms, Poll::default().jobs_ms);
-        file.set("quota.near_cap_points", json!(10)).unwrap();
+        file.set("quota.error_visible_s", json!(10)).unwrap();
         let back: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back["future"], json!({"a": 1}));
         assert_eq!(back["poll"], json!({"room_ms": 1500, "later_ms": 4}));
         assert_eq!(back["posture"], json!({"mode": "auto"}));
-        assert_eq!(back["quota"], json!({"near_cap_points": 10}));
+        assert_eq!(back["quota"], json!({"error_visible_s": 10}));
         assert_eq!(back["close"], json!({"confirm_running": false}));
     }
 
@@ -2891,6 +3312,14 @@ report = false
                 "must be text",
             ),
             ("{\"on_finish\": {\"leave_after\": -2}}", "at least 0"),
+            (
+                "{\"on_finish\": {\"verbosity\": \"verbose\"}}",
+                "must be one of short, normal, full",
+            ),
+            (
+                "{\"on_finish\": {\"phone\": \"yes\"}}",
+                "must be true or false",
+            ),
             ("[1, 2]", "one JSON object"),
             ("{\"poll\": {\n  \"room_ms\": 1000,\n}", "line 3"),
         ] {
@@ -2961,7 +3390,7 @@ report = false
         assert_eq!(parsed, Settings::default());
         assert!(unknown.is_empty(), "{unknown:?}");
         for (key, value) in root {
-            if key == "chairs" || key == "call_defaults" {
+            if key == "chairs" || key == "call_defaults" || key == "model_permissions" {
                 continue;
             }
             match value {
@@ -2983,7 +3412,7 @@ report = false
                 "chairs": {"claude": 2},
                 "statusline": {"keep_prompts": 3, "keep_minutes": 8.5, "icons": "text",
                     "default_models": {"claude": "sonnet"}},
-                "on_finish": {"report": false, "leave_after": 4.5}}"#,
+                "on_finish": {"report": false, "leave_after": 4.5, "verbosity": "short", "phone": true}}"#,
         );
         let file = SettingsFile::load(&path).unwrap();
         assert!(file.unknown().is_empty());
@@ -2994,6 +3423,10 @@ report = false
         assert_eq!(file.settings().statusline.keep_prompts, 3);
         assert_eq!(file.settings().statusline.keep_minutes, 8.5);
         assert_eq!(file.settings().statusline.icons, "text");
+        assert_eq!(file.settings().on_finish.verbosity, "short");
+        assert!(file.settings().on_finish.phone);
+        assert_eq!(OnFinishSettings::default().verbosity, "normal");
+        assert!(!OnFinishSettings::default().phone);
         assert_eq!(
             file.settings()
                 .statusline
@@ -3046,5 +3479,61 @@ report = false
         assert_eq!(file.settings().render.gpu, "auto");
         assert!(file.set("render.gpu", json!("fastest")).is_err());
         assert_eq!(field("render.gpu").unwrap().applies, Applies::Restart);
+        // A word outside the list, written by an older version, still loads.
+        let old_dir = tempfile::tempdir().unwrap();
+        let old = old_dir.path().join(FILE_NAME);
+        fs::write(&old, r#"{"render": {"gpu": "fastest"}}"#).unwrap();
+        assert_eq!(
+            SettingsFile::load(&old).unwrap().settings().render.gpu,
+            "fastest"
+        );
+    }
+
+    #[test]
+    fn model_and_effort_permissions_save_preserve_dots_unknowns_and_refuse_stale() {
+        let (_dir, path) = file(r#"{"future": {"keep": 1}}"#);
+        let mut file = SettingsFile::load(&path).unwrap();
+        file.set_model_permission("codex", "gpt-6.3-astra", Some(ModelPermission::Ask))
+            .unwrap();
+        file.set_model_permission(
+            "opencode",
+            "opencode/big-pickle",
+            Some(ModelPermission::Direct),
+        )
+        .unwrap();
+        file.set_effort_permission("codex", "max", Some(ModelPermission::Blocked))
+            .unwrap();
+        let reloaded = SettingsFile::load(&path).unwrap();
+        assert_eq!(
+            reloaded.settings().model_mark("codex", "gpt-6.3-astra"),
+            ModelPermission::Ask
+        );
+        assert_eq!(
+            reloaded
+                .settings()
+                .model_mark("opencode", "opencode/big-pickle"),
+            ModelPermission::Direct
+        );
+        assert_eq!(
+            reloaded.settings().effort_mark("codex", "max"),
+            ModelPermission::Blocked
+        );
+        assert_eq!(reloaded.explicit("future.keep"), Some(&json!(1)));
+
+        // Stale edit is refused.
+        let mut stale = reloaded.clone();
+        file.set_model_permission("codex", "gpt-6.3-astra", None)
+            .unwrap();
+        assert_eq!(
+            stale.set_effort_permission("codex", "high", Some(ModelPermission::Direct)),
+            Err(SaveError::ChangedOnDisk)
+        );
+
+        // Removing the remaining marks cleans up empty tables cleanly.
+        file.set_model_permission("opencode", "opencode/big-pickle", None)
+            .unwrap();
+        file.set_effort_permission("codex", "max", None).unwrap();
+        let back: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back, json!({"future": {"keep": 1}}));
     }
 }

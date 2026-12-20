@@ -176,19 +176,20 @@ pub fn check_leftovers(record: &Record, wait: Duration) -> Resume {
     let processes = roomia_term::reap::processes();
     let job_processes = process_details(&processes);
     let worktrees = job_worktree_dirs(&record.room);
-    let leftovers = leaders::wait_for_leftovers_filtered(&record.run, wait, |leftovers| {
-        let processes = roomia_term::reap::processes();
-        !filter_leftovers_with_job_processes(
-            std::process::id(),
-            &runners,
-            &processes,
-            &job_processes,
-            &worktrees,
-            leftovers.to_vec(),
-        )
-        .remaining
-        .is_empty()
-    });
+    let leftovers =
+        leaders::wait_for_leftovers_filtered(&record.run, record.pid, wait, |leftovers| {
+            let processes = roomia_term::reap::processes();
+            !filter_leftovers_with_job_processes(
+                std::process::id(),
+                &runners,
+                &processes,
+                &job_processes,
+                &worktrees,
+                leftovers.to_vec(),
+            )
+            .remaining
+            .is_empty()
+        });
     resolve(&record.room, leftovers)
 }
 
@@ -522,6 +523,7 @@ mod tests {
         LeftoverProcess {
             pid,
             name: name.into(),
+            reason: leaders::LeftoverReason::OldLeader,
         }
     }
 

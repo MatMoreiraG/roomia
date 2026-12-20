@@ -243,9 +243,11 @@ impl EffortRow {
 
 #[cfg(test)]
 mod tests {
-    use roomia_core::models::models_for;
-
     use super::*;
+
+    fn models_for(agent: &str, plan: &str) -> Vec<ModelChoice> {
+        roomia_core::models::models_for_listed(agent, plan, &[])
+    }
 
     fn effort_row(program: &str, model: &str) -> EffortRow {
         EffortRow::new(

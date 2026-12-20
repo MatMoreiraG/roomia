@@ -208,7 +208,7 @@ impl Default for Rules {
             spare_within: 0.15,
             avoid_used: 90.0,
             stale_minutes: 30,
-            remind_minutes: 30,
+            remind_minutes: 0,
             texts: Default::default(),
         }
     }
@@ -232,16 +232,36 @@ impl Rules {
         Self::load_from(dir.as_deref(), room)
     }
 
+    /// `posture` from `settings.json` only.
+    pub fn load_user(home: Option<&Path>) -> Self {
+        let dir = home
+            .map(|home| config_dir(home, std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)));
+        Self::from_dir(dir.as_deref())
+    }
+
+    /// `load` for a room that is not trusted: the room's `[posture]` numbers still apply, but
+    /// its advice strings — room-authored text — do not.
+    pub fn load_untrusted(home: Option<&Path>, room: &Path) -> Self {
+        let mut rules = Self::load(home, room);
+        rules.texts = Self::load_user(home).texts;
+        rules
+    }
+
     fn load_from(dir: Option<&Path>, room: &Path) -> Self {
+        let mut rules = Self::from_dir(dir);
+        if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
+            rules.apply(&text);
+        }
+        rules
+    }
+
+    fn from_dir(dir: Option<&Path>) -> Self {
         let mut rules = Self::default();
         if let Some(dir) = dir
             && let Ok(file) = SettingsFile::load(&dir.join(settings::FILE_NAME))
             && let Some(table) = file.section_toml("posture")
         {
             rules.apply_table(table);
-        }
-        if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
-            rules.apply(&text);
         }
         rules
     }
@@ -679,7 +699,7 @@ fn windows(account: &Account, now: DateTime<Utc>) -> String {
             .quota
             .windows
             .iter()
-            .all(|w| w.used == Reading::Unknown)
+            .all(|w| w.used == Reading::Unknown && tokens_today(w).is_none())
     {
         return "free".into();
     }
@@ -688,13 +708,17 @@ fn windows(account: &Account, now: DateTime<Utc>) -> String {
         .windows
         .iter()
         .map(|window| {
-            let mut text = account.quota.limit_for(window).map_or_else(
-                || format!("{} {}", short(window), used(window)),
-                |limit| match limit.room_source() {
-                    Some(source) => format!("{} [{source}]", limit.display(window)),
-                    None => limit.display(window),
-                },
-            );
+            let mut text = if let Some((label, tokens)) = tokens_today(window) {
+                format!("{} {tokens} today", label.to_lowercase())
+            } else {
+                account.quota.limit_for(window).map_or_else(
+                    || format!("{} {}", short(window), used(window)),
+                    |limit| match limit.room_source() {
+                        Some(source) => format!("{} [{source}]", limit.display(window)),
+                        None => limit.display(window),
+                    },
+                )
+            };
             if let Some(reset) = window.resets_at.filter(|reset| *reset > now) {
                 let _ = write!(text, " →{}", reset_time(reset, now));
             }
@@ -710,6 +734,16 @@ fn windows(account: &Account, now: DateTime<Utc>) -> String {
     } else {
         parts.join(", ")
     }
+}
+
+/// A provider window that carries its tokens today in the name (`Free (nvidia) 1.2M today`), as
+/// `briefing_window` builds it: the label and the tokens. OpenCode gives no reading to print.
+fn tokens_today(window: &Window) -> Option<(&str, &str)> {
+    if window.used != Reading::Unknown {
+        return None;
+    }
+    let (label, tokens) = window.name.strip_suffix(" today")?.rsplit_once(' ')?;
+    (!tokens.is_empty()).then_some((label, tokens))
 }
 
 fn used(window: &Window) -> String {
@@ -851,6 +885,26 @@ mod tests {
         let zone = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
         let first: DateTime<Utc> = "2027-01-01T00:00:00Z".parse().unwrap();
         assert_eq!(reset_time_in(first, now(), &zone), "Dec 31");
+    }
+
+    #[test]
+    fn a_free_provider_names_its_tokens_today_instead_of_a_question_mark() {
+        let window = |name: &str| Window {
+            name: name.into(),
+            used: Reading::Unknown,
+            resets_at: None,
+            read_at: None,
+            credits: None,
+        };
+        let mut account = account("opencode", vec![window("Free (nvidia) 1.2M today")], false);
+        account.free = true;
+        assert_eq!(windows(&account, now()), "free (nvidia) 1.2M today");
+        // A provider with no tokens today keeps the `?`, and the plain `free` does not apply.
+        account.quota.windows.push(window("Free (groq)"));
+        assert_eq!(
+            windows(&account, now()),
+            "free (nvidia) 1.2M today, free (groq) ?"
+        );
     }
 
     fn window(name: &str, used: f32, resets_in: TimeDelta) -> Window {
@@ -1120,6 +1174,23 @@ mod tests {
     }
 
     #[test]
+    fn load_untrusted_keeps_the_rooms_numbers_but_not_its_advice() {
+        let room = tempfile::tempdir().unwrap();
+        fs::write(
+            room.path().join("room.toml"),
+            "[posture]\nmode = 'spend'\nbalanced = 'Room text.'\n",
+        )
+        .unwrap();
+        let rules = Rules::load_untrusted(None, room.path());
+        assert_eq!(rules.mode, Some(Mode::Spend));
+        assert_eq!(rules.advice(Mode::Balanced), Mode::Balanced.advice());
+        assert_eq!(
+            Rules::load(None, room.path()).advice(Mode::Balanced),
+            "Room text."
+        );
+    }
+
+    #[test]
     fn briefing_distinguishes_unattended_shares_and_free_allowance_limits() {
         let mut opencode = account("opencode", vec![], false);
         opencode.free = true;
@@ -1279,7 +1350,10 @@ mod tests {
 
     #[test]
     fn reminds_on_a_change_or_after_a_while_in_one_line() {
-        let rules = Rules::default();
+        // The default (0) repeats only on a change; a repeat needs an explicit interval.
+        assert_eq!(Rules::default().remind_minutes, 0);
+        let mut rules = Rules::default();
+        rules.apply("[posture]\nremind_minutes = 30\n");
         let tight = assess(
             &setup(vec![leader(85.0, 40.0, TimeDelta::days(3))]),
             &rules,

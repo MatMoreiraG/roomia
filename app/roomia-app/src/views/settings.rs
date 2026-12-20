@@ -22,13 +22,19 @@ use roomia_core::{
         custom::{self, Seen},
         fields::RoomFieldValue,
     },
+    quota::Period,
+    roles::Role,
     settings::{
-        ICONS_KEY, Row, RowKind, SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
+        BUDGET_FIELDS, ICONS_KEY, Row, RowKind, SaveError, Settings, SettingsFile, THEME_FILE_KEY,
+        TomlFile,
     },
 };
 
 use super::{
     FilePollWake, RoomiaApp, ThemeNote,
+    settings_controls::{
+        self, CheckboxEvent, DropdownEvent, GroupEvent, NumberEvent, OrderedListEvent, SwitchEvent,
+    },
     widgets::{Fonts, Icon, button, hsla, icon, menu_card, toggle, wrapped_tip},
 };
 use crate::{
@@ -40,18 +46,335 @@ use crate::{
         model_rows::{ModelRows, RowEdit, parts},
         room_actions::text as room_text,
         settings::{SettingsSource, ms},
+        settings_budgets::{self, BudgetDraft, BudgetRow},
+        settings_controls::{
+            CheckboxState, Choice, Control, DropdownOtherState, NumberState, OrderedListState,
+        },
+        settings_models::ModelsUiState,
+        settings_roles::{self, Outcome as SeniorOutcome, RoleSummary, SeniorWithoutSandbox, Step},
         settings_view::{
-            self, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
-            PROFILE_MENU, Page, RoomAction, RoomPage, SAVE_AS, SettingsView, Status, Value, marker,
-            performance_value, room_folder, room_row, room_value,
+            self, Change, DEFAULT_THEME_LABEL, MiscAction, MiscData, MiscRead, MiscRow, MiscSource,
+            MiscTab, PROFILE_MENU, Page, PendingEdit, RoomAction, RoomPage, SAVE_AS, SeniorPrompt,
+            SettingsView, Status, SubTab, Tab, Value, marker, performance_value, room_folder,
+            room_row, room_value, run_senior, senior_gate, senior_stamp,
         },
         updates::{self, Curl, Outcome as UpdateOutcome},
     },
     theme::{self, Problem, Theme},
 };
 
-const FILE_PAGE_INSET: f32 = 24.0;
-const DEFAULT_THEME_LABEL: &str = "Default (theme.toml)";
+pub(super) const FILE_PAGE_INSET: f32 = 24.0;
+
+mod words {
+    use roomia_i18n::t;
+
+    pub fn window_title() -> &'static str {
+        t("settings_window.window_title", "Settings")
+    }
+    pub fn not_saved(error: &str) -> String {
+        t("settings_window.not_saved", "Not saved: {error}").replace("{error}", error)
+    }
+    pub fn sandbox_for_senior_agents() -> &'static str {
+        t(
+            "settings_window.sandbox_for_senior_agents",
+            "Sandbox for senior agents",
+        )
+    }
+    pub fn no_cancel() -> &'static str {
+        t("settings_window.no_cancel", "No, cancel")
+    }
+    pub fn yes_continue_without_sandbox() -> &'static str {
+        t(
+            "settings_window.yes_continue_without_sandbox",
+            "Yes, continue without sandbox",
+        )
+    }
+    pub fn senior_confirm_body(agents: &str) -> String {
+        t(
+            "settings_window.senior_confirm_body",
+            "Are you sure? {agents} will run commands on your computer with no sandbox until you turn the sandbox on.",
+        )
+        .replace("{agents}", agents)
+    }
+    pub fn turn_sandbox_on() -> &'static str {
+        t(
+            "settings_window.turn_sandbox_on",
+            "Turn the sandbox on and continue",
+        )
+    }
+    pub fn continue_without_sandbox() -> &'static str {
+        t(
+            "settings_window.continue_without_sandbox",
+            "Continue without sandbox",
+        )
+    }
+    pub fn cancel() -> &'static str {
+        t("settings_window.cancel", "Cancel")
+    }
+    pub fn agents_list(agents: &str) -> String {
+        t("settings_window.agents_list", "Agents: {agents}").replace("{agents}", agents)
+    }
+    pub fn accounts() -> &'static str {
+        t("settings_window.accounts", "Accounts")
+    }
+    pub fn check_for_updates() -> &'static str {
+        t("settings_window.check_for_updates", "Check for updates")
+    }
+    pub fn update() -> &'static str {
+        t("settings_window.update", "Update")
+    }
+    pub fn checking() -> &'static str {
+        t("settings_window.checking", "Checking...")
+    }
+    pub fn no_registered_accounts() -> &'static str {
+        t(
+            "settings_window.no_registered_accounts",
+            "No registered accounts.",
+        )
+    }
+    pub fn no_trusted_workspaces() -> &'static str {
+        t(
+            "settings_window.no_trusted_workspaces",
+            "No trusted workspaces.",
+        )
+    }
+    pub fn reading() -> &'static str {
+        t("settings_window.reading", "Reading…")
+    }
+    pub fn copy() -> &'static str {
+        t("settings_window.copy", "Copy")
+    }
+    pub fn locked_roles(roles: &str) -> String {
+        t("settings_window.locked_roles", "Locked roles: {roles}").replace("{roles}", roles)
+    }
+    pub fn sandbox_required() -> &'static str {
+        t("settings_window.sandbox_required", "Sandbox: required")
+    }
+    pub fn budget_ask_percent(ask: &str) -> String {
+        t("settings_window.budget_ask_percent", " · ask {ask}%").replace("{ask}", ask)
+    }
+    pub fn add_row() -> &'static str {
+        t("settings_window.add_row", "Add row")
+    }
+    pub fn no_default() -> &'static str {
+        t("settings_window.no_default", "no default")
+    }
+    pub fn default() -> &'static str {
+        t("settings_window.default", "default")
+    }
+    pub fn free() -> &'static str {
+        t("settings_window.free", "free")
+    }
+    pub fn remove() -> &'static str {
+        t("settings_window.remove", "Remove")
+    }
+    pub fn custom_overrides() -> &'static str {
+        t("settings_window.custom_overrides", "Custom overrides")
+    }
+    pub fn no_room_selected() -> &'static str {
+        t(
+            "settings_window.no_room_selected",
+            "no room selected in the main window",
+        )
+    }
+    pub fn no_config_folder_env() -> &'static str {
+        t(
+            "settings_window.no_config_folder_env",
+            "no config folder (HOME or XDG_CONFIG_HOME is not set)",
+        )
+    }
+    pub fn saved(label: &str) -> String {
+        t("settings_window.saved", "Saved: {label}.").replace("{label}", label)
+    }
+    pub fn read_again() -> &'static str {
+        t("settings_window.read_again", "Read again from disk.")
+    }
+    pub fn file_changed_on_disk() -> &'static str {
+        t(
+            "settings_window.file_changed_on_disk",
+            "The file changed on disk since it was read.",
+        )
+    }
+    pub fn room_files_changed_on_disk() -> &'static str {
+        t(
+            "settings_window.room_files_changed_on_disk",
+            "The room's files changed on disk since they were read.",
+        )
+    }
+    pub fn settings_changed_on_disk() -> &'static str {
+        t(
+            "settings_window.settings_changed_on_disk",
+            "The settings changed on disk since they were read.",
+        )
+    }
+    pub fn kept_as_written(keys: &str) -> String {
+        t(
+            "settings_window.kept_as_written",
+            "Kept as written, not read: {keys}.",
+        )
+        .replace("{keys}", keys)
+    }
+    pub fn no_file_yet() -> &'static str {
+        t(
+            "settings_window.no_file_yet",
+            "No file yet: the first save creates it.",
+        )
+    }
+    pub fn open_in_editor() -> &'static str {
+        t("settings_window.open_in_editor", "Open in editor")
+    }
+    pub fn reload() -> &'static str {
+        t("settings_window.reload", "Reload")
+    }
+    pub fn keep_mine() -> &'static str {
+        t("settings_window.keep_mine", "Keep mine")
+    }
+    pub fn not_applied(problem: &str) -> String {
+        t(
+            "settings_window.not_applied",
+            "Not applied, the last good settings stay: {problem}",
+        )
+        .replace("{problem}", problem)
+    }
+    pub fn theme_overridden() -> &'static str {
+        t(
+            "settings_window.theme_overridden",
+            "The app is using the theme passed with --theme.",
+        )
+    }
+    pub fn applies_after_restart() -> &'static str {
+        t(
+            "settings_window.applies_after_restart",
+            "applies after restart",
+        )
+    }
+    pub fn reset() -> &'static str {
+        t("settings_window.reset", "Reset")
+    }
+    pub fn room_none_selected() -> &'static str {
+        t(
+            "settings_window.room_none_selected",
+            "No room is selected in the main window. Select one, then click the gear again.",
+        )
+    }
+    pub fn reading_room() -> &'static str {
+        t("settings_window.reading_room", "Reading the room…")
+    }
+    pub fn no_profile() -> &'static str {
+        t("settings_window.no_profile", "no profile")
+    }
+    pub fn reset_all() -> &'static str {
+        t("settings_window.reset_all", "Reset all")
+    }
+    pub fn save_as_profile_ellipsis() -> &'static str {
+        t(
+            "settings_window.save_as_profile_ellipsis",
+            "Save as profile…",
+        )
+    }
+    pub fn profile_invalid(name: &str) -> String {
+        t("settings_window.profile_invalid", "{name} (invalid)").replace("{name}", name)
+    }
+    pub fn switch_move_profile(current: &str, name: &str) -> String {
+        t(
+            "settings_window.switch_move_profile",
+            "Move this room from profile {current} to {name}?",
+        )
+        .replace("{current}", current)
+        .replace("{name}", name)
+    }
+    pub fn switch_put_profile(name: &str) -> String {
+        t(
+            "settings_window.switch_put_profile",
+            "Put this room on profile {name}?",
+        )
+        .replace("{name}", name)
+    }
+    pub fn keep_room_values() -> &'static str {
+        t(
+            "settings_window.keep_room_values",
+            "Keep this room's values",
+        )
+    }
+    pub fn apply_profile(name: &str) -> String {
+        t("settings_window.apply_profile", "Apply profile {name}").replace("{name}", name)
+    }
+    pub fn switch_help() -> &'static str {
+        t(
+            "settings_window.switch_help",
+            "Keep: the room's settings stay as they are, and those that differ from the new profile show as custom. Apply: every setting takes the new profile's value.",
+        )
+    }
+    pub fn no_profile_to_compare() -> &'static str {
+        t(
+            "settings_window.no_profile_to_compare",
+            "No profile to compare with.",
+        )
+    }
+    pub fn profile_does_not_set(name: &str) -> String {
+        t(
+            "settings_window.profile_does_not_set",
+            "Profile {name} does not set it.",
+        )
+        .replace("{name}", name)
+    }
+    pub fn profile_empty(name: &str) -> String {
+        t("settings_window.profile_empty", "Profile {name}: (empty)").replace("{name}", name)
+    }
+    pub fn profile_value(name: &str, text: &str) -> String {
+        t("settings_window.profile_value", "Profile {name}: {text}")
+            .replace("{name}", name)
+            .replace("{text}", text)
+    }
+    pub fn profile_leader_may_change() -> &'static str {
+        t(
+            "settings_window.profile_leader_may_change",
+            "The profile lets the leader change it.",
+        )
+    }
+    pub fn last_change(change: &str) -> String {
+        t("settings_window.last_change", "Last change: {change}").replace("{change}", change)
+    }
+    pub fn empty() -> &'static str {
+        t("settings_window.empty", "(empty)")
+    }
+    pub fn no_default_cap() -> &'static str {
+        t("settings_window.no_default_cap", "No default")
+    }
+    pub fn other_ellipsis() -> &'static str {
+        t("settings_window.other_ellipsis", "Other...")
+    }
+    pub fn type_model_id() -> &'static str {
+        t("settings_window.type_model_id", "type a model id")
+    }
+    pub fn unconfirmed() -> &'static str {
+        t("settings_window.unconfirmed", "unconfirmed")
+    }
+    pub fn no_config_folder_settings() -> &'static str {
+        t(
+            "settings_window.no_config_folder_settings",
+            "No config folder to save settings in.",
+        )
+    }
+    pub fn no_config_folder_theme() -> &'static str {
+        t(
+            "settings_window.no_config_folder_theme",
+            "No config folder to save the theme in.",
+        )
+    }
+    pub fn agent_icons_invalid() -> &'static str {
+        t(
+            "settings_window.agent_icons_invalid",
+            "Agent icons must be one of cli, ai.",
+        )
+    }
+    pub fn no_config_folder_hardware() -> &'static str {
+        t(
+            "settings_window.no_config_folder_hardware",
+            "No config folder to save hardware.toml in.",
+        )
+    }
+}
 
 /// What a background save gives back.
 #[allow(clippy::large_enum_variant)]
@@ -124,7 +447,7 @@ impl RoomiaApp {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(520.), px(440.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Settings")),
+                    title: Some(SharedString::from(words::window_title())),
                     ..Default::default()
                 }),
                 // Floating makes GPUI parent the window to the focused one on Wayland, which is
@@ -170,18 +493,18 @@ pub struct SettingsWindowStart {
 
 /// The Settings window's root view: the page state plus the file state it edits.
 pub struct SettingsWindow {
-    view: SettingsView,
+    pub(super) view: SettingsView,
     /// The main window's view, where the Accounts button opens Sign in.
     main: gpui::WeakEntity<RoomiaApp>,
-    theme: Arc<Theme>,
+    pub(super) theme: Arc<Theme>,
     theme_note: ThemeNote,
     /// The settings in use: the last good read of settings.json, else the defaults.
-    settings: Arc<Settings>,
+    pub(super) settings: Arc<Settings>,
     /// The file as last read, for the saves; `None` when it is unreadable.
-    settings_file: Option<SettingsFile>,
+    pub(super) settings_file: Option<SettingsFile>,
     /// Why settings.json is not applied (bad JSON or value); the last good settings stay.
     settings_problem: Option<String>,
-    settings_path: Option<PathBuf>,
+    pub(super) settings_path: Option<PathBuf>,
     /// The theme file as text, for the Appearance page's saves; `None` when it is not TOML.
     appearance_file: Option<TomlFile>,
     /// The theme file Appearance edits, whether or not it exists.
@@ -200,22 +523,26 @@ pub struct SettingsWindow {
     auto_status: Arc<Mutex<String>>,
     /// The room selected in the main window when the gear was last clicked (its project folder
     /// or room folder, as the sidebar has it).
-    room: Option<PathBuf>,
+    pub(super) room: Option<PathBuf>,
     /// The Room page as last read, or why the room cannot be read; `None` before the first read.
     room_page: Option<Result<RoomPage, String>>,
+    /// Expand/collapse and loaded catalogs for the Models and defaults page.
+    pub(super) models_ui: ModelsUiState,
     misc_tab: MiscTab,
     /// The agent shown on the Routing sub-tab (the first one when unset or gone).
     misc_agent: Option<String>,
     misc_read: Option<Arc<MiscRead>>,
     misc_read_id: u64,
     misc_error: Option<(String, String)>,
+    /// Cap and ask typed on one Budgets window and not saved yet.
+    budget_draft: Option<BudgetDraft>,
     /// The effort row's key and what to say after a model change reset its effort.
     effort_note: Option<(String, String)>,
     /// The About page's last update check; `None` before the first one.
     update_check: Option<UpdateOutcome>,
     /// An update check is running.
     checking_updates: bool,
-    fonts: Fonts,
+    pub(super) fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     dropdown: Dropdown,
     /// The line the arrow keys are on while the Default model list is open.
@@ -224,9 +551,16 @@ pub struct SettingsWindow {
     menu_focus: gpui::FocusHandle,
     /// Takes the keys while a setting's text input is open.
     settings_input_focus: gpui::FocusHandle,
+    /// Takes the keys while the senior-without-sandbox modal is open.
+    senior_focus: gpui::FocusHandle,
+    /// The modal just opened and must take the keyboard on the next render.
+    focus_senior: bool,
     home: Option<PathBuf>,
     _tasks: Vec<Task<()>>,
     _main_rooms: Option<gpui::Subscription>,
+    /// The hidden rooms for Settings > Rooms, read from the main window outside a draw: the first
+    /// draw happens inside the main window's own update, where reading it again panics.
+    hidden_rooms: Vec<(String, String)>,
 }
 
 impl SettingsWindow {
@@ -246,10 +580,13 @@ impl SettingsWindow {
             Self::watch_hardware(hardware_path.clone(), cx),
             Self::watch_room(cx),
             Self::watch_misc(cx),
+            Self::watch_senior(cx),
+            Self::load_hidden_rooms(cx),
         ];
         let main_rooms = start.main.upgrade().map(|main| {
-            cx.observe(&main, |settings, _, cx| {
-                if settings.view.page == Page::Rooms {
+            cx.observe(&main, |settings, main, cx| {
+                settings.hidden_rooms = main.read(cx).hidden_room_labels();
+                if settings.view.sub == SubTab::AppAndRooms {
                     cx.notify();
                 }
             })
@@ -275,11 +612,13 @@ impl SettingsWindow {
             hardware_file,
             room: start.room,
             room_page: None,
+            models_ui: ModelsUiState::default(),
             misc_tab: MiscTab::default(),
             misc_agent: None,
             misc_read: None,
             misc_read_id: 0,
             misc_error: None,
+            budget_draft: None,
             effort_note: None,
             update_check: None,
             checking_updates: false,
@@ -289,10 +628,26 @@ impl SettingsWindow {
             model_cursor: 0,
             menu_focus: cx.focus_handle(),
             settings_input_focus: cx.focus_handle(),
+            senior_focus: cx.focus_handle(),
+            focus_senior: false,
             home: std::env::var_os("HOME").map(PathBuf::from),
             _tasks: tasks,
             _main_rooms: main_rooms,
+            hidden_rooms: Vec::new(),
         }
+    }
+
+    /// Reads the hidden rooms once the window exists, after the update that opened it ends.
+    fn load_hidden_rooms(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            this.update(cx, |settings, cx| {
+                if let Some(main) = settings.main.upgrade() {
+                    settings.hidden_rooms = main.read(cx).hidden_room_labels();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
     }
 
     /// Checks settings.json every `poll.files_ms` so saves use a fresh snapshot.
@@ -436,7 +791,7 @@ impl SettingsWindow {
     fn misc_source(&self) -> MiscSource {
         let room = match self.misc_tab {
             MiscTab::Budgets | MiscTab::Routing => self.room.clone(),
-            MiscTab::Accounts | MiscTab::Trust | MiscTab::Debug => None,
+            MiscTab::Accounts | MiscTab::Names | MiscTab::Trust | MiscTab::Debug => None,
         };
         MiscSource {
             tab: self.misc_tab,
@@ -530,6 +885,9 @@ impl SettingsWindow {
         if self.view.page == Page::Misc && misc != self.misc_source() {
             self.read_misc(false, cx);
         }
+        if self.view.page == Page::Models {
+            self.read_models_page(false, cx);
+        }
         cx.notify();
     }
 
@@ -580,16 +938,39 @@ impl SettingsWindow {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let job = action.clone();
-            let (ran, read) = cx
+            let (ran, read, gate) = cx
                 .background_executor()
                 .spawn(async move {
+                    let edit = PendingEdit::Room(job.clone());
+                    let gate = if edit.senior_scope().is_some() {
+                        match seen.clone().map_or_else(|| Seen::read(&room), Ok) {
+                            Ok(seen) => senior_gate(&room, &seen, &edit),
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    let gate = match gate {
+                        Ok(agents) if agents.is_empty() => None,
+                        Ok(agents) => Some((agents, seen.clone())),
+                        Err(error) => {
+                            return (Err(error), RoomPage::read(&room, false), None);
+                        }
+                    };
+                    if gate.is_some() {
+                        return (Ok(()), RoomPage::read(&room, false), gate);
+                    }
                     let ran = job.run(&room, seen, current.as_deref());
                     let read = RoomPage::read(&room, ran.is_ok());
-                    (ran, read)
+                    (ran, read, None)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.view.busy = false;
+                if let Some((agents, seen)) = gate {
+                    app.ask_senior(PendingEdit::Room(action), agents, seen, cx);
+                    return;
+                }
                 if app.room == selected {
                     app.room_page = Some(read);
                     if app.view.page == Page::Room {
@@ -598,7 +979,7 @@ impl SettingsWindow {
                             Err(error) if custom::changed_on_disk(&error) => {
                                 Status::RoomConflict(action)
                             }
-                            Err(error) => Status::Problem(format!("Not saved: {error:#}")),
+                            Err(error) => Status::Problem(words::not_saved(&format!("{error:#}"))),
                         });
                     }
                 }
@@ -606,6 +987,267 @@ impl SettingsWindow {
             });
         })
         .detach();
+    }
+
+    /// Holds `edit` and asks the user how to go on: some agent would run senior without a sandbox.
+    /// Nothing is saved until the answer.
+    fn ask_senior(
+        &mut self,
+        edit: PendingEdit,
+        agents: Vec<String>,
+        seen: Option<Seen>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dropdown.close();
+        self.view.editing = None;
+        self.view.status = None;
+        self.view.senior = Some(SeniorPrompt::new(edit, agents, seen));
+        self.focus_senior = true;
+        cx.notify();
+    }
+
+    fn senior_choice(&mut self, choice: SeniorWithoutSandbox, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.view.senior.as_mut() {
+            prompt.dialog.choose(choice);
+        }
+        self.senior_step(cx);
+    }
+
+    fn senior_second(&mut self, yes: bool, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.view.senior.as_mut() {
+            prompt.dialog.confirm_second(yes);
+        }
+        self.senior_step(cx);
+    }
+
+    /// Escape: Cancel, or No on the second card.
+    fn senior_escape(&mut self, cx: &mut Context<Self>) {
+        let second = self
+            .view
+            .senior
+            .as_ref()
+            .is_some_and(|prompt| prompt.dialog.needs_second_confirmation());
+        if second {
+            self.senior_second(false, cx);
+        } else {
+            self.senior_choice(SeniorWithoutSandbox::Cancel, cx);
+        }
+    }
+
+    /// Acts on the dialog once it has decided.
+    fn senior_step(&mut self, cx: &mut Context<Self>) {
+        let Some(Step::Done(outcome)) = self.view.senior.as_ref().map(|prompt| prompt.dialog.step)
+        else {
+            cx.notify();
+            return;
+        };
+        let Some(prompt) = self.view.senior.take() else {
+            return;
+        };
+        if outcome == SeniorOutcome::Cancelled {
+            // Nothing was saved, so every row still shows its old value.
+            cx.notify();
+            return;
+        }
+        let Some(room) = self.room.clone() else {
+            cx.notify();
+            return;
+        };
+        if self.view.busy {
+            return;
+        }
+        self.view.busy = true;
+        cx.notify();
+        let label = match &prompt.edit {
+            PendingEdit::Routing(action) => action.key.clone(),
+            PendingEdit::Room(action) => action.label(),
+            PendingEdit::Disk => words::sandbox_for_senior_agents().to_owned(),
+        };
+        cx.spawn(async move |this, cx| {
+            let folder = room_folder(&room);
+            let ran = cx
+                .background_executor()
+                .spawn(async move {
+                    let ran = run_senior(&folder, prompt.seen.clone(), &prompt, outcome);
+                    let page = RoomPage::read(&folder, ran.is_ok());
+                    (ran, page)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.view.busy = false;
+                let (ran, page) = ran;
+                if app.room.as_ref() == Some(&room) {
+                    app.room_page = Some(page);
+                    if app.view.page == Page::Misc {
+                        app.read_misc(false, cx);
+                    }
+                    app.view.status = Some(match ran {
+                        Ok(()) => Status::Done(label),
+                        Err(error) => Status::Problem(words::not_saved(&format!("{error:#}"))),
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Looks at the selected room's files for a senior agent without a sandbox and without a
+    /// confirmation (an edit made outside the app), once per change of the files.
+    fn watch_senior(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((room, asked, every)) = this.update(cx, |app, _| {
+                    let idle = app.view.senior.is_none() && !app.view.busy;
+                    (
+                        app.room.clone().filter(|_| idle),
+                        app.view.senior_asked.clone(),
+                        ms(app.settings.poll.files_ms),
+                    )
+                }) else {
+                    break;
+                };
+                if let Some(room) = room {
+                    let wanted = room.clone();
+                    let found = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let folder = room_folder(&room);
+                            let stamp = senior_stamp(&folder).ok()?;
+                            if asked.as_deref() == Some(stamp.as_str()) {
+                                return None;
+                            }
+                            let agents = Seen::read(&folder)
+                                .and_then(|seen| senior_gate(&folder, &seen, &PendingEdit::Disk))
+                                .unwrap_or_default();
+                            Some((stamp, agents))
+                        })
+                        .await;
+                    if let Some((stamp, agents)) = found {
+                        let _ = this.update(cx, |app, cx| {
+                            if app.room.as_ref() != Some(&wanted)
+                                || app.view.senior.is_some()
+                                || app.view.busy
+                            {
+                                return;
+                            }
+                            app.view.senior_asked = Some(stamp);
+                            if !agents.is_empty() {
+                                app.ask_senior(PendingEdit::Disk, agents, None, cx);
+                            }
+                        });
+                    }
+                }
+                cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
+    /// The modal over the window: the question, then for "Continue without sandbox" a second
+    /// card. Escape cancels; Enter takes the highlighted default on the first card.
+    fn senior_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prompt = self.view.senior.as_ref()?;
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let agents = prompt.agents.join(", ");
+        let second = prompt.dialog.needs_second_confirmation();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .max_w(px(520.0))
+            .p(px(s.pad))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.accent))
+            .bg(hsla(c.raised))
+            .child(
+                div()
+                    .text_size(px(s.text_label))
+                    .child(SeniorWithoutSandbox::confirmation_text()),
+            );
+        if second {
+            let no = button(&theme, "senior-no", words::no_cancel(), false)
+                .on_click(cx.listener(|this, _, _, cx| this.senior_second(false, cx)));
+            let yes = button(
+                &theme,
+                "senior-yes",
+                words::yes_continue_without_sandbox(),
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.senior_second(true, cx)));
+            card = card
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(words::senior_confirm_body(&agents)),
+                )
+                .child(div().flex().gap(px(s.pad_small)).child(no).child(yes));
+        } else {
+            let on = button(&theme, "senior-sandbox", words::turn_sandbox_on(), true).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.senior_choice(SeniorWithoutSandbox::TurnSandboxOnAndContinue, cx)
+                }),
+            );
+            let without = button(
+                &theme,
+                "senior-without",
+                words::continue_without_sandbox(),
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.senior_choice(SeniorWithoutSandbox::ContinueWithoutSandbox, cx)
+            }));
+            let cancel = button(&theme, "senior-cancel", words::cancel(), false).on_click(
+                cx.listener(|this, _, _, cx| this.senior_choice(SeniorWithoutSandbox::Cancel, cx)),
+            );
+            card = card
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(words::agents_list(&agents)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(s.pad_small))
+                        .child(on)
+                        .child(without)
+                        .child(cancel),
+                );
+        }
+        Some(
+            div()
+                .id("senior-modal")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .track_focus(&self.senior_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    match event.keystroke.key.as_str() {
+                        "escape" => this.senior_escape(cx),
+                        "enter"
+                            if this.view.senior.as_ref().is_some_and(|prompt| {
+                                !prompt.dialog.needs_second_confirmation()
+                            }) =>
+                        {
+                            this.senior_choice(SeniorWithoutSandbox::TurnSandboxOnAndContinue, cx)
+                        }
+                        _ => {}
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, _| {})
+                .occlude()
+                .child(div().absolute().inset_0().bg(hsla(c.base)).opacity(0.7))
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     pub(super) fn sync_theme(
@@ -647,7 +1289,7 @@ impl SettingsWindow {
     }
 
     /// A new read of settings.json. A bad file keeps the settings in use and shows why.
-    fn apply_settings(&mut self, read: Result<SettingsFile, String>) {
+    pub(super) fn apply_settings(&mut self, read: Result<SettingsFile, String>) {
         let file = match read {
             Ok(file) => file,
             Err(problem) => {
@@ -741,7 +1383,29 @@ impl SettingsWindow {
         crate::state::room::short_path(path, self.home.as_deref())
     }
 
-    /// The window's content: the page tabs and a close button over the open page.
+    /// Opens a sub-tab, reading what its file needs the way the old page tabs did.
+    fn open_sub(&mut self, sub: SubTab, cx: &mut Context<Self>) {
+        let old_page = self.view.page;
+        let old_misc = self.misc_tab;
+        self.view.show_sub(sub);
+        self.dropdown.close();
+        let page = sub.page();
+        if let Some(misc) = sub.misc_tab() {
+            self.misc_tab = misc;
+        }
+        if page == Page::Room {
+            self.read_room_page(false, cx);
+        } else if page == Page::Models && (old_page != page || self.models_ui.catalogs.is_none()) {
+            self.read_models_page(false, cx);
+        } else if page == Page::Appearance {
+            self.refresh_theme_files(cx);
+        } else if page == Page::Misc && (old_page != page || old_misc != self.misc_tab) {
+            self.read_misc(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// The window's content: the tabs and a close button over the open sub-tab.
     fn page_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -756,13 +1420,10 @@ impl SettingsWindow {
             .bg(hsla(theme.backdrop(c.bar)))
             .border_b_1()
             .border_color(hsla(c.line))
-            .children(Page::ALL.into_iter().map(|page| {
-                let active = page == self.view.page;
+            .children(Tab::ALL.into_iter().map(|tab| {
+                let active = tab == self.view.tab;
                 div()
-                    .id(SharedString::from(format!(
-                        "settings-page-{}",
-                        page.label()
-                    )))
+                    .id(SharedString::from(format!("settings-page-{}", tab.label())))
                     .h(px(s.row_height))
                     .px(px(s.pad_small + s.tiny))
                     .rounded(px(theme.radii.row))
@@ -775,51 +1436,73 @@ impl SettingsWindow {
                     .when(!active, |el| {
                         el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
                     })
-                    .child(page.label())
+                    .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let old = this.view.page;
-                        this.view.show(page);
-                        this.dropdown.close();
-                        if page == Page::Room {
-                            this.read_room_page(false, cx);
-                        } else if page == Page::Appearance {
-                            this.refresh_theme_files(cx);
-                        } else if page == Page::Misc && old != page {
-                            this.read_misc(false, cx);
-                        }
-                        cx.notify();
+                        let sub = this.view.remembered_sub(tab);
+                        this.open_sub(sub, cx);
                     }))
             }))
             .child(div().flex_1())
             .child(
-                button(&theme, "settings-accounts", "Accounts", false).on_click(cx.listener(
-                    |this, _, window, cx| {
+                button(&theme, "settings-accounts", words::accounts(), false).on_click(
+                    cx.listener(|this, _, window, cx| {
                         // Sign in lives in the main window; closing Settings brings it back.
                         if this.main.update(cx, |app, cx| app.open_login(cx)).is_ok() {
                             window.remove_window();
                         }
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
                 self.icon_button("close-settings", Icon::Close, cx)
                     .on_click(cx.listener(|_, _, window, _| window.remove_window())),
             );
-        let body = match self.view.page {
-            Page::General => self.file_page(Page::General, cx),
-            Page::Appearance => self.file_page(Page::Appearance, cx),
-            Page::Performance => self.performance_page(cx),
-            Page::Room => self.room_page_view(cx),
-            Page::Rooms => div()
-                .id("settings-hidden-rooms")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(px(s.pad))
-                .child(self.hidden_rooms_section(cx))
-                .into_any_element(),
-            Page::Misc => self.misc_page(cx),
-            Page::About => self.about_page(cx),
+        let strip = self.view.tab.has_strip().then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(s.tiny))
+                .px(px(s.pad_small))
+                .h(px(s.bar_height))
+                .bg(hsla(theme.backdrop(c.bar)))
+                .border_b_1()
+                .border_color(hsla(c.line_soft))
+                .children(self.view.tab.subs().iter().copied().map(|sub| {
+                    let active = sub == self.view.sub;
+                    div()
+                        .id(SharedString::from(format!("settings-sub-{:?}", sub)))
+                        .h(px(s.row_height))
+                        .px(px(s.pad_small + s.tiny))
+                        .rounded(px(theme.radii.row))
+                        .flex()
+                        .items_center()
+                        .text_size(px(s.text_label))
+                        .cursor_pointer()
+                        .text_color(hsla(if active { c.text } else { c.faint }))
+                        .when(active, |el| el.bg(hsla(c.raised)))
+                        .when(!active, |el| {
+                            el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                        })
+                        .child(sub.label())
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_sub(sub, cx)))
+                }))
+        });
+        let body = match self.view.sub {
+            SubTab::AppAndRooms
+            | SubTab::NotificationsAndTerminal
+            | SubTab::AdvancedAppSettings => self.file_page(self.view.sub, cx),
+            SubTab::Models => self.models_page(cx),
+            SubTab::ThemeSelection | SubTab::SelectedTheme => self.file_page(self.view.sub, cx),
+            SubTab::GraphicsCard | SubTab::Hardware => self.performance_page(self.view.sub, cx),
+            SubTab::ThisRoom | SubTab::ProfileFile => self.room_page_view(self.view.sub, cx),
+            SubTab::AgentRouting
+            | SubTab::Accounts
+            | SubTab::DisplayNames
+            | SubTab::Budgets
+            | SubTab::TrustedFolders
+            | SubTab::Diagnostics => self.misc_page(cx),
+            SubTab::About => self.about_page(cx),
         };
         div()
             .flex_1()
@@ -827,6 +1510,7 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .child(bar)
+            .children(strip)
             .child(body)
             .into_any_element()
     }
@@ -859,12 +1543,12 @@ impl SettingsWindow {
         let s = &theme.sizes;
         let c = &theme.colors;
         let checking = self.checking_updates;
-        let check = button(&theme, "check-updates", "Check for updates", false)
+        let check = button(&theme, "check-updates", words::check_for_updates(), false)
             .when(checking, |el| el.opacity(0.5).cursor_default())
             .when(!checking, |el| {
                 el.on_click(cx.listener(|this, _, _, cx| this.check_updates(cx)))
             });
-        let update = button(&theme, "update-app", "Update", false)
+        let update = button(&theme, "update-app", words::update(), false)
             .opacity(0.5)
             .cursor_default()
             .tooltip(wrapped_tip(
@@ -874,7 +1558,7 @@ impl SettingsWindow {
                 360.,
             ));
         let result = if checking {
-            Some(("Checking...".to_owned(), c.muted))
+            Some((words::checking().to_owned(), c.muted))
         } else {
             self.update_check.as_ref().map(|outcome| {
                 let color = match outcome {
@@ -901,7 +1585,34 @@ impl SettingsWindow {
                     .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child(Page::About.label()),
+                    .child(settings_view::text::about()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.small))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.text))
+                            .child(settings_view::text::about_version(updates::BUILD.version)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(s.small))
+                            .py(px(1.0))
+                            .rounded(px(theme.radii.button))
+                            .border_1()
+                            .border_color(hsla(c.line))
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.muted))
+                            .child(settings_view::text::stage_label(
+                                roomia_core::stage::CURRENT,
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -932,41 +1643,6 @@ impl SettingsWindow {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
-        let strip = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(s.tiny))
-            .px(px(s.pad_small))
-            .h(px(s.bar_height))
-            .bg(hsla(theme.backdrop(c.bar)))
-            .border_b_1()
-            .border_color(hsla(c.line_soft))
-            .children(MiscTab::ALL.into_iter().map(|tab| {
-                let active = self.misc_tab == tab;
-                div()
-                    .id(SharedString::from(format!("misc-tab-{}", tab.label())))
-                    .h(px(s.row_height))
-                    .px(px(s.pad_small + s.tiny))
-                    .rounded(px(theme.radii.row))
-                    .flex()
-                    .items_center()
-                    .text_size(px(s.text_label))
-                    .cursor_pointer()
-                    .text_color(hsla(if active { c.text } else { c.faint }))
-                    .when(active, |el| el.bg(hsla(c.raised)))
-                    .when(!active, |el| {
-                        el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                    })
-                    .child(tab.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.misc_tab != tab {
-                            this.misc_tab = tab;
-                            this.read_misc(false, cx);
-                            cx.notify();
-                        }
-                    }))
-            }));
         let mut list = div()
             .id(SharedString::from(format!(
                 "misc-rows-{}",
@@ -1010,6 +1686,10 @@ impl SettingsWindow {
                         list = list.child(self.misc_row(index, row, cx));
                         index += 1;
                     }
+                    for window in &group.windows {
+                        list = list.child(self.budget_window(index, window, cx));
+                        index += 1;
+                    }
                     if routing
                         && let Some((roles, reason)) =
                             roomia_core::agent_limits::locked_roles(&group.name)
@@ -1022,13 +1702,25 @@ impl SettingsWindow {
                         list = list.child(self.sandbox_required_row(&group.name, limit.reason));
                     }
                 }
+                if !page.notices.is_empty() {
+                    list = list
+                        .child(
+                            self.settings_section_header(settings_budgets::text::notices_heading()),
+                        )
+                        .children(page.notices.iter().map(|notice| {
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(notice.clone())
+                        }));
+                }
             }
             Some(Ok(MiscData::Entries(entries))) => {
                 if entries.is_empty() {
                     list = list.child(if self.misc_tab == MiscTab::Accounts {
-                        "No registered accounts."
+                        words::no_registered_accounts()
                     } else {
-                        "No trusted workspaces."
+                        words::no_trusted_workspaces()
                     });
                 }
                 for (label, detail) in entries {
@@ -1049,7 +1741,7 @@ impl SettingsWindow {
                     );
                 }
             }
-            None => list = list.child("Reading…"),
+            None => list = list.child(words::reading()),
             Some(Err(_)) => {}
         }
         // Routing has a long list of options per agent: one chip per agent, one agent at a time.
@@ -1093,6 +1785,7 @@ impl SettingsWindow {
         };
         let command = match self.misc_tab {
             MiscTab::Accounts => Some("roomia account"),
+            MiscTab::Names => Some("roomia account rename <id> <name>"),
             MiscTab::Trust => Some("roomia trust"),
             _ => None,
         };
@@ -1102,7 +1795,6 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
-            .child(strip)
             .child(self.file_header(Page::Misc, cx))
             .when_some(agent_strip, |el, strip| el.child(strip))
             .when_some(command, |el, command| {
@@ -1117,13 +1809,12 @@ impl SettingsWindow {
                         .child(div().font(self.fonts.mono.clone()).child(command))
                         .when(self.misc_tab == MiscTab::Accounts, |el| {
                             el.child(
-                                button(theme, "copy-account-command", "Copy", false).on_click(
-                                    move |_, _, cx| {
+                                button(theme, "copy-account-command", words::copy(), false)
+                                    .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             command.to_owned(),
                                         ))
-                                    },
-                                ),
+                                    }),
                             )
                         }),
                 )
@@ -1152,7 +1843,7 @@ impl SettingsWindow {
             .text_size(px(s.text_label))
             .text_color(hsla(c.faint))
             .child(icon(Icon::Lock, s.text_small, c.faint))
-            .child(div().child(format!("Locked roles: {}", names.join(", "))))
+            .child(div().child(words::locked_roles(&names.join(", "))))
             .tooltip(wrapped_tip(
                 reason.to_owned().into(),
                 self.theme.clone(),
@@ -1176,7 +1867,7 @@ impl SettingsWindow {
             .text_size(px(s.text_label))
             .text_color(hsla(c.faint))
             .child(icon(Icon::Lock, s.text_small, c.faint))
-            .child(div().child("Sandbox: required"))
+            .child(div().child(words::sandbox_required()))
             .tooltip(wrapped_tip(
                 reason.to_owned().into(),
                 self.theme.clone(),
@@ -1184,6 +1875,213 @@ impl SettingsWindow {
                 360.,
             ))
             .into_any_element()
+    }
+
+    /// One budget window of an account: cap and ask threshold as a pair with one Save, and the
+    /// line that says where the effective value comes from.
+    fn budget_window(&self, index: usize, row: &BudgetRow, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        let (account, period) = (row.account.clone(), row.period);
+        let window_key = format!("{account}.{}", period.key());
+        let draft = self
+            .budget_draft
+            .as_ref()
+            .filter(|draft| draft.is(&account, period));
+        let mut field = |ask: bool| {
+            let key = format!("{window_key}_{}", if ask { "ask" } else { "cap" });
+            let field = BUDGET_FIELDS.iter().find(|field| {
+                field.key == format!("{}_{}", period.key(), if ask { "ask" } else { "cap" })
+            });
+            let saved = if ask { row.ask } else { row.cap };
+            let typed = draft.and_then(|draft| match ask {
+                true => draft.ask.clone(),
+                false => draft.cap.clone(),
+            });
+            let value = typed.unwrap_or_else(|| saved.map(|v| v.to_string()).unwrap_or_default());
+            let label = if ask {
+                settings_budgets::text::ask_label()
+            } else {
+                settings_budgets::text::cap_label()
+            };
+            let control = field.map(|field| {
+                let field = Row {
+                    unit: "%",
+                    ..*field
+                };
+                self.control(ControlKey::Misc(key.clone(), index), field, &value, cx)
+            });
+            div()
+                .flex_none()
+                .w(px(150.0))
+                .flex()
+                .flex_col()
+                .gap(px(s.tiny))
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(label),
+                )
+                .children(control)
+        };
+        let cap = field(false);
+        let ask = field(true);
+        let effective = match row.effective {
+            Some(value) => format!(
+                "{} {}%{}",
+                settings_budgets::text::effective(),
+                value.cap,
+                value.ask.map_or(String::new(), |ask| {
+                    words::budget_ask_percent(&ask.to_string())
+                })
+            ),
+            None => settings_budgets::text::none().to_owned(),
+        };
+        let provenance = row.provenance.text();
+        let ignored = matches!(
+            row.provenance,
+            settings_budgets::Provenance::IgnoredUntrusted { .. }
+        );
+        let error = self
+            .misc_error
+            .as_ref()
+            .filter(|(key, _)| *key == window_key)
+            .map(|(_, error)| error.clone());
+        let save = draft.is_some().then(|| {
+            let (account, window_key) = (account.clone(), window_key.clone());
+            button(
+                &self.theme,
+                ElementId::NamedInteger("budget-save".into(), index as u64),
+                settings_budgets::text::save(),
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.save_budget_pair(&account, period, &window_key, cx)
+            }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .py(px(s.pad_small))
+            .when(index > 0, |el| {
+                el.border_t_1().border_color(hsla(c.line_soft))
+            })
+            .child(
+                div()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(c.text))
+                    .child(format!("{account} · {}", period.label())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(s.pad_small))
+                    .child(cap)
+                    .child(ask)
+                    .children(save),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("budget-source-{window_key}")))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(if ignored { c.warn } else { c.muted }))
+                    .child(format!("{effective} · {provenance}"))
+                    .tooltip(wrapped_tip(
+                        row.explanation.clone().into(),
+                        self.theme.clone(),
+                        self.fonts.ui.clone(),
+                        360.,
+                    )),
+            )
+            .children(error.map(|error| {
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.bad))
+                    .child(error)
+            }))
+            .into_any_element()
+    }
+
+    /// Keeps a typed cap or ask in the draft of its window; nothing is written until Save.
+    fn draft_budget_field(&mut self, key: &str, text: String) -> bool {
+        let Some((account, field)) = key.split_once('.') else {
+            return false;
+        };
+        let Some((period, ask)) = settings_view::budget_field(field) else {
+            return false;
+        };
+        let draft = self
+            .budget_draft
+            .take()
+            .filter(|draft| draft.is(account, period))
+            .unwrap_or(BudgetDraft {
+                account: account.to_owned(),
+                period,
+                cap: None,
+                ask: None,
+            });
+        let mut draft = draft;
+        if ask {
+            draft.ask = Some(text);
+        } else {
+            draft.cap = Some(text);
+        }
+        self.budget_draft = Some(draft);
+        self.misc_error = None;
+        true
+    }
+
+    /// Saves cap and ask of one window together. A pair `validate_pair` refuses is not written;
+    /// the message shows under the window.
+    fn save_budget_pair(
+        &mut self,
+        account: &str,
+        period: Period,
+        window_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self
+            .budget_draft
+            .clone()
+            .filter(|draft| draft.is(account, period))
+        else {
+            return;
+        };
+        let saved = match &self.misc_read.as_ref().map(|read| &read.data) {
+            Some(Ok(MiscData::Editable(page))) => page
+                .groups
+                .iter()
+                .filter(|group| group.name == account)
+                .flat_map(|group| &group.windows)
+                .find(|row| row.period == period)
+                .map(|row| (row.cap, row.ask)),
+            _ => None,
+        };
+        let (saved_cap, saved_ask) = saved.unwrap_or_default();
+        let text = |typed: Option<String>, saved: Option<u8>| {
+            typed.unwrap_or_else(|| saved.map(|v| v.to_string()).unwrap_or_default())
+        };
+        let pair = settings_budgets::parse_percent(&text(draft.cap, saved_cap))
+            .and_then(|cap| {
+                settings_budgets::parse_percent(&text(draft.ask, saved_ask)).map(|ask| (cap, ask))
+            })
+            .and_then(|(cap, ask)| {
+                settings_budgets::validate_pair(period, cap, ask)?;
+                Ok((cap, ask))
+            });
+        match pair {
+            Ok((cap, ask)) => {
+                let action = MiscAction::budget_pair(account, period, cap, ask);
+                self.run_misc_action(action, false, cx);
+            }
+            Err(message) => {
+                self.misc_error = Some((window_key.to_owned(), message));
+                cx.notify();
+            }
+        }
     }
 
     fn misc_row(&self, index: usize, row: &MiscRow, cx: &mut Context<Self>) -> AnyElement {
@@ -1230,13 +2128,51 @@ impl SettingsWindow {
                     .child(error.clone()),
             );
         }
+        if let Some(menu) = &row.role {
+            if let Some(reason) = &menu.row.lowered_reason {
+                text = text.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(reason.clone()),
+                );
+            }
+            if !menu.row.senior_on && menu.row.effective == Role::Operator {
+                text = text.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(format!(
+                            "{} {}.",
+                            settings_roles::text::senior_off_note(),
+                            settings_roles::text::role_name(menu.row.default_role)
+                        )),
+                );
+            }
+            for restriction in &menu.row.restrictions {
+                text = text.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(restriction.clone()),
+                );
+            }
+        }
         if let Some(editor) = &row.rows {
             return self.model_rows(index, text, editor, row.editable, cx);
         }
         let control = if row.editable {
             let target = ControlKey::Misc(row.key.clone(), index);
-            match (&row.effort, ModelMenu::new(&row.models, &row.value)) {
-                (Some(menu), _) => {
+            match (
+                &row.role,
+                &row.effort,
+                ModelMenu::new(&row.models, &row.value),
+            ) {
+                (Some(menu), _, _) => {
+                    let shown = menu.shown_label();
+                    self.choice_control(&target, &shown, menu.current_value(), menu.choices(), cx)
+                }
+                (_, Some(menu), _) => {
                     let shown = if row.value.is_empty() {
                         "no default"
                     } else {
@@ -1246,7 +2182,7 @@ impl SettingsWindow {
                     self.choice_control(&target, shown, &row.value, choices, cx)
                 }
                 // A plan that lists models: a dropdown. No list: the text field, as before.
-                (None, Some(menu)) if row.field.key == "call_defaults.model" => {
+                (_, None, Some(menu)) if row.field.key == "call_defaults.model" => {
                     self.model_control(target, row, menu, cx)
                 }
                 _ => self.control(target, row.field, &row.value, cx),
@@ -1270,7 +2206,57 @@ impl SettingsWindow {
                     this.run_misc_action(action.clone(), false, cx);
                 }))
         });
-        self.row_frame(index, text, reset, control)
+        let frame = self.row_frame(index, text, reset, control);
+        if let Some(menu) = &row.role {
+            return div()
+                .flex()
+                .flex_col()
+                .child(frame)
+                .child(self.role_summaries_card(&menu.row.agent))
+                .into_any_element();
+        }
+        frame
+    }
+
+    /// The three fixed role descriptions (Intern, Junior, Senior) under an agent's role dropdown.
+    fn role_summaries_card(&self, agent: &str) -> AnyElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .id(SharedString::from(format!("role-summaries-{agent}")))
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .mb(px(12.0))
+            .p(px(s.pad_small))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.line_soft))
+            .bg(hsla(c.raised))
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.muted))
+                    .child(settings_roles::text::role_descriptions_heading()),
+            )
+            .children(RoleSummary::all().into_iter().map(|summary| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(px(s.small))
+                    .text_size(px(s.text_small))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.text))
+                            .child(settings_roles::text::role_name(summary.role)),
+                    )
+                    .child(div().text_color(hsla(c.muted)).child(summary.description()))
+            }))
+            .into_any_element()
     }
 
     /// OpenCode's Default models: the setting's text, one line per model, and Add row.
@@ -1290,7 +2276,7 @@ impl SettingsWindow {
             .collect();
         let add = (editable && editor.can_add()).then(|| {
             div().flex().child(
-                button(&theme, "model-row-add", "Add row", false)
+                button(&theme, "model-row-add", words::add_row(), false)
                     .on_click(cx.listener(|this, _, _, cx| this.edit_model_rows(RowEdit::Add, cx))),
             )
         });
@@ -1308,7 +2294,7 @@ impl SettingsWindow {
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.faint))
-                        .child("no default"),
+                        .child(words::no_default()),
                 )
             })
             .children(lines)
@@ -1390,13 +2376,17 @@ impl SettingsWindow {
                 let variants = std::iter::once("")
                     .chain(variants)
                     .map(|name| {
-                        let label = if name.is_empty() { "default" } else { name };
+                        let label = if name.is_empty() {
+                            words::default()
+                        } else {
+                            name
+                        };
                         let edit = RowEdit::Variant(line, name.to_owned());
                         (label.to_owned(), edit, false, None)
                     })
                     .collect();
                 let shown = if variant.is_empty() {
-                    "default"
+                    words::default()
                 } else {
                     variant
                 };
@@ -1418,14 +2408,14 @@ impl SettingsWindow {
                     .border_color(hsla(c.line))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.muted))
-                    .child("free"),
+                    .child(words::free()),
             );
         }
         if editable {
             for (name, label, edit) in [
                 ("up", "↑", RowEdit::Up(line)),
                 ("down", "↓", RowEdit::Down(line)),
-                ("remove", "Remove", RowEdit::Remove(line)),
+                ("remove", words::remove(), RowEdit::Remove(line)),
             ] {
                 let id = ElementId::NamedInteger(
                     SharedString::from(format!("model-row-{name}")),
@@ -1500,7 +2490,7 @@ impl SettingsWindow {
                                     div()
                                         .text_size(px(s.text_small))
                                         .text_color(hsla(c.faint))
-                                        .child("free"),
+                                        .child(words::free()),
                                 )
                             })
                     }),
@@ -1552,22 +2542,36 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             let job = action.clone();
             let wanted = source.clone();
-            let (result, read) = cx
+            let (result, read, gate) = cx
                 .background_executor()
                 .spawn(async move {
                     let Ok(MiscData::Editable(page)) = &current.data else {
-                        return (Ok(()), None);
+                        return (Ok(()), None, None);
                     };
+                    match job.senior_gate(page, keep_mine) {
+                        Ok(Some(held)) => return (Ok(()), None, Some(held)),
+                        Ok(None) => {}
+                        Err(error) => return (Err(error), None, None),
+                    }
                     let result = job.run(page, keep_mine);
                     let read = result.is_ok().then(|| Arc::new(wanted.read()));
-                    (result, read)
+                    (result, read, None)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.view.busy = false;
+                if let Some((agents, seen)) = gate {
+                    app.ask_senior(PendingEdit::Routing(action), agents, seen, cx);
+                    return;
+                }
                 if app.view.page == Page::Misc && app.misc_read_id == read_id {
                     match result {
                         Ok(()) => {
+                            if app.budget_draft.as_ref().is_some_and(|draft| {
+                                action.key == format!("{}.{}", draft.account, draft.period.key())
+                            }) {
+                                app.budget_draft = None;
+                            }
                             app.misc_read = read;
                             app.effort_note = reset.map(|reset| {
                                 let note = reset.note();
@@ -1609,11 +2613,7 @@ impl SettingsWindow {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let hidden = self
-            .main
-            .upgrade()
-            .map(|main| main.read(cx).hidden_room_labels())
-            .unwrap_or_default();
+        let hidden = self.hidden_rooms.clone();
         div()
             .flex()
             .flex_col()
@@ -1662,15 +2662,30 @@ impl SettingsWindow {
     }
 
     /// A page for one file: its title and header, then a row per setting.
-    fn file_page(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+    fn file_page(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
+        let page = sub.page();
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let rows: Vec<Row> = match page {
+        // The index stays the row's place in the whole page, so a split keeps every row's id.
+        let rows: Vec<(usize, Row)> = match page {
             Page::General => settings_view::general_rows(self.settings_file.as_ref()),
             _ => settings_view::appearance_rows(self.appearance_file.as_ref()),
-        };
-        let list = div()
+        }
+        .into_iter()
+        .enumerate()
+        .filter(|(_, row)| match sub {
+            SubTab::ThemeSelection => row.key == THEME_FILE_KEY,
+            SubTab::SelectedTheme => row.key != THEME_FILE_KEY,
+            // The settings.json rows split by key prefix (`settings_key_sub_tab`), so a split
+            // keeps every row's id.
+            SubTab::AppAndRooms
+            | SubTab::NotificationsAndTerminal
+            | SubTab::AdvancedAppSettings => settings_view::settings_key_sub_tab(row.key) == sub,
+            _ => true,
+        })
+        .collect();
+        let mut list = div()
             .id(SharedString::from(format!(
                 "settings-rows-{}",
                 page.label()
@@ -1682,9 +2697,12 @@ impl SettingsWindow {
             .pb(px(s.pad))
             .children(
                 rows.into_iter()
-                    .enumerate()
                     .map(|(index, row)| self.setting_row(page, index, row, cx)),
             );
+        // The rooms hidden from the sidebar used to be the Rooms tab; they live under App and rooms.
+        if sub == SubTab::AppAndRooms {
+            list = list.child(self.hidden_rooms_section(cx));
+        }
         div()
             .flex_1()
             .min_h_0()
@@ -1699,7 +2717,7 @@ impl SettingsWindow {
                     .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child(page.label()),
+                    .child(sub.label()),
             )
             .child(self.file_header(page, cx))
             .child(list)
@@ -1708,7 +2726,7 @@ impl SettingsWindow {
 
     /// The Performance page: `level` of hardware.toml, the Graphics card row (a settings.json
     /// key), then the `[custom]` knob pins under a Custom header.
-    fn performance_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn performance_page(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -1724,9 +2742,12 @@ impl SettingsWindow {
             .into_iter()
             .enumerate()
         {
+            if (row.key == settings_view::GPU_KEY) != (sub == SubTab::GraphicsCard) {
+                continue;
+            }
             if row.key.starts_with("custom.") && !custom_header_shown {
                 custom_header_shown = true;
-                list = list.child(self.settings_section_header("Custom overrides"));
+                list = list.child(self.settings_section_header(words::custom_overrides()));
             }
             list = list.child(self.setting_row(Page::Performance, index, row, cx));
         }
@@ -1736,7 +2757,7 @@ impl SettingsWindow {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        if !status.is_empty() {
+        if !status.is_empty() && sub == SubTab::Hardware {
             list = list.child(
                 div()
                     .text_size(px(s.text_small))
@@ -1758,7 +2779,7 @@ impl SettingsWindow {
                     .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child(Page::Performance.label()),
+                    .child(sub.label()),
             )
             .child(self.file_header(Page::Performance, cx))
             .child(list)
@@ -1767,7 +2788,7 @@ impl SettingsWindow {
 
     fn page_path(&self, page: Page) -> Option<PathBuf> {
         match page {
-            Page::General => self.settings_path.clone(),
+            Page::General | Page::Models => self.settings_path.clone(),
             Page::Appearance => self.theme_path.clone(),
             Page::Performance => self.hardware_path.clone(),
             Page::Room => match &self.room_page {
@@ -1775,13 +2796,13 @@ impl SettingsWindow {
                 _ => None,
             },
             Page::Misc => self.misc_read.as_ref()?.path.clone(),
-            Page::Rooms | Page::About => None,
+            Page::About => None,
         }
     }
 
     /// Path, Open in editor, Reload and a status line (saved, changed on disk, or why the file is
     /// not applied).
-    fn file_header(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn file_header(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -1791,43 +2812,43 @@ impl SettingsWindow {
             (Some(path), _) if page == Page::Misc => path.display().to_string().into(),
             (Some(path), _) => self.short(path).into(),
             (None, Some(room)) if page == Page::Room => self.short(room).into(),
-            (None, None) if page == Page::Room => "no room selected in the main window".into(),
+            (None, None) if page == Page::Room => words::no_room_selected().into(),
             (None, _) if page == Page::Misc => SharedString::default(),
-            (None, _) => "no config folder (HOME or XDG_CONFIG_HOME is not set)".into(),
+            (None, _) => words::no_config_folder_env().into(),
         };
         let (status, color): (Option<String>, _) = match self.view.status.clone() {
-            Some(Status::Saved(label)) => (Some(format!("Saved: {label}.")), c.good),
-            Some(Status::Done(done)) => (Some(format!("Saved: {done}.")), c.good),
+            Some(Status::Saved(label)) => (Some(words::saved(label)), c.good),
+            Some(Status::Done(done)) => (Some(words::saved(&done)), c.good),
             // A file read again that still fails says so, not only that it was read.
             Some(Status::Reloaded) => match self.file_problem(page) {
                 Some(problem) => (Some(problem), c.bad),
-                None => (Some("Read again from disk.".into()), c.faint),
+                None => (Some(words::read_again().into()), c.faint),
             },
             Some(Status::Problem(problem)) => (Some(problem), c.bad),
-            Some(Status::Conflict { .. }) => (
-                Some("The file changed on disk since it was read.".into()),
-                c.warn,
-            ),
-            Some(Status::RoomConflict(_)) => (
-                Some("The room's files changed on disk since they were read.".into()),
-                c.warn,
-            ),
-            Some(Status::MiscConflict(_)) => (
-                Some("The settings changed on disk since they were read.".into()),
-                c.warn,
-            ),
+            Some(Status::Conflict { .. }) => (Some(words::file_changed_on_disk().into()), c.warn),
+            Some(Status::RoomConflict(_)) => {
+                (Some(words::room_files_changed_on_disk().into()), c.warn)
+            }
+            Some(Status::MiscConflict(_) | Status::ModelsConflict(_)) => {
+                (Some(words::settings_changed_on_disk().into()), c.warn)
+            }
             None => (self.file_problem(page), c.bad),
         };
         let conflict = matches!(
             self.view.status,
-            Some(Status::Conflict { .. } | Status::RoomConflict(_) | Status::MiscConflict(_))
+            Some(
+                Status::Conflict { .. }
+                    | Status::RoomConflict(_)
+                    | Status::MiscConflict(_)
+                    | Status::ModelsConflict(_)
+            )
         );
         let note = match page {
-            Page::General => self
+            Page::General | Page::Models => self
                 .settings_file
                 .as_ref()
                 .filter(|file| !file.unknown().is_empty())
-                .map(|file| format!("Kept as written, not read: {}.", file.unknown().join(", "))),
+                .map(|file| words::kept_as_written(&file.unknown().join(", "))),
             _ => None,
         }
         .or_else(|| {
@@ -1838,15 +2859,21 @@ impl SettingsWindow {
                         path.is_some()
                             && matches!(
                                 self.misc_tab,
-                                MiscTab::Budgets | MiscTab::Routing | MiscTab::Debug
+                                MiscTab::Budgets
+                                    | MiscTab::Routing
+                                    | MiscTab::Names
+                                    | MiscTab::Debug
                             )
                     }
                     _ => true,
                 };
-            missing.then(|| "No file yet: the first save creates it.".to_owned())
+            missing.then(|| words::no_file_yet().to_owned())
         });
         let open_path = path.clone();
-        let titled = matches!(page, Page::General | Page::Appearance | Page::Performance);
+        let titled = matches!(
+            page,
+            Page::General | Page::Models | Page::Appearance | Page::Performance
+        );
         let header_pad_y = s.pad_small + s.tiny;
         div()
             .flex_none()
@@ -1885,17 +2912,24 @@ impl SettingsWindow {
                                 && matches!(self.misc_tab, MiscTab::Accounts | MiscTab::Trust)),
                         |el| {
                             el.child(
-                                button(&theme, "settings-open-file", "Open in editor", false)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                button(
+                                    &theme,
+                                    "settings-open-file",
+                                    words::open_in_editor(),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |_, _, _, cx| {
                                         if let Some(path) = &open_path {
                                             cx.open_with_system(path);
                                         }
-                                    })),
+                                    },
+                                )),
                             )
                         },
                     )
                     .child(
-                        button(&theme, "settings-reload", "Reload", false).on_click(
+                        button(&theme, "settings-reload", words::reload(), false).on_click(
                             cx.listener(move |this, _, _, cx| this.reload_page(page, cx)),
                         ),
                     ),
@@ -1911,13 +2945,13 @@ impl SettingsWindow {
                         .child(status)
                         .when(conflict, |el| {
                             el.child(
-                                button(&theme, "settings-conflict-reload", "Reload", false)
+                                button(&theme, "settings-conflict-reload", words::reload(), false)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.reload_page(page, cx)
                                     })),
                             )
                             .child(
-                                button(&theme, "settings-conflict-keep", "Keep mine", true)
+                                button(&theme, "settings-conflict-keep", words::keep_mine(), true)
                                     .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
                             )
                         }),
@@ -1950,10 +2984,10 @@ impl SettingsWindow {
     /// Why the page's file is not in use, when it is not.
     fn file_problem(&self, page: Page) -> Option<String> {
         match page {
-            Page::General => self
+            Page::General | Page::Models => self
                 .settings_problem
                 .as_ref()
-                .map(|problem| format!("Not applied, the last good settings stay: {problem}")),
+                .map(|problem| words::not_applied(problem)),
             Page::Appearance => self.theme_note.problem().map(Problem::notice),
             Page::Performance => (!self.hardware.warnings.is_empty())
                 .then(|| format!("hardware.toml: {}", self.hardware.warnings.join("; "))),
@@ -1962,7 +2996,7 @@ impl SettingsWindow {
                 _ => None,
             },
             Page::Misc => self.misc_read.as_ref()?.data.as_ref().err().cloned(),
-            Page::Rooms | Page::About => None,
+            Page::About => None,
         }
     }
 
@@ -2018,7 +3052,7 @@ impl SettingsWindow {
         let (value, explicit) = self.row_value(page, row.key);
         let key = row.key;
         let help = if key == THEME_FILE_KEY && self.theme_overridden {
-            "The app is using the theme passed with --theme."
+            words::theme_overridden()
         } else {
             row.help
         };
@@ -2069,7 +3103,7 @@ impl SettingsWindow {
                             div()
                                 .text_size(px(s.text_small))
                                 .text_color(hsla(c.faint))
-                                .child("applies after restart"),
+                                .child(words::applies_after_restart()),
                         )
                     }),
             )
@@ -2101,7 +3135,7 @@ impl SettingsWindow {
             .text_size(px(s.text_small))
             .text_color(hsla(c.accent_2))
             .hover(|style| style.text_color(hsla(c.text)))
-            .child("Reset")
+            .child(words::reset())
     }
 
     /// A setting row: its text, the Reset link when there is one, and its control.
@@ -2128,12 +3162,12 @@ impl SettingsWindow {
     }
 
     /// The Room page: the room's file header, its profile bar and a row per setting.
-    fn room_page_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn room_page_view(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let waiting = if self.room.is_none() {
-            "No room is selected in the main window. Select one, then click the gear again."
+            words::room_none_selected()
         } else {
-            "Reading the room…"
+            words::reading_room()
         };
         let page = div()
             .flex_1()
@@ -2143,10 +3177,10 @@ impl SettingsWindow {
             .bg(hsla(theme.backdrop(theme.colors.base)))
             .child(self.file_header(Page::Room, cx));
         let page = match &self.room_page {
-            Some(Ok(room)) => page
+            Some(Ok(room)) if sub == SubTab::ProfileFile => page
                 .child(self.room_bar(room, cx))
-                .children(self.switch_dialog(room, cx))
-                .child(self.room_rows(room, cx)),
+                .children(self.switch_dialog(room, cx)),
+            Some(Ok(room)) => page.child(self.room_rows(room, cx)),
             // The header says why.
             Some(Err(_)) => page,
             None => page.child(later(&theme, waiting)),
@@ -2164,7 +3198,7 @@ impl SettingsWindow {
         let open = self.dropdown.open() == Some(card);
         let current = match &page.profile {
             Some(name) => name.clone(),
-            None => "no profile".to_owned(),
+            None => words::no_profile().to_owned(),
         };
         let has_profiles = !page.profiles.is_empty();
         let placeholder = page.profile.is_none();
@@ -2180,8 +3214,15 @@ impl SettingsWindow {
         if open {
             profile = profile.child(deferred(self.profile_menu(page, cx)).with_priority(1));
         }
-        let reset_all = (page.differs() && page.profile.is_some())
-            .then(|| self.action_button("reset-all", "Reset all", false, RoomAction::ResetAll, cx));
+        let reset_all = (page.differs() && page.profile.is_some()).then(|| {
+            self.action_button(
+                "reset-all",
+                words::reset_all(),
+                false,
+                RoomAction::ResetAll,
+                cx,
+            )
+        });
         let saving = self
             .view
             .editing
@@ -2198,9 +3239,14 @@ impl SettingsWindow {
                 this.settings_input_focus.focus(window, cx);
                 cx.notify();
             });
-            button(&theme, "room-save-as", "Save as profile…", false)
-                .on_click(start)
-                .into_any_element()
+            button(
+                &theme,
+                "room-save-as",
+                words::save_as_profile_ellipsis(),
+                false,
+            )
+            .on_click(start)
+            .into_any_element()
         };
         div()
             .flex_none()
@@ -2236,7 +3282,7 @@ impl SettingsWindow {
                 let name = if profile.valid {
                     profile.name.clone()
                 } else {
-                    format!("{} (invalid)", profile.name)
+                    words::profile_invalid(&profile.name)
                 };
                 let picked = profile.clone();
                 let id = ElementId::NamedInteger("room-profile".into(), index as u64);
@@ -2269,19 +3315,19 @@ impl SettingsWindow {
         let s = &theme.sizes;
         let c = &theme.colors;
         let question = match &page.profile {
-            Some(current) => format!("Move this room from profile {current} to {name}?"),
-            None => format!("Put this room on profile {name}?"),
+            Some(current) => words::switch_move_profile(current, &name),
+            None => words::switch_put_profile(&name),
         };
         let keep = RoomAction::Keep(name.clone());
-        let keep = self.action_button("switch-keep", "Keep this room's values", false, keep, cx);
-        let apply_label = format!("Apply profile {name}");
+        let keep = self.action_button("switch-keep", words::keep_room_values(), false, keep, cx);
+        let apply_label = words::apply_profile(&name);
         let apply = RoomAction::Apply(name);
         let apply = self.action_button("switch-apply", apply_label, true, apply, cx);
         let on_cancel = cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
             this.view.switch_to = None;
             cx.notify();
         });
-        let cancel = button(&theme, "switch-cancel", "Cancel", false).on_click(on_cancel);
+        let cancel = button(&theme, "switch-cancel", words::cancel(), false).on_click(on_cancel);
         Some(
             div()
                 .flex_none()
@@ -2300,7 +3346,7 @@ impl SettingsWindow {
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
-                        .child(SWITCH_HELP),
+                        .child(words::switch_help()),
                 )
                 .child(
                     div()
@@ -2378,18 +3424,18 @@ impl SettingsWindow {
             None => (SharedString::from(setting.key.clone()), "", false),
         };
         let mut hover = match (&page.profile, &setting.profile_default) {
-            (None, _) => "No profile to compare with.".to_owned(),
-            (Some(name), None) => format!("Profile {name} does not set it."),
+            (None, _) => words::no_profile_to_compare().to_owned(),
+            (Some(name), None) => words::profile_does_not_set(name),
             (Some(name), Some(value)) => match room_value(Some(value)) {
-                text if text.is_empty() => format!("Profile {name}: (empty)"),
-                text => format!("Profile {name}: {text}"),
+                text if text.is_empty() => words::profile_empty(name),
+                text => words::profile_value(name, &text),
             },
         };
         if setting.leader_may_change {
-            hover = format!("{hover}\nThe profile lets the leader change it.");
+            hover = format!("{hover}\n{}", words::profile_leader_may_change());
         }
         if let Some(change) = page.last_change.get(&setting.key) {
-            hover = format!("{hover}\nLast change: {change}");
+            hover = format!("{hover}\n{}", words::last_change(change));
         }
         let key = setting.key.clone();
         let id = ElementId::NamedInteger("room-setting".into(), index as u64);
@@ -2430,9 +3476,24 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
         let key = target.key();
+        // The typed controls: a row whose kind has one is drawn by it. Budget cap and ask are
+        // saved as a pair, so they keep the text field.
+        let paired = matches!(target, ControlKey::Misc(..)) && self.misc_tab == MiscTab::Budgets;
+        if !paired {
+            match settings_view::row_control(&row) {
+                Control::Switch => return self.switch_row(&target, value, cx),
+                Control::DropdownOther | Control::Dropdown => {
+                    return self.dropdown_row(&target, row, value, cx);
+                }
+                Control::Checkboxes => return self.checkbox_row(&target, row, value, cx),
+                Control::OrderedList => return self.ordered_row(&target, row, value, cx),
+                Control::Number { .. } if settings_view::number_state(&row, value).is_some() => {
+                    return self.number_row(&target, row, value, cx);
+                }
+                _ => {}
+            }
+        }
         match row.kind {
             RowKind::Toggle => {
                 let on = value == "true";
@@ -2442,14 +3503,18 @@ impl SettingsWindow {
                     }))
                     .into_any_element()
             }
-            RowKind::Choice(words) => {
+            RowKind::Choice(options) => {
                 // An unset icon style shows the icon job's default.
-                let shown = if value.is_empty() { "default" } else { value };
+                let shown = if value.is_empty() {
+                    words::default()
+                } else {
+                    value
+                };
                 self.choice_control(
                     &target,
                     shown,
                     value,
-                    words.iter().map(|&word| (word, word)),
+                    options.iter().map(|&word| (word, word)),
                     cx,
                 )
             }
@@ -2467,83 +3532,392 @@ impl SettingsWindow {
                 self.choice_control(&target, shown, value, choices, cx)
             }
             RowKind::Whole | RowKind::Decimal | RowKind::Text | RowKind::List => {
-                let editing = self
-                    .view
-                    .editing
-                    .as_ref()
-                    .filter(|(editing, _)| editing == key)
-                    .map(|(_, input)| input.split());
-                let unit = row.unit;
-                let shown = value.to_owned();
-                let input_key = key.to_owned();
-                div()
-                    .id(SharedString::from(format!("input-{key}")))
-                    .h(px(s.button + s.small))
-                    .px(px(s.pad_small))
-                    .flex()
-                    .items_center()
-                    .gap(px(s.tiny))
-                    .rounded(px(theme.radii.button))
-                    .border_1()
-                    .border_color(hsla(if editing.is_some() { c.accent } else { c.line }))
-                    .cursor_text()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(s.text_label))
-                    .font(self.fonts.mono.clone())
-                    .map(|el| match &editing {
-                        Some((before, after)) => el
-                            .child(before.clone())
-                            .child(div().w(px(1.)).h(px(s.text_label)).bg(hsla(c.accent_2)))
-                            .child(after.clone())
-                            .child(div().flex_1()),
-                        None => el.child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_color(hsla(if shown.is_empty() { c.faint } else { c.text }))
-                                .child(if shown.is_empty() {
-                                    "(empty)".to_owned()
-                                } else {
-                                    shown.clone()
-                                }),
-                        ),
-                    })
-                    .when(!unit.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(c.faint))
-                                .child(unit),
-                        )
-                    })
-                    .when(editing.is_some(), |el| {
-                        el.track_focus(&self.settings_input_focus)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            if this
-                                .view
-                                .editing
-                                .as_ref()
-                                .is_none_or(|(editing, _)| *editing != input_key)
-                            {
-                                this.view.editing =
-                                    Some((input_key.clone(), LineInput::new(&shown)));
-                            }
-                            this.settings_input_focus.focus(window, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        this.settings_input_key(&target, row, event, cx)
-                    }))
-                    .into_any_element()
+                self.text_field(&target, row, value, value, cx)
             }
         }
+    }
+
+    /// The plain text field a row keeps when its kind has no typed control (and the add box of
+    /// an ordered list). `shown` is the text when not editing; `seed` starts the input on click.
+    fn text_field(
+        &self,
+        target: &ControlKey,
+        row: Row,
+        shown: &str,
+        seed: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let key = target.key();
+        let editing = self
+            .view
+            .editing
+            .as_ref()
+            .filter(|(editing, _)| editing == key)
+            .map(|(_, input)| input.split());
+        let unit = row.unit;
+        let shown = shown.to_owned();
+        let seed = seed.to_owned();
+        let input_key = key.to_owned();
+        let target = target.clone();
+        div()
+            .id(SharedString::from(format!("input-{key}")))
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(if editing.is_some() { c.accent } else { c.line }))
+            .cursor_text()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(s.text_label))
+            .font(self.fonts.mono.clone())
+            .map(|el| match &editing {
+                Some((before, after)) => el
+                    .child(before.clone())
+                    .child(div().w(px(1.)).h(px(s.text_label)).bg(hsla(c.accent_2)))
+                    .child(after.clone())
+                    .child(div().flex_1()),
+                None => el.child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_color(hsla(if shown.is_empty() { c.faint } else { c.text }))
+                        .child(if shown.is_empty() {
+                            words::empty().to_owned()
+                        } else {
+                            shown.clone()
+                        }),
+                ),
+            })
+            .when(!unit.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(unit),
+                )
+            })
+            .when(editing.is_some(), |el| {
+                el.track_focus(&self.settings_input_focus)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if this
+                        .view
+                        .editing
+                        .as_ref()
+                        .is_none_or(|(editing, _)| *editing != input_key)
+                    {
+                        this.view.editing = Some((input_key.clone(), LineInput::new(&seed)));
+                    }
+                    this.settings_input_focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                this.settings_input_key(&target, row, event, cx)
+            }))
+            .into_any_element()
+    }
+
+    /// The value a row shows now, for controls that rebuild their state at save time.
+    fn control_value(&self, target: &ControlKey) -> String {
+        match target {
+            ControlKey::Fixed(Page::Room, key) => self
+                .room_page
+                .as_ref()
+                .and_then(|page| page.as_ref().ok())
+                .and_then(|page| page.rows.iter().find(|setting| setting.key == *key))
+                .map_or_else(String::new, |setting| room_value(setting.value.as_ref())),
+            ControlKey::Fixed(page, key) => self.row_value(*page, key).0,
+            ControlKey::Misc(key, _) => self
+                .misc_read
+                .as_ref()
+                .and_then(|read| match &read.data {
+                    Ok(MiscData::Editable(page)) => page
+                        .groups
+                        .iter()
+                        .flat_map(|group| &group.rows)
+                        .find(|row| row.key == *key)
+                        .map(|row| row.value.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// A boolean row: the switch writes the same `true`/`false` text the toggle did.
+    fn switch_row(&self, target: &ControlKey, value: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let on = value == "true";
+        let entity = cx.entity().downgrade();
+        let target = target.clone();
+        settings_controls::switch_control(
+            &theme,
+            SharedString::from(format!("switch-{}", target.key())),
+            on,
+            move |SwitchEvent::Toggled, _, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.save_control(&target, Value::Bool(!on), cx);
+                });
+            },
+        )
+        .into_any_element()
+    }
+
+    /// A fixed-choice row (and the theme file): the dropdown with an Other entry. Other's text is
+    /// the row's plain text field, so it types and saves exactly like one.
+    fn dropdown_row(
+        &self,
+        target: &ControlKey,
+        row: Row,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let key = target.key().to_owned();
+        let mut choices = settings_view::row_choices(&row);
+        if row.kind == RowKind::ThemeFile {
+            choices.extend(
+                self.theme_files
+                    .iter()
+                    .map(|name| Choice::new(name, theme::file_label(name), true)),
+            );
+        }
+        let mut state = DropdownOtherState::new(value, &choices);
+        let editing = self
+            .view
+            .editing
+            .as_ref()
+            .is_some_and(|(editing, _)| *editing == key);
+        if editing {
+            // Other picked with its text open: show the typed text in the box.
+            state.choose_other();
+            if let Some((_, input)) = &self.view.editing {
+                state.edit_text(&input.text());
+            }
+        }
+        let open = self.dropdown.open() == Some(target.card());
+        let card = target.card();
+        let entity = cx.entity().downgrade();
+        let target = target.clone();
+        let saved = value.to_owned();
+        let event_key = key.clone();
+        let on_event = move |event: DropdownEvent, window: &mut Window, cx: &mut gpui::App| {
+            // What Other's box shows for the saved value, for when its text opens.
+            let other_text = || {
+                let mut probe = DropdownOtherState::new(&saved, &choices);
+                probe.choose_other();
+                probe.value().to_owned()
+            };
+            match event {
+                DropdownEvent::ToggleMenu => {
+                    let _ =
+                        entity.update(cx, |this, cx| this.toggle_dropdown(card, true, window, cx));
+                }
+                DropdownEvent::Picked(picked) => {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.close_dropdown(cx);
+                        if this
+                            .view
+                            .editing
+                            .as_ref()
+                            .is_some_and(|(editing, _)| *editing == event_key)
+                        {
+                            this.view.editing = None;
+                        }
+                        this.save_control(&target, Value::Text(picked), cx);
+                    });
+                }
+                DropdownEvent::PickedOther | DropdownEvent::FocusText => {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.close_dropdown(cx);
+                        if this
+                            .view
+                            .editing
+                            .as_ref()
+                            .is_none_or(|(editing, _)| *editing != event_key)
+                        {
+                            this.view.editing =
+                                Some((event_key.clone(), LineInput::new(&other_text())));
+                        }
+                        this.settings_input_focus.focus(window, cx);
+                        cx.notify();
+                    });
+                }
+            }
+        };
+        settings_controls::dropdown_other(&theme, &key, &state, open, editing, on_event)
+            .into_any_element()
+    }
+
+    /// A list row with a closed set of values: one checkbox per choice, unknown saved values kept
+    /// as extra rows. Toggling saves the whole list at once.
+    fn checkbox_row(
+        &self,
+        target: &ControlKey,
+        row: Row,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let key = target.key().to_owned();
+        let choices = settings_view::row_choices(&row);
+        let state = CheckboxState::new(&settings_view::list_items(value), &choices);
+        let expanded = self.view.expanded.get(&key).copied().unwrap_or(true);
+        let entity = cx.entity().downgrade();
+        let on_header = {
+            let entity = entity.clone();
+            let key = key.clone();
+            move |GroupEvent::Toggled, _: &mut Window, cx: &mut gpui::App| {
+                let _ = entity.update(cx, |this, cx| {
+                    let open = this.view.expanded.entry(key.clone()).or_insert(true);
+                    *open = !*open;
+                    cx.notify();
+                });
+            }
+        };
+        let on_event = {
+            let entity = entity.clone();
+            let target = target.clone();
+            move |event: CheckboxEvent, _: &mut Window, cx: &mut gpui::App| {
+                let CheckboxEvent::Toggled(index) = event;
+                let _ = entity.update(cx, |this, cx| {
+                    let value = this.control_value(&target);
+                    let mut state =
+                        CheckboxState::new(&settings_view::list_items(&value), &choices);
+                    let Some(value) = state.rows().get(index).map(|row| row.value.clone()) else {
+                        return;
+                    };
+                    state.toggle(&value);
+                    this.save_control(&target, Value::List(state.values()), cx);
+                });
+            }
+        };
+        settings_controls::checkbox_group(
+            &theme, &key, row.label, &state, expanded, on_header, on_event,
+        )
+        .into_any_element()
+    }
+
+    /// A free list row: the items in order, each removable and movable; the text field under it
+    /// adds one item on Enter.
+    fn ordered_row(
+        &self,
+        target: &ControlKey,
+        row: Row,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let key = target.key().to_owned();
+        let state = OrderedListState::new(&settings_view::list_items(value));
+        let entity = cx.entity().downgrade();
+        let event_target = target.clone();
+        let on_event = move |event: OrderedListEvent, _: &mut Window, cx: &mut gpui::App| {
+            let _ = entity.update(cx, |this, cx| {
+                let value = this.control_value(&event_target);
+                let mut state = OrderedListState::new(&settings_view::list_items(&value));
+                match event {
+                    OrderedListEvent::MovedUp(index) => state.move_up(index),
+                    OrderedListEvent::MovedDown(index) => state.move_down(index),
+                    OrderedListEvent::Removed(index) => state.remove(index),
+                    OrderedListEvent::Focused(_) => return,
+                }
+                this.save_control(&event_target, Value::List(state.items().to_vec()), cx);
+            });
+        };
+        let list = settings_controls::ordered_list(&theme, &key, &state, None, on_event);
+        let add = self.text_field(target, row, "", "", cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(theme.sizes.tiny))
+            .child(list)
+            .child(add)
+            .into_any_element()
+    }
+
+    /// A size or duration row: the number field with its unit; the text box inside edits the
+    /// shown number and Enter saves it, like the plain field did.
+    fn number_row(
+        &self,
+        target: &ControlKey,
+        row: Row,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let key = target.key().to_owned();
+        let Some(state) = settings_view::number_state(&row, value) else {
+            return self.text_field(target, row, value, value, cx);
+        };
+        let editing = self
+            .view
+            .editing
+            .as_ref()
+            .is_some_and(|(editing, _)| *editing == key);
+        let can_decrement = number_step(&state, false).is_some();
+        let can_increment = number_step(&state, true).is_some();
+        let seed = state.display_value().to_string();
+        let entity = cx.entity().downgrade();
+        let event_key = key.clone();
+        let event_target = target.clone();
+        let target = target.clone();
+        let on_event =
+            move |event: NumberEvent, window: &mut Window, cx: &mut gpui::App| match event {
+                NumberEvent::Decrement | NumberEvent::Increment => {
+                    let up = matches!(event, NumberEvent::Increment);
+                    let _ = entity.update(cx, |this, cx| {
+                        let value = this.control_value(&event_target);
+                        if let Some(state) = settings_view::number_state(&row, &value)
+                            && let Some(stored) = number_step(&state, up)
+                        {
+                            this.save_control(&event_target, Value::Whole(stored), cx);
+                        }
+                    });
+                }
+                NumberEvent::FocusText => {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this
+                            .view
+                            .editing
+                            .as_ref()
+                            .is_none_or(|(editing, _)| *editing != event_key)
+                        {
+                            this.view.editing = Some((event_key.clone(), LineInput::new(&seed)));
+                        }
+                        this.settings_input_focus.focus(window, cx);
+                        cx.notify();
+                    });
+                }
+            };
+        let field = settings_controls::number_field(
+            &theme,
+            &key,
+            &state,
+            editing,
+            can_decrement,
+            can_increment,
+            on_event,
+        );
+        div()
+            .id(SharedString::from(format!("number-{key}")))
+            .when(editing, |el| el.track_focus(&self.settings_input_focus))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                this.settings_input_key(&target, row, event, cx)
+            }))
+            .child(field)
+            .into_any_element()
     }
 
     /// The Default model row: a dropdown of the agent's models, or the text input once "Other..."
@@ -2600,14 +3974,17 @@ impl SettingsWindow {
         )
         .children(menu.entries().iter().enumerate().map(|(index, entry)| {
             let (label, detail) = match entry {
-                ModelEntry::NoDefault => ("No default".to_owned(), String::new()),
+                ModelEntry::NoDefault => (words::no_default_cap().to_owned(), String::new()),
                 ModelEntry::Model(model) => {
                     let tier = model.tier.map(|tier| tier.label());
                     let detail: Vec<&str> = tier.into_iter().chain(model.reason).collect();
                     (model.label.clone(), detail.join(", "))
                 }
                 ModelEntry::Custom(id) => (id.clone(), String::new()),
-                ModelEntry::Other => ("Other...".to_owned(), "type a model id".to_owned()),
+                ModelEntry::Other => (
+                    words::other_ellipsis().to_owned(),
+                    words::type_model_id().to_owned(),
+                ),
             };
             let chosen = index == current && !matches!(entry, ModelEntry::Other);
             let locked = entry.locked();
@@ -2669,7 +4046,7 @@ impl SettingsWindow {
                             .border_color(hsla(c.line))
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.faint))
-                            .child("unconfirmed"),
+                            .child(words::unconfirmed()),
                     )
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2898,6 +4275,30 @@ impl SettingsWindow {
                     if !name.is_empty() {
                         self.run_room_action(RoomAction::SaveAs(name), false, cx);
                     }
+                } else if let ControlKey::Misc(key, _) = target
+                    && self.misc_tab == MiscTab::Budgets
+                {
+                    // Cap and ask are saved as a pair with the window's Save button.
+                    self.draft_budget_field(key, text.trim().to_owned());
+                } else if settings_view::row_control(&row) == Control::OrderedList {
+                    // One new item for an ordered list; a blank or repeated one changes nothing.
+                    let value = self.control_value(target);
+                    let mut state = OrderedListState::new(&settings_view::list_items(&value));
+                    let before = state.items().to_vec();
+                    state.push(&text);
+                    if state.items() != before.as_slice() {
+                        self.save_control(target, Value::List(state.items().to_vec()), cx);
+                    }
+                } else if let Some(mut state) =
+                    settings_view::number_state(&row, &self.control_value(target))
+                {
+                    match state.parse(&text) {
+                        Ok(stored) => self.save_control(target, Value::Whole(stored), cx),
+                        Err(problem) => {
+                            let key = target.key();
+                            self.view.status = Some(Status::Problem(format!("{key}: {problem}")));
+                        }
+                    }
                 } else if let ControlKey::Misc(key, _) = target {
                     match MiscAction::from_text(self.misc_tab, key, row, &text) {
                         Ok(action) => self.run_misc_action(action, false, cx),
@@ -2971,9 +4372,8 @@ impl SettingsWindow {
                     (Some(file), _) if !keep_mine => Ok(file.clone()),
                     (_, Some(path)) => Err(path.clone()),
                     _ => {
-                        self.view.status = Some(Status::Problem(
-                            "No config folder to save settings in.".into(),
-                        ));
+                        self.view.status =
+                            Some(Status::Problem(words::no_config_folder_settings().into()));
                         cx.notify();
                         return;
                     }
@@ -3004,9 +4404,8 @@ impl SettingsWindow {
                     return;
                 }
                 let Some(path) = self.theme_path.clone() else {
-                    self.view.status = Some(Status::Problem(
-                        "No config folder to save the theme in.".into(),
-                    ));
+                    self.view.status =
+                        Some(Status::Problem(words::no_config_folder_theme().into()));
                     cx.notify();
                     return;
                 };
@@ -3032,9 +4431,9 @@ impl SettingsWindow {
                             (ICONS_KEY, Change::Set(Value::Text(style))) => {
                                 settings_view::write_icons(&mut file, Some(&style), check)
                             }
-                            (ICONS_KEY, Change::Set(_)) => Err(SaveError::Invalid(
-                                "Agent icons must be one of cli, ai.".into(),
-                            )),
+                            (ICONS_KEY, Change::Set(_)) => {
+                                Err(SaveError::Invalid(words::agent_icons_invalid().to_owned()))
+                            }
                             (ICONS_KEY, Change::Reset) => {
                                 settings_view::write_icons(&mut file, None, check)
                             }
@@ -3047,9 +4446,8 @@ impl SettingsWindow {
             }
             Page::Performance => {
                 let Some(path) = self.hardware_path.clone() else {
-                    self.view.status = Some(Status::Problem(
-                        "No config folder to save hardware.toml in.".into(),
-                    ));
+                    self.view.status =
+                        Some(Status::Problem(words::no_config_folder_hardware().into()));
                     cx.notify();
                     return;
                 };
@@ -3094,7 +4492,7 @@ impl SettingsWindow {
                 self.run_room_action(action, keep_mine, cx);
                 return;
             }
-            Page::Rooms | Page::Misc | Page::About => return,
+            Page::Models | Page::Misc | Page::About => return,
         };
         self.view.busy = true;
         cx.notify();
@@ -3146,6 +4544,7 @@ impl SettingsWindow {
             }
             Some(Status::RoomConflict(action)) => self.run_room_action(action, true, cx),
             Some(Status::MiscConflict(action)) => self.run_misc_action(action, true, cx),
+            Some(Status::ModelsConflict(action)) => self.run_model_action(action, true, cx),
             _ => {}
         }
     }
@@ -3164,6 +4563,10 @@ impl SettingsWindow {
         }
         if page == Page::Room {
             self.read_room_page(true, cx);
+            return;
+        }
+        if page == Page::Models {
+            self.read_models_page(true, cx);
             return;
         }
         if page == Page::Appearance {
@@ -3188,7 +4591,7 @@ impl SettingsWindow {
                             TomlFile::load(&path).ok(),
                             crate::state::hardware::load(&path),
                         ),
-                        Page::Appearance | Page::Room | Page::Rooms | Page::Misc | Page::About => {
+                        Page::Appearance | Page::Room | Page::Models | Page::Misc | Page::About => {
                             unreachable!("handled above")
                         }
                     }
@@ -3223,6 +4626,10 @@ impl Render for SettingsWindow {
             window.set_background_appearance(appearance);
             self.applied_appearance = Some(appearance);
         }
+        if self.focus_senior {
+            self.focus_senior = false;
+            self.senior_focus.focus(window, cx);
+        }
         let theme = self.theme.clone();
         div()
             .relative()
@@ -3235,6 +4642,7 @@ impl Render for SettingsWindow {
             .text_color(hsla(theme.colors.text))
             .child(self.page_view(cx))
             .children(self.menu_backdrop(cx))
+            .children(self.senior_modal(cx))
     }
 }
 
@@ -3257,9 +4665,17 @@ const SAVE_AS_ROW: Row = Row {
     unit: "",
 };
 
-const SWITCH_HELP: &str = "Keep: the room's settings stay as they are, and those that differ \
-                           from the new profile show as custom. Apply: every setting takes the \
-                           new profile's value.";
+/// The stored value one shown-unit step from `state`, when it stays in range.
+fn number_step(state: &NumberState, up: bool) -> Option<u64> {
+    let current = state.display_value();
+    let next = if up {
+        current.checked_add(1)?
+    } else {
+        current.checked_sub(1)?
+    };
+    let mut probe = state.clone();
+    probe.parse(&next.to_string()).ok()
+}
 
 /// A faint one-line note where a page has nothing to show yet.
 fn later(theme: &Theme, text: &'static str) -> AnyElement {

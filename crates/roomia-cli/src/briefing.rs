@@ -1,6 +1,9 @@
 //! Gathers the room's setup for the leader's posture and briefing (`roomia_core::posture`).
 
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -129,7 +132,10 @@ fn setup(
     // providers instead of marking the whole account limited.
     for account in &mut accounts {
         if let Some(found) = providers.get(&account.quota.agent) {
-            account.quota.windows = found.iter().map(|provider| provider.window(now)).collect();
+            account.quota.windows = found
+                .iter()
+                .map(|provider| provider.briefing_window(now))
+                .collect();
         }
     }
     let history = home
@@ -287,10 +293,21 @@ pub fn estimate_inputs(room: &Room, client: Option<&str>) -> Result<(Setup, Vec<
     Ok((setup, room.cost_history()?))
 }
 
+/// The posture rules behind the leader's briefing and reminders: an untrusted room's
+/// `[posture]` advice strings stay unread, since they are room-authored text.
+fn rules(home: Option<&Path>, room: &Room) -> Rules {
+    // An unreadable trust state counts as untrusted.
+    if roomia_core::trust::is_trusted(room).unwrap_or(false) {
+        Rules::load(home, room.path())
+    } else {
+        Rules::load_untrusted(home, room.path())
+    }
+}
+
 /// The leader's posture now and the rules behind it, without the briefing text.
 pub fn posture(room: &Room, client: Option<&str>) -> Result<(Posture, Rules)> {
     let home = env::var_os("HOME").map(PathBuf::from);
-    let rules = Rules::load(home.as_deref(), room.path());
+    let rules = rules(home.as_deref(), room);
     let (setup, _) = setup(room, client, &rules, true)?;
     Ok((posture::assess(&setup, &rules, Utc::now()), rules))
 }
@@ -298,7 +315,7 @@ pub fn posture(room: &Room, client: Option<&str>) -> Result<(Posture, Rules)> {
 /// The posture and the briefing text for the leader of `room`.
 pub fn brief(room: &Room, client: Option<&str>) -> Result<(Posture, String)> {
     let home = env::var_os("HOME").map(PathBuf::from);
-    let rules = Rules::load(home.as_deref(), room.path());
+    let rules = rules(home.as_deref(), room);
     let (setup, watched) = setup(room, client, &rules, false)?;
     let now = Utc::now();
     let posture = posture::assess(&setup, &rules, now);
