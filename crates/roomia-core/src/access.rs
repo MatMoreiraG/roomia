@@ -1,5 +1,5 @@
 //! The file access a call declares (`call --edit/--move/--read`, MCP `access`, issue #227).
-//! Slice 1 only records the declaration on the job; scheduling reads it in a later slice.
+//! The declaration is recorded on the job; the scheduler holds back conflicting queued jobs.
 
 use std::{collections::HashSet, path::Path};
 
@@ -88,6 +88,54 @@ impl JobAccess {
         }
         Ok(Some(access))
     }
+
+    /// Whether a queued job with this access must wait for `working`, a job that holds a
+    /// chair. Returns the first conflicting path of this job. Edits and moves conflict with
+    /// the other's edits and moves; a move also conflicts with the other's reads and the
+    /// other's move holds back this job's reads. `shared` files never conflict.
+    pub fn conflicts(&self, working: &JobAccess) -> Option<String> {
+        first_overlap(self.written(), working.written())
+            .or_else(|| first_overlap(self.moved.iter(), working.read.iter()))
+            .or_else(|| first_overlap(self.read.iter(), working.moved.iter()))
+    }
+
+    /// Whether this job must queue behind `earlier`, a job ahead of it that did not start:
+    /// edits and moves only, reads take no place in the line.
+    pub fn conflicts_in_queue(&self, earlier: &JobAccess) -> Option<String> {
+        first_overlap(self.written(), earlier.written())
+    }
+
+    fn written(&self) -> impl Iterator<Item = &String> {
+        self.edit.iter().chain(&self.moved)
+    }
+}
+
+/// A queued job held back only by the declared access of another job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWait {
+    /// The job that holds or is ahead on the files.
+    pub job: String,
+    /// The conflicting paths.
+    pub paths: Vec<String>,
+}
+
+fn first_overlap<'a>(
+    mut left: impl Iterator<Item = &'a String>,
+    right: impl Iterator<Item = &'a String>,
+) -> Option<String> {
+    let right: Vec<_> = right.collect();
+    left.find(|path| right.iter().any(|other| overlaps(path, other)))
+        .cloned()
+}
+
+/// A folder (trailing `/`) holds every path inside it and itself; `.` is the whole workspace.
+fn overlaps(left: &str, right: &str) -> bool {
+    let inside = |path: &str, folder: &str| {
+        folder == "."
+            || folder.strip_suffix('/').is_some_and(|dir| path == dir)
+            || (folder.ends_with('/') && path.starts_with(folder))
+    };
+    left == right || inside(left, right) || inside(right, left)
 }
 
 /// The stored form of a parsed path: the trailing `/` of a declared folder is kept.
@@ -122,6 +170,99 @@ mod tests {
             moved.iter().map(|s| s.to_string()).collect(),
             read.iter().map(|s| s.to_string()).collect(),
         )
+    }
+
+    fn access(edit: &[&str], moved: &[&str], read: &[&str], shared: &[&str]) -> JobAccess {
+        fn own(paths: &[&str]) -> Vec<String> {
+            paths.iter().map(|s| s.to_string()).collect()
+        }
+        JobAccess {
+            edit: own(edit),
+            moved: own(moved),
+            read: own(read),
+            shared: own(shared),
+        }
+    }
+
+    #[test]
+    fn edit_conflicts_with_edit_and_names_the_path() {
+        let queued = access(&["a.rs", "b.rs"], &[], &[], &[]);
+        let working = access(&["b.rs"], &[], &[], &[]);
+        assert_eq!(queued.conflicts(&working).as_deref(), Some("b.rs"));
+        assert_eq!(queued.conflicts_in_queue(&working).as_deref(), Some("b.rs"));
+        assert!(queued.conflicts(&access(&["c.rs"], &[], &[], &[])).is_none());
+    }
+
+    #[test]
+    fn read_is_never_held_by_an_edit() {
+        let reader = access(&[], &[], &["a.rs"], &[]);
+        let editor = access(&["a.rs"], &[], &[], &[]);
+        assert!(reader.conflicts(&editor).is_none());
+        assert!(editor.conflicts(&reader).is_none());
+        assert!(reader.conflicts_in_queue(&editor).is_none());
+        assert!(editor.conflicts_in_queue(&reader).is_none());
+    }
+
+    #[test]
+    fn move_holds_readers_back() {
+        let reader = access(&[], &[], &["a.rs"], &[]);
+        let mover = access(&[], &["a.rs"], &[], &[]);
+        assert_eq!(reader.conflicts(&mover).as_deref(), Some("a.rs"));
+    }
+
+    #[test]
+    fn mover_waits_for_a_reader() {
+        let reader = access(&[], &[], &["a.rs"], &[]);
+        let mover = access(&[], &["a.rs"], &[], &[]);
+        assert_eq!(mover.conflicts(&reader).as_deref(), Some("a.rs"));
+        // Reads take no place in the queue line.
+        assert!(mover.conflicts_in_queue(&reader).is_none());
+    }
+
+    #[test]
+    fn move_conflicts_with_edit_and_move() {
+        let mover = access(&[], &["a.rs"], &[], &[]);
+        assert!(mover.conflicts(&access(&["a.rs"], &[], &[], &[])).is_some());
+        assert!(mover.conflicts(&access(&[], &["a.rs"], &[], &[])).is_some());
+        assert!(
+            mover
+                .conflicts_in_queue(&access(&["a.rs"], &[], &[], &[]))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn folder_and_file_conflict_by_containment() {
+        let folder = access(&["src/"], &[], &[], &[]);
+        let inside = access(&["src/a.rs"], &[], &[], &[]);
+        let sibling = access(&["srcs/a.rs"], &[], &[], &[]);
+        assert_eq!(folder.conflicts(&inside).as_deref(), Some("src/"));
+        assert_eq!(inside.conflicts(&folder).as_deref(), Some("src/a.rs"));
+        assert!(folder.conflicts(&sibling).is_none());
+        assert!(folder.conflicts(&access(&["src/"], &[], &[], &[])).is_some());
+        let deeper = access(&["src/deep/"], &[], &[], &[]);
+        assert!(folder.conflicts(&deeper).is_some());
+        // The same path without the slash is still the folder itself.
+        assert!(folder.conflicts(&access(&["src"], &[], &[], &[])).is_some());
+    }
+
+    #[test]
+    fn shared_never_conflicts() {
+        let left = access(&[], &[], &[], &["Cargo.lock"]);
+        let all = ["Cargo.lock"];
+        let right = access(&all, &all, &all, &all);
+        assert!(left.conflicts(&right).is_none());
+        assert!(right.conflicts(&left).is_none());
+        assert!(left.conflicts_in_queue(&right).is_none());
+    }
+
+    #[test]
+    fn empty_access_never_conflicts() {
+        let busy = access(&["a.rs"], &["b.rs"], &["c.rs"], &[]);
+        let none = JobAccess::default();
+        assert!(none.conflicts(&busy).is_none());
+        assert!(busy.conflicts(&none).is_none());
+        assert!(none.conflicts_in_queue(&busy).is_none());
     }
 
     #[test]

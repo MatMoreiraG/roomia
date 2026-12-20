@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::{
-    access::JobAccess,
+    access::{FileWait, JobAccess},
     accounts,
     adapter::{Effort, Usage},
     adapters::local::{Local, LocalSetup, LocalStatus},
@@ -171,6 +171,9 @@ pub struct JobView {
     /// The file access the call declared (#227); absent when it declared none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<JobAccess>,
+    /// A queued job waiting only for the files of another job (#227).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_wait: Option<FileWait>,
 }
 
 /// One job of a conversation: a session continued over several jobs reads as one history.
