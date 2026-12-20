@@ -2420,7 +2420,7 @@ fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
             tool(
                 2,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-senior","task":"summarize source files","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-senior","task":"summarize src/lib.rs; end with a short summary","background":true}),
             ),
         ],
         false,
@@ -6905,7 +6905,7 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
         tool(
             1,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"first","timeout":"8s"})
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"first update common.txt; must pass","timeout":"8s"})
         )
     )?;
     wait_for_file(&work.join("first-started"))?;
@@ -8848,7 +8848,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     let call = tool(
         1,
         "call_agent",
-        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"big job","background":true}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"big job on src/lib.rs; tests must pass","background":true}),
     );
     let responses = transcript(&room, home, &[call], false)?;
     let job = data(&responses[0]);

@@ -1951,7 +1951,9 @@ fn start_job(
             Ok(result)
         }
         Err(error) => {
-            eprintln!("Warning: {warning}");
+            if !options.mcp {
+                eprintln!("Warning: {warning}");
+            }
             Err(error)
         }
     }
