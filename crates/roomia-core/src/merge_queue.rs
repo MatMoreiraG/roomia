@@ -879,7 +879,9 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         let worktree = Worktree::load(&room, &id).ok();
         if let Some(worktree) = &worktree
             && let Some(parent) = &entry.tested_parent
-            && let Err(error) = abort_conflict(&worktree.path, &entry.head, parent)
+            && let Err(error) = worktree
+                .verify_git()
+                .and_then(|()| abort_conflict(&worktree.path, &entry.head, parent))
         {
             reason.push_str(&format!("; could not abort the conflict merge: {error:#}"));
         }
@@ -1103,6 +1105,9 @@ impl Step<'_> {
                     .join("\n")
             );
             (self.resolve)(self.room, &self.entry.id, &policy.merge, &prompt)?;
+            // The resolver could write the checkout's Git admin folder: check it before Git
+            // runs there again.
+            worktree.verify_git()?;
             ensure!(!self.cancel.requested(), "job cancelled");
             ensure!(
                 git_text(dir, &["symbolic-ref", "HEAD"])? == branch
@@ -1149,7 +1154,9 @@ impl Step<'_> {
         let resolved = match resolve() {
             Ok(resolved) => resolved,
             Err(error) => {
-                abort_conflict(dir, head, parent)
+                worktree
+                    .verify_git()
+                    .and_then(|()| abort_conflict(dir, head, parent))
                     .with_context(|| format!("{error:#}; could not abort the conflict merge"))?;
                 return Err(error);
             }
@@ -3105,6 +3112,8 @@ mod tests {
         Edit,
         Fail,
         LeaveMarkers,
+        /// Points the checkout's Git admin folder at another common directory.
+        Redirect,
     }
 
     fn conflict_resolution(
@@ -3169,6 +3178,17 @@ mod tests {
                                         FakeResolution::Edit => fs::write(seed, "both changes\n")?,
                                         FakeResolution::Fail => bail!("fake resolver failed"),
                                         FakeResolution::LeaveMarkers => {}
+                                        FakeResolution::Redirect => {
+                                            let checkout = Worktree::load(room, id)?.path;
+                                            let admin = git(
+                                                &checkout,
+                                                &["rev-parse", "--absolute-git-dir"],
+                                            )?;
+                                            fs::write(
+                                                Path::new(admin.trim()).join("commondir"),
+                                                "/elsewhere\n",
+                                            )?;
+                                        }
                                     }
                                     adapter::turn(
                                         Some(
@@ -3248,6 +3268,8 @@ mod tests {
         for (action, reason) in [
             (FakeResolution::Fail, "fake resolver failed"),
             (FakeResolution::LeaveMarkers, "conflict markers remain"),
+            // Checked before Git runs in the checkout again, the abort included.
+            (FakeResolution::Redirect, "common Git directory"),
         ] {
             let (fx, outcome, id, parent) = conflict_resolution(
                 "on_conflict = 'resolver'\nresolver_agent = 'cursor'",
@@ -3264,7 +3286,13 @@ mod tests {
             assert!(outcome.tests.is_empty());
             assert_eq!(fx.head()?, parent);
             let kept = Worktree::load(&fx.room, &id)?;
-            assert_eq!(fs::read_to_string(kept.path.join("seed"))?, "job change\n");
+            let seed = fs::read_to_string(kept.path.join("seed"))?;
+            if reason == "common Git directory" {
+                // No Git ran there again, the abort included: the conflict stays for the leader.
+                assert!(seed.contains("<<<<<<<"), "{seed}");
+                continue;
+            }
+            assert_eq!(seed, "job change\n");
             assert!(git(&kept.path, &["rev-parse", "--verify", "MERGE_HEAD"]).is_err());
         }
         Ok(())

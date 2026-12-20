@@ -184,10 +184,11 @@ impl Protection {
                 if let Some(version) = roomia_platform::programs::git_version() {
                     ensure!(
                         version >= (2, 38),
-                        "this folder is not the top of a Git repository, and a call that writes \
-                         here needs Git 2.38 or newer on this machine (found {}.{}): an older \
-                         Git could use a repository the agent makes here. Update Git, or call a \
+                        "{} is not the top of a Git repository, and a call that writes there \
+                         needs Git 2.38 or newer on this machine (found {}.{}): an older Git \
+                         could use a repository the agent makes there. Update Git, or call a \
                          read-only role",
+                        self.workspace.display(),
                         version.0,
                         version.1
                     );

@@ -1113,10 +1113,11 @@ pub mod programs {
     /// have written:
     /// - the programs Git starts itself (`ssh`, `gpg`, `git-lfs`) come from Git's own folder and
     ///   the install folders only, never from `PATH` or `GIT_EXEC_PATH`;
-    /// - hooks and the file-system monitor, both programs a checkout can name, are turned off;
-    /// - a bare repository is never found by looking around the current folder.
+    /// - hooks and the file-system monitor, both programs a checkout can name, are turned off.
     ///   The hooks folder is an absolute path no user can create (Git would read a relative one,
-    ///   such as Windows' `NUL`, inside the checkout).
+    ///   such as Windows' `NUL`, inside the checkout);
+    /// - a bare repository is never found by looking around the current folder;
+    /// - Git never goes into a submodule, whose own configuration the agent could write.
     ///
     /// Diff drivers run only for a patch, and every `git diff` that prints one passes
     /// `--no-ext-diff --no-textconv`.
@@ -1135,6 +1136,8 @@ pub mod programs {
         let hooks = format!("core.hooksPath={}", no_hooks().display());
         // A folder that is itself a repository without `.git` (bare) is used only when named
         // with `--git-dir` or `GIT_DIR`: an agent cannot turn the folder it writes into one.
+        // Nor does Git go into a submodule, whose `.git` the agent can replace: status and
+        // diff still list a submodule moved to another commit, never edits inside it.
         cmd.args([
             "-c",
             &hooks,
@@ -1142,6 +1145,10 @@ pub mod programs {
             "core.fsmonitor=false",
             "-c",
             "safe.bareRepository=explicit",
+            "-c",
+            "diff.ignoreSubmodules=dirty",
+            "-c",
+            "submodule.recurse=false",
         ]);
         cmd
     }
