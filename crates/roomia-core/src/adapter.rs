@@ -1184,6 +1184,11 @@ fn run_call(
         role.capabilities.restrict_to_read_only();
     }
     config.apply_role(adapter, &role.name, &role.capabilities)?;
+    // A `from_saved` job without saved work is refused before the call waits for a chair:
+    // waiting cannot give it saved work, and every chair may be held by finished jobs.
+    if let Some(parent) = config.from_saved.as_deref() {
+        jobs.saved_start(room, parent)?;
+    }
     let Some(job) = jobs::current_id() else {
         return jobs
             .run_sync(
