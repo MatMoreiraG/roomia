@@ -1100,15 +1100,23 @@ pub mod programs {
 
     fn git_from(chosen: Option<OsString>, dirs: &[PathBuf]) -> Option<PathBuf> {
         match chosen.map(PathBuf::from) {
-            Some(path) => (path.is_absolute() && path.is_file()).then_some(path),
+            Some(path) if path.is_absolute() => crate::fs::canonicalize(&path)
+                .ok()
+                .filter(|path| path.is_file()),
+            Some(_) => None,
             None => find("git", dirs),
         }
     }
 
     /// A command for [`git_path`], or for a path that doesn't exist (so it fails clearly) when
-    /// there is none. The programs Git starts itself (`ssh`, `gpg`, `git-lfs`, hooks) are looked
-    /// up in Git's own folder and the install folders before the rest of `PATH`, whose relative
-    /// and empty entries (the current folder) are dropped.
+    /// there is none, set up for running Git outside the sandbox on a checkout an agent may
+    /// have written:
+    /// - the programs Git starts itself (`ssh`, `gpg`, `git-lfs`) come from Git's own folder and
+    ///   the install folders only, never from `PATH` or `GIT_EXEC_PATH`;
+    /// - hooks and the file-system monitor, both programs a checkout can name, are turned off.
+    ///
+    /// A checkout's diff drivers are turned off where Git would run them (`--no-ext-diff`,
+    /// `--no-textconv` on each `git diff`).
     pub fn git() -> Command {
         let missing = if cfg!(windows) {
             r"C:\roomia-found-no-git\git.exe"
@@ -1117,19 +1125,20 @@ pub mod programs {
         };
         let git = git_path().unwrap_or_else(|| PathBuf::from(missing));
         let mut cmd = Command::new(&git);
-        let inherited = std::env::var_os("PATH").unwrap_or_default();
-        if let Ok(path) = std::env::join_paths(git_search_path(&git, &install_dirs(), &inherited)) {
+        if let Ok(path) = std::env::join_paths(git_search_path(&git, &install_dirs())) {
             cmd.env("PATH", path);
         }
+        cmd.env_remove("GIT_EXEC_PATH");
+        let hooks = format!("core.hooksPath={}", crate::dirs::null_device().display());
+        cmd.args(["-c", &hooks, "-c", "core.fsmonitor=false"]);
         cmd
     }
 
-    fn git_search_path(git: &Path, dirs: &[PathBuf], inherited: &std::ffi::OsStr) -> Vec<PathBuf> {
+    fn git_search_path(git: &Path, dirs: &[PathBuf]) -> Vec<PathBuf> {
         git.parent()
             .map(Path::to_path_buf)
             .into_iter()
             .chain(dirs.iter().cloned())
-            .chain(std::env::split_paths(inherited).filter(|dir| dir.is_absolute()))
             .collect()
     }
 
@@ -1159,18 +1168,20 @@ pub mod programs {
             assert_eq!(git_from(Some(planted.clone().into()), &dirs), Some(planted));
             assert_eq!(git_from(Some("git".into()), &dirs), None);
             assert_eq!(git_from(Some(root.join("none").into()), &dirs), None);
-            // Git's own programs: its folder, then the install folders, then PATH without its
-            // relative and empty entries.
-            let inherited = std::env::join_paths([
-                PathBuf::from(""),
-                PathBuf::from("bin"),
-                root.join("venv/bin"),
-            ])
-            .unwrap();
+            // Git's own programs: its folder, then the install folders; never PATH.
             assert_eq!(
-                git_search_path(&installed, &dirs, &inherited),
-                [second.clone(), first, second, root.join("venv/bin")]
+                git_search_path(&installed, &dirs),
+                [second.clone(), first, second]
             );
+            // The command itself: no GIT_EXEC_PATH, hooks and the monitor off.
+            let cmd = git();
+            assert!(
+                cmd.get_envs()
+                    .any(|(key, value)| key == "GIT_EXEC_PATH" && value.is_none())
+            );
+            let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
+            assert!(args.iter().any(|arg| arg.starts_with("core.hooksPath=")));
+            assert!(args.contains(&"core.fsmonitor=false".into()));
         }
 
         #[cfg(unix)]

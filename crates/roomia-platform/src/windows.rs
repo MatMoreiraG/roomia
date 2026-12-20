@@ -609,7 +609,7 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
         }
         // A `git.exe` that is a shim has no shell beside it: ask Git where it lives,
         // `<root>\mingw64\libexec\git-core`.
-        if let Ok(output) = Command::new(&git).arg("--exec-path").output()
+        if let Ok(output) = crate::programs::git().arg("--exec-path").output()
             && output.status.success()
         {
             // Only Git's own root, never a folder further up such as `C:\`.

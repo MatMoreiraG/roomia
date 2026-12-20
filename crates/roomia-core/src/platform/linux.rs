@@ -127,15 +127,11 @@ const BWRAP: &str = "/usr/bin/bwrap";
 const PLUGIN_SANDBOX_HOST: &str = "/run/roomia-plugin-host";
 pub const PLUGIN_SANDBOX_DIR: &str = "/plugin";
 
-/// Find bubblewrap before the environment is cleared. Ignore entries relative to the workspace.
-pub fn find_bwrap(path: &OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("bwrap"))
-        .find(|bin| {
-            bin.metadata()
-                .is_ok_and(|meta| roomia_platform::fs::is_executable(bin, &meta))
-        })
+/// Bubblewrap from the system's program folders, never from `PATH`, where a folder an agent can
+/// write could hold another one.
+pub fn find_bwrap() -> Option<PathBuf> {
+    let dirs = roomia_platform::programs::install_dirs();
+    roomia_platform::programs::find("bwrap", &dirs)
 }
 
 /// Start the plugin host with a private root and only the mounts needed to load the component.
@@ -1114,7 +1110,7 @@ mod tests {
 
     #[test]
     fn plugin_sandbox_isolates_network_home_and_plugin_writes() -> Result<()> {
-        let Some(bwrap) = std::env::var_os("PATH").as_deref().and_then(find_bwrap) else {
+        let Some(bwrap) = find_bwrap() else {
             eprintln!("skipping plugin sandbox probe: bwrap is missing");
             return Ok(());
         };

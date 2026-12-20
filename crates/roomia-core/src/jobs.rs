@@ -6217,15 +6217,11 @@ fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf
             return Some(real.to_owned());
         }
     }
-    let cwd = env::current_dir().ok();
-    env::split_paths(&path?).find_map(|dir| {
-        let dir = if dir.is_absolute() {
-            dir
-        } else {
-            cwd.as_ref()?.join(dir)
-        };
-        roomia_platform::fs::program_in(&dir, "roomia".as_ref())
-    })
+    // Only absolute folders: a relative one would be looked up from wherever roomia runs, which
+    // can be a checkout an agent writes.
+    env::split_paths(&path?)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| roomia_platform::fs::program_in(&dir, "roomia".as_ref()))
 }
 
 fn push_text(text: &mut String, part: &str, limit: usize) {

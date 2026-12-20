@@ -3492,16 +3492,8 @@ pub(crate) fn git_command(path: &Path) -> Command {
         .stdin(Stdio::null())
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgSign=false",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "maintenance.auto=false",
-        ]);
+        // Hooks and the file-system monitor are off already (see `programs::git`).
+        .args(["-c", "commit.gpgSign=false", "-c", "maintenance.auto=false"]);
     // Job branches and checkouts nest deep; without this Git for Windows stops at 260
     // characters.
     #[cfg(windows)]

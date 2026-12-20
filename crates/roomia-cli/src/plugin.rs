@@ -151,7 +151,8 @@ fn host_binary() -> Result<PathBuf> {
     }
     // Resolve PATH before the broker clears the child's environment.
     if let Some(path) = env::var_os("PATH") {
-        for dir in env::split_paths(&path) {
+        // Only absolute folders: a relative one would be looked up from the current folder.
+        for dir in env::split_paths(&path).filter(|dir| dir.is_absolute()) {
             let binary = dir.join(&name);
             if binary.is_file() {
                 return Ok(roomia_core::platform::os::fs::canonicalize(&binary)?);
