@@ -6,7 +6,6 @@ use std::{
     fs,
     ops::Range,
     path::{Path, PathBuf},
-    process::Command,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -2148,7 +2147,7 @@ impl ProjectRead {
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new("git")
+    let output = roomia_platform::programs::git()
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])

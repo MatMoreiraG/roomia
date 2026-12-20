@@ -815,7 +815,7 @@ fn runtime_launch(host: &Path, dir: &Path, component_path: PathBuf) -> Result<Ru
         host,
         dir,
         component_path,
-        std::env::var_os("PATH").as_deref(),
+        roomia_core::platform::linux::find_bwrap(),
     )
 }
 
@@ -824,13 +824,13 @@ fn linux_runtime_launch(
     host: &Path,
     dir: &Path,
     component_path: PathBuf,
-    search_path: Option<&std::ffi::OsStr>,
+    bwrap: Option<PathBuf>,
 ) -> Result<RuntimeLaunch> {
-    use roomia_core::platform::linux::{PLUGIN_SANDBOX_DIR, find_bwrap, plugin_sandbox_command};
+    use roomia_core::platform::linux::{PLUGIN_SANDBOX_DIR, plugin_sandbox_command};
 
-    let bwrap = search_path
-        .and_then(find_bwrap)
-        .context("plugins require an OS sandbox. Install bubblewrap (bwrap) on PATH")?;
+    let bwrap = bwrap.context(
+        "plugins require an OS sandbox. Install bubblewrap (bwrap) from your system's packages",
+    )?;
     let relative = component_path.strip_prefix(dir)?;
     Ok(RuntimeLaunch {
         command: plugin_sandbox_command(&bwrap, dir, host)?,
@@ -986,8 +986,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn missing_bwrap_refuses_runtime_even_with_old_opt_in() {
-        use std::ffi::OsStr;
-
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::from_roots(root.path(), root.path());
         let host = root.path().join("roomia-plugin-host");
@@ -999,14 +997,10 @@ mod tests {
             "[plugins]\nallow_without_bwrap = true",
         )
         .unwrap();
-        let error = linux_runtime_launch(&host, &dir, component, Some(OsStr::new("")))
+        let error = linux_runtime_launch(&host, &dir, component, None)
             .err()
             .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("Install bubblewrap (bwrap) on PATH")
-        );
+        assert!(error.to_string().contains("Install bubblewrap (bwrap)"));
     }
 
     #[cfg(not(target_os = "linux"))]

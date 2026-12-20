@@ -518,6 +518,7 @@ impl Catalog {
                 cmd.arg("--list-models")
                     .env("NO_COLOR", "1")
                     .env_remove("CURSOR_API_KEY");
+                crate::adapter::restrict_for(&mut cmd, "cursor");
                 update_cache::<CatalogCache<Vec<String>>>(&path, |cache| {
                     cache.refresh_result(Utc::now(), || {
                         capture_catalog_result(cmd, parse_cursor, CATALOG_TIMEOUT)

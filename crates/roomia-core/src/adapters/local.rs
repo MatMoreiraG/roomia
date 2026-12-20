@@ -388,6 +388,7 @@ impl Local {
     ) -> Result<Output> {
         let mut cmd = Command::new(&self.0.local_ctl);
         cmd.arg(action).current_dir(room.workspace());
+        crate::adapter::restrict_for(&mut cmd, "local");
         let limits = timeout.into().silent();
         spawn(cmd, limits, |_| Ok(()))
     }

@@ -189,12 +189,10 @@ fn sandbox_fixture_dir() -> std::io::Result<tempfile::TempDir> {
 #[cfg(test)]
 fn test_git(workspace: &std::path::Path) -> std::process::Command {
     let temp = std::env::temp_dir();
-    #[cfg(unix)]
-    let mut git = std::process::Command::new("/usr/bin/git");
-    #[cfg(not(unix))]
-    let mut git = std::process::Command::new("git");
+    // The Git roomia itself runs, found and set up the same way, without the user's environment.
+    let mut git = roomia_platform::programs::git();
     git.env_clear();
-    // Git for Windows is found on PATH and needs the system folder to start.
+    // Git for Windows needs the system folder to start.
     #[cfg(windows)]
     for key in ["PATH", "SystemRoot", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(key) {

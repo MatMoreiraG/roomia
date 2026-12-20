@@ -6310,15 +6310,11 @@ fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf
             return Some(real.to_owned());
         }
     }
-    let cwd = env::current_dir().ok();
-    env::split_paths(&path?).find_map(|dir| {
-        let dir = if dir.is_absolute() {
-            dir
-        } else {
-            cwd.as_ref()?.join(dir)
-        };
-        roomia_platform::fs::program_in(&dir, "roomia".as_ref())
-    })
+    // Only absolute folders: a relative one would be looked up from wherever roomia runs, which
+    // can be a checkout an agent writes.
+    env::split_paths(&path?)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| roomia_platform::fs::program_in(&dir, "roomia".as_ref()))
 }
 
 fn push_text(text: &mut String, part: &str, limit: usize) {
@@ -8232,8 +8228,9 @@ mod tests {
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
+        // The default depends on the machine's memory, and a CI runner can get only one.
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 3\n")?;
         let capacity = RoomPolicy::load(room.path())?.chairs;
-        assert!(capacity >= 2);
         blocked(&jobs, "held", 2)?;
         assert_eq!(jobs.retry_chair(&jobs.read("held")?)?, Some(2));
         // An older record that lost its chair to a job seated there since takes a free one.

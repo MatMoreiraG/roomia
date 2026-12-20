@@ -480,7 +480,9 @@ pub fn pace(window: &Window, now: DateTime<Utc>) -> Option<f64> {
 /// Reads the quota now. Tests call [`build`] with their own inputs.
 pub fn read(settings: &CopilotSettings, home: &Path, now: DateTime<Utc>) -> Quota {
     let cache = load_snapshot(&cache_dir(home).join(CACHE_FILE), now, || {
-        fetch_gh(Command::new("gh"), Duration::from_secs(15)).ok()
+        let mut gh = Command::new("gh");
+        crate::adapter::restrict_for(&mut gh, "copilot");
+        fetch_gh(gh, Duration::from_secs(15)).ok()
     });
     build(settings, &read_ledger(), &cache, now)
 }

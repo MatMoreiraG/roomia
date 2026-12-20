@@ -37,6 +37,8 @@ use serde::{Deserialize, Serialize};
 use crate::{adapter::Effort, call_policy::field, room::Room, trust};
 
 mod audit;
+#[cfg(test)]
+pub(crate) use audit::remove_push_access;
 pub(crate) use audit::{Audit, Protection, git_hooks};
 
 pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults

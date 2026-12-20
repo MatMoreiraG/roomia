@@ -1197,6 +1197,7 @@ fn git_renames(workspace: &Path, base: &str) -> Vec<(String, String)> {
                 "-z",
                 "-M",
                 "--no-ext-diff",
+                "--ignore-submodules=dirty",
                 "--relative",
             ])
             .arg(base)
@@ -1628,7 +1629,7 @@ fn write_maps(
 // ---------------------------------------------------------------------------
 
 fn vault_git(root: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
+    let mut command = roomia_platform::programs::git();
     command
         .current_dir(root)
         .stdin(std::process::Stdio::null())
@@ -1640,8 +1641,6 @@ fn vault_git(root: &Path) -> std::process::Command {
         .env("GIT_COMMITTER_NAME", CODE_WRITER)
         .env("GIT_COMMITTER_EMAIL", "roomia@roomia.invalid")
         .args([
-            "-c",
-            "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
             "-c",

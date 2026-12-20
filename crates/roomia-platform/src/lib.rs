@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`pty`], [`desktop`], [`memory`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`desktop`], [`memory`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -986,10 +986,10 @@ pub mod shell {
     }
 
     /// The POSIX shell as a command without arguments: `/bin/sh`, or on Windows the `sh.exe`
-    /// of Git for Windows. Where none is found it is `sh`, so running it reports the program
-    /// as missing.
+    /// of Git for Windows. Where none is found it is a path that doesn't exist, so running it
+    /// reports the program as missing; never an `sh` from `PATH`.
     pub fn posix() -> Command {
-        imp::posix_shell().unwrap_or_else(|_| Command::new("sh"))
+        imp::posix_shell().unwrap_or_else(|_| Command::new(r"C:\roomia-found-no-git\sh.exe"))
     }
 
     /// A command that runs `script` with a POSIX shell (`/bin/sh -c`; on Windows, the `sh.exe`
@@ -998,6 +998,267 @@ pub mod shell {
         let mut command = imp::posix_shell()?;
         command.arg("-c").arg(script);
         Ok(command)
+    }
+}
+
+/// Programs roomia runs itself, outside any sandbox. They come from fixed install folders, never
+/// from `PATH`, so a folder an agent can write (a venv, a project's `bin`, a provider's state) can
+/// never hold the one that runs.
+pub mod programs {
+    use std::{
+        ffi::OsString,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    /// The file name of `name` on this system: `git.exe` on Windows, never a `.cmd` or `.bat`.
+    pub fn file_name(name: &str) -> String {
+        if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// Where the system and the usual package managers install programs, in the order searched.
+    /// On Windows, the places Git for Windows installs to (for everyone, for one user, Scoop).
+    pub fn install_dirs() -> Vec<PathBuf> {
+        let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let mut dirs: Vec<PathBuf> = if cfg!(windows) {
+            // Windows' own default folders too, for a roomia started with an emptied environment.
+            let program_files = [
+                var("ProgramW6432"),
+                var("ProgramFiles"),
+                Some(r"C:\Program Files".into()),
+                var("ProgramFiles(x86)"),
+                Some(r"C:\Program Files (x86)".into()),
+            ];
+            program_files
+                .into_iter()
+                .flatten()
+                .map(|dir| dir.join(r"Git\cmd"))
+                .chain(
+                    [
+                        ("LOCALAPPDATA", r"Programs\Git\cmd"),
+                        ("SCOOP", r"apps\git\current\cmd"),
+                        ("USERPROFILE", r"scoop\apps\git\current\cmd"),
+                        ("ProgramData", r"scoop\apps\git\current\cmd"),
+                        ("ChocolateyToolsLocation", r"git\cmd"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(base, dir)| Some(var(base)?.join(dir))),
+                )
+                .collect()
+        } else {
+            // macOS's own /usr/bin/git only works with the command line tools, so the package
+            // managers' come first there.
+            let first: &[&str] = if cfg!(target_os = "macos") {
+                &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"]
+            } else {
+                &[]
+            };
+            let mut dirs: Vec<PathBuf> = first
+                .iter()
+                .chain(&[
+                    "/usr/bin",
+                    "/bin",
+                    "/usr/local/bin",
+                    "/run/current-system/sw/bin",
+                    "/nix/var/nix/profiles/default/bin",
+                    "/home/linuxbrew/.linuxbrew/bin",
+                ])
+                .map(PathBuf::from)
+                .collect();
+            if let Some(user) = var("USER") {
+                dirs.push(Path::new("/etc/profiles/per-user").join(user).join("bin"));
+            }
+            if let Some(home) = var("HOME") {
+                dirs.push(home.join(".nix-profile/bin"));
+                dirs.push(home.join(".local/state/nix/profile/bin"));
+            }
+            dirs
+        };
+        // A relative folder would be looked up from wherever roomia runs.
+        dirs.retain(|dir| dir.is_absolute());
+        dirs
+    }
+
+    /// The first `name` in `dirs`, as its real path (links and junctions followed).
+    pub fn find(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+        let file = file_name(name);
+        dirs.iter()
+            .map(|dir| dir.join(&file))
+            .filter(|path| path.is_file())
+            .find_map(|path| crate::fs::canonicalize(&path).ok())
+    }
+
+    /// The Git roomia runs: the absolute path in `ROOMIA_GIT` when set, else the first in
+    /// [`install_dirs`].
+    pub fn git_path() -> Option<PathBuf> {
+        git_from(std::env::var_os("ROOMIA_GIT"), &install_dirs())
+    }
+
+    fn git_from(chosen: Option<OsString>, dirs: &[PathBuf]) -> Option<PathBuf> {
+        match chosen.map(PathBuf::from) {
+            Some(path) if path.is_absolute() => crate::fs::canonicalize(&path)
+                .ok()
+                .filter(|path| path.is_file()),
+            Some(_) => None,
+            None => find("git", dirs),
+        }
+    }
+
+    /// A command for [`git_path`], or for a path that doesn't exist (so it fails clearly) when
+    /// there is none, set up for running Git outside the sandbox on a checkout an agent may
+    /// have written:
+    /// - the programs Git starts itself (`ssh`, `gpg`, `git-lfs`) come from Git's own folder and
+    ///   the install folders only, never from `PATH` or `GIT_EXEC_PATH`;
+    /// - hooks and the file-system monitor, both programs a checkout can name, are turned off.
+    ///   The hooks folder is an absolute path no user can create (Git would read a relative one,
+    ///   such as Windows' `NUL`, inside the checkout);
+    /// - a bare repository is never found by looking around the current folder;
+    /// - Git never goes into a submodule, whose own configuration the agent could write.
+    ///
+    /// Diff drivers run only for a patch, and every `git diff` that prints one passes
+    /// `--no-ext-diff --no-textconv`.
+    pub fn git() -> Command {
+        let missing = if cfg!(windows) {
+            r"C:\roomia-found-no-git\git.exe"
+        } else {
+            "/roomia-found-no-git/git"
+        };
+        let git = git_path().unwrap_or_else(|| PathBuf::from(missing));
+        let mut cmd = Command::new(&git);
+        if let Ok(path) = std::env::join_paths(git_search_path(&git, &install_dirs())) {
+            cmd.env("PATH", path);
+        }
+        cmd.env_remove("GIT_EXEC_PATH");
+        let hooks = format!("core.hooksPath={}", no_hooks().display());
+        // A folder that is itself a repository without `.git` (bare) is used only when named
+        // with `--git-dir` or `GIT_DIR`: an agent cannot turn the folder it writes into one.
+        // Nor does Git go into a submodule, whose `.git` the agent can replace: status and
+        // diff still list a submodule moved to another commit, never edits inside it.
+        cmd.args([
+            "-c",
+            &hooks,
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "safe.bareRepository=explicit",
+            "-c",
+            "diff.ignoreSubmodules=dirty",
+            "-c",
+            "submodule.recurse=false",
+        ]);
+        cmd
+    }
+
+    /// The `(major, minor)` version of the Git [`git`] runs; `None` when there is none.
+    pub fn git_version() -> Option<(u32, u32)> {
+        let output = git().arg("--version").output().ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        let mut parts = text.trim().strip_prefix("git version ")?.split('.');
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    }
+
+    /// `/dev/null` on Unix; on Windows a folder under the system folder that doesn't exist and
+    /// only an administrator could create.
+    fn no_hooks() -> PathBuf {
+        if cfg!(windows) {
+            std::env::var_os("SystemRoot")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+                .join("roomia-no-git-hooks")
+        } else {
+            PathBuf::from("/dev/null")
+        }
+    }
+
+    /// Git's folder, then the install folders; on Windows also the system folder, which Git's own
+    /// programs need.
+    fn git_search_path(git: &Path, dirs: &[PathBuf]) -> Vec<PathBuf> {
+        let system = cfg!(windows)
+            .then(|| std::env::var_os("SystemRoot"))
+            .flatten()
+            .map(|root| PathBuf::from(root).join("System32"));
+        git.parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(dirs.iter().cloned())
+            .chain(system)
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn program(dir: &Path, name: &str) -> PathBuf {
+            std::fs::create_dir_all(dir).unwrap();
+            let path = dir.join(file_name(name));
+            std::fs::write(&path, "").unwrap();
+            path
+        }
+
+        #[test]
+        fn git_comes_from_the_install_folders_or_roomia_git_never_from_path() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = crate::fs::canonicalize(temp.path()).unwrap();
+            let (first, second) = (root.join("first"), root.join("second"));
+            let planted = program(&root.join("venv/bin"), "git");
+            let installed = program(&second, "git");
+            let dirs = [first.clone(), second.clone()];
+            // A missing or empty folder is skipped; PATH plays no part.
+            assert_eq!(git_from(None, &dirs), Some(installed.clone()));
+            assert_eq!(git_from(None, &[]), None);
+            // ROOMIA_GIT wins when it is an absolute path to a file, else nothing runs.
+            assert_eq!(git_from(Some(planted.clone().into()), &dirs), Some(planted));
+            assert_eq!(git_from(Some("git".into()), &dirs), None);
+            assert_eq!(git_from(Some(root.join("none").into()), &dirs), None);
+            // Git's own programs: its folder, then the install folders (and the system
+            // folder on Windows); never PATH.
+            let mut expected = vec![second.clone(), first, second];
+            if cfg!(windows)
+                && let Some(root) = std::env::var_os("SystemRoot")
+            {
+                expected.push(PathBuf::from(root).join("System32"));
+            }
+            assert_eq!(git_search_path(&installed, &dirs), expected);
+            // The command itself: no GIT_EXEC_PATH, hooks and the monitor off.
+            let cmd = git();
+            assert!(
+                cmd.get_envs()
+                    .any(|(key, value)| key == "GIT_EXEC_PATH" && value.is_none())
+            );
+            let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
+            // An absolute hooks folder: a relative one would be read inside the checkout.
+            assert!(args.iter().any(|arg| {
+                arg.strip_prefix("core.hooksPath=")
+                    .is_some_and(|dir| Path::new(dir).is_absolute())
+            }));
+            for setting in [
+                "core.fsmonitor=false",
+                "safe.bareRepository=explicit",
+                "diff.ignoreSubmodules=dirty",
+                "submodule.recurse=false",
+            ] {
+                assert!(args.contains(&setting.into()), "{setting}");
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_linked_program_is_found_where_it_really_is() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = crate::fs::canonicalize(temp.path()).unwrap();
+            let real = program(&root.join("cellar/git/bin"), "git");
+            std::fs::create_dir(root.join("bin")).unwrap();
+            std::os::unix::fs::symlink(&real, root.join("bin/git")).unwrap();
+            // A dangling link is no program.
+            std::os::unix::fs::symlink(root.join("gone"), root.join("bin/roomwrap")).unwrap();
+            let dirs = [root.join("bin")];
+            assert_eq!(find("git", &dirs), Some(real));
+            assert_eq!(find("roomwrap", &dirs), None);
+        }
     }
 }
 
