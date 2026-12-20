@@ -111,6 +111,14 @@ impl Codex {
             && role.capabilities.can.is_empty()
     }
 
+    /// `allow_connected_apps` in the agent's routing.toml entry; an untrusted room cannot
+    /// grant it.
+    fn connected_apps_allowed(&self, room: &Room) -> bool {
+        crate::trust::is_trusted(room).unwrap_or(false)
+            && crate::route::Settings::load(room.path())
+                .is_ok_and(|settings| settings.allow_connected_apps(self.0.agent("codex")))
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn account(config: &Config) -> PathBuf {
         config
@@ -189,6 +197,22 @@ impl Codex {
                     "features.multi_agent_v2=false",
                 ]);
             }
+        }
+        // A read-only call must not reach the account's connected apps or account-level MCP
+        // tools: they can send room content to outside services. `allow_connected_apps` in
+        // the agent's routing.toml entry lifts this in a trusted room.
+        let read_only = self.0.read_only
+            || role.is_some_and(|role| {
+                role.capabilities.scope() == EditScope::ReadOnly
+                    && !role.capabilities.can.contains(&Action::Commit)
+            });
+        if read_only && !self.connected_apps_allowed(room) {
+            cmd.args([
+                "-c",
+                "features.apps=false",
+                "-c",
+                "features.browser_use_external=false",
+            ]);
         }
         if let Some(id) = &session.resume {
             cmd.args(["resume", id]);
@@ -1163,6 +1187,54 @@ mod tests {
                 Codex::default().headless_cmd(&room, &SessionRun::default(), "review", Some(&role));
             assert!(cmd.get_args().any(|arg| arg == "features.shell_tool=false"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_disables_connected_apps_unless_the_agent_allows_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let mut policy = crate::roles::Policy::load(&room)?;
+        policy.senior = true;
+        let mut role = policy.resolve(
+            &room,
+            "codex",
+            "codex",
+            &Default::default(),
+            Some("intern"),
+            true,
+        )?;
+        role.capabilities.restrict_to_read_only();
+        let flags = |room: &Room| {
+            let cmd =
+                Codex::default().headless_cmd(room, &SessionRun::default(), "review", Some(&role));
+            [
+                cmd.get_args().any(|arg| arg == "features.apps=false"),
+                cmd.get_args()
+                    .any(|arg| arg == "features.browser_use_external=false"),
+            ]
+        };
+        assert_eq!(flags(&room), [true, true]);
+        // An untrusted room cannot lift the switch.
+        fs::write(
+            room.path().join("routing.toml"),
+            "[codex]\nallow_connected_apps = true\n",
+        )?;
+        assert_eq!(flags(&room), [true, true]);
+        crate::trust::set(&room.workspace(), true)?;
+        assert_eq!(flags(&room), [false, false]);
+        // A writing call never carries the switch.
+        let senior = policy.resolve(
+            &room,
+            "codex",
+            "codex",
+            &Default::default(),
+            Some("senior"),
+            true,
+        )?;
+        let cmd =
+            Codex::default().headless_cmd(&room, &SessionRun::default(), "write", Some(&senior));
+        assert!(!cmd.get_args().any(|arg| arg == "features.apps=false"));
         Ok(())
     }
 

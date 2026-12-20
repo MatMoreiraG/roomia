@@ -37,6 +37,8 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # An omitted chairs setting adds no cap for the agent.
 # Add an instance with a new table and adapter = "codex" (or another adapter).
 # config_dir = "~/path/to/login" gives an instance a separate account.
+# allow_connected_apps = true lets a read-only call use the logged-in account's connected
+# apps and account-level MCP tools, which can send room content to outside services.
 # limits caps account usage at the start of a call. Omitted windows have no cap.
 
 [opencode]
@@ -232,6 +234,7 @@ struct Strength {
     /// The user reserved this agent for this room (issue #178), recorded here and in the
     /// user-wide pin registry. The flag is the owner's record; other rooms read the registry.
     pinned: bool,
+    allow_connected_apps: bool,
     models: Option<Vec<String>>,
     calls: Overrides,
     args: Vec<String>,
@@ -281,6 +284,7 @@ impl Default for Settings {
                         enabled: true,
                         weight,
                         pinned: false,
+                        allow_connected_apps: false,
                         models: None,
                         calls: Overrides::default(),
                         args: Vec::new(),
@@ -437,6 +441,14 @@ impl Settings {
         self.0.get(agent).map_or(&[], |entry| &entry.args)
     }
 
+    /// `allow_connected_apps` in the agent's table: a read-only call may use the account's
+    /// connected apps and account-level MCP tools (codex `features.apps`).
+    pub fn allow_connected_apps(&self, agent: &str) -> bool {
+        self.0
+            .get(agent)
+            .is_some_and(|entry| entry.allow_connected_apps)
+    }
+
     pub fn effort(&self, agent: &str) -> Option<Effort> {
         self.0.get(agent)?.effort
     }
@@ -579,6 +591,9 @@ impl Settings {
             }
             if !roles::senior_capable(&entry.adapter) && entry.workspace == Some(Access::Shared) {
                 ignored.push(format!("{agent}.workspace"));
+            }
+            if entry.allow_connected_apps && entry.adapter == "codex" {
+                ignored.push(format!("{agent}.allow_connected_apps"));
             }
         }
         if room.default_junior == Access::Shared {
@@ -745,6 +760,8 @@ impl Settings {
                 strength.enabled = field(&mut table, "enabled")?.unwrap_or(strength.enabled);
                 strength.weight = field(&mut table, "weight")?.unwrap_or(strength.weight);
                 strength.pinned = field(&mut table, "pinned")?.unwrap_or(false);
+                strength.allow_connected_apps = field(&mut table, "allow_connected_apps")?
+                    .unwrap_or(strength.allow_connected_apps);
                 if let Some(tiers) = field::<Vec<Tier>>(&mut table, "tiers")? {
                     strength.tiers = tiers;
                 } else {

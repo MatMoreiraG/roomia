@@ -1022,6 +1022,13 @@ fn prompt(room: &Room, params: &Value, connection: &Connection) -> Result<Value,
 
 pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let settings = Settings::load(room.path()).unwrap_or_default();
+    let approvals = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().approvals.clone())
+        .unwrap_or_default();
+    let unanswered = |kind: roomia_core::call_approval::Kind| match approvals.timeout(kind) {
+        roomia_core::settings::ApprovalTimeout::Allow => "approved",
+        roomia_core::settings::ApprovalTimeout::Deny => "refused",
+    };
     let mut names: Vec<String> = instances::names(&settings).map(str::to_owned).collect();
     names.extend(
         crate::account::all()
@@ -1041,7 +1048,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     names.insert(0, "auto".into());
     let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
     let tier = json!({"type": "string", "enum": Tier::ALL.map(Tier::as_str)});
-    let role = json!({"type": "string", "enum": roles::Role::ALL.map(roles::Role::name), "description": "An intern reads the workspace and writes its own report. A junior can also edit its own copy and has no shell. A senior can also build and test. Omit the role for the agent's default. Above the agent's highest role (room_status max_role) the call waits up to 60 s for the user's approval in the Roomia app. A denial or no answer refuses it, so do not repeat it. A disabled role is refused outright."});
+    let role = json!({"type": "string", "enum": roles::Role::ALL.map(roles::Role::name), "description": format!("An intern reads the workspace and writes its own report. A junior can also edit its own copy and has no shell. A senior can also build and test. Omit the role for the agent's default. Above the agent's highest role (room_status max_role) the call waits up to 60 s for the user's approval in the Roomia app. A denial refuses it, so do not repeat it; with no answer it is {}. A disabled role is refused outright.", unanswered(roomia_core::call_approval::Kind::Role))});
     let string = json!({"type": "string"});
     let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
@@ -1057,7 +1064,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         })
     };
     let call_reason = json!({"type": "string", "description": "Optional. Why you are making the call. Kept with the job."});
-    let model_reason = json!({"type": "string", "description": "One or two lines explaining why a model or effort different from the account's call_defaults is needed. Opens a 60 s approval card in the Roomia app (approved automatically if unanswered, cancelled if denied). Kept with the job."});
+    let model_reason = json!({"type": "string", "description": format!("One or two lines explaining why a model or effort different from the account's call_defaults is needed. Opens a 60 s approval card in the Roomia app (cancelled if denied; with no answer it is {}). Kept with the job.", unanswered(roomia_core::call_approval::Kind::CallDefault))});
     let call = tool(
         "call_agent",
         "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves. Returns a short receipt with a one-line cost_summary and any warnings; pass full_estimate or dry_run for the full cost_estimate.",

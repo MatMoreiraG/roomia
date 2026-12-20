@@ -29,6 +29,8 @@ I, J and S mean intern, junior and senior. Parentheses give the default ceiling 
 
 The role wins. `crates/roomia-core/src/adapters/codex.rs:179-182` sets `features.shell_tool=false` for intern and junior before considering private review. This supersedes the part of #181 that gave those roles a shell. Senior keeps the bounded shell. The isolation work still applies to all three roles when Linux, senior enabled, read-only scope and no write actions select private review (`adapters/codex.rs:107-112`). `platform/linux.rs:482-502` builds and probes the wrapper with the private mounts from `platform/linux.rs:678`. Its launcher runs independently of the agent's shell tool. See the tests at `adapters/codex.rs:1109` and `platform/linux.rs:1638`, relative to `crates/roomia-core/src/`.
 
+A read-only Codex call also turns off `features.apps` and `features.browser_use_external`, so it cannot reach the account's connected apps or account-level MCP tools (which can send room content to outside services). `allow_connected_apps = true` in the agent's routing.toml entry lifts this in a trusted room.
+
 ## 3. What stays different
 
 ### Could improve later
