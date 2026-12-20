@@ -1214,11 +1214,15 @@ pub mod programs {
             assert_eq!(git_from(Some(planted.clone().into()), &dirs), Some(planted));
             assert_eq!(git_from(Some("git".into()), &dirs), None);
             assert_eq!(git_from(Some(root.join("none").into()), &dirs), None);
-            // Git's own programs: its folder, then the install folders; never PATH.
-            assert_eq!(
-                git_search_path(&installed, &dirs),
-                [second.clone(), first, second]
-            );
+            // Git's own programs: its folder, then the install folders (and the system
+            // folder on Windows); never PATH.
+            let mut expected = vec![second.clone(), first, second];
+            if cfg!(windows)
+                && let Some(root) = std::env::var_os("SystemRoot")
+            {
+                expected.push(PathBuf::from(root).join("System32"));
+            }
+            assert_eq!(git_search_path(&installed, &dirs), expected);
             // The command itself: no GIT_EXEC_PATH, hooks and the monitor off.
             let cmd = git();
             assert!(
@@ -1231,7 +1235,14 @@ pub mod programs {
                 arg.strip_prefix("core.hooksPath=")
                     .is_some_and(|dir| Path::new(dir).is_absolute())
             }));
-            assert!(args.contains(&"core.fsmonitor=false".into()));
+            for setting in [
+                "core.fsmonitor=false",
+                "safe.bareRepository=explicit",
+                "diff.ignoreSubmodules=dirty",
+                "submodule.recurse=false",
+            ] {
+                assert!(args.contains(&setting.into()), "{setting}");
+            }
         }
 
         #[cfg(unix)]
