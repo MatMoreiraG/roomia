@@ -439,10 +439,10 @@ pub(crate) fn sandbox_command(
                 wrapper.arg("--bind").arg(&path).arg(&path);
             }
         }
-        for path in role
-            .protection
-            .mounts(role.capabilities.can.contains(&Action::Commit))?
-        {
+        for path in role.protection.mounts(
+            role.capabilities.can.contains(&Action::Commit),
+            role.capabilities.scope() == EditScope::Workspace,
+        )? {
             valid_mount(&path)?;
             if !hidden.keys().any(|mask| path.starts_with(mask)) {
                 wrapper.arg("--ro-bind").arg(&path).arg(&path);
@@ -733,7 +733,7 @@ fn codex_review_mounts(
     ]);
     let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[])?;
     // A hidden path needs no read-only bind. Keep checking account overlaps.
-    for path in role.protection.mounts(false)? {
+    for path in role.protection.mounts(false, false)? {
         if overlaps(&path, &account) || !hidden.keys().any(|mask| path.starts_with(mask)) {
             mounts.insert(path);
         }
@@ -2349,6 +2349,10 @@ mod tests {
           ! rmdir .git
           ! mv .git moved
           printf done > work.txt
+          # The folder itself made into a repository without .git (bare).
+          mkdir objects refs
+          printf 'ref: refs/heads/main\n' > HEAD
+          printf '[core]\n\tworktree = %s\n\tbare = false\n' "$PWD" > config
         "#,
         ]);
         let cmd = crate::adapter::role_command(cmd, "codex", &config, &room, &role, || Ok(vec![]))?;
@@ -2356,6 +2360,12 @@ mod tests {
             .ensure_success("junior in a plain folder")?;
         assert_eq!(fs::read_to_string(root.join("work.txt"))?, "done");
         assert_eq!(fs::read_dir(root.join(".git"))?.count(), 0);
+        // Host Git does not take the folder for a repository.
+        let found = roomia_platform::programs::git()
+            .current_dir(root)
+            .args(["rev-parse", "--git-dir"])
+            .output()?;
+        assert!(!found.status.success(), "{found:?}");
         Ok(())
     }
 

@@ -1113,7 +1113,8 @@ pub mod programs {
     /// have written:
     /// - the programs Git starts itself (`ssh`, `gpg`, `git-lfs`) come from Git's own folder and
     ///   the install folders only, never from `PATH` or `GIT_EXEC_PATH`;
-    /// - hooks and the file-system monitor, both programs a checkout can name, are turned off.
+    /// - hooks and the file-system monitor, both programs a checkout can name, are turned off;
+    /// - a bare repository is never found by looking around the current folder.
     ///   The hooks folder is an absolute path no user can create (Git would read a relative one,
     ///   such as Windows' `NUL`, inside the checkout).
     ///
@@ -1132,7 +1133,16 @@ pub mod programs {
         }
         cmd.env_remove("GIT_EXEC_PATH");
         let hooks = format!("core.hooksPath={}", no_hooks().display());
-        cmd.args(["-c", &hooks, "-c", "core.fsmonitor=false"]);
+        // A folder that is itself a repository without `.git` (bare) is used only when named
+        // with `--git-dir` or `GIT_DIR`: an agent cannot turn the folder it writes into one.
+        cmd.args([
+            "-c",
+            &hooks,
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "safe.bareRepository=explicit",
+        ]);
         cmd
     }
 

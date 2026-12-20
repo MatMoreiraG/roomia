@@ -602,10 +602,10 @@ pub(crate) fn sandbox_args(
                 mounts.bind("--bind", &path);
             }
         }
-        for path in role
-            .protection
-            .mounts(role.capabilities.can.contains(&Action::Commit))?
-        {
+        for path in role.protection.mounts(
+            role.capabilities.can.contains(&Action::Commit),
+            role.capabilities.scope() == EditScope::Workspace,
+        )? {
             valid_mount(&path)?;
             if !covered(&path) {
                 mounts.bind("--ro-bind", &path);

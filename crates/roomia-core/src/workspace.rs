@@ -925,6 +925,7 @@ impl Worktree {
             ];
             args.extend(paths.iter().map(|path| path.as_os_str()));
             worktree_git(&self.path, args)?;
+            self.refuse_gitlinks()?;
         }
         let numstat = parse_numstat(
             &worktree_git(
@@ -1037,7 +1038,9 @@ impl Worktree {
             let raw = &field[3..];
             let path = roomia_platform::fs::path_from_bytes(raw.strip_suffix(b"/").unwrap_or(raw))
                 .into_owned();
-            if let Some(folder) = self.nested_git_folder(&path, raw.ends_with(b"/")) {
+            // A tracked file the job replaced with a folder is listed without `/`.
+            let is_dir = raw.ends_with(b"/") || self.path.join(&path).is_dir();
+            if let Some(folder) = self.nested_git_folder(&path, is_dir) {
                 nested.insert(folder);
                 continue;
             }
@@ -1159,17 +1162,23 @@ impl Worktree {
             !self.git_dir.join("config.worktree").try_exists()?,
             "the job added per-worktree Git configuration"
         );
-        // Worktrees are made only for checkouts without submodules, so a Git link in the index
-        // came from the job. Roomia's `git status` would run inside that repository, with its
-        // configuration.
+        self.refuse_gitlinks()
+    }
+
+    /// Worktrees are made only for checkouts without submodules, so a Git link in the index
+    /// came from the job, staged by it or by roomia's own `git add` of a folder holding a
+    /// repository. `git status` would run Git inside that repository, with its configuration.
+    /// The index goes back to HEAD, so the link is not left behind for a later `git status`.
+    fn refuse_gitlinks(&self) -> Result<()> {
         let index = worktree_git(&self.path, ["ls-files", "--stage", "-z"])?;
-        ensure!(
-            !index
-                .stdout
-                .split(|byte| *byte == 0)
-                .any(|entry| entry.starts_with(b"160000 ")),
-            "the job added a Git repository (a submodule) to its checkout"
-        );
+        if index
+            .stdout
+            .split(|byte| *byte == 0)
+            .any(|entry| entry.starts_with(b"160000 "))
+        {
+            worktree_git(&self.path, ["reset", "-q", "--no-recurse-submodules"])?;
+            anyhow::bail!("the job put a Git repository (a submodule) in its checkout");
+        }
         Ok(())
     }
 
@@ -1228,6 +1237,8 @@ impl Worktree {
             args.extend(take.iter().map(|path| path.as_os_str()));
             worktree_git(&self.path, args)?;
         }
+        // `add -u` records a tracked path the job replaced with a repository as a Git link.
+        self.refuse_gitlinks()?;
         self.set_kept(keep);
         self.commit_index(&chair_subject(id, false))
     }
@@ -2788,7 +2799,17 @@ pub(crate) fn integration_checkout(room: &Room) -> Result<IntegrationCheckout> {
                 git_dir.as_os_str(),
             ],
         )?;
-        worktree_git(&git_dir, ["config", "--local", "core.bare", "false"])?;
+        let config = git_dir.join("config");
+        worktree_git(
+            &git_dir,
+            [
+                OsStr::new("config"),
+                OsStr::new("--file"),
+                config.as_os_str(),
+                OsStr::new("core.bare"),
+                OsStr::new("false"),
+            ],
+        )?;
     }
     // Read every commit from the project's objects; the private repository keeps no refs.
     let alternates = integration_alternates(&shared_objects)?;
@@ -3525,6 +3546,15 @@ pub(crate) fn git_command(path: &Path) -> Command {
         "GIT_CONFIG_PARAMETERS",
     ] {
         cmd.env_remove(key);
+    }
+    // Roomia's own repositories without a checkout (a job's common Git directory, the
+    // integration repository) live in its state folder. `programs::git` finds a repository
+    // without `.git` only when it is named.
+    if fs::symlink_metadata(path.join(".git")).is_err()
+        && path.join("HEAD").is_file()
+        && crate::state::base().is_ok_and(|base| path.starts_with(base))
+    {
+        cmd.env("GIT_DIR", path);
     }
     cmd
 }
@@ -4819,12 +4849,17 @@ mod tests {
                 .to_string()
                 .contains("submodule")
         );
-        worktree_git(&tree.path, ["rm", "-q", "--cached", "-f", "inner"])?;
+        // The refusal took the link out of the index again.
         tree.verify_admin()?;
         // Not staged, it stays a leftover even inside the declared paths.
         let head = tree.seal("admin", &["inner".into()])?;
         let listed = git_text(&tree.path, &["ls-tree", "-r", "--name-only", &head])?;
         assert!(!listed.contains("inner"), "{listed}");
+        // In place of a tracked file, `git add -u` would stage it as a link: refused.
+        fs::remove_file(tree.path.join("seed"))?;
+        fs::rename(&inner, tree.path.join("seed"))?;
+        let error = tree.seal("admin", &[]).unwrap_err().to_string();
+        assert!(error.contains("submodule"), "{error}");
         tree.verify_admin()?;
 
         fs::write(git_dir.join("commondir"), "/elsewhere\n")?;
