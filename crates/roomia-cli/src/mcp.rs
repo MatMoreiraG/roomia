@@ -1227,7 +1227,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         }),
         tool(
             "route",
-            "Preview which agent would take a task without calling any; use call_agent to actually delegate.",
+            "Preview which agent would take a task without calling any; use call_agent to actually delegate. Each ranked agent carries a defaults object: the account's call_defaults model and effort, the agent's default and highest role, and that role's token and time budget.",
             json!({"task": string, "tier": tier, "kind": kind, "session_hours": session, "reason": reason}),
             &["task"],
         ),

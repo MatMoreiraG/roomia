@@ -1991,6 +1991,39 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
 }
 
 #[test]
+fn route_lists_the_defaults_a_call_to_each_agent_would_get() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\nweight = 9\n",
+    )?;
+    let path = dir.path().join("codex");
+    fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+    roomia_core::make_test_program(path)?;
+    write_call_defaults(
+        dir.path(),
+        json!({"codex": {"model": "gpt-6.3-astra", "effort": "high"}}),
+    )?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "route", json!({"task": "Review the parser"}))],
+        false,
+    )?;
+    let route = data(&replies[0]);
+    assert_eq!(route["ranked"][0]["agent"], "codex");
+    let defaults = &route["ranked"][0]["defaults"];
+    assert!(defaults.is_object(), "{defaults}");
+    assert_eq!(defaults["model"], "gpt-6.3-astra");
+    assert_eq!(defaults["effort"], "high");
+    assert!(defaults["role"].is_object(), "{defaults}");
+    assert!(defaults["role_budget"]["token_cap"].is_number(), "{defaults}");
+    Ok(())
+}
+
+#[test]
 fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;

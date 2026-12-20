@@ -1105,6 +1105,44 @@ pub struct Candidate {
     /// Adapter and place in the input, the user's account preference among equals.
     #[serde(skip)]
     pub preference: (String, usize),
+    /// The defaults a call to this agent would get (#218 step 2): the account's `call_defaults`
+    /// model and effort, its default and highest role, and that role's budget. Filled by
+    /// [`Decision::with_defaults`] for the route answer; `None` on a bare ranking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<CandidateDefaults>,
+}
+
+/// The defaults a call to a ranked agent would get (#218 step 2).
+#[derive(Clone, Debug, Serialize)]
+pub struct CandidateDefaults {
+    /// The account's `call_defaults` model, else null when it has no entry.
+    pub model: Option<String>,
+    /// The account's `call_defaults` effort, else null when it has no entry.
+    pub effort: Option<String>,
+    /// The role a call that names none gets, and the agent's highest role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<RoleDefaults>,
+    /// The default role's token cap and time limit; left out for a role without a hard cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_budget: Option<RoleBudget>,
+}
+
+/// The default and highest role of an agent (`room_status`'s `max_role`).
+#[derive(Clone, Debug, Serialize)]
+pub struct RoleDefaults {
+    /// The role a call that names none gets.
+    pub default_role: String,
+    /// The agent's highest role without asking.
+    pub max_role: String,
+}
+
+/// The token cap and time limit that come with a role.
+#[derive(Clone, Debug, Serialize)]
+pub struct RoleBudget {
+    /// Weighted tokens (new input plus output, cache reads at a tenth).
+    pub token_cap: u64,
+    /// The role's time limit, in seconds.
+    pub time_limit_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1192,6 +1230,63 @@ impl Decision {
             candidate.agent = names.show(&candidate.agent).to_owned();
         }
         self
+    }
+
+    /// Attach to every ranked candidate the defaults a call to it would get (#218 step 2): the
+    /// account's `call_defaults` model and effort, the agent's default and highest role, and that
+    /// role's budget. Additive: the ranking is unchanged. The policy is optional so a room whose
+    /// `room.toml` cannot be read still routes as before.
+    pub fn with_defaults(
+        mut self,
+        settings: &Settings,
+        policy: Option<&roles::Policy>,
+        call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
+    ) -> Self {
+        for candidate in &mut self.ranked {
+            candidate.defaults = Some(candidate_defaults(
+                &candidate.agent,
+                settings,
+                policy,
+                call_defaults,
+            ));
+        }
+        self
+    }
+}
+
+/// The defaults one agent's calls would get, from `call_defaults` and the role policy.
+fn candidate_defaults(
+    agent: &str,
+    settings: &Settings,
+    policy: Option<&roles::Policy>,
+    call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
+) -> CandidateDefaults {
+    let default = call_defaults.get(agent);
+    let mut role = None;
+    let mut role_budget = None;
+    if let Some(policy) = policy
+        && let Ok(agent_roles) = settings.agent_roles(agent, policy)
+    {
+        if let Ok(caps) = policy.capabilities(&agent_roles.default_role)
+            && let Some(token_cap) = caps.hard_max_tokens
+        {
+            role_budget = Some(RoleBudget {
+                token_cap,
+                time_limit_secs: caps.max_time.as_secs(),
+            });
+        }
+        role = Some(RoleDefaults {
+            default_role: agent_roles.default_role,
+            max_role: agent_roles.max_role,
+        });
+    }
+    CandidateDefaults {
+        model: default
+            .and_then(|entry| entry.first_model())
+            .map(str::to_owned),
+        effort: default.and_then(|entry| entry.effort.clone()),
+        role,
+        role_budget,
     }
 }
 
@@ -1330,6 +1425,7 @@ pub fn route_with_defaults(
                 preferred,
                 demoted: pace.is_some() && !preferred,
                 preference: (strength.adapter.clone(), position),
+                defaults: None,
             })
         })
         .collect();
