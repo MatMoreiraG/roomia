@@ -43,6 +43,7 @@ mod plan;
 mod plugin;
 mod preflight;
 mod profiles;
+mod prompt_check;
 mod providers;
 mod sandbox_cmd;
 mod statusline;
