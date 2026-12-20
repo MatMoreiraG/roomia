@@ -167,26 +167,16 @@ pub fn classify(record: &Value) -> Result<Sample, &'static str> {
     })
 }
 
-/// The paths in a record's `changes` text (`a, b` or `N paths: a, b and M more (see ...)`, as
-/// `workspace_diff::summary` writes it) and the total count. Only the first line is read.
+/// The paths in a record's `changes` text, one per line as `workspace_diff::display` writes
+/// them, and their count.
 fn parse_changes(text: &str) -> (Vec<String>, usize) {
-    let line = text.lines().next().unwrap_or("").trim();
-    if line.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let (claimed, list) = match line.split_once(" paths: ") {
-        Some((count, rest)) if count.parse::<usize>().is_ok() => (count.parse().unwrap_or(0), rest),
-        _ => (0, line),
-    };
-    let list = match list.rfind(" and ") {
-        Some(at) if claimed > 0 && list[at..].contains(" more (see ") => &list[..at],
-        _ => list,
-    };
-    let files: Vec<String> = list
-        .split(", ")
-        .map(|path| path.trim().to_owned())
+    let files: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
         .collect();
-    let total = claimed.max(files.len());
+    let total = files.len();
     (files, total)
 }
 
@@ -1087,11 +1077,9 @@ mod tests {
     fn changes_text_gives_paths_and_count() {
         assert_eq!(parse_changes(""), (vec![], 0));
         assert_eq!(
-            parse_changes("a.rs, b.rs"),
-            (vec!["a.rs".into(), "b.rs".into()], 2)
+            parse_changes("a.rs\nsrc/b, c.rs\n"),
+            (vec!["a.rs".into(), "src/b, c.rs".into()], 2)
         );
-        let (files, total) = parse_changes("9 paths: a, b and 7 more (see `git -C /w status`)");
-        assert_eq!((files, total), (vec!["a".into(), "b".into()], 9));
     }
 
     /// Prior jobs for the category method: `(id, agent, category-deciding files, seconds)`.
