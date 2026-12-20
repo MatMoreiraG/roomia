@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    access::JobAccess,
+    access::{FileWait, JobAccess},
     adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
     adapters::{agy, claude, codex, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
@@ -311,6 +311,9 @@ pub(crate) struct Job {
     /// The file access the call declared (`--edit/--move/--read`, MCP `access`, #227).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     access: Option<JobAccess>,
+    /// Set by the scheduler while the job waits only for the files of another job (#227).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_wait: Option<FileWait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault: Option<JobVault>,
     #[serde(
@@ -788,6 +791,7 @@ impl Job {
             parent_session: None,
             paths: Vec::new(),
             access: None,
+            file_wait: None,
             vault: None,
             result: None,
             overrun: None,
@@ -1018,6 +1022,13 @@ fn user_caps() -> BTreeMap<String, usize> {
 #[cfg(test)]
 fn user_caps() -> BTreeMap<String, usize> {
     BTreeMap::new()
+}
+
+/// A queued job that did not start keeps its turn on the files it declared (#227).
+fn remember_ahead(ahead: &mut Vec<(String, JobAccess)>, job: &Job) {
+    if let Some(access) = &job.access {
+        ahead.push((job.id.clone(), access.clone()));
+    }
 }
 
 fn session_owner(mut job: Job, cost_account: Option<&str>) -> Job {
@@ -2682,11 +2693,16 @@ impl Jobs {
         let mut jobs = self.records_cached()?;
         let mut occupied = HashSet::new();
         let mut active_agents = HashMap::new();
+        // The declared access of the jobs that hold a chair (#227).
+        let mut working: Vec<(String, JobAccess)> = Vec::new();
         for job in &mut jobs {
             self.refresh(job)?;
             if job.occupies_chair() {
                 occupied.extend(job.chair);
                 *active_agents.entry(job.agent.clone()).or_insert(0) += 1;
+                if let Some(access) = &job.access {
+                    working.push((job.id.clone(), access.clone()));
+                }
             }
         }
 
@@ -2709,6 +2725,8 @@ impl Jobs {
         // An agent's later jobs never pass its standing one, so a waiting `continue` call
         // is not starved by fresh calls arriving after it.
         let mut held = HashSet::new();
+        // Earlier queued jobs that did not start keep their turn on their own files.
+        let mut ahead: Vec<(String, JobAccess)> = Vec::new();
         for job in queue {
             let Some(seat) = chair.filter(|_| remaining > 0) else {
                 break;
@@ -2717,17 +2735,47 @@ impl Jobs {
                 break;
             }
             if held.contains(&job.agent) {
+                remember_ahead(&mut ahead, job);
                 continue;
             }
             let active = active_agents.entry(job.agent.clone()).or_default();
             if !self.agent_available_with(&job.agent, *active, job.continues, settings, caps)? {
                 held.insert(job.agent.clone());
+                remember_ahead(&mut ahead, job);
                 continue;
             }
+            if let Some(access) = &job.access {
+                let wait = working
+                    .iter()
+                    .find_map(|(id, other)| {
+                        access.conflicts(other).map(|path| (id.clone(), path))
+                    })
+                    .or_else(|| {
+                        ahead.iter().find_map(|(id, other)| {
+                            access
+                                .conflicts_in_queue(other)
+                                .map(|path| (id.clone(), path))
+                        })
+                    });
+                if let Some((holder, path)) = wait {
+                    let wait = FileWait {
+                        job: holder,
+                        paths: vec![path],
+                    };
+                    if job.file_wait.as_ref() != Some(&wait) {
+                        job.file_wait = Some(wait);
+                        self.save(job)?;
+                    }
+                    remember_ahead(&mut ahead, job);
+                    continue;
+                }
+            }
+            job.file_wait = None;
             job.chair = Some(seat);
             job.started = Utc::now();
             job.status = Status::Running;
             self.save(job)?;
+            remember_ahead(&mut working, job);
             *active += 1;
             remaining -= 1;
             busy += 1;
@@ -2872,6 +2920,7 @@ impl Jobs {
             parent_session: None,
             paths: Vec::new(),
             access: None,
+            file_wait: None,
             vault: None,
             result: None,
             overrun: None,
@@ -4222,6 +4271,7 @@ impl Jobs {
             chair_freed: job.chair_freed.is_some(),
             landed_outside: job.landed_outside(),
             access: job.access,
+            file_wait: job.file_wait,
             shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
                 .quota_attempts
@@ -8407,6 +8457,40 @@ mod tests {
         jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
         assert_eq!(jobs.read("aaa")?.status, Status::Running);
         assert_eq!(jobs.read("bbb")?.status, Status::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_holds_a_job_behind_an_earlier_one_on_the_same_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config::default();
+        let _lock = jobs.lock()?;
+        let start = Utc::now() - chrono::TimeDelta::seconds(30);
+        for (n, (id, edit)) in [("aaa", "a.rs"), ("bbb", "a.rs"), ("ccc", "c.rs")]
+            .into_iter()
+            .enumerate()
+        {
+            queue(&jobs, id, "codex", &config)?;
+            let mut job = jobs.read(id)?;
+            job.started = start + chrono::TimeDelta::seconds(n as i64);
+            job.access = Some(JobAccess {
+                edit: vec![edit.into()],
+                ..JobAccess::default()
+            });
+            jobs.save(&job)?;
+        }
+        // Two chairs: bbb would fit, but aaa is ahead of it on a.rs; ccc passes both.
+        jobs.schedule_with(2, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("aaa")?.status, Status::Running);
+        let held = jobs.read("bbb")?;
+        assert_eq!(held.status, Status::Queued);
+        let wait = held.file_wait.expect("bbb names what it waits for");
+        assert_eq!((wait.job.as_str(), wait.paths), ("aaa", vec!["a.rs".into()]));
+        let passed = jobs.read("ccc")?;
+        assert_eq!(passed.status, Status::Running);
+        assert!(passed.file_wait.is_none());
         Ok(())
     }
 
