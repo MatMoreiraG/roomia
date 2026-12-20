@@ -607,7 +607,7 @@ Record fields, in this order (the order is part of the hash input):
 | `decision` | `allowed`, `denied`, `asked-yes`, `asked-no`, `unavailable` |
 | `args` | short summary: for `net.fetch` method, host, path, request bytes; for `files.write` path and bytes; secrets by name only |
 | `args_sha256` | SHA-256 of the full argument bytes |
-| `result` | `ok` or the error variant |
+| `result` | `ok` or the error variant; `started` on the `call` record the broker writes and flushes before a `net.fetch` runs, followed by the final record |
 | `bytes_in`, `bytes_out` | bytes across the boundary |
 | `micros` | time spent in the host |
 | `fuel` | fuel the guest used since the previous record |
