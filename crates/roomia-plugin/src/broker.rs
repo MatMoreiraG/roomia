@@ -1484,15 +1484,19 @@ mod tests {
             [
                 (Kind::Refuse, "timer.clear", Some(Decision::Denied)),
                 (Kind::Refuse, "settings.get", Some(Decision::Denied)),
+                // The granted fetch is attempted: a started record, then the refusal.
+                (Kind::Call, "net.fetch", Some(Decision::Allowed)),
                 (Kind::Refuse, "net.fetch", Some(Decision::Denied)),
                 (Kind::Refuse, "net.fetch", Some(Decision::Denied)),
             ]
         );
         assert!(records[..2].iter().all(|record| record.args.is_empty()));
-        assert_eq!(records[2].args, "method=GET host=off-list.example");
-        assert_eq!(records[2].bytes_in, 14);
-        assert_eq!(records[2].bytes_out, 0);
-        assert_eq!(records[3].args, "method=POST host=off-list.example");
+        assert_eq!(records[2].result, NET_STARTED);
+        assert!(!records[2].args.contains("sensitive"));
+        assert_eq!(records[3].args, "method=GET host=off-list.example");
+        assert_eq!(records[3].bytes_in, 14);
+        assert_eq!(records[3].bytes_out, 0);
+        assert_eq!(records[4].args, "method=POST host=off-list.example");
         broker.log.close().unwrap();
     }
 
