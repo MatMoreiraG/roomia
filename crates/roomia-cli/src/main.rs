@@ -1260,6 +1260,11 @@ fn route_task(
         Utc::now(),
         || Local::default().available(room),
     );
+    // #218 step 2: the answer also carries the defaults a call to each ranked agent would get.
+    // The policy is optional so a room whose room.toml cannot be read still routes as before.
+    let policy = roles::Policy::load(room).ok();
+    let decision = decision
+        .map(|decision| decision.with_defaults(settings, policy.as_ref(), &call_defaults));
     let hint = quotas.iter().find_map(|quota| {
         let is_agy = installed
             .iter()
@@ -2786,6 +2791,22 @@ fn route_command(
             candidate.weight,
             candidate.headroom_description()
         );
+        if let Some(defaults) = &candidate.defaults {
+            let model = defaults.model.as_deref().unwrap_or("CLI default");
+            let effort = defaults.effort.as_deref().unwrap_or("default");
+            let role = match &defaults.role {
+                Some(role) => format!("{} (max {})", role.default_role, role.max_role),
+                None => "unknown".to_owned(),
+            };
+            let budget = match &defaults.role_budget {
+                Some(budget) => format!(
+                    ", cap {} tok / {} s",
+                    budget.token_cap, budget.time_limit_secs
+                ),
+                None => String::new(),
+            };
+            println!("  defaults: model {model}, effort {effort}, role {role}{budget}");
+        }
     }
     let leader = providers::claude_code::running_leader();
     let picks: Vec<_> = picks.iter().map(String::as_str).collect();
