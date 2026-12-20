@@ -209,6 +209,14 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some((meta.modified().ok()?, meta.len(), inode))
 }
 
+/// Recorded on a `continue` job when the previous session's last context passed `max_context`
+/// and roomia started a fresh session instead of resuming it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshSession {
+    pub last_context: u64,
+    pub max_context: u64,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Job {
     id: String,
@@ -323,6 +331,10 @@ pub(crate) struct Job {
     /// The call resumes a stored session (`continue`), so it waits for its agent's other jobs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     continues: bool,
+    /// Set when a `continue` call started a fresh session because the previous context passed
+    /// `max_context`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fresh_session: Option<FreshSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reviews: Vec<ReviewRequest>,
     /// The merge queue's serialized outcome (see `Jobs::record_merge`).
@@ -777,6 +789,7 @@ impl Job {
             decision: None,
             quota_attempts: Vec::new(),
             continues: config.sessions.continuation != Continue::Latest(false),
+            fresh_session: None,
             reviews: Vec::new(),
             merge: None,
             merge_started: None,
@@ -2857,6 +2870,7 @@ impl Jobs {
             decision: None,
             quota_attempts: Vec::new(),
             continues: false,
+            fresh_session: None,
             reviews: Vec::new(),
             merge: None,
             merge_started: None,
@@ -3484,6 +3498,9 @@ impl Jobs {
         if !job.warnings.is_empty() {
             result["warnings"] = json!(job.warnings);
         }
+        if let Some(fresh) = job.fresh_session {
+            result["fresh_session"] = json!(fresh);
+        }
         let reply = result
             .as_object_mut()
             .and_then(|value| value.remove("text"));
@@ -3771,6 +3788,13 @@ impl Jobs {
             self.save(&job)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn record_fresh_session(&self, id: &str, fresh: FreshSession) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.fresh_session = Some(fresh);
+        self.save(&job)
     }
 
     pub(crate) fn previous_task(&self, id: &str, session: &str) -> Result<String> {
@@ -5025,6 +5049,9 @@ impl Jobs {
                 if !job.warnings.is_empty() {
                     result["warnings"] = json!(job.warnings);
                 }
+                if let Some(fresh) = job.fresh_session {
+                    result["fresh_session"] = json!(fresh);
+                }
                 if let Some(warning) = &job.workspace_warning {
                     result["workspace_warning"] = warning.clone().into();
                 }
@@ -5825,6 +5852,9 @@ impl Jobs {
         }
         if !job.warnings.is_empty() {
             view["warnings"] = json!(job.warnings);
+        }
+        if let Some(fresh) = job.fresh_session {
+            view["fresh_session"] = json!(fresh);
         }
         if job.partial_work {
             view["partial_work"] = true.into();

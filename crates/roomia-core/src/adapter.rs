@@ -27,7 +27,7 @@ use crate::{
         OnMaxContext, PromptOptions, ReportForm, RoomPolicy, SessionOptions,
     },
     instances::Instance,
-    jobs::{self, Jobs},
+    jobs::{self, FreshSession, Jobs},
     merge_queue::{self, MergeOutcome, PendingMerge},
     platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{self, Budgets, Quota},
@@ -40,6 +40,136 @@ use crate::{
 
 // Keep the legacy worktree wrapper available in normal builds until it is retired.
 const _: fn(&Worktree, &Room, &str) -> Result<Option<String>> = Worktree::finish;
+
+/// Result of checking whether a `continue` call exceeds `max_context` and starts a fresh session
+/// instead of resuming the previous one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxContextFresh {
+    pub fresh: FreshSession,
+    pub compaction_unavailable: bool,
+}
+
+impl MaxContextFresh {
+    pub fn warning(self) -> String {
+        fresh_session_warning(self.fresh, self.compaction_unavailable)
+    }
+}
+
+/// Warning emitted when a `continue` call starts a fresh session because the previous session's
+/// last context passed `max_context`.
+pub fn fresh_session_warning(fresh: FreshSession, compaction_unavailable: bool) -> String {
+    let FreshSession {
+        last_context,
+        max_context,
+    } = fresh;
+    if compaction_unavailable {
+        format!(
+            "Requested CLI compaction is unavailable at this limit. Started a fresh session with a summary because the last context ({last_context} tokens) exceeded max_context ({max_context}). To keep the session, raise max_context or use a larger preset."
+        )
+    } else {
+        format!(
+            "Started a fresh session with a summary because the last context ({last_context} tokens) exceeded max_context ({max_context}). To keep the session, raise max_context, use a larger preset, or set on_max_context = \"compact\"."
+        )
+    }
+}
+
+fn can_compact(room: &Room, adapter: &str, max_context: u64, config: &Config) -> bool {
+    adapter == "codex"
+        || adapter == "claude"
+            && crate::adapters::claude::supports_compact(room, max_context, config)
+}
+
+pub(crate) fn check_max_context(
+    last_context: Option<u64>,
+    options: &SessionOptions,
+    compact_available: bool,
+) -> Option<MaxContextFresh> {
+    if options.max_context == 0 {
+        return None;
+    }
+    let last_context = last_context.filter(|&size| size > options.max_context)?;
+    let compaction_unavailable = match options.on_max_context {
+        OnMaxContext::Compact if compact_available => return None,
+        OnMaxContext::Compact => true,
+        OnMaxContext::FreshSummary => false,
+    };
+    Some(MaxContextFresh {
+        fresh: FreshSession {
+            last_context,
+            max_context: options.max_context,
+        },
+        compaction_unavailable,
+    })
+}
+
+fn resolve_resume_session(
+    jobs: &Jobs,
+    agent: &str,
+    adapter: &str,
+    config: &Config,
+    costs: &[CostEntry],
+) -> Result<Option<String>> {
+    match &config.sessions.continuation {
+        Continue::Latest(false) => Ok(None),
+        Continue::Latest(true) => {
+            let dir = config.account_dir(adapter);
+            let account = config.account_name(adapter);
+            let last_cost = costs
+                .iter()
+                .rev()
+                .find(|entry| {
+                    config.cost_agent(adapter, entry)
+                        && jobs.cost_matches_account(entry.job.as_deref(), dir.as_deref())
+                })
+                .map(|entry| (entry.time, entry.session.clone()));
+            Ok(jobs
+                .latest_session(agent, Some(account), dir.as_deref(), costs)?
+                .into_iter()
+                .chain(last_cost)
+                .max()
+                .map(|(_, id)| id))
+        }
+        Continue::Job(id) => {
+            let past = jobs.session_job_with_costs(id, Some(agent), costs)?;
+            anyhow::ensure!(
+                config.matches_account(adapter, &past),
+                "{} belongs to a different account",
+                past.label
+            );
+            Ok(Some(past.session))
+        }
+    }
+}
+
+/// Check whether a `continue` call for `adapter` with `config` will start a fresh session because
+/// the target session's last context passed `max_context`.
+pub fn max_context_fresh_warning(
+    room: &Room,
+    jobs: &Jobs,
+    adapter: &str,
+    config: &Config,
+) -> Option<String> {
+    let options = &config.sessions;
+    if options.continuation == Continue::Latest(false) || options.max_context == 0 {
+        return None;
+    }
+    let costs = room.costs().ok()?;
+    let agent = config.agent(adapter);
+    let resume = resolve_resume_session(jobs, agent, adapter, config, &costs).ok()??;
+    let account_dir = config.account_dir(adapter);
+    let last_context = costs
+        .iter()
+        .rev()
+        .filter(|entry| {
+            config.cost_agent(adapter, entry)
+                && entry.session == resume
+                && jobs.cost_matches_account(entry.job.as_deref(), account_dir.as_deref())
+        })
+        .find_map(|entry| entry.metrics.context_end);
+    let compact_available = options.on_max_context == OnMaxContext::Compact
+        && can_compact(room, adapter, options.max_context, config);
+    check_max_context(last_context, options, compact_available).map(MaxContextFresh::warning)
+}
 
 pub trait Adapter {
     fn name(&self) -> &str;
@@ -1363,35 +1493,7 @@ fn run_call(
     } else {
         room.costs()?
     };
-    let resume = match &options.continuation {
-        Continue::Latest(false) => None,
-        Continue::Latest(true) => {
-            let dir = config.account_dir(adapter);
-            let account = config.account_name(adapter);
-            let last_cost = costs
-                .iter()
-                .rev()
-                .find(|entry| {
-                    config.cost_agent(adapter, entry)
-                        && jobs.cost_matches_account(entry.job.as_deref(), dir.as_deref())
-                })
-                .map(|entry| (entry.time, entry.session.clone()));
-            jobs.latest_session(agent, Some(account), dir.as_deref(), &costs)?
-                .into_iter()
-                .chain(last_cost)
-                .max()
-                .map(|(_, id)| id)
-        }
-        Continue::Job(id) => {
-            let past = jobs.session_job_with_costs(id, Some(agent), &costs)?;
-            anyhow::ensure!(
-                config.matches_account(adapter, &past),
-                "{} belongs to a different account",
-                past.label
-            );
-            Some(past.session)
-        }
-    };
+    let resume = resolve_resume_session(&jobs, agent, adapter, &config, &costs)?;
     if continues {
         // The session is picked and its lock held: fresh calls of this agent may start again.
         drop(agent_lock);
@@ -1457,24 +1559,15 @@ fn run_call(
         prompt.to_mut().push_str("\n\n");
         prompt.to_mut().push_str(line);
     }
-    if options.max_context > 0
-        && previous()
-            .find_map(|entry| entry.metrics.context_end)
-            .is_some_and(|size| size > options.max_context)
-    {
-        if options.on_max_context == OnMaxContext::Compact {
-            if adapter == "codex"
-                || adapter == "claude"
-                    && crate::adapters::claude::supports_compact(room, options.max_context, &config)
-            {
-                session.compact = Some(options.max_context);
-            } else {
-                let message = "Requested CLI compaction is unavailable at this limit. Started a fresh session with a summary.";
-                note =
-                    Some(note.map_or_else(|| message.into(), |note| format!("{note} {message}")));
-            }
-        }
-        if session.compact.is_none() {
+    let last_context = previous().find_map(|entry| entry.metrics.context_end);
+    if options.max_context > 0 && last_context.is_some_and(|size| size > options.max_context) {
+        let compact_available = options.on_max_context == OnMaxContext::Compact
+            && can_compact(room, adapter, options.max_context, &config);
+        if let Some(fresh) = check_max_context(last_context, options, compact_available) {
+            let warning = fresh.warning();
+            note = Some(note.map_or_else(|| warning.clone(), |note| format!("{note} {warning}")));
+            jobs.record_fresh_session(&job, fresh.fresh)?;
+            jobs.append_warning(&job, warning)?;
             if let Some((id, previous_session)) =
                 previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
             {
@@ -1482,6 +1575,7 @@ fn run_call(
                 prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
             }
         } else {
+            session.compact = Some(options.max_context);
             session.resume.clone_from(&resume);
         }
     } else {
@@ -4803,6 +4897,167 @@ mod tests {
         assert!(!room.path().join("saved").exists());
         let branches = git_out(&project, &["branch", "--list", "roomia/job/*"])?;
         assert!(branches.is_empty(), "{branches}");
+        Ok(())
+    }
+
+    #[test]
+    fn continue_over_max_context_warns_and_records_fresh_session() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let first_config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        call(
+            "codex",
+            &room,
+            &first_config,
+            "First task",
+            |_, _, _, _, _| {
+                let mut reply = turn(Some("sess-1"), Some("First reply"), Usage::default())?;
+                reply.metrics.context_end = Some(121_425);
+                Ok(reply)
+            },
+        )?;
+        let first_id = room
+            .costs()?
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.job)
+            .context("first job id")?;
+        let second_config = Config {
+            sessions: SessionOptions {
+                continuation: Continue::Job(first_id),
+                max_context: 120_000,
+                on_max_context: OnMaxContext::FreshSummary,
+            },
+            ..first_config
+        };
+        let preflight_warning = max_context_fresh_warning(&room, &jobs, "codex", &second_config)
+            .context("expected preflight fresh-session warning")?;
+        assert!(
+            preflight_warning.contains("fresh session"),
+            "{preflight_warning}"
+        );
+        assert!(preflight_warning.contains("121425"), "{preflight_warning}");
+        assert!(preflight_warning.contains("120000"), "{preflight_warning}");
+        assert!(
+            preflight_warning.contains("max_context"),
+            "{preflight_warning}"
+        );
+        assert!(preflight_warning.contains("preset"), "{preflight_warning}");
+        assert!(
+            preflight_warning.contains("on_max_context = \"compact\""),
+            "{preflight_warning}"
+        );
+
+        let mut resumed = Some(String::new());
+        call(
+            "codex",
+            &room,
+            &second_config,
+            "Follow-up task",
+            |_, _, _, session, _| {
+                resumed.clone_from(&session.resume);
+                turn(Some("sess-2"), Some("Second reply"), Usage::default())
+            },
+        )?;
+        assert_eq!(resumed, None);
+
+        let costs = room.costs()?;
+        assert_eq!(costs.len(), 2);
+        let second_id = costs[1].job.as_deref().context("second job id")?;
+        assert_eq!(costs[1].note.as_deref(), Some(preflight_warning.as_str()));
+
+        let selector = format!("id {second_id}");
+        let result = jobs.result(&selector)?;
+        assert_eq!(result["warnings"], json!([preflight_warning]));
+        assert_eq!(
+            result["fresh_session"],
+            json!({"last_context": 121_425, "max_context": 120_000})
+        );
+
+        let record: Value = serde_json::from_slice(&fs::read(
+            room.path().join("jobs").join(format!("{second_id}.json")),
+        )?)?;
+        assert_eq!(
+            record["fresh_session"],
+            json!({"last_context": 121_425, "max_context": 120_000})
+        );
+        assert_eq!(record["warnings"], json!([preflight_warning]));
+        Ok(())
+    }
+
+    #[test]
+    fn continue_under_max_context_resumes_without_warning() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let first_config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        call(
+            "codex",
+            &room,
+            &first_config,
+            "First task",
+            |_, _, _, _, _| {
+                let mut reply = turn(Some("sess-1"), Some("First reply"), Usage::default())?;
+                reply.metrics.context_end = Some(119_000);
+                Ok(reply)
+            },
+        )?;
+        let first_id = room
+            .costs()?
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.job)
+            .context("first job id")?;
+        let second_config = Config {
+            sessions: SessionOptions {
+                continuation: Continue::Job(first_id),
+                max_context: 120_000,
+                on_max_context: OnMaxContext::FreshSummary,
+            },
+            ..first_config
+        };
+        assert_eq!(
+            max_context_fresh_warning(&room, &jobs, "codex", &second_config),
+            None
+        );
+
+        let mut resumed = None;
+        call(
+            "codex",
+            &room,
+            &second_config,
+            "Follow-up task",
+            |_, _, _, session, _| {
+                resumed.clone_from(&session.resume);
+                turn(Some("sess-1"), Some("Second reply"), Usage::default())
+            },
+        )?;
+        assert_eq!(resumed.as_deref(), Some("sess-1"));
+
+        let costs = room.costs()?;
+        assert_eq!(costs.len(), 2);
+        let second_id = costs[1].job.as_deref().context("second job id")?;
+        assert!(costs[1].note.is_none(), "{:?}", costs[1].note);
+
+        let selector = format!("id {second_id}");
+        let result = jobs.result(&selector)?;
+        assert!(result.get("warnings").is_none(), "{result}");
+        assert!(result.get("fresh_session").is_none(), "{result}");
+
+        let record: Value = serde_json::from_slice(&fs::read(
+            room.path().join("jobs").join(format!("{second_id}.json")),
+        )?)?;
+        assert!(record.get("fresh_session").is_none(), "{record}");
+        assert!(record.get("warnings").is_none(), "{record}");
         Ok(())
     }
 }
