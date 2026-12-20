@@ -1146,6 +1146,14 @@ pub mod programs {
         cmd
     }
 
+    /// The `(major, minor)` version of the Git [`git`] runs; `None` when there is none.
+    pub fn git_version() -> Option<(u32, u32)> {
+        let output = git().arg("--version").output().ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        let mut parts = text.trim().strip_prefix("git version ")?.split('.');
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    }
+
     /// `/dev/null` on Unix; on Windows a folder under the system folder that doesn't exist and
     /// only an administrator could create.
     fn no_hooks() -> PathBuf {

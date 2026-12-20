@@ -77,6 +77,10 @@ impl WorkspaceDiff {
                 "--porcelain=v1",
                 "--no-renames",
                 "--untracked-files=all",
+                // Git would run inside each submodule with that repository's configuration,
+                // which the agent can replace (a submodule's `.git`) or add (a Git link it
+                // staged in a job checkout). Changes inside submodules are not listed.
+                "--ignore-submodules=all",
                 "-z",
                 "--",
                 ".",

@@ -1392,15 +1392,10 @@ fn check_supported(
 
 fn check_git(project: &Path, room: &Path) -> Result<()> {
     // An empty .git folder, such as the sandbox's placeholder, is not a repository.
-    if room
-        .ancestors()
-        .any(|ancestor| ancestor.join(".git").exists())
-        && git_command(room)
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .output()?
-            .stdout
-            == b"true\n"
-    {
+    if room.ancestors().any(|ancestor| {
+        let git = ancestor.join(".git");
+        git.exists() && !fs::read_dir(&git).is_ok_and(|mut entries| entries.next().is_none())
+    }) {
         ensure!(
             git_command(room)
                 .args(["check-ignore", "-q", "--", "room-id"])

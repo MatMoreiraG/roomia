@@ -173,7 +173,25 @@ impl Protection {
             // read-only in the sandbox; Git skips an empty `.git` folder. It stays after the
             // call, because removing it would also remove it from a sandbox still running.
             let marker = self.workspace.join(".git");
-            if writes {
+            let placeholder = fs::read_dir(&marker).map_or_else(
+                |error| error.kind() == io::ErrorKind::NotFound,
+                |mut entries| entries.next().is_none(),
+            );
+            if writes && placeholder {
+                // Past the empty `.git`, Git would take the folder itself for a repository
+                // (bare) if the agent made one; `safe.bareRepository`, which roomia's Git
+                // passes, came with Git 2.38.
+                if let Some(version) = roomia_platform::programs::git_version() {
+                    ensure!(
+                        version >= (2, 38),
+                        "this folder is not the top of a Git repository, and a call that writes \
+                         here needs Git 2.38 or newer on this machine (found {}.{}): an older \
+                         Git could use a repository the agent makes here. Update Git, or call a \
+                         read-only role",
+                        version.0,
+                        version.1
+                    );
+                }
                 match fs::create_dir(&marker) {
                     Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
                         return Err(error.into());
