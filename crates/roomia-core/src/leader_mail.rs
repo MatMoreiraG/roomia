@@ -2,8 +2,8 @@
 //!
 //! [`crate::events::append`] calls [`deliver_pending`] after it logs new events, so every job
 //! event (finished, blocked, failed, cancelled, handoff, stopped at a limit) and every spend
-//! notice reaches the mailbox, merged into the newest unread message when that is younger than
-//! [`WINDOW`]. The file `delivered` in the mailbox folder keeps the last event `seq` delivered
+//! notice reaches the mailbox as its own message, delivered at once with no batching window.
+//! The file `delivered` in the mailbox folder keeps the last event `seq` delivered
 //! and the message that carried it, so a restart never delivers an event twice and an event
 //! the log holds but the mailbox missed is delivered by the next append.
 //!
@@ -26,8 +26,6 @@ use crate::{
     state::UnlockOnDrop,
 };
 
-/// Events this close together share one message.
-pub const WINDOW: Duration = Duration::from_secs(20);
 /// Maximum idle wait for an `awaitmail` request or `roomia mail await` command.
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -94,7 +92,7 @@ pub fn deliver_pending(room: &Path, log: &[Event], first_new: u64) -> Result<Opt
     let mut envelope = Envelope::new(summary);
     envelope.jobs = jobs;
     envelope.notices = notices;
-    let mail = mailbox.deliver_or_merge(envelope, WINDOW)?;
+    let mail = mailbox.deliver(envelope)?;
     let state = Delivered { seq: last, mail };
     atomic_write(
         &mailbox.dir().join(DELIVERED),
@@ -206,23 +204,26 @@ mod tests {
     }
 
     #[test]
-    fn two_events_in_the_window_become_one_message() -> Result<()> {
+    fn two_events_in_quick_succession_become_two_messages() -> Result<()> {
         let room = room()?;
         events::append(room.path(), [event("a", Kind::Finished, "job a finished")])?;
         events::append(room.path(), [event("b", Kind::Finished, "job b finished")])?;
-        assert_eq!(open(room.path())?.counter()?, 1);
+        let mailbox = open(room.path())?;
+        assert_eq!(mailbox.counter()?, 2);
         let text = read_text(room.path())?;
-        assert!(text.starts_with("mail 1 "), "{text}");
-        assert!(text.contains("2 jobs"), "{text}");
         assert!(
-            text.contains("- job a finished\n- job b finished"),
+            text.contains("mail 1 ") && text.contains("mail 2 "),
             "{text}"
         );
+        assert_eq!(text.matches("- job a finished").count(), 1, "{text}");
+        assert_eq!(text.matches("- job b finished").count(), 1, "{text}");
+        // The delivered file points at the last message.
+        assert_eq!(delivered(&mailbox).map(|state| state.mail), Some(2));
         Ok(())
     }
 
     #[test]
-    fn a_batch_gets_a_finished_summary_and_spend_goes_to_notices() -> Result<()> {
+    fn a_batch_gets_a_finished_summary_and_each_later_append_its_own_message() -> Result<()> {
         let room = room()?;
         events::append(
             room.path(),
@@ -231,10 +232,16 @@ mod tests {
                 event("b", Kind::Finished, "job b finished"),
             ],
         )?;
+        assert_eq!(open(room.path())?.counter()?, 1);
         assert!(read_text(room.path())?.contains("2 jobs finished"));
         events::append(room.path(), [event("s", Kind::Spend, "spend without job")])?;
         events::append(room.path(), [event("c", Kind::Failed, "job c failed")])?;
+        assert_eq!(open(room.path())?.counter()?, 3);
         let text = read_text(room.path())?;
+        assert!(
+            text.contains("mail 2 ") && text.contains("mail 3 "),
+            "{text}"
+        );
         assert!(text.contains("notices:\n- spend without job"), "{text}");
         assert!(text.contains("jobs:\n- job c failed"), "{text}");
         Ok(())

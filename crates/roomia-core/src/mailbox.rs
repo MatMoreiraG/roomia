@@ -83,20 +83,6 @@ impl Envelope {
         }
         text
     }
-
-    /// The summary of a message that grew by merging: the combined count of each section.
-    fn combined_summary(&self) -> Option<String> {
-        let parts: Vec<String> = [
-            (self.jobs.len(), "job", "jobs"),
-            (self.quotas.len(), "quota", "quotas"),
-            (self.notices.len(), "notice", "notices"),
-        ]
-        .into_iter()
-        .filter(|(count, ..)| *count > 0)
-        .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
-        .collect();
-        (!parts.is_empty()).then(|| parts.join(", "))
-    }
 }
 
 pub struct Mailbox {
@@ -223,35 +209,6 @@ impl Mailbox {
         Ok(number)
     }
 
-    /// Like [`Self::deliver`], but when the newest inbox message is unread and younger than
-    /// `window`, adds the new jobs, quotas and notices to it. The merged message keeps its
-    /// number and time and gets the combined count as its summary. Returns the number.
-    pub fn deliver_or_merge(&self, envelope: Envelope, window: Duration) -> Result<u64> {
-        let _lock = self.lock()?;
-        let newest = self.inbox_numbers()?.last().copied();
-        if let Some(number) = newest
-            && let Some(mut current) = self.load(number)
-        {
-            let age = Utc::now().signed_duration_since(current.time);
-            let window = chrono::Duration::from_std(window).unwrap_or(chrono::Duration::MAX);
-            if age < window {
-                current.jobs.extend(envelope.jobs);
-                current.quotas.extend(envelope.quotas);
-                current.notices.extend(envelope.notices);
-                if let Some(summary) = current.combined_summary() {
-                    current.summary = summary;
-                }
-                atomic_write(
-                    &self.inbox_path(number),
-                    &serde_json::to_vec_pretty(&current)?,
-                )?;
-                return Ok(number);
-            }
-        }
-        drop(_lock);
-        self.deliver(envelope)
-    }
-
     /// Returns the inbox messages in number order, moves each to `log/` and sets the mark to the
     /// highest number returned.
     pub fn read(&self) -> Result<Vec<Envelope>> {
@@ -345,11 +302,6 @@ impl Mailbox {
 
     fn inbox_path(&self, number: u64) -> PathBuf {
         self.dir.join(INBOX).join(file_name(number))
-    }
-
-    fn load(&self, number: u64) -> Option<Envelope> {
-        let bytes = fs::read(self.inbox_path(number)).ok()?;
-        serde_json::from_slice(&bytes).ok()
     }
 
     /// The numbers of the inbox messages, ascending. Temporary files are skipped.
@@ -553,37 +505,6 @@ mod tests {
         assert_eq!(read[0].summary, "unreadable message");
         assert!(!mailbox.pending()?);
         assert_eq!(log_names(&mailbox)?.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn deliver_or_merge_merges_inside_the_window_only() -> Result<()> {
-        let (_root, mailbox) = mailbox()?;
-        let window = Duration::from_secs(20);
-        assert_eq!(mailbox.deliver_or_merge(job("a"), window)?, 1);
-        let mut second = job("b");
-        second.quotas.push("claude 80%".to_string());
-        assert_eq!(mailbox.deliver_or_merge(second, window)?, 1);
-        let mut third = Envelope::new("note");
-        third.notices.push("cap reached".to_string());
-        assert_eq!(mailbox.deliver_or_merge(third, window)?, 1);
-        assert_eq!(mailbox.counter()?, 1);
-        let read = mailbox.read()?;
-        assert_eq!(read.len(), 1);
-        assert_eq!(read[0].jobs, ["a", "b"]);
-        assert_eq!(read[0].quotas, ["claude 80%"]);
-        assert_eq!(read[0].notices, ["cap reached"]);
-        assert_eq!(read[0].summary, "2 jobs, 1 quota, 1 notice");
-
-        // An old unread message is not merged into.
-        let mut old = job("c");
-        old.time = Utc::now() - chrono::Duration::seconds(60);
-        assert_eq!(mailbox.deliver(old)?, 2);
-        assert_eq!(mailbox.deliver_or_merge(job("d"), window)?, 3);
-        // A read message is not merged into either: the inbox is empty after the read.
-        let read = mailbox.read()?;
-        assert_eq!(read.len(), 2);
-        assert_eq!(mailbox.deliver_or_merge(job("e"), window)?, 4);
         Ok(())
     }
 
