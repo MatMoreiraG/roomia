@@ -164,11 +164,7 @@ impl SettingsWindow {
     }
 
     /// Runs one pin or unpin action off the UI thread, then reloads the pin state.
-    pub(super) fn run_pin_action(
-        &mut self,
-        action: PinAction,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn run_pin_action(&mut self, action: PinAction, cx: &mut Context<Self>) {
         if self.view.busy {
             return;
         }
@@ -190,9 +186,7 @@ impl SettingsWindow {
                 .await;
             let pin_state = cx
                 .background_executor()
-                .spawn(async move {
-                    settings_models::load_pin_state(reload_room.as_deref())
-                })
+                .spawn(async move { settings_models::load_pin_state(reload_room.as_deref()) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.view.busy = false;
@@ -200,7 +194,8 @@ impl SettingsWindow {
                 match result {
                     Ok(agent) => {
                         if app.view.page == Page::Models {
-                            app.view.status = Some(Status::Done(format!("{agent} → {}", action.label())));
+                            app.view.status =
+                                Some(Status::Done(format!("{agent} → {}", action.label())));
                         }
                     }
                     Err(error) => {
@@ -372,6 +367,7 @@ impl SettingsWindow {
                     this.run_pin_action(action.clone(), cx);
                 }))
                 .child(text::unpin_button())
+                .into_any_element()
         } else if block.reservation.is_none() {
             let agent = block.account.clone();
             let action = PinAction::Pin {
@@ -389,9 +385,10 @@ impl SettingsWindow {
                     this.run_pin_action(action.clone(), cx);
                 }))
                 .child(text::pin_button())
+                .into_any_element()
         } else {
             // A reserved agent: show no pin button here (the owner must unpin it).
-            div()
+            div().into_any_element()
         };
 
         let mut container = div()

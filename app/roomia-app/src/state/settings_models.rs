@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Condvar, Mutex, OnceLock},
     time::Duration,
 };
@@ -225,7 +225,7 @@ impl PermissionRow {
 }
 
 /// One expandable block per account.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AccountModelsBlock {
     pub account: String,
     pub program: String,
@@ -308,7 +308,7 @@ fn format_updated_age(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
 }
 
 /// All expandable account blocks, ordered alphabetically.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelsPageData {
     pub accounts: Vec<AccountModelsBlock>,
 }
@@ -1168,8 +1168,7 @@ impl PinAction {
 
 /// Runs a pin or unpin action for the room at `room_path`. Returns the agent name on success.
 pub fn run_pin_action(room_path: &Path, action: &PinAction) -> Result<String, String> {
-    let room = roomia_core::room::Room::open(room_path)
-        .map_err(|error| format!("{error:#}"))?;
+    let room = roomia_core::room::Room::open(room_path).map_err(|error| format!("{error:#}"))?;
     match action {
         PinAction::Pin { agent } => {
             pin::set_pin(&room, agent).map_err(|error| format!("{error:#}"))?;
@@ -1192,7 +1191,8 @@ pub fn load_pin_state(room_path: Option<&Path>) -> PinState {
         return PinState::default();
     };
     let pinned: BTreeSet<String> = pin::pinned_agents(&room).into_iter().collect();
-    let reservations: BTreeMap<String, Reservation> = pin::reservations(&room).into_iter().collect();
+    let reservations: BTreeMap<String, Reservation> =
+        pin::reservations(&room).into_iter().collect();
     PinState {
         pinned,
         reservations,
@@ -1300,7 +1300,12 @@ mod tests {
             },
         );
         let pin_state = PinState::default();
-        let page = build_page(&["claude".into(), "codex".into()], &settings, &pin_state, table_catalog);
+        let page = build_page(
+            &["claude".into(), "codex".into()],
+            &settings,
+            &pin_state,
+            table_catalog,
+        );
         let claude = &page.accounts[0];
         let sonnet = claude
             .models
@@ -1537,7 +1542,12 @@ mod tests {
         );
         let mut file = SettingsFile::load(&path).unwrap();
         let pin_state = PinState::default();
-        let page = build_page(&["claude".into()], file.settings(), &PinState::default(), table_catalog);
+        let page = build_page(
+            &["claude".into()],
+            file.settings(),
+            &pin_state,
+            table_catalog,
+        );
         let claude = &page.accounts[0];
 
         let retired = claude
@@ -1710,7 +1720,7 @@ mod tests {
                 efforts: BTreeMap::new(),
             },
         );
-        let page = build_page_from_catalogs(&merged, &settings);
+        let page = build_page_from_catalogs(&merged, &settings, &PinState::default());
         let block = &page.accounts[0];
         assert!(block.models.iter().all(|row| !row.unavailable));
         assert_eq!(
@@ -1737,7 +1747,9 @@ mod tests {
         // Even if a caller passes an empty list with `refreshed: true`, nothing becomes
         // Unavailable and merging keeps a previous good list.
         let empty = codex_catalog(&[], None, Some(t0), None, true);
-        let page = build_page(&["codex".into()], &settings, &PinState::default(), |_| empty.clone());
+        let page = build_page(&["codex".into()], &settings, &PinState::default(), |_| {
+            empty.clone()
+        });
         let block = &page.accounts[0];
         assert!(block.models.iter().all(|row| !row.unavailable));
         assert!(block.efforts.iter().all(|row| !row.unavailable));
@@ -1773,7 +1785,7 @@ mod tests {
             "codex".into(),
             codex_catalog(&["gpt-6.2-sol"], Some(t0), Some(t0), None, true),
         )]);
-        let page = build_page_from_catalogs(&refreshed, &settings);
+        let page = build_page_from_catalogs(&refreshed, &settings, &PinState::default());
         let block = &page.accounts[0];
         let kept = block.models.iter().find(|r| r.id == "gpt-6.2-sol").unwrap();
         let vanished = block.models.iter().find(|r| r.id == "gpt-6-sol").unwrap();
@@ -1782,6 +1794,44 @@ mod tests {
         assert_eq!(
             block.catalog_status(t0 + TimeDelta::minutes(12)),
             "Updated 12 min ago"
+        );
+    }
+
+    #[test]
+    fn pin_state_marks_pinned_and_reserved_blocks() {
+        let settings = Settings::default();
+        let mut pin_state = PinState::default();
+        pin_state.pinned.insert("claude".into());
+        pin_state.reservations.insert(
+            "codex".into(),
+            Reservation {
+                room: std::path::PathBuf::from("/tmp/owner-room"),
+                reason: "reserved for room owner".into(),
+                stale: false,
+            },
+        );
+        let page = build_page(
+            &["claude".into(), "codex".into()],
+            &settings,
+            &pin_state,
+            table_catalog,
+        );
+        let claude = page
+            .accounts
+            .iter()
+            .find(|block| block.account == "claude")
+            .unwrap();
+        assert!(claude.pinned);
+        assert!(claude.reservation.is_none());
+        let codex = page
+            .accounts
+            .iter()
+            .find(|block| block.account == "codex")
+            .unwrap();
+        assert!(!codex.pinned);
+        assert_eq!(
+            codex.reservation.as_ref().map(|res| res.reason.as_str()),
+            Some("reserved for room owner")
         );
     }
 
