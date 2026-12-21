@@ -18,7 +18,7 @@ use super::{
 };
 use crate::state::{
     settings_models::{
-        self, AccountCatalog, AccountModelsBlock, ModelAction, PermissionRow,
+        self, AccountCatalog, AccountModelsBlock, ModelAction, PermissionRow, PinAction, PinState,
         build_page_from_catalogs, text,
     },
     settings_view::{Page, Status, room_folder},
@@ -29,6 +29,12 @@ mod words {
 
     pub fn save_error(action: &str, error: &str) -> String {
         t("settings_models.save_error", "{action}: {error}")
+            .replace("{action}", action)
+            .replace("{error}", error)
+    }
+
+    pub fn pin_error(action: &str, error: &str) -> String {
+        t("settings_models.pin_error", "{action}: {error}")
             .replace("{action}", action)
             .replace("{error}", error)
     }
@@ -54,7 +60,7 @@ impl SettingsWindow {
         let settings_path = reloaded.then(|| self.settings_path.clone()).flatten();
         cx.spawn(async move |this, cx| {
             let room_for_cached = room.clone();
-            let (reread, catalogs, latest_settings) = cx
+            let (reread, catalogs, pin_state, latest_settings) = cx
                 .background_executor()
                 .spawn(async move {
                     let reread = settings_path
@@ -66,7 +72,8 @@ impl SettingsWindow {
                     };
                     let catalogs =
                         settings_models::cached_catalogs(room_for_cached.as_deref(), &latest);
-                    (reread, catalogs, latest)
+                    let pin_state = settings_models::load_pin_state(room_for_cached.as_deref());
+                    (reread, catalogs, pin_state, latest)
                 })
                 .await;
             let alive = this.update(cx, |app, cx| {
@@ -74,6 +81,7 @@ impl SettingsWindow {
                     app.apply_settings(read);
                 }
                 app.models_ui.catalogs = Some(catalogs);
+                app.models_ui.pin_state = Some(pin_state);
                 if reloaded && app.view.page == Page::Models {
                     app.view.status = Some(Status::Reloaded);
                 }
@@ -155,6 +163,55 @@ impl SettingsWindow {
         .detach();
     }
 
+    /// Runs one pin or unpin action off the UI thread, then reloads the pin state.
+    pub(super) fn run_pin_action(&mut self, action: PinAction, cx: &mut Context<Self>) {
+        if self.view.busy {
+            return;
+        }
+        let room = self.room.as_deref().map(room_folder);
+        self.view.busy = true;
+        self.view.status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let job = action.clone();
+            let reload_room = room.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    settings_models::run_pin_action(
+                        room.as_deref().unwrap_or(&std::path::PathBuf::from(".")),
+                        &job,
+                    )
+                })
+                .await;
+            let pin_state = cx
+                .background_executor()
+                .spawn(async move { settings_models::load_pin_state(reload_room.as_deref()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.view.busy = false;
+                app.models_ui.pin_state = Some(pin_state);
+                match result {
+                    Ok(agent) => {
+                        if app.view.page == Page::Models {
+                            app.view.status =
+                                Some(Status::Done(format!("{agent} → {}", action.label())));
+                        }
+                    }
+                    Err(error) => {
+                        if app.view.page == Page::Models {
+                            let action_label = action.label();
+                            app.view.status =
+                                Some(Status::Problem(words::pin_error(&action_label, &error)));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The "Models and defaults" page: title, file header, and one expandable block per account.
     pub(super) fn models_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
@@ -189,7 +246,9 @@ impl SettingsWindow {
                 );
             }
             Some(catalogs) => {
-                let page = build_page_from_catalogs(catalogs, &self.settings);
+                let default_pin = PinState::default();
+                let pin_state = self.models_ui.pin_state.as_ref().unwrap_or(&default_pin);
+                let page = build_page_from_catalogs(catalogs, &self.settings, pin_state);
                 for (index, block) in page.accounts.iter().enumerate() {
                     list = list.child(self.account_block(index, block, cx));
                 }
@@ -268,6 +327,70 @@ impl SettingsWindow {
             ));
         }
 
+        // Pin mark or reservation mark, and the pin/unpin button.
+        let pin_mark = if block.pinned {
+            Some(
+                div()
+                    .pl(px(s.pad))
+                    .pb(px(2.0))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.good))
+                    .child(text::pinned_mark()),
+            )
+        } else if let Some(res) = &block.reservation {
+            Some(
+                div()
+                    .pl(px(s.pad))
+                    .pb(px(2.0))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.warn))
+                    .child(format!("{} {}", text::reserved_prefix(), res.reason)),
+            )
+        } else {
+            None
+        };
+
+        let pin_button = if block.pinned {
+            let agent = block.account.clone();
+            let action = PinAction::Unpin {
+                agent: agent.clone(),
+            };
+            div()
+                .id(SharedString::from(format!("models-pin-{}", agent)))
+                .pl(px(s.pad))
+                .pb(px(2.0))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.accent))
+                .cursor_pointer()
+                .hover(|style| style.text_color(hsla(c.accent_2)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_pin_action(action.clone(), cx);
+                }))
+                .child(text::unpin_button())
+                .into_any_element()
+        } else if block.reservation.is_none() {
+            let agent = block.account.clone();
+            let action = PinAction::Pin {
+                agent: agent.clone(),
+            };
+            div()
+                .id(SharedString::from(format!("models-pin-{}", agent)))
+                .pl(px(s.pad))
+                .pb(px(2.0))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.accent))
+                .cursor_pointer()
+                .hover(|style| style.text_color(hsla(c.accent_2)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_pin_action(action.clone(), cx);
+                }))
+                .child(text::pin_button())
+                .into_any_element()
+        } else {
+            // A reserved agent: show no pin button here (the owner must unpin it).
+            div().into_any_element()
+        };
+
         let mut container = div()
             .flex()
             .flex_col()
@@ -278,7 +401,9 @@ impl SettingsWindow {
             .border_color(hsla(c.line_soft))
             .bg(hsla(c.raised.alpha(0.35)))
             .child(header)
-            .child(status_el);
+            .child(status_el)
+            .children(pin_mark)
+            .child(pin_button);
 
         if expanded {
             let mut body = div()
