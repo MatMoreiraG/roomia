@@ -689,6 +689,57 @@ mod tests {
         Ok(())
     }
 
+    /// `remove_push_access` is the no-push path of `git_hooks`; it removes the SSH agent, the
+    /// password prompts and every `GH_*`/`GITHUB_*` variable, in any case, so neither Git nor
+    /// `gh` can push.
+    #[test]
+    fn a_role_without_push_loses_its_push_credentials() {
+        let names = [
+            "SSH_AUTH_SOCK",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "GH_TOKEN",
+            "gh_host",
+            "GITHUB_TOKEN",
+            "Github_Api_Token",
+        ];
+        let mut cmd = Command::new("true");
+        for name in names {
+            cmd.env(name, "secret");
+        }
+        remove_push_access(&mut cmd);
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        for name in names {
+            assert_eq!(envs[std::ffi::OsStr::new(name)], None, "{name} was not removed");
+        }
+    }
+
+    /// The caller, not `remove_push_access`, decides: `git_hooks` keeps the credentials for a
+    /// role that may push. No built-in role has `Action::Push`, so a senior is given it here.
+    #[test]
+    fn git_hooks_keep_push_credentials_for_a_role_that_may_push() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let _state = state::test_state::StateHome::set(temp.path().join("user's state"));
+        let room = Room::init(temp.path().join("room"))?;
+        let mut senior = role(&room, 2)?;
+        senior.capabilities.can.insert(Action::Push);
+        let names = ["SSH_AUTH_SOCK", "GIT_ASKPASS", "GH_TOKEN", "GITHUB_TOKEN"];
+        let mut cmd = crate::test_git(room.path());
+        for name in names {
+            cmd.env(name, "secret");
+        }
+        git_hooks(&room, &mut cmd, &senior, true)?;
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        for name in names {
+            assert_eq!(
+                envs[std::ffi::OsStr::new(name)],
+                Some(std::ffi::OsStr::new("secret")),
+                "{name} was removed for a role that may push"
+            );
+        }
+        Ok(())
+    }
+
     struct Job<'a> {
         before: Audit,
         call: Call<'a>,

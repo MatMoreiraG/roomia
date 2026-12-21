@@ -3887,6 +3887,10 @@ mod tests {
             ("GITHUB_PAT", "secret-pat"),
             ("GITHUB_APP_PRIVATE_KEY", "secret-app-key"),
             ("GOOGLE_CLIENT_SECRET", "secret-google"),
+            // Sign-in state for other agents: the SSH agent, GPG and Kerberos.
+            ("SSH_AUTH_SOCK", "secret-ssh-auth-sock"),
+            ("GPG_AGENT_INFO", "secret-gpg-agent"),
+            ("KRB5CCNAME", "secret-krb5-ccname"),
             ("AWS_SECRET_ACCESS_KEY", "secret-aws"),
             ("ROOMIA_TOKEN", "secret-roomia"),
             ("RUSTUP_TOKEN", "secret-rustup"),
