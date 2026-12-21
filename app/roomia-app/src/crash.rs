@@ -1522,6 +1522,8 @@ mod tests {
         );
     }
 
+    /// sysfs names such as `0000:01:00.0` can't be file names on Windows.
+    #[cfg(unix)]
     #[test]
     fn sensors_find_power_supplies_and_nvidia_devices() {
         let dir = tempfile::tempdir().unwrap();

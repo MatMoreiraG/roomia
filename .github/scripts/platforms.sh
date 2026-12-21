@@ -15,7 +15,7 @@ set -euo pipefail
 # Neither Windows nor macOS builds or reads these.
 skips_both() {
   case "$1" in
-    site/* | docs/* | bench/* | spikes/* | fuzz/* | app/*) return 0 ;;
+    site/* | docs/* | bench/* | spikes/* | fuzz/*) return 0 ;;
     README.md | INSTALL.md | REFERENCES.md | LICENSE | crates/NOTES.md) return 0 ;;
     packaging/aur/* | packaging/roomia-app.desktop) return 0 ;;
     # Compiled only under cfg(target_os = "linux").

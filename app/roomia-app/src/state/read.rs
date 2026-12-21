@@ -180,12 +180,17 @@ mod tests {
         fs::write(&path, b"").unwrap();
         assert_eq!(leader_status(&path, started), None);
         fs::write(&path, br#"{"model":{"display_name":"Opus"}}"#).unwrap();
-        File::open(&path)
+        // Windows sets a time only through a handle opened for writing.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(started - Duration::from_secs(1))
             .unwrap();
         assert_eq!(leader_status(&path, started), None);
-        File::open(&path)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(started + Duration::from_secs(1))
             .unwrap();
@@ -244,6 +249,8 @@ mod tests {
         true
     }
 
+    /// Links the real Git into the fixture's PATH (Unix links).
+    #[cfg(unix)]
     fn isolated_rename(test: &str, dir: &Path) -> bool {
         if std::env::var_os("ROOMIA_APP_ISOLATED").is_some() {
             return false;
@@ -310,16 +317,9 @@ mod tests {
         assert_eq!((tree(dir.path()), tree(&home)), before);
     }
 
-    /// This process's start time (`/proc/self/stat` field 22), as core records a runner's birth.
+    /// This process's start time, as core records a runner's birth.
     fn own_birth() -> u64 {
-        let stat = fs::read_to_string("/proc/self/stat").unwrap();
-        let fields: Vec<&str> = stat
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .collect();
-        fields[19].parse().unwrap()
+        roomia_platform::process::birth(std::process::id()).unwrap()
     }
 
     /// Issue 108: a job in `merging`, under test at the head of the workspace queue, with a second
@@ -577,18 +577,21 @@ mod tests {
         assert!(!dir.path().join("gone").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn external_rename_keeps_the_room_and_its_app_state() {
         use crate::state::{job_read, panes, settings};
 
         let temp = tempfile::tempdir().unwrap();
+        // Recorded paths are real paths (`/private/var` on macOS).
+        let base = roomia_platform::fs::canonicalize(temp.path()).unwrap();
         if isolated_rename(
             "state::read::tests::external_rename_keeps_the_room_and_its_app_state",
-            temp.path(),
+            base.as_path(),
         ) {
             return;
         }
-        let old_project = temp.path().join("old-project");
+        let old_project = base.as_path().join("old-project");
         fs::create_dir(&old_project).unwrap();
         let fixture =
             Room::init_with_workspace(old_project.join(".roomia"), Some(&old_project)).unwrap();
@@ -611,8 +614,8 @@ mod tests {
         let mut settings = roomia_core::settings::Settings::default();
         settings.startup.room = "last".to_owned();
         let layout_path = state.join("layout.toml");
-        let other = Room::init(temp.path().join("other")).unwrap();
-        let hidden = Room::init(temp.path().join("hidden")).unwrap();
+        let other = Room::init(base.as_path().join("other")).unwrap();
+        let hidden = Room::init(base.as_path().join("hidden")).unwrap();
         let mut layout = panes::Layout::single(other.path().to_owned());
         assert!(layout.open(hidden.path().to_owned(), 1));
         assert!(layout.minimize(1));
@@ -639,7 +642,7 @@ mod tests {
             room_id: None,
         };
         leaders::remember_start(&leaders_dir, &record, None).unwrap();
-        let project = temp.path().join("renamed-project");
+        let project = base.as_path().join("renamed-project");
         fs::rename(&old_project, &project).unwrap();
         let new = project.join(".roomia");
         let (entries, _) = rooms(false);

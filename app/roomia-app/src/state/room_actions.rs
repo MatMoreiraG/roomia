@@ -300,6 +300,8 @@ mod words {
             "Use one folder name, without /.",
         )
     }
+    // Only the rename that needs Linux with GNU libc uses it.
+    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
     pub fn moved_outside(from: &str, to: &str) -> String {
         t(
             "room_actions.moved_outside",
@@ -308,12 +310,16 @@ mod words {
         .replace("{from}", from)
         .replace("{to}", to)
     }
+    // Only the rename that needs Linux with GNU libc uses it.
+    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
     pub fn no_parent_folder() -> &'static str {
         t(
             "room_actions.no_parent_folder",
             "The project folder has no parent folder.",
         )
     }
+    // Only the rename that needs Linux with GNU libc uses it.
+    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
     pub fn sessions_move_warning(error: &str) -> String {
         t(
             "room_actions.sessions_move_warning",
@@ -693,7 +699,7 @@ fn run_step(room: &Room, project: &Path, item: Item) -> Result<String, String> {
 
 fn project_of(room: &Room) -> Result<PathBuf, String> {
     let workspace = room.workspace();
-    let workspace = workspace.canonicalize().map_err(|error| {
+    let workspace = roomia_platform::fs::canonicalize(&workspace).map_err(|error| {
         words::could_not_resolve_project(&workspace.display().to_string(), &error.to_string())
     })?;
     if let Some(id) = room.id().map_err(text_of)? {
@@ -735,7 +741,7 @@ pub fn check_in_room(room: &Path, project: &Path, target: &Path) -> Result<(), S
 
 /// Refuses a state-folder path that is in, or holds, the project or the room.
 fn check_outside_project(room: &Room, project: &Path, target: &Path) -> Result<(), String> {
-    let actual = target.canonicalize().map_err(|error| {
+    let actual = roomia_platform::fs::canonicalize(target).map_err(|error| {
         words::could_not_resolve_path(&target.display().to_string(), &error.to_string())
     })?;
     if actual != target
@@ -749,9 +755,14 @@ fn check_outside_project(room: &Room, project: &Path, target: &Path) -> Result<(
     Ok(())
 }
 
+/// Whether `path` is still its own real path (no link swapped in on the way).
+fn unchanged(path: &Path) -> bool {
+    roomia_platform::fs::canonicalize(path).ok().as_deref() == Some(path)
+}
+
 /// Removes the named entries of the room folder that exist.
 fn remove_in_room(room: &Room, project: &Path, names: &[&str]) -> Result<(), String> {
-    if room.path().canonicalize().ok().as_deref() != Some(room.path()) {
+    if !unchanged(room.path()) {
         return Err(words::room_folder_changed(
             &room.path().display().to_string(),
         ));
@@ -794,7 +805,7 @@ fn remove_path(target: &Path) -> Result<bool, String> {
 fn reset_settings(room: &Room, project: &Path) -> Result<(), String> {
     let config = room.path().join("room.toml");
     check_in_room(room.path(), project, &config)?;
-    if room.path().canonicalize().ok().as_deref() != Some(room.path()) {
+    if !unchanged(room.path()) {
         return Err(words::room_folder_changed(
             &room.path().display().to_string(),
         ));
@@ -954,13 +965,14 @@ pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
 
 /// Renaming needs core's rename journal, which runs on Linux with GNU libc only.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-pub fn rename(_room_path: &Path, _name: &str) -> Result<Renamed, String> {
+pub fn rename(_room_path: &Path, name: &str) -> Result<Renamed, String> {
+    check_name("", name)?;
     Err(words::rename_linux_only().into())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
 
     use chrono::Utc;
 
@@ -1163,7 +1175,7 @@ mod tests {
             room_id: room.id().unwrap().map(|id| id.to_string()),
         };
         leaders::remember_start(&dir, &record, None).unwrap();
-        (project.canonicalize().unwrap(), room)
+        (roomia_platform::fs::canonicalize(&project).unwrap(), room)
     }
 
     /// The owner's rule: no delete option removes or changes a path inside the project outside
@@ -1220,7 +1232,10 @@ mod tests {
             }
             assert_eq!(checkout.exists(), !choice.ticked(Item::Jobs));
             let reopened = Room::open(inside).unwrap();
-            assert_eq!(reopened.workspace().canonicalize().unwrap(), project);
+            assert_eq!(
+                roomia_platform::fs::canonicalize(reopened.workspace()).unwrap(),
+                project
+            );
             assert_eq!(
                 trust::entries().unwrap().contains(&project),
                 !choice.ticked(Item::Settings)
@@ -1258,7 +1273,7 @@ mod tests {
         write(&checkout.join("src/main.rs"), "checkout");
         assert_eq!(
             workspace::job_checkout_dirs(room).unwrap(),
-            [checkout.canonicalize().unwrap()]
+            [roomia_platform::fs::canonicalize(&checkout).unwrap()]
         );
         checkout
     }
@@ -1386,7 +1401,7 @@ mod tests {
         assert_eq!((renamed.sessions, renamed.warning), (1, None));
 
         // While the app runs, the open panes follow the room in place.
-        let mut ids = HashMap::new();
+        let mut ids = std::collections::HashMap::new();
         let open = [other.path().to_owned(), old.clone()];
         let moved = panes::resolve_open_rooms(&open, &RoomPaths::read(), &mut ids);
         let mut live = layout.clone();
