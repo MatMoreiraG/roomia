@@ -281,8 +281,8 @@ interface room-status {   // permission: room-status. Read only, no task text, n
   use types.{error};
   record job { id: string, agent: string, status: string, started-ms: u64, finished-ms: option<u64> }
   record quota { account: string, window: string, used-percent: u8 }
-  record room { name: string, chairs-busy: u8, chairs-total: u8 }
-  room: func() -> result<room, error>;
+  record room-info { name: string, chairs-busy: u8, chairs-total: u8 }
+  room: func() -> result<room-info, error>;
   jobs: func(limit: u16) -> result<list<job>, error>;
   quotas: func() -> result<list<quota>, error>;
 }
@@ -351,7 +351,7 @@ Rules the broker applies, whatever the plugin sends:
     (`::ffff:0:0/96`). For a mapped address the broker checks the inner IPv4 address against the
     whole list, so `::ffff:127.0.0.1` is refused like `127.0.0.1`.
   - Port 443 only. Another port is allowed only when the manifest lists that exact `host:port` in
-    `hosts`.
+    `hosts`. `not built yet`.
   - A `Host` header from the plugin refuses the request with `invalid`. The broker sets `Host`
     from the checked URL.
   - On a redirect to another host, the broker strips `Authorization` and `Cookie` before following
@@ -499,6 +499,8 @@ The file may be at most 64 KiB.
 | `source` | yes for marketplace | https git URL of the source |
 | `api` | yes | `roomia:plugin` version built against, such as `"0.1"` |
 | `min_roomia` | no | lowest roomia version |
+| `platforms` | yes | compatibility tag: `linux`, `windows`, `macos`; a universal plugin lists all three |
+| `lease_days` | no | grant lease in days, 1 to 3 (default 3) |
 | `module` | yes | path of the `.wasm` file inside the folder |
 | `module_sha256` | yes | hex SHA-256 of the module, checked at install and every load |
 | `[build]` | yes for marketplace | how to rebuild the module from `source` |
@@ -548,6 +550,7 @@ homepage = "https://example.org/solar-system"
 source = "https://github.com/example/roomia-solar-system"
 api = "0.1"
 min_roomia = "0.9.0"
+platforms = ["linux", "windows", "macos"]
 module = "solar_system.wasm"
 module_sha256 = "9f2c4a0d6b1e8f3a7c5d2e9b0a4f6c8d1e3b5a7c9d0f2e4a6b8c0d1e3f5a7b9e1"
 
@@ -604,13 +607,14 @@ Record fields, in this order (the order is part of the hash input):
 | `module` | module SHA-256 |
 | `kind` | `call`, `export`, `grant`, `revoke`, `load`, `refuse`, `limit`, `quarantine`, `anchor` |
 | `call` | `interface.function`, such as `net.fetch` |
-| `decision` | `allowed`, `denied`, `asked-yes`, `asked-no`, `unavailable` |
+| `decision` | `allowed`, `denied`, `asked-yes`, `asked-no`, `asked-session`, `unavailable` |
 | `args` | short summary: for `net.fetch` method, host, path, request bytes; for `files.write` path and bytes; secrets by name only |
 | `args_sha256` | SHA-256 of the full argument bytes |
 | `result` | `ok` or the error variant; `started` on the `call` record the broker writes and flushes before a `net.fetch` runs, followed by the final record |
 | `bytes_in`, `bytes_out` | bytes across the boundary |
 | `micros` | time spent in the host |
 | `fuel` | fuel the guest used since the previous record |
+| `installed` | install time, on the first record of each chain only |
 | `prev` | `hash` of the previous record |
 | `hash` | hex SHA-256 |
 
@@ -760,7 +764,7 @@ Install from a URL (porting a plugin from outside):
 roomia plugin install https://example.com/roomia-solar-system-0.1.0.tar.gz
 ```
 
-The URL must point to a `.tar.gz` archive of the package, not a Git repository. The manifest pins
+The URL must point to a tar or gzip-compressed tar archive of the package, not a Git repository. The manifest pins
 the module with `module_sha256`, checked after download. roomia downloads the archive with `curl`
 (`crates/roomia-plugin/src/install.rs`, `download`): https only, no credentials in the URL, at most
 3 redirects and only to https, 60 seconds, and a size limit. It does not run `git clone`.
@@ -789,6 +793,8 @@ show "community, unverified" and start in ask-each-time mode.
 
 Revocation: `revoked.toml` lists module hashes and, for a full ban, plugin ids, each with a
 reason. A match stops the plugin at once and moves it to quarantine. The user sees the reason.
+A verified list also renews the lease of every installed plugin it does not ban (`renew_installed`,
+run by `roomia plugin market refresh`); a banned plugin keeps its old lease.
 `roomia plugin quarantine list` and `roomia plugin quarantine release ID` (terminal only, not for
 a revoked hash).
 
@@ -800,12 +806,12 @@ check fails, `log verify` fails, three traps or limit kills within ten minutes.
 Engine setup (`wasmtime::Config`):
 
 - Component model on. Threads, shared memory and the GC proposal off.
-- `consume_fuel(true)`: each export call gets a fuel budget from `call_ms` (calibrated per
-  machine at startup; the exact fuel per millisecond is not yet measured).
+- `consume_fuel(true)`: each export call gets a fuel budget of `call_ms` times 100,000
+  (`fuel_per_call` in `crates/roomia-plugin/src/broker.rs`).
 - `epoch_interruption(true)`: a ticker thread in the runtime process every 1 ms; deadline is
   `call_ms` plus 10 ms as a backstop for time spent in the host.
   Changed 2026-12-13: the ticker is a thread in the runtime (`EpochTicker` in
-  `crates/roomia-plugin-host/src/lib.rs`), not in the broker.
+  `crates/roomia-plugin-host/src/limits.rs`), not in the broker.
 - `max_wasm_stack(512 KiB)`.
 - `ResourceLimiter`: memory `memory_mib`, one memory, up to 32 core instances, and up to four
   tables of 10,000 elements each.
@@ -822,18 +828,23 @@ Load check:
    interface may export only types.
 4. Each declared permission without a grant is linked as a stub returning `denied`.
 
-WASI: Rust's `wasm32-wasip2` target imports WASI interfaces even for code that never touches files.
-The host links a `wasmtime-wasi` context with no preopened folders, no environment, no arguments,
-no sockets, stdin empty, and stdout and stderr sent to `host.log`. The allowed list is
-`wasi:cli/*`, `wasi:clocks/*`, `wasi:random/*`, `wasi:io/*` and `wasi:filesystem/*` with zero
-preopens. `wasi:sockets/*` and `wasi:http/*` refuse the load. I am not sure that list is complete
-for every wasip2 toolchain; the SDK targets `wasm32-unknown-unknown` to avoid the question.
+WASI: Rust's `wasm32-wasip2` target imports WASI interfaces even for code that never touches
+files, so the SDK targets `wasm32-unknown-unknown`. `not built yet`: the runtime has no WASI, it
+links no `wasmtime-wasi` and refuses every `wasi:` import, so a component may import only the
+`roomia:plugin` interfaces its manifest declares (`host` always, plus `settings`, `timer`,
+`storage`, `secrets`, `room-status` and `net` as declared, and the shared `types` interface, which
+may export only types; `check_imports` in `crates/roomia-plugin-host/src/lib.rs`). The design is a
+`wasmtime-wasi` context with no preopened folders, no environment, no arguments, no sockets, stdin
+empty, and stdout and stderr sent to `host.log`, allowing `wasi:cli/*`, `wasi:clocks/*`,
+`wasi:random/*`, `wasi:io/*` and `wasi:filesystem/*` with zero preopens, while `wasi:sockets/*`
+and `wasi:http/*` refuse the load; I am not sure that list is complete for every wasip2
+toolchain.
 
 Process limits for `roomia-plugin-host`:
 
 - One process per running plugin. Killed and restarted at most 3 times in 10 minutes, then
   quarantined.
-- Linux: `RLIMIT_AS` and `RLIMIT_NOFILE` 16.
+- Linux: `RLIMIT_AS` and `RLIMIT_NOFILE` 16, `not built yet`.
   Changed 2026-12-13
   - `RLIMIT_AS` must fit the address space `wasmtime` reserves, not only `memory_mib`. The engine
     sets the linear memory's reservation (`memory_reservation`, already set to `memory_mib` in
@@ -844,7 +855,7 @@ Process limits for `roomia-plugin-host`:
     `RLIMIT_NPROC` counts threads for the whole user, so it would break the ticker or other
     processes of the same user. Process creation is limited instead by the sandbox (`bwrap`
     below) and a seccomp filter that refuses `execve`, `execveat`, `fork`, `vfork` and any
-    `clone` that does not create a thread.
+    `clone` that does not create a thread, `not built yet`.
   - The exact numbers (guard size, runtime overhead, the final `RLIMIT_AS`) are to be measured.
 - Every frame the runtime sends is parsed with the caps of section 3 before anything else; the
   broker treats the runtime process as hostile.
@@ -864,7 +875,8 @@ bwrap --unshare-all --die-with-parent --new-session \
 `--unshare-all` includes the network namespace, so the runtime has no network; `net.fetch` is done
 by the broker outside. No home folder is mounted, so no login or key file is reachable even after
 an escape from `wasmtime`. The seccomp filter that limits process creation (process limits above)
-is passed with `--seccomp`; a wider syscall filter is a later hardening and is not designed here.
+is passed with `--seccomp`, `not built yet`; a wider syscall filter is a later hardening and is not
+designed here.
 Changed 2026-12-13
 Running plugins requires the Linux `bwrap` sandbox. When it is unavailable, Roomia refuses to
 launch the plugin and reports the reason.
