@@ -582,7 +582,7 @@ common = ["settings"]
 dangerous = ["net"]
 
 [permissions.net]
-hosts = ["192.0.2.1"]
+hosts = ["example.test"]
 requests_per_minute = 10
 megabytes_per_day = 2
 "#
