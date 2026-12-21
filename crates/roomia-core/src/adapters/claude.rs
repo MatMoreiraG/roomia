@@ -709,6 +709,7 @@ mod tests {
                     role: Some(&role),
                     hooks: None,
                     native: true,
+                    keyring: false,
                 },
                 HomeMounts {
                     home: &home,

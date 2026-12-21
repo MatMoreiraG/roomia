@@ -80,9 +80,12 @@ jobs:
       - name: Install system packages (Arch)
         if: matrix.name == 'arch'
         run: pacman -Syu --noconfirm git bubblewrap curl gcc make
-      - name: Install bubblewrap (Ubuntu)
+      # A real keyring on a private bus proves the sandbox hands an agent only the keyring.
+      - name: Install bubblewrap and a keyring (Ubuntu)
         if: matrix.name == 'ubuntu'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap dbus gnome-keyring libsecret-tools xdg-dbus-proxy
       - name: Allow unprivileged user namespaces (Ubuntu)
         if: matrix.name == 'ubuntu'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -108,6 +111,8 @@ jobs:
       # Tests that need unprivileged user namespaces probe bwrap and skip when blocked
       # (Ubuntu 24.04 AppArmor, containers without the needed capabilities).
       - run: cargo test --all
+        env:
+          ROOMIA_REQUIRE_KEYRING_TEST: ${{ matrix.name == 'ubuntu' && '1' || '' }}
 
   # The GUI app is its own workspace, so the root commands above never build it.
   app:
