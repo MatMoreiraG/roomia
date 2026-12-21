@@ -176,7 +176,11 @@ pub fn sessions_for_located(
         .flat_map(|key| read_sessions(&history_at(dir, &key)))
         .filter_map(|saved| located(saved, paths))
         .filter(|saved| {
-            saved.room == room || (room_id.is_some() && saved.room_id.as_deref() == room_id)
+            let other_room =
+                matches!((room_id, saved.room_id.as_deref()), (Some(a), Some(b)) if a != b);
+            !other_room
+                && (saved.room == room
+                    || (room_id.is_some() && saved.room_id.as_deref() == room_id))
         })
     {
         let key = (saved.account.clone(), saved.run.clone());
@@ -241,7 +245,10 @@ pub fn last_session(dir: &Path, room: &Path) -> Option<LastSession> {
 /// Read saved sessions at the current and historical keys. Return the most recent session
 /// with verified room and workspace paths for resuming it from the app.
 pub fn last_session_located(dir: &Path, room: &Path, paths: &RoomPaths) -> Option<LastSession> {
-    let saved = sessions_for_located(dir, room, None, paths)
+    let room_id = paths
+        .current(&canonical(room))
+        .map(|location| location.id.to_string());
+    let saved = sessions_for_located(dir, room, room_id.as_deref(), paths)
         .into_iter()
         .next()?;
     (!matches!(saved.resume_choice(), TakeOver::No(_))
@@ -640,7 +647,7 @@ pub fn repair_history_located(
             else {
                 continue;
             };
-            if saved.room != current {
+            if saved.room != current || saved.room_id.as_ref().is_some_and(|id| *id != room_id) {
                 continue;
             }
             if saved.room_id.is_none() {
@@ -833,6 +840,29 @@ mod tests {
         assert_eq!(
             last_session_located(&records, &old_room, &paths).map(|saved| saved.run),
             Some(found[0].run.clone())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_saved_for_another_room_id_at_the_same_path_is_not_returned() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path().join("project").join(".roomia");
+        fs::create_dir_all(&room)?;
+        let room = canonical(&room);
+        let mut saved = record(&room, room.parent().unwrap(), "claude", "claude", "run-1");
+        saved.room_id = Some("room-a".into());
+        remember_start(dir.path(), &saved, None)?;
+        let paths = RoomPaths::default();
+
+        assert!(sessions_for_located(dir.path(), &room, Some("room-b"), &paths).is_empty());
+        assert_eq!(
+            sessions_for_located(dir.path(), &room, Some("room-a"), &paths).len(),
+            1
+        );
+        assert_eq!(
+            sessions_for_located(dir.path(), &room, None, &paths).len(),
+            1
         );
         Ok(())
     }
