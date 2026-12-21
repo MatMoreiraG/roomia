@@ -503,6 +503,57 @@ fn unread_mail_blocks_every_tool_but_readmail_and_job_cancel() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn inbox_exposes_mail_watermark_and_only_readmail_advances_it() -> Result<()> {
+    use roomia_core::{
+        leader_mail::{self, Watermark},
+        mailbox::Envelope,
+    };
+
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let mailbox = leader_mail::open(room.path())?;
+    assert_eq!(mailbox.deliver(Envelope::new("first finished"))?, 1);
+    assert_eq!(mailbox.deliver(Envelope::new("second finished"))?, 2);
+
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "inbox", json!({})),
+            tool(2, "readmail", json!({})),
+            tool(3, "inbox", json!({})),
+            tool(4, "readmail", json!({})),
+            tool(5, "inbox", json!({})),
+        ],
+        false,
+    )?;
+
+    assert_eq!(
+        data(&replies[0])["mail"],
+        json!({"unread": 2, "acknowledged": 0})
+    );
+    assert!(content(&replies[1]).contains("first finished"));
+    assert!(content(&replies[1]).contains("second finished"));
+    assert_eq!(
+        data(&replies[2])["mail"],
+        json!({"unread": null, "acknowledged": 2})
+    );
+    assert_eq!(content(&replies[3]), "no mail");
+    assert_eq!(
+        data(&replies[4])["mail"],
+        json!({"unread": null, "acknowledged": 2})
+    );
+    assert_eq!(
+        leader_mail::watermark(room.path())?,
+        Watermark {
+            unread: None,
+            acknowledged: 2,
+        }
+    );
+    Ok(())
+}
+
 fn data(reply: &Value) -> Value {
     assert_eq!(reply["result"]["isError"], false, "{}", content(reply));
     serde_json::from_str(content(reply)).unwrap()

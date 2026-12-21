@@ -26,6 +26,8 @@ use crate::{
     state::UnlockOnDrop,
 };
 
+pub use crate::mailbox::Watermark;
+
 /// Maximum idle wait for an `awaitmail` request or `roomia mail await` command.
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -109,11 +111,15 @@ pub fn mail_for(room: &Path, seq: u64) -> Option<u64> {
     (state.seq >= seq && state.mail > mailbox.mark().ok()?).then_some(state.mail)
 }
 
+/// Returns the leader mailbox's highest unread sequence number (if any) and the highest
+/// acknowledged sequence number, without marking anything read or creating mailbox files.
+pub fn watermark(room: &Path) -> Result<Watermark> {
+    crate::mailbox::watermark_in(&dir(room))
+}
+
 /// True while the mailbox holds unread messages.
 pub fn has_unread(room: &Path) -> bool {
-    open(room)
-        .and_then(|mailbox| mailbox.pending_number())
-        .is_ok_and(|pending| pending.is_some())
+    watermark(room).is_ok_and(|state| state.unread.is_some())
 }
 
 /// `roomia mail read` and the MCP tool `readmail`: the unread messages as text, or `no mail`.
@@ -381,6 +387,57 @@ mod tests {
         );
         first.join().expect("thread panicked");
         assert!(!listening(&path));
+        Ok(())
+    }
+
+    #[test]
+    fn watermark_tracks_unread_and_acknowledged_across_reloads_and_repeated_reads() -> Result<()> {
+        let room = room()?;
+        // Inspecting an empty room does not create the mailbox directory.
+        assert_eq!(
+            watermark(room.path())?,
+            Watermark {
+                unread: None,
+                acknowledged: 0,
+            }
+        );
+        assert!(!dir(room.path()).exists());
+
+        // Two mails arriving before a read collapse into one highest unread watermark.
+        events::append(room.path(), [event("a", Kind::Finished, "job a finished")])?;
+        events::append(room.path(), [event("b", Kind::Finished, "job b finished")])?;
+        let pending = Watermark {
+            unread: Some(2),
+            acknowledged: 0,
+        };
+        assert_eq!(watermark(room.path())?, pending);
+        assert!(has_unread(room.path()));
+        assert_eq!(listen(room.path(), Duration::ZERO)?, Listen::Mail(2));
+        // Neither watermark nor listen advances the acknowledged watermark.
+        assert_eq!(watermark(room.path())?, pending);
+
+        // readmail advances the acknowledged watermark to the highest sequence returned.
+        let text = read_text(room.path())?;
+        assert!(text.contains("job a finished") && text.contains("job b finished"));
+        let acked = Watermark {
+            unread: None,
+            acknowledged: 2,
+        };
+        assert_eq!(watermark(room.path())?, acked);
+
+        // Repeated readmail returns `no mail` and never moves the acknowledged mark backwards.
+        assert_eq!(read_text(room.path())?, "no mail");
+        assert_eq!(watermark(room.path())?, acked);
+
+        // A later delivery advances only the unread watermark while acknowledged persists.
+        events::append(room.path(), [event("c", Kind::Finished, "job c finished")])?;
+        assert_eq!(
+            watermark(room.path())?,
+            Watermark {
+                unread: Some(3),
+                acknowledged: 2,
+            }
+        );
         Ok(())
     }
 }

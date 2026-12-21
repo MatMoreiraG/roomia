@@ -1452,7 +1452,9 @@ fn call_tool(
                     })?,
                 None => DEFAULT_INBOX_EVENTS,
             };
-            inbox_reply(Jobs::new(room).inbox(true)?, limit as usize)
+            let mut reply = inbox_reply(Jobs::new(room).inbox(true)?, limit as usize)?;
+            reply["mail"] = json!(leader_mail::watermark(room.path())?);
+            Ok(reply)
         }
         "readmail" => {
             human_command()?;

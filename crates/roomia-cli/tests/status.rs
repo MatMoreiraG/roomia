@@ -76,6 +76,10 @@ fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result
     assert_eq!(status["room"]["jobs"], json!([]));
     assert_eq!(status["room"]["local"], Value::Null);
     assert_eq!(
+        status["room"]["mail"],
+        json!({"unread": null, "acknowledged": 0})
+    );
+    assert_eq!(
         status["rooms"]["rooms"],
         json!([{
             "room": room.path(), "project": "project", "exists": true, "temporary": false,
