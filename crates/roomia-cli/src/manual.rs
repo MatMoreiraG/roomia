@@ -141,20 +141,26 @@ fn card_with_notes(room: &Room, name: &str, bundled: &str) -> String {
     compose(bundled, user.as_deref(), room.path(), name, trusted)
 }
 
-pub(crate) fn startup_cards(room: &Room) -> Vec<String> {
+pub(crate) fn startup_cards(room: &Room, program: Option<&str>) -> Vec<String> {
     let settings = Settings::load(room.path()).ok();
     let agents = settings.iter().flat_map(|settings| {
         instances::names(settings)
             .filter_map(|name| settings.adapter(name).map(|adapter| (name, adapter)))
     });
-    startup_sections(room, agents)
+    startup_sections(room, agents, program)
 }
 
 fn startup_sections<'a>(
     room: &Room,
     agents: impl Iterator<Item = (&'a str, &'a str)>,
+    program: Option<&str>,
 ) -> Vec<String> {
-    let leader = format!("\n\n<roomia-leader-card>\n{LEADER_CARD}</roomia-leader-card>");
+    // The leader that is running gets only its own wake instruction inside its card.
+    let wake = program
+        .map(roomia_core::leaders::wake_instruction)
+        .map(|instruction| format!("\n\n{instruction}\n"))
+        .unwrap_or_default();
+    let leader = format!("\n\n<roomia-leader-card>\n{LEADER_CARD}{wake}</roomia-leader-card>");
     let mut bytes = leader.len();
     let mut sections = vec![leader];
     const OMITTED: &str =
@@ -328,12 +334,37 @@ mod tests {
                 ("codex", "codex"),
             ]
             .into_iter(),
+            None,
         )
         .concat();
         assert!(text.contains(LEADER_CARD));
         assert!(text.contains("<roomia-agent-card name=\"claude\">"));
         assert!(text.contains("<roomia-agent-card name=\"codex\">"));
         assert!(!text.contains("<roomia-agent-card name=\"missing\">"));
+    }
+
+    #[test]
+    fn the_leader_card_carries_only_the_running_programs_wait_instruction() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("sessions.json"), "{}").unwrap();
+        let room = Room::open(root.path()).unwrap();
+        let no_agents = || std::iter::empty::<(&str, &str)>();
+        let devin = startup_sections(&room, no_agents(), Some("devin")).concat();
+        assert!(devin.contains("background subagent"), "{devin}");
+        assert!(
+            !devin.contains("roomia mail await` in a background shell while jobs run and start"),
+            "{devin}"
+        );
+        let claude = startup_sections(&room, no_agents(), Some("claude")).concat();
+        assert!(
+            claude.contains("finished-job channel wakes you"),
+            "{claude}"
+        );
+        let codex = startup_sections(&room, no_agents(), Some("codex")).concat();
+        assert!(codex.contains("in the foreground"), "{codex}");
+        let none = startup_sections(&room, no_agents(), None).concat();
+        assert!(!none.contains("background subagent"), "{none}");
+        assert!(!none.contains("finished-job channel wakes you"), "{none}");
     }
 
     #[test]

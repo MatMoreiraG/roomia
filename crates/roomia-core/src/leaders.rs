@@ -987,6 +987,69 @@ pub fn support(program: &str) -> SessionSupport {
     }
 }
 
+/// How roomia can wake a leader client when mail or a finished job arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeClass {
+    /// A persistent channel delivers the wake: Claude Code's finished-job channel, and the
+    /// clients the Roomia app can reach (Codex, and OpenCode once its adapter exists).
+    Persistent,
+    /// A background shell that finishes after the turn ended starts a new turn, so the wait is
+    /// a recurring background shell (agy, Copilot; off unless configured).
+    Recurring,
+    /// Only a finished background subagent or job starts a new turn (Devin).
+    CompletionBased,
+    /// Nothing roomia starts reaches an idle leader.
+    Unavailable,
+}
+
+/// The wake class of the leader `program` runs (`claude`, `codex`, `opencode`, `copilot`,
+/// `agy`, `devin`); anything else is [`WakeClass::Unavailable`].
+pub fn wake_class(program: &str) -> WakeClass {
+    match program {
+        "claude" | "codex" | "opencode" => WakeClass::Persistent,
+        "agy" | "copilot" => WakeClass::Recurring,
+        "devin" => WakeClass::CompletionBased,
+        _ => WakeClass::Unavailable,
+    }
+}
+
+/// The waiting instruction matching `program`'s [`WakeClass`]: what the leader does so mail and
+/// finished jobs reach it. An unwakeable client is told to poll instead of waiting.
+pub fn wake_instruction(program: &str) -> &'static str {
+    match wake_class(program) {
+        WakeClass::Persistent => match program {
+            "claude" => {
+                "The finished-job channel wakes you; run readmail when a channel notice, \
+                         awaitmail, or `roomia mail await` says `mail N`. Without a mail channel, \
+                         run `roomia mail await` in a background shell while jobs run and start \
+                         it again after reading mail or a timeout while jobs run."
+            }
+            _ => {
+                "A background shell does not wake you; run the blocking awaitmail or \
+                  `roomia mail await` in the foreground while you wait. The app will deliver \
+                  wakes later."
+            }
+        },
+        WakeClass::Recurring => {
+            "A background shell that finishes after your turn ended starts a \
+                                new turn: run `roomia mail await` in a background shell while jobs \
+                                run and start it again after reading mail or after a timeout while \
+                                jobs run."
+        }
+        WakeClass::CompletionBased => {
+            "A background shell does not wake you; only a background \
+                                      subagent finishing does. Start one background subagent \
+                                      whose only task is a foreground `roomia mail await` (or \
+                                      awaitmail), and start a new one after each wake while work \
+                                      remains; keep the subagent to one wait."
+        }
+        WakeClass::Unavailable => {
+            "Roomia cannot wake this client; poll room_status and inbox for \
+                                  mail and finished jobs instead of waiting."
+        }
+    }
+}
+
 /// How a running leader's session can be taken over elsewhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TakeOver {
@@ -1031,6 +1094,44 @@ pub fn fork_choice(record: &Record) -> TakeOver {
             "{} has no way to branch a session (no fork option)",
             record.program
         )),
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::{WakeClass, wake_class, wake_instruction};
+
+    #[test]
+    fn each_program_has_its_wake_class() {
+        assert_eq!(wake_class("claude"), WakeClass::Persistent);
+        assert_eq!(wake_class("codex"), WakeClass::Persistent);
+        assert_eq!(wake_class("opencode"), WakeClass::Persistent);
+        assert_eq!(wake_class("agy"), WakeClass::Recurring);
+        assert_eq!(wake_class("copilot"), WakeClass::Recurring);
+        assert_eq!(wake_class("devin"), WakeClass::CompletionBased);
+        assert_eq!(wake_class("cursor"), WakeClass::Unavailable);
+        assert_eq!(wake_class("something-else"), WakeClass::Unavailable);
+    }
+
+    #[test]
+    fn each_program_has_its_waiting_instruction() {
+        assert!(wake_instruction("claude").contains("channel"));
+        assert!(wake_instruction("claude").contains("background shell"));
+        for program in ["codex", "opencode"] {
+            let text = wake_instruction(program);
+            assert!(text.contains("foreground"), "{program}: {text}");
+            assert!(text.contains("app will deliver"), "{program}: {text}");
+        }
+        for program in ["agy", "copilot"] {
+            let text = wake_instruction(program);
+            assert!(text.contains("background shell"), "{program}: {text}");
+            assert!(text.contains("new turn"), "{program}: {text}");
+        }
+        let devin = wake_instruction("devin");
+        assert!(devin.contains("subagent"), "{devin}");
+        assert!(devin.contains("one wait"), "{devin}");
+        assert!(!wake_instruction("cursor").is_empty());
+        assert!(!wake_instruction("something-else").is_empty());
     }
 }
 

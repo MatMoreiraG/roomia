@@ -322,8 +322,11 @@ pub fn run(
         .context("could not create the leader's startup context directory")?;
     let mut agy_extra = Vec::new();
     let extra = if let Some(dir) = context.as_ref().filter(|_| lead.service == "agy") {
-        providers::agy::lead::write_startup_rules(dir.path(), &mcp::startup_sections(room))
-            .context("could not write Antigravity startup rules")?;
+        providers::agy::lead::write_startup_rules(
+            dir.path(),
+            &mcp::startup_sections_for(room, Some(lead.service.as_str())),
+        )
+        .context("could not write Antigravity startup rules")?;
         agy_extra.extend(["--add-dir".to_owned(), dir.path().display().to_string()]);
         agy_extra.extend_from_slice(extra);
         &agy_extra
@@ -345,7 +348,7 @@ pub fn run(
         providers::copilot::lead::startup_context(
             &mut cmd,
             dir.path(),
-            &mcp::startup_sections(room).concat(),
+            &mcp::startup_sections_for(room, Some(lead.service.as_str())).concat(),
         )
         .context("could not write Copilot startup instructions")?;
     }

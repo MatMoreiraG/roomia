@@ -468,7 +468,8 @@ fn instructions(room: &Room, connection: &Connection) -> String {
         text.push_str(ON_FINISH);
     }
     if !connection.called_agent {
-        let cards = manual::startup_cards(room);
+        let program = leader_program(room, connection.client().as_deref());
+        let cards = manual::startup_cards(room, program.as_deref());
         // The startup cards count as a read of each agent at session start (issues 142, 256).
         let reads = cards
             .iter()
@@ -523,9 +524,37 @@ fn card_body(section: &str) -> Option<&str> {
     body.strip_suffix("\n</roomia-agent-card>")
 }
 
+/// The program (`claude`, `codex`, ...) of the leader this server or command serves, resolved
+/// from `ROOMIA_LEADER`, the room's configured leader or the MCP client's adapter. `None` when
+/// no leader resolves; the leader card then carries no wake instruction.
+fn leader_program(room: &Room, client: Option<&str>) -> Option<String> {
+    let settings = Settings::load(room.path()).ok()?;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let rules = if trust::is_trusted(room).unwrap_or(false) {
+        posture::Rules::load(home.as_deref(), room.path())
+    } else {
+        posture::Rules::load_untrusted(home.as_deref(), room.path())
+    };
+    instances::leader(
+        room.path(),
+        &settings,
+        &rules,
+        client.and_then(posture::leader_adapter),
+    )
+    .ok()
+    .flatten()
+    .map(|leader| leader.adapter().name().to_owned())
+}
+
 pub(crate) fn startup_sections(room: &Room) -> Vec<String> {
+    startup_sections_for(room, leader_program(room, None).as_deref())
+}
+
+/// Startup sections for the leader `program` names; `None` adds no wake instruction. `roomia
+/// lead` passes its own service, since `ROOMIA_LEADER` is only set in the CLI's environment.
+pub(crate) fn startup_sections_for(room: &Room, program: Option<&str>) -> Vec<String> {
     let mut sections = vec![INSTRUCTIONS.to_owned()];
-    sections.extend(manual::startup_cards(room));
+    sections.extend(manual::startup_cards(room, program));
     if !trust::is_trusted(room).unwrap_or(false) {
         sections.push(format!("\n\n{UNTRUSTED_ROOM}"));
     }
