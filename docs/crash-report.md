@@ -28,7 +28,7 @@ default action and raises the signal again, so the exit status is what the sende
 ## Events
 
 The event ring keeps the last 40 events. Events are window created, resize and scale, focus
-gained or lost, display changes, appearance changes, system wake, and frame stalls over 2 s.
+gained or lost, display changes, appearance changes, system wake, frame stalls over 2 s, and the start and clean exit markers.
 The heartbeat also records an event when AC or an NVIDIA runtime_status changes.
 
 ## Template (panic and exit reports)
