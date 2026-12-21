@@ -2859,6 +2859,7 @@ mod tests {
     #[test]
     fn registry_and_approvals_follow_the_room_after_the_original_name_is_reused() -> Result<()> {
         let root = tempfile::tempdir()?;
+        let _state = StateHome::set(root.path().join("state"));
         let old = root.path().join("old");
         fs::create_dir(&old)?;
         let room = Room::init_with_workspace(old.join(".roomia"), Some(&old))?;
