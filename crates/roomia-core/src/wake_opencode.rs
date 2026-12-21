@@ -77,6 +77,21 @@ fn escape_config_value(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// True when `endpoint` is a plain-http loopback URL: `http://` followed by the host
+/// `127.0.0.1` or `localhost` exactly, then end of string, a port, a path or a query.
+/// Everything else is rejected, including `127.0.0.1.example.com`, `localhost.example.com`,
+/// userinfo (`@`) and `https://`, so the server password is never sent off-box.
+fn is_loopback_http(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
+    };
+    let host_end = rest
+        .find(|c| matches!(c, '/' | ':' | '?'))
+        .unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    !host.contains('@') && matches!(host, "127.0.0.1" | "localhost")
+}
+
 impl Transport for OpenCodeTransport {
     fn deliver(
         &self,
@@ -96,7 +111,7 @@ impl Transport for OpenCodeTransport {
             ));
         };
         let endpoint = registration.endpoint.as_str();
-        if !(endpoint.starts_with("http://127.0.0.1") || endpoint.starts_with("http://localhost")) {
+        if !is_loopback_http(endpoint) {
             return Err(Error::Permanent(format!(
                 "opencode endpoint {endpoint:?} is not a loopback http URL"
             )));
@@ -427,11 +442,37 @@ mod tests {
     #[test]
     fn non_loopback_endpoint_is_permanent() {
         let transport = OpenCodeTransport::new();
-        let reg = registration("opencode", Some(SESSION), "http://192.168.1.10:4096");
-        assert!(matches!(
-            transport.deliver(&reg, "d", TEXT),
-            Err(Error::Permanent(_))
-        ));
+        for endpoint in [
+            "http://192.168.1.10:4096",
+            "http://127.0.0.1.example.com",
+            "http://localhost.example.com",
+            "http://user@127.0.0.1:4096",
+            "https://127.0.0.1:4096",
+        ] {
+            let reg = registration("opencode", Some(SESSION), endpoint);
+            assert!(
+                matches!(transport.deliver(&reg, "d", TEXT), Err(Error::Permanent(_))),
+                "endpoint {endpoint} should be permanent"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_endpoints_are_accepted() {
+        let dir = temp_dir("loopback");
+        let (script, _, _) = status_script(&dir, 200);
+        let transport = OpenCodeTransport::with_program(&script);
+
+        with_server_password(Some(PASSWORD), || {
+            for endpoint in ["http://localhost:4096", "http://127.0.0.1"] {
+                let reg = registration("opencode", Some(SESSION), endpoint);
+                assert_eq!(
+                    transport.deliver(&reg, "d", TEXT),
+                    Ok(Accepted),
+                    "endpoint {endpoint} should be accepted"
+                );
+            }
+        });
     }
 
     #[test]
