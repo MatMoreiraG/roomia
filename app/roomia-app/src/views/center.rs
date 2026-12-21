@@ -2059,8 +2059,9 @@ impl RoomiaApp {
             .flex()
             .when(split, |el| el.capture_any_mouse_down(focus_body))
             .child(body);
-        // The room fade runs only while motion is allowed (not Light, not reduce motion).
-        let body: AnyElement = if !split && super::motion::moving() {
+        // The room fade runs only while motion is allowed (not Light, not reduce motion)
+        // and just after a room selection.
+        let body: AnyElement = if !split && self.selection_plays() {
             body.with_animation(
                 ElementId::NamedInteger("pane".into(), self.shell.selection),
                 Animation::new(Duration::from_millis(theme.motion.select_ms))
