@@ -873,7 +873,8 @@ mod tests {
         )?;
         assert_eq!(fallback.get_program(), "opencode");
         // The CLI's state that can't be made safe is refused even best-effort: the agent may
-        // have caused it.
+        // have caused it. (roomwrap is looked up first: with none, nothing runs sandboxed.)
+        #[cfg(target_os = "linux")]
         let refused = sandbox(
             Command::new("opencode"),
             room,
@@ -894,6 +895,7 @@ mod tests {
             },
             unavailable,
         );
+        #[cfg(target_os = "linux")]
         assert!(refused.unwrap_err().is::<Refused>());
         let disabled = sandbox(
             Command::new("opencode"),
