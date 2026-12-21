@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -21,7 +21,7 @@ use roomia_core::{
     adapter::Effort,
     call_policy::{CALL_PRESETS, CallPreset, RoomPolicy, parse_duration},
     events, instances,
-    jobs::{JobPolls, JobWait, Jobs, Status},
+    jobs::{JobPolls, Jobs, Status},
     leader_mail::{self, Listen, WAIT_TIMEOUT},
     leader_switch,
     names::Names,
@@ -85,9 +85,6 @@ const UNTRUSTED_ROOM: &str =
     "This room is not trusted, so its board and notes were not loaded; `roomia trust` loads them.";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
-const DEFAULT_WAIT_SECONDS: u64 = 30;
-const MAX_WAIT_SECONDS: u64 = 600;
-const MAX_WAIT_JOBS: usize = 8;
 const DEFAULT_INBOX_EVENTS: u64 = 20;
 const MAX_INBOX_EVENTS: u64 = 100;
 
@@ -108,7 +105,6 @@ struct Connection {
     /// Set by initialize: only a client that connected properly leads and gets reminders.
     initialized: AtomicBool,
     closed: AtomicBool,
-    waits: Mutex<HashMap<String, bool>>,
     /// Names this leader session in `card-reads.json`.
     session: String,
 }
@@ -116,10 +112,6 @@ struct Connection {
 impl Connection {
     fn claude_channel(&self) -> bool {
         self.claude_channel && job_channel::client_takes_it(self.client().as_deref())
-    }
-
-    fn wait_cancelled(&self, id: &str) -> bool {
-        self.closed.load(Ordering::Relaxed) || lock(&self.waits).get(id) == Some(&true)
     }
 
     fn client(&self) -> Option<String> {
@@ -253,24 +245,10 @@ pub fn serve(
                     Ok(request) if request["method"] == "tools/call" => {
                         let send = &send;
                         let connection = &connection;
-                        let wait = (request["params"]["name"] == "job_wait")
-                            .then(|| request["id"].to_string());
-                        if let Some(id) = &wait {
-                            lock(&connection.waits).insert(id.clone(), false);
-                        }
                         scope.spawn(move || {
                             let id = request.get("id").cloned();
                             guarded(id, send, || dispatch(room, request, connection, send));
-                            if let Some(id) = wait {
-                                lock(&connection.waits).remove(&id);
-                            }
                         });
-                    }
-                    Ok(request) if request["method"] == "notifications/cancelled" => {
-                        let id = request["params"]["requestId"].to_string();
-                        if let Some(cancelled) = lock(&connection.waits).get_mut(&id) {
-                            *cancelled = true;
-                        }
                     }
                     Ok(request)
                         if request["method"] == "notifications/initialized"
@@ -358,20 +336,12 @@ fn dispatch(
         return;
     };
     let params = &request["params"];
-    // Tools can run concurrently and request elicitation before they are ready to reply.
-    let rpc_id = id.to_string();
-    let mut active_wait = None;
     // Job results this reply carries; they count as read only once the write succeeds.
     let mut delivered: Vec<String> = Vec::new();
     // The last event seq an inbox reply carries; the cursor moves there once it is written.
     let mut inbox_through = None;
-    let tool_reply = (method == "tools/call")
-        .then(|| call_tool(room, params, connection, write, &rpc_id, &mut active_wait));
+    let tool_reply = (method == "tools/call").then(|| call_tool(room, params, connection, write));
     let _replies = lock(&connection.replies);
-    let is_wait = method == "tools/call" && params["name"] == "job_wait";
-    if is_wait && connection.wait_cancelled(&rpc_id) {
-        return;
-    }
     let result = match method {
         "initialize" => {
             let requested = params["protocolVersion"].as_str();
@@ -402,21 +372,6 @@ fn dispatch(
         },
         "tools/call" => {
             let mut reply = tool_reply.expect("tool ran before locking replies");
-            // A wait first finds jobs, then reads their results once the reply can be sent.
-            // The unread-mail gate answers a wait with a string, not the wait's object; send
-            // that as it is instead of reading results from it.
-            if is_wait
-                && let Ok(reply @ Value::Object(_)) = &mut reply
-                && reply["finished"].is_array()
-            {
-                complete_wait(&Jobs::new(room), reply);
-                delivered = reply["finished"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|job| job["id"].as_str().map(|id| format!("id {id}")))
-                    .collect();
-            }
             if params["name"] == "job_result" {
                 delivered = match &reply {
                     Ok(value) => value["id"].as_str().map(|id| format!("id {id}")),
@@ -479,7 +434,7 @@ fn dispatch(
     }
 }
 
-const ON_FINISH: &str = "\nOn your next interaction, report unread finishes together. Use an active job_wait when needed. The merge queue check gate runs the checks.";
+const ON_FINISH: &str = "\nOn your next interaction, report unread finishes together. Run awaitmail to wait for mail. The merge queue check gate runs the checks.";
 
 const OWN_ACCOUNT_WARNING: &str = "this call spends the leader's own quota";
 
@@ -885,28 +840,6 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
     Ok(value)
 }
 
-fn complete_wait(jobs: &Jobs, reply: &mut Value) {
-    let finished = reply["finished"].as_array_mut().expect("wait has results");
-    let mut already_delivered = Vec::new();
-    finished.retain_mut(|job| {
-        let id = job["id"].as_str().expect("wait returned a job ID");
-        let Some(result) = jobs.wait_result(id).transpose() else {
-            already_delivered.push(id.to_owned());
-            return false;
-        };
-        match job_reply(result, false) {
-            Ok(result) => job["result"] = result,
-            Err(error) => job["error"] = format!("{error:#}").into(),
-        }
-        true
-    });
-    if !already_delivered.is_empty() {
-        reply["already_delivered"] = json!(already_delivered);
-        reply["note"] =
-            "Use job_result to reread delivered jobs. Wait again only on pending IDs.".into();
-    }
-}
-
 /// The `inbox` reply: up to `limit` rows, grouping unread spend rises by account within the page.
 /// The cursor moves to `through_seq` once the reply is written.
 fn inbox_reply(inbox: roomia_core::jobs::Inbox, limit: usize) -> Result<Value> {
@@ -1166,12 +1099,6 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             &["id", "reason"],
         ),
         tool(
-            "job_wait",
-            "Wait in this request for a new result or leader review request from the selected jobs. Read all ready results together. Already-read jobs are listed by ID only and do not end a wait on pending jobs. Repeat only with pending IDs. Use job_result to reread a job.",
-            json!({"ids": {"type": "array", "items": job, "minItems": 1, "maxItems": MAX_WAIT_JOBS}, "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS, "default": DEFAULT_WAIT_SECONDS}}),
-            &["ids"],
-        ),
-        tool(
             "inbox",
             "Leader only. Read the room's events you have not received yet: jobs that finished, were blocked, failed or were cancelled, handoffs, and spend warnings. Spend warnings are grouped by account within each page. Each event is delivered once, across restarts too; jobs whose result you already read are listed by ID only. Read a job's full result with job_result.",
             json!({"limit": {"type": "integer", "minimum": 1, "maximum": MAX_INBOX_EVENTS, "default": DEFAULT_INBOX_EVENTS}}),
@@ -1307,7 +1234,6 @@ struct ToolContext<'a, W: Fn(Option<Value>)> {
     args: &'a Value,
     connection: &'a Connection,
     write: &'a W,
-    rpc_id: &'a str,
 }
 
 impl<W: Fn(Option<Value>)> ToolContext<'_, W> {
@@ -1384,8 +1310,6 @@ fn call_tool(
     params: &Value,
     connection: &Connection,
     write: &impl Fn(Option<Value>),
-    rpc_id: &str,
-    active_wait: &mut Option<JobWait>,
 ) -> Result<Value> {
     let name = params["name"].as_str().context("expected a tool name")?;
     let empty = json!({});
@@ -1396,7 +1320,6 @@ fn call_tool(
         args,
         connection,
         write,
-        rpc_id,
     };
 
     // While the leader's mailbox holds unread mail, every tool but readmail and job_cancel
@@ -1434,7 +1357,7 @@ fn call_tool(
         call.entry("reason")
             .or_insert_with(|| format!("follow-up: {id}").into());
         let params = json!({"name": "call_agent", "arguments": call});
-        return call_tool(room, &params, connection, write, rpc_id, active_wait);
+        return call_tool(room, &params, connection, write);
     }
     match name {
         "room_status" => {
@@ -1483,7 +1406,6 @@ fn call_tool(
             );
             job_reply(result, full)
         }
-        "job_wait" => tool_job_wait(cx, active_wait),
         "job_review_diff" => {
             human_command()?;
             Jobs::new(room).review_diff(room, &cx.job()?)
@@ -1932,64 +1854,6 @@ fn tool_backlog_approve(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Valu
         }
     })?;
     Ok(json!({"approved": approved}))
-}
-
-fn tool_job_wait(
-    cx: &ToolContext<impl Fn(Option<Value>)>,
-    active_wait: &mut Option<JobWait>,
-) -> Result<Value> {
-    let (room, args, connection, rpc_id) = (cx.room, cx.args, cx.connection, cx.rpc_id);
-    let ids = args["ids"].as_array().context("ids must be an array")?;
-    ensure!(
-        (1..=MAX_WAIT_JOBS).contains(&ids.len()),
-        "ids must contain 1 to {MAX_WAIT_JOBS} job selectors"
-    );
-    let selectors = ids.iter().map(job_selector).collect::<Result<Vec<_>>>()?;
-    let seconds = match args.get("timeout_seconds") {
-        Some(value) => value
-            .as_u64()
-            .filter(|seconds| *seconds <= MAX_WAIT_SECONDS)
-            .with_context(|| {
-                format!("timeout_seconds must be an integer from 0 to {MAX_WAIT_SECONDS}")
-            })?,
-        None => DEFAULT_WAIT_SECONDS,
-    };
-    let jobs = Jobs::new(room);
-    let mut finished = Vec::new();
-    let mut pending = Vec::new();
-    let mut pending_status = Vec::new();
-    let cancelled = || connection.wait_cancelled(rpc_id);
-    let started = Instant::now();
-    let wait = active_wait.insert(jobs.begin_wait(selectors.iter().map(String::as_str))?);
-    let ready = jobs.wait_for_any(wait, Duration::from_secs(seconds), cancelled)?;
-    ensure!(!cancelled(), "wait cancelled");
-    let mut has_unread = false;
-    let mut review = Vec::new();
-    for (id, status, seen) in ready {
-        if status == roomia_core::jobs::Status::Review {
-            review.push(id);
-            continue;
-        }
-        if status.pending() {
-            // Keep the explicit selector even for an ID made entirely of digits.
-            pending.push(format!("id {id}"));
-            pending_status.push(json!({"id": id, "status": status}));
-            continue;
-        }
-        has_unread |= !seen;
-        finished.push(json!({"id": id, "status": status}));
-    }
-    let timed_out = review.is_empty() && !has_unread && !pending.is_empty() && seconds > 0;
-    let mut result = json!({"finished": finished, "pending": pending});
-    if !review.is_empty() {
-        result["waiting_for_review"] = json!(review);
-    }
-    if timed_out {
-        result["timed_out"] = true.into();
-        result["waited_seconds"] = started.elapsed().as_secs_f64().into();
-        result["pending_status"] = pending_status.into();
-    }
-    Ok(result)
 }
 
 fn tool_handoff_done(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
@@ -2653,8 +2517,7 @@ mod tests {
                 };
                 for compact in [false, true] {
                     let params = json!({"name": "room_status", "arguments": {"compact": compact}});
-                    let status =
-                        call_tool(&room, &params, &connection, &|_| {}, "1", &mut None).unwrap();
+                    let status = call_tool(&room, &params, &connection, &|_| {}).unwrap();
                     assert_eq!(
                         status["merge_queue"],
                         json!({
@@ -2737,30 +2600,20 @@ mod tests {
                     .unwrap();
                 roomia_core::leader_mail::read_text(room.path()).unwrap();
                 ask(&room, "job_result", json!({"id": "id dlv2"}), false);
-                ask(
-                    &room,
-                    "job_wait",
-                    json!({"ids": ["id dlv3"], "timeout_seconds": 0}),
-                    false,
-                );
+                ask(&room, "job_result", json!({"id": "id dlv3"}), false);
                 assert_eq!(unread(&room), 2);
                 // A retry after the failure still delivers both.
                 ask(&room, "job_result", json!({"id": "id dlv2"}), true);
-                ask(
-                    &room,
-                    "job_wait",
-                    json!({"ids": ["id dlv3"], "timeout_seconds": 0}),
-                    true,
-                );
+                ask(&room, "job_result", json!({"id": "id dlv3"}), true);
                 assert_eq!(unread(&room), 0);
             },
         );
     }
 
     #[test]
-    fn an_unread_mail_gate_answer_to_a_wait_is_sent_as_it_is() {
+    fn an_unread_mail_gate_answer_to_a_tool_call_is_sent_as_it_is() {
         crate::with_test_home(
-            "mcp::tests::an_unread_mail_gate_answer_to_a_wait_is_sent_as_it_is",
+            "mcp::tests::an_unread_mail_gate_answer_to_a_tool_call_is_sent_as_it_is",
             |home| {
                 use roomia_core::mailbox::Envelope;
                 let room = Room::init(home.join("room")).unwrap();
@@ -2773,8 +2626,8 @@ mod tests {
                 let request = json!({
                     "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": {
-                        "name": "job_wait",
-                        "arguments": {"ids": ["id gate1"], "timeout_seconds": 0},
+                        "name": "job_status",
+                        "arguments": {"id": "id gate1"},
                     },
                 });
                 let reply = std::cell::RefCell::new(Value::Null);
@@ -2788,7 +2641,7 @@ mod tests {
                     .to_owned();
                 assert!(
                     text.starts_with(
-                        "Your call to job_wait was not run because you had unread mail"
+                        "Your call to job_status was not run because you had unread mail"
                     ),
                     "{text}"
                 );

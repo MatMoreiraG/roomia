@@ -16,8 +16,7 @@ These tools only read state.
       "mcp__plugin_roomia_room__quota",
       "mcp__plugin_roomia_room__inbox",
       "mcp__plugin_roomia_room__job_result",
-      "mcp__plugin_roomia_room__job_status",
-      "mcp__plugin_roomia_room__job_wait"
+      "mcp__plugin_roomia_room__job_status"
     ]
   }
 }

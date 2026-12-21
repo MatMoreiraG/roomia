@@ -1540,7 +1540,7 @@ impl Jobs {
     }
 
     /// The leader's inbox: the logged events after its cursor, split into those it still needs
-    /// and job events whose result it already read (job_result, job_wait, job_dismiss, or its
+    /// and job events whose result it already read (job_result, job_dismiss, or its
     /// own cancel). The unread rule is the one of the unread list.
     pub fn inbox(&self, wait: bool) -> Result<Inbox> {
         self.sync_events(wait)?;
@@ -10313,8 +10313,13 @@ mod tests {
         seated(&jobs, "holder", 2)?;
         // `save` rejects this id, so the lender is written but the borrower's write fails and
         // the chair has to go back to the lender.
-        let mut borrower =
-            Job::queued("bad id".into(), "codex", &Config::default(), "", process::id());
+        let mut borrower = Job::queued(
+            "bad id".into(),
+            "codex",
+            &Config::default(),
+            "",
+            process::id(),
+        );
         let error = jobs.lend_chair("holder", &mut borrower).unwrap_err();
         assert!(error.to_string().contains("invalid job id"), "{error:#}");
         assert!(borrower.chair.is_none());

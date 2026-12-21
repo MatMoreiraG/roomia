@@ -265,7 +265,7 @@ fn room_status_sections_jobs_omits_quotas_and_roles_and_keeps_alerts() {
                 ..Connection::default()
             };
             let params = json!({"name": "room_status", "arguments": {"sections": ["jobs"]}});
-            let status = call_tool(&room, &params, &connection, &|_| {}, "1", &mut None).unwrap();
+            let status = call_tool(&room, &params, &connection, &|_| {}).unwrap();
 
             assert!(status.get("jobs").is_some(), "{status}");
             assert!(status.get("quotas").is_none(), "{status}");
@@ -308,8 +308,7 @@ fn room_status_sections_jobs_omits_quotas_and_roles_and_keeps_alerts() {
                 "name": "room_status",
                 "arguments": {"sections": ["chairs", "unread", "queue"]}
             });
-            let other =
-                call_tool(&room, &other_params, &connection, &|_| {}, "2", &mut None).unwrap();
+            let other = call_tool(&room, &other_params, &connection, &|_| {}).unwrap();
             assert!(other.get("chairs").is_some(), "{other}");
             assert!(other.get("unread_jobs").is_some(), "{other}");
             assert!(other.get("merge_queue").is_some(), "{other}");
@@ -332,8 +331,7 @@ fn room_status_without_sections_matches_current_output() {
             };
             for compact in [false, true] {
                 let params = json!({"name": "room_status", "arguments": {"compact": compact}});
-                let via_tool =
-                    call_tool(&room, &params, &connection, &|_| {}, "1", &mut None).unwrap();
+                let via_tool = call_tool(&room, &params, &connection, &|_| {}).unwrap();
                 let direct = room_status(&room, compact, DEFAULT_MINUTES, None).unwrap();
                 assert_eq!(via_tool, direct);
                 assert!(via_tool.get("quotas").is_some());
@@ -355,7 +353,7 @@ fn room_status_unknown_section_errors() {
                 ..Connection::default()
             };
             let params = json!({"name": "room_status", "arguments": {"sections": ["bogus"]}});
-            let err = call_tool(&room, &params, &connection, &|_| {}, "1", &mut None)
+            let err = call_tool(&room, &params, &connection, &|_| {})
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("bogus"), "{err}");
