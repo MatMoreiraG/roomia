@@ -136,14 +136,7 @@ pub(crate) fn run_outcome_with_progress(
     } else {
         None
     };
-    let opts = RunOpts {
-        timeout: policy.merge.test_timeout,
-        retry_failed: true,
-        kill_pause: test_runner::KILL_PAUSE,
-        env: policy.tests.env.clone(),
-        tail_lines: PARSE_LINES,
-        admission: None,
-    };
+    let opts = run_opts(room, policy);
     let mut outcome = test_runner::run_with_progress(
         checkout,
         &cmds,
@@ -160,6 +153,20 @@ pub(crate) fn run_outcome_with_progress(
         outcome.reason = Some("cancelled during the check".into());
     }
     outcome
+}
+
+/// The options the check runs its commands with. The admission gate is the room's ledger,
+/// the same one the merge gate uses, so the check's commands reserve memory and count
+/// toward `max_parallel_gates` like any other gate's.
+fn run_opts(room: &Room, policy: &RoomPolicy) -> RunOpts {
+    RunOpts {
+        timeout: policy.merge.test_timeout,
+        retry_failed: true,
+        kill_pause: test_runner::KILL_PAUSE,
+        env: policy.tests.env.clone(),
+        tail_lines: PARSE_LINES,
+        admission: policy.admission.gate(room.path()),
+    }
 }
 
 /// `roomia check`: runs the room's check in `dir` (default: the room's workspace) for the paths
@@ -1308,6 +1315,23 @@ mod tests {
         assert!(outcome.passed_on_retry);
         assert_eq!((outcome.runs, outcome.resumes), (1, 0));
         assert!(prompts.is_empty());
+        Ok(())
+    }
+
+    /// The check gate's commands take ledger entries through the room's admission gate, the
+    /// same one the merge gate builds, so they count toward `max_parallel_gates` (issue 268).
+    #[test]
+    fn the_check_gate_builds_run_opts_with_the_rooms_admission_gate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let opts = run_opts(&room, &RoomPolicy::default());
+        let gate = opts
+            .admission
+            .expect("the check gate admits through the room's ledger");
+        assert_eq!(gate.dir, room.path().join("admission"));
+        let mut policy = RoomPolicy::default();
+        policy.admission.enabled = false;
+        assert!(run_opts(&room, &policy).admission.is_none());
         Ok(())
     }
 
