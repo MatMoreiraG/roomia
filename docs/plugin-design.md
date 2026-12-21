@@ -1028,7 +1028,7 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 10. `build.target` allows `wasm32-wasip2` and section 9 lists a wildcard `wasi:*` allowlist, but the
     runtime refuses every `wasi:` import and links no `wasmtime-wasi`. Recommended: drop
     `wasm32-wasip2` and the wildcard list until WASI is implemented with explicit stubs and limits.
-11. `validate_url` in `install.rs` accepts IP literals, so curl can follow a redirect to a private
+11. `validate_url` in `install.rs` used to accept IP literals (fixed 2026-12-21: IP literals and local hosts are refused). curl can still follow a redirect to a private
     or loopback host. The `notes` rules say nothing about symlinks or case folding, unlike
     `files.write`. Recommended: refuse IP literals and local hosts in `validate_url`, and add
     no-follow per component and a case-insensitive denylist to the `notes` rules.
