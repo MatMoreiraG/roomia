@@ -166,6 +166,7 @@ fn run_opts(room: &Room, policy: &RoomPolicy) -> RunOpts {
         env: policy.tests.env.clone(),
         tail_lines: PARSE_LINES,
         admission: policy.admission.gate(room.path()),
+        gate_test_threads: policy.merge.gate_test_threads,
     }
 }
 
@@ -1299,6 +1300,7 @@ mod tests {
                 env: Default::default(),
                 tail_lines: PARSE_LINES,
                 admission: None,
+                gate_test_threads: None,
             },
         );
         let check = from_outcome(&run, 3, Duration::from_secs(600));
@@ -1329,9 +1331,13 @@ mod tests {
             .admission
             .expect("the check gate admits through the room's ledger");
         assert_eq!(gate.dir, room.path().join("admission"));
+        assert_eq!(opts.gate_test_threads, None);
         let mut policy = RoomPolicy::default();
         policy.admission.enabled = false;
-        assert!(run_opts(&room, &policy).admission.is_none());
+        policy.merge.gate_test_threads = Some(2);
+        let opts = run_opts(&room, &policy);
+        assert!(opts.admission.is_none());
+        assert_eq!(opts.gate_test_threads, Some(2));
         Ok(())
     }
 
@@ -1353,6 +1359,7 @@ mod tests {
                 env: Default::default(),
                 tail_lines: PARSE_LINES,
                 admission: None,
+                gate_test_threads: None,
             },
         );
         let check = from_outcome(&run, 3, Duration::from_secs(600));
@@ -1949,6 +1956,7 @@ Diff in /work/src/main.rs:12:
                 env: Default::default(),
                 tail_lines: PARSE_LINES,
                 admission: None,
+                gate_test_threads: None,
             },
         );
         assert_eq!(run.state, TestState::TimedOut);

@@ -340,6 +340,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Most gates that run at once, counting the integration checkout; a gate over the cap waits for a slot.",
     },
     RoomField {
+        key: "merge.gate_test_threads",
+        section: "merge",
+        label: "Gate test threads",
+        kind: integer(1, None),
+        applies: Applies::Live,
+        default: DefaultValue::None,
+        help: "Optional thread limit for gate check commands; sets RUST_TEST_THREADS and CARGO_BUILD_JOBS when unset.",
+    },
+    RoomField {
         key: "merge.sandbox_tests",
         section: "merge",
         label: "Sandbox tests",

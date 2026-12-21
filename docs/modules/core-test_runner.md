@@ -51,9 +51,9 @@ under a directory lock.
 - `plan`, `plan_with_closure`, `detect_with`, `run_with_progress` — the operations a
   maintainer will actually touch.
 - `TestCmd { folder, command }` — one test command, `folder` relative to the checkout.
-- `RunOpts` — per-run settings: `timeout`, `retry_failed`, `kill_pause`, `env`,
-  `tail_lines`, an optional `admission` gate. `Default`: 600 s, retry on, 5 s kill pause,
-  40 tail lines.
+- `RunOpts`: per-run settings: `timeout`, `retry_failed`, `kill_pause`, `env`,
+  `tail_lines`, an optional `admission` gate, and an optional `gate_test_threads` limit.
+  `Default`: 600 s, retry on, 5 s kill pause, 40 tail lines, no thread limit.
 - `TestState` — `Passed`, `PassedOnRetry`, `Failed`, `TimedOut`, `Unverified`.
 - `TestOutcome` — combined result: `state`, summed `TestCounts`, trimmed `excerpt`,
   `reason` for `Unverified`, per-command `TestCommandOutcome`s. `is_passed`, `killed`
@@ -74,7 +74,9 @@ under a directory lock.
   `[languages.proposed]`. A command is run only after approval.
 - Environment: `execute` strips credentials via `restrict_env` (keeping `ROOMIA_*` and
   `RUSTUP_*` prefixes) and passes only toolchain variables plus the room's `opts.env`, so
-  merge tests do not see the caller's secrets.
+  merge tests do not see the caller's secrets. When `opts.gate_test_threads` is set,
+  `execute` also sets `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` to that number unless the
+  command environment already sets them.
 - `detect_config` refuses malformed config: a non-table `tests` or `tests.folders` section
   in `room.toml` is an error, and a non-UTF-8 folder path is refused.
 

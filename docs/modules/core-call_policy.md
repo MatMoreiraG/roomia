@@ -82,7 +82,7 @@ Temporary values parsed from `[calls]` in `room.toml`.
 `None`, `Leader` (default) — whether the leader reviews before landing.
 
 ### `MergePolicy`
-Settings from `[merge]`: `review`, `on_conflict`, `resolver_agent`, `test_timeout`, `retry_failed_test`, `max_retests`, `excerpt_lines`, `land_when_dirty`, `sandbox_tests`, `max_parallel_gates` (default 2). `take(table)` parses and validates.
+Settings from `[merge]`: `review`, `on_conflict`, `resolver_agent`, `test_timeout`, `retry_failed_test`, `max_retests`, `excerpt_lines`, `land_when_dirty`, `sandbox_tests`, `max_parallel_gates` (default 2), `gate_test_threads` (optional integer, at least 1, unset by default). `take(table)` parses and validates.
 
 ### `TestPolicy`
 Settings from `[tests]`: `command`, `always` folders, `env`, `folders` map.
@@ -124,7 +124,7 @@ Reads `[sandbox]` home and hide lists from a parsed `room.toml`.
 - `model_verdict` refuses when a model or effort is marked `Blocked` for the account.
 - `MergePolicy::take` refuses an empty `resolver_agent` when `on_conflict = "resolver"`.
 - `CheckPolicy::take` refuses `error_lines = 0`.
-- `RoomPolicy::parse` refuses unknown top-level keys in `room.toml`, non-positive `chairs`, invalid `min_free_mem`, and `max_parallel_gates < 1`.
+- `RoomPolicy::parse` refuses unknown top-level keys in `room.toml`, non-positive `chairs`, invalid `min_free_mem`, `max_parallel_gates < 1`, and `gate_test_threads < 1`.
 - `parse_duration` refuses zero or negative durations.
 - `sandbox_settings` refuses unknown keys under `[sandbox]`.
 

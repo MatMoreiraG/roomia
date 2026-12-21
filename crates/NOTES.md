@@ -478,7 +478,7 @@ checkout.
 
 `[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. The resolver runs in the chair the job still holds, lent for the call and handed back before it ends, so it never waits for a free chair.
 
-`[merge] max_parallel_gates` (`crates/roomia-core/src/call_policy.rs`, `crates/roomia-core/src/merge_queue.rs`) limits how many test gates run at once, counting the integration checkout. It defaults to 2 and refuses 0 (must be at least 1); when that many gates are already running, `hold_gate_slot` waits in phase `waiting for a gate slot`.
+`[merge] max_parallel_gates` (`crates/roomia-core/src/call_policy.rs`, `crates/roomia-core/src/merge_queue.rs`) limits how many test gates run at once, counting the integration checkout. It defaults to 2 and refuses 0 (must be at least 1); when that many gates are already running, `hold_gate_slot` waits in phase `waiting for a gate slot`. `[merge] gate_test_threads` (`crates/roomia-core/src/test_runner.rs`) is an optional integer (at least 1, unset by default); when set, gate check commands receive `RUST_TEST_THREADS=N` and `CARGO_BUILD_JOBS=N` unless the command environment already sets them.
 
 Set `worktrees = false` under `[workspace]` in `room.toml` to turn this off for a room; writing
 jobs then share the workspace under the locks below, as before. MCP `call_agent {worktree}` and
@@ -1179,6 +1179,9 @@ the test fixtures pass the variable through their cleared environment.
 - `[merge] max_parallel_gates = 2` (at least 1; 0 is refused) caps gates running at once, counting the
   integration checkout. A gate at the cap waits ("waiting for a gate slot") with no time limit; the
   `MEM_HOLD_MAX` bound applies to the memory wait only. With no gate running it always starts.
+- `[merge] gate_test_threads` (optional integer, at least 1, unset by default) sets
+  `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` on each gate check command unless the command
+  environment already sets them.
 
 ### Stop at a limit and hand back (comms revamp C13)
 
