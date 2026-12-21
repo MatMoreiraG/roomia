@@ -270,13 +270,18 @@ impl LockedPins {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
+        // Lock a sibling file: `save` renames a new pins.json over the old one, so a lock on
+        // pins.json itself would sit on an inode that a later opener no longer sees.
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
         let lock = fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(path)
-            .with_context(|| format!("opening {}", path.display()))?;
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
         lock.lock_file()?;
         let pins = read_file(path);
         Ok(Self {
