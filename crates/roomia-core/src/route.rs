@@ -1110,6 +1110,10 @@ pub struct Candidate {
     /// [`Decision::with_defaults`] for the route answer; `None` on a bare ranking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defaults: Option<CandidateDefaults>,
+    /// Another room reserved this agent (#178): the reservation's reason. The agent stays listed
+    /// but is never the pick, and a call to it is refused with this text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<String>,
 }
 
 /// The defaults a call to a ranked agent would get (#218 step 2).
@@ -1230,6 +1234,42 @@ impl Decision {
             candidate.agent = names.show(&candidate.agent).to_owned();
         }
         self
+    }
+
+    /// Mark the candidates another room reserved (#178) with the reservation's reason, and move
+    /// them behind the free ones so the pick is never reserved. Reserved agents stay listed.
+    /// When every candidate is reserved there is no pick: the error is the first reason, the
+    /// same words a call's refusal uses.
+    pub fn with_reservations(
+        mut self,
+        reserved: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        for candidate in &mut self.ranked {
+            candidate.reserved = reserved(&candidate.agent);
+        }
+        let Some(first) = self
+            .ranked
+            .iter()
+            .find(|candidate| candidate.reserved.is_some())
+        else {
+            return Ok(self);
+        };
+        let first_reason = first.reserved.clone().unwrap_or_default();
+        let before = self.agent.clone();
+        self.ranked
+            .sort_by_key(|candidate| candidate.reserved.is_some());
+        let Some(pick) = self.ranked.first().filter(|pick| pick.reserved.is_none()) else {
+            return Err(first_reason);
+        };
+        if pick.agent != before {
+            self.reason = format!(
+                "{}: next best; {before} is reserved ({first_reason})",
+                pick.agent
+            );
+            self.agent = pick.agent.clone();
+            self.model = pick.model.clone();
+        }
+        Ok(self)
     }
 
     /// Attach to every ranked candidate the defaults a call to it would get (#218 step 2): the
@@ -1426,6 +1466,7 @@ pub fn route_with_defaults(
                 demoted: pace.is_some() && !preferred,
                 preference: (strength.adapter.clone(), position),
                 defaults: None,
+                reserved: None,
             })
         })
         .collect();
@@ -2461,6 +2502,47 @@ model = 'example/claude' # Legacy key, ignored
         )?;
         assert_eq!(decision.agent, "codex");
         Ok(())
+    }
+
+    #[test]
+    fn a_reserved_agent_is_listed_with_its_reason_and_not_chosen() {
+        let candidate = |agent: &str| Candidate {
+            agent: agent.into(),
+            model: None,
+            weight: 1,
+            headroom_per_day: None,
+            five_hour: None,
+            free: false,
+            pace_credits_per_day: None,
+            preferred: false,
+            demoted: false,
+            preference: (agent.into(), 0),
+            defaults: None,
+            reserved: None,
+        };
+        let decision = || Decision {
+            agent: "codex".into(),
+            model: None,
+            reason: "codex: best".into(),
+            ranked: vec![candidate("codex"), candidate("claude")],
+            skipped: Vec::new(),
+        };
+        let reasons = |agent: &str| match agent {
+            "codex" => Some("codex is held for room x".to_owned()),
+            _ => None,
+        };
+        let picked = decision().with_reservations(reasons).unwrap();
+        assert_eq!(picked.agent, "claude");
+        assert_eq!(picked.ranked.len(), 2);
+        assert_eq!(picked.ranked[1].agent, "codex");
+        assert_eq!(
+            picked.ranked[1].reserved.as_deref(),
+            Some("codex is held for room x")
+        );
+        let json = serde_json::to_value(&picked).unwrap();
+        assert_eq!(json["ranked"][1]["reserved"], "codex is held for room x");
+        let all = |_: &str| Some("all held".to_owned());
+        assert_eq!(decision().with_reservations(all).unwrap_err(), "all held");
     }
 
     #[test]
