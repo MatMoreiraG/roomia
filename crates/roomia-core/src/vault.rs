@@ -948,7 +948,7 @@ impl Vault {
 
     /// Git in the vault with no user or system configuration and roomia as the committer.
     fn vault_git(&self) -> Command {
-        let mut command = Command::new("git");
+        let mut command = roomia_platform::programs::git();
         command
             .current_dir(&self.root)
             .stdin(Stdio::null())
@@ -961,8 +961,6 @@ impl Vault {
             .env("GIT_COMMITTER_NAME", CODE_WRITER)
             .env("GIT_COMMITTER_EMAIL", "roomia@roomia.invalid")
             .args([
-                "-c",
-                "core.hooksPath=/dev/null",
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
@@ -1351,15 +1349,13 @@ pub(crate) fn project_git(workspace: &Path) -> Command {
     #[cfg(test)]
     let mut command = crate::test_git(workspace);
     #[cfg(not(test))]
-    let mut command = Command::new("git");
+    let mut command = roomia_platform::programs::git();
     command
         .current_dir(workspace)
         .stdin(Stdio::null())
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
-            "-c",
-            "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
             "-c",

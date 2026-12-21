@@ -11,7 +11,9 @@ mod job_channel;
 mod terminal;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use roomia_core::{TestStateHome, call_approval, room::Room, test_fixture_dir};
+use roomia_core::{
+    TestStateHome, call_approval, roles::SENIOR_DEFAULT, room::Room, test_fixture_dir,
+};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use terminal::terminal_output;
@@ -140,6 +142,16 @@ fn fixture_command(program: &str, fixture: &Path) -> Command {
         .env("TZ", "UTC")
         // The test disk may be small (tmpfs); the low-disk warning is tested in roomia-core.
         .env("ROOMIA_MIN_FREE_DISK", "0")
+        // Most tests drive tools while job finishes sit in the mailbox; the mail rule is tested
+        // where the fixture holds a `mail-gate-on` file.
+        .env(
+            "ROOMIA_MAIL_GATE",
+            if fixture.join("mail-gate-on").exists() {
+                "on"
+            } else {
+                "off"
+            },
+        )
         // The suite runs both ways: `ROOMIA_CALLS_RUNNER=detached cargo test` (comms C11).
         .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
         .stdin(Stdio::null())
@@ -415,6 +427,79 @@ fn awaitmail_and_the_cli_share_the_waiter_and_leave_mail_for_readmail() -> Resul
     assert_eq!(content(&bad_args), "awaitmail takes no arguments");
     drop(input);
     assert!(child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn unread_mail_blocks_every_tool_but_readmail_and_job_cancel() -> Result<()> {
+    use roomia_core::{leader_mail, mailbox::Envelope};
+
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(dir.path().join("mail-gate-on"), "")?;
+    let mailbox = leader_mail::open(room.path())?;
+    assert_eq!(mailbox.deliver(Envelope::new("job a finished"))?, 1);
+
+    // job_cancel is not blocked: it runs and fails on the unknown job, leaving the mail unread.
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "job_cancel", json!({"id": "no-such-job"})),
+            tool(2, "room_status", json!({"compact": true})),
+            tool(3, "readmail", json!({})),
+            tool(4, "room_status", json!({"compact": true})),
+        ],
+        false,
+    )?;
+    let cancel = &replies[0];
+    assert_eq!(cancel["result"]["isError"], true);
+    assert!(
+        !content(cancel).contains("unread mail"),
+        "{}",
+        content(cancel)
+    );
+
+    // room_status is blocked: the mail comes back with the note, and counts as read.
+    let status = &replies[1];
+    assert_eq!(status["result"]["isError"], false);
+    let text = content(status);
+    assert!(
+        text.starts_with(
+            "Your call to room_status was not run because you had unread mail. \
+             Read it above, then call again.\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("job a finished"), "{text}");
+    assert_eq!(mailbox.mark()?, 1);
+
+    // readmail is not blocked either; the mail is already read, so it says `no mail`.
+    assert_eq!(content(&replies[2]), "no mail");
+    // Afterwards room_status runs normally.
+    data(&replies[3]);
+
+    // awaitmail with unread mail returns the mail the same way instead of `mail N`.
+    assert_eq!(mailbox.deliver(Envelope::new("job b finished"))?, 2);
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "awaitmail", json!({})),
+            tool(2, "readmail", json!({})),
+        ],
+        false,
+    )?;
+    let awaited = content(&replies[0]);
+    assert!(
+        awaited.starts_with(
+            "Your call to awaitmail was not run because you had unread mail. \
+             Read it above, then call again.\n"
+        ),
+        "{awaited}"
+    );
+    assert!(awaited.contains("job b finished"), "{awaited}");
+    assert_eq!(content(&replies[1]), "no mail");
     Ok(())
 }
 
@@ -1912,6 +1997,42 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
 }
 
 #[test]
+fn route_lists_the_defaults_a_call_to_each_agent_would_get() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\nweight = 9\n",
+    )?;
+    let path = dir.path().join("codex");
+    fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+    roomia_core::make_test_program(path)?;
+    write_call_defaults(
+        dir.path(),
+        json!({"codex": {"model": "gpt-6.3-astra", "effort": "high"}}),
+    )?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "route", json!({"task": "Review the parser"}))],
+        false,
+    )?;
+    let route = data(&replies[0]);
+    assert_eq!(route["ranked"][0]["agent"], "codex");
+    let defaults = &route["ranked"][0]["defaults"];
+    assert!(defaults.is_object(), "{defaults}");
+    assert_eq!(defaults["model"], "gpt-6.3-astra");
+    assert_eq!(defaults["effort"], "high");
+    assert!(defaults["role"].is_object(), "{defaults}");
+    assert!(
+        defaults["role_budget"]["token_cap"].is_number(),
+        "{defaults}"
+    );
+    Ok(())
+}
+
+#[test]
 fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -2090,8 +2211,11 @@ fn call_agent_default_receipt_is_short_and_keeps_warnings_and_refusals() -> Resu
             tool(
                 2,
                 "call_agent",
+                // Senior is off by default outside Linux and refused outright there; the
+                // downgrade to junior is checked only where senior is on.
                 json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Check receipt",
-                       "role":"senior","shell_free":null,"estimate":5,"background":true}),
+                       "role":if SENIOR_DEFAULT { "senior" } else { "junior" },
+                       "shell_free":null,"estimate":5,"background":true}),
             ),
         ],
         false,
@@ -2110,9 +2234,10 @@ fn call_agent_default_receipt_is_short_and_keeps_warnings_and_refusals() -> Resu
         "{summary}"
     );
     assert!(
-        receipt["role_downgraded"]
-            .as_str()
-            .is_some_and(|reason| reason.starts_with("Runs as junior")),
+        !SENIOR_DEFAULT
+            || receipt["role_downgraded"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("Runs as junior")),
         "{receipt}"
     );
     assert!(
@@ -2420,7 +2545,7 @@ fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
             tool(
                 2,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-senior","task":"summarize source files","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-senior","task":"summarize src/lib.rs; end with a short summary","background":true}),
             ),
         ],
         false,
@@ -6905,7 +7030,7 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
         tool(
             1,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"first","timeout":"8s"})
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"first update common.txt; must pass","timeout":"8s"})
         )
     )?;
     wait_for_file(&work.join("first-started"))?;
@@ -8848,7 +8973,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     let call = tool(
         1,
         "call_agent",
-        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"big job","background":true}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"big job on src/lib.rs; tests must pass","background":true}),
     );
     let responses = transcript(&room, home, &[call], false)?;
     let job = data(&responses[0]);

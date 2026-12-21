@@ -1,7 +1,9 @@
 //! Call approval requests (#94) that leaders' calls are waiting on, across the rooms the app
 //! knows. Core files them and keeps their state (`roomia_core::call_approval`); this is the queue
 //! the dialog shows, one request at a time, oldest first. The app is the only place they are
-//! answered: with the window closed, each request expires after 60 s and its call is refused.
+//! answered: with the window closed, each request expires after 60 s and its call takes the
+//! card kind's `approvals.*` no-answer outcome (refused for the quota ask and role cards by
+//! default, approved for the model card).
 
 use std::path::{Path, PathBuf};
 

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    access::{FileWait, JobAccess},
     adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
     adapters::{agy, claude, codex, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
@@ -209,6 +210,14 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some((meta.modified().ok()?, meta.len(), inode))
 }
 
+/// Recorded on a `continue` job when the previous session's last context passed `max_context`
+/// and roomia started a fresh session instead of resuming it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshSession {
+    pub last_context: u64,
+    pub max_context: u64,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Job {
     id: String,
@@ -299,6 +308,12 @@ pub(crate) struct Job {
     parent_session: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     paths: Vec<String>,
+    /// The file access the call declared (`--edit/--move/--read`, MCP `access`, #227).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access: Option<JobAccess>,
+    /// Set by the scheduler while the job waits only for the files of another job (#227).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_wait: Option<FileWait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault: Option<JobVault>,
     #[serde(
@@ -323,6 +338,10 @@ pub(crate) struct Job {
     /// The call resumes a stored session (`continue`), so it waits for its agent's other jobs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     continues: bool,
+    /// Set when a `continue` call started a fresh session because the previous context passed
+    /// `max_context`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fresh_session: Option<FreshSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reviews: Vec<ReviewRequest>,
     /// The merge queue's serialized outcome (see `Jobs::record_merge`).
@@ -771,12 +790,15 @@ impl Job {
             model_row: config.model_row,
             parent_session: None,
             paths: Vec::new(),
+            access: None,
+            file_wait: None,
             vault: None,
             result: None,
             overrun: None,
             decision: None,
             quota_attempts: Vec::new(),
             continues: config.sessions.continuation != Continue::Latest(false),
+            fresh_session: None,
             reviews: Vec::new(),
             merge: None,
             merge_started: None,
@@ -1000,6 +1022,13 @@ fn user_caps() -> BTreeMap<String, usize> {
 #[cfg(test)]
 fn user_caps() -> BTreeMap<String, usize> {
     BTreeMap::new()
+}
+
+/// A queued job that did not start keeps its turn on the files it declared (#227).
+fn remember_ahead(ahead: &mut Vec<(String, JobAccess)>, job: &Job) {
+    if let Some(access) = &job.access {
+        ahead.push((job.id.clone(), access.clone()));
+    }
 }
 
 fn session_owner(mut job: Job, cost_account: Option<&str>) -> Job {
@@ -1446,6 +1475,8 @@ pub struct Submission {
     pub model_reason: Option<String>,
     pub warnings: Vec<String>,
     pub paths: Vec<String>,
+    /// The file access the call declared (#227), already validated against the workspace.
+    pub access: Option<JobAccess>,
     pub max_unread: Option<usize>,
     pub decision: Option<Value>,
     /// What a senior call declared about its shell use (#247).
@@ -2662,11 +2693,16 @@ impl Jobs {
         let mut jobs = self.records_cached()?;
         let mut occupied = HashSet::new();
         let mut active_agents = HashMap::new();
+        // The declared access of the jobs that hold a chair (#227).
+        let mut working: Vec<(String, JobAccess)> = Vec::new();
         for job in &mut jobs {
             self.refresh(job)?;
             if job.occupies_chair() {
                 occupied.extend(job.chair);
                 *active_agents.entry(job.agent.clone()).or_insert(0) += 1;
+                if let Some(access) = &job.access {
+                    working.push((job.id.clone(), access.clone()));
+                }
             }
         }
 
@@ -2689,6 +2725,8 @@ impl Jobs {
         // An agent's later jobs never pass its standing one, so a waiting `continue` call
         // is not starved by fresh calls arriving after it.
         let mut held = HashSet::new();
+        // Earlier queued jobs that did not start keep their turn on their own files.
+        let mut ahead: Vec<(String, JobAccess)> = Vec::new();
         for job in queue {
             let Some(seat) = chair.filter(|_| remaining > 0) else {
                 break;
@@ -2697,17 +2735,45 @@ impl Jobs {
                 break;
             }
             if held.contains(&job.agent) {
+                remember_ahead(&mut ahead, job);
                 continue;
             }
             let active = active_agents.entry(job.agent.clone()).or_default();
             if !self.agent_available_with(&job.agent, *active, job.continues, settings, caps)? {
                 held.insert(job.agent.clone());
+                remember_ahead(&mut ahead, job);
                 continue;
             }
+            if let Some(access) = &job.access {
+                let wait = working
+                    .iter()
+                    .find_map(|(id, other)| access.conflicts(other).map(|path| (id.clone(), path)))
+                    .or_else(|| {
+                        ahead.iter().find_map(|(id, other)| {
+                            access
+                                .conflicts_in_queue(other)
+                                .map(|path| (id.clone(), path))
+                        })
+                    });
+                if let Some((holder, path)) = wait {
+                    let wait = FileWait {
+                        job: holder,
+                        paths: vec![path],
+                    };
+                    if job.file_wait.as_ref() != Some(&wait) {
+                        job.file_wait = Some(wait);
+                        self.save(job)?;
+                    }
+                    remember_ahead(&mut ahead, job);
+                    continue;
+                }
+            }
+            job.file_wait = None;
             job.chair = Some(seat);
             job.started = Utc::now();
             job.status = Status::Running;
             self.save(job)?;
+            remember_ahead(&mut working, job);
             *active += 1;
             remaining -= 1;
             busy += 1;
@@ -2851,12 +2917,15 @@ impl Jobs {
             model_row: None,
             parent_session: None,
             paths: Vec::new(),
+            access: None,
+            file_wait: None,
             vault: None,
             result: None,
             overrun: None,
             decision: None,
             quota_attempts: Vec::new(),
             continues: false,
+            fresh_session: None,
             reviews: Vec::new(),
             merge: None,
             merge_started: None,
@@ -2958,6 +3027,7 @@ impl Jobs {
 
     fn apply_submission(job: &mut Job, submission: Submission, link: Option<&PlanLink>) {
         job.paths = submission.paths;
+        job.access = submission.access;
         job.decision = submission.decision;
         job.outside_plan_reason = submission.outside_plan_reason;
         job.model_reason = submission.model_reason;
@@ -3061,9 +3131,11 @@ impl Jobs {
         thread::spawn(move || {
             let _ = child.wait();
         });
-        Ok(
-            json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate}),
-        )
+        let mut receipt = json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate});
+        if let Some(access) = &job.access {
+            receipt["access"] = json!(access);
+        }
+        Ok(receipt)
     }
 
     pub fn run(&self, id: &str, execute: impl FnOnce(&str, Value) -> Result<Value>) -> Result<()> {
@@ -3484,6 +3556,9 @@ impl Jobs {
         if !job.warnings.is_empty() {
             result["warnings"] = json!(job.warnings);
         }
+        if let Some(fresh) = job.fresh_session {
+            result["fresh_session"] = json!(fresh);
+        }
         let reply = result
             .as_object_mut()
             .and_then(|value| value.remove("text"));
@@ -3771,6 +3846,13 @@ impl Jobs {
             self.save(&job)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn record_fresh_session(&self, id: &str, fresh: FreshSession) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.fresh_session = Some(fresh);
+        self.save(&job)
     }
 
     pub(crate) fn previous_task(&self, id: &str, session: &str) -> Result<String> {
@@ -4186,6 +4268,8 @@ impl Jobs {
             unread: job.unread_at(options.now),
             chair_freed: job.chair_freed.is_some(),
             landed_outside: job.landed_outside(),
+            access: job.access,
+            file_wait: job.file_wait,
             shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
                 .quota_attempts
@@ -5025,6 +5109,9 @@ impl Jobs {
                 if !job.warnings.is_empty() {
                     result["warnings"] = json!(job.warnings);
                 }
+                if let Some(fresh) = job.fresh_session {
+                    result["fresh_session"] = json!(fresh);
+                }
                 if let Some(warning) = &job.workspace_warning {
                     result["workspace_warning"] = warning.clone().into();
                 }
@@ -5092,6 +5179,9 @@ impl Jobs {
             result["id"] = job.id.clone().into();
             result["chair"] = job.chair.into();
             result["label"] = job.label().into();
+            if let Some(access) = &job.access {
+                result["access"] = json!(access);
+            }
             if let Some(reason) = &job.outside_plan_reason {
                 result["reason"] = reason.as_str().into();
             }
@@ -5826,6 +5916,9 @@ impl Jobs {
         if !job.warnings.is_empty() {
             view["warnings"] = json!(job.warnings);
         }
+        if let Some(fresh) = job.fresh_session {
+            view["fresh_session"] = json!(fresh);
+        }
         if job.partial_work {
             view["partial_work"] = true.into();
         }
@@ -6217,15 +6310,11 @@ fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf
             return Some(real.to_owned());
         }
     }
-    let cwd = env::current_dir().ok();
-    env::split_paths(&path?).find_map(|dir| {
-        let dir = if dir.is_absolute() {
-            dir
-        } else {
-            cwd.as_ref()?.join(dir)
-        };
-        roomia_platform::fs::program_in(&dir, "roomia".as_ref())
-    })
+    // Only absolute folders: a relative one would be looked up from wherever roomia runs, which
+    // can be a checkout an agent writes.
+    env::split_paths(&path?)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| roomia_platform::fs::program_in(&dir, "roomia".as_ref()))
 }
 
 fn push_text(text: &mut String, part: &str, limit: usize) {
@@ -6869,6 +6958,34 @@ mod tests {
         job.started = Utc::now() - chrono::Duration::minutes(100 - minute);
         job.finished = Some(job.started + chrono::Duration::minutes(1));
         jobs.save(&job)
+    }
+
+    #[test]
+    fn job_record_round_trips_declared_access() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let access = JobAccess::declare(
+            room.workspace().as_path(),
+            vec!["src/main.rs".into()],
+            vec!["old.txt".into()],
+            vec![],
+        )?
+        .unwrap();
+        let mut job = Job::running("a0001".into(), "claude", &Config::default(), "t", u32::MAX);
+        job.access = Some(access.clone());
+        jobs.save(&job)?;
+        assert_eq!(jobs.read("a0001")?.access, Some(access));
+        let raw = fs::read_to_string(jobs.path("a0001", "json")?)?;
+        assert!(raw.contains("\"access\""));
+        let mut plain = Job::running("a0002".into(), "claude", &Config::default(), "t", u32::MAX);
+        plain.access = None;
+        jobs.save(&plain)?;
+        assert_eq!(jobs.read("a0002")?.access, None);
+        let raw = fs::read_to_string(jobs.path("a0002", "json")?)?;
+        assert!(!raw.contains("\"access\""));
+        Ok(())
     }
 
     #[test]
@@ -8111,8 +8228,9 @@ mod tests {
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
+        // The default depends on the machine's memory, and a CI runner can get only one.
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 3\n")?;
         let capacity = RoomPolicy::load(room.path())?.chairs;
-        assert!(capacity >= 2);
         blocked(&jobs, "held", 2)?;
         assert_eq!(jobs.retry_chair(&jobs.read("held")?)?, Some(2));
         // An older record that lost its chair to a job seated there since takes a free one.
@@ -8334,6 +8452,43 @@ mod tests {
         jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
         assert_eq!(jobs.read("aaa")?.status, Status::Running);
         assert_eq!(jobs.read("bbb")?.status, Status::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_holds_a_job_behind_an_earlier_one_on_the_same_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config::default();
+        let _lock = jobs.lock()?;
+        let start = Utc::now() - chrono::TimeDelta::seconds(30);
+        for (n, (id, edit)) in [("aaa", "a.rs"), ("bbb", "a.rs"), ("ccc", "c.rs")]
+            .into_iter()
+            .enumerate()
+        {
+            queue(&jobs, id, "codex", &config)?;
+            let mut job = jobs.read(id)?;
+            job.started = start + chrono::TimeDelta::seconds(n as i64);
+            job.access = Some(JobAccess {
+                edit: vec![edit.into()],
+                ..JobAccess::default()
+            });
+            jobs.save(&job)?;
+        }
+        // Two chairs: bbb would fit, but aaa is ahead of it on a.rs; ccc passes both.
+        jobs.schedule_with(2, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("aaa")?.status, Status::Running);
+        let held = jobs.read("bbb")?;
+        assert_eq!(held.status, Status::Queued);
+        let wait = held.file_wait.expect("bbb names what it waits for");
+        assert_eq!(
+            (wait.job.as_str(), wait.paths),
+            ("aaa", vec!["a.rs".into()])
+        );
+        let passed = jobs.read("ccc")?;
+        assert_eq!(passed.status, Status::Running);
+        assert!(passed.file_wait.is_none());
         Ok(())
     }
 

@@ -1,10 +1,12 @@
 # Maintainer: MatMoreiraG <MatMoreiraG@users.noreply.github.com>
 #
-# Draft PKGBUILD for roomia-git: one package with the roomia CLI and the
-# roomia-app desktop app, built from the main branch. See NOTES.md here.
+# Draft split PKGBUILD for roomia-git: roomia-cli-git holds the roomia CLI and
+# roomia-git holds the roomia-app desktop app, both built from the main branch.
+# See NOTES.md here.
 
 _pkgname=roomia
-pkgname=roomia-git
+pkgbase=roomia-git
+pkgname=(roomia-cli-git roomia-git)
 # One leader CLI delegates jobs to the other agent CLIs (README.md, opening lines).
 pkgdesc="Run several AI coding CLIs in parallel from one leader CLI, with a desktop app"
 # Placeholder only; pkgver() replaces it on every build.
@@ -17,9 +19,9 @@ license=('GPL-3.0-only')
 # Rust links the C shims of wayland-backend with rust-lld, which cannot read LTO objects.
 options=('!lto')
 
-# Runtime needs. makepkg installs depends before building too, so the app's
-# libraries below are also its build libraries and are not repeated in
-# makedepends.
+# Runtime needs are set per package below. The app libraries are also needed to
+# build roomia-app, so they are repeated in makedepends (a split package has no
+# global depends that makepkg would install before building).
 # - git: job checkouts are git worktrees (INSTALL.md, "Requirements in short").
 # - bubblewrap: roomia calls the fixed path /usr/bin/bwrap
 #   (crates/roomia-core/src/platform/linux.rs, const BWRAP).
@@ -29,15 +31,6 @@ options=('!lto')
 # - vulkan-icd-loader: the Vulkan loader the app renders through (INSTALL.md,
 #   Path A, step 5). The GPU driver itself (mesa, vulkan-intel, ...) depends
 #   on the user's card, so it is not listed.
-depends=('bubblewrap'
-         'git'
-         'fontconfig'
-         'freetype2'
-         'libx11'
-         'libxcb'
-         'libxkbcommon'
-         'vulkan-icd-loader'
-         'wayland')
 
 # Build tools.
 # - rust>=1.89: rust-version in Cargo.toml and app/Cargo.toml, edition 2024.
@@ -47,7 +40,9 @@ depends=('bubblewrap'
 # - pkgconf: in the INSTALL.md app list; the -sys crates find the system
 #   libraries with pkg-config.
 # - gcc and make come from base-devel, which makepkg assumes.
-makedepends=('git' 'pkgconf' 'rust>=1.89')
+makedepends=('git' 'pkgconf' 'rust>=1.89'
+             'fontconfig' 'freetype2' 'libx11' 'libxcb' 'libxkbcommon'
+             'vulkan-icd-loader' 'wayland')
 
 # Agent CLIs are found on PATH by name and run with the user's own login
 # (INSTALL.md, "The agent CLIs"), so none of them is a hard dependency. The
@@ -67,8 +62,6 @@ optdepends=('agy: Antigravity CLI (agy) for the agy agent'
             'wl-clipboard: wl-copy, to copy the handoff text on Wayland'
             'xclip: xclip, to copy the handoff text on X11')
 
-provides=('roomia')
-conflicts=('roomia')
 source=("${_pkgname}::git+https://github.com/MatMoreiraG/roomia.git#branch=main")
 sha256sums=('SKIP')
 
@@ -106,21 +99,18 @@ build() {
 # double the build time. Parts of the CLI suite also depend on the host's
 # bubblewrap user namespace support (INSTALL.md, "Tests").
 
-package() {
+package_roomia-cli-git() {
+  # The CLI runs job checkouts as git worktrees and calls the fixed path
+  # /usr/bin/bwrap; see the runtime note above.
+  depends=('bubblewrap' 'git')
+  provides=('roomia-cli')
+  conflicts=('roomia-cli')
+
   cd "$srcdir/$_pkgname"
 
-  # Both binaries in /usr/bin: the app looks for roomia next to itself first,
-  # then on PATH (app/roomia-app/src/state/leader.rs).
+  # The CLI binary. The app looks for roomia next to itself first, then on PATH
+  # (app/roomia-app/src/state/leader.rs).
   install -Dm755 "$srcdir/target-cli/release/roomia" "$pkgdir/usr/bin/roomia"
-  install -Dm755 "$srcdir/target-app/release/roomia-app" "$pkgdir/usr/bin/roomia-app"
-
-  # Desktop entry and icons. assets/icon.png is 512x512 (checked with `file`).
-  install -Dm644 packaging/roomia-app.desktop \
-    "$pkgdir/usr/share/applications/roomia-app.desktop"
-  install -Dm644 assets/icon.svg \
-    "$pkgdir/usr/share/icons/hicolor/scalable/apps/roomia.svg"
-  install -Dm644 assets/icon.png \
-    "$pkgdir/usr/share/icons/hicolor/512x512/apps/roomia.png"
 
   # The channel plugin directory. The binary also embeds these files and writes
   # its own copy under ~/.local/share/roomia/channel-plugin at run time
@@ -132,4 +122,33 @@ package() {
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 INSTALL.md "$pkgdir/usr/share/doc/$pkgname/INSTALL.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
+package_roomia-git() {
+  # The app links GPUI's system libraries, and launches the CLI, which
+  # roomia-cli-git provides (app/roomia-app/src/state/leader.rs).
+  depends=('roomia-cli-git'
+           'fontconfig'
+           'freetype2'
+           'libx11'
+           'libxcb'
+           'libxkbcommon'
+           'vulkan-icd-loader'
+           'wayland')
+  provides=('roomia')
+  conflicts=('roomia')
+
+  cd "$srcdir/$_pkgname"
+
+  # The desktop app. It looks for roomia next to itself first, then on PATH
+  # (app/roomia-app/src/state/leader.rs).
+  install -Dm755 "$srcdir/target-app/release/roomia-app" "$pkgdir/usr/bin/roomia-app"
+
+  # Desktop entry and icons. assets/icon.png is 512x512 (checked with `file`).
+  install -Dm644 packaging/roomia-app.desktop \
+    "$pkgdir/usr/share/applications/roomia-app.desktop"
+  install -Dm644 assets/icon.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/roomia.svg"
+  install -Dm644 assets/icon.png \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/roomia.png"
 }

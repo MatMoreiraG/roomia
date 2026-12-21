@@ -81,6 +81,7 @@ fn usage() -> Result<Usage> {
     cmd.arg("usage")
         .env("NO_COLOR", "1")
         .env_remove("CURSOR_API_KEY");
+    crate::adapter::restrict_for(&mut cmd, "cursor");
     let output = capture(cmd, Duration::from_secs(30))?;
     let text = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {

@@ -228,9 +228,23 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         .as_ref()
         .and_then(|rules| policy.capabilities(&rules.default_role).ok())
         .map_or(Effort::Max, |capabilities| capabilities.max_effort);
-    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+    let general = roomia_core::settings::SettingsFile::load_default().ok();
+    let call_defaults = general
+        .as_ref()
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
+    let quota_unanswered = general
+        .as_ref()
+        .map(|file| file.settings().approvals.quota_ask)
+        .unwrap_or_default();
+    let quota_policy = match quota_unanswered {
+        roomia_core::settings::ApprovalTimeout::Allow => {
+            "At an ask level the call waits up to 60 s for the user's approval in the Roomia app; a denial refuses it (do not repeat it, choose another agent or account) and no answer approves it. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
+        }
+        roomia_core::settings::ApprovalTimeout::Deny => {
+            "At an ask level the call waits up to 60 s for the user's approval in the Roomia app; if the user denies it or nobody answers, it is refused: do not repeat it, choose another agent or account. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
+        }
+    };
     let model = settings.default_model(agent.account_name(), &call_defaults);
     let providers = (agent.adapter() == Agent::Opencode).then(|| {
         let mut config = Config::default();
@@ -240,7 +254,7 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
     let mut manual = json!({
         "agent": name, "label": settings.label(name), "card": card,
         "quota": quota_state(&quota),
-        "quota_policy": "At an ask level the call waits up to 60 s for the user's approval in the Roomia app; if the user denies it or nobody answers, it is refused: do not repeat it, choose another agent or account. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels.",
+        "quota_policy": quota_policy,
         "model": model, "models": choices.models(),
         "efforts": choices.efforts(model, max).into_iter().map(|effort| effort.name()).collect::<Vec<_>>(),
         "roles": rules,

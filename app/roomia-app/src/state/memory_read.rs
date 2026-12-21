@@ -151,7 +151,7 @@ pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
 
 /// First line of `git rev-list --max-parents=0 HEAD` in `dir`; `None` if git fails.
 fn first_commit(dir: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = roomia_platform::programs::git()
         .args(["rev-list", "--max-parents=0", "HEAD"])
         .current_dir(dir)
         .output()

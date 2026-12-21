@@ -54,6 +54,13 @@ pub fn job_entry(job: &JobView) -> Value {
     if let Some(phase) = &job.phase {
         entry["phase"] = json!(phase);
     }
+    if let Some(wait) = &job.file_wait {
+        entry["waiting_on_files"] = json!(wait.paths);
+        entry["waiting_on_job"] = json!(wait.job);
+    }
+    if let Some(access) = job.access.as_ref().filter(|access| !access.is_empty()) {
+        entry["access"] = json!(access);
+    }
     entry
 }
 

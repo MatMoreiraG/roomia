@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -29,13 +29,19 @@ pub struct Account {
 /// CLI's primary; a registered account of one of these services leads in its own directory.
 pub const LEAD_SERVICES: [&str; 5] = ["claude", "codex", "opencode", "copilot", "agy"];
 
-/// Provider sign-in variables (subscription tokens and API keys) that roomia removes from a
-/// built-in call so another account's sign-in does not leak.
+/// Provider sign-in variables (subscription tokens, API keys, and the gateway and headers they go
+/// to) that roomia removes where a session of another account must not hand on its sign-in: the
+/// leader it starts and `claude setup-token`.
 pub const AUTH_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
+    // Where a session sends its requests and with which headers: another account's gateway.
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
 ];
 
 fn config_root() -> Result<PathBuf> {
@@ -129,7 +135,7 @@ pub fn canonical(path: &Path) -> PathBuf {
 /// `~/.claude-NAME` or `~/.codex-NAME`: by convention, the interactive config directory of account
 /// NAME (the one a `claude2` launcher script uses), kept apart from the directory jobs use.
 pub fn conventional_dir(service: &str, name: &str) -> Option<PathBuf> {
-    env::var_os("HOME").map(|home| PathBuf::from(home).join(format!(".{service}-{name}")))
+    roomia_platform::dirs::home().map(|home| home.join(format!(".{service}-{name}")))
 }
 
 impl Account {

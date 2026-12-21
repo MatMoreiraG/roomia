@@ -27,7 +27,7 @@ use crate::{
         OnMaxContext, PromptOptions, ReportForm, RoomPolicy, SessionOptions,
     },
     instances::Instance,
-    jobs::{self, Jobs},
+    jobs::{self, FreshSession, Jobs},
     merge_queue::{self, MergeOutcome, PendingMerge},
     platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{self, Budgets, Quota},
@@ -40,6 +40,136 @@ use crate::{
 
 // Keep the legacy worktree wrapper available in normal builds until it is retired.
 const _: fn(&Worktree, &Room, &str) -> Result<Option<String>> = Worktree::finish;
+
+/// Result of checking whether a `continue` call exceeds `max_context` and starts a fresh session
+/// instead of resuming the previous one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxContextFresh {
+    pub fresh: FreshSession,
+    pub compaction_unavailable: bool,
+}
+
+impl MaxContextFresh {
+    pub fn warning(self) -> String {
+        fresh_session_warning(self.fresh, self.compaction_unavailable)
+    }
+}
+
+/// Warning emitted when a `continue` call starts a fresh session because the previous session's
+/// last context passed `max_context`.
+pub fn fresh_session_warning(fresh: FreshSession, compaction_unavailable: bool) -> String {
+    let FreshSession {
+        last_context,
+        max_context,
+    } = fresh;
+    if compaction_unavailable {
+        format!(
+            "Requested CLI compaction is unavailable at this limit. Started a fresh session with a summary because the last context ({last_context} tokens) exceeded max_context ({max_context}). To keep the session, raise max_context or use a larger preset."
+        )
+    } else {
+        format!(
+            "Started a fresh session with a summary because the last context ({last_context} tokens) exceeded max_context ({max_context}). To keep the session, raise max_context, use a larger preset, or set on_max_context = \"compact\"."
+        )
+    }
+}
+
+fn can_compact(room: &Room, adapter: &str, max_context: u64, config: &Config) -> bool {
+    adapter == "codex"
+        || adapter == "claude"
+            && crate::adapters::claude::supports_compact(room, max_context, config)
+}
+
+pub(crate) fn check_max_context(
+    last_context: Option<u64>,
+    options: &SessionOptions,
+    compact_available: bool,
+) -> Option<MaxContextFresh> {
+    if options.max_context == 0 {
+        return None;
+    }
+    let last_context = last_context.filter(|&size| size > options.max_context)?;
+    let compaction_unavailable = match options.on_max_context {
+        OnMaxContext::Compact if compact_available => return None,
+        OnMaxContext::Compact => true,
+        OnMaxContext::FreshSummary => false,
+    };
+    Some(MaxContextFresh {
+        fresh: FreshSession {
+            last_context,
+            max_context: options.max_context,
+        },
+        compaction_unavailable,
+    })
+}
+
+fn resolve_resume_session(
+    jobs: &Jobs,
+    agent: &str,
+    adapter: &str,
+    config: &Config,
+    costs: &[CostEntry],
+) -> Result<Option<String>> {
+    match &config.sessions.continuation {
+        Continue::Latest(false) => Ok(None),
+        Continue::Latest(true) => {
+            let dir = config.account_dir(adapter);
+            let account = config.account_name(adapter);
+            let last_cost = costs
+                .iter()
+                .rev()
+                .find(|entry| {
+                    config.cost_agent(adapter, entry)
+                        && jobs.cost_matches_account(entry.job.as_deref(), dir.as_deref())
+                })
+                .map(|entry| (entry.time, entry.session.clone()));
+            Ok(jobs
+                .latest_session(agent, Some(account), dir.as_deref(), costs)?
+                .into_iter()
+                .chain(last_cost)
+                .max()
+                .map(|(_, id)| id))
+        }
+        Continue::Job(id) => {
+            let past = jobs.session_job_with_costs(id, Some(agent), costs)?;
+            anyhow::ensure!(
+                config.matches_account(adapter, &past),
+                "{} belongs to a different account",
+                past.label
+            );
+            Ok(Some(past.session))
+        }
+    }
+}
+
+/// Check whether a `continue` call for `adapter` with `config` will start a fresh session because
+/// the target session's last context passed `max_context`.
+pub fn max_context_fresh_warning(
+    room: &Room,
+    jobs: &Jobs,
+    adapter: &str,
+    config: &Config,
+) -> Option<String> {
+    let options = &config.sessions;
+    if options.continuation == Continue::Latest(false) || options.max_context == 0 {
+        return None;
+    }
+    let costs = room.costs().ok()?;
+    let agent = config.agent(adapter);
+    let resume = resolve_resume_session(jobs, agent, adapter, config, &costs).ok()??;
+    let account_dir = config.account_dir(adapter);
+    let last_context = costs
+        .iter()
+        .rev()
+        .filter(|entry| {
+            config.cost_agent(adapter, entry)
+                && entry.session == resume
+                && jobs.cost_matches_account(entry.job.as_deref(), account_dir.as_deref())
+        })
+        .find_map(|entry| entry.metrics.context_end);
+    let compact_available = options.on_max_context == OnMaxContext::Compact
+        && can_compact(room, adapter, options.max_context, config);
+    check_max_context(last_context, options, compact_available).map(MaxContextFresh::warning)
+}
 
 pub trait Adapter {
     fn name(&self) -> &str;
@@ -367,7 +497,8 @@ pub struct ModelRow {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            home: env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
+            // `HOME`, or `USERPROFILE` on Windows, where `HOME` is usually unset.
+            home: roomia_platform::dirs::home().unwrap_or_default(),
             role: None,
             read_only: false,
             model: None,
@@ -399,8 +530,20 @@ impl Default for Config {
 
 /// Sign-in variables per service that another account's session may carry.
 const AUTH_VARS: &[(&str, &[&str])] = &[
-    ("claude", &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]),
-    ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
+    (
+        "claude",
+        &[
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "ANTHROPIC_BASE_URL",
+        ],
+    ),
+    (
+        "codex",
+        &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
+    ),
 ];
 
 /// The built-in `claude` and `codex` always run on the primary login. When roomia was started from
@@ -448,9 +591,7 @@ const BASE_ENV: &[&str] = &[
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
-    "XDG_RUNTIME_DIR",
     "XDG_STATE_HOME",
-    "DBUS_SESSION_BUS_ADDRESS",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -470,42 +611,234 @@ const BASE_ENV: &[&str] = &[
     "LOCALAPPDATA",
     "PATHEXT",
     "COMSPEC",
+    // Where Windows and its programs find the system and the shared program folders; none of
+    // them holds a secret.
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    // Python's `getpass.getuser()` fails on Windows without it; the home's path names the user
+    // anyway.
+    "USERNAME",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "NUMBER_OF_PROCESSORS",
 ];
 
-/// Prefixes of the variables an adapter's own CLI reads (its provider settings and login).
-fn adapter_env_prefixes(adapter: &str) -> Vec<String> {
-    let mut prefixes = vec!["ROOMIA_".to_owned()];
-    let extra: &[&str] = match adapter {
-        "claude" => &["CLAUDE_", "ANTHROPIC_"],
-        "codex" => &["CODEX_", "OPENAI_"],
-        "gemini" | "antigravity" => &["GEMINI_", "GOOGLE_"],
-        "copilot" => &["COPILOT_", "GH_", "GITHUB_"],
-        "opencode" | "local" => &["OPENCODE_", "OPENAI_", "ANTHROPIC_", "LOCAL_"],
-        "cursor" => &["CURSOR_"],
-        "devin" => &["DEVIN_", "WINDSURF_"],
-        _ => &[],
-    };
-    prefixes.extend(extra.iter().map(|prefix| (*prefix).to_owned()));
-    prefixes
+/// The roomia variables that a called agent, its Git hooks or roomia inside the sandbox read,
+/// by name: a prefix would also pass an unrelated `ROOMIA_TOKEN`.
+pub(crate) const ROOMIA_VARS: &[&str] = &[
+    "ROOMIA_CALLS_RUNNER",
+    "ROOMIA_CAN",
+    "ROOMIA_CHANNEL_ROOM",
+    "ROOMIA_DELEGATE",
+    "ROOMIA_GIT_SCOPE",
+    "ROOMIA_JOB",
+    "ROOMIA_JOB_DRAFT",
+    "ROOMIA_JOB_ROOM",
+    "ROOMIA_LEADER_RUN",
+    "ROOMIA_LOCAL_CTL",
+    "ROOMIA_PRIMARY_CLAUDE_DIR",
+    "ROOMIA_PRIMARY_CODEX_DIR",
+    "ROOMIA_ROLE",
+    "ROOMIA_ROOM_WRITES",
+];
+
+/// What an adapter's own CLI reads besides [`BASE_ENV`]: the prefixes of its provider's own
+/// namespace, and single names where a prefix would reach other services' secrets
+/// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). OpenCode and a local model get no
+/// provider's key: a paid provider set up in OpenCode gets its key from the instance's `env`.
+pub(crate) fn adapter_env_allow(
+    adapter: &str,
+) -> (&'static [&'static str], &'static [&'static str]) {
+    match adapter {
+        "claude" => (&["CLAUDE_", "ANTHROPIC_"], &[]),
+        "codex" => (&["CODEX_", "OPENAI_"], &[]),
+        "agy" => (
+            &["GEMINI_"],
+            &[
+                "GOOGLE_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+                "GOOGLE_GENAI_USE_VERTEXAI",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+            ],
+        ),
+        // Its login can live in the desktop keyring, reached over the session bus.
+        "copilot" => (
+            &["COPILOT_"],
+            &[
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_HOST",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "XDG_RUNTIME_DIR",
+            ],
+        ),
+        "opencode" => (&["OPENCODE_"], &[]),
+        "local" => (
+            &[],
+            &[
+                "OPENCODE_CONFIG",
+                "OPENCODE_CONFIG_DIR",
+                "OPENCODE_CONFIG_CONTENT",
+            ],
+        ),
+        "cursor" => (&["CURSOR_"], &[]),
+        "devin" => (&["DEVIN_", "WINDSURF_"], &[]),
+        _ => (&[], &[]),
+    }
 }
 
-/// Restrict the inherited environment of `cmd` to `BASE_ENV` and the variables starting with
-/// one of `prefixes`. Variables already set (or removed) on `cmd` stay as they are.
-pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[String]) {
-    let explicit: std::collections::BTreeSet<std::ffi::OsString> =
-        cmd.get_envs().map(|(key, _)| key.to_owned()).collect();
+/// Variables that hold one URL roomia passes on for everyone (proxies, Rust's download mirrors),
+/// which may carry a user name and password. An adapter's own variables are its login and pass
+/// as they are.
+const URL_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "RUSTUP_DIST_SERVER",
+    "RUSTUP_UPDATE_ROOT",
+];
+
+/// `url` without the user name and password before its host, or `None` when it has none.
+fn without_userinfo(url: &str) -> Option<String> {
+    // Only a real scheme ends at `://`; a password may hold one too.
+    let scheme_end = url.find("://").filter(|&at| {
+        let mut chars = url[..at].chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    });
+    let (scheme, rest) = match scheme_end {
+        Some(at) => url.split_at(at + 3),
+        None => ("", url),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let at = rest[..end].rfind('@')?;
+    Some(format!("{scheme}{}{}", &rest[at + 1..end], &rest[end..]))
+}
+
+/// What a passed variable's value becomes. One of [`URL_VARS`] loses the user name and password
+/// before its host, and is dropped (`None`) when an `@` is still left (a password with an
+/// unencoded `/`, `?` or `#`) or it isn't text. `Some(None)` keeps the value as it is.
+fn passed_value(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> Option<Option<String>> {
+    if !URL_VARS.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+        return Some(None);
+    }
+    let text = value.to_str()?;
+    match without_userinfo(text) {
+        Some(clean) if !clean.contains('@') => Some(Some(clean)),
+        None if !text.contains('@') => Some(None),
+        _ => None,
+    }
+}
+
+/// Restrict the inherited environment of `cmd` to `BASE_ENV`, the variables starting with one of
+/// `prefixes` and those named in `names`. Variables already set (or removed) on `cmd` stay, but a
+/// proxy or mirror URL, inherited or set, keeps its host and loses any user name and password,
+/// see [`passed_value`]. Call it after everything else is set on `cmd`.
+///
+/// The variables kept by a prefix or a name are set on `cmd` explicitly, so a sandbox that wraps
+/// it (which passes on only `BASE_ENV` and what the command sets) hands them on too.
+pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[&str], names: &[&str]) {
+    let windows = cfg!(windows);
+    let explicit: Vec<std::ffi::OsString> = cmd.get_envs().map(|(key, _)| key.to_owned()).collect();
     // Removing (not `env_clear`) keeps each removal visible in `get_envs`, which `wrap` copies.
-    for (key, _) in env::vars_os() {
-        let allowed = BASE_ENV.iter().any(|name| key == *name)
-            || key.to_str().is_some_and(|key| {
-                prefixes
-                    .iter()
-                    .any(|prefix| key.starts_with(prefix.as_str()))
-            });
-        if !allowed && !explicit.contains(&key) {
+    for (key, value) in env::vars_os() {
+        if explicit.iter().any(|name| same_var(&key, name, windows)) {
+            continue;
+        }
+        let base = env_allowed(&key, &[], &[], &[], windows);
+        if !base && !env_allowed(&key, prefixes, names, &[], windows) {
             cmd.env_remove(key);
+            continue;
+        }
+        match passed_value(&key, &value) {
+            None => {
+                cmd.env_remove(key);
+            }
+            Some(Some(clean)) => {
+                cmd.env(key, clean);
+            }
+            Some(None) if !base => {
+                cmd.env(key, value);
+            }
+            Some(None) => {}
         }
     }
+    // A value set on the command is kept, but a proxy in it loses its login like an inherited one.
+    let set: Vec<_> = cmd
+        .get_envs()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+        .collect();
+    for (key, value) in set {
+        match passed_value(&key, &value) {
+            None => {
+                cmd.env_remove(key);
+            }
+            Some(Some(clean)) => {
+                cmd.env(key, clean);
+            }
+            Some(None) => {}
+        }
+    }
+}
+
+/// Restricts `cmd` to what `adapter`'s own CLI reads, for a command roomia runs outside an agent
+/// call (a quota or catalog check), as [`Config::env_args`] does for a call.
+pub(crate) fn restrict_for(cmd: &mut Command, adapter: &str) {
+    let (prefixes, names) = adapter_env_allow(adapter);
+    restrict_env(cmd, prefixes, names);
+}
+
+/// Whether `a` and `b` name the same variable. Windows ignores case in variable names (its own
+/// are spelled `Path` and `SystemRoot`), so there removing `Path` would remove an explicit `PATH`.
+fn same_var(a: &std::ffi::OsStr, b: &std::ffi::OsStr, windows: bool) -> bool {
+    if windows {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Whether the inherited variable `key` may stay: it is on `BASE_ENV`, starts with one of
+/// `prefixes` (an empty one matches nothing), is one of `names` or was set on the command. On
+/// Windows names compare without case.
+fn env_allowed(
+    key: &std::ffi::OsStr,
+    prefixes: &[&str],
+    names: &[&str],
+    explicit: &[std::ffi::OsString],
+    windows: bool,
+) -> bool {
+    BASE_ENV
+        .iter()
+        .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
+        || key.to_str().is_some_and(|key| {
+            prefixes
+                .iter()
+                .filter(|prefix| !prefix.is_empty())
+                .any(|prefix| {
+                    if windows {
+                        key.get(..prefix.len())
+                            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                    } else {
+                        key.starts_with(prefix)
+                    }
+                })
+        })
+        || names
+            .iter()
+            .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
+        || explicit.iter().any(|name| same_var(key, name, windows))
 }
 
 impl Config {
@@ -672,7 +1005,16 @@ impl Config {
 
     pub fn env_args(&self, cmd: &mut Command, adapter: &str) {
         // Agents get an allow list, never the caller's whole environment (credentials).
-        restrict_env(cmd, &adapter_env_prefixes(adapter));
+        let (prefixes, names) = adapter_env_allow(adapter);
+        let names: Vec<&str> = names.iter().chain(ROOMIA_VARS).copied().collect();
+        // Another account's directory gets none of the provider variables of the session roomia
+        // runs in (its sign-ins, gateway, Bedrock or Vertex settings), only what the account sets
+        // in `env` below. The primary's own directory keeps them.
+        let other_account = self.config_dir.as_deref().is_some_and(|dir| {
+            let dir = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+            quota::primary_dir(adapter).as_deref() != Some(dir.as_path())
+        });
+        restrict_env(cmd, if other_account { &[] } else { prefixes }, &names);
         for key in &self.env_remove {
             cmd.env_remove(key);
         }
@@ -787,7 +1129,7 @@ fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
         #[cfg(test)]
         let mut command = crate::test_git(&project);
         #[cfg(not(test))]
-        let mut command = Command::new("git");
+        let mut command = roomia_platform::programs::git();
         command
             .current_dir(&project)
             .stdin(Stdio::null())
@@ -1077,40 +1419,34 @@ fn checkout_call_config(
     // that would normally make an adapter start fresh with a summary.
     config.sessions.max_context = 0;
     instance.configure(&mut config);
-    if instance.dir().is_some() {
-        config.env_remove = crate::accounts::AUTH_VARS
-            .iter()
-            .map(|&key| key.to_owned())
-            .collect();
-        if let Some(login) = instance.login() {
-            let account = crate::accounts::find(login)?
-                .with_context(|| format!("account {login} no longer exists"))?;
-            let variables: &[&str] = match (adapter, account.auth.as_str()) {
-                ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
-                ("claude", "key") => &["ANTHROPIC_API_KEY"],
-                ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-                _ => &[],
-            };
-            if !variables.is_empty() {
-                let path = account.dir.join(".roomia-secret");
-                let mut file = crate::platform::os::fs::open_nofollow(
-                    &path,
-                    fs::OpenOptions::new().read(true),
-                )
-                .with_context(|| format!("account {login} has no saved {}", account.auth))?;
-                let metadata = file.metadata()?;
-                anyhow::ensure!(
-                    metadata.is_file() && crate::platform::os::fs::is_private(&metadata),
-                    "the saved credential for {login} must be a private regular file"
-                );
-                let mut secret = String::new();
-                file.read_to_string(&mut secret)?;
-                config.env.0.extend(
-                    variables
-                        .iter()
-                        .map(|name| ((*name).to_owned(), secret.trim().to_owned())),
-                );
-            }
+    if instance.dir().is_some()
+        && let Some(login) = instance.login()
+    {
+        let account = crate::accounts::find(login)?
+            .with_context(|| format!("account {login} no longer exists"))?;
+        let variables: &[&str] = match (adapter, account.auth.as_str()) {
+            ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
+            ("claude", "key") => &["ANTHROPIC_API_KEY"],
+            ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            _ => &[],
+        };
+        if !variables.is_empty() {
+            let path = account.dir.join(".roomia-secret");
+            let mut file =
+                crate::platform::os::fs::open_nofollow(&path, fs::OpenOptions::new().read(true))
+                    .with_context(|| format!("account {login} has no saved {}", account.auth))?;
+            let metadata = file.metadata()?;
+            anyhow::ensure!(
+                metadata.is_file() && crate::platform::os::fs::is_private(&metadata),
+                "the saved credential for {login} must be a private regular file"
+            );
+            let mut secret = String::new();
+            file.read_to_string(&mut secret)?;
+            config.env.0.extend(
+                variables
+                    .iter()
+                    .map(|name| ((*name).to_owned(), secret.trim().to_owned())),
+            );
         }
     }
     config.hidden_account_dirs = crate::accounts::all()
@@ -1184,6 +1520,11 @@ fn run_call(
         role.capabilities.restrict_to_read_only();
     }
     config.apply_role(adapter, &role.name, &role.capabilities)?;
+    // A `from_saved` job without saved work is refused before the call waits for a chair:
+    // waiting cannot give it saved work, and every chair may be held by finished jobs.
+    if let Some(parent) = config.from_saved.as_deref() {
+        jobs.saved_start(room, parent)?;
+    }
     let Some(job) = jobs::current_id() else {
         return jobs
             .run_sync(
@@ -1363,35 +1704,7 @@ fn run_call(
     } else {
         room.costs()?
     };
-    let resume = match &options.continuation {
-        Continue::Latest(false) => None,
-        Continue::Latest(true) => {
-            let dir = config.account_dir(adapter);
-            let account = config.account_name(adapter);
-            let last_cost = costs
-                .iter()
-                .rev()
-                .find(|entry| {
-                    config.cost_agent(adapter, entry)
-                        && jobs.cost_matches_account(entry.job.as_deref(), dir.as_deref())
-                })
-                .map(|entry| (entry.time, entry.session.clone()));
-            jobs.latest_session(agent, Some(account), dir.as_deref(), &costs)?
-                .into_iter()
-                .chain(last_cost)
-                .max()
-                .map(|(_, id)| id)
-        }
-        Continue::Job(id) => {
-            let past = jobs.session_job_with_costs(id, Some(agent), &costs)?;
-            anyhow::ensure!(
-                config.matches_account(adapter, &past),
-                "{} belongs to a different account",
-                past.label
-            );
-            Some(past.session)
-        }
-    };
+    let resume = resolve_resume_session(&jobs, agent, adapter, &config, &costs)?;
     if continues {
         // The session is picked and its lock held: fresh calls of this agent may start again.
         drop(agent_lock);
@@ -1457,24 +1770,15 @@ fn run_call(
         prompt.to_mut().push_str("\n\n");
         prompt.to_mut().push_str(line);
     }
-    if options.max_context > 0
-        && previous()
-            .find_map(|entry| entry.metrics.context_end)
-            .is_some_and(|size| size > options.max_context)
-    {
-        if options.on_max_context == OnMaxContext::Compact {
-            if adapter == "codex"
-                || adapter == "claude"
-                    && crate::adapters::claude::supports_compact(room, options.max_context, &config)
-            {
-                session.compact = Some(options.max_context);
-            } else {
-                let message = "Requested CLI compaction is unavailable at this limit. Started a fresh session with a summary.";
-                note =
-                    Some(note.map_or_else(|| message.into(), |note| format!("{note} {message}")));
-            }
-        }
-        if session.compact.is_none() {
+    let last_context = previous().find_map(|entry| entry.metrics.context_end);
+    if options.max_context > 0 && last_context.is_some_and(|size| size > options.max_context) {
+        let compact_available = options.on_max_context == OnMaxContext::Compact
+            && can_compact(room, adapter, options.max_context, &config);
+        if let Some(fresh) = check_max_context(last_context, options, compact_available) {
+            let warning = fresh.warning();
+            note = Some(note.map_or_else(|| warning.clone(), |note| format!("{note} {warning}")));
+            jobs.record_fresh_session(&job, fresh.fresh)?;
+            jobs.append_warning(&job, warning)?;
             if let Some((id, previous_session)) =
                 previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
             {
@@ -1482,6 +1786,7 @@ fn run_call(
                 prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
             }
         } else {
+            session.compact = Some(options.max_context);
             session.resume.clone_from(&resume);
         }
     } else {
@@ -2849,7 +3154,7 @@ pub(crate) fn missing_program_error(program: &str) -> anyhow::Error {
         .to_string_lossy();
     let message = match name.as_ref() {
         "bwrap" => "bubblewrap (bwrap) is not installed. Install with `pacman -S bubblewrap` on Arch or `apt install bubblewrap` on Debian/Ubuntu.".to_owned(),
-        "git" => "git is not installed. Install the git package and ensure git is on PATH.".to_owned(),
+        "git" | "git.exe" => "git was not found in the system's program folders (roomia never takes it from PATH). Install the git package, or set ROOMIA_GIT to the full path of git.".to_owned(),
         _ => format!("{name} is not installed. Install it and ensure it is on PATH."),
     };
     anyhow::anyhow!(message)
@@ -2880,26 +3185,21 @@ pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<O
     )
 }
 
-/// Starts a CLI login check with only the environment needed to find the program and its config.
+/// Starts a CLI login check with only [`BASE_ENV`] and the session bus, where a login may sit in
+/// the desktop keyring.
 pub(crate) fn login_check_command(program: &OsStr) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
-    for key in [
-        "PATH",
-        "HOME",
-        "LANG",
-        "LC_ALL",
-        "TMPDIR",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_RUNTIME_DIR",
-        "XDG_STATE_HOME",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ] {
-        if let Some(value) = env::var_os(key) {
-            cmd.env(key, value);
+    let names = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+    for (key, value) in env::vars_os() {
+        if !env_allowed(&key, &[], &names, &[], cfg!(windows)) {
+            continue;
         }
+        match passed_value(&key, &value) {
+            Some(Some(clean)) => cmd.env(key, clean),
+            Some(None) => cmd.env(key, value),
+            None => continue,
+        };
     }
     cmd
 }
@@ -3394,21 +3694,327 @@ mod tests {
     }
 
     #[test]
-    fn restrict_env_keeps_only_the_allow_list_and_explicit_values() {
+    fn windows_variable_names_compare_without_case() {
+        let os = |name: &str| std::ffi::OsString::from(name);
+        let prefixes = ["CLAUDE_"];
+        let explicit = [os("PATH")];
+        for (key, windows, allowed) in [
+            ("Path", true, true),
+            ("SystemRoot", true, true),
+            ("ComSpec", true, true),
+            ("claude_config_dir", true, true),
+            ("path", true, true),
+            ("GH_TOKEN", true, false),
+            ("Gh_Token", true, false),
+            ("SystemRoot", false, false),
+            ("claude_config_dir", false, false),
+            ("path", false, false),
+            ("PATH", false, true),
+        ] {
+            assert_eq!(
+                env_allowed(
+                    std::ffi::OsStr::new(key),
+                    &prefixes,
+                    &[],
+                    &explicit,
+                    windows
+                ),
+                allowed,
+                "{key} on windows={windows}"
+            );
+        }
+        // An empty prefix matches nothing.
+        assert!(!env_allowed(
+            std::ffi::OsStr::new("GH_TOKEN"),
+            &[""],
+            &[],
+            &[],
+            false
+        ));
+        // Names match whole, never as a start.
+        for (key, allowed) in [("ROOMIA_ROLE", true), ("ROOMIA_ROLE_TOKEN", false)] {
+            assert_eq!(
+                env_allowed(std::ffi::OsStr::new(key), &[], &["ROOMIA_ROLE"], &[], false),
+                allowed,
+                "{key}"
+            );
+        }
+    }
+
+    /// cargo sets `CARGO_PKG_NAME` for every test: kept by a prefix, it must be set on the
+    /// command explicitly, so a sandbox wrapping it (which keeps only what is set) passes it on.
+    #[test]
+    fn variables_kept_by_a_prefix_are_set_explicitly() {
+        let inherited = std::env::var_os("CARGO_PKG_NAME").unwrap();
         let mut cmd = Command::new("true");
-        cmd.env("ROOMIA_TEST_EXPLICIT", "yes");
-        restrict_env(&mut cmd, &["ROOMIA_TEST_PREFIX_".to_owned()]);
-        let envs: std::collections::BTreeMap<_, _> = cmd
-            .get_envs()
-            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))
-            .collect();
-        assert_eq!(envs.get("ROOMIA_TEST_EXPLICIT"), Some(&true));
-        // Everything inherited and not allowed is removed (`false`), never passed on.
-        assert!(
-            envs.iter()
-                .all(|(key, set)| !*set || key.starts_with("ROOMIA_TEST_")),
-            "{envs:?}"
+        restrict_env(&mut cmd, &["CARGO_PKG_"], &[]);
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs[std::ffi::OsStr::new("CARGO_PKG_NAME")],
+            Some(inherited.as_os_str())
         );
+        assert_eq!(envs[std::ffi::OsStr::new("CARGO_MANIFEST_DIR")], None);
+        // A value the caller set wins over the inherited one.
+        let mut cmd = Command::new("true");
+        cmd.env("CARGO_PKG_NAME", "mine");
+        restrict_env(&mut cmd, &["CARGO_PKG_"], &[]);
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs[std::ffi::OsStr::new("CARGO_PKG_NAME")],
+            Some(std::ffi::OsStr::new("mine"))
+        );
+    }
+
+    /// On Windows the system's own variables (spelled `Path`, `SystemRoot`) must survive, or
+    /// nothing the agent starts finds a program or the network stack.
+    #[cfg(windows)]
+    #[test]
+    fn restrict_env_keeps_the_windows_system_variables_in_any_case() {
+        let mut cmd = Command::new("cmd.exe");
+        restrict_env(&mut cmd, &[], &[]);
+        for (key, value) in cmd.get_envs() {
+            let key = key.to_string_lossy().to_ascii_uppercase();
+            assert!(
+                value.is_some() || !["PATH", "SYSTEMROOT", "COMSPEC", "WINDIR"].contains(&&*key),
+                "{key} was removed"
+            );
+        }
+        let output = cmd
+            .args(["/d", "/c", "echo %SystemRoot%;%Path%"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !out.contains("%SystemRoot%") && !out.contains("%Path%"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn proxy_urls_lose_their_user_name_and_password() {
+        for (url, clean) in [
+            ("http://user:pass@proxy:8080", Some("http://proxy:8080")),
+            (
+                "http://user:p%40ss@proxy:8080/x?y#z",
+                Some("http://proxy:8080/x?y#z"),
+            ),
+            ("user:pass@proxy:3128", Some("proxy:3128")),
+            ("socks5://a@b@proxy", Some("socks5://proxy")),
+            ("http://proxy:8080", None),
+            ("http://proxy/path@x", None),
+            ("http://u:p@[::1]:8080", Some("http://[::1]:8080")),
+        ] {
+            assert_eq!(without_userinfo(url).as_deref(), clean, "{url}");
+        }
+        let os = std::ffi::OsStr::new;
+        for (key, value, passed) in [
+            (
+                "HTTPS_PROXY",
+                "user:pass@proxy:3128",
+                Some(Some("proxy:3128")),
+            ),
+            ("http_proxy", "http://bob:s3/cr@proxy:8080", None),
+            ("ALL_PROXY", "socks5://bob:s#cr@proxy:1080", None),
+            (
+                "RUSTUP_DIST_SERVER",
+                "https://u:p@mirror.invalid",
+                Some(Some("https://mirror.invalid")),
+            ),
+            ("RUSTUP_DIST_SERVER", "https://mirror.invalid", Some(None)),
+            // A password holding `://` is no scheme.
+            ("https_proxy", "user:pw://x@proxy.invalid:3128", None),
+            // An adapter's own variables are its login and pass as they are, JSON included.
+            (
+                "ANTHROPIC_BASE_URL",
+                "https://u:p@litellm.invalid/v1",
+                Some(None),
+            ),
+            (
+                "OPENCODE_CONFIG_CONTENT",
+                r#"{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:8080"}}"#,
+                Some(None),
+            ),
+        ] {
+            assert_eq!(
+                passed_value(os(key), os(value)),
+                passed.map(|clean| clean.map(str::to_owned)),
+                "{key}={value}"
+            );
+        }
+    }
+
+    /// A Claude Code session's variables, in any case on Windows.
+    #[test]
+    fn claude_session_variables_are_found_in_any_case_on_windows() {
+        use crate::adapters::claude::claude_session_var as session;
+        assert!(session(std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN")));
+        assert!(session(std::ffi::OsStr::new("CLAUDECODE")));
+        assert_eq!(
+            session(std::ffi::OsStr::new("claude_code_oauth_token")),
+            cfg!(windows)
+        );
+        assert!(!session(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR")));
+    }
+
+    #[test]
+    fn a_local_model_gets_no_providers_key() {
+        let (prefixes, names) = adapter_env_allow("local");
+        for key in ["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENCODE_API_KEY"] {
+            assert!(
+                !env_allowed(std::ffi::OsStr::new(key), prefixes, names, &[], false),
+                "{key}"
+            );
+        }
+        assert!(env_allowed(
+            std::ffi::OsStr::new("OPENCODE_CONFIG"),
+            prefixes,
+            names,
+            &[],
+            false
+        ));
+    }
+
+    /// The whole path through a real child process: this test runs itself again with secrets in
+    /// its environment (and on Unix a variable whose name isn't UTF-8), builds the command the
+    /// way a call does, then the account and no-push removals that follow it, runs it and reads
+    /// what the child got.
+    #[test]
+    fn a_real_child_gets_none_of_the_callers_secrets() {
+        const CHILD: &str = "ROOMIA_ENV_CHILD_TEST";
+        let secrets = [
+            ("GH_TOKEN", "secret-gh"),
+            ("GITHUB_TOKEN", "secret-github"),
+            ("GITHUB_PAT", "secret-pat"),
+            ("GITHUB_APP_PRIVATE_KEY", "secret-app-key"),
+            ("GOOGLE_CLIENT_SECRET", "secret-google"),
+            ("AWS_SECRET_ACCESS_KEY", "secret-aws"),
+            ("ROOMIA_TOKEN", "secret-roomia"),
+            ("RUSTUP_TOKEN", "secret-rustup"),
+            ("OPENAI_API_KEY", "secret-openai"),
+            ("ANTHROPIC_AUTH_TOKEN", "secret-auth"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "secret-oauth"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "x-secret-header"),
+            ("HTTPS_PROXY", "http://user:secret-proxy@proxy.invalid:8080"),
+            // Passwords with an unencoded `?`, `/` or `#`: dropped whole.
+            ("http_proxy", "http://bob:secret-q?t@proxy.invalid:8080"),
+            ("ALL_PROXY", "socks5://bob:secret-h#t@proxy.invalid:1080"),
+        ];
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "adapter::tests::a_real_child_gets_none_of_the_callers_secrets",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("ROOMIA_ROLE", "intern")
+                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/bus-socket")
+                .envs(secrets);
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                child.env(
+                    std::ffi::OsStr::from_bytes(b"ROOMIA_ROLE\xff"),
+                    "secret-bytes",
+                );
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let printer = || {
+            if cfg!(windows) {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/d", "/c", "set"]);
+                cmd
+            } else {
+                Command::new("/usr/bin/env")
+            }
+        };
+        let run = |cmd: &mut Command| {
+            let output = cmd.output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        // A local model, a Claude account instance and a copilot role that may not push.
+        let mut local = printer();
+        Config::default().env_args(&mut local, "local");
+        // Another Claude account, by its own directory.
+        let instance = Config {
+            config_dir: Some(std::env::temp_dir().join("roomia-second-account")),
+            ..Config::default()
+        };
+        let mut claude = printer();
+        instance.env_args(&mut claude, "claude");
+        let mut copilot = printer();
+        Config::default().env_args(&mut copilot, "copilot");
+        crate::roles::remove_push_access(&mut copilot);
+        let mut agy = printer();
+        Config::default().env_args(&mut agy, "agy");
+        // A login check starts from an empty environment.
+        let mut login = login_check_command(printer().get_program());
+        if cfg!(windows) {
+            login.args(["/d", "/c", "set"]);
+        }
+        instance.env_args(&mut login, "claude");
+        // A quota check run outside any call.
+        let mut quota = printer();
+        restrict_for(&mut quota, "devin");
+        // A merge test or the worker's verify script, with a proxy the room set itself.
+        let mut build = printer();
+        build.env("HTTPS_PROXY", "http://u:secret-room@proxy.invalid:8080");
+        crate::test_runner::restrict_build_env(&mut build);
+        for (name, cmd) in [
+            ("local", &mut local),
+            ("claude", &mut claude),
+            ("copilot", &mut copilot),
+            ("agy", &mut agy),
+            ("login", &mut login),
+            ("quota", &mut quota),
+            ("build", &mut build),
+        ] {
+            let out = run(cmd);
+            for (_, value) in secrets {
+                let secret = value
+                    .split(['@', ':'])
+                    .find(|part| part.starts_with("secret"));
+                assert!(
+                    !out.contains(secret.unwrap_or(value)),
+                    "{name} got {value}:\n{out}"
+                );
+            }
+            assert!(!out.contains("secret-bytes"), "{name}:\n{out}");
+            // The session bus address is for keyrings: Copilot's and the login checks'.
+            assert_eq!(
+                out.contains("bus-socket"),
+                matches!(name, "copilot" | "login"),
+                "{name}:\n{out}"
+            );
+            if !matches!(name, "build" | "quota") {
+                assert!(out.contains("ROOMIA_ROLE=intern"), "{name}:\n{out}");
+            }
+            assert!(
+                out.to_ascii_uppercase()
+                    .contains("HTTPS_PROXY=HTTP://PROXY.INVALID:8080"),
+                "{name}:\n{out}"
+            );
+        }
+        // The primary's own directory keeps the session's sign-in.
+        if let Some(dir) = quota::primary_dir("claude") {
+            let mut primary = printer();
+            Config {
+                config_dir: Some(dir),
+                ..Config::default()
+            }
+            .env_args(&mut primary, "claude");
+            assert!(run(&mut primary).contains("secret-oauth"));
+        }
     }
 
     fn intern_effort(
@@ -3556,7 +4162,7 @@ mod tests {
         .expect("a missing program cannot start");
         assert_eq!(
             error.to_string(),
-            "git is not installed. Install the git package and ensure git is on PATH."
+            "git was not found in the system's program folders (roomia never takes it from PATH). Install the git package, or set ROOMIA_GIT to the full path of git."
         );
     }
 
@@ -4803,6 +5409,167 @@ mod tests {
         assert!(!room.path().join("saved").exists());
         let branches = git_out(&project, &["branch", "--list", "roomia/job/*"])?;
         assert!(branches.is_empty(), "{branches}");
+        Ok(())
+    }
+
+    #[test]
+    fn continue_over_max_context_warns_and_records_fresh_session() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let first_config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        call(
+            "codex",
+            &room,
+            &first_config,
+            "First task",
+            |_, _, _, _, _| {
+                let mut reply = turn(Some("sess-1"), Some("First reply"), Usage::default())?;
+                reply.metrics.context_end = Some(121_425);
+                Ok(reply)
+            },
+        )?;
+        let first_id = room
+            .costs()?
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.job)
+            .context("first job id")?;
+        let second_config = Config {
+            sessions: SessionOptions {
+                continuation: Continue::Job(first_id),
+                max_context: 120_000,
+                on_max_context: OnMaxContext::FreshSummary,
+            },
+            ..first_config
+        };
+        let preflight_warning = max_context_fresh_warning(&room, &jobs, "codex", &second_config)
+            .context("expected preflight fresh-session warning")?;
+        assert!(
+            preflight_warning.contains("fresh session"),
+            "{preflight_warning}"
+        );
+        assert!(preflight_warning.contains("121425"), "{preflight_warning}");
+        assert!(preflight_warning.contains("120000"), "{preflight_warning}");
+        assert!(
+            preflight_warning.contains("max_context"),
+            "{preflight_warning}"
+        );
+        assert!(preflight_warning.contains("preset"), "{preflight_warning}");
+        assert!(
+            preflight_warning.contains("on_max_context = \"compact\""),
+            "{preflight_warning}"
+        );
+
+        let mut resumed = Some(String::new());
+        call(
+            "codex",
+            &room,
+            &second_config,
+            "Follow-up task",
+            |_, _, _, session, _| {
+                resumed.clone_from(&session.resume);
+                turn(Some("sess-2"), Some("Second reply"), Usage::default())
+            },
+        )?;
+        assert_eq!(resumed, None);
+
+        let costs = room.costs()?;
+        assert_eq!(costs.len(), 2);
+        let second_id = costs[1].job.as_deref().context("second job id")?;
+        assert_eq!(costs[1].note.as_deref(), Some(preflight_warning.as_str()));
+
+        let selector = format!("id {second_id}");
+        let result = jobs.result(&selector)?;
+        assert_eq!(result["warnings"], json!([preflight_warning]));
+        assert_eq!(
+            result["fresh_session"],
+            json!({"last_context": 121_425, "max_context": 120_000})
+        );
+
+        let record: Value = serde_json::from_slice(&fs::read(
+            room.path().join("jobs").join(format!("{second_id}.json")),
+        )?)?;
+        assert_eq!(
+            record["fresh_session"],
+            json!({"last_context": 121_425, "max_context": 120_000})
+        );
+        assert_eq!(record["warnings"], json!([preflight_warning]));
+        Ok(())
+    }
+
+    #[test]
+    fn continue_under_max_context_resumes_without_warning() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let first_config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        call(
+            "codex",
+            &room,
+            &first_config,
+            "First task",
+            |_, _, _, _, _| {
+                let mut reply = turn(Some("sess-1"), Some("First reply"), Usage::default())?;
+                reply.metrics.context_end = Some(119_000);
+                Ok(reply)
+            },
+        )?;
+        let first_id = room
+            .costs()?
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.job)
+            .context("first job id")?;
+        let second_config = Config {
+            sessions: SessionOptions {
+                continuation: Continue::Job(first_id),
+                max_context: 120_000,
+                on_max_context: OnMaxContext::FreshSummary,
+            },
+            ..first_config
+        };
+        assert_eq!(
+            max_context_fresh_warning(&room, &jobs, "codex", &second_config),
+            None
+        );
+
+        let mut resumed = None;
+        call(
+            "codex",
+            &room,
+            &second_config,
+            "Follow-up task",
+            |_, _, _, session, _| {
+                resumed.clone_from(&session.resume);
+                turn(Some("sess-1"), Some("Second reply"), Usage::default())
+            },
+        )?;
+        assert_eq!(resumed.as_deref(), Some("sess-1"));
+
+        let costs = room.costs()?;
+        assert_eq!(costs.len(), 2);
+        let second_id = costs[1].job.as_deref().context("second job id")?;
+        assert!(costs[1].note.is_none(), "{:?}", costs[1].note);
+
+        let selector = format!("id {second_id}");
+        let result = jobs.result(&selector)?;
+        assert!(result.get("warnings").is_none(), "{result}");
+        assert!(result.get("fresh_session").is_none(), "{result}");
+
+        let record: Value = serde_json::from_slice(&fs::read(
+            room.path().join("jobs").join(format!("{second_id}.json")),
+        )?)?;
+        assert!(record.get("fresh_session").is_none(), "{record}");
+        assert!(record.get("warnings").is_none(), "{record}");
         Ok(())
     }
 }

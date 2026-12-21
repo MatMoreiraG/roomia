@@ -8,7 +8,10 @@ use chrono::Utc;
 use gpui::{
     AnyElement, Context, FontWeight, ParentElement, SharedString, Styled, Task, div, prelude::*, px,
 };
-use roomia_core::call_approval::{Answer, Kind};
+use roomia_core::{
+    call_approval::{Answer, Kind},
+    settings::ApprovalTimeout,
+};
 
 use super::{
     RoomiaApp,
@@ -225,11 +228,13 @@ impl RoomiaApp {
             .when(!request.task.is_empty(), |el| {
                 el.child(mono(request.task.clone()))
             })
-            .child(if request.kind == Kind::CallDefault {
-                text::countdown_auto_approve(&left)
-            } else {
-                text::countdown_refuse(&left)
-            })
+            .child(
+                if self.settings.approvals.timeout(request.kind) == ApprovalTimeout::Allow {
+                    text::countdown_auto_approve(&left)
+                } else {
+                    text::countdown_refuse(&left)
+                },
+            )
             .when(others > 0, |el| {
                 el.child(
                     div()

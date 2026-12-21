@@ -47,6 +47,8 @@ const LATEST_SEEN_FILE: &str = "latest-seen";
 const REVOKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TIMERS: usize = 8;
+/// `result` of the record written before a `net.fetch` starts.
+const NET_STARTED: &str = "started";
 const MAX_RUNTIME_STDERR_BYTES: usize = 4096;
 
 pub fn default_log_dir() -> Option<PathBuf> {
@@ -554,11 +556,33 @@ impl Broker {
                 refresh.is_ok() && self.common.has_grant(permission)
             }
         };
+        let decision = approval.map(|decision| {
+            let decision = match decision {
+                ApprovalDecision::AllowOnce => Decision::AskedYes,
+                ApprovalDecision::Deny => Decision::AskedNo,
+                ApprovalDecision::AllowForSession => Decision::AskedSession,
+            };
+            (decision, summary.clone())
+        });
         let result = if !allowed {
             Err(self.common.denial(Capability::Net))
         } else {
             if approval == Some(ApprovalDecision::AllowForSession) {
                 self.approvals.allow_for_session(plugin_id, permission);
+            }
+            if request.is_ok() {
+                // Written and flushed before the fetch, so a crash or kill during the
+                // fetch still leaves a record of the attempt.
+                let (started_decision, started_args) = decision
+                    .clone()
+                    .unwrap_or_else(|| (Decision::Allowed, summary.clone()));
+                self.log.append(
+                    Entry::new(Kind::Call, "net.fetch")
+                        .decision(started_decision)
+                        .args(started_args.as_str(), started_args.as_bytes())
+                        .result(NET_STARTED),
+                )?;
+                self.log.flush()?;
             }
             request.and_then(|request: NetRequest| {
                 let manifest = &self.common.manifest;
@@ -572,14 +596,6 @@ impl Broker {
                     .fetch(scope, &manifest.id, config, request, &mut audit)
             })
         };
-        let decision = approval.map(|decision| {
-            let decision = match decision {
-                ApprovalDecision::AllowOnce => Decision::AskedYes,
-                ApprovalDecision::Deny => Decision::AskedNo,
-                ApprovalDecision::AllowForSession => Decision::AskedSession,
-            };
-            (decision, summary)
-        });
         self.log.append(audit.entry(&result, decision))?;
         self.log.flush()?;
         write_frame(
@@ -815,7 +831,7 @@ fn runtime_launch(host: &Path, dir: &Path, component_path: PathBuf) -> Result<Ru
         host,
         dir,
         component_path,
-        std::env::var_os("PATH").as_deref(),
+        roomia_core::platform::linux::find_bwrap(),
     )
 }
 
@@ -824,13 +840,13 @@ fn linux_runtime_launch(
     host: &Path,
     dir: &Path,
     component_path: PathBuf,
-    search_path: Option<&std::ffi::OsStr>,
+    bwrap: Option<PathBuf>,
 ) -> Result<RuntimeLaunch> {
-    use roomia_core::platform::linux::{PLUGIN_SANDBOX_DIR, find_bwrap, plugin_sandbox_command};
+    use roomia_core::platform::linux::{PLUGIN_SANDBOX_DIR, plugin_sandbox_command};
 
-    let bwrap = search_path
-        .and_then(find_bwrap)
-        .context("plugins require an OS sandbox. Install bubblewrap (bwrap) on PATH")?;
+    let bwrap = bwrap.context(
+        "plugins require an OS sandbox. Install bubblewrap (bwrap) from your system's packages",
+    )?;
     let relative = component_path.strip_prefix(dir)?;
     Ok(RuntimeLaunch {
         command: plugin_sandbox_command(&bwrap, dir, host)?,
@@ -986,8 +1002,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn missing_bwrap_refuses_runtime_even_with_old_opt_in() {
-        use std::ffi::OsStr;
-
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::from_roots(root.path(), root.path());
         let host = root.path().join("roomia-plugin-host");
@@ -999,14 +1013,10 @@ mod tests {
             "[plugins]\nallow_without_bwrap = true",
         )
         .unwrap();
-        let error = linux_runtime_launch(&host, &dir, component, Some(OsStr::new("")))
+        let error = linux_runtime_launch(&host, &dir, component, None)
             .err()
             .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("Install bubblewrap (bwrap) on PATH")
-        );
+        assert!(error.to_string().contains("Install bubblewrap (bwrap)"));
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1224,6 +1234,30 @@ mod tests {
             .records;
         assert_eq!(records[0].decision, Some(Decision::AskedSession));
         assert_eq!(records[0].args, POST_SUMMARY);
+    }
+
+    #[test]
+    fn net_fetch_logs_started_before_the_final_record_and_refusals_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        // Allowed by the grant: the fetch runs (and fails off-list), so two records.
+        post(&mut broker);
+        // Refused before the fetch: one record, as before.
+        broker.common.set_revocations(revoked_index(dir.path()));
+        assert!(denial_text(post(&mut broker)).contains("revoked"));
+        broker.log.close().unwrap();
+        let records = show(dir.path(), "hello", &Filter::default())
+            .unwrap()
+            .records;
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].kind, Kind::Call);
+        assert_eq!(records[0].call, "net.fetch");
+        assert_eq!(records[0].result, NET_STARTED);
+        assert_eq!(records[0].decision, Some(Decision::Allowed));
+        assert_ne!(records[1].result, NET_STARTED);
+        assert_eq!(records[1].call, "net.fetch");
+        assert_ne!(records[2].result, NET_STARTED);
+        assert_eq!(records[2].decision, Some(Decision::Denied));
     }
 
     fn revoked_index(dir: &Path) -> Revocations {
@@ -1450,15 +1484,19 @@ mod tests {
             [
                 (Kind::Refuse, "timer.clear", Some(Decision::Denied)),
                 (Kind::Refuse, "settings.get", Some(Decision::Denied)),
+                // The granted fetch is attempted: a started record, then the refusal.
+                (Kind::Call, "net.fetch", Some(Decision::Allowed)),
                 (Kind::Refuse, "net.fetch", Some(Decision::Denied)),
                 (Kind::Refuse, "net.fetch", Some(Decision::Denied)),
             ]
         );
         assert!(records[..2].iter().all(|record| record.args.is_empty()));
-        assert_eq!(records[2].args, "method=GET host=off-list.example");
-        assert_eq!(records[2].bytes_in, 14);
-        assert_eq!(records[2].bytes_out, 0);
-        assert_eq!(records[3].args, "method=POST host=off-list.example");
+        assert_eq!(records[2].result, NET_STARTED);
+        assert!(!records[2].args.contains("sensitive"));
+        assert_eq!(records[3].args, "method=GET host=off-list.example");
+        assert_eq!(records[3].bytes_in, 14);
+        assert_eq!(records[3].bytes_out, 0);
+        assert_eq!(records[4].args, "method=POST host=off-list.example");
         broker.log.close().unwrap();
     }
 

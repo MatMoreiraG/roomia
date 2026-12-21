@@ -43,6 +43,7 @@ mod plan;
 mod plugin;
 mod preflight;
 mod profiles;
+mod prompt_check;
 mod providers;
 mod sandbox_cmd;
 mod statusline;
@@ -200,6 +201,14 @@ enum Action {
         #[command(subcommand)]
         action: Option<LimitsAction>,
     },
+    /// Reserve an agent for this room so no other room can call it.
+    Pin {
+        /// Agent or account to reserve.
+        agent: String,
+        /// Remove this room's reservation instead of adding one.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Start a delegated agent call and print its reply.
     Call {
         /// Agent or account to call; auto picks one.
@@ -251,6 +260,15 @@ enum Action {
         /// committed only inside these; others hold the merge for your review.
         #[arg(long = "path", value_name = "PATH")]
         paths: Vec<String>,
+        /// Workspace file or folder the job may edit. Repeatable.
+        #[arg(long = "edit", value_name = "PATH")]
+        edit: Vec<String>,
+        /// Workspace file or folder the job may move or rename. Repeatable.
+        #[arg(long = "move", value_name = "PATH")]
+        moved: Vec<String>,
+        /// Workspace file or folder the job may only read. Repeatable.
+        #[arg(long = "read", value_name = "PATH")]
+        read: Vec<String>,
         /// For a senior call: a shell command the agent is expected to run, as a prefix with a
         /// trailing * such as "cargo fmt*". Repeatable. A senior call with neither this nor
         /// --shell-free runs as junior when the agent accepts junior.
@@ -1251,6 +1269,11 @@ fn route_task(
         Utc::now(),
         || Local::default().available(room),
     );
+    // #218 step 2: the answer also carries the defaults a call to each ranked agent would get.
+    // The policy is optional so a room whose room.toml cannot be read still routes as before.
+    let policy = roles::Policy::load(room).ok();
+    let decision =
+        decision.map(|decision| decision.with_defaults(settings, policy.as_ref(), &call_defaults));
     let hint = quotas.iter().find_map(|quota| {
         let is_agy = installed
             .iter()
@@ -1517,10 +1540,34 @@ fn can_delegate() -> Result<()> {
     Ok(())
 }
 
+/// `roomia pin AGENT [--remove]`: reserve an agent for this room (#178), or remove this room's
+/// reservation. The pin is written on the agent's `routing.toml` entry and in the user-wide
+/// registry every room reads.
+fn pin_command(agent: String, remove: bool, room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    if remove {
+        let removed = roomia_core::pin::clear_pin(&room, &agent)?;
+        println!(
+            "Unreserved {agent} (this room held it since {}).",
+            removed.pinned_at.to_rfc3339()
+        );
+    } else {
+        roomia_core::pin::set_pin(&room, &agent)?;
+        println!(
+            "Reserved {agent} for this room. No other room can call it until the reservation is \
+             removed with `roomia pin {agent} --remove`."
+        );
+    }
+    Ok(())
+}
+
 fn agent_roles(room: &Room) -> Result<serde_json::Value> {
     let settings = Settings::load(room.path())?;
     let policy = RoomPolicy::load(room.path())?;
     let roles = roles::Policy::load(room)?;
+    // #178: an agent another room reserved is never hidden; each entry says so, and the owner
+    // room's entry is marked pinned.
+    let pins = roomia_core::pin::Registry::read();
     let agents = core_instances::names(&settings)
         .map(|name| {
             let mut value = match settings.agent_roles(name, &roles) {
@@ -1531,6 +1578,22 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
             value["adapter"] = settings.adapter(name).into();
             if let Some(label) = settings.label(name) {
                 value["label"] = label.into();
+            }
+            if let Some(reservation) = pins.reserved_for(room, name) {
+                value["reserved"] = reservation.reason.into();
+                value["reserved_for"] = serde_json::json!(reservation.room);
+                value["reserved_stale"] = reservation.stale.into();
+            }
+            // The registry is the cross-room authority; the room's own routing.toml marker is
+            // the owner's record and keeps the mark visible if the registry was removed.
+            if pins.pinned_for(room, name) || settings.pinned(name) {
+                value["pinned"] = true.into();
+            }
+            if settings.conversation(name) {
+                value["conversation"] = serde_json::json!({
+                    "round_trips": settings.conversation_round_trips(name),
+                    "on_limit": settings.conversation_on_limit(name).as_str(),
+                });
             }
             Ok(value)
         })
@@ -1605,6 +1668,7 @@ fn main() -> Result<()> {
         Action::Mcp { .. }
             | Action::JobRun { .. }
             | Action::Status { .. }
+            | Action::Pin { .. }
             | Action::Rooms { .. }
             | Action::Statusline { .. }
             | Action::Plugin { .. }
@@ -1721,6 +1785,7 @@ fn run(
             action: Some(LimitsAction::Clear { account, room: _ }),
         } => limits_clear(account, room_path)?,
         Action::Limits { action: None } => limits_show(room_path, explicit_room)?,
+        Action::Pin { agent, remove } => pin_command(agent, remove, room_path)?,
         Action::Call {
             agent,
             task,
@@ -1737,6 +1802,9 @@ fn run(
             no_report,
             timeout,
             paths,
+            edit,
+            moved,
+            read,
             expected_shell,
             shell_free,
             background,
@@ -1762,6 +1830,7 @@ fn run(
             no_report,
             timeout,
             paths,
+            (edit, moved, read),
             (expected_shell, shell_free),
             background,
             continuation,
@@ -1963,6 +2032,18 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
         // The same discovery as `rooms prune` and the app: moved rooms show where they are.
         let rooms = RoomsIndex::read_located(all, &RoomPaths::read())?;
         let mut room_json = serde_json::json!(view);
+        // #178: the pins this room sees, so another room's reservation is in the JSON too.
+        room_json["reservations"] = serde_json::json!(
+            roomia_core::pin::reservations(&room)
+                .into_iter()
+                .map(|(agent, reservation)| serde_json::json!({
+                    "agent": agent,
+                    "reserved": reservation.reason,
+                    "room": reservation.room,
+                    "stale": reservation.stale,
+                }))
+                .collect::<Vec<_>>()
+        );
         if all
             && let Ok(queue) = &view.merge_queue
             && !queue.acknowledged_outside.is_empty()
@@ -1989,6 +2070,12 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
             "{} ({}/{} chairs busy)",
             view.project, view.chairs.busy, view.chairs.total
         );
+        for (agent, reservation) in roomia_core::pin::reservations(&room) {
+            println!("{agent}: {}", reservation.reason);
+        }
+        for agent in roomia_core::pin::pinned_agents(&room) {
+            println!("{agent}: reserved for this room.");
+        }
         if let Ok(queue) = &view.merge_queue {
             let share = queue
                 .landed_outside_share
@@ -2723,6 +2810,22 @@ fn route_command(
             candidate.weight,
             candidate.headroom_description()
         );
+        if let Some(defaults) = &candidate.defaults {
+            let model = defaults.model.as_deref().unwrap_or("CLI default");
+            let effort = defaults.effort.as_deref().unwrap_or("default");
+            let role = match &defaults.role {
+                Some(role) => format!("{} (max {})", role.default_role, role.max_role),
+                None => "unknown".to_owned(),
+            };
+            let budget = match &defaults.role_budget {
+                Some(budget) => format!(
+                    ", cap {} tok / {} s",
+                    budget.token_cap, budget.time_limit_secs
+                ),
+                None => String::new(),
+            };
+            println!("  defaults: model {model}, effort {effort}, role {role}{budget}");
+        }
     }
     let leader = providers::claude_code::running_leader();
     let picks: Vec<_> = picks.iter().map(String::as_str).collect();
@@ -2989,6 +3092,7 @@ fn call_command(
     no_report: bool,
     timeout: Option<Duration>,
     paths: Vec<String>,
+    (edit, moved, read): (Vec<String>, Vec<String>, Vec<String>),
     (expected_shell, shell_free): (Vec<String>, Option<String>),
     background: bool,
     continuation: Option<Continue>,
@@ -3002,6 +3106,8 @@ fn call_command(
     can_delegate()?;
     let plan = calls::PlanMembership::from_cli(plan.as_deref(), reason.as_deref())?;
     let room = Room::open(room_path)?;
+    let workspace = room.workspace();
+    let access = roomia_core::access::JobAccess::declare(workspace.as_path(), edit, moved, read)?;
     let permissions = agent_roles(&room)?;
     if let Some(notice) = permissions["trust_notice"].as_str() {
         eprintln!(
@@ -3044,6 +3150,7 @@ fn call_command(
             no_report,
             timeout,
             paths,
+            access,
             background: background.then_some(true),
             continuation,
             from_saved,
@@ -3124,9 +3231,10 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
             let call_defaults = roomia_core::settings::SettingsFile::load_default()
                 .map(|file| file.settings().call_defaults.clone())
                 .unwrap_or_default();
-            let mut names = names.into_iter().peekable();
-            while let Some(name) = names.next() {
-                let instance = core_instances::Instance::resolve(&room, &settings, &name)?;
+            let mut candidates = resolve_worker_candidates(&room, &settings, names)?
+                .into_iter()
+                .peekable();
+            while let Some((name, instance)) = candidates.next() {
                 let (mut config, _) = calls::config(
                     &name,
                     instance.account_name(),
@@ -3146,7 +3254,7 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
                 instance.bind_login(&mut config)?;
                 let adapter = instance.adapter().adapter(config);
                 let result = adapter.call(&room, prompt);
-                if names.peek().is_none()
+                if candidates.peek().is_none()
                     || !result
                         .as_ref()
                         .is_err_and(|error| error.is::<roomia_core::quota::LimitReached>())
@@ -3158,6 +3266,38 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
         },
     )?;
     Ok(())
+}
+
+fn resolve_worker_candidates(
+    room: &Room,
+    settings: &Settings,
+    names: Vec<String>,
+) -> Result<Vec<(String, core_instances::Instance)>> {
+    let mut reserved = None;
+    let candidates = names
+        .into_iter()
+        .map(|name| {
+            let instance = core_instances::Instance::resolve(room, settings, &name)?;
+            Ok((name, instance))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter(
+            |(_, instance)| match roomia_core::pin::reserved_elsewhere(room, instance.name()) {
+                Some(reservation) => {
+                    let _ = reserved.get_or_insert(reservation);
+                    false
+                }
+                None => true,
+            },
+        )
+        .collect::<Vec<_>>();
+    if candidates.is_empty()
+        && let Some(reservation) = reserved
+    {
+        anyhow::bail!("{}", reservation.reason);
+    }
+    Ok(candidates)
 }
 
 fn backlog_add(
@@ -3680,5 +3820,34 @@ fn set_budget_writes_toml_and_migrates_legacy() {
             )
             .is_err()
         );
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn worker_candidates_skip_or_refuse_pinned_agents() {
+    with_test_home("worker_candidates_skip_or_refuse_pinned_agents", |home| {
+        let owner = Room::init(home.join("owner")).unwrap();
+        let other = Room::init(home.join("other")).unwrap();
+        let settings = Settings::load(other.path()).unwrap();
+
+        roomia_core::pin::set_pin(&owner, "codex").unwrap();
+
+        let kept =
+            resolve_worker_candidates(&other, &settings, vec!["codex".into(), "claude".into()])
+                .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].1.name(), "claude");
+
+        roomia_core::pin::set_pin(&owner, "claude").unwrap();
+        let expected = roomia_core::pin::reserved_elsewhere(&other, "codex")
+            .unwrap()
+            .reason;
+        let Err(err) =
+            resolve_worker_candidates(&other, &settings, vec!["codex".into(), "claude".into()])
+        else {
+            panic!("expected reserved candidates to be refused");
+        };
+        assert_eq!(err.to_string(), expected);
     });
 }

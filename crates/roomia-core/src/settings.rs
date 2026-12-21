@@ -100,6 +100,7 @@ pub struct Settings {
     pub model_permissions: BTreeMap<String, AccountPermissions>,
     pub statusline: StatuslineSettings,
     pub on_finish: OnFinishSettings,
+    pub approvals: Approvals,
     pub garden: Garden,
 }
 
@@ -128,6 +129,7 @@ impl Default for Settings {
             model_permissions: BTreeMap::new(),
             statusline: StatuslineSettings::default(),
             on_finish: OnFinishSettings::default(),
+            approvals: Approvals::default(),
             garden: Garden::default(),
         }
     }
@@ -193,7 +195,7 @@ mod accounts_wrapper {
 
 /// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
 /// rows.
-pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (approved automatically if unanswered, cancelled if denied); without `model_reason` it is refused. Models listed in `approved_models` skip `model_reason` and the approval card when called at the account's default effort (or no effort). Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"provider/model\", \"provider/model#variant\"]}}`: a call that names no model takes the first one whose provider is available.";
+pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (cancelled if denied; with no answer the `approvals.call_default` setting decides, `allow` by default); without `model_reason` it is refused. Models listed in `approved_models` skip `model_reason` and the approval card when called at the account's default effort (or no effort). Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"provider/model\", \"provider/model#variant\"]}}`: a call that names no model takes the first one whose provider is available.";
 
 /// The ordered model list of OpenCode, the only `call_defaults` value that is not text.
 pub const OPENCODE_MODELS_KEY: &str = "call_defaults.opencode.models";
@@ -409,7 +411,6 @@ pub struct OnFinishSettings {
     pub leave_after: f64,
     /// `short`, `normal` (the default), or `full`.
     pub verbosity: String,
-    pub phone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +418,56 @@ pub struct OnFinishSettings {
 pub struct Garden {
     /// Batches `roomia vault garden --apply` may run at once; the room's free chairs apply too.
     pub max_parallel: usize,
+}
+
+/// What an approval card does when its 60 s wait ends with no answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalTimeout {
+    /// No answer lets the call go ahead.
+    Allow,
+    /// No answer refuses the call. The safe answer, and the default where none is named.
+    #[default]
+    Deny,
+}
+
+/// The no-answer outcome of each approval card kind (`approvals.*` in settings.json). Each card
+/// inverts on its own; an explicit answer always wins over the setting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Approvals {
+    /// The card a call opens for a model or effort off `call_defaults` (`model_reason`).
+    pub call_default: ApprovalTimeout,
+    /// The card a leader's call at a quota ask level opens.
+    pub quota_ask: ApprovalTimeout,
+    /// The card a call for a role above the agent's ceiling opens.
+    pub role: ApprovalTimeout,
+}
+
+impl Default for Approvals {
+    fn default() -> Self {
+        Self {
+            // The model card allows: the work goes on and the leader adapts. The quota ask and
+            // role cards deny: extra spend or a role escalation must not pass unanswered.
+            call_default: ApprovalTimeout::Allow,
+            quota_ask: ApprovalTimeout::Deny,
+            role: ApprovalTimeout::Deny,
+        }
+    }
+}
+
+impl Approvals {
+    /// The no-answer outcome of the card `kind` opens; a kind this build does not know denies,
+    /// the safe answer.
+    pub fn timeout(&self, kind: crate::call_approval::Kind) -> ApprovalTimeout {
+        use crate::call_approval::Kind;
+        match kind {
+            Kind::CallDefault => self.call_default,
+            Kind::QuotaAsk => self.quota_ask,
+            Kind::Role => self.role,
+            Kind::Other => ApprovalTimeout::Deny,
+        }
+    }
 }
 
 fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -555,7 +606,6 @@ impl Default for OnFinishSettings {
             channel: false,
             leave_after: 2.0,
             verbosity: "normal".into(),
-            phone: false,
         }
     }
 }
@@ -1002,11 +1052,27 @@ pub const FIELDS: &[Field] = &[
         advanced: false,
     },
     Field {
-        key: "on_finish.phone",
-        label: "Send job notices to phone",
-        kind: Kind::Bool,
+        key: "approvals.call_default",
+        label: "Model override card",
+        kind: Kind::Choice(&["allow", "deny"]),
         applies: Applies::Live,
-        help: "Also sends background-job completion notices to the phone channel; the default is `false`.",
+        help: "What the approval card for a model or effort override does when nobody answers within 60 s: `allow` lets the call go ahead (the default), `deny` refuses it. An explicit answer always wins; the leader adapts to the outcome either way.",
+        advanced: false,
+    },
+    Field {
+        key: "approvals.quota_ask",
+        label: "Quota ask card",
+        kind: Kind::Choice(&["allow", "deny"]),
+        applies: Applies::Live,
+        help: "What the approval card for a call at a quota ask level does when nobody answers within 60 s: `deny` refuses it (the default), `allow` lets it go ahead. An explicit answer always wins; the leader adapts to the outcome either way.",
+        advanced: false,
+    },
+    Field {
+        key: "approvals.role",
+        label: "Role card",
+        kind: Kind::Choice(&["allow", "deny"]),
+        applies: Applies::Live,
+        help: "What the approval card for a role above the agent's ceiling does when nobody answers within 60 s: `deny` refuses it (the default), `allow` lets it go ahead. An explicit answer always wins; the leader adapts to the outcome either way.",
         advanced: false,
     },
     Field {
@@ -1489,7 +1555,8 @@ impl BuildScratch {
 }
 
 const ASK_HELP: &str = "From this usage a leader's call waits up to 60 s for approval in this \
-    app. Unattended work is not started.";
+    app; with no answer the `approvals.quota_ask` setting decides (`deny` by default). \
+    Unattended work is not started.";
 const CAP_HELP: &str = "Stop at this usage. No approval passes it.";
 
 pub const BUDGET_FIELDS: &[Row] = &[
@@ -1819,6 +1886,38 @@ pub const ROUTING_FIELDS: &[Row] = &[
         RowKind::Text,
         "Set the named instance’s login directory.",
         "the adapter’s default login directory",
+    )
+    .advanced(),
+    row(
+        "allow_connected_apps",
+        "Connected apps",
+        RowKind::Toggle,
+        "Lets a read-only call use the logged-in account's connected apps and account-level MCP tools, which can send room content to outside services.",
+        "false",
+    )
+    .advanced(),
+    row(
+        "conversation",
+        "Conversation mode",
+        RowKind::Toggle,
+        "Allow a declared back-and-forth conversation between the leader and this agent.",
+        "false",
+    )
+    .advanced(),
+    row(
+        "conversation_round_trips",
+        "Conversation round trips",
+        RowKind::Whole,
+        "Maximum leader-and-agent round trips allowed in a conversation (1 to 200).",
+        "8",
+    )
+    .advanced(),
+    row(
+        "conversation_on_limit",
+        "At conversation limit",
+        RowKind::Choice(&["cancel", "ask"]),
+        "What happens when a conversation reaches its round-trip limit: cancel, or ask for approval per extra round trip.",
+        "cancel",
     )
     .advanced(),
 ];
@@ -3317,7 +3416,7 @@ report = false
                 "must be one of short, normal, full",
             ),
             (
-                "{\"on_finish\": {\"phone\": \"yes\"}}",
+                "{\"on_finish\": {\"report\": \"yes\"}}",
                 "must be true or false",
             ),
             ("[1, 2]", "one JSON object"),
@@ -3405,6 +3504,61 @@ report = false
     }
 
     #[test]
+    fn approval_cards_default_per_kind_and_each_inverts_on_its_own() {
+        use crate::call_approval::Kind;
+        let approvals = Approvals::default();
+        assert_eq!(approvals.call_default, ApprovalTimeout::Allow);
+        assert_eq!(approvals.quota_ask, ApprovalTimeout::Deny);
+        assert_eq!(approvals.role, ApprovalTimeout::Deny);
+        for (kind, want) in [
+            (Kind::CallDefault, ApprovalTimeout::Allow),
+            (Kind::QuotaAsk, ApprovalTimeout::Deny),
+            (Kind::Role, ApprovalTimeout::Deny),
+            (Kind::Other, ApprovalTimeout::Deny),
+        ] {
+            assert_eq!(approvals.timeout(kind), want);
+        }
+
+        // Each card inverts on its own through a settings.json write; the rest keep defaults.
+        for (key, kind, flipped) in [
+            (
+                "approvals.call_default",
+                Kind::CallDefault,
+                ApprovalTimeout::Deny,
+            ),
+            (
+                "approvals.quota_ask",
+                Kind::QuotaAsk,
+                ApprovalTimeout::Allow,
+            ),
+            ("approvals.role", Kind::Role, ApprovalTimeout::Allow),
+        ] {
+            let (_dir, path) = file("{}");
+            let mut file = SettingsFile::load(&path).unwrap();
+            let word = match flipped {
+                ApprovalTimeout::Allow => "allow",
+                ApprovalTimeout::Deny => "deny",
+            };
+            file.set(key, json!(word)).unwrap();
+            let approvals = SettingsFile::load(&path)
+                .unwrap()
+                .settings()
+                .approvals
+                .clone();
+            assert_eq!(approvals.timeout(kind), flipped, "{key}");
+            for other in [Kind::CallDefault, Kind::QuotaAsk, Kind::Role] {
+                if other != kind {
+                    assert_eq!(
+                        approvals.timeout(other),
+                        Approvals::default().timeout(other),
+                        "{key} changed {other:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn config_sections_parse_into_typed_settings_and_come_back_as_toml() {
         let (_dir, path) = file(
             r#"{"profile": {"default": "mine"},
@@ -3412,7 +3566,7 @@ report = false
                 "chairs": {"claude": 2},
                 "statusline": {"keep_prompts": 3, "keep_minutes": 8.5, "icons": "text",
                     "default_models": {"claude": "sonnet"}},
-                "on_finish": {"report": false, "leave_after": 4.5, "verbosity": "short", "phone": true}}"#,
+                "on_finish": {"report": false, "leave_after": 4.5, "verbosity": "short"}}"#,
         );
         let file = SettingsFile::load(&path).unwrap();
         assert!(file.unknown().is_empty());
@@ -3424,9 +3578,7 @@ report = false
         assert_eq!(file.settings().statusline.keep_minutes, 8.5);
         assert_eq!(file.settings().statusline.icons, "text");
         assert_eq!(file.settings().on_finish.verbosity, "short");
-        assert!(file.settings().on_finish.phone);
         assert_eq!(OnFinishSettings::default().verbosity, "normal");
-        assert!(!OnFinishSettings::default().phone);
         assert_eq!(
             file.settings()
                 .statusline

@@ -54,6 +54,12 @@ mod os {
     /// Where programs look for the home; the last is the one Windows programs use.
     pub const HOME_VARS: &[&str] = &["HOME", "USERPROFILE"];
 
+    /// Folders under the home that Windows programs find by their own variable.
+    pub const HOME_DIR_VARS: &[(&str, &str)] = &[
+        ("APPDATA", "AppData/Roaming"),
+        ("LOCALAPPDATA", "AppData/Local"),
+    ];
+
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
         let mut cmd = Command::new("cmd.exe");
@@ -96,6 +102,8 @@ mod os {
 
     pub const HOME_VARS: &[&str] = &["HOME"];
 
+    pub const HOME_DIR_VARS: &[(&str, &str)] = &[];
+
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
         Command::new("/usr/bin/true")
@@ -118,24 +126,23 @@ mod os {
     }
 }
 
-/// roomwrap next to roomia's own executable, else the first one on `PATH`.
+/// roomwrap next to roomia's own executable, else in the system's install folders. Never from
+/// `PATH`, where a folder an agent can write could hold another one.
 pub fn find_roomwrap() -> Option<PathBuf> {
     let beside = std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.join(os::BINARY)));
-    let on_path = std::env::var_os("PATH").into_iter().flat_map(|path| {
-        std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(os::BINARY))
-            .collect::<Vec<_>>()
-    });
-    beside.into_iter().chain(on_path).find(|bin| bin.is_file())
+        .and_then(|exe| Some(exe.parent()?.to_path_buf()));
+    let dirs: Vec<PathBuf> = beside
+        .into_iter()
+        .chain(roomia_platform::programs::install_dirs())
+        .collect();
+    roomia_platform::programs::find("roomwrap", &dirs)
 }
 
 fn roomwrap() -> Result<PathBuf> {
     find_roomwrap().with_context(|| {
         format!(
-            "{}, roomia's sandbox, was not found next to roomia or on PATH (see INSTALL.md)",
+            "{}, roomia's sandbox, was not found next to roomia or in the system's program folders (see INSTALL.md)",
             os::BINARY
         )
     })
@@ -161,6 +168,7 @@ pub(super) fn prepare_test_sandbox(
 ) -> Result<impl Fn(Command) -> Command + use<>> {
     let roomwrap = roomwrap()?;
     let mounts = test_sandbox_args(checkout, home)?;
+    ensure_programs_stay_read_only(&roomwrap, &mounts)?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd: Command| {
         let mut mounts = mounts.clone();
@@ -172,16 +180,27 @@ pub(super) fn prepare_test_sandbox(
     })
 }
 
-/// roomia's own folder and roomwrap's must not be writable from inside: a program put there would
-/// run outside the sandbox on the next call (roomwrap.exe and git.exe are looked up next to
-/// roomia first).
+/// The folders roomia runs programs from outside the sandbox (its own, roomwrap's, Git's and every
+/// install folder searched, see `roomia_platform::programs`) must not be writable from inside: a
+/// program put there would run outside the sandbox on the next call. A folder that doesn't exist
+/// yet counts by the nearest one above it, where it could be made.
 fn ensure_programs_stay_read_only(roomwrap: &Path, mounts: &Mounts) -> Result<()> {
     let own = std::env::current_exe()?;
-    for program in [own.as_path(), roomwrap] {
-        let Some(dir) = program.parent() else {
+    let git = roomia_platform::programs::git_path();
+    let beside = [Some(own.as_path()), Some(roomwrap), git.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|program| program.parent().map(Path::to_path_buf));
+    for dir in roomia_platform::programs::install_dirs()
+        .into_iter()
+        .chain(beside)
+    {
+        let Some(dir) = dir
+            .ancestors()
+            .find_map(|dir| roomia_platform::fs::canonicalize(dir).ok())
+        else {
             continue;
         };
-        let dir = roomia_platform::fs::canonicalize(dir)?;
         ensure!(
             rule_at(&mounts.args, &dir) != Some("rw"),
             "{} would be writable inside the sandbox, so a program put there could run outside it \
@@ -278,6 +297,9 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
         wrapper.arg("--ro-bind-try").arg(&dir).arg(&dir);
     }
     wrapper.args(&mounts.args);
+    // roomwrap hands its whole environment to the command, and the wrapper would inherit all of
+    // roomia's (provider keys, tokens): as with bubblewrap on Linux, only the base allow list,
+    // the sandbox's own variables and what the command sets explicitly go through.
     for (key, value) in &mounts.env {
         wrapper.env(key, value);
     }
@@ -287,6 +309,8 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
             None => wrapper.env_remove(key),
         };
     }
+    // Last, so what was set on the command loses a proxy login too.
+    crate::adapter::restrict_env(&mut wrapper, &[], &[]);
     wrapper
         .arg("--")
         .arg(cmd.get_program())
@@ -323,6 +347,11 @@ fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>) -> Result<(PathBuf, Op
             mounts.bind("--bind", &private);
             for key in os::HOME_VARS {
                 mounts.env.push((key.into(), private.clone().into()));
+            }
+            for (key, dir) in os::HOME_DIR_VARS {
+                let dir = private.join(dir);
+                std::fs::create_dir_all(&dir)?;
+                mounts.env.push((key.into(), dir.into()));
             }
             Ok((base, Some(private)))
         }
@@ -379,6 +408,7 @@ fn hidden_paths(
         .iter()
         .chain(os::SECRET_PATHS)
         .map(|path| base.join(path))
+        .chain(super::extra_secret_paths())
         .chain(home.hide.iter().map(|path| match path.strip_prefix("~") {
             Ok(relative) => base.join(relative),
             Err(_) => base.join(path),
@@ -387,6 +417,9 @@ fn hidden_paths(
         let Some(resolved) = canonical(&path)? else {
             continue;
         };
+        if super::is_device(&resolved) {
+            continue;
+        }
         valid_mount(&resolved)?;
         if agent_dirs.iter().any(|dir| resolved.starts_with(dir)) {
             continue;
@@ -591,10 +624,10 @@ pub(crate) fn sandbox_args(
                 mounts.bind("--bind", &path);
             }
         }
-        for path in role
-            .protection
-            .mounts(role.capabilities.can.contains(&Action::Commit))?
-        {
+        for path in role.protection.mounts(
+            role.capabilities.can.contains(&Action::Commit),
+            role.capabilities.scope() == EditScope::Workspace,
+        )? {
             valid_mount(&path)?;
             if !covered(&path) {
                 mounts.bind("--ro-bind", &path);
@@ -659,12 +692,37 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_writable_program_folder_is_refused() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        // roomwrap in a folder the run may write, or in one that doesn't exist yet inside it.
+        for roomwrap in [dir.join(os::BINARY), dir.join("later/bin").join(os::BINARY)] {
+            let mut mounts = Mounts::new();
+            mounts.bind("--bind", &dir);
+            assert!(ensure_programs_stay_read_only(&roomwrap, &mounts).is_err());
+            let mut mounts = Mounts::new();
+            mounts.bind("--ro-bind", &dir);
+            ensure_programs_stay_read_only(&roomwrap, &mounts)?;
+        }
+        Ok(())
+    }
+
     fn home_with_secrets() -> Result<tempfile::TempDir> {
         let home = tempfile::tempdir()?;
         for dir in [".ssh", ".codex", os::SECRET_PATHS[0], "code"] {
             fs::create_dir_all(home.path().join(dir))?;
         }
-        fs::write(home.path().join(".claude.json"), "{}")?;
+        fs::create_dir_all(home.path().join(".cargo"))?;
+        fs::create_dir_all(home.path().join(".config/git"))?;
+        for file in [
+            ".claude.json",
+            ".npmrc",
+            ".cargo/credentials.toml",
+            ".config/git/credentials",
+        ] {
+            fs::write(home.path().join(file), "{}")?;
+        }
         Ok(home)
     }
 
@@ -685,7 +743,15 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--unshare-net"));
         assert_eq!(rule_at(args, &base.join("notes.txt")), Some("ro"));
         assert_eq!(rule_at(args, &checkout.join("src")), Some("rw"));
-        for secret in [".ssh", ".codex", ".claude.json", os::SECRET_PATHS[0]] {
+        for secret in [
+            ".ssh",
+            ".codex",
+            ".claude.json",
+            os::SECRET_PATHS[0],
+            ".npmrc",
+            ".cargo/credentials.toml",
+            ".config/git/credentials",
+        ] {
             let path = roomia_platform::fs::canonicalize(base.join(secret))?;
             assert_eq!(rule_at(args, &path), Some("hidden"), "{secret}");
         }
@@ -727,7 +793,12 @@ mod tests {
             .expect("a private home");
         let dir = Path::new(dir);
         assert_eq!(rule_at(&private.args, &dir.join("x")), Some("rw"));
-        assert_eq!(fs::read_dir(dir)?.count(), 0);
+        // Empty but for the program folders its variables point to.
+        for (key, sub) in os::HOME_DIR_VARS {
+            assert!(private.env.contains(&((*key).into(), dir.join(sub).into())));
+        }
+        let entries = fs::read_dir(dir)?.count();
+        assert_eq!(entries, usize::from(!os::HOME_DIR_VARS.is_empty()));
         Ok(())
     }
 
@@ -759,6 +830,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("contains the room or workspace"));
+        Ok(())
+    }
+
+    /// A secret dotfile linked to a device (`.npmrc -> /dev/null`) has nothing to hide and must
+    /// not stop the sandbox.
+    #[cfg(unix)]
+    #[test]
+    fn secrets_linked_to_a_device_are_skipped() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::os::unix::fs::symlink("/dev/null", home.path().join(".npmrc"))?;
+        let mounts = HomeMounts {
+            home: home.path(),
+            mode: SandboxHome::HideSecrets,
+            hide: &[],
+        };
+        let hidden = hidden_paths(&mounts, &[], &[])?;
+        assert!(
+            !hidden.iter().any(|path| path.ends_with(".npmrc")),
+            "{hidden:?}"
+        );
         Ok(())
     }
 
@@ -798,6 +889,15 @@ mod tests {
         assert_eq!(envs[OsStr::new("HOME")], Some(OsStr::new("h")));
         assert_eq!(envs[OsStr::new("KEY")], Some(OsStr::new("value")));
         assert_eq!(envs[OsStr::new("GONE")], None);
+        // Inherited variables off the allow list never reach roomwrap or the command, even when
+        // the caller left them in place; cargo sets this one for every test.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        assert_eq!(envs[OsStr::new("CARGO_MANIFEST_DIR")], None);
+        assert!(
+            !envs
+                .iter()
+                .any(|(key, value)| value.is_none() && key.eq_ignore_ascii_case("PATH"))
+        );
     }
 
     #[test]
@@ -1000,7 +1100,7 @@ mod roomwrap_tests {
         }
         assert!(
             std::env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none(),
-            "roomwrap.exe is required here but was not found next to the test or on PATH"
+            "roomwrap.exe is required here but was not found next to the test or in the program folders"
         );
         eprintln!("skipping: roomwrap.exe not found");
         false

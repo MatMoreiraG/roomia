@@ -822,7 +822,7 @@ pub fn default_dir(adapter: &str) -> Option<PathBuf> {
         "claude" => ".claude",
         _ => return None,
     };
-    Some(PathBuf::from(env::var_os("HOME")?).join(default))
+    Some(roomia_platform::dirs::home()?.join(default))
 }
 
 /// The main login's directory when the user moved it (`ROOMIA_PRIMARY_CLAUDE_DIR`,

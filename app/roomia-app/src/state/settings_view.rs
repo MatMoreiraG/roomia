@@ -4337,9 +4337,9 @@ mod tests {
     #[test]
     fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General: 48 rows, 25 of them advanced; `render.gpu` lives on Performance.
-        assert_eq!(every_general_row().len(), 48);
-        assert_eq!(general_rows(None).len(), 23);
+        // General: 50 rows, 25 of them advanced; `render.gpu` lives on Performance.
+        assert_eq!(every_general_row().len(), 50);
+        assert_eq!(general_rows(None).len(), 25);
         // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
         assert_eq!(APPEARANCE.len(), 18);
         assert_eq!(appearance_rows(None).len(), 16);
@@ -4355,14 +4355,14 @@ mod tests {
             .map(|group| CALL_DEFAULT_FIELDS.len() + routing_fields(&group.name).count())
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
-        assert_eq!(room.rows.len(), 55);
+        assert_eq!(room.rows.len(), 54);
         // 151 before the effort dropdown, which claude and codex now show without the key.
-        // 252 = 8 accounts * (3 call_defaults rows + routing rows); approved_models is advanced.
-        assert_eq!((before, after), (252, 153));
-        // Claude and Codex each previously had 29 routing rows and two call-default rows.
+        // 284 = 8 accounts * (3 call_defaults rows + routing rows); approved_models is advanced.
+        assert_eq!((before, after), (284, 153));
+        // Claude and Codex each previously had 33 routing rows and two call-default rows.
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
-            assert_eq!(2 + routing_fields(name).count(), 31);
+            assert_eq!(2 + routing_fields(name).count(), 35);
             assert_eq!(group.rows.len(), 19, "{name}");
         }
         Ok(())

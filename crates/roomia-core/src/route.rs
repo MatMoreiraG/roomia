@@ -37,6 +37,10 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # An omitted chairs setting adds no cap for the agent.
 # Add an instance with a new table and adapter = "codex" (or another adapter).
 # config_dir = "~/path/to/login" gives an instance a separate account.
+# allow_connected_apps = true lets a read-only call use the logged-in account's connected
+# apps and account-level MCP tools, which can send room content to outside services.
+# conversation = true allows a declared back-and-forth conversation between leader and agent.
+# conversation_round_trips = 8 sets the round-trip limit (1..=200); conversation_on_limit = "cancel" or "ask".
 # limits caps account usage at the start of a call. Omitted windows have no cap.
 
 [opencode]
@@ -216,6 +220,41 @@ pub enum LocalPower {
     Always,
 }
 
+pub const DEFAULT_CONVERSATION_ROUND_TRIPS: u32 = 8;
+pub const MIN_CONVERSATION_ROUND_TRIPS: u32 = 1;
+pub const MAX_CONVERSATION_ROUND_TRIPS: u32 = 200;
+
+/// What happens when a conversation reaches its `conversation_round_trips` limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConversationOnLimit {
+    /// Stop the conversation when the limit is reached.
+    #[default]
+    Cancel,
+    /// Open an approval card for each extra round trip.
+    Ask,
+}
+
+impl ConversationOnLimit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Ask => "ask",
+        }
+    }
+}
+
+impl FromStr for ConversationOnLimit {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "cancel" => Ok(Self::Cancel),
+            "ask" => Ok(Self::Ask),
+            _ => bail!("conversation_on_limit must be cancel or ask"),
+        }
+    }
+}
+
 pub const NO_AGENTS_INSTALLED: &str = "No agent is installed; no eligible installed agent CLI was found. Roomia looked for these agent CLIs: claude, codex, agy, opencode, copilot, cursor, devin. See the README for installation instructions.";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +268,13 @@ struct Strength {
     routes: Vec<String>,
     enabled: bool,
     weight: i64,
+    /// The user reserved this agent for this room (issue #178), recorded here and in the
+    /// user-wide pin registry. The flag is the owner's record; other rooms read the registry.
+    pinned: bool,
+    allow_connected_apps: bool,
+    conversation: bool,
+    conversation_round_trips: u32,
+    conversation_on_limit: ConversationOnLimit,
     models: Option<Vec<String>>,
     calls: Overrides,
     args: Vec<String>,
@@ -277,6 +323,11 @@ impl Default for Settings {
                         routes: Vec::new(),
                         enabled: true,
                         weight,
+                        pinned: false,
+                        allow_connected_apps: false,
+                        conversation: false,
+                        conversation_round_trips: DEFAULT_CONVERSATION_ROUND_TRIPS,
+                        conversation_on_limit: ConversationOnLimit::default(),
                         models: None,
                         calls: Overrides::default(),
                         args: Vec::new(),
@@ -410,6 +461,11 @@ impl Settings {
         self.0.get(agent)?.chairs
     }
 
+    /// Whether this room's `routing.toml` marks `agent` as reserved for this room (#178).
+    pub fn pinned(&self, agent: &str) -> bool {
+        self.0.get(agent).is_some_and(|entry| entry.pinned)
+    }
+
     pub fn local_backend(&self) -> LocalBackend {
         self.0["local"].backend
     }
@@ -426,6 +482,40 @@ impl Settings {
 
     pub fn args(&self, agent: &str) -> &[String] {
         self.0.get(agent).map_or(&[], |entry| &entry.args)
+    }
+
+    /// `allow_connected_apps` in the agent's table: a read-only call may use the account's
+    /// connected apps and account-level MCP tools (codex `features.apps`).
+    pub fn allow_connected_apps(&self, agent: &str) -> bool {
+        self.0
+            .get(agent)
+            .is_some_and(|entry| entry.allow_connected_apps)
+    }
+
+    /// `conversation` in the agent's table: this account allows a declared back-and-forth
+    /// conversation between the leader and the agent.
+    pub fn conversation(&self, agent: &str) -> bool {
+        self.0.get(agent).is_some_and(|entry| entry.conversation)
+    }
+
+    /// `conversation_round_trips` in the agent's table: round trips allowed before the limit
+    /// triggers (`1..=200`, default `8`).
+    pub fn conversation_round_trips(&self, agent: &str) -> u32 {
+        self.0
+            .get(agent)
+            .map_or(DEFAULT_CONVERSATION_ROUND_TRIPS, |entry| {
+                entry.conversation_round_trips
+            })
+    }
+
+    /// `conversation_on_limit` in the agent's table: what happens when the round-trip limit is
+    /// reached (`cancel` or `ask`, default `cancel`).
+    pub fn conversation_on_limit(&self, agent: &str) -> ConversationOnLimit {
+        self.0
+            .get(agent)
+            .map_or(ConversationOnLimit::default(), |entry| {
+                entry.conversation_on_limit
+            })
     }
 
     pub fn effort(&self, agent: &str) -> Option<Effort> {
@@ -570,6 +660,12 @@ impl Settings {
             }
             if !roles::senior_capable(&entry.adapter) && entry.workspace == Some(Access::Shared) {
                 ignored.push(format!("{agent}.workspace"));
+            }
+            if entry.allow_connected_apps && entry.adapter == "codex" {
+                ignored.push(format!("{agent}.allow_connected_apps"));
+            }
+            if entry.conversation {
+                ignored.push(format!("{agent}.conversation"));
             }
         }
         if room.default_junior == Access::Shared {
@@ -735,6 +831,22 @@ impl Settings {
                 );
                 strength.enabled = field(&mut table, "enabled")?.unwrap_or(strength.enabled);
                 strength.weight = field(&mut table, "weight")?.unwrap_or(strength.weight);
+                strength.pinned = field(&mut table, "pinned")?.unwrap_or(false);
+                strength.allow_connected_apps = field(&mut table, "allow_connected_apps")?
+                    .unwrap_or(strength.allow_connected_apps);
+                strength.conversation =
+                    field(&mut table, "conversation")?.unwrap_or(strength.conversation);
+                if let Some(round_trips) = field::<i64>(&mut table, "conversation_round_trips")? {
+                    ensure!(
+                        (i64::from(MIN_CONVERSATION_ROUND_TRIPS)
+                            ..=i64::from(MAX_CONVERSATION_ROUND_TRIPS))
+                            .contains(&round_trips),
+                        "conversation_round_trips must be an integer from {MIN_CONVERSATION_ROUND_TRIPS} to {MAX_CONVERSATION_ROUND_TRIPS}"
+                    );
+                    strength.conversation_round_trips = round_trips as u32;
+                }
+                strength.conversation_on_limit = parsed(&mut table, "conversation_on_limit")?
+                    .unwrap_or(strength.conversation_on_limit);
                 if let Some(tiers) = field::<Vec<Tier>>(&mut table, "tiers")? {
                     strength.tiers = tiers;
                 } else {
@@ -993,6 +1105,44 @@ pub struct Candidate {
     /// Adapter and place in the input, the user's account preference among equals.
     #[serde(skip)]
     pub preference: (String, usize),
+    /// The defaults a call to this agent would get (#218 step 2): the account's `call_defaults`
+    /// model and effort, its default and highest role, and that role's budget. Filled by
+    /// [`Decision::with_defaults`] for the route answer; `None` on a bare ranking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<CandidateDefaults>,
+}
+
+/// The defaults a call to a ranked agent would get (#218 step 2).
+#[derive(Clone, Debug, Serialize)]
+pub struct CandidateDefaults {
+    /// The account's `call_defaults` model, else null when it has no entry.
+    pub model: Option<String>,
+    /// The account's `call_defaults` effort, else null when it has no entry.
+    pub effort: Option<String>,
+    /// The role a call that names none gets, and the agent's highest role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<RoleDefaults>,
+    /// The default role's token cap and time limit; left out for a role without a hard cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_budget: Option<RoleBudget>,
+}
+
+/// The default and highest role of an agent (`room_status`'s `max_role`).
+#[derive(Clone, Debug, Serialize)]
+pub struct RoleDefaults {
+    /// The role a call that names none gets.
+    pub default_role: String,
+    /// The agent's highest role without asking.
+    pub max_role: String,
+}
+
+/// The token cap and time limit that come with a role.
+#[derive(Clone, Debug, Serialize)]
+pub struct RoleBudget {
+    /// Weighted tokens (new input plus output, cache reads at a tenth).
+    pub token_cap: u64,
+    /// The role's time limit, in seconds.
+    pub time_limit_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1080,6 +1230,63 @@ impl Decision {
             candidate.agent = names.show(&candidate.agent).to_owned();
         }
         self
+    }
+
+    /// Attach to every ranked candidate the defaults a call to it would get (#218 step 2): the
+    /// account's `call_defaults` model and effort, the agent's default and highest role, and that
+    /// role's budget. Additive: the ranking is unchanged. The policy is optional so a room whose
+    /// `room.toml` cannot be read still routes as before.
+    pub fn with_defaults(
+        mut self,
+        settings: &Settings,
+        policy: Option<&roles::Policy>,
+        call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
+    ) -> Self {
+        for candidate in &mut self.ranked {
+            candidate.defaults = Some(candidate_defaults(
+                &candidate.agent,
+                settings,
+                policy,
+                call_defaults,
+            ));
+        }
+        self
+    }
+}
+
+/// The defaults one agent's calls would get, from `call_defaults` and the role policy.
+fn candidate_defaults(
+    agent: &str,
+    settings: &Settings,
+    policy: Option<&roles::Policy>,
+    call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
+) -> CandidateDefaults {
+    let default = call_defaults.get(agent);
+    let mut role = None;
+    let mut role_budget = None;
+    if let Some(policy) = policy
+        && let Ok(agent_roles) = settings.agent_roles(agent, policy)
+    {
+        if let Ok(caps) = policy.capabilities(&agent_roles.default_role)
+            && let Some(token_cap) = caps.hard_max_tokens
+        {
+            role_budget = Some(RoleBudget {
+                token_cap,
+                time_limit_secs: caps.max_time.as_secs(),
+            });
+        }
+        role = Some(RoleDefaults {
+            default_role: agent_roles.default_role,
+            max_role: agent_roles.max_role,
+        });
+    }
+    CandidateDefaults {
+        model: default
+            .and_then(|entry| entry.first_model())
+            .map(str::to_owned),
+        effort: default.and_then(|entry| entry.effort.clone()),
+        role,
+        role_budget,
     }
 }
 
@@ -1218,6 +1425,7 @@ pub fn route_with_defaults(
                 preferred,
                 demoted: pace.is_some() && !preferred,
                 preference: (strength.adapter.clone(), position),
+                defaults: None,
             })
         })
         .collect();
@@ -2253,5 +2461,62 @@ model = 'example/claude' # Legacy key, ignored
         )?;
         assert_eq!(decision.agent, "codex");
         Ok(())
+    }
+
+    #[test]
+    fn conversation_settings_default_and_parse_valid_values() -> Result<()> {
+        let defaults = Settings::parse("")?;
+        assert!(!defaults.conversation("codex"));
+        assert_eq!(defaults.conversation_round_trips("codex"), 8);
+        assert_eq!(
+            defaults.conversation_on_limit("codex"),
+            ConversationOnLimit::Cancel
+        );
+
+        let configured = Settings::parse(
+            "[codex]\nconversation = true\nconversation_round_trips = 25\nconversation_on_limit = \"ask\"\n\
+             [claude]\nconversation = true\nconversation_round_trips = 1\nconversation_on_limit = \"cancel\"\n\
+             [agy]\nconversation_round_trips = 200\n",
+        )?;
+        assert!(configured.conversation("codex"));
+        assert_eq!(configured.conversation_round_trips("codex"), 25);
+        assert_eq!(
+            configured.conversation_on_limit("codex"),
+            ConversationOnLimit::Ask
+        );
+        assert!(configured.conversation("claude"));
+        assert_eq!(configured.conversation_round_trips("claude"), 1);
+        assert_eq!(
+            configured.conversation_on_limit("claude"),
+            ConversationOnLimit::Cancel
+        );
+        assert!(!configured.conversation("agy"));
+        assert_eq!(configured.conversation_round_trips("agy"), 200);
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_settings_refuse_invalid_values() {
+        let bad_on_limit = Settings::parse("[codex]\nconversation_on_limit = \"pause\"\n")
+            .err()
+            .expect("unknown conversation_on_limit must fail");
+        let message = format!("{bad_on_limit:#}");
+        assert!(message.contains("conversation_on_limit"), "{message}");
+        assert!(
+            message.contains("cancel") && message.contains("ask"),
+            "{message}"
+        );
+
+        for invalid in [0, -1, 201] {
+            let err = Settings::parse(&format!("[codex]\nconversation_round_trips = {invalid}\n"))
+                .err()
+                .expect("out-of-range conversation_round_trips must fail");
+            let message = format!("{err:#}");
+            assert!(message.contains("conversation_round_trips"), "{message}");
+            assert!(
+                message.contains("1") && message.contains("200"),
+                "{message}"
+            );
+        }
     }
 }

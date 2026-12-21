@@ -19,7 +19,7 @@ use roomia_core::{
     roles::{self, EditScope, Role},
     room::Room,
     route::{Settings, Tier, infer_tier},
-    settings::{CallDefault, Settings as GeneralSettings, SettingsFile},
+    settings::{ApprovalTimeout, CallDefault, Settings as GeneralSettings, SettingsFile},
     workspace::{self, LeftoverState},
 };
 use serde_json::{Value, json};
@@ -238,6 +238,9 @@ pub struct Options {
     pub role: Option<String>,
     pub plan: Option<PlanMembership>,
     pub paths: Vec<String>,
+    /// The file access the call declared (`--edit/--move/--read`, MCP `access`, #227),
+    /// already validated against the workspace.
+    pub access: Option<roomia_core::access::JobAccess>,
     /// Check the call as a real one would (role, model, effort, quota caps, preflight, paths)
     /// and return what would happen. No job, no approval card, no agent run, no quota spent;
     /// quota is read from cached files only.
@@ -967,11 +970,31 @@ fn choose_agents(cx: &CallContext, name: &str, options: &mut Options) -> Result<
             options.kind.as_deref(),
             settings,
         )?;
-        decision
+        // Auto skips an agent another room reserved (#178); when every candidate is reserved the
+        // call is refused with the first reason, the same words an explicit call gets.
+        let mut reserved = None;
+        let agents = decision
             .ranked
             .into_iter()
             .map(|candidate| Instance::resolve(room, settings, &candidate.agent))
             .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(
+                |instance| match roomia_core::pin::reserved_elsewhere(room, instance.name()) {
+                    Some(reservation) => {
+                        let _ = reserved.get_or_insert(reservation);
+                        false
+                    }
+                    None => true,
+                },
+            )
+            .collect::<Vec<_>>();
+        if agents.is_empty()
+            && let Some(reservation) = reserved
+        {
+            anyhow::bail!("{}", reservation.reason);
+        }
+        agents
     } else {
         vec![Instance::resolve(room, settings, name)?]
     };
@@ -1246,7 +1269,16 @@ fn plan_attempts(
                         dry_ask(dry, instance, &quota, forecast, now, options);
                         false
                     }
-                    None => approve_at_ask(room, instance, &quota, forecast, now, task, options)?,
+                    None => approve_at_ask(
+                        room,
+                        instance,
+                        &quota,
+                        forecast,
+                        now,
+                        task,
+                        options,
+                        general.approvals.timeout(call_approval::Kind::QuotaAsk),
+                    )?,
                 };
             }
             add_quota_warnings(&mut quota_warnings, index, &quota, forecast, now, options);
@@ -1265,6 +1297,7 @@ fn plan_attempts(
                 task,
                 options,
                 dry.as_mut(),
+                general.approvals.timeout(call_approval::Kind::Role),
             )?;
             config.role_approved = true;
         }
@@ -1272,7 +1305,16 @@ fn plan_attempts(
             && let Some(diff) = &call_default_diff
             && let Some(reason) = model_reason.as_deref()
         {
-            approve_call_default(room, instance, diff, reason, task, options, dry.as_mut())?;
+            approve_call_default(
+                room,
+                instance,
+                diff,
+                reason,
+                task,
+                options,
+                dry.as_mut(),
+                general.approvals.timeout(call_approval::Kind::CallDefault),
+            )?;
         }
         if let Some(warning) = budgets.warning(instance.account_name())
             && !quota_warnings.iter().any(|existing| existing == warning)
@@ -1303,6 +1345,15 @@ fn plan_attempts(
         primary_quota,
         shell: primary_shell,
     })
+}
+
+/// A call to an agent another room reserved for itself is refused with the reason (#178). The
+/// owner room is never refused, and a stale pin (its owner room is gone) does not hold.
+fn reservation_refusal(cx: &CallContext, instance: &Instance) -> Result<()> {
+    match roomia_core::pin::reserved_elsewhere(cx.room, instance.name()) {
+        Some(reservation) => anyhow::bail!("{}", reservation.reason),
+        None => Ok(()),
+    }
 }
 
 /// Check model and role for one attempt and put effort and role limits on `config`. `None` leaves
@@ -1340,7 +1391,10 @@ fn authorize_attempt(
                 options.allow_unknown_model,
             ),
         )?;
-        let mut valid = plan.is_some() && model.is_some();
+        // A room reserved this agent for another room (#178): refuse with the reason the owner
+        // room can act on. An explicit call and a reserved fallback both stop here.
+        let reserved = DryRun::check(preview.as_deref_mut(), reservation_refusal(cx, instance))?;
+        let mut valid = plan.is_some() && model.is_some() && reserved.is_some();
         let mut model_warning = model.flatten();
         let grant = settings
             .authorize_role(roles, instance.name(), adapter, requested_role)
@@ -1651,6 +1705,7 @@ fn collect_notices(
         ref settings,
         ref policy,
         ref roles,
+        ref jobs,
         ..
     } = *cx;
     // The room's first job checkout gets a disk estimate, shown before the job starts.
@@ -1739,6 +1794,30 @@ fn collect_notices(
                 .first()
                 .and_then(|attempt| output_path_note(room, attempt, task)),
         )
+        .chain(
+            attempts
+                .first()
+                .map(|attempt| {
+                    let read_only = attempt.config.read_only
+                        || attempt.config.role.as_deref().is_some_and(|role| {
+                            roles
+                                .capabilities(role)
+                                .ok()
+                                .is_some_and(|cap| cap.scope() == EditScope::ReadOnly)
+                        });
+                    crate::prompt_check::prompt_warnings(task, read_only)
+                })
+                .into_iter()
+                .flatten(),
+        )
+        .chain(attempts.first().and_then(|attempt| {
+            roomia_core::adapter::max_context_fresh_warning(
+                room,
+                jobs,
+                attempt.agent.name(),
+                &attempt.config,
+            )
+        }))
         .chain(options.extra_warnings.iter().cloned())
         .collect::<Vec<_>>();
     Notices {
@@ -1842,6 +1921,7 @@ fn start_job(
         model_reason,
         warnings,
         paths: options.paths,
+        access: options.access.clone(),
         max_unread: leader_lock.then_some(policy.leader.max_unread),
         decision: options.decision,
         shell: roomia_core::expected_shell::ShellDeclaration {
@@ -1887,6 +1967,9 @@ fn start_job(
     };
     let mut result = result;
     if let Ok(value) = result.as_mut() {
+        if let Some(access) = &options.access {
+            value["access"] = json!(access);
+        }
         shell.add_to(value);
         if let Some(note) = inherited {
             value["inherited"] = note.into();
@@ -1907,7 +1990,9 @@ fn start_job(
             Ok(result)
         }
         Err(error) => {
-            eprintln!("Warning: {warning}");
+            if !options.mcp {
+                eprintln!("Warning: {warning}");
+            }
             Err(error)
         }
     }
@@ -1992,10 +2077,11 @@ fn wait_submitted(jobs: &Jobs, started: &Value, shown: &[String]) -> Result<Valu
 }
 
 /// At a quota ask level the leader's call files an approval request for the app and waits up to
-/// 60 s for the answer (`call_approval`). Returns whether the user approved it. The cap is
-/// checked first and never asked about: an explicit call at its cap was already refused, and an
-/// auto pick at its cap is left to dispatch, which moves on. A denial or no answer refuses the
-/// call; no other agent is tried in its place.
+/// 60 s for the answer (`call_approval`). Returns whether the user approved it; with no answer
+/// the `approvals.quota_ask` setting decides (`timeout`). The cap is checked first and never
+/// asked about: an explicit call at its cap was already refused, and an auto pick at its cap is
+/// left to dispatch, which moves on. A denial refuses the call; no other agent is tried in its
+/// place.
 /// What [`approve_at_ask`] would do, for a dry run: the approval it would wait for, or the
 /// refusal of an unattended call. Asks nothing.
 fn dry_ask(
@@ -2025,6 +2111,7 @@ fn dry_ask(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn approve_at_ask(
     room: &Room,
     instance: &Instance,
@@ -2033,6 +2120,7 @@ fn approve_at_ask(
     now: DateTime<Utc>,
     task: &str,
     options: &Options,
+    timeout: ApprovalTimeout,
 ) -> Result<bool> {
     let Ok(Some(ask)) = quota.check_gate(forecast, now) else {
         return Ok(false);
@@ -2064,7 +2152,7 @@ fn approve_at_ask(
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state) {
+    match call_approval::refusal(&request, state, timeout) {
         Some(refused) => Err(refused.into()),
         None => Ok(true),
     }
@@ -2072,7 +2160,9 @@ fn approve_at_ask(
 
 /// A role above the agent's highest role starts only after the user approved it in the app
 /// (#98): the leader's call files a request and waits up to 60 s, as at a quota ask level. A
-/// denial or no answer refuses the call; roomia never tries another role or agent in its place.
+/// denial refuses the call and no answer follows the `approvals.role` setting (`timeout`);
+/// roomia never tries another role or agent in its place.
+#[allow(clippy::too_many_arguments)]
 fn approve_role(
     room: &Room,
     instance: &Instance,
@@ -2081,6 +2171,7 @@ fn approve_role(
     task: &str,
     options: &Options,
     dry: Option<&mut DryRun>,
+    timeout: ApprovalTimeout,
 ) -> Result<()> {
     let detail = format!("above {}'s highest role, {ceiling}", instance.name());
     let unattended = || {
@@ -2128,14 +2219,16 @@ fn approve_role(
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state) {
+    match call_approval::refusal(&request, state, timeout) {
         Some(refused) => Err(refused.into()),
         None => Ok(()),
     }
 }
 
 /// An Ask override of an account's `call_defaults` with a `model_reason` opens an approval card in the
-/// app for up to 60 s. No answer approves automatically; an explicit denial cancels the call.
+/// app for up to 60 s. No answer follows the `approvals.call_default` setting (`timeout`,
+/// `allow` by default); an explicit denial cancels the call.
+#[allow(clippy::too_many_arguments)]
 fn approve_call_default(
     room: &Room,
     instance: &Instance,
@@ -2144,16 +2237,21 @@ fn approve_call_default(
     task: &str,
     options: &Options,
     dry: Option<&mut DryRun>,
+    timeout: ApprovalTimeout,
 ) -> Result<()> {
     if !options.interactive {
         return Ok(());
     }
     let detail = diff.detail();
     let wait = options.call_default_wait.unwrap_or(call_approval::WAIT);
+    let unanswered = match timeout {
+        ApprovalTimeout::Allow => "approved if unanswered",
+        ApprovalTimeout::Deny => "refused if unanswered",
+    };
     if let Some(dry) = dry {
         dry.asks.push(format!(
             "{} overrides {}'s call_defaults ({detail}): the call would open an approval card \
-             for up to {} s (approved if unanswered)",
+             for up to {} s ({unanswered})",
             instance.name(),
             instance.account_name(),
             wait.num_seconds()
@@ -2177,14 +2275,14 @@ fn approve_call_default(
     if !options.mcp {
         eprintln!(
             "{} overrides {}'s call_defaults ({detail}). Waiting up to {} s for approval in the \
-             Roomia app (approved automatically if unanswered).",
+             Roomia app ({unanswered}).",
             instance.name(),
             instance.account_name(),
             wait.num_seconds()
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state) {
+    match call_approval::refusal(&request, state, timeout) {
         Some(refused) => Err(refused.into()),
         None => Ok(()),
     }
@@ -3266,6 +3364,7 @@ reply_lines = 6
             "Design the scheduler",
             &short_options,
             None,
+            ApprovalTimeout::Allow,
         )?;
         // Explicit deny cancels the call.
         let room_path = room.path().to_owned();
@@ -3300,6 +3399,7 @@ reply_lines = 6
             "Design the scheduler",
             &deny_options,
             None,
+            ApprovalTimeout::Allow,
         )
         .unwrap_err();
         denier.join().unwrap();
