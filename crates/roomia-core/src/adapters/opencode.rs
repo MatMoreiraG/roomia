@@ -668,6 +668,7 @@ struct Costs {
 
 fn fetch_api(config: &Config) -> Option<ApiData> {
     let mut cmd = models::catalog_command("opencode", config);
+    cmd.current_dir(std::env::temp_dir());
     cmd.args(["api", "GET", "/api/model"]);
     models::capture_catalog(cmd, parse_api, CATALOG_TIMEOUT)
 }
@@ -819,6 +820,7 @@ fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option
         }
         let run = |args: &[&str]| {
             let mut cmd = Command::new("opencode");
+            cmd.current_dir(std::env::temp_dir());
             cmd.env("NO_COLOR", "1").args(args);
             config.env_args(&mut cmd, "opencode");
             let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
