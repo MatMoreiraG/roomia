@@ -732,11 +732,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     data(&mcp("job_dismiss", selector(&fail))?);
     data(&call("nothing unread", false)?);
 
-    let waiting = data(&call("read by MCP wait", true)?)["id"].clone();
-    let waiting = selector(&waiting);
-    let args = json!({"ids": [waiting["id"]], "timeout_seconds": 5});
-    let reply = data(&mcp("job_wait", args)?);
-    assert_eq!(reply["finished"][0]["result"]["text"], "Finished.");
+    let waiting = data(&call("read by MCP result", true)?)["id"].clone();
+    wait_until_settled(&room, waiting.as_str().unwrap())?;
+    let reply = data(&mcp("job_result", selector(&waiting))?);
+    assert_eq!(reply["text"], "Finished.");
     let waiting = data(&call("read by CLI wait", true)?)["id"].clone();
     let selector = selector(&waiting);
     let output = cli(&room, dir.path())
@@ -3328,148 +3327,6 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
 }
 
 #[test]
-fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Result<()> {
-    let dir = fixture_dir()?;
-    let room = Room::init(dir.path().join("room"))?;
-    let jobs = roomia_core::jobs::Jobs::new(&room);
-    let handoff = |task: &str| -> Result<String> {
-        jobs.gemini_handoff(&room, task)?;
-        Ok(jobs
-            .overview()?
-            .into_iter()
-            .find(|job| job["task"] == task)
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned())
-    };
-    let finish = |id: &str| {
-        fs::write(
-            room.path()
-                .join(format!("deliverables/handoff/{id}.result.md")),
-            "Reviewed.",
-        )
-    };
-    let first = handoff("first")?;
-    let second = handoff("second")?;
-    let wait = tool(
-        1,
-        "job_wait",
-        json!({"ids":[first, second], "timeout_seconds":5}),
-    );
-    let mut child = mcp(&room, dir.path())?;
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    writeln!(input, "{wait}")?;
-    writeln!(input, "{}", request(2, "ping", json!({})))?;
-    assert_eq!(response(&mut output)?["id"], 2);
-    finish(&second)?;
-    let ready = data(&response(&mut output)?);
-    assert_eq!(ready["finished"][0]["id"], second);
-    assert_eq!(ready["finished"][0]["result"]["text"], "Reviewed.");
-    assert_eq!(ready["pending"], json!([format!("id {first}")]));
-
-    let pending = transcript(
-        &room,
-        dir.path(),
-        &[tool(
-            3,
-            "job_wait",
-            json!({"ids":[second, first], "timeout_seconds":1}),
-        )],
-        false,
-    )?;
-    assert_eq!(data(&pending[0])["finished"], json!([]));
-    assert_eq!(data(&pending[0])["already_delivered"], json!([second]));
-    assert_eq!(data(&pending[0])["pending"], ready["pending"]);
-    assert_eq!(data(&pending[0])["timed_out"], true);
-    assert!(data(&pending[0])["waited_seconds"].as_f64().unwrap() >= 1.0);
-    assert_eq!(data(&pending[0])["pending_status"][0]["status"], "handoff");
-
-    writeln!(
-        input,
-        "{}",
-        tool(
-            7,
-            "job_wait",
-            json!({"ids":ready["pending"], "timeout_seconds":5})
-        )
-    )?;
-    writeln!(
-        input,
-        "{}",
-        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}})
-    )?;
-    writeln!(input, "{}", request(8, "ping", json!({})))?;
-    assert_eq!(response(&mut output)?["id"], 8);
-    // Through the CLI, whose cleared environment is the leader's: an in-process `jobs.cancel`
-    // confirms itself only when the test runner is not itself a job (`ROOMIA_ROLE` unset), and
-    // the room's own check runs inside one.
-    let cancelled = cli(&room, dir.path())
-        .args(["job", "cancel", &format!("id {first}")])
-        .output()?;
-    assert!(
-        cancelled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&cancelled.stderr)
-    );
-    drop(input);
-    assert!(child.wait()?.success());
-    let mut trailing = String::new();
-    assert_eq!(output.read_line(&mut trailing)?, 0, "{trailing}");
-
-    let third = handoff("third")?;
-    finish(&third)?;
-    let replies = transcript(
-        &room,
-        dir.path(),
-        &[
-            tool(4, "room_status", json!({"compact":true})),
-            tool(
-                5,
-                "job_wait",
-                json!({"ids":[first, second, third, third], "timeout_seconds":0}),
-            ),
-            tool(6, "room_status", json!({"compact":true})),
-        ],
-        false,
-    )?;
-    let status = data(&replies[0]);
-    assert!(status.get("board").is_none() && status.get("minutes").is_none());
-    assert_eq!(status["board_path"], json!(room.path().join("board.md")));
-    assert_eq!(status["jobs"], json!([]));
-    // The cancel confirmed itself, so only the third finish is still unread.
-    let unread = status["unread_jobs"].as_array().unwrap();
-    assert_eq!(unread.len(), 1, "{unread:?}");
-    assert!(unread.iter().any(|job| job["id"] == third));
-    let batch = data(&replies[1]);
-    assert_eq!(batch["pending"], json!([]));
-    assert_eq!(batch["already_delivered"], json!([first, second]));
-    let finished = batch["finished"].as_array().unwrap();
-    assert_eq!(finished.len(), 1);
-    assert_eq!(finished[0]["status"], "done");
-    assert_eq!(data(&replies[2])["unread_jobs"], json!([]));
-
-    let again = transcript(
-        &room,
-        dir.path(),
-        &[
-            tool(9, "job_wait", json!({"ids":[first, third]})),
-            tool(10, "job_result", json!({"id":third,"full":true})),
-        ],
-        false,
-    )?;
-    let repeat = data(&again[0]);
-    assert_eq!(repeat["finished"], json!([]));
-    assert_eq!(repeat["pending"], json!([]));
-    assert_eq!(repeat["already_delivered"], json!([first, third]));
-    assert!(repeat.get("timed_out").is_none());
-    assert!(repeat["note"].as_str().unwrap().contains("job_result"));
-    assert_eq!(data(&again[1])["text"], "Reviewed.");
-    Ok(())
-}
-
-#[test]
 fn reports_idle_finishes_on_the_next_interaction() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -3490,7 +3347,7 @@ fn reports_idle_finishes_on_the_next_interaction() -> Result<()> {
     let instructions = initial["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("cannot wake an idle leader"));
     assert!(instructions.contains("On your next interaction"));
-    assert!(instructions.contains("active job_wait"));
+    assert!(instructions.contains("Run awaitmail to wait for mail"));
 
     fs::write(
         room.path()
@@ -6136,11 +5993,6 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
             .iter()
             .any(|event| { event["kind"] == "review" && event["job"] == id })
     );
-    let waiting = data(&mcp(
-        "job_wait",
-        json!({"ids": [id], "timeout_seconds": 0}),
-    )?);
-    assert_eq!(waiting["waiting_for_review"], json!([id]));
 
     let approve = |receipt| {
         mcp(
@@ -10403,7 +10255,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             }),
         )
     };
-    let wait = |id, job| tool(id, "job_wait", json!({"ids":[job], "timeout_seconds":5}));
+    let result = |id, job| tool(id, "job_result", json!({"id": format!("id {job}")}));
     for (override_cache, expected) in [
         (false, "no model list available to verify \"new-model\""),
         (
@@ -10425,10 +10277,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             started["warning"].as_str().unwrap().contains(expected),
             "{started}"
         );
-        let reply = transcript(&room, home, &[wait(2, started["id"].clone())], false)?;
-        let waited = data(&reply[0]);
-        let result = &waited["finished"][0]["result"];
-        assert_eq!(result["text"], "done", "{waited}");
+        wait_until_settled(&room, started["id"].as_str().unwrap())?;
+        let reply = transcript(&room, home, &[result(2, started["id"].clone())], false)?;
+        let result = data(&reply[0]);
+        assert_eq!(result["text"], "done", "{result}");
         assert!(
             result["warning"].as_str().unwrap().contains(expected),
             "{result}"
