@@ -183,6 +183,8 @@ pub fn command_language(command: &str) -> &'static str {
 pub struct Gate {
     pub dir: PathBuf,
     pub policy: Policy,
+    /// Most gate commands that may run at once across the room; 0 means no cap.
+    pub max_parallel: usize,
 }
 
 impl Gate {
@@ -268,18 +270,25 @@ pub fn running_gates(gate: &Gate) -> usize {
 }
 
 /// Reads the ledger, decides and writes this process's entry while holding the ledger lock, so
-/// two gates cannot both pass the check. With no snapshot the command is admitted.
+/// two gates cannot both pass the check. The parallel cap is enforced even without a snapshot;
+/// with no snapshot, memory and pressure checks are skipped.
 fn try_admit(
     dir: &Path,
     snapshot: Option<&Snapshot>,
     cost: &Cost,
     policy: &Policy,
+    max_parallel: usize,
 ) -> io::Result<Result<Reservation, String>> {
     fs::create_dir_all(dir)?;
     let lock = roomia_platform::fs::open_dir_lock(dir)?;
     lock.lock_file()?;
     let _lock = UnlockOnDrop(lock);
     let (reserved_mb, running) = live_entries(dir, birth)?;
+    if max_parallel > 0 && running > 0 && running >= max_parallel {
+        return Ok(Err(format!(
+            "waiting for a gate slot, {running} running, limit {max_parallel}"
+        )));
+    }
     if let Some(snapshot) = snapshot
         && let Decision::Wait { reason } = admit(snapshot, reserved_mb, cost, policy, running)
     {
@@ -319,7 +328,13 @@ pub fn acquire(
             return Admission::Cancelled;
         }
         let snapshot = snapshot().ok();
-        match try_admit(&gate.dir, snapshot.as_ref(), cost, &gate.policy) {
+        match try_admit(
+            &gate.dir,
+            snapshot.as_ref(),
+            cost,
+            &gate.policy,
+            gate.max_parallel,
+        ) {
             Ok(Ok(reservation)) => return Admission::Admitted(Some(reservation)),
             Ok(Err(reason)) => waiting(&reason),
             Err(_) => return Admission::Admitted(None),
@@ -395,6 +410,52 @@ mod tests {
             ),
             Decision::Admit
         );
+    }
+
+    #[test]
+    fn refuses_at_max_parallel_cap_and_admits_when_uncapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = gate(dir.path());
+        let snapshot = Snapshot {
+            mem_available_mb: 32_768,
+            cpu_pressure_avg10: 0.0,
+            mem_pressure_avg10: 0.0,
+        };
+        let cost = default_cost("rust");
+        let (mut first, _) = other_gate(&gate, 1024);
+        let (mut second, _) = other_gate(&gate, 1024);
+
+        let refused = try_admit(&gate.dir, Some(&snapshot), &cost, &gate.policy, 2).unwrap();
+        let uncapped = try_admit(&gate.dir, Some(&snapshot), &cost, &gate.policy, 0).unwrap();
+
+        first.kill().unwrap();
+        first.wait().unwrap();
+        second.kill().unwrap();
+        second.wait().unwrap();
+
+        let reason = refused.unwrap_err();
+        assert!(reason.contains("gate slot"), "{reason}");
+        assert!(uncapped.is_ok());
+    }
+
+    #[test]
+    fn admits_first_command_regardless_of_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = gate(dir.path());
+        let tight = Snapshot {
+            mem_available_mb: 0,
+            cpu_pressure_avg10: 100.0,
+            mem_pressure_avg10: 100.0,
+        };
+        let admitted = try_admit(
+            &gate.dir,
+            Some(&tight),
+            &default_cost("rust"),
+            &gate.policy,
+            1,
+        )
+        .unwrap();
+        assert!(admitted.is_ok());
     }
 
     #[test]
@@ -507,6 +568,7 @@ mod tests {
         Gate {
             dir: dir.join("admission"),
             policy: Policy::default(),
+            max_parallel: 0,
         }
     }
 

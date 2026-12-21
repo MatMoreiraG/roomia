@@ -736,6 +736,8 @@ impl CheckPolicy {
 pub struct AdmissionPolicy {
     pub enabled: bool,
     pub policy: crate::admission::Policy,
+    /// Shared from `[merge] max_parallel_gates` so `gate` enforces the cap atomically.
+    pub max_parallel: usize,
 }
 
 impl Default for AdmissionPolicy {
@@ -743,6 +745,7 @@ impl Default for AdmissionPolicy {
         Self {
             enabled: true,
             policy: Default::default(),
+            max_parallel: default_max_parallel_gates(),
         }
     }
 }
@@ -766,6 +769,7 @@ impl AdmissionPolicy {
         self.enabled.then(|| crate::admission::Gate {
             dir: room.join("admission"),
             policy: self.policy.clone(),
+            max_parallel: self.max_parallel,
         })
     }
 }
@@ -1023,6 +1027,7 @@ impl RoomPolicy {
         let mut admission = field(&mut root, "admission")?.unwrap_or_default();
         policy.admission = AdmissionPolicy::take(&mut admission).context("[admission]")?;
         known_fields(&admission, "admission")?;
+        policy.admission.max_parallel = policy.merge.max_parallel_gates;
         let mut leader = field(&mut root, "leader")?.unwrap_or_default();
         policy.leader.require_model_reason = field(&mut leader, "require_model_reason")
             .context("[leader]")?
@@ -1869,13 +1874,16 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
         let gate = policy.admission.gate(room).unwrap();
         assert_eq!(gate.dir, Path::new("/room/admission"));
         assert_eq!(gate.policy.reserve_desktop_mb, 3072);
+        assert_eq!(gate.max_parallel, 2);
         let policy = RoomPolicy::parse(
-            "[admission]\nreserve_desktop_mb = 1000\nmax_cpu_pressure = 50.5\nmax_mem_pressure = 20\n",
+            "[merge]\nmax_parallel_gates = 3\n\
+             [admission]\nreserve_desktop_mb = 1000\nmax_cpu_pressure = 50.5\nmax_mem_pressure = 20\n",
         )?;
         let gate = policy.admission.gate(room).unwrap();
         assert_eq!(gate.policy.reserve_desktop_mb, 1000);
         assert_eq!(gate.policy.max_cpu_pressure, 50.5);
         assert_eq!(gate.policy.max_mem_pressure, 20.0);
+        assert_eq!(gate.max_parallel, 3);
         let policy = RoomPolicy::parse("[admission]\nenabled = false\n")?;
         assert_eq!(policy.admission.gate(room), None);
         assert!(error("[admission]\nunknown = 1").contains("unknown setting admission.unknown"));

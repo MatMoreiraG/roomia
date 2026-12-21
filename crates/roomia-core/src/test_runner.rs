@@ -2096,6 +2096,7 @@ mod tests {
             admission: Some(admission::Gate {
                 dir: room.join("admission"),
                 policy: admission::Policy::default(),
+                max_parallel: 0,
             }),
             ..opts(Duration::from_secs(10), false, 40)
         }
