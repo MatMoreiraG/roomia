@@ -96,7 +96,7 @@ Three agents edit three worktrees at once. Every job is its own commit, so `git 
 
 ### Chairs and worktrees
 
-A room has chairs, four by default (`chairs` under `[room]` in `room.toml`). A headless job takes the lowest free chair. If the room is full or the agent is busy, the job waits in the queue. You can also cap one agent with `chairs` in its `routing.toml` table. `roomia jobs` lists chairs and queued jobs, and `roomia job 3` shows the job in chair 3.
+A room has chairs (`chairs` under `[room]` in `room.toml`; unset, it is one or two, depending on the machine's memory and CPU threads). A headless job takes the lowest free chair. If the room is full or the agent is busy, the job waits in the queue. You can also cap one agent with `chairs` in its `routing.toml` table. `roomia jobs` lists chairs and queued jobs, and `roomia job 3` shows the job in chair 3.
 
 In a Git workspace, each writing job gets its own worktree by default. Agents can't step on each other's files, and nothing they do touches your checkout until it lands. The first time, roomia tells you how much disk one checkout takes. Set `worktrees = false` under `[workspace]` or pass `--worktree=false` for one call to share your checkout instead. Calls then take locks on it.
 
@@ -165,7 +165,7 @@ Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go 
 | Antigravity (agy), free tier | large reviews and long-context reading | A weekly quota, read from the CLI's own `/usage`. Each call costs about 1% of the week in fixed overhead (about 10k tokens), so a few big calls beat many small ones. One agy account for now: agy keeps its login in a fixed folder and has no setting for another one. |
 | Copilot, free plan | jobs that fit its role | 200 AI credits a month, read from `gh api copilot_internal/user`. |
 | Local model (llama.cpp) | backlog chores, summaries, classification overnight | No quota, only your power bill. A 32k context window and slow. |
-| Devin, free plan | well-scoped edits and reading when the others are busy | A daily and a weekly allowance, read from the CLI's own `/usage` screen. On the free plan only the SWE flash model (`swe-2-flash`) and the CLI default work; the other models answer that they need Pro. |
+| Devin, free plan | well-scoped edits and reading when the others are busy | A daily and a weekly allowance, read from the CLI's own `/usage` screen. On the free plan only the SWE flash models (`swe-2-flash` and `swe-2-flash-medium`) and the CLI default work; the other models answer that they need Pro. |
 
 The Cursor CLI is now Grok Build. Its Free plan reports one usage percent from `agent usage` and a monthly reset date. That percent is what is used, measured by making one small call and reading it again (2% became 3%). The Free plan accepts only the model `grok-4.7-medium` and refuses `auto`. roomia reads the usage screen at most every 10 minutes. Cursor publishes no token allowance for the Free plan, so no absolute number is given. A usage-limit failure counts as a limit, as for the other agents.
 
@@ -243,7 +243,7 @@ See [INSTALL.md](INSTALL.md) for the full guide, other distributions and a first
 
 ## Why
 
-Faster, because the work runs in parallel. Four jobs at once by default, each on the window of its own subscription. Tests go to one agent, docs to another, a review to a third, and the leader keeps working while they run.
+Faster, because the work runs in parallel. Several jobs at once (the chair count is yours to set), each on the window of its own subscription. Tests go to one agent, docs to another, a review to a third, and the leader keeps working while they run.
 
 Cleaner, because every job starts from nothing. A called agent gets a fresh session: the task, a pointer to the room's notes and nothing else. It is the prompt every model would like to receive, and it is cheaper too.
 
