@@ -4,9 +4,9 @@
 //! and writes the user's answer into the same file. Nothing else answers: no terminal prompt, no
 //! flag. With the app closed the request expires; what that means is the card kind's
 //! `approvals.*` setting in settings.json ([`crate::settings::ApprovalTimeout`]), `deny` for the
-//! quota ask and role cards and `allow` for the model card. The effort card has no setting and
-//! always denies. The cap is never asked about; it stays a hard stop checked before any request
-//! is filed.
+//! quota ask and role cards and `allow` for the model and effort cards (the effort card follows
+//! `approvals.call_default`). The cap is never asked about; it stays a hard stop checked before
+//! any request is filed.
 //!
 //! One JSON file per request. Its state moves once, from pending to approved, denied or expired,
 //! under the folder lock, so an answer and the expiry cannot both win. A pending request past its
@@ -53,8 +53,8 @@ pub enum Kind {
     /// The call asks for a role above the agent's highest role.
     Role,
     /// The call asks for an effort above the account's default effort in `call_defaults`.
-    /// The no-answer outcome is fixed at deny: extra effort is extra spend, so it must not pass
-    /// unanswered.
+    /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default), the
+    /// same as for the model card; explicit deny cancels the call.
     Effort,
     /// The call overrides the account's default model or effort (`call_defaults`).
     /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default);

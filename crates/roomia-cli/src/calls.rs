@@ -212,6 +212,9 @@ pub struct Options {
     /// Why an effort above the account's default effort is needed; required for that approval.
     pub effort_reason: Option<String>,
     pub allow_unknown_model: bool,
+    /// Roomia's own callers (backlog worker, gardener, plan dispatch) leave this and `preset`
+    /// unset, so they take the account's `call_defaults` effort and never need an
+    /// `effort_reason`. A caller that sets either must also be able to give a reason.
     pub effort: Option<String>,
     /// Sets max_context, reply lines, effort and timeout together; a value passed wins.
     pub preset: Option<CallPreset>,
@@ -2265,8 +2268,8 @@ fn approve_role(
 
 /// An effort above the account's default effort starts only after the user approved it in the
 /// app, as for a role above the highest one: the leader's call files a request and waits up to
-/// 60 s. A denial refuses the call and no answer refuses it too (`timeout`, always deny:
-/// there is no setting for this card). Without an `effort_reason`, or with no one waiting on
+/// 60 s. A denial refuses the call and no answer follows the `approvals.call_default` setting
+/// (`timeout`, `allow` by default, as for the model card). Without an `effort_reason`, or with no one waiting on
 /// the call, it is refused before any spend, dry runs included. Roomia never lowers the effort
 /// by itself: the leader decides.
 fn approve_effort(

@@ -1031,7 +1031,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         })
     };
     let role_reason = json!({"type": "string", "description": "One or two lines explaining why a role above the agent's highest role is needed. Opens a 60 s approval card in the Roomia app; refused without it."});
-    let effort_reason = json!({"type": "string", "description": "One or two lines explaining why an effort above the account's default effort in call_defaults is needed. Opens a 60 s approval card in the Roomia app (cancelled if denied or unanswered); refused without it. An account with no default effort needs none."});
+    let effort_reason = json!({"type": "string", "description": format!("One or two lines explaining why an effort above the account's default effort in call_defaults is needed. Opens a 60 s approval card in the Roomia app (cancelled if denied; with no answer it is {}); refused without it. An account with no default effort needs none.", unanswered(roomia_core::call_approval::Kind::Effort))});
     let call_reason = json!({"type": "string", "description": "Optional. Why you are making the call. Kept with the job."});
     let model_reason = json!({"type": "string", "description": format!("One or two lines explaining why a model different from, or an effort below, the account's call_defaults is needed. Opens a 60 s approval card in the Roomia app (cancelled if denied; with no answer it is {}). Kept with the job.", unanswered(roomia_core::call_approval::Kind::CallDefault))});
     let call = tool(
