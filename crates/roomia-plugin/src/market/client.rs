@@ -569,7 +569,7 @@ mod tests {
     use super::*;
 
     const ENTRY: &str = "[[entries]]\nid = 'hello'\nname = 'Hello'\nversion = '1.0.0'\n\
-        source = 'https://192.0.2.1/repo'\n\
+        source = 'https://example.test/repo'\n\
         commit = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'\n\
         module_sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n";
 
