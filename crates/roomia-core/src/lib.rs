@@ -64,6 +64,7 @@ pub mod trust;
 pub mod vault;
 pub mod view;
 pub mod wake;
+pub mod wake_codex;
 pub mod worker;
 pub mod workspace;
 mod workspace_diff;
