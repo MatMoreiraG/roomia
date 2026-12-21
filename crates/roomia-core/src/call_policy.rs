@@ -109,6 +109,41 @@ pub fn check_call_default(
     }))
 }
 
+/// An effort above the account's default effort, which needs an `effort_reason` and an approval
+/// card of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffortAbove {
+    /// The effort in the account's `call_defaults`.
+    pub default: String,
+    /// The higher effort the call asks for.
+    pub requested: String,
+}
+
+impl EffortAbove {
+    /// Human-readable summary for the approval card and the dry-run preview.
+    pub fn detail(&self) -> String {
+        format!("effort {} (default {})", self.requested, self.default)
+    }
+}
+
+/// Whether `effort` is higher than the default effort of `default` (`call_defaults` in
+/// settings.json). It follows [`check_call_default`]: an account with no default, or a default
+/// with no effort, accepts any effort, and a call that names none asks for nothing. Levels
+/// compare in [`Effort`] order; a level that is not one of them is not "above" anything, so it
+/// stays with the `model_reason` rule of [`check_call_default`].
+pub fn effort_above_default(
+    default: Option<&crate::settings::CallDefault>,
+    effort: Option<&str>,
+) -> Option<EffortAbove> {
+    let want = default?.effort.as_deref()?;
+    let got = effort?;
+    let level = |name: &str| name.to_ascii_lowercase().parse::<Effort>().ok();
+    (level(got)? > level(want)?).then(|| EffortAbove {
+        default: want.to_owned(),
+        requested: got.to_owned(),
+    })
+}
+
 /// What the model and effort marks of an account say about one call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallVerdict {
@@ -1229,6 +1264,24 @@ mod tests {
             models: Vec::new(),
             approved_models: Vec::new(),
         }
+    }
+
+    #[test]
+    fn effort_above_default_needs_a_default_effort_and_a_higher_level() {
+        let medium = default_of(Some("sonnet"), Some("Medium"));
+        let above = effort_above_default(Some(&medium), Some("HIGH")).unwrap();
+        assert_eq!(above.detail(), "effort HIGH (default Medium)");
+        assert!(effort_above_default(Some(&medium), Some("max")).is_some());
+        // Same, lower, or no effort asks for nothing extra.
+        assert_eq!(effort_above_default(Some(&medium), Some("medium")), None);
+        assert_eq!(effort_above_default(Some(&medium), Some("low")), None);
+        assert_eq!(effort_above_default(Some(&medium), None), None);
+        // No default, or a default without an effort, accepts any effort.
+        assert_eq!(effort_above_default(None, Some("max")), None);
+        let model_only = default_of(Some("sonnet"), None);
+        assert_eq!(effort_above_default(Some(&model_only), Some("max")), None);
+        // A level that is not an effort name stays with the model_reason rule.
+        assert_eq!(effort_above_default(Some(&medium), Some("turbo")), None);
     }
 
     #[test]

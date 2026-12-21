@@ -220,14 +220,19 @@ enum Action {
         /// Model to use instead of the account's default model.
         #[arg(long)]
         model: Option<String>,
-        /// One or two lines explaining why a model or effort different from the account's
-        /// call_defaults is needed. Kept with the job.
+        /// One or two lines explaining why a model different from, or an effort below, the
+        /// account's call_defaults is needed. Kept with the job.
         #[arg(long)]
         model_reason: Option<String>,
         /// One or two lines explaining why a role above the agent's highest role is needed.
         /// Opens a 60 s approval card in the Roomia app; refused without it.
         #[arg(long)]
         role_reason: Option<String>,
+        /// One or two lines explaining why an effort above the account's default effort in
+        /// call_defaults is needed. Opens a 60 s approval card in the Roomia app; refused
+        /// without it.
+        #[arg(long)]
+        effort_reason: Option<String>,
         /// Use a model missing from the provider cache. Room-configured model lists still apply.
         #[arg(long)]
         allow_unknown_model: bool,
@@ -1812,6 +1817,7 @@ fn run(
             model,
             model_reason,
             role_reason,
+            effort_reason,
             allow_unknown_model,
             role,
             effort,
@@ -1841,6 +1847,7 @@ fn run(
             model,
             model_reason,
             role_reason,
+            effort_reason,
             allow_unknown_model,
             role,
             effort,
@@ -3108,6 +3115,7 @@ fn call_command(
     model: Option<String>,
     model_reason: Option<String>,
     role_reason: Option<String>,
+    effort_reason: Option<String>,
     allow_unknown_model: bool,
     role: Option<String>,
     effort: Option<String>,
@@ -3167,6 +3175,7 @@ fn call_command(
             model,
             model_reason,
             role_reason,
+            effort_reason,
             allow_unknown_model,
             role,
             effort,

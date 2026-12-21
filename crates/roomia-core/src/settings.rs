@@ -195,7 +195,7 @@ mod accounts_wrapper {
 
 /// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
 /// rows.
-pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (cancelled if denied; with no answer the `approvals.call_default` setting decides, `allow` by default); without `model_reason` it is refused. Models listed in `approved_models` skip `model_reason` and the approval card when called at the account's default effort (or no effort). Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"provider/model\", \"provider/model#variant\"]}}`: a call that names no model takes the first one whose provider is available.";
+pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or a lower effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (cancelled if denied; with no answer the `approvals.call_default` setting decides, `allow` by default); without `model_reason` it is refused. A call that names an effort above the account's default effort must add `--effort-reason` (MCP `effort_reason`) instead: it opens the same approval card, with the same 60 s wait and the same `approvals.call_default` outcome when nobody answers; without `effort_reason` it is refused. An account with no default effort accepts any effort. Models listed in `approved_models` skip `model_reason` and the approval card when called at the account's default effort (or no effort). Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"provider/model\", \"provider/model#variant\"]}}`: a call that names no model takes the first one whose provider is available.";
 
 /// The ordered model list of OpenCode, the only `call_defaults` value that is not text.
 pub const OPENCODE_MODELS_KEY: &str = "call_defaults.opencode.models";
@@ -436,7 +436,8 @@ pub enum ApprovalTimeout {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Approvals {
-    /// The card a call opens for a model or effort off `call_defaults` (`model_reason`).
+    /// The card a call opens for a model off `call_defaults` or an effort below it
+    /// (`model_reason`), and for an effort above it (`effort_reason`).
     pub call_default: ApprovalTimeout,
     /// The card a leader's call at a quota ask level opens.
     pub quota_ask: ApprovalTimeout,
@@ -465,6 +466,8 @@ impl Approvals {
             Kind::CallDefault => self.call_default,
             Kind::QuotaAsk => self.quota_ask,
             Kind::Role => self.role,
+            // The effort card has no setting of its own: it follows the model card.
+            Kind::Effort => self.call_default,
             Kind::Other => ApprovalTimeout::Deny,
         }
     }
@@ -1056,7 +1059,7 @@ pub const FIELDS: &[Field] = &[
         label: "Model override card",
         kind: Kind::Choice(&["allow", "deny"]),
         applies: Applies::Live,
-        help: "What the approval card for a model or effort override does when nobody answers within 60 s: `allow` lets the call go ahead (the default), `deny` refuses it. An explicit answer always wins; the leader adapts to the outcome either way.",
+        help: "What the approval card for a model override, a lower effort or an effort above the account's default does when nobody answers within 60 s: `allow` lets the call go ahead (the default), `deny` refuses it. An explicit answer always wins; the leader adapts to the outcome either way.",
         advanced: false,
     },
     Field {
@@ -3514,6 +3517,7 @@ report = false
             (Kind::CallDefault, ApprovalTimeout::Allow),
             (Kind::QuotaAsk, ApprovalTimeout::Deny),
             (Kind::Role, ApprovalTimeout::Deny),
+            (Kind::Effort, ApprovalTimeout::Allow),
             (Kind::Other, ApprovalTimeout::Deny),
         ] {
             assert_eq!(approvals.timeout(kind), want);
@@ -3546,6 +3550,16 @@ report = false
                 .approvals
                 .clone();
             assert_eq!(approvals.timeout(kind), flipped, "{key}");
+            // The effort card has no key of its own and follows the model card.
+            assert_eq!(
+                approvals.timeout(Kind::Effort),
+                if kind == Kind::CallDefault {
+                    flipped
+                } else {
+                    ApprovalTimeout::Allow
+                },
+                "{key}"
+            );
             for other in [Kind::CallDefault, Kind::QuotaAsk, Kind::Role] {
                 if other != kind {
                     assert_eq!(

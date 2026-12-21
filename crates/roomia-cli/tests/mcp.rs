@@ -590,6 +590,27 @@ fn answer_call_default_request(
     })
 }
 
+fn answer_effort_request(
+    room: &Path,
+    answer: call_approval::Answer,
+) -> std::thread::JoinHandle<Result<call_approval::Request>> {
+    let room = room.to_owned();
+    std::thread::spawn(move || {
+        for _ in 0..3000 {
+            let pending = call_approval::pending(&room, Utc::now());
+            if let Some(request) = pending
+                .into_iter()
+                .find(|request| request.kind == call_approval::Kind::Effort)
+            {
+                call_approval::answer(&room, &request.id, answer, "test")?;
+                return Ok(request);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        anyhow::bail!("no effort request was filed")
+    })
+}
+
 #[test]
 fn leader_model_override_needs_model_reason_and_approval_from_call_defaults() -> Result<()> {
     let dir = fixture_dir()?;
@@ -680,6 +701,121 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         "{}",
         content(&effort_refusal)
     );
+    Ok(())
+}
+
+#[test]
+fn leader_effort_above_the_default_needs_effort_reason_and_approval() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\nmodels = ['default-model']\n",
+    )?;
+    write_call_defaults(
+        dir.path(),
+        json!({"codex": {"model": "default-model", "effort": "medium"}}),
+    )?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"fixture"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )?;
+    roomia_core::make_test_program(&fake)?;
+    let mcp = |name, args| -> Result<Value> {
+        Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    let no_jobs =
+        || -> Result<bool> { Ok(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty()) };
+    let missing = "codex asks for effort high, above its default effort medium. Add an effort_reason with one or two lines explaining why this effort is needed.";
+    let mut args = json!({
+        "plan": "none", "reason": OUTSIDE_REASON, "agent": "codex",
+        "task": "Review the patch", "effort": "high",
+    });
+
+    // Without an effort_reason the call is refused before any spend and no card opens. A
+    // model_reason does not stand in for it.
+    for extra in [json!({}), json!({"model_reason": "Needs more depth."})] {
+        let mut refused = args.clone();
+        refused
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let refusal = mcp("call_agent", refused)?;
+        assert_eq!(refusal["result"]["isError"], true);
+        assert!(content(&refusal).contains(missing), "{}", content(&refusal));
+    }
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    assert!(no_jobs()?);
+
+    // A dry run lists the same refusal, and with the reason the approval it would wait for,
+    // without filing a card or starting a job.
+    let mut dry = args.clone();
+    dry["dry_run"] = true.into();
+    let preview = data(&mcp("call_agent", dry.clone())?);
+    assert!(
+        preview["refusals"].to_string().contains(missing),
+        "{preview}"
+    );
+    dry["effort_reason"] = "The patch crosses two crates.".into();
+    let preview = data(&mcp("call_agent", dry)?);
+    assert_eq!(preview["refusals"], json!([]), "{preview}");
+    assert!(
+        preview["asks"]
+            .to_string()
+            .contains("effort high is above its default effort medium"),
+        "{preview}"
+    );
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    assert!(no_jobs()?);
+
+    // With the reason, an explicit Deny cancels the call without creating a job.
+    let effort_reason = "The patch crosses two crates.\nThe chain of checks is long.";
+    args["effort_reason"] = effort_reason.into();
+    let user = answer_effort_request(room.path(), call_approval::Answer::Deny);
+    let denied = mcp("call_agent", args.clone())?;
+    let asked = user.join().unwrap()?;
+    assert_eq!(asked.account, "codex");
+    assert_eq!(asked.detail, "effort high (default medium)");
+    assert_eq!(asked.reason.as_deref(), Some(effort_reason));
+    assert_eq!(denied["result"]["isError"], true);
+    let text = content(&denied);
+    assert!(
+        text.contains("DENIED") && text.contains("Do not repeat"),
+        "{text}"
+    );
+    assert!(no_jobs()?);
+
+    // With the reason and Approve, the call runs at the requested effort.
+    let user = answer_effort_request(room.path(), call_approval::Answer::Approve);
+    let started = data(&mcp("call_agent", args.clone())?);
+    user.join().unwrap()?;
+    assert_eq!(started["effort"], "high");
+
+    // The default effort needs no reason and no card; a lower one still needs a model_reason.
+    args.as_object_mut().unwrap().remove("effort_reason");
+    args["effort"] = "medium".into();
+    data(&mcp("call_agent", args.clone())?);
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    args["effort"] = "low".into();
+    let lower = mcp("call_agent", args.clone())?;
+    assert_eq!(lower["result"]["isError"], true);
+    assert!(
+        content(&lower).contains("add a model_reason"),
+        "{}",
+        content(&lower)
+    );
+
+    // An account with no default effort accepts any effort.
+    write_call_defaults(dir.path(), json!({"codex": {"model": "default-model"}}))?;
+    args["effort"] = "high".into();
+    data(&mcp("call_agent", args)?);
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
     Ok(())
 }
 
