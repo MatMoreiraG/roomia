@@ -3297,7 +3297,18 @@ impl Jobs {
         borrower.status = Status::Running;
         borrower.started = Utc::now();
         self.save(&lender)?;
-        self.save(borrower)?;
+        if let Err(error) = self.save(borrower) {
+            // The borrower's record could not be saved after the chair left the lender: put the
+            // chair back so it is not lost between the two records, then return the borrower's
+            // error. A failed restore is attached to that error.
+            lender.chair = borrower.chair.take();
+            if let Err(restore) = self.save(&lender) {
+                return Err(error.context(format!(
+                    "could not return the chair to {holder}: {restore:#}"
+                )));
+            }
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -10290,6 +10301,26 @@ mod tests {
             fs::metadata(jobs.path(existing_id, "run")?)?.mode() & 0o777,
             0o600
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lend_chair_returns_the_chair_when_the_borrower_cannot_be_saved() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let _lock = jobs.lock()?;
+        seated(&jobs, "holder", 2)?;
+        // `save` rejects this id, so the lender is written but the borrower's write fails and
+        // the chair has to go back to the lender.
+        let mut borrower =
+            Job::queued("bad id".into(), "codex", &Config::default(), "", process::id());
+        let error = jobs.lend_chair("holder", &mut borrower).unwrap_err();
+        assert!(error.to_string().contains("invalid job id"), "{error:#}");
+        assert!(borrower.chair.is_none());
+        let lender = jobs.read("holder")?;
+        assert_eq!(lender.chair, Some(2));
+        assert_eq!(lender.status, Status::Running);
         Ok(())
     }
 }
