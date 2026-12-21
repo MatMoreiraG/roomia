@@ -600,8 +600,14 @@ impl Broker {
                     .fetch(scope, &manifest.id, config, request, &mut audit)
             })
         };
-        self.log.append(audit.entry(&result, decision))?;
-        self.log.flush()?;
+        let entry = audit.entry(&result, decision);
+        if entry.kind == Kind::Refuse {
+            // A refused fetch counts against the same per-session cap as `refuse`.
+            self.append_refusal(entry)?;
+        } else {
+            self.log.append(entry)?;
+            self.log.flush()?;
+        }
         write_frame(
             output,
             &Request::ImportResult(result.map(ImportValue::NetResponse)),
@@ -627,18 +633,24 @@ impl Broker {
     }
 
     fn refuse(&mut self, call: &str, decision: Decision, result: &str) -> Result<()> {
+        self.append_refusal(
+            Entry::new(Kind::Refuse, call)
+                .decision(decision)
+                .result(result),
+        )
+    }
+
+    /// Log a refusal under the per-session cap that both refusal paths share. Once the cap
+    /// is reached, one final record replaces it and every later refusal is dropped.
+    fn append_refusal(&mut self, entry: Entry) -> Result<()> {
         if self.refusals > MAX_REFUSALS {
             return Ok(());
         }
         let entry = if self.refusals == MAX_REFUSALS {
             // One final record for the session, then stop appending refusals.
-            Entry::new(Kind::Refuse, call)
-                .decision(decision)
-                .result("further refusals dropped")
+            entry.result("further refusals dropped")
         } else {
-            Entry::new(Kind::Refuse, call)
-                .decision(decision)
-                .result(result)
+            entry
         };
         self.refusals += 1;
         self.log.append(entry)?;
@@ -1788,6 +1800,31 @@ mod tests {
                 .iter()
                 .all(|record| record.kind == Kind::Refuse && record.result == "denied")
         );
+        assert_eq!(records[MAX_REFUSALS].kind, Kind::Refuse);
+        assert_eq!(records[MAX_REFUSALS].result, "further refusals dropped");
+        Ok(())
+    }
+
+    #[test]
+    fn net_refusals_share_the_refusal_cap_per_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut broker = broker(dir.path());
+        // One refusal through the broker path, then the rest through the net path.
+        broker.refuse("net.fetch", Decision::Denied, "denied")?;
+        broker.common.set_revocations(revoked_index(dir.path()));
+        for _ in 0..MAX_REFUSALS + 10 {
+            assert!(denial_text(post(&mut broker)).contains("revoked"));
+        }
+        broker.log.close()?;
+        let records = show(dir.path(), "hello", &Filter::default())?.records;
+        assert_eq!(records.len(), MAX_REFUSALS + 1);
+        assert_eq!(records[0].result, "denied");
+        assert!(
+            records[..MAX_REFUSALS]
+                .iter()
+                .all(|record| record.kind == Kind::Refuse)
+        );
+        assert_eq!(records[1].args, "method=POST host=off-list.example");
         assert_eq!(records[MAX_REFUSALS].kind, Kind::Refuse);
         assert_eq!(records[MAX_REFUSALS].result, "further refusals dropped");
         Ok(())
