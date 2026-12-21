@@ -350,8 +350,9 @@ Rules the broker applies, whatever the plugin sends:
     the NAT64 prefixes `64:ff9b::/96` and `64:ff9b:1::/48`, and IPv4-mapped IPv6
     (`::ffff:0:0/96`). For a mapped address the broker checks the inner IPv4 address against the
     whole list, so `::ffff:127.0.0.1` is refused like `127.0.0.1`.
-  - Port 443 only. Another port is allowed only when the manifest lists that exact `host:port` in
-    `hosts`. `not built yet`.
+  - Port 443 only by default. A bare hostname in `hosts` allows port 443 only (default or explicit
+    `:443`). A `host:port` entry (port `1`–`65535`) allows that exact port on that host, and not
+    443 unless 443 is also listed. The rule applies to the initial URL and every redirect target.
   - A `Host` header from the plugin refuses the request with `invalid`. The broker sets `Host`
     from the checked URL.
   - On a redirect to another host, the broker strips `Authorization` and `Cookie` before following

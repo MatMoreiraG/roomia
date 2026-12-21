@@ -443,10 +443,8 @@ impl Permissions {
             net: fields.scoped("net", has(&dangerous, "net"), |scope| Net {
                 hosts: scope.list("hosts", true, true, |host| {
                     rule(
-                        !host.contains(['/', '\\', '?', '#', '@', '*', '%'])
-                            && !host.chars().any(char::is_whitespace)
-                            && Host::parse(host).is_ok(),
-                        "Use a hostname or IP address without a URL, port or wildcard.",
+                        parse_host_entry(host).is_some(),
+                        "Use a hostname with an optional :port, without a URL, IP address or wildcard.",
                     )
                 }),
                 requests_per_minute: scope
@@ -607,6 +605,28 @@ fn pinned_toolchain(value: &str) -> bool {
     value
         .rsplit_once(' ')
         .is_some_and(|(tool, version)| !tool.trim().is_empty() && api_version(version))
+}
+
+pub(crate) fn parse_host_entry(entry: &str) -> Option<(String, u16)> {
+    if entry.contains(['/', '\\', '?', '#', '@', '*', '%'])
+        || entry.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (host, port) = match entry.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            (host, port.parse::<u16>().ok()?)
+        }
+        None => (entry, 443),
+    };
+    match Host::parse(host) {
+        Ok(Host::Domain(domain)) => Some((domain, port)),
+        _ => None,
+    }
 }
 
 pub(crate) fn valid_id(id: &str) -> Rule {
@@ -939,6 +959,84 @@ impl<'a, 'p> Fields<'a, 'p> {
                     suggestion,
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest_with_hosts(hosts: &[&str]) -> Result<Manifest, Vec<Problem>> {
+        let entries = hosts
+            .iter()
+            .map(|host| format!("{host:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            r#"
+schema = 1
+id = "net-test"
+name = "Net Test"
+version = "0.1.0"
+kind = "connector"
+description = "Test manifest for net host rules."
+code_license = "MIT"
+api = "0.1"
+platforms = ["linux"]
+module = "plugin.wasm"
+module_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[permissions]
+dangerous = ["net"]
+
+[permissions.net]
+hosts = [{entries}]
+requests_per_minute = 10
+megabytes_per_day = 5
+"#
+        );
+        Manifest::parse(Path::new(FILE_NAME), &text)
+    }
+
+    #[test]
+    fn net_hosts_accept_domains_with_optional_ports() {
+        let manifest = manifest_with_hosts(&[
+            "api.example.com",
+            "api.example.com:443",
+            "api.example.com:8443",
+            "API.Example.COM:1",
+            "max-port.example.com:65535",
+        ])
+        .unwrap();
+        assert_eq!(manifest.permissions.net.unwrap().hosts.len(), 5);
+    }
+
+    #[test]
+    fn net_hosts_reject_invalid_ports_ip_literals_urls_wildcards_and_whitespace() {
+        for invalid in [
+            "api.example.com:0",
+            "api.example.com:0443",
+            "api.example.com:65536",
+            "api.example.com:abc",
+            "api.example.com:",
+            ":8443",
+            "api.example.com:8443:9443",
+            "127.0.0.1",
+            "127.0.0.1:8443",
+            "[::1]",
+            "[::1]:8443",
+            "https://api.example.com",
+            "*.example.com",
+            "api.example.com ",
+        ] {
+            let problems = manifest_with_hosts(&[invalid]).unwrap_err();
+            assert_eq!(problems.len(), 1, "{invalid}");
+            assert!(
+                problems[0].message.contains("permissions.net.hosts"),
+                "{invalid}: {}",
+                problems[0].message
+            );
         }
     }
 }

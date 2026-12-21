@@ -335,15 +335,29 @@ fn checked_host<'a>(url: &'a Url, scope: &manifest::Net) -> Result<&'a str> {
     let Some(Host::Domain(host)) = url.host() else {
         return Err(denied("IP literals are not permitted"));
     };
-    if host.len() > 253
-        || !scope
-            .hosts
-            .iter()
-            .any(|entry| matches!(Host::parse(entry), Ok(Host::Domain(listed)) if listed == host))
-    {
+    if host.len() > 253 {
         return Err(denied("host is not listed in the manifest"));
     }
-    Ok(host)
+    let port = url
+        .port_or_known_default()
+        .expect("HTTPS has a default port");
+    let mut host_listed = false;
+    for entry in &scope.hosts {
+        let Some((listed_host, listed_port)) = manifest::parse_host_entry(entry) else {
+            continue;
+        };
+        if listed_host == host {
+            if listed_port == port {
+                return Ok(host);
+            }
+            host_listed = true;
+        }
+    }
+    if host_listed {
+        Err(denied("port is not listed in the manifest"))
+    } else {
+        Err(denied("host is not listed in the manifest"))
+    }
 }
 
 fn public_address(ip: IpAddr) -> bool {
@@ -952,7 +966,7 @@ mod tests {
                         "mixed.test",
                     ]
                     .into_iter()
-                    .map(str::to_owned)
+                    .map(|host| format!("{host}:{port}"))
                     .collect(),
                     requests_per_minute: 99,
                     megabytes_per_day: 100,
@@ -1045,6 +1059,14 @@ mod tests {
                 stream.write_all(b"HTTP/1.1 201 Created\r\nX-Test: yes\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").unwrap();
             }
             "/redirect-off-list" => stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://unlisted.test/\r\nContent-Length: 0\r\n\r\n").unwrap(),
+            "/redirect-other-port" => {
+                let other_port = if port == 8443 { 8444 } else { 8443 };
+                write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: https://fetch.test:{other_port}/empty\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+            }
             "/redirect-loop" => stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /redirect-loop\r\nContent-Length: 0\r\n\r\n").unwrap(),
             "/redirect-ok" => stream.write_all(b"HTTP/1.1 303 See Other\r\nLocation: /empty\r\nContent-Length: 0\r\n\r\n").unwrap(),
             "/oversized" => {
@@ -1166,6 +1188,100 @@ mod tests {
         assert_eq!(
             harness.fetch(harness.request("fetch.test", "/redirect-loop")),
             Err(limit("more than 3 redirects"))
+        );
+    }
+
+    #[test]
+    fn port_rules_allow_listed_ports_and_refuse_unlisted_ports() {
+        let port_only = manifest::Net {
+            hosts: vec!["API.Example.COM:8443".into()],
+            requests_per_minute: 10,
+            megabytes_per_day: 5,
+        };
+        assert_eq!(
+            checked_host(
+                &Url::parse("https://api.example.com:8443/").unwrap(),
+                &port_only
+            ),
+            Ok("api.example.com")
+        );
+        assert_eq!(
+            checked_host(&Url::parse("https://api.example.com/").unwrap(), &port_only),
+            Err(denied("port is not listed in the manifest"))
+        );
+        assert_eq!(
+            checked_host(
+                &Url::parse("https://api.example.com:443/").unwrap(),
+                &port_only
+            ),
+            Err(denied("port is not listed in the manifest"))
+        );
+        assert_eq!(
+            checked_host(
+                &Url::parse("https://api.example.com:9443/").unwrap(),
+                &port_only
+            ),
+            Err(denied("port is not listed in the manifest"))
+        );
+
+        let bare_host = manifest::Net {
+            hosts: vec!["api.example.com".into()],
+            requests_per_minute: 10,
+            megabytes_per_day: 5,
+        };
+        assert_eq!(
+            checked_host(&Url::parse("https://api.example.com/").unwrap(), &bare_host),
+            Ok("api.example.com")
+        );
+        assert_eq!(
+            checked_host(
+                &Url::parse("https://api.example.com:443/").unwrap(),
+                &bare_host
+            ),
+            Ok("api.example.com")
+        );
+        assert_eq!(
+            checked_host(
+                &Url::parse("https://api.example.com:8443/").unwrap(),
+                &bare_host
+            ),
+            Err(denied("port is not listed in the manifest"))
+        );
+
+        let both_ports = manifest::Net {
+            hosts: vec!["api.example.com".into(), "api.example.com:8443".into()],
+            requests_per_minute: 10,
+            megabytes_per_day: 5,
+        };
+        assert_eq!(
+            checked_host(
+                &Url::parse("https://api.example.com/").unwrap(),
+                &both_ports
+            ),
+            Ok("api.example.com")
+        );
+        assert_eq!(
+            checked_host(
+                &Url::parse("https://api.example.com:8443/").unwrap(),
+                &both_ports
+            ),
+            Ok("api.example.com")
+        );
+        assert_eq!(
+            checked_host(
+                &Url::parse("https://api.example.com:9443/").unwrap(),
+                &both_ports
+            ),
+            Err(denied("port is not listed in the manifest"))
+        );
+    }
+
+    #[test]
+    fn redirect_to_unlisted_port_is_refused() {
+        let harness = Harness::new();
+        assert_eq!(
+            harness.fetch(harness.request("fetch.test", "/redirect-other-port")),
+            Err(denied("port is not listed in the manifest"))
         );
     }
 
