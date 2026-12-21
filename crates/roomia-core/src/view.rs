@@ -952,7 +952,11 @@ mod tests {
         assert_eq!(ids, ["d", "c", "b", "a"]);
         for limit in 0..=5 {
             let limited = job_history_limited(&room, now, limit)?;
-            assert_eq!(limited, full[..limit.min(full.len())].to_vec(), "limit {limit}");
+            assert_eq!(
+                limited,
+                full[..limit.min(full.len())].to_vec(),
+                "limit {limit}"
+            );
         }
         Ok(())
     }
