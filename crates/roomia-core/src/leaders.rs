@@ -988,7 +988,8 @@ pub fn support(program: &str) -> SessionSupport {
 }
 
 /// How roomia can wake a leader client when mail or a finished job arrives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WakeClass {
     /// A persistent channel delivers the wake: Claude Code's finished-job channel, and the
     /// clients the Roomia app can reach (Codex, and OpenCode once its adapter exists).

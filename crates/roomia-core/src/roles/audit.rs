@@ -710,7 +710,11 @@ mod tests {
         remove_push_access(&mut cmd);
         let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         for name in names {
-            assert_eq!(envs[std::ffi::OsStr::new(name)], None, "{name} was not removed");
+            assert_eq!(
+                envs[std::ffi::OsStr::new(name)],
+                None,
+                "{name} was not removed"
+            );
         }
     }
 
