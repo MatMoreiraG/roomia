@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Condvar, Mutex, OnceLock},
     time::Duration,
 };
@@ -18,6 +18,7 @@ use roomia_core::{
     accounts,
     adapter::{Config, Effort},
     models::{self, CATALOG_REFRESH_INTERVAL, Catalog, CatalogSnapshot, ModelChoice, display_name},
+    pin::{self, Reservation},
     route,
     settings::{
         self, ModelPermission, OPENCODE_MODELS_KEY, SaveError, Settings, SettingsFile,
@@ -141,6 +142,22 @@ pub mod text {
     pub fn builtin_list() -> &'static str {
         t("settings.models.builtin_list", "Built-in list")
     }
+
+    pub fn pin_button() -> &'static str {
+        t("settings.models.pin", "Pin to this room")
+    }
+
+    pub fn unpin_button() -> &'static str {
+        t("settings.models.unpin", "Unpin")
+    }
+
+    pub fn pinned_mark() -> &'static str {
+        t("settings.models.pinned", "pinned to this room")
+    }
+
+    pub fn reserved_prefix() -> &'static str {
+        t("settings.models.reserved", "reserved:")
+    }
 }
 
 /// Canonical display order of known effort levels.
@@ -216,6 +233,10 @@ pub struct AccountModelsBlock {
     pub efforts: Vec<PermissionRow>,
     pub updated_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
+    /// `true` when this room holds the pin on this agent.
+    pub pinned: bool,
+    /// The reservation another room holds on this agent, if any.
+    pub reservation: Option<Reservation>,
 }
 
 impl AccountModelsBlock {
@@ -292,6 +313,16 @@ pub struct ModelsPageData {
     pub accounts: Vec<AccountModelsBlock>,
 }
 
+/// The pin state for the current room: which agents it holds the pin on, and which agents are
+/// reserved for another room.
+#[derive(Clone, Debug, Default)]
+pub struct PinState {
+    /// Agents this room has pinned.
+    pub pinned: BTreeSet<String>,
+    /// Agents reserved for another room, with the reservation reason.
+    pub reservations: BTreeMap<String, Reservation>,
+}
+
 /// UI-side transient state for the Models and defaults page.
 #[derive(Clone, Debug, Default)]
 pub struct ModelsUiState {
@@ -299,6 +330,8 @@ pub struct ModelsUiState {
     pub expanded: BTreeSet<String>,
     /// Refreshed account catalogs loaded off the UI thread (`None` while first load runs).
     pub catalogs: Option<BTreeMap<String, AccountCatalog>>,
+    /// Pin state for the current room, loaded alongside catalogs.
+    pub pin_state: Option<PinState>,
 }
 
 impl ModelsUiState {
@@ -947,11 +980,12 @@ pub fn next_refresh_delay() -> Duration {
     delay.clamp(floor, max)
 }
 
-/// Builds the page state from loaded catalogs and current settings. Any account added to
-/// `settings.json` after catalogs were loaded is still included.
+/// Builds the page state from loaded catalogs, current settings, and pin state. Any account
+/// added to `settings.json` after catalogs were loaded is still included.
 pub fn build_page_from_catalogs(
     catalogs: &BTreeMap<String, AccountCatalog>,
     settings: &Settings,
+    pin_state: &PinState,
 ) -> ModelsPageData {
     let mut names: BTreeSet<String> = catalogs.keys().cloned().collect();
     for account in settings.call_defaults.keys() {
@@ -961,7 +995,7 @@ pub fn build_page_from_catalogs(
         names.insert(account.clone());
     }
     let accounts: Vec<String> = names.into_iter().collect();
-    build_page(&accounts, settings, |account| {
+    build_page(&accounts, settings, pin_state, |account| {
         catalogs
             .get(account)
             .cloned()
@@ -972,10 +1006,12 @@ pub fn build_page_from_catalogs(
     })
 }
 
-/// Pure page builder from a list of account names, current settings, and a catalog lookup.
+/// Pure page builder from a list of account names, current settings, pin state, and a catalog
+/// lookup.
 pub fn build_page(
     accounts: &[String],
     settings: &Settings,
+    pin_state: &PinState,
     catalog_for: impl Fn(&str) -> AccountCatalog,
 ) -> ModelsPageData {
     let sorted: BTreeSet<&str> = accounts.iter().map(String::as_str).collect();
@@ -1095,6 +1131,9 @@ pub fn build_page(
                 });
             }
 
+            let pinned = pin_state.pinned.contains(account);
+            let reservation = pin_state.reservations.get(account).cloned();
+
             AccountModelsBlock {
                 account: account.to_owned(),
                 program: catalog.program,
@@ -1102,10 +1141,62 @@ pub fn build_page(
                 efforts,
                 updated_at: catalog.updated_at,
                 error: catalog.error,
+                pinned,
+                reservation,
             }
         })
         .collect();
     ModelsPageData { accounts: blocks }
+}
+
+/// An action that pins or unpins an agent in the current room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinAction {
+    Pin { agent: String },
+    Unpin { agent: String },
+}
+
+impl PinAction {
+    /// Short description for the status line.
+    pub fn label(&self) -> String {
+        match self {
+            PinAction::Pin { agent } => format!("{} → {}", agent, text::pin_button()),
+            PinAction::Unpin { agent } => format!("{} → {}", agent, text::unpin_button()),
+        }
+    }
+}
+
+/// Runs a pin or unpin action for the room at `room_path`. Returns the agent name on success.
+pub fn run_pin_action(room_path: &Path, action: &PinAction) -> Result<String, String> {
+    let room = roomia_core::room::Room::open(room_path)
+        .map_err(|error| format!("{error:#}"))?;
+    match action {
+        PinAction::Pin { agent } => {
+            pin::set_pin(&room, agent).map_err(|error| format!("{error:#}"))?;
+            Ok(agent.clone())
+        }
+        PinAction::Unpin { agent } => {
+            pin::clear_pin(&room, agent).map_err(|error| format!("{error:#}"))?;
+            Ok(agent.clone())
+        }
+    }
+}
+
+/// Reads the pin state for the room at `room_path`: which agents it pinned and which are
+/// reserved for another room.
+pub fn load_pin_state(room_path: Option<&Path>) -> PinState {
+    let Some(room_path) = room_path else {
+        return PinState::default();
+    };
+    let Ok(room) = roomia_core::room::Room::open(room_path) else {
+        return PinState::default();
+    };
+    let pinned: BTreeSet<String> = pin::pinned_agents(&room).into_iter().collect();
+    let reservations: BTreeMap<String, Reservation> = pin::reservations(&room).into_iter().collect();
+    PinState {
+        pinned,
+        reservations,
+    }
 }
 
 /// Loads `settings.json` for a reload or conflict recovery.
@@ -1208,7 +1299,8 @@ mod tests {
                 efforts: BTreeMap::from([("high".into(), ModelPermission::Direct)]),
             },
         );
-        let page = build_page(&["claude".into(), "codex".into()], &settings, table_catalog);
+        let pin_state = PinState::default();
+        let page = build_page(&["claude".into(), "codex".into()], &settings, &pin_state, table_catalog);
         let claude = &page.accounts[0];
         let sonnet = claude
             .models
@@ -1351,7 +1443,8 @@ mod tests {
             .or_default()
             .efforts
             .insert("max".into(), ModelPermission::Blocked);
-        let page = build_page(&["claude".into()], &hand, table_catalog);
+        let pin_state = PinState::default();
+        let page = build_page(&["claude".into()], &hand, &pin_state, table_catalog);
         let opus = page.accounts[0]
             .models
             .iter()
@@ -1443,7 +1536,8 @@ mod tests {
             }"#,
         );
         let mut file = SettingsFile::load(&path).unwrap();
-        let page = build_page(&["claude".into()], file.settings(), table_catalog);
+        let pin_state = PinState::default();
+        let page = build_page(&["claude".into()], file.settings(), &PinState::default(), table_catalog);
         let claude = &page.accounts[0];
 
         let retired = claude
@@ -1480,7 +1574,8 @@ mod tests {
     #[test]
     fn agy_expands_variant_ids_and_gets_builtin_neon_direct() {
         let settings = Settings::default();
-        let page = build_page(&["agy".into()], &settings, table_catalog);
+        let pin_state = PinState::default();
+        let page = build_page(&["agy".into()], &settings, &pin_state, table_catalog);
         let agy = &page.accounts[0];
         let neon_high = agy
             .models
@@ -1642,7 +1737,7 @@ mod tests {
         // Even if a caller passes an empty list with `refreshed: true`, nothing becomes
         // Unavailable and merging keeps a previous good list.
         let empty = codex_catalog(&[], None, Some(t0), None, true);
-        let page = build_page(&["codex".into()], &settings, |_| empty.clone());
+        let page = build_page(&["codex".into()], &settings, &PinState::default(), |_| empty.clone());
         let block = &page.accounts[0];
         assert!(block.models.iter().all(|row| !row.unavailable));
         assert!(block.efforts.iter().all(|row| !row.unavailable));
