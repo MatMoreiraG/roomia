@@ -16,7 +16,7 @@ use flate2::bufread::MultiGzDecoder;
 use roomia_plugin_log::sha256_hex;
 use tempfile::{NamedTempFile, TempDir};
 use toml_edit::DocumentMut;
-use url::Url;
+use url::{Host, Url};
 
 use crate::{
     broker,
@@ -569,9 +569,24 @@ fn validate_url(url: &Url) -> Result<()> {
             && url.password().is_none(),
         "plugin archive URLs must use HTTPS without credentials"
     );
+    let local = match url.host() {
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) => true,
+        Some(Host::Domain(domain)) => {
+            domain == "localhost"
+                || domain.ends_with(".localhost")
+                || domain.ends_with(".local")
+                || domain.ends_with(".internal")
+        }
+        None => false,
+    };
+    ensure!(
+        !local,
+        "plugin archive URLs must name a public domain, not an IP address or local host"
+    );
     Ok(())
 }
 
+// Redirect targets are not re-checked here, so a redirect to an IP literal or local host stays a known gap.
 fn download(url: &Url) -> Result<NamedTempFile> {
     let mut temp = NamedTempFile::new()?;
     let mut child = Command::new("curl")
@@ -1018,6 +1033,27 @@ pub(crate) mod tests {
         assert_eq!(updated.origin(), first_origin);
         remove(&paths, "hello")?;
         Ok(())
+    }
+
+    #[test]
+    fn url_install_refuses_ip_literals_and_local_hosts() {
+        for url in [
+            "https://192.0.2.1/p.tar.gz",
+            "https://[::1]/p.tar.gz",
+            "https://localhost/p",
+            "https://a.internal/p",
+        ] {
+            let error = validate_url(&Url::parse(url).unwrap()).unwrap_err();
+            assert!(
+                error.to_string().contains("public domain"),
+                "{url}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_install_accepts_a_public_domain() {
+        validate_url(&Url::parse("https://example.com/p.tar.gz").unwrap()).unwrap();
     }
 
     #[test]

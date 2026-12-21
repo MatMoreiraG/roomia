@@ -16,7 +16,7 @@ const ENTRY: &str = r#"[[entries]]
 id = "hello"
 name = "Hello"
 version = "1.0.0"
-source = "https://192.0.2.1/repo"
+source = "https://example.test/repo"
 commit = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 module_sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 "#;
@@ -84,7 +84,7 @@ fn signed_empty_and_populated_indexes_and_both_commit_sizes() {
         assert_eq!(entry.id, "hello");
         assert_eq!(entry.name, "Hello");
         assert_eq!(entry.version, "1.0.0");
-        assert_eq!(entry.source, "https://192.0.2.1/repo");
+        assert_eq!(entry.source, "https://example.test/repo");
         assert_eq!(entry.commit, "b".repeat(size as usize));
         assert_eq!(entry.module_sha256, "a".repeat(64));
     }
@@ -493,15 +493,15 @@ fn invalid_entries_and_duplicate_ids_cannot_poison_state() {
         Error::Version
     ));
     for url in [
-        "http://192.0.2.1/repo",
-        "https://192.0.2.1/",
-        "https://me@192.0.2.1/repo",
-        "https://192.0.2.1/repo?q",
-        "https://192.0.2.1/repo#tip",
+        "http://example.test/repo",
+        "https://example.test/",
+        "https://me@example.test/repo",
+        "https://example.test/repo?q",
+        "https://example.test/repo#tip",
         "not a URL",
     ] {
         assert!(matches!(
-            refuse(&ENTRY.replace("https://192.0.2.1/repo", url)),
+            refuse(&ENTRY.replace("https://example.test/repo", url)),
             Error::Source
         ));
     }

@@ -767,7 +767,9 @@ roomia plugin install https://example.com/roomia-solar-system-0.1.0.tar.gz
 
 The URL must point to a tar or gzip-compressed tar archive of the package, not a Git repository. The manifest pins
 the module with `module_sha256`, checked after download. roomia downloads the archive with `curl`
-(`crates/roomia-plugin/src/install.rs`, `download`): https only, no credentials in the URL, at most
+(`crates/roomia-plugin/src/install.rs`, `download`): https only, no credentials in the URL, the
+host must be a public domain (IP literals and `localhost`, `.localhost`, `.local` and `.internal`
+names are refused), at most
 3 redirects and only to https, 60 seconds, and a size limit. It does not run `git clone`.
 
 The archive is a plain tar or a gzip-compressed tar (`extract`). Extraction refuses links and
