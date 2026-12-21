@@ -316,6 +316,8 @@ pub struct RoomiaApp {
     sidebar_moves: u64,
     /// When the sidebar last really opened or closed; the slide only plays while it is young.
     sidebar_toggled_at: Option<Instant>,
+    /// When the selected room last changed; selection animations only play while it is young.
+    selected_at: Option<Instant>,
     tab: Tab,
     list_scroll: UniformListScrollHandle,
     room_read: Option<Task<()>>,
@@ -551,6 +553,7 @@ impl RoomiaApp {
             sidebar_state: Default::default(),
             sidebar_moves: 0,
             sidebar_toggled_at: None,
+            selected_at: None,
             list_scroll: UniformListScrollHandle::new(),
             room_read: None,
             room_read_revision: 0,
@@ -1364,8 +1367,12 @@ impl RoomiaApp {
     /// Starts the 30 fps ticker when a globe may be shown. A tick only repaints after a globe
     /// was painted, and the next render can restart the ticker after it stops.
     fn ensure_globe_ticker(&mut self, cx: &mut Context<Self>) {
-        let may_show = self.sidebar_open
-            || (self.shown_tab() == Tab::Memory && self.memory.view == MemoryView::Graph);
+        let sidebar_globe = self.sidebar_open
+            && self.memory.preview == VaultPreview::Graph
+            && matches!(self.memory.snapshot(), Some(Ok(_)))
+            && self.memory.graph.len() > 0;
+        let graph_globe = self.shown_tab() == Tab::Memory && self.memory.view == MemoryView::Graph;
+        let may_show = sidebar_globe || graph_globe;
         if self.globe_ticking || !may_show || !self.globe_can_spin() {
             return;
         }
@@ -1512,10 +1519,18 @@ impl RoomiaApp {
         }
     }
 
+    /// Whether the room-selection animations (sidebar row highlight and pane fade) play this
+    /// frame: motion is on and a room was really selected within `motion.select_ms`.
+    pub(super) fn selection_plays(&self) -> bool {
+        let young = self.selected_at.map(|at| at.elapsed().as_millis() as u64);
+        sidebar::slide_plays(young, self.theme.motion.select_ms, motion::moving())
+    }
+
     fn select_room(&mut self, path: PathBuf, tab: Tab, cx: &mut Context<Self>) {
         if !self.shell.select(&path) {
             return;
         }
+        self.selected_at = Some(Instant::now());
         let remembered = path.clone();
         cx.background_executor()
             .spawn(async move {

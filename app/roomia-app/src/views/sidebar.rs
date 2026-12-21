@@ -687,6 +687,7 @@ impl RoomiaApp {
         let c = &theme.colors;
         let selected = self.shell.selected().map(ToOwned::to_owned);
         let selection = self.shell.selection;
+        let animate_selection = self.selection_plays();
         range
             .filter_map(|at| visible.get(at).copied())
             .filter_map(|ix| self.shell.list.rows.get(ix).cloned().map(|row| (ix, row)))
@@ -823,7 +824,7 @@ impl RoomiaApp {
                 let raised = c.raised;
                 let accent = c.accent_2;
                 let top = (s.row_height - mark_height) / 2.;
-                if !super::motion::moving() {
+                if !animate_selection {
                     return element
                         .bg(hsla(raised))
                         .child(
@@ -877,11 +878,11 @@ fn room_usage_label(room: &Path) -> Option<SharedString> {
     (usage.total_tokens > 0).then(|| usage_line(usage).into())
 }
 
-/// Whether the sidebar slide plays this frame: motion is on and the sidebar really opened or
-/// closed `young_ms` ago, within the slide's own length. When motion turns back on long after
-/// the last toggle, the slide must not replay, so it stays off.
-fn slide_plays(young_ms: Option<u64>, slide_ms: u64, moving: bool) -> bool {
-    moving && young_ms.is_some_and(|ms| ms <= slide_ms)
+/// Whether a one-shot transition plays this frame: motion is on, the duration is positive, and
+/// the trigger happened `young_ms` ago, within the transition's own length. When motion turns
+/// back on long after the last change, the transition must not replay, so it stays off.
+pub(super) fn slide_plays(young_ms: Option<u64>, slide_ms: u64, moving: bool) -> bool {
+    moving && slide_ms > 0 && young_ms.is_some_and(|ms| ms <= slide_ms)
 }
 
 mod text {
@@ -979,5 +980,6 @@ mod tests {
         assert!(!slide_plays(None, 180, true));
         assert!(!slide_plays(Some(5_000), 180, true));
         assert!(!slide_plays(Some(0), 180, false));
+        assert!(!slide_plays(Some(0), 0, true));
     }
 }

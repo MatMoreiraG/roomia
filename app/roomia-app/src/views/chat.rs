@@ -141,7 +141,7 @@ pub(super) fn accepts(
 /// Whether the slide is still playing: motion is on and the chat opened `young_ms` ago, within
 /// the slide's own length. A repaint long after the open must not replay it.
 fn slide_plays(young_ms: u64, slide_ms: u64, moving: bool) -> bool {
-    moving && young_ms <= slide_ms
+    moving && slide_ms > 0 && young_ms <= slide_ms
 }
 
 /// Width of the center area: the window less the sidebar when it is open.
@@ -1057,6 +1057,7 @@ mod tests {
         assert!(slide_plays(180, 180, true));
         assert!(!slide_plays(181, 180, true));
         assert!(!slide_plays(0, 180, false));
+        assert!(!slide_plays(0, 0, true));
     }
 
     #[test]
