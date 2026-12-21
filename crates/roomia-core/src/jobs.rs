@@ -3277,12 +3277,12 @@ impl Jobs {
             self.await_chair(&id)?;
             execute(&id)
         });
-        if let Some(holder) = holder {
-            self.return_lent_chair(holder, &id)?;
-        }
+        // A failed hand-back must not skip `finish`, or the job stays running with a live pid.
+        let returned = holder.map(|holder| self.return_lent_chair(holder, &id));
         let finish = self.finish(&id, run.as_ref().map(job_result));
         let result = run?;
         finish?;
+        returned.transpose()?;
         Ok(result)
     }
 
