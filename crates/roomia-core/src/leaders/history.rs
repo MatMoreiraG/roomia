@@ -836,4 +836,35 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn adopting_a_room_moved_outside_roomia_moves_its_saved_sessions() -> Result<()> {
+        use crate::room::Room;
+
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("project");
+        fs::create_dir(&project)?;
+        let room = Room::init(project.join(".roomia"))?;
+        let old_room = room.path().to_owned();
+        let id = room.enroll()?;
+        let records = crate::leaders::directory()?;
+        let workspace = old_room.parent().unwrap().to_owned();
+        let mut saved = record(&old_room, &workspace, "claude", "claude", "run-1");
+        saved.room_id = Some(id.to_string());
+        saved.session = Some("session-1".into());
+        remember_start(&records, &saved, None)?;
+        assert_eq!(sessions_for(&records, &old_room).len(), 1);
+
+        let moved_project = dir.path().join("moved");
+        fs::rename(&project, &moved_project)?;
+        let moved = roomia_platform::fs::canonicalize(moved_project.join(".roomia"))?;
+        assert_eq!(Room::open(&moved)?.enroll()?, id);
+
+        let found = sessions_for(&records, &moved);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].run, "run-1");
+        assert_eq!(found[0].session.as_deref(), Some("session-1"));
+        assert!(sessions_for(&records, &old_room).is_empty());
+        Ok(())
+    }
 }

@@ -222,7 +222,28 @@ pub(crate) fn read_marker(room: &Path) -> Result<Option<RoomId>> {
 }
 
 pub(crate) fn enroll(room: &Path) -> Result<RoomId> {
-    enroll_in(room, &crate::registry::identity_directory()?)
+    let (id, adopted) = enroll_locked(room, &crate::registry::identity_directory()?)?;
+    if adopted {
+        // Both locks are released here: the repair opens the room, reads the registry and
+        // takes the history locks. It never fails the adopt (it does nothing while a leader
+        // of the room still runs), so its error is only reported.
+        if let Err(error) = repair_adopted_history(room) {
+            eprintln!(
+                "roomia: could not move the saved leader sessions of a moved room: {error:#}"
+            );
+        }
+    }
+    Ok(id)
+}
+
+fn repair_adopted_history(room: &Path) -> Result<()> {
+    let room = crate::room::Room::open(room)?;
+    crate::leaders::repair_history_located(
+        &crate::leaders::directory()?,
+        &room,
+        &crate::registry::RoomPaths::read(),
+    )?;
+    Ok(())
 }
 
 /// Legacy rooms and read-only state remain usable. An ownership conflict must not overwrite the
@@ -248,13 +269,19 @@ fn locked_directory(room: &Path, lock: &UnlockOnDrop) -> Result<DirectoryId> {
 }
 
 fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
+    enroll_locked(room, dir).map(|(id, _)| id)
+}
+
+/// Enrolls `room`; the flag tells whether it adopted a room moved outside Roomia. The locks
+/// are released when this returns.
+fn enroll_locked(room: &Path, dir: &Path) -> Result<(RoomId, bool)> {
     let room = roomia_platform::fs::canonicalize(room)?;
     let directory = DirectoryId::of_path(&room)?;
     if let Some(id) = read_marker(&room)?
         && let Some(binding) = Binding::read(dir, &id)?
         && binding.verify_owner(&room, &directory).is_ok()
     {
-        return Ok(id);
+        return Ok((id, false));
     }
 
     // Lock order: room directory, then identity registry. Re-read after locking to pick up an
@@ -275,15 +302,15 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
         && let Some(binding) = Binding::read(dir, id)?
     {
         if binding.verify_owner(&room, &directory).is_ok() {
-            return Ok(id.clone());
+            return Ok((id.clone(), false));
         }
         // The recorded folder is gone and this directory is the recorded one: a move made
         // outside Roomia. Adopt it unless the activity entry still lists a live job.
         if adopt_moved(dir, &binding, &room)? {
-            return Ok(id.clone());
+            return Ok((id.clone(), true));
         }
         binding.verify_owner(&room, &directory)?;
-        return Ok(id.clone());
+        return Ok((id.clone(), false));
     }
 
     let configured = Room::open(&room)?;
@@ -363,7 +390,7 @@ fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
         atomic_write(&room.join(MARKER), format!("{VERSION} {id}\n").as_bytes())?;
         room_lock.0.sync_all()?;
     }
-    Ok(id)
+    Ok((id, false))
 }
 
 /// Adopts a room whose folder was moved outside Roomia. The recorded folder must be gone (an
