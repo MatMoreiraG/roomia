@@ -898,13 +898,62 @@ fn agy_registers_roomia_before_starting_and_preserves_other_servers() -> Result<
 
 #[cfg(unix)]
 #[test]
+fn devin_leads_in_process_and_refuses_fork() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.fake("devin")?;
+    run(fixture
+        .lead("devin", &["--model", "swe-2-flash"])
+        .env("DEVIN_API_KEY", "provider-key"))?;
+    assert_eq!(
+        fixture.args("devin"),
+        ["--process-model", "in-process", "--model", "swe-2-flash"]
+    );
+    assert_eq!(
+        fixture.var("devin", "ROOMIA_LEADER").as_deref(),
+        Some("devin")
+    );
+    assert_eq!(
+        fixture.var("devin", "DEVIN_API_KEY").as_deref(),
+        Some("provider-key")
+    );
+    for other in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "MCP_TOOL_TIMEOUT"] {
+        assert_eq!(fixture.var("devin", other), None, "{other}");
+    }
+
+    run(fixture
+        .lead("devin", &[])
+        .args(["--resume", "marked-article"]))?;
+    assert_eq!(
+        fixture.args("devin"),
+        [
+            "--process-model",
+            "in-process",
+            "--resume",
+            "marked-article"
+        ]
+    );
+
+    let mut fork = fixture.lead("devin", &[]);
+    fork.args(["--resume", "marked-article", "--fork"]);
+    let output = terminal_output(&mut fork)?;
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("no option to branch"),
+        "{}",
+        stderr(&output)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn an_unknown_leader_names_the_supported_clis() -> Result<()> {
     let fixture = Fixture::new()?;
     let output = terminal_output(&mut fixture.lead("nobody", &[]))?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
     assert!(
-        stderr.contains("claude, codex, opencode, copilot, agy"),
+        stderr.contains("claude, codex, opencode, copilot, agy, devin"),
         "{stderr}"
     );
     Ok(())

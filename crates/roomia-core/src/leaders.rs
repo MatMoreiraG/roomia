@@ -982,6 +982,7 @@ pub fn support(program: &str) -> SessionSupport {
         "opencode" => adapters::opencode::LEAD_SESSIONS,
         "copilot" => adapters::copilot::LEAD_SESSIONS,
         "agy" => adapters::agy::LEAD_SESSIONS,
+        "devin" => adapters::devin::LEAD_SESSIONS,
         _ => SessionSupport::NONE,
     }
 }
@@ -1705,6 +1706,15 @@ mod tests {
         assert!(matches!(fork_choice(&rec), TakeOver::No(_)));
         rec.program = "agy".into();
         assert!(matches!(resume_choice(&rec), TakeOver::No(_)));
+        rec.program = "devin".into();
+        assert!(
+            matches!(resume_choice(&rec), TakeOver::No(text) if text.contains("does not report"))
+        );
+        assert!(matches!(fork_choice(&rec), TakeOver::No(_)));
+        rec.session = Some("marked-article".into());
+        assert_eq!(resume_choice(&rec), TakeOver::ById("marked-article".into()));
+        assert!(matches!(fork_choice(&rec), TakeOver::No(_)));
+        rec.session = None;
         rec.program = "cursor".into();
         assert!(matches!(resume_choice(&rec), TakeOver::No(_)));
     }

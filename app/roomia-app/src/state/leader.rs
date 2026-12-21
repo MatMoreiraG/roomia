@@ -566,14 +566,14 @@ mod tests {
         let registered = [
             ("work".to_owned(), "claude".to_owned()),
             ("spare".to_owned(), "codex".to_owned()),
-            ("other".to_owned(), "devin".to_owned()),
+            ("other".to_owned(), "cursor".to_owned()),
         ];
         let choices = lead_choices(&configured, &installed, &registered);
         let listed: Vec<(&str, &str, bool)> = choices
             .iter()
             .map(|c| (c.account.as_str(), c.program.as_str(), c.configured))
             .collect();
-        // Cursor and Devin cannot lead; the configured account is not listed twice.
+        // Cursor cannot lead; the configured account is not listed twice.
         assert_eq!(
             listed,
             [
@@ -582,6 +582,15 @@ mod tests {
                 ("codex", "codex", false),
                 ("spare", "codex", false),
             ]
+        );
+        assert_eq!(
+            lead_choices(&Leader::None, &["devin".to_owned()], &[]),
+            [StartChoice {
+                account: "devin".into(),
+                program: "devin".into(),
+                model: None,
+                configured: false,
+            }]
         );
         assert!(lead_choices(&Leader::None, &[], &[]).is_empty());
         let problem = Leader::Problem("gone".into());

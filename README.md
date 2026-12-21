@@ -20,7 +20,7 @@ You talk to one leader. It hands work to the plans you already pay for, and you 
 
 ### How delegation works
 
-1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot or agy. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`).
+1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot, agy or Devin. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`). A Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin.
 2. The leader starts by reading the room: `room_status`, the board, the minutes and a handoff if the last leader left one.
 3. For a goal with several parts, the leader proposes a plan (`roomia plan propose`). A plan is a list of tasks with separate file paths, so the tasks can run at the same time without touching each other.
 4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, and a reason. A call that belongs to a plan can link it (`"plan": {"id": "PLAN_ID", "task": 1}`); the link is optional. `plan_dispatch` starts every ready task of a plan with its saved prompt.
@@ -185,7 +185,7 @@ The settings behind this live under `[calls]` in `room.toml`: `session = "fresh"
 
 Early. The core and the CLI work on Linux. The desktop app is being built: the leader terminal, the Jobs, Memory and Project tabs and the approval dialog exist, and it is not ready for everyday use yet.
 
-Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy) and other distributions should work, but they have had much less use, so expect rough edges and please report them. Windows works through an installer script, new and checked only in CI so far (see "Install" below). macOS builds and its tests run in CI, but it is not supported yet.
+Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy, Devin) and other distributions should work, but they have had much less use, so expect rough edges and please report them. Windows works through an installer script, new and checked only in CI so far (see "Install" below). macOS builds and its tests run in CI, but it is not supported yet.
 
 The app has a Settings window with top tabs (General, Room, Agents, Appearance, Performance, Misc, About) and sub-tabs. Agents > Models marks each model and effort as Blocked, Ask or Direct and sets a default with a star. Room > Agent routing sets the highest role an agent may take without your approval. Misc > Budgets sets a cap and an ask level per account and period. Clicking a chair opens that job's chat in the centre panel; Back or Esc returns. `crates/NOTES.md` describes each page, and `docs/themes.md` covers the `[chat]` section of a theme.
 

@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use crate::{account, mcp, providers, providers::claude_code::job_channel::Channel};
 
 /// The CLIs `roomia lead` can start, by their built-in agent name.
-pub const LEADERS: [&str; 5] = roomia_core::accounts::LEAD_SERVICES;
+pub const LEADERS: [&str; 6] = roomia_core::accounts::LEAD_SERVICES;
 
 #[derive(Debug)]
 pub struct Lead {
@@ -113,7 +113,10 @@ pub(crate) fn base_command(lead: &Lead, cwd: &Path) -> Command {
 fn base(lead: &Lead) -> Command {
     let service = lead.service.as_str();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
-        .unwrap_or_else(|_| service.to_owned());
+        .unwrap_or_else(|_| match service {
+            "devin" => roomia_core::adapters::devin::CLI.to_owned(),
+            _ => service.to_owned(),
+        });
     let mut cmd = Command::new(program);
     // Only Claude and Codex have accounts in their own config dir; the others keep theirs.
     if let Some(variable) = quota::dir_variable(service) {
@@ -185,6 +188,7 @@ pub fn session_args(
         "opencode" => providers::opencode::lead::session(resume),
         "copilot" => providers::copilot::lead::session(resume, extra),
         "agy" => providers::agy::lead::session(resume),
+        "devin" => providers::devin::lead::session(resume, extra),
         other => bail!("roomia lead cannot start {other}"),
     }
 }
@@ -268,6 +272,7 @@ fn configure(
         "opencode" => providers::opencode::lead::configure(&mut cmd, &server)?,
         "copilot" => providers::copilot::lead::configure(&mut cmd, &server),
         "agy" => providers::agy::lead::setup(home, &server)?,
+        "devin" => providers::devin::lead::configure(&mut cmd),
         other => bail!("roomia lead cannot start {other}"),
     }
     cmd.args(extra);

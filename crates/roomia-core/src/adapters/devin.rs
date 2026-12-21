@@ -1,4 +1,4 @@
-//! Devin CLI (`devin`): headless calls only (v1).
+//! Devin CLI (`devin`): headless calls and `LEAD_SESSIONS` for `roomia lead devin`.
 //!
 //! A call runs `devin -p PROMPT --respect-workspace-trust false --permission-mode MODE
 //! --process-model in-process --export FILE` in the call's workdir and reads the reply from
@@ -495,6 +495,19 @@ fn parse_models(text: &str) -> Option<Vec<String>> {
 pub fn logged_in_cached(home: &Path) -> Option<bool> {
     crate::instances::cached_default_login(home, crate::instances::Agent::Devin)
 }
+
+/// Session support of `roomia lead devin` (`leaders::support`). `--resume ID` resumes a named
+/// session (as headless calls already pass); Devin has no option to pick a new session's id and
+/// no fork option. Whether bare `--resume` opens an interactive picker was not confirmed against
+/// the local CLI here, so `resume_picker` stays false.
+pub const LEAD_SESSIONS: crate::leaders::SessionSupport = crate::leaders::SessionSupport {
+    sets_session_id: false,
+    resume_by_id: true,
+    resume_picker: false,
+    fork_by_id: false,
+    fork_picker: false,
+    checked: "docs.devin.ai and adapters/devin.rs (local devin --help blocked by sandbox)",
+};
 
 #[cfg(test)]
 mod tests {

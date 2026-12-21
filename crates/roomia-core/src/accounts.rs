@@ -27,7 +27,7 @@ pub struct Account {
 
 /// The CLIs `roomia lead` can start, by their built-in agent name. A built-in name leads as that
 /// CLI's primary; a registered account of one of these services leads in its own directory.
-pub const LEAD_SERVICES: [&str; 5] = ["claude", "codex", "opencode", "copilot", "agy"];
+pub const LEAD_SERVICES: [&str; 6] = ["claude", "codex", "opencode", "copilot", "agy", "devin"];
 
 /// Provider sign-in variables (subscription tokens, API keys, and the gateway and headers they go
 /// to) that roomia removes where a session of another account must not hand on its sign-in: the

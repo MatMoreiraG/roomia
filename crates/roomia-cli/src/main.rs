@@ -502,12 +502,12 @@ enum Action {
         #[command(flatten)]
         channel: providers::claude_code::job_channel::Flags,
     },
-    /// Open an interactive leader session on ACCOUNT (claude, codex, opencode, copilot, agy or an
-    /// extra account such as claude2) with roomia's MCP server for this room. A Claude or Codex
-    /// account runs in its interactive config dir (`~/.SERVICE-NAME` or its first alias), not the
-    /// one jobs use. For agy, Roomia registers its MCP server before starting the session.
+    /// Open an interactive leader session on ACCOUNT (claude, codex, opencode, copilot, agy, devin
+    /// or an extra account such as claude2) with roomia's MCP server for this room. A Claude or
+    /// Codex account runs in its interactive config dir (`~/.SERVICE-NAME` or its first alias), not
+    /// the one jobs use. For agy, Roomia registers its MCP server before starting the session.
     Lead {
-        /// Account to start the leader session for (claude, codex, opencode, copilot, agy or an extra account).
+        /// Account to start the leader session for (claude, codex, opencode, copilot, agy, devin or an extra account).
         account: String,
         /// Turn off background job notices for this leader session.
         #[arg(long)]

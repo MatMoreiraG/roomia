@@ -5,4 +5,5 @@ pub(crate) mod agy;
 pub(crate) mod claude_code;
 pub(crate) mod codex;
 pub(crate) mod copilot;
+pub(crate) mod devin;
 pub(crate) mod opencode;

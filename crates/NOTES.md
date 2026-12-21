@@ -97,7 +97,7 @@ Codex uses exec. The app-server, UI and PTY lifecycle are deferred. `open` print
 Code that only one program needs lives in that program's folder (#83). In the CLI that is
 `roomia-cli/src/providers/<program>/`: `claude_code` (status line hook, transcript, `lead`, extra
 account setup with `claude-account-settings.json`, the finished-job channel and its
-`--claude-channel` flag), `codex` (`lead`, extra account setup), `opencode`, `copilot` and `agy`
+`--claude-channel` flag), `codex` (`lead`, extra account setup), `opencode`, `copilot`, `agy` and `devin`
 (`lead`; agy also the Gemini handoff hint on quota refusals). In core it is `adapters/<program>.rs`
 for calls and `quota/<program>.rs` for quota readers. Shared files (`lead.rs`, `account.rs`,
 `mcp.rs`, `calls.rs`, `quota.rs`, `statusline.rs`) dispatch by adapter name and stay neutral.
@@ -112,7 +112,8 @@ code exists but was not run against the real CLI here.
 | OpenCode | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `OPENCODE_CONFIG_CONTENT`; not verified against the real CLI |
 | Copilot | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `--additional-mcp-config`; not verified against the real CLI |
 | agy | `--standalone` only (agy cache); not verified | no | no (one instance only, Antigravity terms) | `roomia lead` writes or updates `mcpServers.roomia` in `~/.gemini/config/mcp_config.json` before starting |
-| Cursor, Devin, local | not verified | no | no (`account add` refuses) | no (`roomia lead` refuses) |
+| Devin | not verified | no; a Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin | no (`account add` refuses) | `roomia lead`, `--process-model in-process` (attach MCP with `devin mcp add`; not verified against the real CLI) |
+| Cursor, local | not verified | no | no (`account add` refuses) | no (`roomia lead` refuses) |
 
 ### Running leaders and their sessions
 
@@ -174,7 +175,8 @@ its docs where they exist. "Session id" means roomia knows the running session's
 | Copilot CLI 1.0.118 | yes: `--session-id UUID` at start | `--resume ID` | no option | resume only; branch shown as not possible |
 | OpenCode 2.2.6 | no: `--session ID` creates a missing session, but the id format is not documented, so roomia does not set one | `--session ID`; `--continue` takes the last session | no option (help and CLI docs) | neither; the app says the id is not reported and that there is no branch option |
 | agy 1.5.25 | no option to set it; roomia captures the conversation id on exit | `--conversation ID`; `--continue` takes the most recent | no option | resume only |
-| Cursor, Devin, local | `roomia lead` cannot start them | | | |
+| Devin (docs.devin.ai; local CLI unavailable in sandbox) | no option to set it | `--resume ID` | no option | neither; the app says the id is not reported and that there is no branch option |
+| Cursor, local | `roomia lead` cannot start them | | | |
 
 `roomia lead agy` captures the conversation id from `~/.gemini/antigravity-cli/conversations/*.db` on exit so the app's "Resume last session" button works for agy as well.
 
@@ -284,7 +286,7 @@ Copilot uses a fresh `gh api copilot_internal/user` quota reading, and agy uses 
 OpenCode and local return `Unknown`. Profile checks can report a confirmed logout, while an
 unknown result leaves the agent eligible for routing.
 
-`roomia lead opencode`, `copilot` and `agy` start that CLI's primary in its own default dirs and
+`roomia lead opencode`, `copilot`, `agy` and `devin` start that CLI's primary in its own default dirs and
 environment (no `AUTH_VARS` removed, no `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`MCP_TOOL_TIMEOUT`).
 OpenCode gets `mcp.roomia` (`type = "local"`, `command` array, `environment`) merged into
 `OPENCODE_CONFIG_CONTENT`, the variable its adapter already uses; Copilot gets
@@ -292,7 +294,9 @@ OpenCode gets `mcp.roomia` (`type = "local"`, `command` array, `environment`) me
 `~/.gemini/config/mcp_config.json` (section below): every `lead agy` launch writes or updates the
 roomia server for that room before starting agy, preserving other servers and refreshing
 `ROOMIA_LEADER_RUN`. An empty file is treated as an empty config; invalid JSON stops the launch
-without overwriting the file. Every server block (Codex too, as `mcp_servers.roomia.env.ROOMIA_LEADER`)
+without overwriting the file. Devin runs with `--process-model in-process`, leaves permission mode
+to the user's own settings (never passing `dangerous`), and does not edit Devin's `mcp_config.json`
+(attach roomia with `devin mcp add`). Every server block (Codex too, as `mcp_servers.roomia.env.ROOMIA_LEADER`)
 carries `ROOMIA_LEADER`, since a CLI may start MCP servers with only a few of its variables. Tested with fake executables
 (`tests/lead.rs`); the Copilot flag and the OpenCode config keys were not run against the real CLIs
 here. Gemini CLI is not a `lead` target: register roomia in `~/.gemini/settings.json` (below) and
@@ -1294,7 +1298,7 @@ Settled: `Usage: N%` is what is USED, reversing the 2026-12-13 guess that it was
 
 ## Devin
 
-`adapters/devin.rs`, v1: headless calls only (no `lead`, no `open`, no effort; the quota reader is `quota/devin.rs`, below). The CLI is `devin`. A call runs `devin -p PROMPT --respect-workspace-trust false --permission-mode dangerous --process-model in-process --export FILE [--model ID] [--resume ID] [args]` in the call's workdir (`-p` takes the prompt as its value, so it goes first and a leading space keeps a `-` prompt from parsing as a flag). `--process-model in-process` keeps the agent loop inside roomia's bubblewrap sandbox: the default daemon mode would run the tools in the shared background daemon outside it. Every call uses `--permission-mode dangerous`: Devin cannot turn its shell off and `dangerous` approves every tool, so `check_sandbox` in `adapters/devin.rs` refuses the call unless the sandbox is required and the sandbox home is hide-secrets or private (`SandboxMode::Required`, `SandboxHome::HideSecrets` or `SandboxHome::Private`), and `dangerous` never runs outside that enforced sandbox. Read-only calls (`--read-only`, kind `review`, or a read-only role scope) rely on the same sandbox, which mounts the workspace read-only. `DEVIN_SANDBOX` is removed from the child environment: the CLI rejects a non-boolean value before flags apply, and roomia does its own sandboxing.
+`adapters/devin.rs`, v1: headless calls and `LEAD_SESSIONS` for `roomia lead devin` (no `open`, no effort; the quota reader is `quota/devin.rs`, below). `roomia lead devin` (`providers/devin/lead.rs`) passes `--process-model in-process`, leaves permission mode to the user's settings, and relies on `devin mcp add` rather than editing the user's config. A Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin. The CLI is `devin`. A call runs `devin -p PROMPT --respect-workspace-trust false --permission-mode dangerous --process-model in-process --export FILE [--model ID] [--resume ID] [args]` in the call's workdir (`-p` takes the prompt as its value, so it goes first and a leading space keeps a `-` prompt from parsing as a flag). `--process-model in-process` keeps the agent loop inside roomia's bubblewrap sandbox: the default daemon mode would run the tools in the shared background daemon outside it. Every call uses `--permission-mode dangerous`: Devin cannot turn its shell off and `dangerous` approves every tool, so `check_sandbox` in `adapters/devin.rs` refuses the call unless the sandbox is required and the sandbox home is hide-secrets or private (`SandboxMode::Required`, `SandboxHome::HideSecrets` or `SandboxHome::Private`), and `dangerous` never runs outside that enforced sandbox. Read-only calls (`--read-only`, kind `review`, or a read-only role scope) rely on the same sandbox, which mounts the workspace read-only. `DEVIN_SANDBOX` is removed from the child environment: the CLI rejects a non-boolean value before flags apply, and roomia does its own sandboxing.
 
 The reply is stdout's plain text (verified: exactly the reply plus a trailing newline; warnings go to stderr). The session id and token usage come from the `--export` ATIF file the CLI writes after the turn: `session_id` and `final_metrics` (`total_prompt_tokens` -> input, `total_cached_tokens` -> cached, `total_completion_tokens` -> output; whether prompt already includes cached is unverified). The export path is a unique file in `~/.local/share/devin`, which `state_dirs` mounts writable for the sandboxed call (along with `~/.config/devin` when present); both are in `SECRET_PATHS`. A call whose parse fails is checked for quota phrases ("quota exhausted", "usage limit", "usage paused", "rate limit", "resource_exhausted", "too many requests") and fails as `devin::QuotaRefused`, wired like `opencode::FreeLimit` so the job is a limit hit and auto routing skips to the next agent. A call whose parse succeeds is still checked for the CLI's own `Error:` line holding a quota phrase (the live wording from issue #229: `Error: Agent error: Your daily usage quota has been exhausted.`), because a read-only run can print progress, write an export and exit zero before it stops at the limit; that run ends `limit_hit` too, while a normal reply that only names quotas stays a reply. The exact wording of the free plan's own limit is still unobserved.
 

@@ -301,7 +301,7 @@ roomia drives the official CLIs with your own logins. It finds each one on `PATH
 
 Install and sign in to each CLI the way its own docs say. roomia never reads their credential files.
 
-You need at least one leader CLI to do anything useful: `claude`, `codex`, `agy`, `opencode` or `copilot` can all lead a room through `roomia lead`. `cursor` and `devin` only take delegated calls and cannot lead.
+You need at least one leader CLI to do anything useful: `claude`, `codex`, `agy`, `opencode`, `copilot` or `devin` can all lead a room through `roomia lead`. `cursor` only takes delegated calls and cannot lead.
 
 The `local` agent is optional; skip it unless you want to run a model on your own machine. It drives OpenCode against a local server you set up yourself; [docs/local-models.md](docs/local-models.md) has the steps and what roomia checks. roomia can also use a control command that starts and stops the server (`llm-local` by default, `ROOMIA_LOCAL_CTL` to name another). That command is not part of roomia: write or pick your own. Without it, roomia never starts or stops a server.
 
@@ -358,7 +358,7 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
    tool_timeout_sec = 660
    ```
 
-   For Antigravity and Copilot, `roomia lead agy` and `roomia lead copilot` register the MCP server and load the room’s startup cards through session-local rules. The [MCP notes](crates/NOTES.md#mcp) cover Claude Code’s instruction length setting and the Codex startup and compaction hook.
+   For Antigravity and Copilot, `roomia lead agy` and `roomia lead copilot` register the MCP server and load the room’s startup cards through session-local rules. For Devin, register the roomia MCP server with `devin mcp add` and start the leader with `roomia lead devin`; a Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin. The [MCP notes](crates/NOTES.md#mcp) cover Claude Code’s instruction length setting and the Codex startup and compaction hook.
 
 4. Make a first call. From your shell:
 
