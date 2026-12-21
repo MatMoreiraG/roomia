@@ -57,6 +57,10 @@ const SECRETS_CALLS: &[&str] = &[
     "org.freedesktop.DBus.Properties.Get@/org/freedesktop/secrets/*",
     "org.freedesktop.DBus.Properties.GetAll@/org/freedesktop/secrets/*",
 ];
+const PROMPT_DONE: &str = "org.freedesktop.Secret.Prompt.Completed@/org/freedesktop/secrets/*";
+const MISSING_PROXY: &str = "this CLI keeps its login in the desktop keyring, which the sandbox \
+    reaches only through xdg-dbus-proxy. Install it (`apt install xdg-dbus-proxy`, \
+    `pacman -S xdg-dbus-proxy`, `dnf install xdg-dbus-proxy`).";
 const COPILOT_TOKENS: [&str; 3] = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
 
 /// Where the sandbox keeps its own runtime folder and, when the agent gets one, the keyring bus.
@@ -67,9 +71,32 @@ pub(crate) fn runtime_dir() -> PathBuf {
 
 /// Whether `agent` needs the keyring proxy in the sandbox. Copilot gets its token from the
 /// keyring here when it has none in its environment, and needs the proxy only when that fails.
-pub(crate) fn needs_proxy(agent: &str, cmd: &mut Command) -> bool {
-    match agent {
-        "agy" => true,
+///
+/// agy with no API key in its environment has no other login, so a missing xdg-dbus-proxy is
+/// an error for it rather than a call that fails as logged out.
+pub(crate) fn needs_proxy(agent: &str, cmd: &mut Command) -> Result<bool> {
+    let value = |cmd: &Command, name: &str| {
+        match cmd.get_envs().find(|(key, _)| *key == name) {
+            Some((_, value)) => value.map(OsStr::to_owned),
+            None => std::env::var_os(name),
+        }
+        .filter(|value| !value.is_empty())
+    };
+    Ok(match agent {
+        "agy" => {
+            let api_key = [
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+            ]
+            .iter()
+            .any(|name| value(cmd, name).is_some());
+            ensure!(
+                api_key || session_bus().is_none() || proxy_program().is_some(),
+                "{MISSING_PROXY}"
+            );
+            true
+        }
         "copilot" => {
             let value = |name: &str| {
                 match cmd.get_envs().find(|(key, _)| *key == name) {
@@ -85,7 +112,7 @@ pub(crate) fn needs_proxy(agent: &str, cmd: &mut Command) -> bool {
                     value(name).is_some_and(|value| value.to_str().is_some_and(is_token))
                 })
             {
-                return false;
+                return Ok(false);
             }
             match copilot_token() {
                 Some(token) => {
@@ -96,7 +123,7 @@ pub(crate) fn needs_proxy(agent: &str, cmd: &mut Command) -> bool {
             }
         }
         _ => false,
-    }
+    })
 }
 
 /// Copilot's GitHub token from the keyring (service `copilot-cli`), when there is exactly one.
@@ -143,6 +170,10 @@ fn is_token(text: &str) -> bool {
     })
 }
 
+fn proxy_program() -> Option<PathBuf> {
+    programs::find("xdg-dbus-proxy", &programs::install_dirs())
+}
+
 /// The host's session bus, or `None` when there is none to reach.
 fn session_bus() -> Option<String> {
     if let Some(address) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
@@ -170,19 +201,21 @@ pub(crate) struct Proxy {
 
 impl Proxy {
     /// Starts the proxy, or `None` when the host has no session bus.
-    pub(crate) fn start() -> Result<Option<Self>> {
-        let Some(bus) = session_bus() else {
-            return Ok(None);
+    pub(crate) fn start() -> Option<Self> {
+        let bus = session_bus()?;
+        let Some(program) = proxy_program() else {
+            eprintln!("roomia: {MISSING_PROXY} Running without the keyring.");
+            return None;
         };
-        let Some(program) = programs::find("xdg-dbus-proxy", &programs::install_dirs()) else {
-            eprintln!(
-                "roomia: this CLI keeps its login in the desktop keyring, which the sandbox \
-                 reaches only through xdg-dbus-proxy. Install it (`apt install xdg-dbus-proxy`, \
-                 `pacman -S xdg-dbus-proxy`, `dnf install xdg-dbus-proxy`); running without \
-                 the keyring."
-            );
-            return Ok(None);
-        };
+        // Any other failure costs the CLI its keyring, never the sandbox.
+        Self::launch(&program, &bus)
+            .inspect_err(|error| {
+                eprintln!("roomia: keyring proxy failed, running without the keyring: {error:#}")
+            })
+            .ok()
+    }
+
+    fn launch(program: &Path, bus: &str) -> Result<Self> {
         let (dir, dir_fd) = socket_dir()?;
         let socket = dir.join("bus");
         let (mut ready, writer) = std::io::pipe()?;
@@ -198,6 +231,8 @@ impl Proxy {
                     .iter()
                     .map(|rule| format!("--call={SECRETS}={rule}")),
             )
+            // KWallet and KeePassXC send the end of a prompt as a broadcast.
+            .arg(format!("--broadcast={SECRETS}={PROMPT_DONE}"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -242,9 +277,11 @@ impl Proxy {
                         == SFlag::S_IFSOCK
                         // SAFETY: getuid cannot fail.
                         && stat.st_uid == unsafe { libc::getuid() }
+                        // A hard link to another socket, such as the real bus, has two names.
+                        && stat.st_nlink == 1
                 })
             });
-        if !up {
+        if bus.is_none() {
             let _ = child.kill();
         }
         drop(dir_fd);
@@ -252,11 +289,11 @@ impl Proxy {
             let _ = child.wait();
             let _ = fs::remove_dir_all(&dir);
         });
-        let bus = bus.context("xdg-dbus-proxy did not start")?;
-        Ok(Some(Self {
+        let bus = bus.context("xdg-dbus-proxy did not start, or its socket was replaced")?;
+        Ok(Self {
             bus: Arc::new(bus),
             sync: Arc::new(OwnedFd::from(ready)),
-        }))
+        })
     }
 
     /// Mounts the filtered bus as the sandbox's session bus, kept up while the sandbox runs.
@@ -369,7 +406,7 @@ mod tests {
         for name in COPILOT_TOKENS {
             let mut cmd = Command::new("copilot");
             cmd.env(name, "github_pat_x");
-            assert!(!needs_proxy("copilot", &mut cmd));
+            assert!(!needs_proxy("copilot", &mut cmd).unwrap());
             assert_eq!(cmd.get_envs().count(), 1, "{name}");
         }
     }

@@ -175,7 +175,7 @@ pub(super) fn prepare_sandbox(
     // Probe with identical mounts before handing bwrap any worker arguments.
     let mut mounts = sandbox_command(room, workspace, policy, home, &writable_dirs()?)?;
     let keyring = match policy.keyring {
-        true => super::keyring::Proxy::start()?,
+        true => super::keyring::Proxy::start(),
         false => None,
     };
     if let Some(proxy) = &keyring {
@@ -2524,7 +2524,10 @@ exec "$@""#,
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let mut copilot = Command::new("copilot");
         copilot.env("GH_TOKEN", "ghp_classic");
-        assert!(!super::super::keyring::needs_proxy("copilot", &mut copilot));
+        assert!(!super::super::keyring::needs_proxy(
+            "copilot",
+            &mut copilot
+        )?);
         assert!(
             copilot
                 .get_envs()
