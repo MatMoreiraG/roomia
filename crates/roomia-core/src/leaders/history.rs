@@ -713,9 +713,12 @@ pub fn forget_history_located(
             }
             let _lock = lock_in(&history, stem)?;
             let ours = read_json::<LastSession>(&file).is_some_and(|saved| {
-                saved.room == path
-                    || (room_id.is_some() && saved.room_id.as_deref() == room_id)
-                    || located(saved, paths).is_some_and(|saved| saved.room == path)
+                let other_room =
+                    matches!((room_id, saved.room_id.as_deref()), (Some(a), Some(b)) if a != b);
+                !other_room
+                    && (saved.room == path
+                        || (room_id.is_some() && saved.room_id.as_deref() == room_id)
+                        || located(saved, paths).is_some_and(|saved| saved.room == path))
             });
             if !ours {
                 continue;
@@ -864,6 +867,42 @@ mod tests {
             sessions_for_located(dir.path(), &room, None, &paths).len(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_saved_for_another_room_id_at_the_same_path_is_not_forgotten() -> Result<()> {
+        use crate::room::Room;
+
+        let dir = tempfile::tempdir()?;
+        let room_path = dir.path().join("project").join(".roomia");
+        fs::create_dir_all(&room_path)?;
+        fs::write(room_path.join("sessions.json"), "{}\n")?;
+        let room = Room::open(&room_path)?;
+        let room_path = room.path().to_owned();
+        let records = dir.path().join("leaders");
+        let paths = RoomPaths::default();
+        let room_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let room_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let marker = room_path.join(crate::room_identity::MARKER);
+
+        let mut saved = record(
+            &room_path,
+            room_path.parent().unwrap(),
+            "claude",
+            "claude",
+            "run-1",
+        );
+        saved.room_id = Some(room_a.into());
+        remember_start(&records, &saved, None)?;
+
+        fs::write(&marker, format!("1 {room_b}\n"))?;
+        assert_eq!(forget_history_located(&records, &room, &paths)?, 0);
+        assert_eq!(sessions_for(&records, &room_path).len(), 1);
+
+        fs::write(&marker, format!("1 {room_a}\n"))?;
+        assert_eq!(forget_history_located(&records, &room, &paths)?, 1);
+        assert!(sessions_for(&records, &room_path).is_empty());
         Ok(())
     }
 
