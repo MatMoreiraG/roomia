@@ -14,7 +14,7 @@ const UNIX_ONLY: &[&str] = &[
 // These files are guarded by the module declaration in their parent.
 const GUARDED_MODULES: &[&str] = &[
     "crates/roomia-core/src/platform/keyring.rs", // platform/mod.rs loads it on Linux.
-    "crates/roomia-core/src/platform/linux.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux.rs",   // platform/mod.rs loads it on Linux.
     "crates/roomia-core/src/platform/terminal.rs", // platform/mod.rs loads it on Linux and macOS.
     "crates/roomia-core/src/room_locator/journal.rs", // room_locator.rs loads it on Linux GNU.
 ];
