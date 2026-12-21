@@ -15,6 +15,7 @@ use crate::manifest::{Manifest, valid_id};
 pub const QUOTA: u64 = 10 * 1024 * 1024;
 pub const MAX_VALUE: usize = 1024 * 1024;
 pub const MAX_KEY: usize = 256;
+pub const MAX_RECORDS: usize = 4096;
 
 #[derive(Debug)]
 pub enum Error {
@@ -71,14 +72,21 @@ impl Storage {
         let _lock = self.lock(true)?;
         let path = self.path(key);
         let mut total = (2 + key.len() + bytes.len()) as u64;
+        // The new record counts toward the record cap; the record it replaces, if any,
+        // does not, so replacement stays allowed at the cap.
+        let mut records = 1usize;
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             if is_record(&entry)? && entry.path() != path {
+                records = records.saturating_add(1);
                 total = total.saturating_add(entry.metadata()?.len());
             }
         }
         if total > QUOTA {
             return Err(Error::Limit("plugin storage exceeds 10 MiB"));
+        }
+        if records > MAX_RECORDS {
+            return Err(Error::Limit("plugin storage exceeds 4096 records"));
         }
         let mut file = NamedTempFile::new_in(&self.dir)?;
         file.write_all(&(key.len() as u16).to_le_bytes())?;
@@ -282,5 +290,21 @@ mod tests {
         assert_eq!(storage.get(&key).unwrap().unwrap(), data);
         storage.set(&key, &[]).unwrap();
         storage.set("freed", &data).unwrap();
+    }
+
+    #[test]
+    fn record_count_is_capped_but_replacement_still_works_at_the_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::new(temp.path(), &manifest()).unwrap();
+        for n in 0..MAX_RECORDS {
+            storage.set(&format!("key-{n}"), b"x").unwrap();
+        }
+        assert!(matches!(
+            storage.set("one-too-many", b"x"),
+            Err(Error::Limit(message)) if message.contains("record")
+        ));
+        // Replacing an existing key stays allowed at the record cap.
+        storage.set("key-0", b"y").unwrap();
+        assert_eq!(storage.get("key-0").unwrap().unwrap(), b"y");
     }
 }

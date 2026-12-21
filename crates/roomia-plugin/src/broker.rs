@@ -47,6 +47,8 @@ const LATEST_SEEN_FILE: &str = "latest-seen";
 const REVOKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TIMERS: usize = 8;
+/// Refusal records kept per session before further ones are dropped.
+const MAX_REFUSALS: usize = 256;
 /// `result` of the record written before a `net.fetch` starts.
 const NET_STARTED: &str = "started";
 const MAX_RUNTIME_STDERR_BYTES: usize = 4096;
@@ -437,6 +439,8 @@ struct Broker {
     log: Writer,
     net: net::Client,
     timers: BTreeMap<u32, Timer>,
+    /// Refusal records written this session, for the per-session cap.
+    refusals: usize,
 }
 
 impl Broker {
@@ -623,11 +627,21 @@ impl Broker {
     }
 
     fn refuse(&mut self, call: &str, decision: Decision, result: &str) -> Result<()> {
-        self.log.append(
+        if self.refusals > MAX_REFUSALS {
+            return Ok(());
+        }
+        let entry = if self.refusals == MAX_REFUSALS {
+            // One final record for the session, then stop appending refusals.
             Entry::new(Kind::Refuse, call)
                 .decision(decision)
-                .result(result),
-        )?;
+                .result("further refusals dropped")
+        } else {
+            Entry::new(Kind::Refuse, call)
+                .decision(decision)
+                .result(result)
+        };
+        self.refusals += 1;
+        self.log.append(entry)?;
         self.log.flush()?;
         Ok(())
     }
@@ -935,6 +949,7 @@ fn run_session(
         log,
         net: net::Client::default(),
         timers: BTreeMap::new(),
+        refusals: 0,
     };
     broker.refresh_settings();
     let child = command
@@ -1083,6 +1098,7 @@ mod tests {
             log,
             net: net::Client::default(),
             timers: BTreeMap::new(),
+            refusals: 0,
         }
     }
 
@@ -1754,6 +1770,26 @@ mod tests {
             common.import(CommonCall::Room),
             Err(CommonError::Denied)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_records_are_capped_per_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut broker = broker(dir.path());
+        for _ in 0..MAX_REFUSALS + 10 {
+            broker.refuse("net.fetch", Decision::Denied, "denied")?;
+        }
+        broker.log.close()?;
+        let records = show(dir.path(), "hello", &Filter::default())?.records;
+        assert_eq!(records.len(), MAX_REFUSALS + 1);
+        assert!(
+            records[..MAX_REFUSALS]
+                .iter()
+                .all(|record| record.kind == Kind::Refuse && record.result == "denied")
+        );
+        assert_eq!(records[MAX_REFUSALS].kind, Kind::Refuse);
+        assert_eq!(records[MAX_REFUSALS].result, "further refusals dropped");
         Ok(())
     }
 }
