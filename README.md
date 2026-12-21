@@ -392,7 +392,9 @@ What enforces this, and how strongly:
 
 ## Your logins
 
-roomia never reads or copies the logins your agents' CLIs manage. Your logins stay wherever each CLI keeps them. To use a saved CLI login, roomia only stores the path to the account's folder.
+roomia never stores or copies the logins your agents' CLIs manage. Your logins stay wherever each CLI keeps them. To use a saved CLI login, roomia only stores the path to the account's folder.
+
+On Linux the sandbox hides `/run` and your session bus, which would let an agent start programs outside it (`systemd-run --user`) or reach Docker. Two CLIs keep their login in the desktop keyring, which sits on that bus. For Copilot, roomia reads its token from the keyring (service `copilot-cli`) just before the call and hands it over as `COPILOT_GITHUB_TOKEN`, unless you already set a token variable. agy has no other way to log in with your plan, so it gets a bus that reaches only the keyring, through `xdg-dbus-proxy` (install it for agy). That bus can read every item in your keyring, not only agy's. Copilot falls back to it when roomia finds no single token.
 
 By default, `[sandbox] home` in `room.toml` is `hide-secrets`. It hides common secret paths and every configured account folder except the one the job uses, so a job sees only its own account's folder. See "Safety" for the sandbox settings.
 

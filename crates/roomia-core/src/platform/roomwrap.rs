@@ -938,6 +938,7 @@ mod tests {
                 role: Some(&role),
                 hooks: None,
                 native: true,
+                keyring: false,
             },
             HomeMounts {
                 home: &home,
@@ -994,6 +995,7 @@ mod tests {
                 role: Some(&role),
                 hooks: None,
                 native: true,
+                keyring: false,
             },
             HomeMounts {
                 home: &home,
@@ -1055,6 +1057,7 @@ mod tests {
                 role: Some(&role),
                 hooks: Some(&hooks),
                 native: false,
+                keyring: false,
             },
             HomeMounts {
                 home: &home,
