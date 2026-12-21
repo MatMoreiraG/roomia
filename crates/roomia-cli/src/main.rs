@@ -1143,6 +1143,13 @@ enum MailAction {
     Await,
     /// Print the unread mail and mark it read, or `no mail`.
     Read,
+    /// Print the highest unread sequence number and the acknowledged watermark without
+    /// marking anything read.
+    Status {
+        /// Print the watermarks as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2059,6 +2066,7 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
                 }))
                 .collect::<Vec<_>>()
         );
+        room_json["mail"] = serde_json::json!(roomia_core::leader_mail::watermark(room.path())?);
         if all
             && let Ok(queue) = &view.merge_queue
             && !queue.acknowledged_outside.is_empty()
@@ -3425,6 +3433,18 @@ fn mail_command(command: MailAction, room_path: &Path) -> Result<()> {
         }
         MailAction::Read => {
             println!("{}", roomia_core::leader_mail::read_text(room.path())?);
+        }
+        MailAction::Status { json } => {
+            let watermark = roomia_core::leader_mail::watermark(room.path())?;
+            if json {
+                println!("{}", serde_json::to_string(&watermark)?);
+            } else {
+                match watermark.unread {
+                    Some(seq) => println!("unread: {seq}"),
+                    None => println!("unread: none"),
+                }
+                println!("acknowledged: {}", watermark.acknowledged);
+            }
         }
     }
     Ok(())

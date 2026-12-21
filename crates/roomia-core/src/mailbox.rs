@@ -29,6 +29,27 @@ const LOG: &str = "log";
 const COUNTER: &str = "counter";
 const MARK: &str = "mark";
 
+/// Monotonic sequence watermarks for one mailbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Watermark {
+    /// Highest sequence number of unread mail, or `None` when nothing is unread.
+    pub unread: Option<u64>,
+    /// Highest sequence number already read (acknowledged).
+    pub acknowledged: u64,
+}
+
+/// Reads a mailbox's watermarks from `dir` without creating files or marking anything read.
+pub fn watermark_in(dir: &Path) -> Result<Watermark> {
+    // Read the acknowledged mark first so a delivery between the two reads can only
+    // report newer unread mail.
+    let acknowledged = read_number(&dir.join(MARK))?;
+    let counter = read_number(&dir.join(COUNTER))?;
+    Ok(Watermark {
+        unread: (counter > acknowledged).then_some(counter),
+        acknowledged,
+    })
+}
+
 /// One message: a number, a time, one summary line and optional sections in a fixed order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -115,16 +136,19 @@ impl Mailbox {
         read_number(&self.dir.join(MARK))
     }
 
+    /// Returns the highest unread sequence number (if any) and the acknowledged watermark,
+    /// without marking anything read.
+    pub fn watermark(&self) -> Result<Watermark> {
+        watermark_in(&self.dir)
+    }
+
     /// True when a message was delivered that has not been read.
     pub fn pending(&self) -> Result<bool> {
         Ok(self.pending_number()?.is_some())
     }
 
     pub(crate) fn pending_number(&self) -> Result<Option<u64>> {
-        // The mark first: a delivery between the two reads can only make the answer true.
-        let mark = self.mark()?;
-        let counter = self.counter()?;
-        Ok((counter > mark).then_some(counter))
+        Ok(self.watermark()?.unread)
     }
 
     #[cfg(target_os = "linux")]
@@ -198,6 +222,7 @@ impl Mailbox {
         // the next number must not reuse it.
         let last = self
             .counter()?
+            .max(self.mark()?)
             .max(self.inbox_numbers()?.last().copied().unwrap_or(0));
         let number = last + 1;
         envelope.number = number;
@@ -534,6 +559,114 @@ mod tests {
         assert!(text.contains("- j\n") && text.contains("- n\n"));
         let back: Envelope = serde_json::from_value(serde_json::to_value(&envelope)?)?;
         assert_eq!(back, envelope);
+        Ok(())
+    }
+
+    #[test]
+    fn two_mails_arriving_together_give_one_watermark_and_survive_reload() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("leader");
+        // Reading watermarks before any mailbox exists leaves disk untouched.
+        assert_eq!(
+            watermark_in(&dir)?,
+            Watermark {
+                unread: None,
+                acknowledged: 0,
+            }
+        );
+        assert!(!dir.exists());
+
+        let mailbox = Mailbox::open(&dir)?;
+        assert_eq!(mailbox.deliver(job("a"))?, 1);
+        assert_eq!(mailbox.deliver(job("b"))?, 2);
+        let expected = Watermark {
+            unread: Some(2),
+            acknowledged: 0,
+        };
+        assert_eq!(mailbox.watermark()?, expected);
+        // Inspecting the watermark never marks mail read.
+        assert_eq!(mailbox.watermark()?, expected);
+        drop(mailbox);
+
+        // Reload from disk before reading.
+        assert_eq!(watermark_in(&dir)?, expected);
+        let reloaded = Mailbox::open(&dir)?;
+        assert_eq!(reloaded.watermark()?, expected);
+        assert_eq!(reloaded.read()?.len(), 2);
+        let after_read = Watermark {
+            unread: None,
+            acknowledged: 2,
+        };
+        assert_eq!(reloaded.watermark()?, after_read);
+        drop(reloaded);
+
+        // Reload from disk after reading.
+        assert_eq!(watermark_in(&dir)?, after_read);
+        assert_eq!(Mailbox::open(&dir)?.watermark()?, after_read);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_read_does_not_move_acknowledged_mark_backwards() -> Result<()> {
+        let (_root, mailbox) = mailbox()?;
+        mailbox.deliver(job("a"))?;
+        mailbox.deliver(job("b"))?;
+        assert_eq!(mailbox.read()?.len(), 2);
+        let expected = Watermark {
+            unread: None,
+            acknowledged: 2,
+        };
+        assert_eq!(mailbox.watermark()?, expected);
+        assert!(mailbox.read()?.is_empty());
+        assert_eq!(mailbox.watermark()?, expected);
+        // Even an explicit lower mark cannot move the acknowledged watermark backwards.
+        {
+            let _lock = mailbox.lock()?;
+            mailbox.set_mark(1)?;
+        }
+        assert_eq!(mailbox.watermark()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn mail_arriving_while_a_read_is_in_progress_stays_unread() -> Result<()> {
+        let (_root, mailbox) = mailbox()?;
+        mailbox.deliver(job("a"))?;
+        assert_eq!(
+            mailbox.watermark()?,
+            Watermark {
+                unread: Some(1),
+                acknowledged: 0,
+            }
+        );
+        // Take the first batch, then deliver another mail before recording the read mark.
+        let batch = {
+            let _lock = mailbox.lock()?;
+            mailbox.take()?
+        };
+        assert_eq!(batch.len(), 1);
+        assert_eq!(mailbox.deliver(job("b"))?, 2);
+        {
+            let _lock = mailbox.lock()?;
+            mailbox.set_mark(batch[0].number)?;
+        }
+        let expected = Watermark {
+            unread: Some(2),
+            acknowledged: 1,
+        };
+        assert_eq!(mailbox.watermark()?, expected);
+        assert_eq!(watermark_in(mailbox.dir())?, expected);
+
+        let next = mailbox.read()?;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].number, 2);
+        assert_eq!(
+            mailbox.watermark()?,
+            Watermark {
+                unread: None,
+                acknowledged: 2,
+            }
+        );
         Ok(())
     }
 }
