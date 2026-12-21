@@ -157,7 +157,7 @@ Notes are English only for now.
 
 Use millions of tokens of free AI in a single project.
 
-Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go to models that don't need a plan at all. In our small benchmark a free DeepSeek model through OpenCode passed every well-specified task, 1.5 to 3 times slower than the paid CLIs (see Benchmarks below).
+Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go to models that don't need a plan at all. In our small benchmark a free DeepSeek model through OpenCode passed every well-specified task, 2 to 3 times slower than the paid CLIs (see Benchmarks below).
 
 | Source | Good for | Limit |
 | --- | --- | --- |
@@ -274,7 +274,7 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 | OpenCode | `opencode run`, including its free models | learned free allowance and local stats |
 | Cursor | `agent -p` | `agent usage`; unknown until read, and an unknown agent ranks last on a tie |
 | Devin | `devin -p` | its `/usage` screen; unknown until read |
-| Local model | llama.cpp on your machine | free |
+| Local model | a local server (llama.cpp or LM Studio), driven through OpenCode | free |
 
 `roomia agents --manual [agent]` prints the bundled cards that tell the leader what each agent is good at. Put what you learn about an agent in `~/.config/roomia/agents/<name>.md` and every room shows it.
 
@@ -404,7 +404,7 @@ If an account hits its limit, roomia does not retry on another account of the sa
 
 ## Benchmarks
 
-A small suite compared agents on tasks with a hidden check. The results are narrow: the tasks were well specified puzzles. In it a free DeepSeek model through OpenCode passed every well-specified task, about 1.5 to 3 times slower than the paid CLIs. It says nothing yet about vague specs or long sessions. Results are in `bench/RESULTS.md`.
+A small suite compared agents on tasks with a hidden check. The results are narrow: the tasks were well specified puzzles. In it a free DeepSeek model through OpenCode passed every well-specified task, about 2 to 3 times slower than the paid CLIs. It says nothing yet about vague specs or long sessions. Results are in `bench/RESULTS.md`.
 
 ## Plans
 
