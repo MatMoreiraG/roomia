@@ -989,7 +989,8 @@ pub mod shell {
     /// of Git for Windows. Where none is found it is a path that doesn't exist, so running it
     /// reports the program as missing; never an `sh` from `PATH`.
     pub fn posix() -> Command {
-        imp::posix_shell().unwrap_or_else(|_| Command::new(r"C:\roomia-found-no-git\sh.exe"))
+        imp::posix_shell()
+            .unwrap_or_else(|_| Command::new(crate::programs::nowhere().join("sh.exe")))
     }
 
     /// A command that runs `script` with a POSIX shell (`/bin/sh -c`; on Windows, the `sh.exe`
@@ -1103,8 +1104,10 @@ pub mod programs {
     /// CLI's installer, Scoop and Chocolatey put programs.
     pub fn helper_dirs() -> Vec<PathBuf> {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
-        let mut dirs = install_dirs();
+        let mut dirs = Vec::new();
         if cfg!(windows) {
+            // The system's and the official installers' folders come first: any user may create
+            // folders under ProgramData or at the drive's root, where Scoop and Chocolatey live.
             let system = var("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
             dirs.extend(
                 [
@@ -1112,6 +1115,13 @@ pub mod programs {
                     var("ProgramW6432").map(|dir| dir.join("GitHub CLI")),
                     var("ProgramFiles").map(|dir| dir.join("GitHub CLI")),
                     var("LOCALAPPDATA").map(|dir| dir.join(r"Microsoft\WinGet\Links")),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+            dirs.extend(install_dirs());
+            dirs.extend(
+                [
                     var("SCOOP").map(|dir| dir.join("shims")),
                     var("USERPROFILE").map(|dir| dir.join(r"scoop\shims")),
                     var("ProgramData").map(|dir| dir.join(r"scoop\shims")),
@@ -1121,6 +1131,7 @@ pub mod programs {
                 .flatten(),
             );
         } else {
+            dirs.extend(install_dirs());
             dirs.push("/snap/bin".into());
             dirs.extend(var("HOME").map(|home| home.join(".local/bin")));
         }
@@ -1142,19 +1153,24 @@ pub mod programs {
             .iter()
             .map(|dir| dir.join(&file))
             .find(|path| path.is_file())
-            .unwrap_or_else(|| {
-                let missing = if cfg!(windows) {
-                    r"C:\roomia-found-no"
-                } else {
-                    "/roomia-found-no"
-                };
-                Path::new(missing).join(&file)
-            });
+            .unwrap_or_else(|| nowhere().join(&file));
         let mut cmd = Command::new(program);
         if let Ok(path) = std::env::join_paths(&dirs) {
             cmd.env("PATH", path);
         }
         cmd
+    }
+
+    /// A folder that holds no program and only an administrator could create: on Windows it is
+    /// under the system folder, since any user may create a folder at the drive's root.
+    pub fn nowhere() -> PathBuf {
+        if cfg!(windows) {
+            std::env::var_os("SystemRoot")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+                .join("roomia-found-no-program")
+        } else {
+            PathBuf::from("/roomia-found-no-program")
+        }
     }
 
     /// [`command`] for a bare name; a path as it is.
@@ -1196,12 +1212,7 @@ pub mod programs {
     /// Diff drivers run only for a patch, and every `git diff` that prints one passes
     /// `--no-ext-diff --no-textconv`.
     pub fn git() -> Command {
-        let missing = if cfg!(windows) {
-            r"C:\roomia-found-no-git\git.exe"
-        } else {
-            "/roomia-found-no-git/git"
-        };
-        let git = git_path().unwrap_or_else(|| PathBuf::from(missing));
+        let git = git_path().unwrap_or_else(|| nowhere().join(file_name("git")));
         let mut cmd = Command::new(&git);
         if let Ok(path) = std::env::join_paths(git_search_path(&git, &install_dirs())) {
             cmd.env("PATH", path);
