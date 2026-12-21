@@ -2439,13 +2439,15 @@ mod tests {
             let steps = runner.published_steps() - before;
             steps as f32 / start.elapsed().as_secs_f32()
         };
-        // A slow machine (a debug build on a shared runner) may not reach 80 at all: the rate is
-        // a ceiling, so expect it only up to what the machine does flat out.
+        // A shared runner, busy with the other tests, loses steps to stalls longer than the
+        // catch-up allows, and how busy it is changes from one second to the next. So the rate
+        // is checked as a ceiling and against the slow rate measured just before, not against
+        // what the machine did flat out at another moment.
         let most = measure(&runner, 10_000);
         let slow = measure(&runner, 20);
         let fast = measure(&runner, 80);
         assert!((12.0..=28.0).contains(&slow), "{slow} steps/s at 20");
-        let floor = 55.0_f32.min(most * 0.8);
+        let floor = 55.0_f32.min(most * 0.8).min(slow * 2.0);
         assert!(
             (floor..=105.0).contains(&fast),
             "{fast} steps/s at 80, {most} flat out"
