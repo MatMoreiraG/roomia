@@ -23,10 +23,17 @@ roomia-app --print-theme
 Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The top-level key
 `name` is a label for the theme.
 
-- colors: the palette. Besides `base`, `text`, `accent` and `line` it has `sidebar`, `raised`,
-  `hover`, `muted`, `good`, `bad`, `warn` and `crash` (the first-screen notice about the previous
-  run's crash). `colors.folders` gives one colour per vault
-  folder in the Memory graph.
+- colors: the palette. Besides `base`, `text`, `accent` and `line` it has `sidebar`, `bar`,
+  `raised`, `hover`, `muted`, `faint`, `good`, `bad`, `warn` and `crash` (the first-screen notice
+  about the previous run's crash). `accent_2` and `accent_3` are two more accents. `line_soft` is
+  a fainter line. `quota_yellow`, `quota_orange` and `quota_red` are the quota bars: yellow from
+  50%, orange from 80%, red from 95%. `leader_status_red` is the leader status colour.
+  `diff_added` and `diff_removed` are the added (`+12`) and removed (`-3`) line counts in the
+  Merge queue. `card_base` is the solid colour under each card's tinted wash. `canvas_dot` is the
+  dots of the canvas grid. `region` is the bounded leader region drawn over the canvas. `shadow`
+  is the drop shadow under cards. `neutral` is a neutral colour. `colors.folders` gives one
+  colour per vault folder in the Memory graph; a folder not listed gets one by a hash of its
+  name.
 - fonts: `ui` and `mono` are lists of families. The first installed one wins, and each list
   needs at least one entry.
 - sizes: text sizes, widths and heights. `top_bar_height` is the window's top bar (the sidebar
@@ -38,12 +45,19 @@ Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The 
 - radii: corner radius of each surface: `card`, `pane`, `region`, `row`, `button`, `pill`,
   `chair` and `logo`.
 - card: the tinted look of cards: a three-stop `wash`, `wash_middle`, `border` and `glow`. Keys
-  with the `pane_` prefix do the same for panes.
-- opacity: how dim things are: `stopped` (stopped rooms), `missing`, `free_chair` and `pill`.
+  with the `pane_` prefix do the same for panes. `head` and `head_border` are the card head's
+  tint and hairline; `pane_head` is the pane's. `glow_blur`, `shadow_blur` and `shadow_offset`
+  set the glow and shadow spread and distance, and `pane_glow_blur`, `pane_shadow_blur` and
+  `pane_shadow_offset` do the same for panes.
+- opacity: how dim things are: `stopped` (stopped rooms), `missing`, `free_chair` and `pill`
+  (strong pills such as working or merging, and soft ones such as waiting). `pill_soft` is the
+  soft pill background. `dot_glow` is the glow around status and tint dots.
 - transparency: see-through window backgrounds, where the desktop supports it. `enabled` is
   off by default and `opacity` must be between 0 and 1. Text and cards stay opaque.
-- motion: animation times in milliseconds (`select_ms`, `sidebar_ms`, `merge_pulse_ms`) and the
-  scrolling of long chair lines (`chair_marquee`).
+- motion: animation times in milliseconds (`select_ms`, `sidebar_ms`,
+  `plugin_import_ms` for the plugin import form, `merge_pulse_ms`) and the scrolling of long
+  chair lines (`chair_marquee`, `chair_marquee_pause_ms` and
+  `chair_marquee_pixels_per_sec`).
 - graph: the Memory tab's graph. `lens` is the fisheye strength from 0 to 1 (0 turns it off).
   `density` is `light`, `medium`, `high`, `max` or `auto`.
   Link opacity, from 0 to 1: `link_rest_alpha` (default 0.24) when nothing is hovered,
@@ -76,7 +90,8 @@ Sizes are plain numbers in pixels. Alphas and opacities go from 0.0 to 1.0. The 
   theme. The only key is `fps_overlay`.
 - terminal: the leader terminal. It has its own colours; see the next section.
 - layout: where things go and which are shown: `sidebar_open`, `sidebar_side`, `tabs`,
-  `top_cards`, `quota_card` and `jobs_panel`. `tabs` lists `leader`, `jobs`, `memory` and
+  `top_cards`, `quota_card`, `jobs_panel`, `memory_list_open` (the Memory tab's note list) and
+  `project_blame` (the Project tab opens text files in Blame mode). `tabs` lists `leader`, `jobs`, `memory` and
   `project`, each at most once, and needs at least one. `top_cards` lists `merge_queue` and
   `switch_leader`.
 - icons: the logo each agent shows, `cli` (the tool's own) or `ai` (the AI's). The key is an
