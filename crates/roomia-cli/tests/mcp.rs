@@ -10255,7 +10255,13 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             }),
         )
     };
-    let result = |id, job| tool(id, "job_result", json!({"id": format!("id {job}")}));
+    let result = |id, job: &Value| {
+        tool(
+            id,
+            "job_result",
+            json!({"id": format!("id {}", job.as_str().unwrap())}),
+        )
+    };
     for (override_cache, expected) in [
         (false, "no model list available to verify \"new-model\""),
         (
@@ -10278,7 +10284,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             "{started}"
         );
         wait_until_settled(&room, started["id"].as_str().unwrap())?;
-        let reply = transcript(&room, home, &[result(2, started["id"].clone())], false)?;
+        let reply = transcript(&room, home, &[result(2, &started["id"])], false)?;
         let result = data(&reply[0]);
         assert_eq!(result["text"], "done", "{result}");
         assert!(
