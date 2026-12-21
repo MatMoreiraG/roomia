@@ -1069,7 +1069,13 @@ pub mod programs {
                 ])
                 .map(PathBuf::from)
                 .collect();
-            if let Some(user) = var("USER") {
+            // One plain name: a USER with a `/` or `..` would point anywhere.
+            if let Some(user) = var("USER").filter(|user| {
+                matches!(
+                    user.components().collect::<Vec<_>>()[..],
+                    [std::path::Component::Normal(_)]
+                )
+            }) {
                 dirs.push(Path::new("/etc/profiles/per-user").join(user).join("bin"));
             }
             if let Some(home) = var("HOME") {
