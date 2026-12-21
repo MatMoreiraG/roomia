@@ -242,8 +242,8 @@ pub fn load_stats(room: &Path) -> Result<VaultStats> {
         let metric: JobMetric = serde_json::from_value(record)?;
         jobs.push(metric.job.clone());
         stats.jobs += 1;
-        stats.lines += metric.lines;
-        stats.tokens += metric.tokens;
+        stats.lines = stats.lines.saturating_add(metric.lines);
+        stats.tokens = stats.tokens.saturating_add(metric.tokens);
         stats.stale += metric.stale;
         stats.misses += metric.misses;
         if metric.misses > 0 {

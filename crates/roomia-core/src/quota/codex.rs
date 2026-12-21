@@ -202,7 +202,7 @@ fn exhausted_window(
 ) -> Option<Window> {
     let resets_at = timestamp(&rates["resets_at"]).or_else(|| {
         let seconds = rates["resets_in_seconds"].as_f64()?;
-        Some(read_at? + chrono::Duration::seconds(seconds as i64))
+        read_at?.checked_add_signed(chrono::Duration::try_seconds(seconds as i64)?)
     })?;
     (resets_at > now).then_some(Window {
         name: "5 h".into(),

@@ -253,10 +253,10 @@ fn duration(text: &str) -> Option<TimeDelta> {
             break;
         };
         total += match unit {
-            'd' => TimeDelta::days(number),
-            'h' => TimeDelta::hours(number),
-            'm' => TimeDelta::minutes(number),
-            's' => TimeDelta::seconds(number),
+            'd' => TimeDelta::try_days(number)?,
+            'h' => TimeDelta::try_hours(number)?,
+            'm' => TimeDelta::try_minutes(number)?,
+            's' => TimeDelta::try_seconds(number)?,
             _ => break,
         };
         any = true;

@@ -683,8 +683,8 @@ fn spend_5h(room: &Path, now: DateTime<Utc>) -> u64 {
         .iter()
         .filter(|entry| entry.job.is_some() && entry.time >= since)
         .map(|entry| entry.usage())
-        .map(|usage| usage.input_tokens + usage.output_tokens)
-        .sum()
+        .map(|usage| usage.input_tokens.saturating_add(usage.output_tokens))
+        .fold(0, u64::saturating_add)
 }
 
 /// Registers the running and queued jobs a reader of `room` found alive, for jobs started before

@@ -360,7 +360,7 @@ fn explain_failure(
     used: Option<Usage>,
 ) -> anyhow::Error {
     let tokens = used
-        .filter(|used| used.input_tokens + used.output_tokens > 0)
+        .filter(|used| used.input_tokens.saturating_add(used.output_tokens) > 0)
         .map(|used| {
             format!(
                 " after using {} input tokens ({} cached) and {} output tokens",
