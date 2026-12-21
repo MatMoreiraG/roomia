@@ -2728,11 +2728,39 @@ impl Jobs {
         // Earlier queued jobs that did not start keep their turn on their own files.
         let mut ahead: Vec<(String, JobAccess)> = Vec::new();
         for job in queue {
+            // The file wait is display state: refresh it even when the job cannot start
+            // this pass, so a stale "waiting on files" does not linger (#227).
+            let wait = job.access.as_ref().and_then(|access| {
+                working
+                    .iter()
+                    .find_map(|(id, other)| access.conflicts(other).map(|path| (id.clone(), path)))
+                    .or_else(|| {
+                        ahead.iter().find_map(|(id, other)| {
+                            access
+                                .conflicts_in_queue(other)
+                                .map(|path| (id.clone(), path))
+                        })
+                    })
+            });
+            if let Some((holder, path)) = &wait {
+                let wait = FileWait {
+                    job: holder.clone(),
+                    paths: vec![path.clone()],
+                };
+                if job.file_wait.as_ref() != Some(&wait) {
+                    job.file_wait = Some(wait);
+                    self.save(job)?;
+                }
+            } else if job.file_wait.take().is_some() {
+                self.save(job)?;
+            }
             let Some(seat) = chair.filter(|_| remaining > 0) else {
-                break;
+                remember_ahead(&mut ahead, job);
+                continue;
             };
             if busy > 0 && memory.short() {
-                break;
+                remember_ahead(&mut ahead, job);
+                continue;
             }
             if held.contains(&job.agent) {
                 remember_ahead(&mut ahead, job);
@@ -2744,31 +2772,10 @@ impl Jobs {
                 remember_ahead(&mut ahead, job);
                 continue;
             }
-            if let Some(access) = &job.access {
-                let wait = working
-                    .iter()
-                    .find_map(|(id, other)| access.conflicts(other).map(|path| (id.clone(), path)))
-                    .or_else(|| {
-                        ahead.iter().find_map(|(id, other)| {
-                            access
-                                .conflicts_in_queue(other)
-                                .map(|path| (id.clone(), path))
-                        })
-                    });
-                if let Some((holder, path)) = wait {
-                    let wait = FileWait {
-                        job: holder,
-                        paths: vec![path],
-                    };
-                    if job.file_wait.as_ref() != Some(&wait) {
-                        job.file_wait = Some(wait);
-                        self.save(job)?;
-                    }
-                    remember_ahead(&mut ahead, job);
-                    continue;
-                }
+            if wait.is_some() {
+                remember_ahead(&mut ahead, job);
+                continue;
             }
-            job.file_wait = None;
             job.chair = Some(seat);
             job.started = Utc::now();
             job.status = Status::Running;
@@ -8489,6 +8496,47 @@ mod tests {
         let passed = jobs.read("ccc")?;
         assert_eq!(passed.status, Status::Running);
         assert!(passed.file_wait.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_clears_file_wait_when_the_job_only_waits_for_a_chair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config::default();
+        let _lock = jobs.lock()?;
+        let start = Utc::now() - chrono::TimeDelta::seconds(30);
+        for (n, id) in ["aaa", "bbb"].into_iter().enumerate() {
+            queue(&jobs, id, "codex", &config)?;
+            let mut job = jobs.read(id)?;
+            job.started = start + chrono::TimeDelta::seconds(n as i64);
+            job.access = Some(JobAccess {
+                edit: vec!["a.rs".into()],
+                ..JobAccess::default()
+            });
+            jobs.save(&job)?;
+        }
+        // One chair: aaa runs and bbb waits on its file.
+        jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("aaa")?.status, Status::Running);
+        let held = jobs.read("bbb")?;
+        assert_eq!(held.status, Status::Queued);
+        assert_eq!(
+            held.file_wait.as_ref().map(|wait| wait.job.as_str()),
+            Some("aaa")
+        );
+        // aaa finishes and another job takes the only chair: bbb still waits, but no
+        // longer on files.
+        let mut done = jobs.read("aaa")?;
+        done.status = Status::Done;
+        done.finished = Some(Utc::now());
+        jobs.save(&done)?;
+        seated(&jobs, "holder", 1)?;
+        jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        let held = jobs.read("bbb")?;
+        assert_eq!(held.status, Status::Queued);
+        assert!(held.file_wait.is_none());
         Ok(())
     }
 
