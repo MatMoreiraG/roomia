@@ -156,10 +156,23 @@ pub(super) fn prepare_sandbox(
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
     let roomwrap = roomwrap()?;
-    let mounts = sandbox_args(room, workspace, policy, home, &writable_dirs()?)?;
+    let writable = writable_dirs()?;
+    let mounts = sandbox_args(room, workspace, policy, home, &writable)?;
     ensure_programs_stay_read_only(&roomwrap, &mounts)?;
     probe(&roomwrap, &mounts)?;
-    Ok(move |cmd| wrap(&roomwrap, &mounts, cmd))
+    Ok(move |cmd: Command| {
+        let mut mounts = mounts;
+        let path = cmd
+            .get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, value)| value);
+        for dir in super::installed_program_mounts(cmd.get_program(), path, &writable) {
+            mounts
+                .args
+                .extend(["--ro-bind".into(), dir.clone().into(), dir.into()]);
+        }
+        wrap(&roomwrap, &mounts, cmd)
+    })
 }
 
 pub(super) fn prepare_test_sandbox(

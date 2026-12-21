@@ -173,7 +173,8 @@ pub(super) fn prepare_sandbox(
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
     // Probe with identical mounts before handing bwrap any worker arguments.
-    let mut mounts = sandbox_command(room, workspace, policy, home, &writable_dirs()?)?;
+    let writable = writable_dirs()?;
+    let mut mounts = sandbox_command(room, workspace, policy, home, &writable)?;
     let keyring = match policy.keyring {
         true => super::keyring::Proxy::start(),
         false => None,
@@ -187,7 +188,14 @@ pub(super) fn prepare_sandbox(
         proxy.attach(&mut probe);
     }
     probe_sandbox(probe)?;
-    Ok(move |cmd| {
+    Ok(move |cmd: Command| {
+        let path = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value);
+        for dir in super::installed_program_mounts(cmd.get_program(), path, &writable) {
+            mounts.arg("--ro-bind").arg(&dir).arg(&dir);
+        }
         let mut cmd = wrap(mounts, cmd);
         if let Some(proxy) = &keyring {
             proxy.attach(&mut cmd);
@@ -2670,6 +2678,68 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
                 || ["\"org.freedesktop.DBus\"", "\"org.freedesktop.secrets\""].contains(name)),
             "{names:?}"
         );
+        Ok(())
+    }
+
+    /// A CLI installed inside its own writable state (Cursor's `agent` in `~/.grok/bin`) can't
+    /// replace itself from the sandbox, while its other state stays writable.
+    #[test]
+    fn an_agent_cannot_replace_its_own_cli() -> Result<()> {
+        let userns = Command::new(BWRAP)
+            .args(["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !userns {
+            eprintln!("skipping: bubblewrap cannot create user namespaces here");
+            return Ok(());
+        }
+        let home = crate::sandbox_fixture_dir()?;
+        let grok = home.path().join(".grok");
+        let bin = grok.join("bin");
+        fs::create_dir_all(&bin)?;
+        let agent = bin.join("agent");
+        fs::write(
+            &agent,
+            "#!/bin/sh\nset -e\nif (echo pwned >> \"$0\") 2>/dev/null; then exit 1; fi\n\
+             if (: > \"$(dirname \"$0\")/planted\") 2>/dev/null; then exit 2; fi\n\
+             echo session > \"$(dirname \"$0\")/../session\"\n",
+        )?;
+        crate::make_test_program(&agent)?;
+        let script = fs::read_to_string(&agent)?;
+        let workspace = home.path().join("project");
+        let room = workspace.join(".roomia");
+        fs::create_dir_all(&room)?;
+        let routing = room.join("routing.toml");
+        fs::write(&routing, "")?;
+        let wrap = prepare_sandbox(
+            &room,
+            &workspace,
+            SandboxPolicy {
+                routing: &routing,
+                role: None,
+                hooks: None,
+                native: false,
+                keyring: false,
+            },
+            HomeMounts {
+                home: home.path(),
+                mode: SandboxHome::Real,
+                hide: &[],
+            },
+            || Ok(vec![roomia_platform::fs::canonicalize(&grok)?]),
+        )?;
+        let mut cmd = Command::new("agent");
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        let output = wrap(cmd).output()?;
+        assert!(
+            output.status.success(),
+            "{:?} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(&agent)?, script);
+        assert!(!bin.join("planted").exists());
+        assert_eq!(fs::read_to_string(grok.join("session"))?, "session\n");
         Ok(())
     }
 
