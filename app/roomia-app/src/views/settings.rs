@@ -50,13 +50,13 @@ use crate::{
         settings_controls::{
             CheckboxState, Choice, Control, DropdownOtherState, NumberState, OrderedListState,
         },
-        settings_models::ModelsUiState,
+        settings_models::{self, ModelsUiState},
         settings_roles::{self, Outcome as SeniorOutcome, RoleSummary, SeniorWithoutSandbox, Step},
         settings_view::{
             self, Change, DEFAULT_THEME_LABEL, MiscAction, MiscData, MiscRead, MiscRow, MiscSource,
-            MiscTab, PROFILE_MENU, Page, PendingEdit, RoomAction, RoomPage, SAVE_AS, SeniorPrompt,
-            SettingsView, Status, SubTab, Tab, Value, marker, performance_value, room_folder,
-            room_row, room_value, run_senior, senior_gate, senior_stamp,
+            MiscTab, PROFILE_MENU, Page, PendingEdit, PinMark, RoomAction, RoomPage, SAVE_AS,
+            SeniorPrompt, SettingsView, Status, SubTab, Tab, Value, marker, performance_value,
+            room_folder, room_row, room_value, run_senior, senior_gate, senior_stamp,
         },
         updates::{self, Curl, Outcome as UpdateOutcome},
     },
@@ -1674,6 +1674,9 @@ impl SettingsWindow {
                         continue;
                     }
                     list = list.child(self.settings_section_header(group.name.clone()));
+                    if routing && let Some(mark) = &group.pin_mark {
+                        list = list.child(self.pin_mark_row(&group.name, mark));
+                    }
                     if let Some(note) = &group.note {
                         list = list.child(
                             div()
@@ -1821,6 +1824,41 @@ impl SettingsWindow {
             })
             .child(list)
             .into_any_element()
+    }
+
+    /// The Routing tab's small mark for one agent: "pinned to this room" when this room holds
+    /// the pin, or "reserved: <reason>" when another room reserved the agent (#178). The agent
+    /// stays listed either way; a reservation also repeats its reason on hover.
+    fn pin_mark_row(&self, agent: &str, mark: &PinMark) -> AnyElement {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        let (label, color) = match mark {
+            PinMark::Pinned => (settings_models::text::pinned_mark().to_owned(), c.good),
+            PinMark::Reserved(reservation) => (
+                format!(
+                    "{} {}",
+                    settings_models::text::reserved_prefix(),
+                    reservation.reason
+                ),
+                c.warn,
+            ),
+        };
+        let row = div()
+            .id(SharedString::from(format!("routing-pin-{agent}")))
+            .text_size(px(s.text_small))
+            .text_color(hsla(color))
+            .child(label);
+        match mark {
+            PinMark::Reserved(reservation) => row
+                .tooltip(wrapped_tip(
+                    reservation.reason.clone().into(),
+                    self.theme.clone(),
+                    self.fonts.ui.clone(),
+                    360.,
+                ))
+                .into_any_element(),
+            PinMark::Pinned => row.into_any_element(),
+        }
     }
 
     /// The roles a CLI cannot run, read-only, with the reason from `agent_limits` on hover.

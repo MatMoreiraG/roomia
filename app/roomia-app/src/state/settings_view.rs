@@ -24,6 +24,7 @@ use roomia_core::{
     instances,
     models::{self, Catalog, ModelChoice, ModelState, display_name, fit_effort},
     names::Names,
+    pin::Reservation,
     profile::{
         self, Profile,
         custom::{self, Seen},
@@ -1749,12 +1750,22 @@ enum MiscFile {
     },
 }
 
+/// The pin mark one Routing agent group shows (#178): this room pinned the agent, or another
+/// room reserved it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PinMark {
+    Pinned,
+    Reserved(Reservation),
+}
+
 pub struct MiscGroup {
     pub name: String,
     pub note: Option<String>,
     pub rows: Vec<MiscRow>,
     /// The Budgets page's window rows of this account, in place of `rows`.
     pub windows: Vec<BudgetRow>,
+    /// The Routing page's pin mark for this agent, when it has one.
+    pub pin_mark: Option<PinMark>,
 }
 
 pub struct MiscRow {
@@ -1932,6 +1943,7 @@ fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
             note,
             rows,
             windows: Vec::new(),
+            pin_mark: None,
         }],
         notices: Vec::new(),
         file: MiscFile::Debug(Box::new(file)),
@@ -1987,6 +1999,7 @@ fn read_names() -> anyhow::Result<MiscEditable> {
             note,
             rows,
             windows: Vec::new(),
+            pin_mark: None,
         }],
         notices: Vec::new(),
         file: MiscFile::Names,
@@ -2144,6 +2157,7 @@ fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable
                 note,
                 rows: Vec::new(),
                 windows,
+                pin_mark: None,
             }
         })
         .collect();
@@ -2378,6 +2392,7 @@ fn read_routing_with(
             .map_or(roles::SENIOR_DEFAULT, |policy| policy.senior),
     };
     let trusted = role_policy.as_ref().is_some_and(|policy| policy.trusted);
+    let pin_state = settings_models::load_pin_state(room);
     let groups = accounts
         .into_iter()
         .map(|name| {
@@ -2573,11 +2588,21 @@ fn read_routing_with(
                         .filter(|row| adapter.is_some() || row.marker.is_some()),
                 );
             }
+            let pin_mark = if pin_state.pinned.contains(&name) {
+                Some(PinMark::Pinned)
+            } else {
+                pin_state
+                    .reservations
+                    .get(&name)
+                    .cloned()
+                    .map(PinMark::Reserved)
+            };
             MiscGroup {
                 name,
                 note: None,
                 rows,
                 windows: Vec::new(),
+                pin_mark,
             }
         })
         .collect();
