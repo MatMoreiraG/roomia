@@ -444,7 +444,8 @@ fn state_dirs_with(
             // and tool scripts of its config), made empty so the sandbox binds them read-only
             // before an agent could make one (see `STATE_CODE`).
             let loaders: &[&str] = match var {
-                "XDG_CACHE_HOME" => &["packages"],
+                "XDG_CACHE_HOME" => &["bin", "node_modules", "packages"],
+                "XDG_DATA_HOME" => &["bin"],
                 "XDG_CONFIG_HOME" => &["plugin", "plugins", "tool", "tools"],
                 _ => &[],
             };
@@ -1782,7 +1783,13 @@ custom/unknown
             .into();
         assert_eq!(dirs, expected);
         // The loader folders exist, so the sandbox binds them read-only.
-        assert!(account.join("cache/opencode/packages").is_dir());
+        for loader in [
+            "cache/opencode/packages",
+            "cache/opencode/bin",
+            "data/opencode/bin",
+        ] {
+            assert!(account.join(loader).is_dir(), "{loader}");
+        }
         std::fs::create_dir_all(account.join("config/opencode"))?;
         assert_eq!(account_state(&account)?.len(), 4);
         assert!(account.join("config/opencode/plugin").is_dir());

@@ -373,7 +373,7 @@ pub(crate) fn installed_program_mounts(
                 .filter(|(of, state, _)| {
                     cli == Some(*of)
                         && match *state {
-                            "" => index == 0,
+                            "" => index == 0 && real.is_dir(),
                             "*" => true,
                             name => real.file_name() == Some(OsStr::new(name)),
                         }
@@ -398,7 +398,15 @@ pub(crate) fn installed_program_mounts(
             let parent = resolved(name.parent().unwrap_or(name))
                 .zip(name.file_name())
                 .map(|(dir, file)| dir.join(file));
-            [Some(name.to_owned()), parent, resolved(name)]
+            // `..` taken as written too: a folder roomia makes would change where it leads.
+            let lexical = name.components().fold(PathBuf::new(), |mut path, part| {
+                match part {
+                    std::path::Component::ParentDir => _ = path.pop(),
+                    part => path.push(part),
+                }
+                path
+            });
+            [Some(name.to_owned()), parent, resolved(name), Some(lexical)]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -707,6 +715,19 @@ mod tests {
                 .iter()
                 .any(|dir| !dir.starts_with(&grok))
         );
+        // A `..` past a folder roomia makes leads where it says.
+        let back = joined(&[grok.join("made/../sessions")]);
+        assert!(mounts(OsStr::new("agent"), &back)?.contains(&grok.join("sessions")));
+        // Claude's own folder missing: its names go nowhere else, not into its file.
+        let file = root.join(".claude.json");
+        fs::write(&file, "{}")?;
+        let state = installed_program_mounts(
+            Some("claude"),
+            OsStr::new("claude"),
+            Some(bin.as_os_str()),
+            &[file],
+        )?;
+        assert_eq!(state, StateMounts::default());
         // Claude's shell snapshots and the like are its own per sandboxed run, in whatever folder
         // its account keeps (a second account's `claude2`), and its plugins are read-only.
         let claude = root.join("claude2");
