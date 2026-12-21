@@ -1024,6 +1024,11 @@ pub fn wake_instruction(program: &str) -> &'static str {
                          run `roomia mail await` in a background shell while jobs run and start \
                          it again after reading mail or a timeout while jobs run."
             }
+            "opencode" => {
+                "A background shell that finishes after your turn ended starts a new turn: \
+                  run `roomia mail await` in a background shell while jobs run and start it \
+                  again after reading mail or after a timeout while jobs run."
+            }
             _ => {
                 "A background shell does not wake you; run the blocking awaitmail or \
                   `roomia mail await` in the foreground while you wait. The app will deliver \
@@ -1117,12 +1122,12 @@ mod wake_tests {
     fn each_program_has_its_waiting_instruction() {
         assert!(wake_instruction("claude").contains("channel"));
         assert!(wake_instruction("claude").contains("background shell"));
-        for program in ["codex", "opencode"] {
+        for program in ["codex"] {
             let text = wake_instruction(program);
             assert!(text.contains("foreground"), "{program}: {text}");
             assert!(text.contains("app will deliver"), "{program}: {text}");
         }
-        for program in ["agy", "copilot"] {
+        for program in ["agy", "copilot", "opencode"] {
             let text = wake_instruction(program);
             assert!(text.contains("background shell"), "{program}: {text}");
             assert!(text.contains("new turn"), "{program}: {text}");
