@@ -28,19 +28,18 @@ impl Snapshot {
                 progress_bytes: 0,
             },
         )?;
-        let mut jobs = if limit == 0 {
+        let jobs = if limit == 0 {
             Vec::new()
         } else {
-            roomia_core::view::job_history(room, now)?
+            roomia_core::view::job_history_limited(room, now, usize::from(limit))?
         };
-        jobs.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| a.id.cmp(&b.id)));
         Ok(Self {
             room: Room {
                 name: view.project,
                 chairs_busy: count(view.chairs.busy),
                 chairs_total: count(view.chairs.total),
             },
-            jobs: jobs.into_iter().take(usize::from(limit)).map(job).collect(),
+            jobs: jobs.into_iter().map(job).collect(),
             quotas: view
                 .quotas
                 .into_iter()

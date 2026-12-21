@@ -391,7 +391,7 @@ impl CommonCapabilities {
                 CommonValue::Unit
             }
             CommonCall::StorageList(prefix) => {
-                let keys = store()?.list(&prefix)?;
+                let keys = store()?.list(&prefix, frames::MAX_KEYS)?;
                 // The runtime refuses a longer list as a protocol fault.
                 if keys.len() > frames::MAX_KEYS {
                     return Err(CommonError::Limit("storage.list matches over 16384 keys"));

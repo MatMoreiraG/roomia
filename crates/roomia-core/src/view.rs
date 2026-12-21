@@ -474,11 +474,17 @@ pub fn unread_jobs(room: &Room, options: &Options) -> Result<Vec<JobView>> {
 /// Every job of the room, newest first, read-only: no lock, no writes, no progress tails. A
 /// seated or queued job whose runner is gone reads as failed, as in `RoomView::build`.
 pub fn job_history(room: &Room, now: DateTime<Utc>) -> Result<Vec<JobView>> {
+    job_history_limited(room, now, usize::MAX)
+}
+
+/// The newest `limit` jobs of the room, newest first, read-only, like `job_history`; only the
+/// first `limit` records are projected.
+pub fn job_history_limited(room: &Room, now: DateTime<Utc>, limit: usize) -> Result<Vec<JobView>> {
     let records = Jobs::new(room);
     let names = Names::load();
     let options = history_options(now);
     Ok(records
-        .history(now)?
+        .history_limited(now, limit)?
         .into_iter()
         .map(|job| records.view_job(room, job, &names, &options))
         .collect())
@@ -913,6 +919,41 @@ mod tests {
             files
         };
         assert_eq!(sorted(after), sorted(before));
+        Ok(())
+    }
+
+    #[test]
+    fn job_history_limited_keeps_the_newest_prefix() -> Result<()> {
+        let root = crate::canonical_tempdir()?;
+        let workspace = root.path().join("project");
+        let room_path = workspace.join(".roomia");
+        let jobs_dir = room_path.join("jobs");
+        fs::create_dir_all(&jobs_dir)?;
+        fs::write(room_path.join("sessions.json"), "{}")?;
+        fs::write(
+            room_path.join("room.toml"),
+            format!("workspace = {workspace:?}\n[room]\nchairs = 2\n"),
+        )?;
+        let room = Room::open(&room_path)?;
+        let now = Utc::now();
+        let at = |minutes| now - TimeDelta::minutes(minutes);
+        for (id, minutes) in [("a", 40), ("b", 30), ("c", 20), ("d", 10)] {
+            let record = json!({
+                "id": id, "status": "done", "agent": "codex", "task": id,
+                "started": at(minutes), "finished": at(minutes - 1), "pid": 0,
+            });
+            fs::write(
+                jobs_dir.join(format!("{id}.json")),
+                serde_json::to_vec(&record)?,
+            )?;
+        }
+        let full = job_history(&room, now)?;
+        let ids: Vec<_> = full.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(ids, ["d", "c", "b", "a"]);
+        for limit in 0..=5 {
+            let limited = job_history_limited(&room, now, limit)?;
+            assert_eq!(limited, full[..limit.min(full.len())].to_vec(), "limit {limit}");
+        }
         Ok(())
     }
 

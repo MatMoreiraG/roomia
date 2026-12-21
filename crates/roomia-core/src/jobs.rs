@@ -4198,13 +4198,16 @@ impl Jobs {
         })
     }
 
-    /// Every job record, projected like `snapshot` and sorted newest first (by start, then id).
-    pub(crate) fn history(&self, now: DateTime<Utc>) -> Result<Vec<Job>> {
+    /// The newest `limit` job records, projected like `snapshot` and sorted newest first (by
+    /// start, then id). Records past the limit are dropped before projection, and `project` does
+    /// not touch the start or id it sorts by.
+    pub(crate) fn history_limited(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<Job>> {
         let mut jobs = self.records()?;
+        jobs.sort_unstable_by(|a, b| b.started.cmp(&a.started).then_with(|| a.id.cmp(&b.id)));
+        jobs.truncate(limit);
         for job in &mut jobs {
             project(job, &self.0, now);
         }
-        jobs.sort_unstable_by(|a, b| b.started.cmp(&a.started).then_with(|| a.id.cmp(&b.id)));
         Ok(jobs)
     }
 

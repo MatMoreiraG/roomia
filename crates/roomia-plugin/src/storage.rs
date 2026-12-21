@@ -103,7 +103,9 @@ impl Storage {
         Ok(())
     }
 
-    pub fn list(&self, prefix: &str) -> Result<Vec<String>> {
+    /// The matching keys, sorted. Stops once it has one more than `max`, which is all a caller
+    /// needs to detect an over-limit list without reading every record.
+    pub fn list(&self, prefix: &str, max: usize) -> Result<Vec<String>> {
         validate(prefix, true)?;
         let Some(_lock) = self.lock(false)? else {
             return Ok(Vec::new());
@@ -118,6 +120,9 @@ impl Storage {
                 }
                 if key.starts_with(prefix) {
                     keys.push(key);
+                    if keys.len() > max {
+                        break;
+                    }
                 }
             }
         }
@@ -224,7 +229,7 @@ mod tests {
         a.set("../user/note", b"hi").unwrap();
         a.set("other", b"one").unwrap();
         a.set("other", b"two").unwrap();
-        assert_eq!(a.list("../").unwrap(), ["../user/note"]);
+        assert_eq!(a.list("../", usize::MAX).unwrap(), ["../user/note"]);
         assert_eq!(a.get("other").unwrap().unwrap(), b"two");
         assert_eq!(b.get("other").unwrap(), None);
         b.set("other", b"from a different source").unwrap();
@@ -233,6 +238,20 @@ mod tests {
         assert!(a.path("../user/note").is_file());
         a.delete("other").unwrap();
         assert_eq!(a.get("other").unwrap(), None);
+    }
+
+    #[test]
+    fn list_stops_once_over_the_key_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::new(temp.path(), &manifest()).unwrap();
+        for n in 0..5 {
+            storage.set(&format!("key-{n}"), b"x").unwrap();
+        }
+        let all = storage.list("key-", usize::MAX).unwrap();
+        assert_eq!(all, ["key-0", "key-1", "key-2", "key-3", "key-4"]);
+        // One key past `max` is enough to prove the list is over the limit.
+        assert_eq!(storage.list("key-", 3).unwrap().len(), 4);
+        assert_eq!(storage.list("key-", 5).unwrap(), all);
     }
 
     #[test]
@@ -255,7 +274,7 @@ mod tests {
                 10
             );
         });
-        let key = storage.list("").unwrap().pop().unwrap();
+        let key = storage.list("", usize::MAX).unwrap().pop().unwrap();
         assert!(matches!(
             storage.set(&key, &vec![0; MAX_VALUE + 1]),
             Err(Error::Limit(_))
