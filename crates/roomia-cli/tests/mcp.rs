@@ -7672,7 +7672,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             tool(
                 3,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","role":"senior","task":"review"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","role":"senior","role_reason":"Needs to review the patch.","task":"review"}),
             ),
         ],
         false,
@@ -8027,9 +8027,29 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
         tool(
             1,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":role,"task":"fixture"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":role,"role_reason":"Needs commit rights.","task":"fixture"}),
         )
     };
+    // Without a role_reason a role above codex's highest role is refused and no card opens.
+    let refused = transcript(
+        &room,
+        dir.path(),
+        &[tool(
+            1,
+            "call_agent",
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":"senior","task":"fixture"}),
+        )],
+        false,
+    )?;
+    assert_eq!(refused[0]["result"]["isError"], true);
+    assert!(
+        content(&refused[0]).contains(
+            "codex asks for role senior, above its highest role junior. Add a role_reason with one or two lines explaining why this role is needed."
+        ),
+        "{}",
+        content(&refused[0])
+    );
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
     // Above codex's highest role: the call waits for the user's answer in the app.
     let user = answer_role_request(room.path(), call_approval::Answer::Deny);
     let denied = transcript(&room, dir.path(), &[request("senior")], false)?;

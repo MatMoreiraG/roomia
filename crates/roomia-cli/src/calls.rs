@@ -207,6 +207,8 @@ fn lighter_role_note<'a>(
 pub struct Options {
     pub model: Option<String>,
     pub model_reason: Option<String>,
+    /// Why a role above the agent's highest role is needed; required for that approval.
+    pub role_reason: Option<String>,
     pub allow_unknown_model: bool,
     pub effort: Option<String>,
     /// Sets max_context, reply lines, effort and timeout together; a value passed wins.
@@ -2181,8 +2183,17 @@ fn approve_role(
             instance.name()
         )
     };
+    let role_reason = options.role_reason.as_deref().and_then(clean_model_reason);
+    let missing_reason = || {
+        anyhow::anyhow!(
+            "{} asks for role {role}, above its highest role {ceiling}. Add a role_reason with one or two lines explaining why this role is needed.",
+            instance.name()
+        )
+    };
     if let Some(dry) = dry {
-        if options.interactive {
+        if options.interactive && role_reason.is_none() {
+            dry.refuse(&missing_reason());
+        } else if options.interactive {
             dry.asks.push(format!(
                 "{}: role {role} is {detail}; the call would wait up to {} s for approval in the \
                  Roomia app",
@@ -2197,6 +2208,9 @@ fn approve_role(
     if !options.interactive {
         return Err(unattended());
     }
+    let Some(role_reason) = role_reason else {
+        return Err(missing_reason());
+    };
     let request = call_approval::file(
         room.path(),
         call_approval::New {
@@ -2206,7 +2220,7 @@ fn approve_role(
             detail,
             percent: None,
             role: Some(role.name()),
-            reason: None,
+            reason: Some(&role_reason),
             task,
         },
     )?;

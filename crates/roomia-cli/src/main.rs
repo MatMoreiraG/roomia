@@ -224,6 +224,10 @@ enum Action {
         /// call_defaults is needed. Kept with the job.
         #[arg(long)]
         model_reason: Option<String>,
+        /// One or two lines explaining why a role above the agent's highest role is needed.
+        /// Opens a 60 s approval card in the Roomia app; refused without it.
+        #[arg(long)]
+        role_reason: Option<String>,
         /// Use a model missing from the provider cache. Room-configured model lists still apply.
         #[arg(long)]
         allow_unknown_model: bool,
@@ -1791,6 +1795,7 @@ fn run(
             task,
             model,
             model_reason,
+            role_reason,
             allow_unknown_model,
             role,
             effort,
@@ -1819,6 +1824,7 @@ fn run(
             task,
             model,
             model_reason,
+            role_reason,
             allow_unknown_model,
             role,
             effort,
@@ -3081,6 +3087,7 @@ fn call_command(
     task: String,
     model: Option<String>,
     model_reason: Option<String>,
+    role_reason: Option<String>,
     allow_unknown_model: bool,
     role: Option<String>,
     effort: Option<String>,
@@ -3139,6 +3146,7 @@ fn call_command(
         calls::Options {
             model,
             model_reason,
+            role_reason,
             allow_unknown_model,
             role,
             effort,
