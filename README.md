@@ -204,7 +204,7 @@ Linux first, and early. On Windows, use the installer script instead ([INSTALL.m
 2. Install the system packages. These are the names CI installs on Linux:
 
    ```bash
-   sudo apt-get install -y git bubblewrap curl build-essential
+   sudo apt-get install -y git bubblewrap curl build-essential libsecret-tools xdg-dbus-proxy
    ```
 
    For the desktop app, also install its development libraries, the list CI uses:
@@ -394,7 +394,7 @@ What enforces this, and how strongly:
 
 roomia never stores or copies the logins your agents' CLIs manage. Your logins stay wherever each CLI keeps them. To use a saved CLI login, roomia only stores the path to the account's folder.
 
-On Linux the sandbox hides `/run` and your session bus, which would let an agent start programs outside it (`systemd-run --user`) or reach Docker. Two CLIs keep their login in the desktop keyring, which sits on that bus. For Copilot, roomia reads its token from the keyring (service `copilot-cli`) just before the call and hands it over as `COPILOT_GITHUB_TOKEN`, unless you already set a token variable. agy has no other way to log in with your plan, so it gets a bus that reaches only the keyring, through `xdg-dbus-proxy` (install it for agy). That bus can read every item in your keyring, not only agy's. Copilot falls back to it when roomia finds no single token.
+On Linux the sandbox hides `/run` and your session bus, which would let an agent start programs outside it (`systemd-run --user`) or reach Docker. Two CLIs keep their login in the desktop keyring, which sits on that bus. For Copilot, roomia reads its token from the keyring (service `copilot-cli`, with `secret-tool`) just before the call and hands it over as `COPILOT_GITHUB_TOKEN`, so every program Copilot runs in that call can see it. roomia skips this when you already set `COPILOT_GITHUB_TOKEN`, or a token Copilot takes in `GH_TOKEN` or `GITHUB_TOKEN`. agy has no other way to log in with your plan, so it gets a bus that reaches only the keyring, through `xdg-dbus-proxy`. Copilot falls back to it when roomia finds no single token (several logins, or a locked keyring). On that bus the agent can read and save any item in your keyring, not only its own login, but can't delete items, lock the keyring or reach anything else. Your keyring may hold other logins, such as the key Chrome uses for its saved passwords.
 
 By default, `[sandbox] home` in `room.toml` is `hide-secrets`. It hides common secret paths and every configured account folder except the one the job uses, so a job sees only its own account's folder. See "Safety" for the sandbox settings.
 

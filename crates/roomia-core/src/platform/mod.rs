@@ -226,6 +226,7 @@ pub(crate) struct SandboxPolicy<'a> {
     pub hooks: Option<&'a Path>,
     pub native: bool,
     /// The agent reaches the desktop keyring over a filtered session bus (Linux only).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub keyring: bool,
 }
 

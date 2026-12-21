@@ -59,7 +59,7 @@ Requirements in short:
 
 - Rust 1.89 or newer (stable). The workspace uses edition 2024.
 - git. Job checkouts are Git worktrees.
-- On Linux, bubblewrap, installed at `/usr/bin/bwrap`. It is required, not optional. Headless calls run inside it by default: it unshares user and PID namespaces, mounts the workspace and room with the right read/write split, and hides credential folders (`~/.ssh`, `~/.gnupg`, cloud and CLI credential dirs) from called agents. roomia calls the fixed path `/usr/bin/bwrap`, so it must be there. The sandbox hides `/run` and the session bus; agy, and Copilot when roomia finds no single token in the keyring, reach the keyring through `xdg-dbus-proxy`, so install that package for them. README's "Your logins" says what they can reach.
+- On Linux, bubblewrap, installed at `/usr/bin/bwrap`. It is required, not optional. Headless calls run inside it by default: it unshares user and PID namespaces, mounts the workspace and room with the right read/write split, and hides credential folders (`~/.ssh`, `~/.gnupg`, cloud and CLI credential dirs) from called agents. roomia calls the fixed path `/usr/bin/bwrap`, so it must be there. The sandbox hides `/run` and the session bus. For Copilot, roomia reads its token from the keyring with `secret-tool` (package `libsecret-tools` on Debian and Ubuntu, `libsecret` elsewhere); agy, and Copilot when roomia finds no single token, reach the keyring through `xdg-dbus-proxy`. Install both if you use those CLIs. README's "Your logins" says what they can reach.
 - A C toolchain (`gcc` and `make`) to build the dependencies.
 - Network access. Cargo downloads the crates, and the app build also fetches GPUI from a git revision (`app/Cargo.toml`), so the first app build needs network too.
 

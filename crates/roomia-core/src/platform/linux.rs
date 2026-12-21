@@ -960,7 +960,7 @@ fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> 
 /// read there: the files /etc links into it (resolv.conf) and NixOS's links and wrappers. The
 /// agent gets an empty runtime folder of its own and no session bus.
 fn private_run(wrapper: &mut Command) {
-    wrapper.args(["--tmpfs", "/run"]);
+    wrapper.args(["--tmpfs", "/run", "--dir", "/run/lock"]);
     for entry in fs::read_dir("/run").into_iter().flatten().flatten() {
         let path = entry.path();
         if let Ok(target) = fs::read_link(&path) {
@@ -969,18 +969,12 @@ fn private_run(wrapper: &mut Command) {
             wrapper.arg("--ro-bind").arg(&path).arg(&path);
         }
     }
-    let mut kept = std::collections::BTreeSet::new();
-    for entry in fs::read_dir("/etc").into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|kind| kind.is_symlink())
-            && let Ok(target) = roomia_platform::fs::canonicalize(entry.path())
-            && target.starts_with("/run")
-            && target.is_file()
-        {
-            kept.insert(target);
-        }
-    }
-    for path in kept {
+    for path in run_files_in_etc() {
         wrapper.arg("--ro-bind").arg(&path).arg(&path);
+    }
+    // Where /var/run is a folder of its own (or /run mounted again) and not a link to /run.
+    if fs::symlink_metadata("/var/run").is_ok_and(|meta| meta.is_dir()) {
+        wrapper.args(["--tmpfs", "/var/run"]);
     }
     let runtime = super::keyring::runtime_dir();
     wrapper
@@ -989,6 +983,18 @@ fn private_run(wrapper: &mut Command) {
         .args(["--setenv", "XDG_RUNTIME_DIR"])
         .arg(&runtime)
         .args(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]);
+}
+
+/// The files in /run that links in /etc point to, such as resolv.conf.
+fn run_files_in_etc() -> std::collections::BTreeSet<PathBuf> {
+    fs::read_dir("/etc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .filter_map(|entry| roomia_platform::fs::canonicalize(entry.path()).ok())
+        .filter(|target| target.starts_with("/run") && target.is_file())
+        .collect()
 }
 
 /// Keep fixture scratch space outside a checkout without opening the host cache for writes.
@@ -2503,36 +2509,28 @@ exec "$@""#,
                 .env_remove("GH_TOKEN")
                 .env_remove("GITHUB_TOKEN")
                 .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // The child must have run this test, not matched nothing and passed.
             assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             return Ok(());
         }
 
-        // Copilot's token comes from the keyring, outside the sandbox.
+        // Copilot's token comes from the keyring, outside the sandbox, even with a classic
+        // token for `gh` in GH_TOKEN, which Copilot rejects.
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let mut copilot = Command::new("copilot");
-        assert!(!super::super::keyring::needs_proxy(
-            "copilot",
-            &mut copilot,
-            &home
-        ));
+        copilot.env("GH_TOKEN", "ghp_classic");
+        assert!(!super::super::keyring::needs_proxy("copilot", &mut copilot));
         assert!(
             copilot
                 .get_envs()
                 .any(|(key, value)| key == "COPILOT_GITHUB_TOKEN"
                     && value == Some(OsStr::new("gho_testtoken1")))
         );
-        // A token already in the environment is left alone.
-        let mut set = Command::new("copilot");
-        set.env("GH_TOKEN", "github_pat_x");
-        assert!(!super::super::keyring::needs_proxy(
-            "copilot", &mut set, &home
-        ));
-        assert!(!set.get_envs().any(|(key, _)| key == "COPILOT_GITHUB_TOKEN"));
 
         let host = |args: &[&str]| -> String {
             let output = Command::new("dbus-send")
@@ -2614,11 +2612,11 @@ ls -A /run"#
         for name in plain.lines() {
             let path = Path::new("/run").join(name);
             assert!(
-                name == "user"
-                    || name == "wrappers"
+                ["user", "lock", "wrappers"].contains(&name)
                     || fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink())
-                    || roomia_platform::fs::canonicalize("/etc/resolv.conf")
-                        .is_ok_and(|dns| dns.starts_with(&path)),
+                    || run_files_in_etc()
+                        .iter()
+                        .any(|file| file.starts_with(&path)),
                 "host /run entry {name} reached the sandbox"
             );
         }
@@ -2630,6 +2628,15 @@ ls -A /run"#
             &format!(
                 r#"set -e
 test "$(ls -A "$XDG_RUNTIME_DIR")" = bus
+test "$(secret-tool lookup service roomia-test)" = other-secret
+printf saved | secret-tool store --label=n service roomia-saved account me
+test "$(secret-tool lookup service roomia-saved)" = saved
+if secret-tool clear service roomia-test 2>/dev/null; then exit 1; fi
+for call in org.freedesktop.Secret.Service.LockService org.gnome.keyring.Daemon.GetEnvironment; do
+  if dbus-send --session --print-reply --dest=org.freedesktop.secrets /org/freedesktop/secrets $call 2>/dev/null; then exit 1; fi
+done
+if dbus-send --session --print-reply --dest=org.freedesktop.secrets \
+  /org/freedesktop/secrets/collection/login org.freedesktop.Secret.Collection.Delete 2>/dev/null; then exit 1; fi
 test "$(secret-tool lookup service roomia-test)" = other-secret
 {list}"#
             ),

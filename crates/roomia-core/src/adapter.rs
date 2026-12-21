@@ -2883,7 +2883,7 @@ pub(crate) fn role_command_with(
     // The sandbox hides the session bus; a CLI with its login in the keyring gets it from here.
     #[cfg(target_os = "linux")]
     let keyring = platform::effective_sandbox_mode(Some(role), sandbox) != SandboxMode::Off
-        && platform::keyring::needs_proxy(agent, &mut cmd, &config.home);
+        && platform::keyring::needs_proxy(agent, &mut cmd);
     #[cfg(not(target_os = "linux"))]
     let keyring = false;
     platform::sandbox(
