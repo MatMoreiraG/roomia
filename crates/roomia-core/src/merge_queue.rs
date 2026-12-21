@@ -1269,6 +1269,7 @@ impl Step<'_> {
             env: policy.tests.env.clone(),
             tail_lines: LOG_TAIL_LINES,
             admission,
+            gate_test_threads: policy.merge.gate_test_threads,
         };
         let run = test_runner::run_with_progress(
             checkout.path(),

@@ -52,6 +52,9 @@ pub struct RunOpts {
     pub tail_lines: usize,
     /// Wait for memory and CPU before each command starts. `None` skips the check.
     pub admission: Option<admission::Gate>,
+    /// Optional thread limit (`[merge] gate_test_threads`): adds `RUST_TEST_THREADS` and
+    /// `CARGO_BUILD_JOBS` to each command unless already set.
+    pub gate_test_threads: Option<usize>,
 }
 
 impl Default for RunOpts {
@@ -63,6 +66,7 @@ impl Default for RunOpts {
             env: BTreeMap::new(),
             tail_lines: 40,
             admission: None,
+            gate_test_threads: None,
         }
     }
 }
@@ -1189,6 +1193,31 @@ pub(crate) fn restrict_build_env(command: &mut Command) {
     crate::adapter::restrict_env(command, &[], &names);
 }
 
+const THREAD_LIMIT_VARS: [&str; 2] = ["RUST_TEST_THREADS", "CARGO_BUILD_JOBS"];
+
+/// Adds `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` to `command` when `threads` is set,
+/// leaving any variable already set in `command`'s environment untouched (issue 268).
+fn apply_thread_limit(command: &mut Command, threads: Option<usize>) {
+    let Some(threads) = threads else {
+        return;
+    };
+    let value = threads.to_string();
+    let windows = cfg!(windows);
+    for var in THREAD_LIMIT_VARS {
+        let already_set = command.get_envs().any(|(key, val)| {
+            val.is_some()
+                && if windows {
+                    key.eq_ignore_ascii_case(var)
+                } else {
+                    key == var
+                }
+        });
+        if !already_set {
+            command.env(var, &value);
+        }
+    }
+}
+
 fn execute(
     dir: &Path,
     script: &str,
@@ -1208,6 +1237,7 @@ fn execute(
     // proxy login from the room's values.
     command.envs(&opts.env);
     restrict_build_env(&mut command);
+    apply_thread_limit(&mut command, opts.gate_test_threads);
     if let Some(sandbox) = sandbox {
         command = sandbox(command);
     }
@@ -1380,6 +1410,7 @@ mod tests {
             env: BTreeMap::new(),
             tail_lines,
             admission: None,
+            gate_test_threads: None,
         }
     }
 
@@ -2259,6 +2290,7 @@ mod tests {
             env,
             tail_lines: 40,
             admission: None,
+            gate_test_threads: None,
         };
         let outcome = run(dir.path(), &[cmd("", "cargo test")], &options);
         assert_eq!(outcome.state, TestState::Failed);
@@ -2303,6 +2335,7 @@ mod tests {
             env,
             tail_lines: 40,
             admission: None,
+            gate_test_threads: None,
         };
         let outcome = run(dir.path(), &[cmd("", "pytest -q")], &options);
         assert_eq!(outcome.state, TestState::Failed);
@@ -2344,6 +2377,92 @@ mod tests {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("no test command"))
         );
+        Ok(())
+    }
+
+    fn command_env(command: &Command, name: &str) -> Option<String> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, val)| val.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn apply_thread_limit_sets_missing_vars_and_keeps_existing_ones() {
+        let mut unset = Command::new("sh");
+        apply_thread_limit(&mut unset, None);
+        assert_eq!(command_env(&unset, "RUST_TEST_THREADS"), None);
+        assert_eq!(command_env(&unset, "CARGO_BUILD_JOBS"), None);
+
+        let mut capped = Command::new("sh");
+        apply_thread_limit(&mut capped, Some(3));
+        assert_eq!(
+            command_env(&capped, "RUST_TEST_THREADS").as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            command_env(&capped, "CARGO_BUILD_JOBS").as_deref(),
+            Some("3")
+        );
+
+        let mut partial = Command::new("sh");
+        partial.env("RUST_TEST_THREADS", "7");
+        partial.env_remove("CARGO_BUILD_JOBS");
+        apply_thread_limit(&mut partial, Some(3));
+        assert_eq!(
+            command_env(&partial, "RUST_TEST_THREADS").as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            command_env(&partial, "CARGO_BUILD_JOBS").as_deref(),
+            Some("3")
+        );
+
+        let mut jobs_set = Command::new("sh");
+        jobs_set.env("CARGO_BUILD_JOBS", "5");
+        jobs_set.env_remove("RUST_TEST_THREADS");
+        apply_thread_limit(&mut jobs_set, Some(3));
+        assert_eq!(
+            command_env(&jobs_set, "RUST_TEST_THREADS").as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            command_env(&jobs_set, "CARGO_BUILD_JOBS").as_deref(),
+            Some("5")
+        );
+    }
+
+    #[test]
+    fn gate_test_threads_sets_child_env_unless_already_present() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script =
+            "printf 'T=%s J=%s\\n' \"${RUST_TEST_THREADS-unset}\" \"${CARGO_BUILD_JOBS-unset}\"";
+        let inherited_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
+
+        let unset = opts(Duration::from_secs(5), false, 40);
+        let outcome = run(dir.path(), &[cmd("", script)], &unset);
+        assert_eq!(outcome.state, TestState::Passed);
+        let expected_unset = format!("T=unset J={}", inherited_jobs.as_deref().unwrap_or("unset"));
+        assert_eq!(outcome.excerpt.trim(), expected_unset);
+
+        let mut capped = opts(Duration::from_secs(5), false, 40);
+        capped.gate_test_threads = Some(3);
+        let outcome = run(dir.path(), &[cmd("", script)], &capped);
+        assert_eq!(outcome.state, TestState::Passed);
+        let expected_capped = format!("T=3 J={}", inherited_jobs.as_deref().unwrap_or("3"));
+        assert_eq!(outcome.excerpt.trim(), expected_capped);
+
+        let mut preset = opts(Duration::from_secs(5), false, 40);
+        preset.gate_test_threads = Some(3);
+        preset
+            .env
+            .insert("RUST_TEST_THREADS".to_owned(), "7".to_owned());
+        preset
+            .env
+            .insert("CARGO_BUILD_JOBS".to_owned(), "5".to_owned());
+        let outcome = run(dir.path(), &[cmd("", script)], &preset);
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(outcome.excerpt.trim(), "T=7 J=5");
         Ok(())
     }
 }

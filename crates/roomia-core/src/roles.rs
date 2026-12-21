@@ -59,6 +59,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # excerpt_lines = 40  # failing excerpt sent to the leader
 # land_when_dirty = "if_disjoint"  # if_disjoint | never
 # max_parallel_gates = 2  # gates running at once, including the integration checkout; at least 1
+# gate_test_threads = 2  # unset by default; sets RUST_TEST_THREADS and CARGO_BUILD_JOBS for gate commands when not already set
 # sandbox_tests = true  # unavailable sandbox means unverified
 # [tests]
 # command = ""  # root command; empty and no folders means accepted, unverified

@@ -608,6 +608,10 @@ pub struct MergePolicy {
     /// checkout (issue 245). At least 1.
     #[serde(default = "default_max_parallel_gates")]
     pub max_parallel_gates: usize,
+    /// `[merge] gate_test_threads`: optional thread limit for gate check commands (issue 268).
+    /// When set, adds `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` unless already set. At least 1.
+    #[serde(default)]
+    pub gate_test_threads: Option<usize>,
 }
 
 fn default_max_parallel_gates() -> usize {
@@ -627,6 +631,7 @@ impl Default for MergePolicy {
             land_when_dirty: LandWhenDirty::IfDisjoint,
             sandbox_tests: true,
             max_parallel_gates: default_max_parallel_gates(),
+            gate_test_threads: None,
         }
     }
 }
@@ -651,6 +656,10 @@ impl MergePolicy {
             policy.max_parallel_gates > 0,
             "[merge].max_parallel_gates must be at least 1 (it counts gates running at once, including the integration checkout)"
         );
+        policy.gate_test_threads = field(table, "gate_test_threads")?;
+        if let Some(threads) = policy.gate_test_threads {
+            ensure!(threads > 0, "[merge].gate_test_threads must be at least 1");
+        }
         ensure!(
             policy.on_conflict != OnConflict::Resolver || !policy.resolver_agent.trim().is_empty(),
             "[merge].resolver_agent must be non-empty when on_conflict = \"resolver\""
@@ -1812,6 +1821,7 @@ max_retests = 5
 excerpt_lines = 12
 land_when_dirty = "never"
 sandbox_tests = false
+gate_test_threads = 2
 [tests]
 command = "cargo test --workspace"
 always = ["."]
@@ -1828,6 +1838,8 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
         assert_eq!(policy.merge.excerpt_lines, 12);
         assert_eq!(policy.merge.land_when_dirty, LandWhenDirty::Never);
         assert!(!policy.merge.sandbox_tests);
+        assert_eq!(policy.merge.gate_test_threads, Some(2));
+        assert!(error("[merge]\ngate_test_threads = 0").contains("gate_test_threads"));
         assert_eq!(policy.tests.command, "cargo test --workspace");
         assert_eq!(policy.tests.always, [PathBuf::from(".")]);
         assert_eq!(
@@ -1893,7 +1905,13 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
     #[test]
     fn template_parses_when_uncommented() -> Result<()> {
         let policy = RoomPolicy::parse(&uncommented_template())?;
-        assert_eq!(policy.merge, MergePolicy::default());
+        assert_eq!(
+            policy.merge,
+            MergePolicy {
+                gate_test_threads: Some(2),
+                ..MergePolicy::default()
+            }
+        );
         assert_eq!(policy.check, CheckPolicy::default());
         assert_eq!(policy.tests.command, "");
         assert_eq!(
