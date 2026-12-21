@@ -217,11 +217,15 @@ pub struct BlockingLeader {
     pub liveness: Liveness,
 }
 
-/// Whether `record` belongs to the room now at `room` (canonical): the same room id, the same
-/// path, or a recorded path the room registry maps to it.
+/// Whether `record` belongs to the room now at `room` (canonical). When both the record and the
+/// room name a room id they must agree; a record with no room id still matches by path. The same
+/// room id, the same path, or a recorded path the room registry maps to it.
 fn same_room(record: &Record, room: &Path, room_id: Option<&str>, paths: &RoomPaths) -> bool {
-    if room_id.is_some() && record.room_id.as_deref() == room_id {
-        return true;
+    let current = room_id
+        .map(str::to_owned)
+        .or_else(|| paths.current(room).map(|location| location.id.to_string()));
+    if let (Some(current), Some(saved)) = (current.as_deref(), record.room_id.as_deref()) {
+        return current == saved;
     }
     if canonical(&record.room) == room {
         return true;
@@ -1208,6 +1212,19 @@ mod tests {
         assert_eq!(liveness(&rec), Liveness::Running);
         drop(child);
         assert!(blocking_for(&dir, &moved, Some("room-1"), &paths).is_empty());
+    }
+
+    #[test]
+    fn same_room_refuses_a_different_room_id_on_the_same_path() {
+        let room = Path::new("/room");
+        let paths = RoomPaths::default();
+        let mut rec = record(room, 0, "run");
+        rec.room_id = Some("room-a".into());
+        assert!(!same_room(&rec, room, Some("room-b"), &paths));
+        rec.room_id = None;
+        assert!(same_room(&rec, room, Some("room-b"), &paths));
+        rec.room_id = Some("room-a".into());
+        assert!(same_room(&rec, room, None, &paths));
     }
 
     #[test]
