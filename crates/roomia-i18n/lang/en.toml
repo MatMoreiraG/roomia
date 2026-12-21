@@ -498,7 +498,7 @@
 "project_issues.filter_placeholder" = "Filter by title"
 "project_issues.filter_state" = "State"
 "project_issues.filter_work" = "Work"
-"project_issues.gh_not_installed" = "gh is not installed or not on PATH. Install the GitHub CLI to list issues."
+"project_issues.gh_not_installed" = "gh is not installed in the system's program folders. Install the GitHub CLI to list issues."
 "project_issues.gh_timeout" = "GitHub did not answer in time. Check the network and press Refresh."
 "project_issues.git_failed" = "Work state unknown, git failed: {error}"
 "project_issues.loading" = "Loading issues…"

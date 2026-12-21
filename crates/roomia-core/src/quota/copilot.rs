@@ -398,6 +398,10 @@ pub(crate) fn login_state(
 ) -> LoginState {
     let mut cmd = adapter::login_check_command(program.as_os_str());
     cmd.current_dir(workspace).env("GH_PROMPT_DISABLED", "1");
+    // `gh` is a system helper: what it runs comes from the same folders, never PATH.
+    if let Ok(path) = std::env::join_paths(roomia_platform::programs::helper_dirs()) {
+        cmd.env("PATH", path);
+    }
     if let Some(dir) = dir {
         cmd.env("GH_CONFIG_DIR", dir);
     }

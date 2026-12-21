@@ -3261,16 +3261,13 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let message = content(&replies[5]);
     let paste = message.strip_prefix("Open agy and paste: ").unwrap();
     assert!(!paste.contains('\n'));
-    // A system wl-copy comes first and is the one that runs.
-    if [
-        "/usr/bin",
-        "/bin",
-        "/usr/local/bin",
-        "/run/current-system/sw/bin",
-    ]
-    .iter()
-    .all(|dir| !Path::new(dir).join("wl-copy").exists())
-    {
+    // Only where no installed wl-copy comes before the fixture's (and Windows has none).
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let installed = roomia_core::platform::os::programs::helper_dirs()
+        .into_iter()
+        .filter(|dir| home.as_ref().is_none_or(|home| !dir.starts_with(home)))
+        .any(|dir| dir.join("wl-copy").exists());
+    if cfg!(unix) && !installed {
         assert_eq!(fs::read_to_string(clipboard)?, paste);
     }
 

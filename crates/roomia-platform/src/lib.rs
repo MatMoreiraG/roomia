@@ -1013,7 +1013,7 @@ pub mod programs {
 
     /// The file name of `name` on this system: `git.exe` on Windows, never a `.cmd` or `.bat`.
     pub fn file_name(name: &str) -> String {
-        if cfg!(windows) {
+        if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
             format!("{name}.exe")
         } else {
             name.to_owned()
@@ -1092,35 +1092,63 @@ pub mod programs {
             .find_map(|path| crate::fs::canonicalize(&path).ok())
     }
 
-    /// A command for a system helper roomia runs outside the sandbox (`ps`, `stty`, `gh`,
-    /// `curl`, `secret-tool`, a clipboard tool), found in [`install_dirs`] and, on Windows, also
-    /// the system folder and the GitHub CLI's folders, never in `PATH`: a folder an agent can
-    /// write could hold another program of that name. When there is none, the command names a
-    /// path that doesn't exist, so it fails to start.
-    pub fn command(name: &str) -> Command {
+    /// Where roomia looks for a system helper: [`install_dirs`], plus Snap's and the user's
+    /// `~/.local/bin` on Unix, and on Windows the system folder and where winget, the GitHub
+    /// CLI's installer, Scoop and Chocolatey put programs.
+    pub fn helper_dirs() -> Vec<PathBuf> {
+        let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
         let mut dirs = install_dirs();
         if cfg!(windows) {
-            let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+            let system = var("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
             dirs.extend(
                 [
-                    var("SystemRoot").map(|root| root.join("System32")),
+                    Some(system.join("System32")),
                     var("ProgramW6432").map(|dir| dir.join("GitHub CLI")),
                     var("ProgramFiles").map(|dir| dir.join("GitHub CLI")),
                     var("LOCALAPPDATA").map(|dir| dir.join(r"Microsoft\WinGet\Links")),
+                    var("SCOOP").map(|dir| dir.join("shims")),
+                    var("USERPROFILE").map(|dir| dir.join(r"scoop\shims")),
+                    var("ProgramData").map(|dir| dir.join(r"scoop\shims")),
+                    var("ProgramData").map(|dir| dir.join(r"chocolatey\bin")),
                 ]
                 .into_iter()
-                .flatten()
-                .filter(|dir| dir.is_absolute()),
+                .flatten(),
             );
+        } else {
+            dirs.push("/snap/bin".into());
+            dirs.extend(var("HOME").map(|home| home.join(".local/bin")));
         }
-        Command::new(find(name, &dirs).unwrap_or_else(|| {
-            let missing = if cfg!(windows) {
-                r"C:\roomia-found-no"
-            } else {
-                "/roomia-found-no"
-            };
-            Path::new(missing).join(file_name(name))
-        }))
+        dirs.retain(|dir| dir.is_absolute());
+        dirs
+    }
+
+    /// A command for a system helper roomia runs outside the sandbox (`ps`, `stty`, `gh`,
+    /// `curl`, `secret-tool`, a clipboard tool), found in [`helper_dirs`], never in `PATH`: a
+    /// folder an agent can write could hold another program of that name. The helper's own
+    /// `PATH` is those folders too, for the programs it starts (`gh` runs Git, `xdg-open` a
+    /// desktop's opener). The path is used as found, not resolved: a multi-call program such as
+    /// busybox picks its tool by that name. When there is none, the command names a path that
+    /// doesn't exist, so it fails to start.
+    pub fn command(name: &str) -> Command {
+        let dirs = helper_dirs();
+        let file = file_name(name);
+        let program = dirs
+            .iter()
+            .map(|dir| dir.join(&file))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| {
+                let missing = if cfg!(windows) {
+                    r"C:\roomia-found-no"
+                } else {
+                    "/roomia-found-no"
+                };
+                Path::new(missing).join(&file)
+            });
+        let mut cmd = Command::new(program);
+        if let Ok(path) = std::env::join_paths(&dirs) {
+            cmd.env("PATH", path);
+        }
+        cmd
     }
 
     /// [`command`] for a bare name; a path as it is.

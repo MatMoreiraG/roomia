@@ -48,7 +48,7 @@ mod words {
     pub fn gh_not_installed() -> &'static str {
         t(
             "project_issues.gh_not_installed",
-            "gh is not installed or not on PATH. Install the GitHub CLI to list issues.",
+            "gh is not installed in the system's program folders. Install the GitHub CLI to list issues.",
         )
     }
     pub fn gh_timeout() -> &'static str {
