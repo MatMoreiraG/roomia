@@ -8,8 +8,8 @@ use roomia_core::{
     adapters::opencode,
     call_approval,
     call_policy::{
-        CallDefaultDiff, CallPreset, CallVerdict, Continue, Mode, PresetOverrides, RoomPolicy,
-        Runner, check_call_default, model_verdict,
+        CallDefaultDiff, CallPreset, CallVerdict, Continue, EffortAbove, Mode, PresetOverrides,
+        RoomPolicy, Runner, check_call_default, effort_above_default, model_verdict,
     },
     instances::{self, Instance},
     jobs::{self, Jobs, Submission},
@@ -209,6 +209,8 @@ pub struct Options {
     pub model_reason: Option<String>,
     /// Why a role above the agent's highest role is needed; required for that approval.
     pub role_reason: Option<String>,
+    /// Why an effort above the account's default effort is needed; required for that approval.
+    pub effort_reason: Option<String>,
     pub allow_unknown_model: bool,
     pub effort: Option<String>,
     /// Sets max_context, reply lines, effort and timeout together; a value passed wins.
@@ -1087,7 +1089,9 @@ struct PlannedAttempts {
     shell: ShellNote,
 }
 
-/// Only an Ask override needs a model_reason and an approval card.
+/// Only an Ask override needs a model_reason and an approval card. An effort above the
+/// account's default effort is left out of that check: it needs an `effort_reason` instead
+/// (see [`approve_effort`]).
 fn check_model_permissions(
     settings: &GeneralSettings,
     account: &str,
@@ -1102,6 +1106,8 @@ fn check_model_permissions(
         // The user already chose the default. With no defaults or marks, Ask has
         // nothing to compare against, so previously accepted calls still pass.
         CallVerdict::Ask { .. } => {
+            let effort =
+                effort.filter(|level| effort_above_default(default, Some(*level)).is_none());
             check_call_default(account, default, model, effort, model_reason)
         }
     }
@@ -1187,17 +1193,24 @@ fn plan_attempts(
             }
         }
         let preset_effort = apply_preset(&mut config, instance, settings, options);
+        // A preset's effort counts as a requested level.
+        let requested_effort = options
+            .effort
+            .as_deref()
+            .filter(|level| !ignores_effort(adapter, config.model.as_deref(), level))
+            .or_else(|| preset_effort.map(Effort::name));
+        let effort_above = effort_above_default(default.as_ref(), requested_effort);
+        // A fallback has no card of its own, so one that would need an effort approval is left
+        // out, as a fallback that fails the model check is.
+        if index != 0 && effort_above.is_some() {
+            continue;
+        }
         let call_default_diff = match check_model_permissions(
             general,
             instance.account_name(),
             default.as_ref(),
             options.model.as_deref(),
-            // A preset's effort counts as a requested level.
-            options
-                .effort
-                .as_deref()
-                .filter(|level| !ignores_effort(adapter, config.model.as_deref(), level))
-                .or_else(|| preset_effort.map(Effort::name)),
+            requested_effort,
             model_reason.as_deref(),
         ) {
             Ok(diff) => diff,
@@ -1302,6 +1315,17 @@ fn plan_attempts(
                 general.approvals.timeout(call_approval::Kind::Role),
             )?;
             config.role_approved = true;
+        }
+        if let Some(above) = &effort_above {
+            approve_effort(
+                room,
+                instance,
+                above,
+                task,
+                options,
+                dry.as_mut(),
+                general.approvals.timeout(call_approval::Kind::Effort),
+            )?;
         }
         if index == 0
             && let Some(diff) = &call_default_diff
@@ -2228,6 +2252,89 @@ fn approve_role(
         eprintln!(
             "{} asks for role {role}, above its highest role {ceiling}. Waiting up to {} s for \
              approval in the Roomia app.",
+            instance.name(),
+            call_approval::WAIT.num_seconds()
+        );
+    }
+    let state = call_approval::wait(room.path(), &request)?;
+    match call_approval::refusal(&request, state, timeout) {
+        Some(refused) => Err(refused.into()),
+        None => Ok(()),
+    }
+}
+
+/// An effort above the account's default effort starts only after the user approved it in the
+/// app, as for a role above the highest one: the leader's call files a request and waits up to
+/// 60 s. A denial refuses the call and no answer refuses it too (`timeout`, always deny:
+/// there is no setting for this card). Without an `effort_reason`, or with no one waiting on
+/// the call, it is refused before any spend, dry runs included. Roomia never lowers the effort
+/// by itself: the leader decides.
+fn approve_effort(
+    room: &Room,
+    instance: &Instance,
+    above: &EffortAbove,
+    task: &str,
+    options: &Options,
+    dry: Option<&mut DryRun>,
+    timeout: ApprovalTimeout,
+) -> Result<()> {
+    let EffortAbove { default, requested } = above;
+    let detail = above.detail();
+    let unattended = || {
+        anyhow::anyhow!(
+            "{}: effort {requested} is above its default effort {default}. Not started: approval \
+             is asked in the Roomia app only while a leader's call waits for it.",
+            instance.name()
+        )
+    };
+    let effort_reason = options
+        .effort_reason
+        .as_deref()
+        .and_then(clean_model_reason);
+    let missing_reason = || {
+        anyhow::anyhow!(
+            "{} asks for effort {requested}, above its default effort {default}. Add an effort_reason with one or two lines explaining why this effort is needed.",
+            instance.name()
+        )
+    };
+    if let Some(dry) = dry {
+        if options.interactive && effort_reason.is_none() {
+            dry.refuse(&missing_reason());
+        } else if options.interactive {
+            dry.asks.push(format!(
+                "{}: effort {requested} is above its default effort {default}; the call would \
+                 wait up to {} s for approval in the Roomia app",
+                instance.name(),
+                call_approval::WAIT.num_seconds()
+            ));
+        } else {
+            dry.refuse(&unattended());
+        }
+        return Ok(());
+    }
+    if !options.interactive {
+        return Err(unattended());
+    }
+    let Some(effort_reason) = effort_reason else {
+        return Err(missing_reason());
+    };
+    let request = call_approval::file(
+        room.path(),
+        call_approval::New {
+            kind: call_approval::Kind::Effort,
+            agent: instance.name(),
+            account: instance.account_name(),
+            detail,
+            percent: None,
+            role: None,
+            reason: Some(&effort_reason),
+            task,
+        },
+    )?;
+    if !options.mcp {
+        eprintln!(
+            "{} asks for effort {requested}, above its default effort {default}. Waiting up to \
+             {} s for approval in the Roomia app.",
             instance.name(),
             call_approval::WAIT.num_seconds()
         );
@@ -3445,6 +3552,66 @@ reply_lines = 6
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_effort_above_the_default_is_refused_without_a_reason_and_never_asks_unattended()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "codex")?;
+        let above = EffortAbove {
+            default: "medium".into(),
+            requested: "high".into(),
+        };
+        let missing = "codex asks for effort high, above its default effort medium. Add an effort_reason with one or two lines explaining why this effort is needed.";
+        let options = |interactive: bool, reason: Option<&str>| Options {
+            interactive,
+            effort_reason: reason.map(str::to_owned),
+            ..Options::default()
+        };
+        let reason = Some("The parser needs a long chain of checks.");
+        let attended = options(true, None);
+        let reasoned = options(true, reason);
+        let unattended = options(false, reason);
+        let approve = |options: &Options, dry: Option<&mut DryRun>| {
+            approve_effort(
+                &room,
+                &instance,
+                &above,
+                "Design the scheduler",
+                options,
+                dry,
+                ApprovalTimeout::Deny,
+            )
+        };
+
+        // A real call without a reason is refused and no card is filed.
+        let error = approve(&attended, None).unwrap_err();
+        assert_eq!(error.to_string(), missing);
+        // So is a call nobody waits on, reason or not.
+        let error = approve(&unattended, None).unwrap_err();
+        assert!(error.to_string().contains("Not started"), "{error}");
+        assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+
+        // A dry run lists the same refusals and, with a reason, the approval it would ask.
+        let mut dry = DryRun::default();
+        approve(&attended, Some(&mut dry))?;
+        assert_eq!(dry.refusals, [missing]);
+        let mut dry = DryRun::default();
+        approve(&unattended, Some(&mut dry))?;
+        assert!(
+            dry.refusals[0].contains("Not started"),
+            "{:?}",
+            dry.refusals
+        );
+        let mut dry = DryRun::default();
+        approve(&reasoned, Some(&mut dry))?;
+        assert!(dry.refusals.is_empty(), "{:?}", dry.refusals);
+        assert!(dry.asks[0].contains("up to 60 s"), "{:?}", dry.asks);
+        assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
         Ok(())
     }
 

@@ -63,6 +63,13 @@ mod text {
         )
         .replace("{account}", account)
     }
+    pub fn why_effort(account: &str) -> String {
+        t(
+            "approvals.why_effort",
+            "This asks for an effort above account {account}'s default effort.",
+        )
+        .replace("{account}", account)
+    }
     pub fn why_other(account: &str) -> String {
         t("approvals.why_other", "This uses account {account}.").replace("{account}", account)
     }
@@ -177,6 +184,7 @@ impl RoomiaApp {
                     .as_deref()
                     .unwrap_or_else(|| text::unknown_role()),
             ),
+            (Kind::Effort, _) => text::why_effort(&pending.account),
             (Kind::CallDefault, _) => text::why_call_default(&pending.account),
             (Kind::Other, _) => text::why_other(&pending.account),
         };

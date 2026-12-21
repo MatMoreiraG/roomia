@@ -4,8 +4,9 @@
 //! and writes the user's answer into the same file. Nothing else answers: no terminal prompt, no
 //! flag. With the app closed the request expires; what that means is the card kind's
 //! `approvals.*` setting in settings.json ([`crate::settings::ApprovalTimeout`]), `deny` for the
-//! quota ask and role cards and `allow` for the model card. The cap is never asked about; it
-//! stays a hard stop checked before any request is filed.
+//! quota ask and role cards and `allow` for the model card. The effort card has no setting and
+//! always denies. The cap is never asked about; it stays a hard stop checked before any request
+//! is filed.
 //!
 //! One JSON file per request. Its state moves once, from pending to approved, denied or expired,
 //! under the folder lock, so an answer and the expiry cannot both win. A pending request past its
@@ -13,7 +14,8 @@
 //! is harmless: no one waits on it, the app no longer shows it and a late answer does not land.
 //!
 //! `kind` says what is asked: a call past the quota ask level, or a call that asks for a role
-//! above the agent's highest one (#98), or a call that overrides `call_defaults`. All use the
+//! above the agent's highest one (#98), a call that asks for an effort above the account's
+//! default effort, or a call that overrides `call_defaults`. All use the
 //! same files, dialog and wait. A kind written by a newer roomia reads as [`Kind::Other`], so an
 //! older app still shows and answers it.
 
@@ -50,6 +52,10 @@ pub enum Kind {
     QuotaAsk,
     /// The call asks for a role above the agent's highest role.
     Role,
+    /// The call asks for an effort above the account's default effort in `call_defaults`.
+    /// The no-answer outcome is fixed at deny: extra effort is extra spend, so it must not pass
+    /// unanswered.
+    Effort,
     /// The call overrides the account's default model or effort (`call_defaults`).
     /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default);
     /// explicit deny cancels the call.
@@ -88,7 +94,8 @@ pub struct New<'a> {
     pub percent: Option<f32>,
     /// The role the call asks for, for [`Kind::Role`].
     pub role: Option<&'a str>,
-    /// Why the leader needs this override, for [`Kind::CallDefault`].
+    /// Why the leader needs this override, for [`Kind::CallDefault`], [`Kind::Effort`] and
+    /// [`Kind::Role`].
     pub reason: Option<&'a str>,
     pub task: &'a str,
 }
@@ -243,6 +250,13 @@ pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Opt
                 role_detail(&request.detail)
             ),
             "Choose a role within the agent's highest role, or another agent.",
+        ),
+        Kind::Effort => (
+            format!(
+                "it asked for an effort above account {}'s default ({})",
+                request.account, request.detail
+            ),
+            "Call again with the account's default effort, or choose another account.",
         ),
         Kind::CallDefault => (
             format!(
