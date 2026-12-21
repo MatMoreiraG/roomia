@@ -31,6 +31,7 @@ pub fn watch_paths(room: &Room) -> WatchSet {
             path.to_owned(),
             jobs.clone(),
             path.join("deliverables/handoff"),
+            path.join("mail/leader"),
             backlog.clone(),
         ],
         files: [

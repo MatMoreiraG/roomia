@@ -154,6 +154,7 @@ fn check_read_only(root: &Path) -> Result<()> {
     let state = root.join("state/roomia");
     assert!(paths.dirs.contains(&jobs));
     assert!(paths.dirs.contains(&handoffs));
+    assert!(paths.dirs.contains(&room.path().join("mail/leader")));
     assert!(paths.dirs.contains(&account_cache));
     assert!(paths.dirs.iter().any(|dir| {
         dir.starts_with(state.join("workspaces"))
