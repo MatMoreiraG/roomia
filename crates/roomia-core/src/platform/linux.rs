@@ -174,12 +174,12 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     writable_dirs: W,
 ) -> Result<impl FnOnce(Command) -> Command + use<W>> {
     // Probe with identical mounts before handing bwrap any worker arguments.
-    let writable = writable_dirs()?;
+    let writable = writable_dirs().map_err(super::refused)?;
     let mut mounts = sandbox_command(room, workspace, policy, home, &writable)?;
     // Last, so no writable bind uncovers them. With the whole root writable, the provider's
     // own sandbox keeps the CLI in check, and these would only stop its own writes.
     if !native_workspace(policy) {
-        let state = super::program_mounts(program, &writable)?;
+        let state = super::program_mounts(policy.cli, program, &writable)?;
         for dir in &state.read_only {
             valid_mount(dir)?;
             mounts.arg("--ro-bind").arg(dir).arg(dir);
@@ -1320,6 +1320,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: fixture.path(),
@@ -1517,6 +1518,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             home(),
             &[],
@@ -1595,6 +1597,7 @@ mod tests {
                     hooks: None,
                     native: true,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: fixture.path(),
@@ -1959,6 +1962,7 @@ mod tests {
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: Path::new("/home/test"),
@@ -2059,6 +2063,7 @@ mod tests {
                 hooks: None,
                 native: false,
                 keyring: false,
+                cli: None,
             },
             mount(SandboxHome::HideSecrets),
             std::slice::from_ref(&config),
@@ -2110,6 +2115,7 @@ mod tests {
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 mount(mode),
                 std::slice::from_ref(&config),
@@ -2175,6 +2181,7 @@ mod tests {
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 mounts(),
                 dirs,
@@ -2252,6 +2259,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,
@@ -2597,6 +2605,7 @@ exec "$@""#,
                     hooks: None,
                     native: false,
                     keyring,
+                    cli: None,
                 },
                 HomeMounts {
                     home: &home,
@@ -2742,6 +2751,7 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
                 hooks: None,
                 native: false,
                 keyring: false,
+                cli: Some("cursor"),
             },
             HomeMounts {
                 home: home.path(),
@@ -2808,6 +2818,7 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: home.path(),

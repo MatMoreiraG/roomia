@@ -710,6 +710,7 @@ mod tests {
                     hooks: None,
                     native: true,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: &home,

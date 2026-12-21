@@ -157,10 +157,10 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     writable_dirs: W,
 ) -> Result<impl FnOnce(Command) -> Command + use<W>> {
     let roomwrap = roomwrap()?;
-    let writable = writable_dirs()?;
+    let writable = writable_dirs().map_err(super::refused)?;
     let mut mounts = sandbox_args(room, workspace, policy, home, &writable)?;
     // Last, so no writable rule uncovers them.
-    let state = super::program_mounts(program, &writable)?;
+    let state = super::program_mounts(policy.cli, program, &writable)?;
     for dir in &state.read_only {
         mounts.bind("--ro-bind", dir);
     }
@@ -949,6 +949,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,
@@ -1006,6 +1007,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,
@@ -1068,6 +1070,7 @@ mod tests {
                 hooks: Some(&hooks),
                 native: false,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,

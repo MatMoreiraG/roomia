@@ -220,15 +220,22 @@ fn build_vars_in(
         .collect()
 }
 
-/// Program code a CLI keeps in its own state folder, by that folder's name. The user and roomia
-/// also run the CLI outside the sandbox, so these are bound read-only: Cursor's (Grok Build)
-/// `agent` runs `~/.grok/downloads/agent-host-…`; agy keeps its shims in `bin`, `builtin` and
+/// Program code each CLI keeps in its own state, which the user and roomia also run outside the
+/// sandbox, so these are bound read-only: Cursor's (Grok Build) `agent` runs
+/// `~/.grok/downloads/agent-host-…`; agy keeps its shims in `bin`, `builtin` and
 /// `plugin_cli_shims`; Copilot imports a newer `pkg/*/index.js` and its plugins; Claude its
 /// `local` install and `plugins`; OpenCode installs packages and ripgrep and loads every
-/// `plugin`/`tool` script of its config folder. A name that is missing is not bound, except
-/// those the CLI's adapter creates empty first (Copilot's `pkg`, OpenCode's loader folders).
-const STATE_CODE: &[(&str, &[&str])] = &[
+/// `plugin`/`tool` script of its config. Rows are (CLI, state folder, names): the state folder is
+/// the CLI's own (the first writable one, a second account's included) when empty, every
+/// writable folder when `*`, else the one of that name. A missing name is not bound, so the CLI's
+/// adapter makes empty the ones it loads once present (Copilot's `pkg`, OpenCode's loaders).
+const STATE_CODE: &[(&str, &str, &[&str])] = &[
+    ("agy", "", &["bin", "builtin", "plugin_cli_shims"]),
+    ("claude", "", &["local", "plugins"]),
+    ("copilot", "", &["installed-plugins", "pkg"]),
+    ("cursor", ".cursor", &["extensions"]),
     (
+        "cursor",
         ".grok",
         &[
             "agent-host",
@@ -239,12 +246,9 @@ const STATE_CODE: &[(&str, &[&str])] = &[
             "versions",
         ],
     ),
-    (".cursor", &["extensions"]),
-    ("antigravity-cli", &["bin", "builtin", "plugin_cli_shims"]),
-    (".copilot", &["installed-plugins", "pkg"]),
-    (".claude", &["local", "plugins"]),
     (
         "opencode",
+        "*",
         &[
             "bin",
             "node_modules",
@@ -257,12 +261,16 @@ const STATE_CODE: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Folders whose files a running session of the CLI executes or trusts, shared by every run:
-/// Claude's shell snapshot, sourced before each Bash command, its session environment, and the
-/// editor lock files holding the token of the editor's local server. Each sandboxed run gets an
-/// empty one of its own.
-const STATE_PRIVATE: &[(&str, &[&str])] =
-    &[(".claude", &["ide", "session-env", "shell-snapshots"])];
+/// Folders, in the same form, whose files a running session of the CLI executes or trusts, shared
+/// by every run: Claude's shell snapshot, sourced before each Bash command, its session
+/// environment, the jobs and service its background service starts, and the editor lock files
+/// holding the token of the editor's local server. Linux gives each sandboxed run an empty one of
+/// its own; roomwrap can only deny them.
+const STATE_PRIVATE: &[(&str, &str, &[&str])] = &[(
+    "claude",
+    "",
+    &["daemon", "ide", "jobs", "session-env", "shell-snapshots"],
+)];
 
 /// Create each of `names` in `dir` that doesn't exist, as an empty folder: a CLI loads code from
 /// it once present, so it must exist for the sandbox to bind it read-only. A link is left for the
@@ -308,6 +316,7 @@ pub(crate) struct StateMounts {
 /// process's PATH) to the file that runs, or that file itself. A link at that level is refused:
 /// the agent could point it elsewhere.
 pub(crate) fn installed_program_mounts(
+    cli: Option<&str>,
     program: &OsStr,
     path: Option<&OsStr>,
     writable: &[PathBuf],
@@ -356,14 +365,20 @@ pub(crate) fn installed_program_mounts(
         }
         Ok(())
     };
-    for dir in writable {
+    for (index, dir) in writable.iter().enumerate() {
         let real = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        let name = real.file_name().unwrap_or_default();
-        let named = |table: &[(&str, &'static [&'static str])]| {
+        let named = |table: &[(&str, &str, &'static [&'static str])]| {
             table
                 .iter()
-                .filter(|(state, _)| name == OsStr::new(state))
-                .flat_map(|(_, names)| names.iter())
+                .filter(|(of, state, _)| {
+                    cli == Some(*of)
+                        && match *state {
+                            "" => index == 0,
+                            "*" => true,
+                            name => real.file_name() == Some(OsStr::new(name)),
+                        }
+                })
+                .flat_map(|(_, _, names)| names.iter())
                 .map(|sub| real.join(sub))
                 .collect::<Vec<_>>()
         };
@@ -374,35 +389,31 @@ pub(crate) fn installed_program_mounts(
             }
         }
         for folder in named(STATE_PRIVATE) {
-            link_refused(&folder, "the CLI runs code from it")?;
+            link_refused(&folder, "the CLI acts on what it finds there")?;
             std::fs::create_dir_all(&folder)?;
             mounts.private.push(folder);
         }
         // Each name as written, with its folders' links followed, and wholly resolved.
         let candidates = |name: &Path| {
-            let parent = name
-                .parent()
-                .and_then(|dir| roomia_platform::fs::canonicalize(dir).ok())
+            let parent = resolved(name.parent().unwrap_or(name))
                 .zip(name.file_name())
                 .map(|(dir, file)| dir.join(file));
-            [
-                Some(name.to_owned()),
-                parent,
-                roomia_platform::fs::canonicalize(name).ok(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
+            [Some(name.to_owned()), parent, resolved(name)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
         };
         let first_level = |candidate: &Path| {
             [&real, dir].into_iter().find_map(|base| {
-                let rest = candidate.strip_prefix(base).ok()?;
-                Some((
-                    base.clone(),
-                    rest.components()
-                        .next()
-                        .map(|first| first.as_os_str().to_owned()),
-                ))
+                let first = candidate.strip_prefix(base).ok()?.components().next();
+                match first {
+                    None => Some((base.clone(), None)),
+                    Some(std::path::Component::Normal(first)) => {
+                        Some((base.clone(), Some(first.to_owned())))
+                    }
+                    // `..` names no folder below this one.
+                    Some(_) => None,
+                }
             })
         };
         for (names, is_path) in [(&path_dirs, true), (&chain, false)] {
@@ -442,8 +453,36 @@ pub(crate) fn installed_program_mounts(
     Ok(mounts)
 }
 
+/// `path` with links followed as far as it exists, the rest appended as written: a PATH folder
+/// may not exist yet below a link.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut base = path;
+    loop {
+        if let Ok(real) = roomia_platform::fs::canonicalize(base) {
+            return Some(rest.iter().rev().fold(real, |dir, name| dir.join(name)));
+        }
+        rest.push(base.file_name()?);
+        base = base.parent()?;
+    }
+}
+
+/// Any failure to make the CLI's state safe: the agent may have caused it, so it never falls back
+/// to an unsandboxed run.
+pub(crate) fn refused(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<Refused>() {
+        error
+    } else {
+        Refused(format!("{error:#}")).into()
+    }
+}
+
 /// [`installed_program_mounts`] for the program `cmd` runs, looked up in its PATH.
-pub(crate) fn program_mounts(cmd: &Command, writable: &[PathBuf]) -> Result<StateMounts> {
+pub(crate) fn program_mounts(
+    cli: Option<&str>,
+    cmd: &Command,
+    writable: &[PathBuf],
+) -> Result<StateMounts> {
     let path = cmd
         .get_envs()
         .find(|(key, _)| {
@@ -454,7 +493,7 @@ pub(crate) fn program_mounts(cmd: &Command, writable: &[PathBuf]) -> Result<Stat
             }
         })
         .and_then(|(_, value)| value);
-    installed_program_mounts(cmd.get_program(), path, writable)
+    installed_program_mounts(cli, cmd.get_program(), path, writable).map_err(refused)
 }
 
 #[derive(Clone, Copy)]
@@ -466,6 +505,8 @@ pub(crate) struct SandboxPolicy<'a> {
     /// The agent reaches the desktop keyring over a filtered session bus (Linux only).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub keyring: bool,
+    /// The CLI whose state the writable folders are, for [`STATE_CODE`].
+    pub cli: Option<&'a str>,
 }
 
 /// A role that is not a plain workspace editor with network always gets the required sandbox.
@@ -611,7 +652,8 @@ mod tests {
         }
         let writable = std::slice::from_ref(&grok);
         let mounts = |program: &OsStr, path: &OsStr| {
-            installed_program_mounts(program, Some(path), writable).map(|m| m.read_only)
+            installed_program_mounts(Some("cursor"), program, Some(path), writable)
+                .map(|m| m.read_only)
         };
         let refused = |result: Result<Vec<PathBuf>>| result.is_err_and(|e| e.is::<Refused>());
         let path = bin.as_os_str();
@@ -655,28 +697,44 @@ mod tests {
             OsStr::new("agent"),
             &joined(std::slice::from_ref(&grok))
         )));
-        // Claude's shell snapshots are its own per sandboxed run.
-        let claude = root.join(".claude");
-        fs::create_dir(&claude)?;
+        // A PATH folder below a link, not made yet: bound by where it would be.
+        let path = joined(&[root.join("bin2/later/bin")]);
+        assert!(mounts(OsStr::new("agent"), &path)?.contains(&grok.join("odd")));
+        // `..` names no folder below the writable one.
+        let up = joined(&[grok.join("../bin")]);
+        assert!(
+            !mounts(OsStr::new("agent"), &up)?
+                .iter()
+                .any(|dir| !dir.starts_with(&grok))
+        );
+        // Claude's shell snapshots and the like are its own per sandboxed run, in whatever folder
+        // its account keeps (a second account's `claude2`), and its plugins are read-only.
+        let claude = root.join("claude2");
+        fs::create_dir_all(claude.join("plugins"))?;
         let state = installed_program_mounts(
-            OsStr::new("x"),
+            Some("claude"),
+            OsStr::new("claude"),
             Some(bin.as_os_str()),
-            std::slice::from_ref(&claude),
+            &[claude.clone(), grok.clone()],
         )?;
-        assert_eq!(state.private.len(), 3);
+        assert_eq!(state.read_only, [claude.join("plugins")]);
+        assert_eq!(state.private.len(), 5);
         assert!(
             state
                 .private
                 .iter()
                 .all(|dir| dir.starts_with(&claude) && dir.is_dir())
         );
-        // Not inside a writable folder: nothing to bind.
-        let other = installed_program_mounts(
-            OsStr::new("agent"),
-            Some(bin.as_os_str()),
-            &[root.join("other")],
-        )?;
-        assert_eq!(other, StateMounts::default());
+        // Another CLI's names, or no CLI: only what PATH and the program need.
+        for cli in [None, Some("copilot")] {
+            let other = installed_program_mounts(
+                cli,
+                OsStr::new("agent"),
+                Some(bin.as_os_str()),
+                std::slice::from_ref(&grok),
+            )?;
+            assert_eq!(other, StateMounts::default());
+        }
         Ok(())
     }
 
@@ -756,6 +814,7 @@ mod tests {
                 hooks: None,
                 native: false,
                 keyring: false,
+                cli: None,
             },
             SandboxMode::Required,
             HomeMounts {
@@ -781,6 +840,30 @@ mod tests {
                 hooks: None,
                 native: false,
                 keyring: false,
+                cli: None,
+            },
+            SandboxMode::BestEffort,
+            HomeMounts {
+                home: room,
+                mode: SandboxHome::Real,
+                hide: &[],
+            },
+            || Ok(Vec::new()),
+        )?;
+        assert_eq!(fallback.get_program(), "opencode");
+        // The CLI's state that can't be made safe is refused even best-effort: the agent may
+        // have caused it.
+        let refused = sandbox(
+            Command::new("opencode"),
+            room,
+            room,
+            SandboxPolicy {
+                routing: &policy,
+                role: None,
+                hooks: None,
+                native: false,
+                keyring: false,
+                cli: None,
             },
             SandboxMode::BestEffort,
             HomeMounts {
@@ -789,8 +872,8 @@ mod tests {
                 hide: &[],
             },
             unavailable,
-        )?;
-        assert_eq!(fallback.get_program(), "opencode");
+        );
+        assert!(refused.unwrap_err().is::<Refused>());
         let disabled = sandbox(
             Command::new("opencode"),
             room,
@@ -801,6 +884,7 @@ mod tests {
                 hooks: None,
                 native: false,
                 keyring: false,
+                cli: None,
             },
             SandboxMode::Off,
             HomeMounts {

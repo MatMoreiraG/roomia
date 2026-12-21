@@ -381,6 +381,20 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     })
 }
 
+/// The state folders of an account kept in `dir`, whose XDG folders are its `config`, `data`,
+/// `state` and `cache` subfolders.
+pub(crate) fn account_state(dir: &Path) -> Result<Vec<PathBuf>> {
+    state_dirs_with(dir, |var| {
+        let sub = match var {
+            "XDG_CONFIG_HOME" => "config",
+            "XDG_DATA_HOME" => "data",
+            "XDG_STATE_HOME" => "state",
+            _ => "cache",
+        };
+        Some(dir.join(sub))
+    })
+}
+
 fn state_dirs_with(
     home: &Path,
     mut xdg_var: impl FnMut(&str) -> Option<PathBuf>,
@@ -1756,6 +1770,23 @@ custom/unknown
             error.contains("Model unavailable: opencode/nope"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_account_keeps_its_state_and_code_folders_below_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let account = roomia_platform::fs::canonicalize(dir.path())?;
+        let dirs = account_state(&account)?;
+        let expected: Vec<_> = ["data", "cache", "state"]
+            .map(|sub| account.join(sub).join("opencode"))
+            .into();
+        assert_eq!(dirs, expected);
+        // The loader folders exist, so the sandbox binds them read-only.
+        assert!(account.join("cache/opencode/packages").is_dir());
+        std::fs::create_dir_all(account.join("config/opencode"))?;
+        assert_eq!(account_state(&account)?.len(), 4);
+        assert!(account.join("config/opencode/plugin").is_dir());
+        Ok(())
     }
 
     #[test]
