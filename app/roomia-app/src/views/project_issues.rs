@@ -194,7 +194,7 @@ fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
 }
 
 fn gh(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("gh");
+    let mut command = roomia_platform::programs::command("gh");
     command
         .current_dir(root)
         .args(args)

@@ -3196,7 +3196,11 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let clipboard = room.path().join("clipboard");
-    let copier = dir.path().join("wl-copy");
+    // roomia runs the clipboard tool from the install folders, never PATH; the fixture HOME's
+    // Nix profile is one of them.
+    let profile = dir.path().join(".nix-profile/bin");
+    fs::create_dir_all(&profile)?;
+    let copier = profile.join("wl-copy");
     fs::write(
         &copier,
         format!("#!/bin/sh\n/bin/cat > '{}'\n", clipboard.display()),
@@ -3257,7 +3261,18 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let message = content(&replies[5]);
     let paste = message.strip_prefix("Open agy and paste: ").unwrap();
     assert!(!paste.contains('\n'));
-    assert_eq!(fs::read_to_string(clipboard)?, paste);
+    // A system wl-copy comes first and is the one that runs.
+    if [
+        "/usr/bin",
+        "/bin",
+        "/usr/local/bin",
+        "/run/current-system/sw/bin",
+    ]
+    .iter()
+    .all(|dir| !Path::new(dir).join("wl-copy").exists())
+    {
+        assert_eq!(fs::read_to_string(clipboard)?, paste);
+    }
 
     let jobs = data(&replies[6]);
     let jobs = jobs["jobs"].as_array().unwrap();

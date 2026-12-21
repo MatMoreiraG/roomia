@@ -1092,6 +1092,46 @@ pub mod programs {
             .find_map(|path| crate::fs::canonicalize(&path).ok())
     }
 
+    /// A command for a system helper roomia runs outside the sandbox (`ps`, `stty`, `gh`,
+    /// `curl`, `secret-tool`, a clipboard tool), found in [`install_dirs`] and, on Windows, also
+    /// the system folder and the GitHub CLI's folders, never in `PATH`: a folder an agent can
+    /// write could hold another program of that name. When there is none, the command names a
+    /// path that doesn't exist, so it fails to start.
+    pub fn command(name: &str) -> Command {
+        let mut dirs = install_dirs();
+        if cfg!(windows) {
+            let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+            dirs.extend(
+                [
+                    var("SystemRoot").map(|root| root.join("System32")),
+                    var("ProgramW6432").map(|dir| dir.join("GitHub CLI")),
+                    var("ProgramFiles").map(|dir| dir.join("GitHub CLI")),
+                    var("LOCALAPPDATA").map(|dir| dir.join(r"Microsoft\WinGet\Links")),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|dir| dir.is_absolute()),
+            );
+        }
+        Command::new(find(name, &dirs).unwrap_or_else(|| {
+            let missing = if cfg!(windows) {
+                r"C:\roomia-found-no"
+            } else {
+                "/roomia-found-no"
+            };
+            Path::new(missing).join(file_name(name))
+        }))
+    }
+
+    /// [`command`] for a bare name; a path as it is.
+    pub fn named(program: &str) -> Command {
+        if Path::new(program).components().count() > 1 {
+            Command::new(program)
+        } else {
+            command(program)
+        }
+    }
+
     /// The Git roomia runs: the absolute path in `ROOMIA_GIT` when set, else the first in
     /// [`install_dirs`].
     pub fn git_path() -> Option<PathBuf> {
@@ -1197,6 +1237,17 @@ pub mod programs {
             let path = dir.join(file_name(name));
             std::fs::write(&path, "").unwrap();
             path
+        }
+
+        #[test]
+        fn helpers_come_from_the_install_folders_never_from_path() {
+            let found = crate::programs::command(if cfg!(windows) { "cmd" } else { "sh" });
+            assert!(Path::new(found.get_program()).is_absolute());
+            // A program the install folders don't hold names a path that doesn't exist, so it
+            // fails to start rather than being looked up in PATH.
+            let missing = crate::programs::command("roomia-helper-only-on-path");
+            assert!(Path::new(missing.get_program()).is_absolute());
+            assert!(!Path::new(missing.get_program()).exists());
         }
 
         #[test]
@@ -1315,7 +1366,7 @@ pub mod desktop {
     use std::{
         ffi::OsStr,
         io::{self, Write},
-        process::{Command, Stdio},
+        process::Stdio,
         thread,
         time::{Duration, Instant},
     };
@@ -1335,7 +1386,7 @@ pub mod desktop {
     /// Run `program`, write `input` to its stdin and report whether it exited successfully
     /// within 250 ms.
     pub(crate) fn pipe_to(program: &str, args: &[&str], input: &[u8]) -> bool {
-        let Ok(mut child) = Command::new(program)
+        let Ok(mut child) = crate::programs::named(program)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

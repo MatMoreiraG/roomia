@@ -57,7 +57,7 @@ struct EchoGuard;
 
 impl EchoGuard {
     fn disable() -> Result<Self> {
-        let status = Command::new("stty")
+        let status = roomia_core::platform::os::programs::command("stty")
             .arg("-echo")
             .status()
             .context("could not run stty")?;
@@ -68,7 +68,9 @@ impl EchoGuard {
 
 impl Drop for EchoGuard {
     fn drop(&mut self) {
-        let _ = Command::new("stty").arg("echo").status();
+        let _ = roomia_core::platform::os::programs::command("stty")
+            .arg("echo")
+            .status();
     }
 }
 
