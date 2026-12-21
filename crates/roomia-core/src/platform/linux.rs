@@ -176,10 +176,18 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     // Probe with identical mounts before handing bwrap any worker arguments.
     let writable = writable_dirs()?;
     let mut mounts = sandbox_command(room, workspace, policy, home, &writable)?;
-    // Last, so no writable bind uncovers them.
-    for dir in super::program_mounts(program, &writable)? {
-        valid_mount(&dir)?;
-        mounts.arg("--ro-bind").arg(&dir).arg(&dir);
+    // Last, so no writable bind uncovers them. With the whole root writable, the provider's
+    // own sandbox keeps the CLI in check, and these would only stop its own writes.
+    if !native_workspace(policy) {
+        let state = super::program_mounts(program, &writable)?;
+        for dir in &state.read_only {
+            valid_mount(dir)?;
+            mounts.arg("--ro-bind").arg(dir).arg(dir);
+        }
+        for dir in &state.private {
+            valid_mount(dir)?;
+            mounts.arg("--tmpfs").arg(dir);
+        }
     }
     let keyring = match policy.keyring {
         true => super::keyring::Proxy::start(),
@@ -282,11 +290,7 @@ pub(crate) fn sandbox_command(
     let isolated = policy
         .role
         .and_then(|role| role.protection.isolated.as_ref());
-    let native_workspace = policy.native
-        && isolated.is_none()
-        && policy
-            .role
-            .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
+    let native_workspace = native_workspace(policy);
     let scratch = BuildScratch::load(home.home);
     let mut wrapper = sandbox_root(policy.native, native_workspace, scratch);
     let dirs = [room, workspace]
@@ -923,6 +927,14 @@ fn export_build_env(wrapper: &mut Command, dir: &str, workspace: &Path) {
     for (var, sub) in super::build_vars(workspace) {
         wrapper.env(var, Path::new(dir).join(sub));
     }
+}
+
+/// A native provider editing the workspace in place keeps its own sandbox over a writable root.
+fn native_workspace(policy: SandboxPolicy<'_>) -> bool {
+    policy.native
+        && policy.role.is_some_and(|role| {
+            role.protection.isolated.is_none() && role.capabilities.scope() == EditScope::Workspace
+        })
 }
 
 fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> Command {

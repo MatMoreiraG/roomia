@@ -426,6 +426,15 @@ fn state_dirs_with(
             }
         }
         if path.try_exists()? {
+            // Folders OpenCode loads code from when present (installed packages, and plugin
+            // and tool scripts of its config), made empty so the sandbox binds them read-only
+            // before an agent could make one (see `STATE_CODE`).
+            let loaders: &[&str] = match var {
+                "XDG_CACHE_HOME" => &["packages"],
+                "XDG_CONFIG_HOME" => &["plugin", "plugins", "tool", "tools"],
+                _ => &[],
+            };
+            crate::platform::make_missing(&path, loaders)?;
             dirs.push(roomia_platform::fs::canonicalize(&path)?);
             ensure!(dirs.last() == Some(&path), "OpenCode sandbox path changed");
         }

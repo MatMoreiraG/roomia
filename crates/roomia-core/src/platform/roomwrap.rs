@@ -160,10 +160,12 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     let writable = writable_dirs()?;
     let mut mounts = sandbox_args(room, workspace, policy, home, &writable)?;
     // Last, so no writable rule uncovers them.
-    for dir in super::program_mounts(program, &writable)? {
-        mounts
-            .args
-            .extend(["--ro-bind".into(), dir.clone().into(), dir.into()]);
+    let state = super::program_mounts(program, &writable)?;
+    for dir in &state.read_only {
+        mounts.bind("--ro-bind", dir);
+    }
+    for dir in &state.private {
+        mounts.hide(dir);
     }
     ensure_programs_stay_read_only(&roomwrap, &mounts)?;
     probe(&roomwrap, &mounts)?;
