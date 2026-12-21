@@ -335,7 +335,11 @@ fn room_status_without_sections_matches_current_output() {
                 let via_tool =
                     call_tool(&room, &params, &connection, &|_| {}, "1", &mut None).unwrap();
                 let direct = room_status(&room, compact, DEFAULT_MINUTES, None).unwrap();
-                assert_eq!(via_tool, direct);
+                // Seconds to a quota reset count down between the two reads.
+                assert_eq!(
+                    without_countdowns(via_tool.clone()),
+                    without_countdowns(direct)
+                );
                 assert!(via_tool.get("quotas").is_some());
                 assert!(via_tool.get("agents").is_some());
                 assert!(via_tool.get("cap_alerts").is_none());
@@ -364,4 +368,22 @@ fn room_status_unknown_section_errors() {
             }
         },
     );
+}
+
+fn without_countdowns(mut value: Value) -> Value {
+    match &mut value {
+        Value::Object(map) => {
+            map.remove("resets_in");
+            for item in map.values_mut() {
+                *item = without_countdowns(item.take());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                *item = without_countdowns(item.take());
+            }
+        }
+        _ => {}
+    }
+    value
 }
