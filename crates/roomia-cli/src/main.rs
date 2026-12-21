@@ -1278,6 +1278,15 @@ fn route_task(
     let policy = roles::Policy::load(room).ok();
     let decision =
         decision.map(|decision| decision.with_defaults(settings, policy.as_ref(), &call_defaults));
+    // #178: an agent another room reserved stays listed with the reason but is never the pick.
+    let decision = decision.and_then(|decision| {
+        decision
+            .with_reservations(|agent| {
+                roomia_core::pin::reserved_elsewhere(room, agent)
+                    .map(|reservation| reservation.reason)
+            })
+            .map_err(|reason| anyhow::anyhow!("{reason}"))
+    });
     let hint = quotas.iter().find_map(|quota| {
         let is_agy = installed
             .iter()
@@ -2816,6 +2825,9 @@ fn route_command(
             candidate.weight,
             candidate.headroom_description()
         );
+        if let Some(reason) = &candidate.reserved {
+            println!("  reserved, not chosen: {reason}");
+        }
         if let Some(defaults) = &candidate.defaults {
             let model = defaults.model.as_deref().unwrap_or("CLI default");
             let effort = defaults.effort.as_deref().unwrap_or("default");

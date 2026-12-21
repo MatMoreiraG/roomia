@@ -75,6 +75,7 @@ pub fn propose(room: &Room, request: Request) -> Result<Plan> {
             decision
                 .ranked
                 .into_iter()
+                .filter(|candidate| candidate.reserved.is_none())
                 .map(|candidate| Ranked {
                     chairs: settings.chairs(&candidate.agent),
                     quota_note: quota_note(&candidate),
