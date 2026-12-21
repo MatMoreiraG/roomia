@@ -23,8 +23,8 @@ Roomia loads language files from three places, in this order:
 
 The file name without `.toml` is the language id. A later file with the same id replaces the
 earlier one completely; fields are not merged. So a room can replace the built-in TypeScript
-file by adding `.roomia/languages/typescript.toml`, and you can add Python for all your rooms
-with `~/.config/roomia/languages/python.toml`.
+file by adding `.roomia/languages/typescript.toml`, and you can add Nim for all your rooms
+with `~/.config/roomia/languages/nim.toml`.
 
 The id must be lowercase letters, digits, `-` and `_`, and must start with a letter or a digit.
 `python.toml`, `c.toml`, `cpp.toml` and `objective-c.toml` are fine. `Python.toml` and
@@ -39,7 +39,7 @@ you write a file for one of those, use the same id (for example `javascript.toml
 
 ## A complete example
 
-This is a full Python file. Every field is used once. The sections below explain each one.
+This is a full Python file, which is also a built-in language; a copy in your room replaces the built-in one. Every field is used once. The sections below explain each one.
 
 ```toml
 # Python.
@@ -70,7 +70,7 @@ Only `name` and `extensions` are required. Every other field may be left out, an
 empty (or `module` for `module_label`). Any field name not listed here makes roomia skip the
 whole file, so a typo such as `extension` instead of `extensions` is reported, not ignored.
 
-Each list may have at most 64 entries. A file may be at most 256 KiB.
+Each list except `extensions` may have at most 64 entries; `extensions` has no cap. A file may be at most 256 KiB.
 
 ### name
 
@@ -264,7 +264,7 @@ the words are compared in lowercase:
 | `impl`, `extension` | `Impl` |
 
 Anything else is `Fn`. Without a `kind` capture roomia looks for these words in the whole
-match, which can pick up a word from the item's name (a function called `data_load` would read
+match, which can pick up a word from the item's name (a function called `data-load` would read
 as `Struct`). Always capture `kind` when the line has a keyword.
 
 `vis` marks an item as public. When a pattern has a `vis` capture, only the matches where that
@@ -408,7 +408,7 @@ your permissions, so roomia never runs one it has not been told to trust.
 To approve, run this yourself in a terminal inside the room:
 
 ```sh
-roomia languages approve python
+roomia languages approve nim
 ```
 
 Roomia shows the command and the file it came from, and asks. Agents cannot approve (the
@@ -417,7 +417,7 @@ recorded in the room's `room.toml`:
 
 ```toml
 [languages.approved]
-python = "python -m pytest"
+nim = "nimble test"
 ```
 
 The approval is for that room and that exact text. If the file's command changes later, even
@@ -448,7 +448,7 @@ is wrong and what roomia did instead. For example:
 
 ```
 1 language file was skipped:
-  .roomia/languages/ruby.toml line 4: unknown field `extension`, expected one of `name`, ... Roomia skipped this file; no ruby language is loaded.
+  .roomia/languages/nim.toml line 4: unknown field `extension`, expected one of `name`, ... Roomia skipped this file; no nim language is loaded.
 ```
 
 A skipped file never stops roomia. If it replaced a language, the earlier one stays in use and

@@ -6,7 +6,7 @@ Put the rules in `.claude/settings.json` inside the project, or in `~/.claude/se
 
 ## Read only
 
-These tools only read state.
+These tools do not change your files or start jobs. Two have a side effect: `quota` with `refresh` can spend tokens, and `inbox` and `readmail` mark what they return as read or delivered.
 
 ```json
 {
@@ -15,6 +15,8 @@ These tools only read state.
       "mcp__plugin_roomia_room__room_status",
       "mcp__plugin_roomia_room__quota",
       "mcp__plugin_roomia_room__inbox",
+      "mcp__plugin_roomia_room__readmail",
+      "mcp__plugin_roomia_room__awaitmail",
       "mcp__plugin_roomia_room__job_result",
       "mcp__plugin_roomia_room__job_status"
     ]
