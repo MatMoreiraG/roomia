@@ -165,16 +165,22 @@ fn plugin_sandbox_mounts(bwrap: &Path, dir: &Path, host: &Path) -> Result<Comman
     Ok(wrapper)
 }
 
-pub(super) fn prepare_sandbox(
+pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     room: &Path,
     workspace: &Path,
     policy: SandboxPolicy<'_>,
     home: HomeMounts<'_>,
-    writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
-) -> Result<impl FnOnce(Command) -> Command> {
+    program: &Command,
+    writable_dirs: W,
+) -> Result<impl FnOnce(Command) -> Command + use<W>> {
     // Probe with identical mounts before handing bwrap any worker arguments.
     let writable = writable_dirs()?;
     let mut mounts = sandbox_command(room, workspace, policy, home, &writable)?;
+    // Last, so no writable bind uncovers them.
+    for dir in super::program_mounts(program, &writable)? {
+        valid_mount(&dir)?;
+        mounts.arg("--ro-bind").arg(&dir).arg(&dir);
+    }
     let keyring = match policy.keyring {
         true => super::keyring::Proxy::start(),
         false => None,
@@ -189,13 +195,6 @@ pub(super) fn prepare_sandbox(
     }
     probe_sandbox(probe)?;
     Ok(move |cmd: Command| {
-        let path = cmd
-            .get_envs()
-            .find(|(key, _)| *key == "PATH")
-            .and_then(|(_, value)| value);
-        for dir in super::installed_program_mounts(cmd.get_program(), path, &writable) {
-            mounts.arg("--ro-bind").arg(&dir).arg(&dir);
-        }
         let mut cmd = wrap(mounts, cmd);
         if let Some(proxy) = &keyring {
             proxy.attach(&mut cmd);
@@ -2592,6 +2591,7 @@ exec "$@""#,
                     mode: SandboxHome::Real,
                     hide: &[],
                 },
+                &Command::new("sh"),
                 || Ok(vec![]),
             )?;
             let mut shell = roomia_platform::shell::posix();
@@ -2694,23 +2694,33 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
             return Ok(());
         }
         let home = crate::sandbox_fixture_dir()?;
+        // Cursor's layout: PATH's ~/.local/bin/agent links to ~/.grok/downloads/agent-host-…,
+        // with its runtime beside it and its sessions in ~/.grok.
         let grok = home.path().join(".grok");
-        let bin = grok.join("bin");
-        fs::create_dir_all(&bin)?;
-        let agent = bin.join("agent");
+        let downloads = grok.join("downloads");
+        let bin = home.path().join(".local/bin");
+        for dir in [&downloads, &grok.join("runtime"), &bin] {
+            fs::create_dir_all(dir)?;
+        }
+        let agent = downloads.join("agent-host-2");
         fs::write(
             &agent,
-            "#!/bin/sh\nset -e\nif (echo pwned >> \"$0\") 2>/dev/null; then exit 1; fi\n\
-             if (: > \"$(dirname \"$0\")/planted\") 2>/dev/null; then exit 2; fi\n\
-             echo session > \"$(dirname \"$0\")/../session\"\n",
+            "#!/bin/sh\nset -e\nreal=$(readlink -f \"$0\")\n\
+             if (echo pwned >> \"$real\") 2>/dev/null; then exit 1; fi\n\
+             if (: > \"$(dirname \"$real\")/planted\") 2>/dev/null; then exit 2; fi\n\
+             if (: > \"$(dirname \"$real\")/../runtime/planted\") 2>/dev/null; then exit 3; fi\n\
+             echo session > \"$(dirname \"$real\")/../session\"\n",
         )?;
         crate::make_test_program(&agent)?;
+        std::os::unix::fs::symlink(&agent, bin.join("agent"))?;
         let script = fs::read_to_string(&agent)?;
         let workspace = home.path().join("project");
         let room = workspace.join(".roomia");
         fs::create_dir_all(&room)?;
         let routing = room.join("routing.toml");
         fs::write(&routing, "")?;
+        let mut cmd = Command::new("agent");
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
         let wrap = prepare_sandbox(
             &room,
             &workspace,
@@ -2726,10 +2736,9 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
                 mode: SandboxHome::Real,
                 hide: &[],
             },
+            &cmd,
             || Ok(vec![roomia_platform::fs::canonicalize(&grok)?]),
         )?;
-        let mut cmd = Command::new("agent");
-        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
         let output = wrap(cmd).output()?;
         assert!(
             output.status.success(),
@@ -2738,7 +2747,8 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(fs::read_to_string(&agent)?, script);
-        assert!(!bin.join("planted").exists());
+        assert!(!downloads.join("planted").exists());
+        assert!(!grok.join("runtime/planted").exists());
         assert_eq!(fs::read_to_string(grok.join("session"))?, "session\n");
         Ok(())
     }
@@ -2792,6 +2802,7 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
                     mode: SandboxHome::Private,
                     hide: &[],
                 },
+                &cmd,
                 || Ok(vec![tool_cache.clone()]),
             )?(cmd))
         };

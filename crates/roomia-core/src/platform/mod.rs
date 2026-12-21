@@ -220,69 +220,137 @@ fn build_vars_in(
         .collect()
 }
 
-/// What to bind read-only so an agent can't replace the CLI it runs as: a CLI installed inside
-/// its own writable state (Cursor's `agent` in `~/.grok/bin`) would otherwise run the agent's
-/// copy the next time the user or roomia starts it outside the sandbox. For each file on the way
-/// from `program` (looked up in `path`, else this process's PATH) to the file that runs, inside a
-/// writable folder, the folder right below that writable folder holding it, or the file itself
-/// when it sits there directly.
+/// Folders a CLI keeps its own program code in, inside its state folder: Cursor's (Grok Build)
+/// `downloads`, `runtime`, `bin`, `bundled` and `agent-host` in `~/.grok`; agy's `bin`,
+/// `builtin` and `plugin_cli_shims`; Claude's `local` install and `plugins`; Copilot's
+/// `installed-plugins` and `pkg`; installed packages (`node_modules`, `versions`).
+const PROGRAM_FOLDERS: &[&str] = &[
+    "agent-host",
+    "bin",
+    "builtin",
+    "bundled",
+    "downloads",
+    "extensions",
+    "installed-plugins",
+    "local",
+    "node_modules",
+    "pkg",
+    "plugin_cli_shims",
+    "plugins",
+    "runtime",
+    "versions",
+];
+
+/// What to bind read-only so an agent can't replace the code of a CLI that is installed inside
+/// its own writable state (Cursor's `agent` runs `~/.grok/downloads/agent-host-…`): the user and
+/// roomia run that CLI outside the sandbox. Two parts: the [`PROGRAM_FOLDERS`] in each writable
+/// folder, and, for any other layout, the folder right below a writable folder holding a file on
+/// the way from `program` (looked up in `path`, else this process's PATH) to the file that runs,
+/// or that file itself when it sits there directly.
 pub(crate) fn installed_program_mounts(
     program: &OsStr,
     path: Option<&OsStr>,
     writable: &[PathBuf],
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>> {
+    let path = path
+        .map(OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"));
+    let mut path_dirs: Vec<PathBuf> = path
+        .iter()
+        .chain(std::env::var_os("PATH").iter())
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    path_dirs.dedup();
     let found = if Path::new(program).components().count() > 1 {
         Some(PathBuf::from(program))
     } else {
-        let path = path
-            .map(OsStr::to_owned)
-            .or_else(|| std::env::var_os("PATH"));
-        path.and_then(|path| {
-            std::env::split_paths(&path)
+        path.as_deref().and_then(|path| {
+            std::env::split_paths(path)
                 .filter(|dir| dir.is_absolute())
                 .find_map(|dir| roomia_platform::fs::program_in(&dir, program))
         })
     };
-    let mut chain = Vec::new();
+    // Every name on the way to the program, and every PATH folder: a folder in PATH inside a
+    // writable folder could take another program of any name.
+    let mut names = path_dirs;
     let mut next = found;
     while let Some(link) = next.take() {
-        if chain.len() > 40 || chain.contains(&link) {
+        if names.len() > 1000 || names.contains(&link) {
             break;
         }
         next = std::fs::read_link(&link)
             .ok()
             .map(|target| link.parent().unwrap_or(Path::new("/")).join(target));
-        chain.push(link);
+        names.push(link);
     }
-    chain.extend(
-        chain
-            .last()
-            .and_then(|last| roomia_platform::fs::canonicalize(last).ok()),
-    );
-    let writable: Vec<PathBuf> = writable
+    let writable: Vec<(PathBuf, PathBuf)> = writable
         .iter()
-        .map(|dir| roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()))
+        .map(|dir| {
+            let real = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            (dir.clone(), real)
+        })
         .collect();
     let mut mounts = std::collections::BTreeSet::new();
-    for file in chain {
-        // Compare real folders: the file's own name may be a link.
-        let Some(real) = file
-            .parent()
-            .and_then(|dir| roomia_platform::fs::canonicalize(dir).ok())
-            .zip(file.file_name())
-            .map(|(dir, name)| dir.join(name))
-        else {
-            continue;
-        };
-        for dir in &writable {
-            if let Ok(rest) = real.strip_prefix(dir)
-                && let Some(first) = rest.components().next()
-            {
-                mounts.insert(dir.join(first));
+    for (_, dir) in &writable {
+        for name in PROGRAM_FOLDERS {
+            let folder = dir.join(name);
+            if std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+                mounts.insert(folder);
             }
         }
     }
-    mounts.into_iter().collect()
+    for name in names {
+        // As written and with its folders' links followed: a link to a folder in the writable
+        // folder could be pointed elsewhere.
+        let real = name
+            .parent()
+            .and_then(|dir| roomia_platform::fs::canonicalize(dir).ok())
+            .zip(name.file_name())
+            .map(|(dir, file)| dir.join(file));
+        for candidate in std::iter::once(name.clone()).chain(real) {
+            for (written, dir) in &writable {
+                let Some((base, rest)) = [dir, written]
+                    .into_iter()
+                    .find_map(|base| Some((base, candidate.strip_prefix(base).ok()?)))
+                else {
+                    continue;
+                };
+                let Some(first) = rest.components().next() else {
+                    continue;
+                };
+                let entry = dir.join(first);
+                anyhow::ensure!(
+                    !std::fs::symlink_metadata(base.join(first))
+                        .is_ok_and(|meta| meta.is_symlink()),
+                    "{} reaches its program through a link inside the folder it may write ({}), \
+                     which the agent could point elsewhere; install it outside that folder or \
+                     replace the link with the folder",
+                    program.to_string_lossy(),
+                    entry.display()
+                );
+                if entry.exists() {
+                    mounts.insert(entry);
+                }
+            }
+        }
+    }
+    Ok(mounts.into_iter().collect())
+}
+
+/// [`installed_program_mounts`] for the program `cmd` runs, looked up in its PATH.
+pub(crate) fn program_mounts(cmd: &Command, writable: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let path = cmd
+        .get_envs()
+        .find(|(key, _)| {
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case("PATH")
+            } else {
+                *key == "PATH"
+            }
+        })
+        .and_then(|(_, value)| value);
+    installed_program_mounts(cmd.get_program(), path, writable)
 }
 
 #[derive(Clone, Copy)]
@@ -325,10 +393,10 @@ pub(crate) fn sandbox(
         return Ok(cmd);
     }
     #[cfg(target_os = "linux")]
-    let result = linux::prepare_sandbox(room, workspace, policy, home, writable_dirs)
+    let result = linux::prepare_sandbox(room, workspace, policy, home, &cmd, writable_dirs)
         .map(|wrap| -> Box<dyn FnOnce(Command) -> Command> { Box::new(wrap) });
     #[cfg(any(windows, target_os = "macos"))]
-    let result = roomwrap::prepare_sandbox(room, workspace, policy, home, writable_dirs)
+    let result = roomwrap::prepare_sandbox(room, workspace, policy, home, &cmd, writable_dirs)
         .map(|wrap| -> Box<dyn FnOnce(Command) -> Command> { Box::new(wrap) });
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let result: Result<Box<dyn FnOnce(Command) -> Command>> = {
@@ -430,38 +498,41 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_cli_installed_in_its_writable_state_is_bound_read_only() -> Result<()> {
-        use std::os::unix::fs::symlink;
+        use std::{fs, os::unix::fs::symlink};
         let root = tempfile::tempdir()?;
         let root = roomia_platform::fs::canonicalize(root.path())?;
         let (bin, grok) = (root.join("bin"), root.join(".grok"));
-        std::fs::create_dir_all(&bin)?;
-        std::fs::create_dir_all(grok.join("versions/1"))?;
-        std::fs::create_dir_all(grok.join("bin"))?;
-        let real = grok.join("versions/1/agent-host");
-        std::fs::write(&real, "")?;
-        crate::make_test_program(&real)?;
-        // PATH's `agent` -> ~/.grok/bin/agent-host -> ~/.grok/versions/1/agent-host.
-        symlink(&real, grok.join("bin/agent-host"))?;
-        symlink(grok.join("bin/agent-host"), bin.join("agent"))?;
+        for dir in [&bin, &grok.join("versions/1"), &grok.join("sessions")] {
+            fs::create_dir_all(dir)?;
+        }
+        let writable = std::slice::from_ref(&grok);
         let path = std::ffi::OsString::from(&bin);
-        let mounts = installed_program_mounts(
-            OsStr::new("agent"),
-            Some(&path),
-            std::slice::from_ref(&grok),
-        );
-        assert_eq!(mounts, [grok.join("bin"), grok.join("versions")]);
-        // Not inside a writable folder: nothing to bind.
-        assert!(
-            installed_program_mounts(OsStr::new("agent"), Some(&path), &[root.join("other")])
-                .is_empty()
+        let mounts = |program: &OsStr| installed_program_mounts(program, Some(&path), writable);
+        // Program folders by name, state left writable, even with no CLI found.
+        assert_eq!(mounts(OsStr::new("agent"))?, [grok.join("versions")]);
+        // PATH's `agent` -> ~/.grok/odd/agent-host: a layout the names don't cover.
+        fs::create_dir(grok.join("odd"))?;
+        let real = grok.join("odd/agent-host");
+        fs::write(&real, "")?;
+        crate::make_test_program(&real)?;
+        symlink(&real, bin.join("agent"))?;
+        assert_eq!(
+            mounts(OsStr::new("agent"))?,
+            [grok.join("odd"), grok.join("versions")]
         );
         // A program right in the writable folder is bound itself.
-        let direct = grok.join("agent");
-        std::fs::write(&direct, "")?;
-        crate::make_test_program(&direct)?;
-        assert_eq!(
-            installed_program_mounts(direct.as_os_str(), None, std::slice::from_ref(&grok)),
-            [direct]
+        let direct = grok.join("direct");
+        fs::write(&direct, "")?;
+        assert!(mounts(direct.as_os_str())?.contains(&direct));
+        // A link in the writable folder on the way can be pointed elsewhere: refused.
+        symlink(grok.join("odd"), grok.join("current"))?;
+        fs::remove_file(bin.join("agent"))?;
+        symlink(grok.join("current/agent-host"), bin.join("agent"))?;
+        assert!(mounts(OsStr::new("agent")).is_err());
+        // Not inside a writable folder: nothing to bind.
+        assert!(
+            installed_program_mounts(OsStr::new("agent"), Some(&path), &[root.join("other")])?
+                .is_empty()
         );
         Ok(())
     }

@@ -148,31 +148,26 @@ fn roomwrap() -> Result<PathBuf> {
     })
 }
 
-pub(super) fn prepare_sandbox(
+pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     room: &Path,
     workspace: &Path,
     policy: SandboxPolicy<'_>,
     home: HomeMounts<'_>,
-    writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
-) -> Result<impl FnOnce(Command) -> Command> {
+    program: &Command,
+    writable_dirs: W,
+) -> Result<impl FnOnce(Command) -> Command + use<W>> {
     let roomwrap = roomwrap()?;
     let writable = writable_dirs()?;
-    let mounts = sandbox_args(room, workspace, policy, home, &writable)?;
+    let mut mounts = sandbox_args(room, workspace, policy, home, &writable)?;
+    // Last, so no writable rule uncovers them.
+    for dir in super::program_mounts(program, &writable)? {
+        mounts
+            .args
+            .extend(["--ro-bind".into(), dir.clone().into(), dir.into()]);
+    }
     ensure_programs_stay_read_only(&roomwrap, &mounts)?;
     probe(&roomwrap, &mounts)?;
-    Ok(move |cmd: Command| {
-        let mut mounts = mounts;
-        let path = cmd
-            .get_envs()
-            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-            .and_then(|(_, value)| value);
-        for dir in super::installed_program_mounts(cmd.get_program(), path, &writable) {
-            mounts
-                .args
-                .extend(["--ro-bind".into(), dir.clone().into(), dir.into()]);
-        }
-        wrap(&roomwrap, &mounts, cmd)
-    })
+    Ok(move |cmd| wrap(&roomwrap, &mounts, cmd))
 }
 
 pub(super) fn prepare_test_sandbox(
