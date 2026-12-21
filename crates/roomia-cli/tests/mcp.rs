@@ -1535,6 +1535,7 @@ fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role(
         });
         if let Some(role) = role {
             args["role"] = json!(role);
+            args["role_reason"] = json!("The fixture needs this role.");
         }
         Ok(transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?.remove(0))
     };
@@ -11688,6 +11689,7 @@ mod compatibility {
 
         fn preview(&self, agent: &str, role: &str, mut extra: Value) -> Result<Value> {
             extra["dry_run"] = true.into();
+            extra["role_reason"] = "Fixture preview needs this role.".into();
             Ok(data(&self.call(agent, role, extra)?))
         }
     }
