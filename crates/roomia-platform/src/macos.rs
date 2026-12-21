@@ -52,7 +52,7 @@ pub(crate) fn alive(pid: u32) -> bool {
         return false;
     }
     // libproc may refuse to describe a zombie that kill still finds; ps shows its state.
-    std::process::Command::new("ps")
+    crate::programs::command("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .stderr(std::process::Stdio::null())
         .output()

@@ -55,7 +55,7 @@ pub(crate) fn is_running(pid: u32, birth_time: Option<u64>) -> bool {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Command::new("ps")
+        crate::programs::command("ps")
             .args(["-p", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -616,7 +616,7 @@ pub(crate) fn open(target: &OsStr) -> io::Result<()> {
 }
 
 pub(crate) fn open_with(program: &str, target: &OsStr) -> io::Result<()> {
-    let status = Command::new(program)
+    let status = crate::programs::named(program)
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

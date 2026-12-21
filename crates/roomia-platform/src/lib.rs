@@ -989,7 +989,8 @@ pub mod shell {
     /// of Git for Windows. Where none is found it is a path that doesn't exist, so running it
     /// reports the program as missing; never an `sh` from `PATH`.
     pub fn posix() -> Command {
-        imp::posix_shell().unwrap_or_else(|_| Command::new(r"C:\roomia-found-no-git\sh.exe"))
+        imp::posix_shell()
+            .unwrap_or_else(|_| Command::new(crate::programs::nowhere().join("sh.exe")))
     }
 
     /// A command that runs `script` with a POSIX shell (`/bin/sh -c`; on Windows, the `sh.exe`
@@ -1013,7 +1014,7 @@ pub mod programs {
 
     /// The file name of `name` on this system: `git.exe` on Windows, never a `.cmd` or `.bat`.
     pub fn file_name(name: &str) -> String {
-        if cfg!(windows) {
+        if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
             format!("{name}.exe")
         } else {
             name.to_owned()
@@ -1069,7 +1070,13 @@ pub mod programs {
                 ])
                 .map(PathBuf::from)
                 .collect();
-            if let Some(user) = var("USER") {
+            // One plain name: a USER with a `/` or `..` would point anywhere.
+            if let Some(user) = var("USER").filter(|user| {
+                matches!(
+                    user.components().collect::<Vec<_>>()[..],
+                    [std::path::Component::Normal(_)]
+                )
+            }) {
                 dirs.push(Path::new("/etc/profiles/per-user").join(user).join("bin"));
             }
             if let Some(home) = var("HOME") {
@@ -1090,6 +1097,89 @@ pub mod programs {
             .map(|dir| dir.join(&file))
             .filter(|path| path.is_file())
             .find_map(|path| crate::fs::canonicalize(&path).ok())
+    }
+
+    /// Where roomia looks for a system helper: [`install_dirs`], plus Snap's and the user's
+    /// `~/.local/bin` on Unix, and on Windows the system folder and where winget, the GitHub
+    /// CLI's installer, Scoop and Chocolatey put programs.
+    pub fn helper_dirs() -> Vec<PathBuf> {
+        let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let mut dirs = Vec::new();
+        if cfg!(windows) {
+            // The system's and the official installers' folders come first: any user may create
+            // folders under ProgramData or at the drive's root, where Scoop and Chocolatey live.
+            let system = var("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+            dirs.extend(
+                [
+                    Some(system.join("System32")),
+                    var("ProgramW6432").map(|dir| dir.join("GitHub CLI")),
+                    var("ProgramFiles").map(|dir| dir.join("GitHub CLI")),
+                    var("LOCALAPPDATA").map(|dir| dir.join(r"Microsoft\WinGet\Links")),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+            dirs.extend(install_dirs());
+            dirs.extend(
+                [
+                    var("SCOOP").map(|dir| dir.join("shims")),
+                    var("USERPROFILE").map(|dir| dir.join(r"scoop\shims")),
+                    var("ProgramData").map(|dir| dir.join(r"scoop\shims")),
+                    var("ProgramData").map(|dir| dir.join(r"chocolatey\bin")),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+        } else {
+            dirs.extend(install_dirs());
+            dirs.push("/snap/bin".into());
+            dirs.extend(var("HOME").map(|home| home.join(".local/bin")));
+        }
+        dirs.retain(|dir| dir.is_absolute());
+        dirs
+    }
+
+    /// A command for a system helper roomia runs outside the sandbox (`ps`, `stty`, `gh`,
+    /// `curl`, `secret-tool`, a clipboard tool), found in [`helper_dirs`], never in `PATH`: a
+    /// folder an agent can write could hold another program of that name. The helper's own
+    /// `PATH` is those folders too, for the programs it starts (`gh` runs Git, `xdg-open` a
+    /// desktop's opener). The path is used as found, not resolved: a multi-call program such as
+    /// busybox picks its tool by that name. When there is none, the command names a path that
+    /// doesn't exist, so it fails to start.
+    pub fn command(name: &str) -> Command {
+        let dirs = helper_dirs();
+        let file = file_name(name);
+        let program = dirs
+            .iter()
+            .map(|dir| dir.join(&file))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| nowhere().join(&file));
+        let mut cmd = Command::new(program);
+        if let Ok(path) = std::env::join_paths(&dirs) {
+            cmd.env("PATH", path);
+        }
+        cmd
+    }
+
+    /// A folder that holds no program and only an administrator could create: on Windows it is
+    /// under the system folder, since any user may create a folder at the drive's root.
+    pub fn nowhere() -> PathBuf {
+        if cfg!(windows) {
+            std::env::var_os("SystemRoot")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+                .join("roomia-found-no-program")
+        } else {
+            PathBuf::from("/roomia-found-no-program")
+        }
+    }
+
+    /// [`command`] for a bare name; a path as it is.
+    pub fn named(program: &str) -> Command {
+        if Path::new(program).components().count() > 1 {
+            Command::new(program)
+        } else {
+            command(program)
+        }
     }
 
     /// The Git roomia runs: the absolute path in `ROOMIA_GIT` when set, else the first in
@@ -1122,12 +1212,7 @@ pub mod programs {
     /// Diff drivers run only for a patch, and every `git diff` that prints one passes
     /// `--no-ext-diff --no-textconv`.
     pub fn git() -> Command {
-        let missing = if cfg!(windows) {
-            r"C:\roomia-found-no-git\git.exe"
-        } else {
-            "/roomia-found-no-git/git"
-        };
-        let git = git_path().unwrap_or_else(|| PathBuf::from(missing));
+        let git = git_path().unwrap_or_else(|| nowhere().join(file_name("git")));
         let mut cmd = Command::new(&git);
         if let Ok(path) = std::env::join_paths(git_search_path(&git, &install_dirs())) {
             cmd.env("PATH", path);
@@ -1197,6 +1282,17 @@ pub mod programs {
             let path = dir.join(file_name(name));
             std::fs::write(&path, "").unwrap();
             path
+        }
+
+        #[test]
+        fn helpers_come_from_the_install_folders_never_from_path() {
+            let found = crate::programs::command(if cfg!(windows) { "cmd" } else { "sh" });
+            assert!(Path::new(found.get_program()).is_absolute());
+            // A program the install folders don't hold names a path that doesn't exist, so it
+            // fails to start rather than being looked up in PATH.
+            let missing = crate::programs::command("roomia-helper-only-on-path");
+            assert!(Path::new(missing.get_program()).is_absolute());
+            assert!(!Path::new(missing.get_program()).exists());
         }
 
         #[test]
@@ -1315,7 +1411,7 @@ pub mod desktop {
     use std::{
         ffi::OsStr,
         io::{self, Write},
-        process::{Command, Stdio},
+        process::Stdio,
         thread,
         time::{Duration, Instant},
     };
@@ -1335,7 +1431,7 @@ pub mod desktop {
     /// Run `program`, write `input` to its stdin and report whether it exited successfully
     /// within 250 ms.
     pub(crate) fn pipe_to(program: &str, args: &[&str], input: &[u8]) -> bool {
-        let Ok(mut child) = Command::new(program)
+        let Ok(mut child) = crate::programs::named(program)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

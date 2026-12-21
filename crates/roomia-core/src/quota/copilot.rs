@@ -398,6 +398,10 @@ pub(crate) fn login_state(
 ) -> LoginState {
     let mut cmd = adapter::login_check_command(program.as_os_str());
     cmd.current_dir(workspace).env("GH_PROMPT_DISABLED", "1");
+    // `gh` is a system helper: what it runs comes from the same folders, never PATH.
+    if let Ok(path) = std::env::join_paths(roomia_platform::programs::helper_dirs()) {
+        cmd.env("PATH", path);
+    }
     if let Some(dir) = dir {
         cmd.env("GH_CONFIG_DIR", dir);
     }
@@ -480,7 +484,7 @@ pub fn pace(window: &Window, now: DateTime<Utc>) -> Option<f64> {
 /// Reads the quota now. Tests call [`build`] with their own inputs.
 pub fn read(settings: &CopilotSettings, home: &Path, now: DateTime<Utc>) -> Quota {
     let cache = load_snapshot(&cache_dir(home).join(CACHE_FILE), now, || {
-        let mut gh = Command::new("gh");
+        let mut gh = roomia_platform::programs::command("gh");
         crate::adapter::restrict_for(&mut gh, "copilot");
         fetch_gh(gh, Duration::from_secs(15)).ok()
     });

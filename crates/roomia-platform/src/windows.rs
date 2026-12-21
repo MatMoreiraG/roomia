@@ -636,7 +636,7 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
 pub(crate) fn copy_text(text: &str) -> bool {
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-    crate::desktop::pipe_to("clip.exe", &[], &bytes)
+    crate::desktop::pipe_to("clip", &[], &bytes)
 }
 
 pub(crate) fn open(_target: &OsStr) -> io::Result<()> {

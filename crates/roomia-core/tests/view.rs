@@ -67,7 +67,13 @@ fn check_read_only(root: &Path) -> Result<()> {
             &script,
             format!("#!/bin/sh\n: > \"$HOME/spawned-{name}\"\n"),
         )?;
-        fs::set_permissions(script, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        // `gh` is a system helper, looked up in the install folders: HOME's ~/.local/bin is one.
+        if name == "gh" {
+            let helpers = root.join("home/.local/bin");
+            fs::create_dir_all(&helpers)?;
+            fs::copy(&script, helpers.join(name))?;
+        }
     }
 
     let config = root.join("home/.config/roomia");
