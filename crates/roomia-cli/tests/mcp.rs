@@ -682,10 +682,17 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     };
     fs::write(room.path().join("routing.toml"), routing("ask"))?;
     // A resumed Codex turn needs the thread's rollout on disk (`rollout-<stamp>-<thread>.jsonl`
-    // under `sessions/YYYY/MM/DD`); the fake CLI prints thread `fixture` and writes none.
+    // under `sessions/YYYY/MM/DD`) whose first line is its `session_meta` record; the fake CLI
+    // prints thread `fixture` and writes none.
     let rollouts = dir.path().join(".codex/sessions/2026/12/22");
     fs::create_dir_all(&rollouts)?;
-    fs::write(rollouts.join("rollout-2026-12-22T10-00-00-fixture.jsonl"), "")?;
+    fs::write(
+        rollouts.join("rollout-2026-12-22T10-00-00-fixture.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type": "session_meta", "payload": {"id": "fixture"}})
+        ),
+    )?;
     let mcp = |args: Value| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?.remove(0))
     };
