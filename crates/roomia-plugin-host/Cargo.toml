@@ -26,7 +26,7 @@ wasmparser = { version = "0.264", optional = true }
 wasmtime = { version = "36", optional = true, default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+roomia-platform = { path = "../roomia-platform" }
 
 [dev-dependencies]
 tempfile.workspace = true

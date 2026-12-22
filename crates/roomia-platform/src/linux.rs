@@ -24,6 +24,35 @@ use nix::{
 
 use crate::process::{Check, ProcInfo, Stop};
 
+/// Cap this process's virtual address space (`RLIMIT_AS`). Only the soft limit
+/// is lowered, and never above the inherited hard limit.
+pub fn limit_address_space(bytes: u64) -> io::Result<()> {
+    // SAFETY: getrlimit and setrlimit only inspect and change this process's
+    // own resource limits.
+    unsafe {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_AS, &mut current) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let soft = if current.rlim_max == libc::RLIM_INFINITY {
+            bytes
+        } else {
+            bytes.min(current.rlim_max)
+        };
+        let new = libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: current.rlim_max,
+        };
+        if libc::setrlimit(libc::RLIMIT_AS, &new) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn close_extra_fds_on_exec(cmd: &mut Command) {
     // SAFETY: the hook only makes a syscall on the forked child's descriptor table. CLOEXEC
     // keeps Command's exec-error pipe usable until exec, when every extra descriptor closes.

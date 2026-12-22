@@ -357,34 +357,11 @@ pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -
 #[cfg(all(feature = "runtime", target_os = "linux"))]
 fn limit_address_space(memory_mib: u64) -> io::Result<()> {
     const RUNTIME_HEADROOM: u64 = 256 * 1024 * 1024;
-    let limit = memory_mib
+    let bytes = memory_mib
         .checked_mul(1024 * 1024)
-        .and_then(|bytes| bytes.checked_add(RUNTIME_HEADROOM))
+        .and_then(|mib| mib.checked_add(RUNTIME_HEADROOM))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory_mib is too large"))?;
-    // SAFETY: getrlimit and setrlimit only inspect and change this process's
-    // own resource limits. The new soft limit never exceeds the hard limit.
-    unsafe {
-        let mut current = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        if libc::getrlimit(libc::RLIMIT_AS, &mut current) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let soft = if current.rlim_max == libc::RLIM_INFINITY {
-            limit
-        } else {
-            limit.min(current.rlim_max)
-        };
-        let new = libc::rlimit {
-            rlim_cur: soft,
-            rlim_max: current.rlim_max,
-        };
-        if libc::setrlimit(libc::RLIMIT_AS, &new) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    roomia_platform::process::limit_address_space(bytes)
 }
 
 #[cfg(feature = "runtime")]

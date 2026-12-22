@@ -314,6 +314,12 @@ pub mod process {
         crate::linux::close_extra_fds_on_exec(cmd);
     }
 
+    /// Cap this process's virtual address space at `bytes` (`RLIMIT_AS`). Linux only.
+    #[cfg(target_os = "linux")]
+    pub fn limit_address_space(bytes: u64) -> io::Result<()> {
+        crate::linux::limit_address_space(bytes)
+    }
+
     /// Replace this process with `cmd`. Returns only on failure.
     pub fn exec_replace(cmd: Command) -> io::Error {
         imp::exec_replace(cmd)
