@@ -820,8 +820,10 @@ mod tests {
     fn host_registers_skips_idle_ticks_revokes_and_reconciles_on_disk() -> Result<()> {
         let room = tempfile::tempdir()?;
         let leaders_dir = tempfile::tempdir()?;
-        let mut host = WakeHost::default();
-        host.transports = Box::new(EmptyTransports);
+        let mut host = WakeHost {
+            transports: Box::new(EmptyTransports),
+            ..WakeHost::default()
+        };
 
         // Reconciling a room with no wake/registry.json creates nothing on disk.
         assert!(
@@ -900,8 +902,10 @@ mod tests {
         // The built-in codex account's sessions folder, pointed at the fake home.
         unsafe { std::env::set_var("ROOMIA_PRIMARY_CODEX_DIR", codex_home.path()) };
 
-        let mut host = WakeHost::default();
-        host.transports = Box::new(EmptyTransports);
+        let mut host = WakeHost {
+            transports: Box::new(EmptyTransports),
+            ..WakeHost::default()
+        };
         let mut record = sample_record(room.path(), "codex", 10, 9, None);
         record.started = Utc::now() - chrono::Duration::minutes(10);
 

@@ -337,17 +337,15 @@ impl SettingsWindow {
                     .text_color(hsla(c.good))
                     .child(text::pinned_mark()),
             )
-        } else if let Some(res) = &block.reservation {
-            Some(
+        } else {
+            block.reservation.as_ref().map(|res| {
                 div()
                     .pl(px(s.pad))
                     .pb(px(2.0))
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.warn))
-                    .child(format!("{} {}", text::reserved_prefix(), res.reason)),
-            )
-        } else {
-            None
+                    .child(format!("{} {}", text::reserved_prefix(), res.reason))
+            })
         };
 
         let pin_button = if block.pinned {
