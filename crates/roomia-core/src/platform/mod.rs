@@ -31,19 +31,33 @@ pub fn user_terminal() -> Result<std::fs::File> {
     anyhow::bail!("verifying an interactive terminal requires Linux or macOS")
 }
 
+/// Paths below the home that a sandbox hides. Each agent's own state is here too: a call keeps
+/// the folders its adapter declares writable and sees no other agent's. A new adapter adds its
+/// state folders here, and to [`MOVED_STATE`] when its CLI follows the XDG variables.
 pub(crate) const SECRET_PATHS: &[&str] = &[
     ".ssh",
     ".gnupg",
     ".codex",
     ".claude",
     ".claude.json",
+    // Where Claude Code keeps the output of its shell commands.
+    ".cache/claude-tmp",
     ".gemini",
     ".config/gh",
+    ".copilot",
     ".cursor",
     ".config/cursor",
+    // Cursor's desktop app, with its own login.
+    ".config/Cursor",
     ".grok",
     ".local/share/devin",
     ".config/devin",
+    // OpenCode's logins and sessions, prompt history, settings (which can hold provider keys)
+    // and cache.
+    ".local/share/opencode",
+    ".local/state/opencode",
+    ".config/opencode",
+    ".cache/opencode",
     ".config/roomia/accounts",
     ".aws",
     ".azure",
@@ -90,18 +104,103 @@ pub(crate) fn is_device(path: &Path) -> bool {
     }
 }
 
-/// Secrets outside the home's usual places: Cargo's login under a custom `CARGO_HOME`, and
-/// git-credential-cache's socket under a custom `XDG_CACHE_HOME`.
+/// The agents' state folders under XDG folders the user moved: (variable, folder in it).
+const MOVED_STATE: &[(&str, &str)] = &[
+    ("XDG_CACHE_HOME", "claude-tmp"),
+    ("XDG_CONFIG_HOME", "cursor"),
+    ("XDG_CONFIG_HOME", "Cursor"),
+    ("XDG_DATA_HOME", "devin"),
+    ("XDG_CONFIG_HOME", "devin"),
+    ("XDG_DATA_HOME", "opencode"),
+    ("XDG_STATE_HOME", "opencode"),
+    ("XDG_CONFIG_HOME", "opencode"),
+    ("XDG_CACHE_HOME", "opencode"),
+];
+
+/// Variables that name an agent's whole state folder: the one of the session roomia runs in, or
+/// the main login the user moved.
+const STATE_VARS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "COPILOT_HOME",
+    "ROOMIA_PRIMARY_CLAUDE_DIR",
+    "ROOMIA_PRIMARY_CODEX_DIR",
+];
+
+/// Secrets outside the home's usual places: Cargo's login under a custom `CARGO_HOME`,
+/// git-credential-cache's socket under a custom `XDG_CACHE_HOME`, and the agents' state folders
+/// the user moved.
 pub(crate) fn extra_secret_paths() -> Vec<PathBuf> {
     [
         ("CARGO_HOME", "credentials.toml"),
         ("CARGO_HOME", "credentials"),
         ("XDG_CACHE_HOME", "git/credential"),
     ]
-    .into_iter()
+    .iter()
+    .chain(MOVED_STATE)
     .filter_map(|(var, name)| Some(PathBuf::from(std::env::var_os(var)?).join(name)))
+    .chain(
+        STATE_VARS
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from),
+    )
     .filter(|path| path.is_absolute())
     .collect()
+}
+
+/// The absolute folder `var` names when `home` is the user's own home. For any other home (a
+/// fixture) the user's variables say nothing.
+pub(crate) fn user_folder(home: &Path, var: &str) -> Option<PathBuf> {
+    let own = roomia_platform::fs::canonicalize(roomia_platform::dirs::home()?).ok()?;
+    let home = roomia_platform::fs::canonicalize(home).ok()?;
+    if own != home {
+        return None;
+    }
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+}
+
+/// The existing folders `names` (variable, folder in it) of a CLI that follows the XDG variables:
+/// [`extra_secret_paths`] hides them from every other agent, so its adapter declares them. A link
+/// is refused, so it can't widen what is bound.
+pub(crate) fn moved_state(home: &Path, names: &[(&str, &str)]) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for (var, name) in names {
+        let Some(path) = user_folder(home, var).map(|base| base.join(name)) else {
+            continue;
+        };
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => anyhow::ensure!(
+                metadata.is_dir(),
+                "sandbox path must be a directory: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        dirs.push(roomia_platform::fs::canonicalize(&path)?);
+    }
+    Ok(dirs)
+}
+
+/// Every account folder of the user, none of which a test command may see: the room's
+/// `config_dir`s and those of all registered accounts, their aliases included.
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
+fn account_dirs(settings: &crate::route::Settings) -> Vec<PathBuf> {
+    settings
+        .agents()
+        .filter_map(|name| settings.config_dir(name).map(Path::to_owned))
+        .chain(
+            crate::accounts::all()
+                .into_iter()
+                .flat_map(|account| account.session_dirs()),
+        )
+        .collect()
 }
 
 /// Bytes of memory the system can give new work without swapping (`MemAvailable`), or `None`
@@ -759,12 +858,7 @@ pub(crate) fn test_sandbox(
 
         let home = std::env::var_os("HOME").context("no home directory for the test sandbox")?;
         let (mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
-        let settings = crate::route::Settings::load(room.path())?;
-        hide.extend(
-            settings
-                .agents()
-                .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
-        );
+        hide.extend(account_dirs(&crate::route::Settings::load(room.path())?));
         linux::prepare_test_sandbox(
             checkout,
             HomeMounts {
@@ -782,12 +876,7 @@ pub(crate) fn test_sandbox(
             .or_else(|| std::env::var_os("HOME"))
             .context("no home directory for the test sandbox")?;
         let (mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
-        let settings = crate::route::Settings::load(room.path())?;
-        hide.extend(
-            settings
-                .agents()
-                .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
-        );
+        hide.extend(account_dirs(&crate::route::Settings::load(room.path())?));
         roomwrap::prepare_test_sandbox(
             checkout,
             HomeMounts {
@@ -983,6 +1072,260 @@ mod tests {
     }
 
     use super::*;
+    use crate::adapters::{claude, copilot, cursor, devin, opencode};
+
+    /// Each agent's state folders below the home.
+    const AGENT_STATE: &[(&str, &[&str])] = &[
+        ("agy", &[".gemini/antigravity-cli"]),
+        ("claude", &[".claude", ".cache/claude-tmp"]),
+        ("codex", &[".codex"]),
+        ("copilot", &[".copilot"]),
+        ("cursor", &[".cursor", ".grok", ".config/cursor"]),
+        ("devin", &[".local/share/devin", ".config/devin"]),
+        (
+            "opencode",
+            &[
+                ".local/share/opencode",
+                ".local/state/opencode",
+                ".config/opencode",
+                ".cache/opencode",
+            ],
+        ),
+    ];
+
+    /// The mounts of roomwrap's sandbox and, on Linux, bubblewrap's: a call's with its `writable`
+    /// folders, or a test command's without.
+    fn plans(
+        home: &Path,
+        hide: &[PathBuf],
+        writable: Option<&[PathBuf]>,
+    ) -> Result<Vec<Vec<program_folders::Rule>>> {
+        let (room, workspace) = (home.join("room"), home.join("project"));
+        let routing = room.join("routing.toml");
+        let policy = SandboxPolicy {
+            routing: &routing,
+            role: None,
+            hooks: None,
+            native: false,
+            keyring: false,
+            cli: None,
+        };
+        let mounts = || HomeMounts {
+            home,
+            mode: SandboxHome::HideSecrets,
+            hide,
+        };
+        let wrapped = match writable {
+            Some(dirs) => roomwrap::sandbox_args(&room, &workspace, policy, mounts(), dirs)?,
+            None => roomwrap::test_sandbox_args(&workspace, mounts())?,
+        };
+        let options = wrapped.args.iter().map(std::ffi::OsString::as_os_str);
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut plans = vec![program_folders::mount_rules(options)];
+        #[cfg(target_os = "linux")]
+        {
+            let command = match writable {
+                Some(dirs) => linux::sandbox_command(&room, &workspace, policy, mounts(), dirs)?,
+                None => linux::test_sandbox_command(&workspace, mounts())?,
+            };
+            plans.push(program_folders::mount_rules(command.get_args()));
+        }
+        Ok(plans)
+    }
+
+    /// Every plan makes `expected` (`rw`, `ro` or `hidden`) of a file in `dir`.
+    fn assert_rule(plans: &[Vec<program_folders::Rule>], dir: &Path, expected: &str, who: &str) {
+        let file = dir.join("file");
+        for rules in plans {
+            let rule = rules
+                .iter()
+                .rfind(|(_, target)| file.starts_with(target))
+                .map(|(rule, _)| *rule);
+            assert_eq!(rule, Some(expected), "{who}: {}", dir.display());
+        }
+    }
+
+    #[test]
+    fn an_agent_sees_its_own_state_and_no_other_agents() -> Result<()> {
+        let fixture = crate::sandbox_fixture_dir()?;
+        let home = roomia_platform::fs::canonicalize(fixture.path())?;
+        let listed = |agent: &str| -> Vec<PathBuf> {
+            let row = AGENT_STATE.iter().find(|(name, _)| *name == agent);
+            let (_, dirs) = row.expect("a listed agent");
+            dirs.iter().map(|dir| home.join(dir)).collect()
+        };
+        for dir in ["room", "project"] {
+            std::fs::create_dir(home.join(dir))?;
+        }
+        for (agent, _) in AGENT_STATE {
+            for dir in listed(agent) {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        for agent in [
+            "agy", "claude", "codex", "copilot", "cursor", "devin", "opencode", "local",
+        ] {
+            // The `local` agent runs through OpenCode.
+            let owner = if agent == "local" { "opencode" } else { agent };
+            let state = match agent {
+                "agy" => native_state(agent, &home)?,
+                "copilot" => copilot::state_dirs(&home)?,
+                "cursor" => cursor::state_dirs(&home)?,
+                "devin" => devin::state_dirs(&home)?,
+                "opencode" | "local" => opencode::state_dirs(&home)?,
+                // Claude's and Codex's adapters ask for the real home's login.
+                _ => listed(agent),
+            };
+            let plans = plans(&home, &[], Some(&state))?;
+            for (name, _) in AGENT_STATE {
+                let expected = if *name == owner { "rw" } else { "hidden" };
+                for dir in listed(name) {
+                    assert_rule(&plans, &dir, expected, agent);
+                }
+            }
+        }
+        let tests = plans(&home, &[], None)?;
+        for (name, _) in AGENT_STATE {
+            for dir in listed(name) {
+                assert_rule(&tests, &dir, "hidden", "a test command");
+            }
+        }
+        assert_rule(&tests, &home.join("project"), "rw", "a test command");
+        Ok(())
+    }
+
+    /// The folders come from the environment, so this runs in a child process with its own.
+    #[test]
+    fn moved_state_and_accounts_are_hidden_from_other_agents() -> Result<()> {
+        const CHILD: &str = "ROOMIA_AGENT_STATE_TEST_CHILD";
+        const NAME: &str = "platform::tests::moved_state_and_accounts_are_hidden_from_other_agents";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let root = crate::sandbox_fixture_dir()?;
+            let mut child = Command::new(std::env::current_exe()?);
+            child
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, root.path());
+            for var in [
+                "CARGO_HOME",
+                "CLAUDE_CONFIG_DIR",
+                "ROOMIA_PRIMARY_CODEX_DIR",
+            ] {
+                child.env_remove(var);
+            }
+            for (var, dir) in [
+                ("HOME", "home"),
+                ("XDG_CONFIG_HOME", "config"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_STATE_HOME", "state"),
+                ("XDG_CACHE_HOME", "cache"),
+                ("COPILOT_HOME", "copilot"),
+                ("CODEX_HOME", "session"),
+                ("ROOMIA_PRIMARY_CLAUDE_DIR", "claude"),
+            ] {
+                child.env(var, root.path().join(dir));
+            }
+            let output = child.output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // The child must have run this test, not matched nothing and passed.
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        };
+
+        let root = roomia_platform::fs::canonicalize(PathBuf::from(root))?;
+        let home = root.join("home");
+        let below = |dirs: &[&str]| -> Vec<PathBuf> {
+            dirs.iter().map(|dir| root.join(dir)).collect()
+        };
+        let own = [
+            ("claude", below(&["claude", "cache/claude-tmp"])),
+            ("copilot", below(&["copilot"])),
+            ("cursor", below(&["config/cursor"])),
+            ("devin", below(&["data/devin", "config/devin"])),
+            (
+                "opencode",
+                below(&[
+                    "data/opencode",
+                    "state/opencode",
+                    "config/opencode",
+                    "cache/opencode",
+                ]),
+            ),
+        ];
+        // A room's account, a registered one with an alias, and the Codex login of the session
+        // roomia runs in.
+        let second = root.join("accounts/opencode2");
+        let (other, alias) = (root.join("accounts/claude2"), root.join("alias"));
+        let accounts = [
+            second.clone(),
+            other.clone(),
+            alias.clone(),
+            root.join("session"),
+        ];
+        let base = below(&["home/room", "home/project", "config/roomia"]);
+        for dir in own
+            .iter()
+            .flat_map(|(_, dirs)| dirs)
+            .chain(&accounts)
+            .chain(&base)
+        {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(
+            root.join("config/roomia/accounts.json"),
+            serde_json::json!({
+                "claude2": {"service": "claude", "dir": other, "aliases": [alias]}
+            })
+            .to_string(),
+        )?;
+        std::fs::write(
+            home.join("room/routing.toml"),
+            format!(
+                "[opencode2]\nadapter = 'opencode'\nconfig_dir = '{}'\n",
+                second.display()
+            ),
+        )?;
+        let hide = account_dirs(&crate::route::Settings::load(&home.join("room"))?);
+
+        for (agent, _) in &own {
+            let state = match *agent {
+                "claude" => claude::state_dirs(&home)?,
+                "copilot" => copilot::state_dirs(&home)?,
+                "cursor" => cursor::state_dirs(&home)?,
+                "devin" => devin::state_dirs(&home)?,
+                _ => opencode::state_dirs(&home)?,
+            };
+            let plans = plans(&home, &hide, Some(&state))?;
+            for (name, dirs) in &own {
+                let expected = if name == agent { "rw" } else { "hidden" };
+                for dir in dirs {
+                    assert_rule(&plans, dir, expected, agent);
+                }
+            }
+            for dir in &accounts {
+                assert_rule(&plans, dir, "hidden", agent);
+            }
+        }
+
+        // An OpenCode account sees its own XDG folders, not the main login's or another account's.
+        let state = opencode::account_state(&second)?;
+        let account = plans(&home, &hide, Some(&state))?;
+        for dir in &state {
+            assert_rule(&account, dir, "rw", "opencode2");
+        }
+        let tests = plans(&home, &hide, None)?;
+        for dir in &state {
+            assert_rule(&tests, dir, "hidden", "a test command");
+        }
+        for dir in own.iter().flat_map(|(_, dirs)| dirs).chain(&accounts) {
+            assert_rule(&account, dir, "hidden", "opencode2");
+            assert_rule(&tests, dir, "hidden", "a test command");
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_program_in_the_home_itself_does_not_refuse_the_projects_there() -> Result<()> {

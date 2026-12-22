@@ -425,6 +425,11 @@ fn hidden_paths(
     agent_dirs: &[PathBuf],
 ) -> Result<BTreeSet<PathBuf>> {
     let base = roomia_platform::fs::canonicalize(home.home)?;
+    // Compared with resolved paths below, as in `linux::hidden_paths`.
+    let real =
+        |path: &Path| roomia_platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let required: Vec<_> = required.iter().map(|path| real(path)).collect();
+    let agent_dirs: Vec<_> = agent_dirs.iter().map(|dir| real(dir)).collect();
     let mut paths = BTreeSet::new();
     for path in super::SECRET_PATHS
         .iter()

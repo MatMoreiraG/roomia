@@ -257,8 +257,9 @@ fn headless_cmd(
 }
 
 /// Writable state for the sandboxed CLI: `~/.local/share/devin` (credentials and sessions,
-/// created when missing) and, when it exists, `~/.config/devin`.
-fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
+/// created when missing) and, when they exist, `~/.config/devin` and the same two under XDG
+/// folders the user moved.
+pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     let home = roomia_platform::fs::canonicalize(home).context("could not resolve Devin home")?;
     let mut dirs = Vec::new();
     for (relative, create) in [(".local/share/devin", true), (".config/devin", false)] {
@@ -280,6 +281,12 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
         let resolved = roomia_platform::fs::canonicalize(&path)?;
         ensure!(resolved == path, "Devin sandbox path changed");
         dirs.push(resolved);
+    }
+    let moved = [("XDG_DATA_HOME", "devin"), ("XDG_CONFIG_HOME", "devin")];
+    for dir in crate::platform::moved_state(&home, &moved)? {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
     }
     Ok(dirs)
 }

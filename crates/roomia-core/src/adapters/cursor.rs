@@ -180,7 +180,7 @@ fn headless_cmd(
 }
 
 /// Writable state for the sandboxed CLI: `~/.cursor` and `~/.grok` (both created when missing)
-/// and, when it exists, `~/.config/cursor`.
+/// and, when it exists, `~/.config/cursor` (also under a moved `XDG_CONFIG_HOME`).
 ///
 /// The CLI is now Grok Build (`agent` points to `~/.grok/bin/agent-host`) and writes its folder
 /// trust, sessions and background-service socket under `~/.grok`. Which subfolders it needs was
@@ -212,6 +212,11 @@ pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
         let resolved = roomia_platform::fs::canonicalize(&path)?;
         ensure!(resolved == path, "Cursor sandbox path changed");
         dirs.push(resolved);
+    }
+    for dir in crate::platform::moved_state(&home, &[("XDG_CONFIG_HOME", "cursor")])? {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
     }
     Ok(dirs)
 }

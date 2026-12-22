@@ -214,8 +214,15 @@ fn record_session_usage(home: &Path, session: &mut adapter::SessionRun, from: u6
     usage
 }
 
+/// The CLI's state folder: `COPILOT_HOME` when the user set it, else `~/.copilot`.
+fn state_dir(home: &Path) -> PathBuf {
+    crate::platform::user_folder(home, "COPILOT_HOME")
+        .map(|dir| roomia_platform::fs::canonicalize(&dir).unwrap_or(dir))
+        .unwrap_or_else(|| home.join(".copilot"))
+}
+
 fn session_file(home: &Path, id: &str) -> PathBuf {
-    home.join(".copilot")
+    state_dir(home)
         .join("session-state")
         .join(id)
         .join("events.jsonl")
@@ -251,9 +258,10 @@ fn session_usage(home: &Path, id: &str, from: u64) -> Usage {
     total
 }
 
-fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
+/// The writable state of a Copilot call; every other agent's sandbox hides it.
+pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     let home = roomia_platform::fs::canonicalize(home).context("could not resolve Copilot home")?;
-    let path = home.join(".copilot");
+    let path = state_dir(&home);
     match fs::symlink_metadata(&path) {
         Ok(metadata) => ensure!(
             metadata.is_dir(),
