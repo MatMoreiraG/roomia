@@ -145,18 +145,15 @@ fn audit_arch() -> Option<u32> {
     {
         Some(0xC000_0102)
     }
-    #[cfg(target_arch = "s390x")]
-    {
-        Some(0x8000_0016)
-    }
+    // s390x passes the clone flags in a different argument slot; until that
+    // is handled the filter is not installed there.
     #[cfg(not(any(
         target_arch = "x86_64",
         target_arch = "x86",
         target_arch = "aarch64",
         target_arch = "arm",
         target_arch = "riscv64",
-        target_arch = "loongarch64",
-        target_arch = "s390x"
+        target_arch = "loongarch64"
     )))]
     {
         None
@@ -179,7 +176,7 @@ pub fn refuse_process_creation() -> io::Result<()> {
         ));
     };
     // Syscall numbers refused with EPERM. `fork` and `vfork` do not exist on
-    // aarch64, riscv64, loongarch64 or s390x, which only have `clone`.
+    // aarch64, riscv64 or loongarch64, which only have `clone`.
     #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "arm"))]
     let refused = [
         libc::SYS_execve as u32,
