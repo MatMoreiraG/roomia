@@ -287,7 +287,10 @@ const STOPPED_AT_LIMIT: u16 = 177;
 /// out of the `M` the agent allows.
 fn conversation_text(conversation: Option<&Conversation>) -> Option<String> {
     conversation.map(|conversation| {
-        format!("conversation {} of {}", conversation.round_trips, conversation.limit)
+        format!(
+            "conversation {} of {}",
+            conversation.round_trips, conversation.limit
+        )
     })
 }
 

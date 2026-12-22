@@ -396,11 +396,28 @@ pub(crate) fn sandbox_command(
                 .arg(&isolated.objects_info);
         }
     }
-    let mut hidden = Default::default();
+    // Finding (#248): `hidden_paths` excludes paths at or under `writable_dirs` on purpose, and
+    // a mask on an ancestor of a provider `writable_dir` (such as `~/.gemini` or
+    // `~/.config/roomia/accounts`) must run before `--bind` so only that deliberate exception is
+    // bound inside the empty tmpfs. Later non-provider `--bind` mounts (`active_draft` and
+    // `EditScope::Deliverables` `delivery_dirs`) and `--ro-bind` mounts would re-expose earlier
+    // masks beneath them, so masks that do not contain a `writable_dir` are emitted last.
+    let mut hidden = std::collections::BTreeMap::new();
+    let canonical_writable: Vec<_> = if home.mode == SandboxHome::HideSecrets {
+        writable_dirs.iter().map(canonical_or_self).collect()
+    } else {
+        Vec::new()
+    };
+    let contains_writable =
+        |mask: &Path| canonical_writable.iter().any(|dir| dir.starts_with(mask));
     if home.mode == SandboxHome::HideSecrets {
-        // Apply masks after the workspace binds so they also cover a workspace inside HOME.
         hidden = hidden_paths(home, &[room, workspace], writable_dirs)?;
-        mount_hidden(&mut wrapper, &hidden);
+        mount_hidden(
+            &mut wrapper,
+            hidden
+                .iter()
+                .filter(|(path, _)| contains_writable(path.as_path())),
+        );
     }
     for dir in writable_dirs {
         valid_mount(dir)?;
@@ -452,7 +469,8 @@ pub(crate) fn sandbox_command(
             role.capabilities.scope() == EditScope::Workspace,
         )? {
             valid_mount(&path)?;
-            if !hidden.keys().any(|mask| path.starts_with(mask)) {
+            let canonical_path = canonical_or_self(&path);
+            if !hidden.keys().any(|mask| canonical_path.starts_with(mask)) {
                 wrapper.arg("--ro-bind").arg(&path).arg(&path);
             }
         }
@@ -462,7 +480,10 @@ pub(crate) fn sandbox_command(
         if isolated.is_none() {
             let state = crate::state::base()?;
             valid_mount(&state)?;
-            wrapper.arg("--ro-bind").arg(&state).arg(&state);
+            let canonical_state = canonical_or_self(&state);
+            if !hidden.keys().any(|mask| canonical_state.starts_with(mask)) {
+                wrapper.arg("--ro-bind").arg(&state).arg(&state);
+            }
         }
         wrapper.arg("--ro-bind").arg(path).arg(path);
     }
@@ -479,6 +500,12 @@ pub(crate) fn sandbox_command(
         .arg("--ro-bind")
         .arg(policy.routing)
         .arg(policy.routing);
+    mount_hidden(
+        &mut wrapper,
+        hidden
+            .iter()
+            .filter(|(path, _)| !contains_writable(path.as_path())),
+    );
     wrapper.arg("--chdir").arg(workspace).env("PWD", workspace);
     Ok(wrapper)
 }
@@ -999,12 +1026,19 @@ fn valid_mount(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn canonical_or_self(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    roomia_platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn hidden_paths(
     home: HomeMounts<'_>,
     required: &[&Path],
     agent_dirs: &[PathBuf],
 ) -> Result<std::collections::BTreeMap<PathBuf, bool>> {
     let base = roomia_platform::fs::canonicalize(home.home)?;
+    let required: Vec<_> = required.iter().map(canonical_or_self).collect();
+    let agent_dirs: Vec<_> = agent_dirs.iter().map(canonical_or_self).collect();
     let mut paths = std::collections::BTreeMap::new();
     for path in super::SECRET_PATHS
         .iter()
@@ -1047,7 +1081,10 @@ fn hidden_paths(
     Ok(hidden)
 }
 
-fn mount_hidden(wrapper: &mut Command, hidden: &std::collections::BTreeMap<PathBuf, bool>) {
+fn mount_hidden<'a>(
+    wrapper: &mut Command,
+    hidden: impl IntoIterator<Item = (&'a PathBuf, &'a bool)>,
+) {
     for (path, directory) in hidden {
         if *directory {
             wrapper.args(["--perms", "0700", "--tmpfs"]).arg(path);
@@ -2477,6 +2514,95 @@ mod tests {
             "the selected account's config folder was not bound: {args:?}"
         );
         assert!(!args.windows(2).any(|args| args == ["--tmpfs", selected]));
+        Ok(())
+    }
+
+    #[test]
+    fn orders_hide_mounts_around_provider_exceptions_and_after_role_binds() -> Result<()> {
+        use crate::{roles::Policy, room::Room, route::Settings};
+
+        let fixture = crate::sandbox_fixture_dir()?;
+        let base = roomia_platform::fs::canonicalize(fixture.path())?;
+        let _state = crate::state::test_state::StateHome::set(base.join("state"));
+        let home = base.join("home");
+        let workspace = home.join("project");
+        let git = workspace.join(".git");
+        let parent_secret = home.join(".config");
+        let provider = parent_secret.join("opencode");
+        let provider_inner = provider.join("nested");
+        let deliverables = workspace.join("deliverables");
+        let hidden_dir = deliverables.join("hidden-dir");
+        for dir in [&workspace, &git, &provider_inner, &hidden_dir] {
+            fs::create_dir_all(dir)?;
+        }
+        let room = Room::init_with_workspace(workspace.join(".roomia"), Some(&workspace))?;
+        let hidden_file = deliverables.join("secret.txt");
+        fs::write(&hidden_file, "secret")?;
+        fs::write(provider_inner.join("state.json"), "{}")?;
+
+        let settings = Settings::load(room.path())?;
+        let policy = Policy::load(&room)?;
+        let role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "opencode",
+            "opencode",
+            Some("intern"),
+            false,
+        )?;
+        assert_eq!(role.capabilities.scope(), EditScope::Deliverables);
+
+        let hide = [
+            parent_secret.clone(),
+            provider_inner.clone(),
+            hidden_dir.clone(),
+            hidden_file.clone(),
+        ];
+        let wrapper = sandbox_command(
+            room.path(),
+            &workspace,
+            SandboxPolicy {
+                routing: &room.path().join("routing.toml"),
+                role: Some(&role),
+                hooks: None,
+                native: false,
+            },
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: &hide,
+            },
+            std::slice::from_ref(&provider),
+        )?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        let bind_pos = |kind: &str, src: &Path, dst: &Path| {
+            args.windows(3)
+                .position(|entry| entry == [OsStr::new(kind), src.as_os_str(), dst.as_os_str()])
+        };
+        let tmpfs_pos = |path: &Path| {
+            args.windows(2)
+                .position(|entry| entry == [OsStr::new("--tmpfs"), path.as_os_str()])
+        };
+
+        // Ancestor mask comes before the deliberate provider-writable exception beneath it,
+        // and paths inside that provider directory are omitted rather than masked over it.
+        let mask_parent = tmpfs_pos(&parent_secret).expect("missing parent --tmpfs");
+        let bind_provider =
+            bind_pos("--bind", &provider, &provider).expect("missing provider --bind");
+        assert!(mask_parent < bind_provider, "{args:?}");
+        assert_eq!(tmpfs_pos(&provider), None, "{args:?}");
+        assert_eq!(tmpfs_pos(&provider_inner), None, "{args:?}");
+
+        // Non-exception writable binds (such as intern deliverables) come before their masks,
+        // so later role binds cannot re-expose hidden files or directories inside them.
+        let bind_deliverables =
+            bind_pos("--bind", &deliverables, &deliverables).expect("missing deliverables --bind");
+        let mask_deliverables_dir =
+            tmpfs_pos(&hidden_dir).expect("missing deliverables dir --tmpfs");
+        let mask_deliverables_file = bind_pos("--ro-bind", Path::new("/dev/null"), &hidden_file)
+            .expect("missing deliverables file mask");
+        assert!(bind_deliverables < mask_deliverables_dir, "{args:?}");
+        assert!(bind_deliverables < mask_deliverables_file, "{args:?}");
         Ok(())
     }
 

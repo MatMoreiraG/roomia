@@ -2593,7 +2593,10 @@ model = 'example/claude' # Legacy key, ignored
         let read = Settings::parse(text)?;
         assert!(read.conversation("codex"));
         assert_eq!(read.conversation_round_trips("codex"), 25);
-        assert_eq!(read.conversation_on_limit("codex"), ConversationOnLimit::Ask);
+        assert_eq!(
+            read.conversation_on_limit("codex"),
+            ConversationOnLimit::Ask
+        );
         Ok(())
     }
 
