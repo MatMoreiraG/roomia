@@ -783,7 +783,7 @@ impl Shared {
         let rest = path.strip_prefix('/')?;
         let (number, _) = rest.split_once('/')?;
         let path = &rest[number.len()..];
-        let number = number.parse().ok()?;
+        let number: usize = number.parse().ok()?;
         let route = self.routes.get(number)?;
         let (service, repo) = [UPLOAD, RECEIVE].into_iter().find_map(|service| {
             let repo = match (method, query) {
@@ -1011,7 +1011,7 @@ fn connect(proxy: &Proxy) -> Option<TcpStream> {
 
 /// Compares in a time that doesn't tell where the two differ.
 fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
 }
 
 /// Answers without a body, with `headers` as whole lines.
