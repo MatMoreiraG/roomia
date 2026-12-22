@@ -6092,7 +6092,8 @@ impl Jobs {
             job.seen_at = None;
             job.error = None;
             self.save(&job)?;
-            let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, false)?;
+            // The first turn's log exists in practice; create it for records that predate it.
+            let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, true)?;
             (job.id, log)
         };
         let result = with_output(&id, log, false, || run(&id));
