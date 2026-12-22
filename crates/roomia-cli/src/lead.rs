@@ -386,7 +386,27 @@ pub fn run(
         store,
         &run,
     )?;
-    drop(context);
+    // Devin's launch ran with a scratch XDG config home; hand back what the session changed
+    // before the folder is dropped. On failure keep the folder so nothing is lost silently.
+    let mut keep_context = false;
+    if lead.service == "devin"
+        && let Some(dir) = &context
+        && let Err(error) = providers::devin::lead::write_back(dir.path())
+    {
+        eprintln!("roomia: could not write the Devin leader's config changes back: {error:#}");
+        eprintln!(
+            "roomia: the scratch config home is kept at {}",
+            dir.path().display()
+        );
+        keep_context = true;
+    }
+    if keep_context {
+        if let Some(dir) = context {
+            let _ = dir.keep();
+        }
+    } else {
+        drop(context);
+    }
     std::process::exit(code)
 }
 

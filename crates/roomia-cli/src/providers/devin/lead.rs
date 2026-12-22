@@ -3,15 +3,27 @@
 //!
 //! Devin CLI v3000.3+ reads MCP servers from dedicated `mcp_config.json` files instead of
 //! `--config`. For this launch only, roomia points `XDG_CONFIG_HOME` at a scratch folder that
-//! links the user's config entries through and adds the roomia server to `devin/mcp_config.json`;
-//! the user's own files are never written.
+//! links the user's config entries through and adds the roomia server to `devin/mcp_config.json`.
+//! When the leader exits, [`write_back`] returns what the session replaced or added (an atomic
+//! rename turns a link into a real file) to the user's config home; the roomia entry itself is
+//! never written back.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::lead::{McpServer, Resume, SessionArgs};
+
+/// Records what the scratch config home mirrors, so [`write_back`] knows where changes go.
+const MANIFEST: &str = ".roomia-lead-mirror.json";
 
 /// Attach roomia's MCP server for this launch: `dir` becomes the child's `XDG_CONFIG_HOME` and
 /// `source` the user's real config home it mirrors.
@@ -23,7 +35,202 @@ pub(crate) fn configure(
 ) -> Result<()> {
     cmd.args(["--process-model", "in-process"]);
     write_mcp_config(dir, source, server)?;
+    write_manifest(dir, source)?;
     cmd.env("XDG_CONFIG_HOME", dir);
+    Ok(())
+}
+
+fn write_manifest(dir: &Path, source: &Path) -> Result<()> {
+    let manifest = json!({
+        "source": source,
+        "launch_us": unix_micros(SystemTime::now()),
+    });
+    fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&manifest)?)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    source: PathBuf,
+    launch_us: u64,
+}
+
+fn unix_micros(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|span| span.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+/// After the leader exits: write back into the user's config home every scratch entry the
+/// session replaced (no longer a symlink) or added, so nothing Devin wrote is lost with the
+/// scratch folder. Entries still linked, and unchanged copies, are left alone; a user file that
+/// changed on disk during the session is never overwritten with an older copy.
+pub(crate) fn write_back(dir: &Path) -> Result<()> {
+    let manifest_path = dir.join(MANIFEST);
+    let Ok(text) = fs::read_to_string(&manifest_path) else {
+        return Ok(());
+    };
+    let manifest: Manifest = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not valid JSON", manifest_path.display()))?;
+    let source = PathBuf::from(manifest.source);
+    for entry in fs::read_dir(dir)?.flatten() {
+        if entry.file_name() == MANIFEST {
+            continue;
+        }
+        sync_entry(
+            &entry.path(),
+            &source.join(entry.file_name()),
+            Path::new(&entry.file_name()),
+            manifest.launch_us,
+        )?;
+    }
+    Ok(())
+}
+
+/// Write one scratch entry back to `source`: skip links (edits through them already landed),
+/// recurse into real folders, merge `devin/mcp_config.json` server by server, and copy files —
+/// unless the user's file changed on disk during the session.
+fn sync_entry(scratch: &Path, source: &Path, rel: &Path, launch_us: u64) -> Result<()> {
+    let meta = fs::symlink_metadata(scratch)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        return sync_dir_into(scratch, source, rel, launch_us);
+    }
+    if rel == Path::new("devin/mcp_config.json") {
+        return merge_mcp_config(scratch, source);
+    }
+    sync_file(scratch, source, launch_us)
+}
+
+fn sync_dir_into(scratch: &Path, source: &Path, rel: &Path, launch_us: u64) -> Result<()> {
+    match fs::symlink_metadata(source) {
+        Ok(meta) if !meta.is_dir() => {
+            eprintln!(
+                "roomia: {} is a file in the config home; kept the session's folder at {}",
+                source.display(),
+                scratch.display()
+            );
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(source)?;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not stat {}", source.display()));
+        }
+    }
+    for entry in fs::read_dir(scratch)?.flatten() {
+        sync_entry(
+            &entry.path(),
+            &source.join(entry.file_name()),
+            &rel.join(entry.file_name()),
+            launch_us,
+        )?;
+    }
+    Ok(())
+}
+
+fn sync_file(scratch: &Path, source: &Path, launch_us: u64) -> Result<()> {
+    match fs::symlink_metadata(source) {
+        Ok(meta) if meta.is_dir() => {
+            eprintln!(
+                "roomia: {} is a folder in the config home; kept the session's file at {}",
+                source.display(),
+                scratch.display()
+            );
+            return Ok(());
+        }
+        Ok(_) => {
+            if same_contents(scratch, source)? {
+                return Ok(());
+            }
+            if changed_since(source, launch_us) {
+                eprintln!(
+                    "roomia: {} changed while the leader ran; kept the newer file",
+                    source.display()
+                );
+                return Ok(());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not stat {}", source.display()));
+        }
+    }
+    if let Some(parent) = source.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(scratch, source)?;
+    Ok(())
+}
+
+fn same_contents(left: &Path, right: &Path) -> Result<bool> {
+    Ok(fs::read(left)? == fs::read(right)?)
+}
+
+/// Whether `path` was modified after the scratch home was built.
+fn changed_since(path: &Path, launch_us: u64) -> bool {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(|modified| unix_micros(modified) > launch_us)
+        .unwrap_or(true)
+}
+
+/// Merge the session's `devin/mcp_config.json` back: only the servers it added or changed, and
+/// never the roomia entry. The user's file is left byte-identical when nothing changed.
+fn merge_mcp_config(scratch: &Path, source: &Path) -> Result<()> {
+    let scratch_config: Value = serde_json::from_slice(&fs::read(scratch)?)
+        .context("session mcp_config.json is invalid")?;
+    let Some(scratch_servers) = scratch_config.get("mcpServers").and_then(Value::as_object) else {
+        return Ok(());
+    };
+
+    let mut config = match fs::read_to_string(source) {
+        Ok(text) if text.trim().is_empty() => json!({}),
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .with_context(|| format!("{} is not valid JSON", source.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", source.display()));
+        }
+    };
+    let config_object = config
+        .as_object_mut()
+        .with_context(|| format!("{} must contain a JSON object", source.display()))?;
+    let servers = config_object
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}));
+    let servers = servers
+        .as_object_mut()
+        .with_context(|| format!("{} has a non-object mcpServers value", source.display()))?;
+
+    let mut changed = false;
+    for (name, definition) in scratch_servers {
+        if name.as_str() == "roomia" {
+            continue;
+        }
+        if servers.get(name) != Some(definition) {
+            servers.insert(name.clone(), definition.clone());
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let parent = source
+        .parent()
+        .with_context(|| format!("{} has no parent directory", source.display()))?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("could not create a temporary file in {}", parent.display()))?;
+    temporary.write_all(&serde_json::to_vec_pretty(&config)?)?;
+    temporary.write_all(b"\n")?;
+    temporary
+        .persist(source)
+        .with_context(|| format!("could not atomically write {}", source.display()))?;
     Ok(())
 }
 
@@ -325,6 +532,93 @@ mod tests {
                 "unexpected env {other}"
             );
         }
+    }
+
+    #[test]
+    fn write_back_returns_replaced_and_new_entries_but_never_roomia() {
+        let (_home, source) = source();
+        let dir = tempfile::tempdir().unwrap();
+        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
+
+        // The session replaced a linked file (an atomic rename) and added a folder.
+        let config = dir.path().join("devin/config.json");
+        assert!(
+            fs::symlink_metadata(&config)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_file(&config).unwrap();
+        fs::write(&config, "{\"permission_mode\":\"dangerous\"}").unwrap();
+        fs::create_dir_all(dir.path().join("newtool/nested")).unwrap();
+        fs::write(dir.path().join("newtool/nested/data.json"), "{}").unwrap();
+
+        // The session added and changed MCP servers; roomia's entry stays scratch-only.
+        let mcp = dir.path().join("devin/mcp_config.json");
+        let mut merged: Value = serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
+        merged["mcpServers"]["mine"] = json!({"command": "changed", "args": []});
+        merged["mcpServers"]["added"] = json!({"command": "x"});
+        fs::write(&mcp, serde_json::to_vec_pretty(&merged).unwrap()).unwrap();
+
+        write_back(dir.path()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(source.join("devin/config.json")).unwrap(),
+            "{\"permission_mode\":\"dangerous\"}"
+        );
+        assert_eq!(
+            fs::read_to_string(source.join("newtool/nested/data.json")).unwrap(),
+            "{}"
+        );
+        let back: Value = serde_json::from_str(
+            &fs::read_to_string(source.join("devin/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        let servers = back["mcpServers"].as_object().unwrap();
+        assert!(servers.get("roomia").is_none(), "{servers:?}");
+        assert_eq!(servers["mine"]["command"], "changed");
+        assert_eq!(servers["added"]["command"], "x");
+        assert!(!source.join(MANIFEST).exists());
+    }
+
+    #[test]
+    fn write_back_leaves_unchanged_files_alone() {
+        let (_home, source) = source();
+        let dir = tempfile::tempdir().unwrap();
+        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
+
+        // A copy made when link() fell back, left untouched by the session: identical contents
+        // mean no write-back, proven by a read-only user file a write would fail on.
+        let config = source.join("devin/config.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let scratch_config = dir.path().join("devin/config.json");
+        fs::remove_file(&scratch_config).unwrap();
+        fs::copy(&config, &scratch_config).unwrap();
+        write_back(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), "{}");
+    }
+
+    #[test]
+    fn write_back_keeps_a_user_file_changed_during_the_session() {
+        let (_home, source) = source();
+        let dir = tempfile::tempdir().unwrap();
+        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(source.join("devin/config.json"), "{\"user\":true}").unwrap();
+        let scratch_config = dir.path().join("devin/config.json");
+        fs::remove_file(&scratch_config).unwrap();
+        fs::write(&scratch_config, "{\"session\":true}").unwrap();
+
+        write_back(dir.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(source.join("devin/config.json")).unwrap(),
+            "{\"user\":true}"
+        );
     }
 
     #[test]
