@@ -84,6 +84,11 @@ const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_RET_K: u16 = 0x06;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+/// `__X32_SYSCALL_BIT`: the x32 ABI on x86_64 numbers its syscalls with this
+/// bit set, and the audit architecture does not tell x32 from x86_64, so the
+/// filter refuses any number carrying it. Harmless elsewhere: no other
+/// architecture's syscall numbers reach bit 30.
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 /// `clone` flags that make the new task a thread of this one: the kernel
 /// refuses `CLONE_THREAD` without `CLONE_VM` and `CLONE_SIGHAND`, so all three
 /// must be set.
@@ -160,11 +165,12 @@ fn audit_arch() -> Option<u32> {
 
 /// Install a seccomp filter that refuses process creation: `execve`,
 /// `execveat`, `fork`, `vfork`, `clone3` and any `clone` whose flags do not
-/// create a thread (`CLONE_VM | CLONE_SIGHAND | CLONE_THREAD`). Refused
-/// syscalls return an error (`EPERM`, `ENOSYS` for `clone3` so libc falls back
-/// to `clone`) instead of killing the process. Threads keep working. The
-/// filter cannot be removed; install it only where process creation must stay
-/// refused for the rest of the process's life.
+/// create a thread (`CLONE_VM | CLONE_SIGHAND | CLONE_THREAD`). `fork` and
+/// `vfork` are listed only on architectures that have those syscalls;
+/// `clone3` is answered with `ENOSYS` so libc falls back to `clone`. Refused
+/// syscalls return an error instead of killing the process. Threads keep
+/// working. The filter cannot be removed; install it only where process
+/// creation must stay refused for the rest of the process's life.
 pub fn refuse_process_creation() -> io::Result<()> {
     let Some(arch) = audit_arch() else {
         return Err(io::Error::new(
@@ -172,42 +178,89 @@ pub fn refuse_process_creation() -> io::Result<()> {
             "seccomp filter is not implemented for this architecture",
         ));
     };
-    // Layout: 0 loads arch, 1 keeps only this arch (else index 12, EPERM),
-    // 2 loads nr, 3-6 refuse the process syscalls (index 12), 7 answers
-    // clone3 with ENOSYS (index 13), 8 keeps only clone for the flag check
-    // (else index 14, ALLOW), 9-11 load the clone flags, mask the thread bits
-    // and allow only a full thread mask (index 14, else index 12).
-    let filter = [
-        filter(BPF_LD_W_ABS, 0, 0, 4),
-        filter(BPF_JMP_JEQ_K, 0, 10, arch),
-        filter(BPF_LD_W_ABS, 0, 0, 0),
-        filter(BPF_JMP_JEQ_K, 8, 0, libc::SYS_execve as u32),
-        filter(BPF_JMP_JEQ_K, 7, 0, libc::SYS_execveat as u32),
-        filter(BPF_JMP_JEQ_K, 6, 0, libc::SYS_fork as u32),
-        filter(BPF_JMP_JEQ_K, 5, 0, libc::SYS_vfork as u32),
-        filter(BPF_JMP_JEQ_K, 5, 0, libc::SYS_clone3 as u32),
-        filter(BPF_JMP_JEQ_K, 0, 5, libc::SYS_clone as u32),
-        filter(BPF_LD_W_ABS, 0, 0, ARGS0_LOW),
-        filter(BPF_ALU_AND_K, 0, 0, THREAD_CLONE_FLAGS),
-        filter(BPF_JMP_JEQ_K, 2, 0, THREAD_CLONE_FLAGS),
-        filter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::EPERM as u32),
-        filter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
-        filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+    // Syscall numbers refused with EPERM. `fork` and `vfork` do not exist on
+    // aarch64, riscv64, loongarch64 or s390x, which only have `clone`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "arm"))]
+    let refused = [
+        libc::SYS_execve as u32,
+        libc::SYS_execveat as u32,
+        libc::SYS_fork as u32,
+        libc::SYS_vfork as u32,
     ];
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "arm")))]
+    let refused = [libc::SYS_execve as u32, libc::SYS_execveat as u32];
+
+    // The program is a Vec so the jump offsets stay right on every
+    // architecture. `jt`/`jf` count the instructions after the next one.
+    let mut program: Vec<SockFilter> = Vec::new();
+    // 0-1: the audit architecture must match this build's.
+    program.push(filter(BPF_LD_W_ABS, 0, 0, 4));
+    let arch_check = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, arch));
+    // 2-5: the syscall number must not carry the x32 ABI bit. The AND
+    // overwrites the accumulator, so nr is loaded again for the checks below.
+    program.push(filter(BPF_LD_W_ABS, 0, 0, 0));
+    program.push(filter(BPF_ALU_AND_K, 0, 0, X32_SYSCALL_BIT));
+    let x32_check = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, 0));
+    program.push(filter(BPF_LD_W_ABS, 0, 0, 0));
+    // Refused syscalls.
+    let mut refuse_at = Vec::with_capacity(refused.len());
+    for &nr in &refused {
+        refuse_at.push(program.len());
+        program.push(filter(BPF_JMP_JEQ_K, 0, 0, nr));
+    }
+    // clone3 is answered with ENOSYS so libc falls back to clone.
+    let clone3_at = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, libc::SYS_clone3 as u32));
+    // clone is checked on args[0]: all thread flags or EPERM.
+    let clone_at = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, libc::SYS_clone as u32));
+    program.push(filter(BPF_LD_W_ABS, 0, 0, ARGS0_LOW));
+    program.push(filter(BPF_ALU_AND_K, 0, 0, THREAD_CLONE_FLAGS));
+    let flags_at = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, THREAD_CLONE_FLAGS));
+    let eperm_at = program.len();
+    program.push(filter(
+        BPF_RET_K,
+        0,
+        0,
+        SECCOMP_RET_ERRNO | libc::EPERM as u32,
+    ));
+    let enosys_at = program.len();
+    program.push(filter(
+        BPF_RET_K,
+        0,
+        0,
+        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+    ));
+    let allow_at = program.len();
+    program.push(filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
+
+    program[arch_check].jf = (eperm_at - arch_check - 1) as u8;
+    program[x32_check].jf = (eperm_at - x32_check - 1) as u8;
+    for &at in &refuse_at {
+        program[at].jt = (eperm_at - at - 1) as u8;
+    }
+    program[clone3_at].jt = (enosys_at - clone3_at - 1) as u8;
+    program[clone_at].jf = (allow_at - clone_at - 1) as u8;
+    program[flags_at].jt = (allow_at - flags_at - 1) as u8;
+    program[flags_at].jf = (eperm_at - flags_at - 1) as u8;
+
     // SAFETY: prctl with documented arguments; the kernel copies the filter,
-    // so `filter` only has to outlive the call.
+    // so `program` only has to outlive the call.
     unsafe {
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             return Err(io::Error::last_os_error());
         }
-        let program = SockFprog {
-            len: filter.len() as u16,
-            filter: filter.as_ptr(),
+        let fprog = SockFprog {
+            len: program.len() as u16,
+            filter: program.as_ptr(),
         };
         if libc::prctl(
             libc::PR_SET_SECCOMP,
             libc::SECCOMP_MODE_FILTER as libc::c_ulong,
-            &program as *const SockFprog,
+            &fprog as *const SockFprog,
             0,
             0,
         ) != 0

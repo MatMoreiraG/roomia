@@ -932,7 +932,8 @@ Process limits for `roomia-plugin-host`:
     processes of the same user. Process creation is limited instead by the sandbox (`bwrap`
     below) and a seccomp filter, installed by `serve` through
     `roomia_platform::process::refuse_process_creation`, that refuses `execve`, `execveat`,
-    `fork`, `vfork`, answers `clone3` with `ENOSYS` (so libc falls back to `clone`) and any
+    `fork`, `vfork` (where the architecture has them) and any syscall number carrying the x32
+    ABI bit, answers `clone3` with `ENOSYS` (so libc falls back to `clone`) and any
     `clone` whose flags do not create a thread, returning an error instead of killing the
     process.
   - Measured 2026-12-22: loading and calling the test components peaks at about 170 MiB beyond
