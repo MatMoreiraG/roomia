@@ -77,6 +77,12 @@ mod text {
         )
         .replace("{role}", role)
     }
+    pub fn why_conversation_limit() -> &'static str {
+        t(
+            "approvals.why_conversation_limit",
+            "This sends another turn past the round-trip limit of an open conversation.",
+        )
+    }
     pub fn why_other(account: &str) -> String {
         t("approvals.why_other", "This uses account {account}.").replace("{account}", account)
     }
@@ -199,6 +205,7 @@ impl RoomiaApp {
                     .unwrap_or_else(|| text::unknown_role()),
             ),
             (Kind::CallDefault, _) => text::why_call_default(&pending.account),
+            (Kind::ConversationLimit, _) => text::why_conversation_limit().to_owned(),
             (Kind::Other, _) => text::why_other(&pending.account),
         };
         let others = self.approvals.count().saturating_sub(1);

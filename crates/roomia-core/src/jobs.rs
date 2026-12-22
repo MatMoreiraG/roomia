@@ -229,6 +229,15 @@ pub struct Conversation {
     pub on_limit: ConversationOnLimit,
 }
 
+/// A follow-up turn the round-trip limit holds back (#249): the job's agent and account, and its
+/// conversation as recorded. The approval card for `on_limit = ask` describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitedConversation {
+    pub agent: String,
+    pub account: String,
+    pub conversation: Conversation,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Job {
     id: String,
@@ -6010,10 +6019,10 @@ impl Jobs {
         Ok(())
     }
 
-    /// The turn checks a conversation turn meets (#249), on an already-read job: a finished
-    /// read-only job holding an open conversation under its round-trip limit, with a session
+    /// The turn checks a conversation turn meets (#249), on an already-read job, except the
+    /// round-trip limit: a finished read-only job holding an open conversation, with a session
     /// to resume. Returns the conversation as recorded.
-    fn check_conversation_turn(job: &Job) -> Result<Conversation> {
+    fn check_open_conversation(job: &Job) -> Result<Conversation> {
         ensure!(
             job.status == Status::Done,
             "{} is {:?}: a conversation turn continues a finished turn",
@@ -6034,6 +6043,13 @@ impl Jobs {
             "{} has no session to resume",
             job.label()
         );
+        Ok(conversation)
+    }
+
+    /// The turn checks a conversation turn meets (#249), on an already-read job: the open
+    /// conversation of [`Self::check_open_conversation`] under its round-trip limit.
+    fn check_conversation_turn(job: &Job) -> Result<Conversation> {
+        let conversation = Self::check_open_conversation(job)?;
         ensure!(
             conversation.round_trips < conversation.limit,
             "{} reached its conversation limit of {} round trips",
@@ -6041,6 +6057,61 @@ impl Jobs {
             conversation.limit
         );
         Ok(conversation)
+    }
+
+    /// A conversation at its limit with `on_limit = cancel` stops there (#249): a turn past the
+    /// limit ends it. Only the limit refuses such a turn; the other checks pass.
+    fn stops_at_limit(job: &Job) -> bool {
+        Self::check_open_conversation(job).is_ok_and(|conversation| {
+            conversation.round_trips >= conversation.limit
+                && conversation.on_limit == ConversationOnLimit::Cancel
+        })
+    }
+
+    /// The conversation a follow-up turn on `selector` would hold back at its round-trip limit
+    /// (#249), or `None` when the turn may run. Any other refusal is an error here, before an
+    /// approval is asked for the turn.
+    pub fn conversation_limit_reached(
+        &self,
+        selector: &str,
+    ) -> Result<Option<LimitedConversation>> {
+        let _lock = self.lock()?;
+        let id = self
+            .resolve_id(selector)
+            .or_else(|_| self.resolve(selector))?;
+        let mut job = self.read(&id)?;
+        self.refresh(&mut job)?;
+        let conversation = Self::check_open_conversation(&job)?;
+        if conversation.round_trips < conversation.limit {
+            return Ok(None);
+        }
+        Ok(Some(LimitedConversation {
+            agent: job.agent.clone(),
+            account: job.account.clone().unwrap_or_else(|| job.agent.clone()),
+            conversation,
+        }))
+    }
+
+    /// Raises the round-trip limit of a conversation held at its limit by `by` (#249): one
+    /// approved `on_limit = ask` card adds the agent's `conversation_round_trips` once. Returns
+    /// the new limit.
+    pub fn raise_conversation_limit(&self, selector: &str, by: u32) -> Result<u32> {
+        let _lock = self.lock()?;
+        let id = self
+            .resolve_id(selector)
+            .or_else(|_| self.resolve(selector))?;
+        let mut job = self.read(&id)?;
+        self.refresh(&mut job)?;
+        let conversation = Self::check_open_conversation(&job)?;
+        ensure!(
+            conversation.round_trips >= conversation.limit,
+            "{} is not at its conversation limit",
+            job.label()
+        );
+        let limit = conversation.limit.saturating_add(by);
+        job.conversation = Some(Conversation { limit, ..conversation });
+        self.save(&job)?;
+        Ok(limit)
     }
 
     /// The checks a conversation turn meets, without running it (#249): the job and its
@@ -6065,7 +6136,8 @@ impl Jobs {
     /// A follow-up turn of an open conversation (#249): re-run the agent on the same job record
     /// with the job's session, the way [`Jobs::run_review_revision`] does, and keep the chair.
     /// `round_trips` grows by one; a turn that does not finish `done` ends the conversation in
-    /// `finish_run`.
+    /// `finish_run`. A turn past the limit with `on_limit = cancel` is refused and ends the
+    /// conversation, freeing its chair; with `ask` the caller raises the limit first.
     pub(crate) fn run_conversation_turn(
         &self,
         selector: &str,
@@ -6078,7 +6150,15 @@ impl Jobs {
                 .or_else(|_| self.resolve(selector))?;
             let mut job = self.read(&id)?;
             self.refresh(&mut job)?;
-            let conversation = Self::check_conversation_turn(&job)?;
+            let conversation = match Self::check_conversation_turn(&job) {
+                Ok(conversation) => conversation,
+                Err(error) if Self::stops_at_limit(&job) => {
+                    job.end_conversation();
+                    self.save(&job)?;
+                    anyhow::bail!("{error}; the conversation is over and its chair is free");
+                }
+                Err(error) => return Err(error),
+            };
             job.conversation = Some(Conversation {
                 round_trips: conversation.round_trips + 1,
                 ..conversation
@@ -10701,7 +10781,8 @@ mod tests {
         fs::create_dir_all(&jobs.0)?;
         conversation_job(&jobs, "cv0004")?;
 
-        jobs.hold_conversation("cv0004", 1, ConversationOnLimit::Cancel)?;
+        // With `ask` the limit refuses the turn until the approval raises it (#249).
+        jobs.hold_conversation("cv0004", 1, ConversationOnLimit::Ask)?;
         let error = jobs
             .run_conversation_turn("cv0004", |_| Ok(conversation_reply()))
             .unwrap_err();
@@ -10711,6 +10792,66 @@ mod tests {
         let job = jobs.read("cv0004")?;
         assert_eq!(job.status, Status::Done);
         assert_eq!(job.conversation.map(|c| c.round_trips), Some(1));
+        assert!(job.holds_conversation_chair());
+        Ok(())
+    }
+
+    #[test]
+    fn a_turn_past_the_limit_with_cancel_ends_the_conversation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        conversation_job(&jobs, "cv0007")?;
+        jobs.hold_conversation("cv0007", 1, ConversationOnLimit::Cancel)?;
+
+        let error = jobs
+            .run_conversation_turn("cv0007", |_| Ok(conversation_reply()))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("limit of 1 round trips"), "{message}");
+        assert!(message.contains("conversation is over"), "{message}");
+        // The conversation ended and its chair is free; the finished job keeps its result.
+        let job = jobs.read("cv0007")?;
+        assert_eq!(job.status, Status::Done);
+        assert!(job.conversation.is_none());
+        assert!(!job.occupies_chair());
+        Ok(())
+    }
+
+    #[test]
+    fn an_approved_limit_is_raised_once_by_the_original_amount() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        conversation_job(&jobs, "cv0006")?;
+        jobs.hold_conversation("cv0006", 1, ConversationOnLimit::Ask)?;
+
+        // The opening turn is round trip 1 of 1, so the next turn is held back until approved.
+        let limited = jobs
+            .conversation_limit_reached("cv0006")?
+            .expect("at the limit");
+        assert_eq!(limited.agent, "claude");
+        assert_eq!(limited.conversation.limit, 1);
+        jobs.run_conversation_turn("cv0006", |_| Ok(conversation_reply()))
+            .expect_err("the turn is refused until the limit is raised");
+        assert_eq!(jobs.raise_conversation_limit("cv0006", 1)?, 2);
+        assert_eq!(jobs.read("cv0006")?.conversation.map(|c| c.limit), Some(2));
+
+        // The raised limit lets one more turn run; the next one is at the limit again.
+        assert!(jobs.conversation_limit_reached("cv0006")?.is_none());
+        jobs.run_conversation_turn("cv0006", |_| Ok(conversation_reply()))?;
+        let job = jobs.read("cv0006")?;
+        assert_eq!(
+            job.conversation,
+            Some(Conversation {
+                round_trips: 2,
+                limit: 2,
+                on_limit: ConversationOnLimit::Ask,
+            })
+        );
+        assert!(jobs.conversation_limit_reached("cv0006")?.is_some());
         Ok(())
     }
 

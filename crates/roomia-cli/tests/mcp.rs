@@ -632,6 +632,149 @@ fn answer_caps_request(
     })
 }
 
+fn answer_conversation_request(
+    room: &Path,
+    answer: call_approval::Answer,
+) -> std::thread::JoinHandle<Result<call_approval::Request>> {
+    let room = room.to_owned();
+    std::thread::spawn(move || {
+        for _ in 0..3000 {
+            let pending = call_approval::pending(&room, Utc::now());
+            if let Some(request) = pending
+                .into_iter()
+                .find(|request| request.kind == call_approval::Kind::ConversationLimit)
+            {
+                call_approval::answer(&room, &request.id, answer, "test")?;
+                return Ok(request);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        anyhow::bail!("no conversation request was filed")
+    })
+}
+
+/// A follow-up turn past a conversation's round-trip limit (#249). With `ask` it is refused
+/// without a `conversation_reason` and asks the app with one: denied, it is refused and the
+/// conversation stays open at its limit; approved, the limit goes up by the original amount once
+/// and the turn runs. With `cancel` the turn is refused and the conversation ends.
+#[test]
+fn a_conversation_turn_past_its_limit_asks_the_app_or_ends_the_conversation() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 10\n")?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"fixture"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )?;
+    roomia_core::make_test_program(&fake)?;
+    // One round trip is the limit: the opening turn uses it up.
+    let routing = |on_limit: &str| {
+        format!(
+            "[codex]\nsandbox = 'off'\nmodels = ['default-model']\nconversation = true\n\
+             conversation_round_trips = 1\nconversation_on_limit = '{on_limit}'\n"
+        )
+    };
+    fs::write(room.path().join("routing.toml"), routing("ask"))?;
+    // A resumed Codex turn needs the thread's rollout on disk (`rollout-<stamp>-<thread>.jsonl`
+    // under `sessions/YYYY/MM/DD`) whose first line is its `session_meta` record; the fake CLI
+    // prints thread `fixture` and writes none.
+    let rollouts = dir.path().join(".codex/sessions/2026/12/22");
+    fs::create_dir_all(&rollouts)?;
+    fs::write(
+        rollouts.join("rollout-2026-12-22T10-00-00-fixture.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type": "session_meta", "payload": {"id": "fixture"}})
+        ),
+    )?;
+    let mcp = |args: Value| -> Result<Value> {
+        Ok(transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?.remove(0))
+    };
+    let base = |task: &str| {
+        json!({"plan": "none", "reason": OUTSIDE_REASON, "task": task, "background": false})
+    };
+    let open = |task: &str| -> Result<String> {
+        let mut args = base(task);
+        args["agent"] = "codex".into();
+        args["conversation"] = true.into();
+        let opened = data(&mcp(args)?);
+        Ok(opened["id"].as_str().unwrap().to_owned())
+    };
+    let turn = |id: &str, reason: Option<&str>| -> Result<Value> {
+        let mut args = base("Check the second file");
+        args["continue"] = id.into();
+        args["conversation"] = true.into();
+        if let Some(reason) = reason {
+            args["conversation_reason"] = reason.into();
+        }
+        mcp(args)
+    };
+    let reason = "Two more questions about the same file.";
+
+    let first = open("Review the module")?;
+    // Round trip 2 is past the limit: without a conversation_reason it is refused, and no card opens.
+    let refused = turn(&first, None)?;
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(
+        content(&refused).contains("Add a conversation_reason"),
+        "{}",
+        content(&refused)
+    );
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+
+    // Denied: refused, naming the limit; the conversation stays open at it.
+    let user = answer_conversation_request(room.path(), call_approval::Answer::Deny);
+    let denied = turn(&first, Some(reason))?;
+    let asked = user.join().unwrap()?;
+    assert_eq!(asked.kind, call_approval::Kind::ConversationLimit);
+    assert_eq!(asked.reason.as_deref(), Some(reason));
+    assert_eq!(denied["result"]["isError"], true);
+    let text = content(&denied);
+    assert!(
+        text.contains("DENIED") && text.contains("round-trip limit") && text.contains("limit 1 round trips"),
+        "{text}"
+    );
+
+    // Approved: the limit goes up by the original 1 once, and the turn runs.
+    let user = answer_conversation_request(room.path(), call_approval::Answer::Approve);
+    let approved = turn(&first, Some(reason))?;
+    user.join().unwrap()?;
+    assert_ne!(approved["result"]["isError"], true, "{approved}");
+    // The limit is now 2 with 2 round trips run: the next turn is at the limit again.
+    let again = turn(&first, None)?;
+    assert_eq!(again["result"]["isError"], true);
+    assert!(
+        content(&again).contains("Add a conversation_reason"),
+        "{}",
+        content(&again)
+    );
+
+    // Cancel: the turn is refused and the conversation ends, so the job holds no conversation.
+    fs::write(room.path().join("routing.toml"), routing("cancel"))?;
+    let second = open("Review another module")?;
+    let ended = turn(&second, Some(reason))?;
+    assert_eq!(ended["result"]["isError"], true);
+    assert!(
+        content(&ended).contains("conversation is over"),
+        "{}",
+        content(&ended)
+    );
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    let gone = turn(&second, None)?;
+    assert!(
+        content(&gone).contains("holds no conversation"),
+        "{}",
+        content(&gone)
+    );
+    Ok(())
+}
+
 #[test]
 fn leader_model_override_needs_model_reason_and_approval_from_call_defaults() -> Result<()> {
     let dir = fixture_dir()?;

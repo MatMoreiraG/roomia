@@ -1122,8 +1122,13 @@ settings; the agent needs `conversation = true`). A turn that ends any other way
 conversation in `finish_run`. A follow-up is the same call with `continue` naming the job: it
 re-runs the agent on the same record with the job's session (`adapter::conversation_turn` →
 `Jobs::run_conversation_turn`, like `run_review_revision`), refuses a job holding no conversation,
-a write job or one at its limit, and increments `round_trips`. The `on_limit = "ask"` approval card
-is not built yet; at the limit the turn is refused.
+a write job or one at its limit, and increments `round_trips`. At the limit, `on_limit = "cancel"`
+refuses the turn and ends the conversation in `run_conversation_turn` (chair freed). `on_limit = "ask"`
+files a `Kind::ConversationLimit` card (`calls.rs` `approve_conversation_limit`, through
+`approve_reasoned_card`) that needs `conversation_reason` (CLI `--conversation-reason`, MCP
+`conversation_reason`); approved, `Jobs::raise_conversation_limit` adds the agent's
+`conversation_round_trips` once and the turn runs. Denied or unanswered follows
+`approvals.conversation` (`deny` by default); a refused turn leaves the conversation open at its limit.
 
 ### One door: `[calls] runner` (comms revamp C11)
 
