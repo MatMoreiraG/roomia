@@ -7,14 +7,14 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use roomia_core::room::Room;
 use roomia_platform::fs as platform_fs;
 use roomia_plugin::{
     broker,
     grants::{self, By, Grants},
-    install::{self, Package, Paths},
+    install::{self, InstallOutcome, Package, Paths},
     manifest::Manifest,
     market::{
         Channel, Entry, Index,
@@ -223,9 +223,21 @@ impl InstallReview {
             .filter(|row| row.granted)
             .map(|row| row.name)
             .collect::<Vec<_>>();
-        self.package
-            .install_with_permissions(paths, By::App, &permissions)?;
-        Ok(())
+        match self
+            .package
+            .install_with_permissions(paths, By::App, &permissions)?
+        {
+            InstallOutcome::Installed(_) => Ok(()),
+            InstallOutcome::NeedsAdoption(adoption) => {
+                let info = adoption.info();
+                bail!(
+                    "plugin {} requires origin adoption ({} -> {}); run `roomia plugin install` in a terminal",
+                    info.id,
+                    info.old_origin.raw,
+                    info.new_origin.raw,
+                )
+            }
+        }
     }
 }
 

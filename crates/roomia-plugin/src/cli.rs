@@ -4,7 +4,7 @@ use std::{
     env,
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Result, bail, ensure};
@@ -15,7 +15,7 @@ use crate::{
     approval::{Approver, Decision},
     broker, export,
     grants::{self, By},
-    install::{self, Package, Paths},
+    install::{self, AdoptionInfo, InstallOutcome, OriginDisplay, Package, Paths},
     market::{
         Channel, Entry,
         client::{self, Config},
@@ -58,9 +58,12 @@ pub fn execute(action: Action) -> Result<()> {
         Action::Install { source } => {
             require_terminal()?;
             let package = Package::open(&source)?;
-            let approved = consent(&package, &mut io::stdin().lock(), &mut io::stderr().lock())?;
-            if let Some(dangerous) = approved {
-                let dir = package.install(&paths, By::Terminal, &dangerous)?;
+            if let Some(dir) = install_interactive(
+                package,
+                &paths,
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+            )? {
                 println!("{}", dir.display());
             }
         }
@@ -262,11 +265,63 @@ fn terminal_approval(
     })
 }
 
-fn consent(
-    package: &Package,
+fn install_interactive(
+    package: Package,
+    paths: &Paths,
     input: &mut impl BufRead,
     output: &mut impl Write,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<PathBuf>> {
+    if let Some(preview) = package.check_adoption(paths)? {
+        let Some(dangerous) = adoption_consent(&preview, &package, input, output)? else {
+            return Ok(None);
+        };
+        return match package.install(paths, By::Terminal, &dangerous)? {
+            InstallOutcome::Installed(dir) => Ok(Some(dir)),
+            InstallOutcome::NeedsAdoption(adoption) => {
+                ensure!(
+                    same_adoption_target(adoption.info(), &preview),
+                    "installed state of {} changed while waiting for confirmation; retry the install",
+                    adoption.info().id
+                );
+                Ok(Some(adoption.adopt(paths, By::Terminal, &dangerous)?))
+            }
+        };
+    }
+
+    let Some(dangerous) = consent(&package, input, output)? else {
+        return Ok(None);
+    };
+    match package.install(paths, By::Terminal, &dangerous)? {
+        InstallOutcome::Installed(dir) => Ok(Some(dir)),
+        InstallOutcome::NeedsAdoption(adoption) => {
+            let Some(reconfirmed) =
+                adoption_consent(adoption.info(), adoption.package(), input, output)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(adoption.adopt(paths, By::Terminal, &reconfirmed)?))
+        }
+    }
+}
+
+fn same_adoption_target(a: &AdoptionInfo, b: &AdoptionInfo) -> bool {
+    a.id == b.id
+        && a.old_key == b.old_key
+        && a.new_key == b.new_key
+        && a.old_version == b.old_version
+        && a.old_commit == b.old_commit
+        && a.old_module_sha256 == b.old_module_sha256
+        && a.same_path_local == b.same_path_local
+}
+
+fn format_origin(origin: &OriginDisplay) -> String {
+    match &origin.digest {
+        Some(digest) => format!("kind={} digest={digest}", origin.kind),
+        None => format!("kind={} (no digest)", origin.kind),
+    }
+}
+
+fn write_package_header(package: &Package, output: &mut impl Write) -> Result<()> {
     let manifest = package.manifest();
     let origin = if package.url().is_some() {
         "installed from a URL (unverified)"
@@ -298,6 +353,11 @@ fn consent(
         output,
         "No one at Roomia has reviewed this code. It can use the permissions you grant."
     )?;
+    Ok(())
+}
+
+fn write_permissions_summary(package: &Package, output: &mut impl Write) -> Result<()> {
+    let manifest = package.manifest();
     if !manifest.permissions.common.is_empty() {
         writeln!(output, "Common permissions")?;
         for permission in &manifest.permissions.common {
@@ -327,6 +387,155 @@ fn consent(
             )?;
         }
     }
+    Ok(())
+}
+
+fn adoption_consent(
+    info: &AdoptionInfo,
+    package: &Package,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<Option<Vec<String>>> {
+    let manifest = package.manifest();
+    write_package_header(package, output)?;
+    if info.same_path_local {
+        writeln!(
+            output,
+            "Origin adoption required: existing local state for {:?} does not belong to an installed pin.",
+            info.id
+        )?;
+    } else if info.is_legacy {
+        writeln!(
+            output,
+            "Origin adoption required: legacy install of {:?} will adopt its first origin (one-way).",
+            info.id
+        )?;
+    } else {
+        writeln!(
+            output,
+            "Origin adoption required: {:?} is already installed from a different origin.",
+            info.id
+        )?;
+    }
+    writeln!(output, "Old source: {}", format_origin(&info.old_origin))?;
+    writeln!(
+        output,
+        "  Version: {}",
+        info.old_version.as_deref().unwrap_or("(none)")
+    )?;
+    writeln!(
+        output,
+        "  Commit: {}",
+        info.old_commit.as_deref().unwrap_or("(none)")
+    )?;
+    writeln!(
+        output,
+        "  Module SHA-256: {}",
+        info.old_module_sha256.as_deref().unwrap_or("(none)")
+    )?;
+    writeln!(output, "New source: {}", format_origin(&info.new_origin))?;
+    writeln!(output, "  Version: {}", info.new_version)?;
+    writeln!(output, "  Commit: {}", info.new_commit)?;
+    writeln!(
+        output,
+        "  Module SHA-256: {}",
+        info.new_module_sha256.as_deref().unwrap_or("(none)")
+    )?;
+
+    let moves = &info.moves;
+    if moves.in_place {
+        writeln!(output, "What is adopted in place:")?;
+    } else {
+        writeln!(output, "What moves:")?;
+    }
+    if moves.has_storage {
+        if moves.in_place {
+            writeln!(
+                output,
+                "  Storage records: {} record(s) (kept in plugin-data/{})",
+                moves.storage_records, info.new_key
+            )?;
+        } else {
+            writeln!(
+                output,
+                "  Storage records: {} record(s) (plugin-data/{} -> plugin-data/{})",
+                moves.storage_records, info.old_key, info.new_key
+            )?;
+        }
+    } else {
+        writeln!(output, "  Storage records: none")?;
+    }
+    if moves.has_settings {
+        if moves.in_place {
+            writeln!(
+                output,
+                "  Settings file: kept at plugins/{}.toml",
+                info.new_key
+            )?;
+        } else {
+            writeln!(
+                output,
+                "  Settings file: plugins/{}.toml -> plugins/{}.toml",
+                info.old_key, info.new_key
+            )?;
+        }
+    } else {
+        writeln!(output, "  Settings file: none")?;
+    }
+    if moves.has_grants {
+        if moves.in_place {
+            writeln!(
+                output,
+                "  Grants: {} existing grant(s) (dangerous permissions require re-confirmation)",
+                moves.grant_count
+            )?;
+        } else {
+            writeln!(
+                output,
+                "  Grants: {} grant(s) re-keyed in grants.toml (dangerous permissions require re-confirmation)",
+                moves.grant_count
+            )?;
+        }
+    } else {
+        writeln!(output, "  Grants: none")?;
+    }
+    if moves.secrets_not_moved {
+        writeln!(output, "  Keyring secrets: not moved in this slice")?;
+    }
+
+    write_permissions_summary(package, output)?;
+    if !ask(
+        input,
+        output,
+        "Adopt existing data and install (granting available common permissions)?",
+    )? {
+        return Ok(None);
+    }
+    // Owner rule: dangerous permissions are ALWAYS re-confirmed during adoption,
+    // even when the module SHA-256 is unchanged.
+    let mut dangerous = Vec::new();
+    for permission in &manifest.permissions.dangerous {
+        if grants::declared(manifest, permission)
+            && ask(
+                input,
+                output,
+                &format!("Re-confirm dangerous permission {permission} at your own risk?"),
+            )?
+        {
+            dangerous.push(permission.clone());
+        }
+    }
+    Ok(Some(dangerous))
+}
+
+fn consent(
+    package: &Package,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<Option<Vec<String>>> {
+    let manifest = package.manifest();
+    write_package_header(package, output)?;
+    write_permissions_summary(package, output)?;
     if !ask(
         input,
         output,
@@ -517,6 +726,124 @@ mod tests {
         assert_eq!(
             consent(&package, &mut &b"yes\nyes\n"[..], &mut Vec::new())?,
             Some(vec!["net".into()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_adoption_shows_sources_moves_reconfirms_dangerous_and_cancels_cleanly() -> Result<()> {
+        let first = crate::install::tests::folder_with(
+            "0.1.0",
+            b"test component bytes",
+            COMMIT,
+            Some(&["Alice"]),
+        )?;
+        let second = crate::install::tests::folder_with(
+            "0.2.0",
+            b"test component bytes",
+            COMMIT,
+            Some(&["Alice"]),
+        )?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+
+        Package::open(first.path().as_os_str())?
+            .install(&paths, By::Terminal, &["net".into()])?
+            .installed_path()
+            .unwrap();
+        let (_, old_manifest) = broker::installed(&paths.plugins, "hello")?;
+        crate::storage::Storage::new(&paths.storage, &old_manifest)
+            .unwrap()
+            .set("item", b"value")
+            .unwrap();
+        let old_settings = settings::prepare(&paths.config, &old_manifest)?;
+        std::fs::write(&old_settings, "interval = 18\n")?;
+
+        // Cancel leaves disk untouched and displays full adoption details.
+        let mut output = Vec::new();
+        let cancelled = install_interactive(
+            Package::open(second.path().as_os_str())?,
+            &paths,
+            &mut &b"n\n"[..],
+            &mut output,
+        )?;
+        assert!(cancelled.is_none());
+        let shown = String::from_utf8(output)?;
+        for fragment in [
+            "Old source: kind=folder digest=",
+            "New source: kind=folder digest=",
+            "Version: 0.1.0",
+            "Version: 0.2.0",
+            COMMIT,
+            "Module SHA-256:",
+            "Storage records: 1 record(s)",
+            "Settings file:",
+            "Grants:",
+            "Keyring secrets: not moved in this slice",
+            "Adopt existing data and install",
+        ] {
+            assert!(shown.contains(fragment), "{shown}");
+        }
+        assert_eq!(
+            broker::installed(&paths.plugins, "hello")?.1.version,
+            "0.1.0"
+        );
+
+        // Confirm adoption, decline dangerous `net` even though module hash is unchanged.
+        let mut output = Vec::new();
+        let installed = install_interactive(
+            Package::open(second.path().as_os_str())?,
+            &paths,
+            &mut &b"yes\nno\n"[..],
+            &mut output,
+        )?;
+        assert_eq!(installed, Some(paths.plugins.join("hello/0.2.0")));
+        let shown = String::from_utf8(output)?;
+        assert!(
+            shown.contains("Re-confirm dangerous permission net"),
+            "{shown}"
+        );
+        let (_, adopted) = broker::installed(&paths.plugins, "hello")?;
+        let grants = grants::Grants::read(&paths.grants())?;
+        assert!(grants.is_granted(&adopted, "settings", Utc::now()));
+        assert!(!grants.is_granted(&adopted, "net", Utc::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_refuses_different_authors_before_any_prompt() -> Result<()> {
+        let first = crate::install::tests::folder_with(
+            "0.1.0",
+            b"test component bytes",
+            COMMIT,
+            Some(&["Alice"]),
+        )?;
+        let second = crate::install::tests::folder_with(
+            "0.2.0",
+            b"test component bytes",
+            COMMIT,
+            Some(&["Bob"]),
+        )?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        Package::open(first.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+
+        let mut output = Vec::new();
+        let err = install_interactive(
+            Package::open(second.path().as_os_str())?,
+            &paths,
+            &mut &b"yes\nyes\n"[..],
+            &mut output,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("authors"), "{err}");
+        assert!(
+            output.is_empty(),
+            "expected no prompt output before authors refusal, got: {}",
+            String::from_utf8_lossy(&output)
         );
         Ok(())
     }
