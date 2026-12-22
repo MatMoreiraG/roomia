@@ -101,10 +101,10 @@ mod backend {
     use super::*;
     use anyhow::Context;
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     pub(super) fn set(service: &str, name: &str, value: &str) -> Result<()> {
-        let mut child = Command::new("secret-tool")
+        let mut child = roomia_core::platform::os::programs::command("secret-tool")
             .args([
                 "store", "--label", service, "service", service, "name", name,
             ])
@@ -127,7 +127,7 @@ mod backend {
     }
 
     pub(super) fn get(service: &str, name: &str) -> Result<Secret> {
-        let mut child = Command::new("secret-tool")
+        let mut child = roomia_core::platform::os::programs::command("secret-tool")
             .args(["lookup", "service", service, "name", name])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

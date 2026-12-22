@@ -1153,7 +1153,7 @@ mod tests {
 
     fn index_file(room_path: &Path, cache: &Path) -> PathBuf {
         let room = Room::open(room_path).unwrap();
-        IndexKey::of(&Vault::at(room_path, &room.workspace()), cache).path
+        IndexKey::of(&Vault::at(room.path(), &room.workspace()), cache).path
     }
 
     #[test]

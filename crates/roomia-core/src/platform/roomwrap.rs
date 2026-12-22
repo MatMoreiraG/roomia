@@ -201,7 +201,7 @@ fn ensure_programs_stay_read_only(roomwrap: &Path, mounts: &Mounts) -> Result<()
         .into_iter()
         .flatten()
         .filter_map(|program| program.parent().map(Path::to_path_buf));
-    for dir in roomia_platform::programs::install_dirs()
+    for dir in roomia_platform::programs::helper_dirs()
         .into_iter()
         .chain(beside)
     {

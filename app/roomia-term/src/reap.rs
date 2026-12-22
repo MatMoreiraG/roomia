@@ -65,10 +65,22 @@ pub fn processes() -> Vec<Process> {
         .collect()
 }
 
-/// Without `/proc`, only the leader itself is known.
+/// Every process the platform lists, with its session where it can say (macOS); empty where
+/// it lists none (Windows), so only the leader itself is known.
 #[cfg(not(target_os = "linux"))]
 pub fn processes() -> Vec<Process> {
-    Vec::new()
+    process::list()
+        .into_iter()
+        .map(|info| Process {
+            pid: info.pid,
+            parent: info.parent,
+            session: process::terminal(info.pid)
+                .ok()
+                .and_then(|terminal| u32::try_from(terminal.session).ok())
+                .unwrap_or(0),
+            zombie: info.exited,
+        })
+        .collect()
 }
 
 /// The processes that belong to `leaders`' sessions, from a process list: each leader, every

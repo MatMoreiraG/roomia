@@ -70,8 +70,7 @@ fn canonical_folder(folder: &Path) -> Result<PathBuf, NewRoomError> {
     if !metadata.is_dir() {
         return Err(NewRoomError::NotDirectory(folder.to_owned()));
     }
-    folder
-        .canonicalize()
+    roomia_platform::fs::canonicalize(folder)
         .map_err(|error| initialization_error(folder, error.into()))
 }
 
@@ -206,14 +205,24 @@ mod tests {
             return false;
         }
         let home = crate::state::test_temp_dir();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
             .args(["--exact", test, "--nocapture"])
             .env_clear()
             .env(CHILD, "1")
             .env("HOME", home.path())
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .output()
-            .unwrap();
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        // Windows finds the home, roomia's state and temp files through these instead.
+        if cfg!(windows) {
+            child
+                .env("USERPROFILE", home.path())
+                .env("APPDATA", home.path().join("AppData/Roaming"))
+                .env("LOCALAPPDATA", home.path().join("AppData/Local"))
+                .env("TEMP", home.path())
+                .env("TMP", home.path())
+                .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));
+        }
+        let output = child.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),
@@ -230,9 +239,17 @@ mod tests {
         }
         let project = git_project();
         let room = create_room(project.path()).unwrap();
-        assert_eq!(room, project.path().canonicalize().unwrap().join(".roomia"));
+        assert_eq!(
+            room,
+            roomia_platform::fs::canonicalize(project.path())
+                .unwrap()
+                .join(".roomia")
+        );
         let opened = Room::open(&room).unwrap();
-        assert_eq!(opened.workspace(), project.path().canonicalize().unwrap());
+        assert_eq!(
+            opened.workspace(),
+            roomia_platform::fs::canonicalize(project.path()).unwrap()
+        );
         assert!(
             fs::read_to_string(room.join("room.toml"))
                 .unwrap()
