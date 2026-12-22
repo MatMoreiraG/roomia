@@ -227,13 +227,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
         )
 }
 
-/// The project-local settings and install records for one Claude Code account.
+/// roomia's own plugin entries in a project's local settings, and its install records, for one
+/// Claude Code account. Only roomia's `enabledPlugins` entries are kept, never the rest of the
+/// settings file: that file can hold the user's own keys, and this snapshot is written to the
+/// rename journal on disk.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PluginSnapshot {
     pub folder: PathBuf,
     registry: PathBuf,
-    prior_bytes: Option<Vec<u8>>,
+    enabled: std::collections::BTreeMap<String, Value>,
     installs: std::collections::BTreeMap<String, Vec<Value>>,
 }
 
@@ -244,7 +247,10 @@ fn settings_path(folder: &Path) -> PathBuf {
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn snapshot(folder: &Path, registry: &Path) -> Result<PluginSnapshot, String> {
-    let prior_bytes = read_optional(&settings_path(folder))?;
+    let enabled = match read_settings(folder)? {
+        Some(settings) => roomia_entries(&settings),
+        None => std::collections::BTreeMap::new(),
+    };
     let mut installs = std::collections::BTreeMap::new();
     if let Some(file) = read_registry(registry)? {
         for id in [ID, LEGACY_ID] {
@@ -257,10 +263,9 @@ pub(crate) fn snapshot(folder: &Path, registry: &Path) -> Result<PluginSnapshot,
     let snapshot = PluginSnapshot {
         folder: folder.to_owned(),
         registry: registry.to_owned(),
-        prior_bytes,
+        enabled,
         installs,
     };
-    snapshot.cleared_settings()?;
     Ok(snapshot)
 }
 
@@ -278,44 +283,37 @@ impl PluginSnapshot {
         moved
     }
 
-    fn cleared_settings(&self) -> Result<Option<Vec<u8>>, String> {
-        let Some(bytes) = &self.prior_bytes else {
-            return Ok(None);
-        };
+    /// Remove roomia's entries before a move, or put them back after it. Fails when someone else
+    /// changed them meanwhile.
+    fn change_settings(&self, restore: bool) -> Result<(), String> {
+        if self.enabled.is_empty() {
+            return Ok(());
+        }
         let path = settings_path(&self.folder);
-        let mut settings: serde_json::Map<String, Value> = serde_json::from_slice(bytes)
-            .map_err(|error| format!("reading {}: {error}", path.display()))?;
-        let Some(enabled) = settings
-            .get_mut("enabledPlugins")
-            .and_then(Value::as_object_mut)
-        else {
-            return Ok(Some(bytes.clone()));
-        };
-        let removed = [ID, LEGACY_ID].map(|id| enabled.remove(id).is_some());
-        if !removed.contains(&true) {
-            return Ok(Some(bytes.clone()));
+        let mut settings = read_settings(&self.folder)?
+            .ok_or_else(|| format!("plugin settings disappeared at {}", path.display()))?;
+        let current = roomia_entries(&settings);
+        if current == self.enabled && restore || current.is_empty() && !restore {
+            return Ok(());
+        }
+        if !current.is_empty() && current != self.enabled {
+            return Err(format!("plugin settings changed at {}", path.display()));
+        }
+        let enabled = settings
+            .entry("enabledPlugins")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| format!("plugin settings changed at {}", path.display()))?;
+        for (id, value) in &self.enabled {
+            if restore {
+                enabled.insert(id.clone(), value.clone());
+            } else {
+                enabled.remove(id);
+            }
         }
         let mut text = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;
         text.push(b'\n');
-        Ok(Some(text))
-    }
-
-    fn change_settings(&self, restore: bool) -> Result<(), String> {
-        let cleared = self.cleared_settings()?;
-        let path = settings_path(&self.folder);
-        let current = read_optional(&path)?;
-        let desired = if restore { &self.prior_bytes } else { &cleared };
-        if &current == desired || self.prior_bytes == cleared {
-            return Ok(());
-        }
-        let expected = if restore { &cleared } else { &self.prior_bytes };
-        if &current != expected {
-            return Err(format!("plugin settings changed at {}", path.display()));
-        }
-        if let Some(bytes) = desired {
-            write_replacing(&path, bytes)?;
-        }
-        Ok(())
+        write_replacing(&path, &text)
     }
 
     fn change_installations(&self, restore: bool) -> Result<(), String> {
@@ -370,6 +368,30 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("reading {}: {error}", path.display())),
     }
+}
+
+/// The project's local settings, held in memory only while roomia changes its own entries.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn read_settings(folder: &Path) -> Result<Option<serde_json::Map<String, Value>>, String> {
+    let path = settings_path(folder);
+    let Some(bytes) = read_optional(&path)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| format!("reading {}: {error}", path.display()))
+}
+
+/// roomia's own `enabledPlugins` entries.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn roomia_entries(
+    settings: &serde_json::Map<String, Value>,
+) -> std::collections::BTreeMap<String, Value> {
+    let enabled = settings.get("enabledPlugins").and_then(Value::as_object);
+    [ID, LEGACY_ID]
+        .into_iter()
+        .filter_map(|id| Some((id.to_owned(), enabled?.get(id)?.clone())))
+        .collect()
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
@@ -568,33 +590,48 @@ mod tests {
     }
 
     #[test]
-    fn clearing_for_a_move_keeps_unrelated_settings_and_restore_puts_back_the_bytes() {
+    fn clearing_for_a_move_keeps_only_roomia_entries_and_restore_puts_them_back() {
         let dir = tempfile::tempdir().unwrap();
         let registry = dir.path().join("installed_plugins.json");
         let empty = snapshot(dir.path(), &registry).unwrap();
-        assert_eq!(empty.prior_bytes, None);
+        assert!(empty.enabled.is_empty());
 
         let settings = dir.path().join(".claude/settings.local.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         let original = "{\n  \"permissions\": {\"allow\": [\"Bash(ls)\"]},\n  \
                         \"enabledPlugins\": {\"roomia@roomia-local\": true, \"other@market\": true},\n  \
+                        \"env\": {\"ANTHROPIC_API_KEY\": \"sk-never-kept\"},\n  \
                         \"theme\": \"dark\"\n}\n";
         fs::write(&settings, original).unwrap();
         let before = snapshot(dir.path(), &registry).unwrap();
         clear_for_move(&before).unwrap();
-        assert_eq!(before.prior_bytes.as_deref(), Some(original.as_bytes()));
+        let kept = serde_json::to_string(&before).unwrap();
+        assert!(
+            !kept.contains("sk-never-kept") && !kept.contains("Bash(ls)"),
+            "{kept}"
+        );
         let cleared: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
         assert_eq!(
             cleared,
             json!({
                 "permissions": {"allow": ["Bash(ls)"]},
                 "enabledPlugins": {"other@market": true},
+                "env": {"ANTHROPIC_API_KEY": "sk-never-kept"},
                 "theme": "dark",
             })
         );
 
         restore(&before).unwrap();
-        assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+        let restored: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(restored, serde_json::from_str::<Value>(original).unwrap());
+        // Someone else's change to roomia's entry stops the move.
+        clear_for_move(&before).unwrap();
+        fs::write(
+            &settings,
+            "{\"enabledPlugins\": {\"roomia@roomia-local\": false}}",
+        )
+        .unwrap();
+        assert!(restore(&before).is_err());
         let gone = before.at(&dir.path().join("moved-away"), registry);
         assert!(restore(&gone).is_err());
         assert!(!dir.path().join("moved-away").exists());

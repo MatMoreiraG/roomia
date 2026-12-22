@@ -4694,7 +4694,12 @@ esac
         read_json(&registry)?["plugins"][plugin_id],
         json!([other, local])
     );
-    assert_eq!(fs::read(leader.join(settings))?, settings_bytes);
+    // Only roomia's entries are journaled, so the restore gives back the same settings, not
+    // the same bytes.
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(leader.join(settings))?)?,
+        serde_json::from_slice::<serde_json::Value>(settings_bytes)?
+    );
     assert!(!new_channel.exists());
 
     let renamed = root.join("renamed project");
@@ -4734,7 +4739,10 @@ esac
         read_json(&registry)?["plugins"][plugin_id],
         json!([other, moved_plugin])
     );
-    assert_eq!(fs::read(new_leader.join(settings))?, settings_bytes);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(new_leader.join(settings))?)?,
+        serde_json::from_slice::<serde_json::Value>(settings_bytes)?
+    );
     Ok(())
 }
 
