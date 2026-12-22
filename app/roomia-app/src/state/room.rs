@@ -1006,6 +1006,36 @@ impl RoomDetails {
             merge,
         }
     }
+
+    /// Whether two reads show the same state. The fields that only move with the clock — a job
+    /// line's `elapsed_seconds` (in `jobs` and inside the chairs), `quota_age_seconds` and a
+    /// quota window's `age` — are left out: they tick on every read and repaint, they do not
+    /// reload.
+    pub fn same_state(&self, other: &Self) -> bool {
+        self.clock_free() == other.clock_free()
+    }
+
+    /// `self` with the clock-tick fields cleared, for [`RoomDetails::same_state`].
+    fn clock_free(&self) -> Self {
+        let mut details = self.clone();
+        details.quota_age_seconds = None;
+        for job in &mut details.jobs {
+            job.elapsed_seconds = 0;
+        }
+        for chair in &mut details.chairs {
+            if let Some(job) = &mut chair.job {
+                job.elapsed_seconds = 0;
+            }
+        }
+        for row in &mut details.quotas {
+            if let QuotaStatus::Windows(windows) = &mut row.status {
+                for window in windows {
+                    window.age = None;
+                }
+            }
+        }
+        details
+    }
 }
 
 /// The program behind an instance name: `claude2` is `claude`, `codex-review` is `codex`. Names
@@ -1167,6 +1197,47 @@ mod tests {
         assert_eq!(first.program, "codex");
         assert_eq!(first.state.label(), "waiting");
         assert_eq!(room.jobs[1].elapsed_seconds, 180);
+    }
+
+    /// Issue 224: two reads of an unchanged room differ only in the clock-tick fields — a
+    /// running job's elapsed seconds, `quota_age_seconds`, a window's `age` — and `same_state`
+    /// must not count them, while a real change still counts.
+    #[test]
+    fn same_state_ignores_the_clock_fields() {
+        let now = Utc::now();
+        let jobs = [job("run", Status::Running, Some(1), 10, now)];
+        let mut a = details(1, &jobs, now);
+        let mut b = details(1, &jobs, now + TimeDelta::seconds(90));
+        assert_ne!(a, b);
+        assert!(a.same_state(&b));
+
+        let window = |age: &str| QuotaWindow {
+            name: "5 h".into(),
+            used_percent: Some(40.0),
+            label: "40%".into(),
+            reset: None,
+            credits: None,
+            age: Some(age.into()),
+            ask: None,
+            cap: None,
+            level: QuotaLevel::Good,
+        };
+        a.quotas.push(QuotaRow {
+            account: "work".into(),
+            program: "codex".into(),
+            status: QuotaStatus::Windows(vec![window("1m ago")]),
+        });
+        a.quota_age_seconds = Some(60);
+        b.quotas.push(QuotaRow {
+            account: "work".into(),
+            program: "codex".into(),
+            status: QuotaStatus::Windows(vec![window("2m ago")]),
+        });
+        b.quota_age_seconds = Some(150);
+        assert!(a.same_state(&b));
+
+        b.unread = 1;
+        assert!(!a.same_state(&b));
     }
 
     #[test]

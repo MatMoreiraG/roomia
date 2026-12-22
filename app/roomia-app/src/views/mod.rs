@@ -51,7 +51,7 @@ use gpui::{
 
 use crate::{
     state::{
-        Details, Shell,
+        Details, DetailsChange, Shell,
         auto_driver::AutoDriver,
         chair_x::ChairPrompt,
         dropdown::Dropdown,
@@ -898,20 +898,25 @@ impl RoomiaApp {
             }
             let selected = app.shell.selected() == Some(path.as_path());
             let mut changed = false;
+            let mut repaint = false;
             if let Some((details, last)) = read {
                 match last {
                     Some(last) => app.reloads.insert((path.clone(), selected), last),
                     None => app.reloads.remove(&(path.clone(), selected)),
                 };
-                changed = if selected {
-                    let changed = app.shell.set_details(&path, details);
-                    if changed {
+                let change = if selected {
+                    let change = app.shell.set_details(&path, details);
+                    if change == DetailsChange::Changed {
                         crate::crash::event("room reload");
                     }
-                    changed
+                    change
                 } else {
                     app.center.set_details(&path, details)
                 };
+                // A tick moves only the clock fields: repaint so they keep counting, without
+                // the reload a real change brings.
+                changed = change == DetailsChange::Changed;
+                repaint = change != DetailsChange::None;
             }
             // A read started before exit or restart belongs to the previous pane.
             let mut wake_sync_pid = None;
@@ -935,6 +940,8 @@ impl RoomiaApp {
                     app.sync_project(cx);
                     app.read_merge_diffs(cx);
                 }
+            }
+            if changed || repaint {
                 cx.notify();
             }
         });

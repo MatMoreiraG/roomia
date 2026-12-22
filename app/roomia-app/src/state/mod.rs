@@ -100,6 +100,36 @@ pub enum Details {
     Failed(String),
 }
 
+/// What a room read changed in the details a place shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailsChange {
+    /// The read shows what is already shown.
+    None,
+    /// Only the clock-tick fields moved (job clocks, quota ages): repaint, no reload.
+    Tick,
+    /// The shown state changed.
+    Changed,
+}
+
+impl Details {
+    /// What `new` changes in what is shown. The clock-tick fields of a ready room
+    /// (`RoomDetails::same_state`) move on every read; alone they are a `Tick`, which repaints
+    /// without the reload a real change brings.
+    pub fn change_from(&self, new: &Details) -> DetailsChange {
+        match (self, new) {
+            (Details::Ready(old), Details::Ready(new)) if old.same_state(new) => {
+                if old == new {
+                    DetailsChange::None
+                } else {
+                    DetailsChange::Tick
+                }
+            }
+            _ if self == new => DetailsChange::None,
+            _ => DetailsChange::Changed,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Shell {
     entries: Option<Result<Vec<RoomEntry>, String>>,
@@ -258,22 +288,30 @@ impl Shell {
         }
     }
 
-    /// Applies a room read. A read for a room that is no longer selected is dropped. Returns
-    /// whether anything shown changed.
-    pub fn set_details(&mut self, path: &Path, details: Result<RoomDetails, String>) -> bool {
+    /// Applies a room read, keeping the freshest values even when only the clock-tick fields
+    /// moved. A read for a room that is no longer selected is dropped. Returns what changed.
+    pub fn set_details(
+        &mut self,
+        path: &Path,
+        details: Result<RoomDetails, String>,
+    ) -> DetailsChange {
         if self.selected.as_deref() != Some(path) {
-            return false;
+            return DetailsChange::None;
         }
         let details = match details {
             Ok(details) => Details::Ready(Box::new(details)),
             Err(error) => Details::Failed(error),
         };
-        if self.details.as_ref() == Some(&details) {
-            return false;
+        let change = self
+            .details
+            .as_ref()
+            .map_or(DetailsChange::Changed, |old| old.change_from(&details));
+        if change == DetailsChange::None {
+            return change;
         }
         self.previous_quotas = Vec::new();
         self.details = Some(details);
-        true
+        change
     }
 }
 
@@ -285,7 +323,10 @@ pub(crate) fn test_temp_dir() -> tempfile::TempDir {
 
 #[cfg(test)]
 mod tests {
-    use super::{room::Leader, *};
+    use super::{
+        room::{Chair, JobLine, JobState, Leader},
+        *,
+    };
 
     fn entry(room: &str, exists: bool, live: usize) -> RoomEntry {
         RoomEntry {
@@ -372,11 +413,23 @@ mod tests {
         shell.select(Path::new("/a"));
         shell.select(Path::new("/b"));
         assert_eq!(shell.selection, 2);
-        assert!(!shell.set_details(Path::new("/a"), Ok(details("/a"))));
+        assert_eq!(
+            shell.set_details(Path::new("/a"), Ok(details("/a"))),
+            DetailsChange::None
+        );
         assert_eq!(shell.details(), Some(&Details::Loading));
-        assert!(shell.set_details(Path::new("/b"), Ok(details("/b"))));
-        assert!(!shell.set_details(Path::new("/b"), Ok(details("/b"))));
-        assert!(shell.set_details(Path::new("/b"), Err("folder is gone".into())));
+        assert_eq!(
+            shell.set_details(Path::new("/b"), Ok(details("/b"))),
+            DetailsChange::Changed
+        );
+        assert_eq!(
+            shell.set_details(Path::new("/b"), Ok(details("/b"))),
+            DetailsChange::None
+        );
+        assert_eq!(
+            shell.set_details(Path::new("/b"), Err("folder is gone".into())),
+            DetailsChange::Changed
+        );
         assert_eq!(
             shell.details(),
             Some(&Details::Failed("folder is gone".into()))
@@ -400,14 +453,90 @@ mod tests {
         assert!(shell.quotas().is_empty());
         shell.select(first);
         assert!(shell.quotas().is_empty());
-        assert!(shell.set_details(first, Ok(room)));
+        assert_eq!(shell.set_details(first, Ok(room)), DetailsChange::Changed);
         assert_eq!(shell.quotas(), std::slice::from_ref(&row));
 
         shell.select(next);
         shell.select(latest);
-        assert!(!shell.set_details(next, Ok(details("/b"))));
+        assert_eq!(
+            shell.set_details(next, Ok(details("/b"))),
+            DetailsChange::None
+        );
         assert_eq!(shell.quotas(), std::slice::from_ref(&row));
-        assert!(shell.set_details(latest, Ok(details("/c"))));
+        assert_eq!(
+            shell.set_details(latest, Ok(details("/c"))),
+            DetailsChange::Changed
+        );
         assert!(shell.quotas().is_empty());
+    }
+
+    /// Issue 224: a read whose only differences are the clock-tick fields (a job's elapsed
+    /// seconds, the quota ages) stores the fresh values but reports a `Tick`, not a reload.
+    #[test]
+    fn clock_ticks_repaint_without_a_reload() {
+        let mut shell = Shell::default();
+        shell.select(Path::new("/a"));
+        let mut shown = details("/a");
+        let line = JobLine {
+            id: "j1".into(),
+            chair: Some(1),
+            agent: "codex".into(),
+            program: "codex".into(),
+            model: None,
+            effort: None,
+            role: None,
+            state: JobState::Working,
+            task: "t".into(),
+            title: "t".into(),
+            folder: "/work".into(),
+            elapsed_seconds: 60,
+            estimate_minutes: None,
+            progress: None,
+            finished: None,
+            chair_freed: false,
+            phase: None,
+            conversation: None,
+        };
+        shown.chairs.push(Chair {
+            number: 1,
+            job: Some(line.clone()),
+        });
+        shown.jobs.push(line);
+        shown.quota_age_seconds = Some(30);
+        let first = shown.clone();
+        assert_eq!(
+            shell.set_details(Path::new("/a"), Ok(first.clone())),
+            DetailsChange::Changed
+        );
+
+        // Five seconds later the same room reads again: the clock moved, nothing else did.
+        let mut ticked = shown;
+        ticked.jobs[0].elapsed_seconds += 5;
+        ticked.chairs[0].job.as_mut().unwrap().elapsed_seconds += 5;
+        ticked.quota_age_seconds = Some(35);
+        assert_ne!(ticked, first);
+        assert!(ticked.same_state(&first));
+        assert_eq!(
+            shell.set_details(Path::new("/a"), Ok(ticked)),
+            DetailsChange::Tick
+        );
+        // The stored details carry the fresh clock for the repaint.
+        let stored = match shell.details() {
+            Some(Details::Ready(stored)) => stored.as_ref().clone(),
+            _ => panic!("expected ready details"),
+        };
+        assert_eq!(stored.jobs[0].elapsed_seconds, 65);
+        assert_eq!(
+            shell.set_details(Path::new("/a"), Ok(stored.clone())),
+            DetailsChange::None
+        );
+
+        // A real change is still a reload.
+        let mut changed = stored;
+        changed.unread = 1;
+        assert_eq!(
+            shell.set_details(Path::new("/a"), Ok(changed)),
+            DetailsChange::Changed
+        );
     }
 }
