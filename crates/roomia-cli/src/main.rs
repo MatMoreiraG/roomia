@@ -302,6 +302,11 @@ enum Action {
         /// job it sends the next turn to that job's open conversation.
         #[arg(long)]
         conversation: bool,
+        /// Why a follow-up turn past the conversation's round-trip limit is needed. Required for
+        /// that approval when the conversation's on_limit is ask; opens a 60 s approval card in
+        /// the Roomia app.
+        #[arg(long)]
+        conversation_reason: Option<String>,
         /// Start the job checkout from the saved work of a job stopped at a limit. Separate
         /// from --continue, which only picks the session. Refused when the job has no saved work.
         #[arg(long, value_name = "JOB")]
@@ -1848,6 +1853,7 @@ fn run(
             background,
             continuation,
             conversation,
+            conversation_reason,
             from_saved,
             session_hours,
             plan,
@@ -1877,6 +1883,7 @@ fn run(
             background,
             continuation,
             conversation,
+            conversation_reason,
             from_saved,
             session_hours,
             plan,
@@ -3147,6 +3154,7 @@ fn call_command(
     background: bool,
     continuation: Option<Continue>,
     conversation: bool,
+    conversation_reason: Option<String>,
     from_saved: Option<String>,
     session_hours: Option<f64>,
     plan: Option<String>,
@@ -3208,6 +3216,7 @@ fn call_command(
             background: background.then_some(true),
             continuation,
             conversation,
+            conversation_reason,
             from_saved,
             plan,
             decision,

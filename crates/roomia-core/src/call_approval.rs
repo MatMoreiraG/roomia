@@ -5,7 +5,8 @@
 //! flag. With the app closed the request expires; what that means is the card kind's
 //! `approvals.*` setting in settings.json ([`crate::settings::ApprovalTimeout`]), `deny` for the
 //! quota ask and role cards and `allow` for the model, effort and caps cards (the effort and
-//! caps cards follow `approvals.call_default`). The cap is never asked about; it stays a hard stop
+//! caps cards follow `approvals.call_default`). The conversation card (#249) denies by default,
+//! like the quota ask and role cards. The cap is never asked about; it stays a hard stop
 //! checked before any request is filed.
 //!
 //! One JSON file per request. Its state moves once, from pending to approved, denied or expired,
@@ -16,7 +17,8 @@
 //! `kind` says what is asked: a call past the quota ask level, or a call that asks for a role
 //! above the agent's highest one (#98), a call that asks for an effort above the account's
 //! default effort, a call that asks for a timeout above the role's default time limit (#218), or
-//! a call that overrides `call_defaults`. All use the same files, dialog and wait. A kind written
+//! a call that overrides `call_defaults`, or a follow-up turn past a conversation's round-trip
+//! limit (#249). All use the same files, dialog and wait. A kind written
 //! by a newer roomia reads as [`Kind::Other`], so an older app still shows and answers it.
 
 use roomia_platform::fs::FileLock as _;
@@ -64,6 +66,10 @@ pub enum Kind {
     /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default);
     /// explicit deny cancels the call.
     CallDefault,
+    /// A follow-up turn of a conversation past its round-trip limit, with
+    /// `conversation_on_limit = "ask"` (#249). The no-answer outcome is the `approvals.conversation`
+    /// setting (`deny` by default); an explicit deny refuses the turn and the conversation stays open.
+    ConversationLimit,
     /// A kind this build does not know, written by a newer roomia.
     #[serde(other)]
     Other,
@@ -99,7 +105,7 @@ pub struct New<'a> {
     /// The role the call asks for, for [`Kind::Role`].
     pub role: Option<&'a str>,
     /// Why the leader needs this override, for [`Kind::CallDefault`], [`Kind::Effort`],
-    /// [`Kind::Caps`] and [`Kind::Role`].
+    /// [`Kind::Caps`], [`Kind::Role`] and [`Kind::ConversationLimit`].
     pub reason: Option<&'a str>,
     pub task: &'a str,
 }
@@ -275,6 +281,13 @@ pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Opt
                 request.account, request.detail
             ),
             "Call again with the account's default model and effort, or choose another account.",
+        ),
+        Kind::ConversationLimit => (
+            format!(
+                "it sends a follow-up turn past its conversation's round-trip limit ({})",
+                request.detail
+            ),
+            "Start a new conversation, or send the turn to another job; the conversation stays open at its limit.",
         ),
         Kind::Other => (request.detail.clone(), "Choose another agent or account."),
     };
@@ -504,6 +517,41 @@ mod tests {
             reason: Some("The file is large and needs extra read time."),
             task: "Inspect the state machine",
         }
+    }
+
+    fn conversation_request() -> New<'static> {
+        New {
+            kind: Kind::ConversationLimit,
+            agent: "codex",
+            account: "codex",
+            detail: "turn 2, limit 1 round trips".into(),
+            percent: None,
+            role: None,
+            reason: Some("The review needs one more round trip."),
+            task: "Check the second file",
+        }
+    }
+
+    #[test]
+    fn a_conversation_limit_refusal_names_the_limit_and_follows_its_own_setting() -> Result<()> {
+        let request = Request::new(conversation_request(), Utc::now(), WAIT);
+        let value = serde_json::to_value(&request)?;
+        assert_eq!(value["kind"], "conversation-limit");
+        let read: Request = serde_json::from_value(value)?;
+        assert_eq!(read.kind, Kind::ConversationLimit);
+        assert!(refusal(&request, State::Expired, ApprovalTimeout::Allow).is_none());
+        let denied = refusal(&request, State::Denied, ApprovalTimeout::Allow)
+            .unwrap()
+            .to_string();
+        assert!(denied.contains("DENIED"), "{denied}");
+        assert!(denied.contains("round-trip limit"), "{denied}");
+        assert!(denied.contains("limit 1 round trips"), "{denied}");
+        assert!(denied.contains("Do not repeat the same call"), "{denied}");
+        let silent = refusal(&request, State::Expired, ApprovalTimeout::Deny)
+            .unwrap()
+            .to_string();
+        assert!(silent.contains("NOBODY ANSWERED"), "{silent}");
+        Ok(())
     }
 
     #[test]

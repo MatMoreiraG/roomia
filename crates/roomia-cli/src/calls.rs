@@ -19,7 +19,7 @@ use roomia_core::{
     quota::{Budgets, LimitReached, Quota},
     roles::{self, EditScope, Role},
     room::Room,
-    route::{Settings, Tier, infer_tier},
+    route::{ConversationOnLimit, Settings, Tier, infer_tier},
     settings::{ApprovalTimeout, CallDefault, Settings as GeneralSettings, SettingsFile},
     workspace::{self, LeftoverState},
 };
@@ -214,6 +214,9 @@ pub struct Options {
     pub effort_reason: Option<String>,
     /// Why a timeout above the role's default time limit is needed; required for that approval.
     pub caps_reason: Option<String>,
+    /// Why a follow-up turn past a conversation's round-trip limit is needed (#249); required for
+    /// that approval when the conversation's `on_limit` is `ask`.
+    pub conversation_reason: Option<String>,
     pub allow_unknown_model: bool,
     /// Roomia's own callers (backlog worker, gardener, plan dispatch) leave this and `preset`
     /// unset, so they take the account's `call_defaults` effort and never need an
@@ -809,11 +812,24 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         // With `continue` naming a job this is a follow-up turn on its open conversation: the
         // agent re-runs on the same job record, so no new attempts, role or model choice.
         if let Some(Continue::Job(selector)) = options.continuation.clone() {
-            return if options.dry_run {
-                cx.jobs.conversation_turn_check(&selector)
-            } else {
-                roomia_core::adapter::conversation_turn(room, &selector, task)
-            };
+            if options.dry_run {
+                return cx.jobs.conversation_turn_check(&selector);
+            }
+            // At the round-trip limit, `on_limit = ask` asks the app first and raises the limit once
+            // (#249). `cancel` asks nothing: the turn ends the conversation in the core.
+            if let Some(limited) = cx.jobs.conversation_limit_reached(&selector)?
+                && limited.conversation.on_limit == ConversationOnLimit::Ask
+            {
+                let timeout = cx.settings_file.as_ref().map_or(
+                    ApprovalTimeout::Deny,
+                    |file| file.settings().approvals.timeout(call_approval::Kind::ConversationLimit),
+                );
+                approve_conversation_limit(room, &limited, task, &options, timeout)?;
+                // The original limit is the agent's `conversation_round_trips`.
+                let by = cx.settings.conversation_round_trips(&limited.agent);
+                cx.jobs.raise_conversation_limit(&selector, by)?;
+            }
+            return roomia_core::adapter::conversation_turn(room, &selector, task);
         }
     }
     let mut dry = options.dry_run.then(DryRun::default);
@@ -2277,9 +2293,12 @@ struct ReasonedCard<'a> {
     waiting_note: String,
 }
 
+/// Asks the user about a call's reasoned override (`role_reason`, `effort_reason`, `caps_reason`,
+/// `conversation_reason`): the card is filed and waited for, and a denial refuses the call.
 fn approve_reasoned_card(
     room: &Room,
-    instance: &Instance,
+    agent: &str,
+    account: &str,
     task: &str,
     options: &Options,
     dry: Option<&mut DryRun>,
@@ -2307,8 +2326,8 @@ fn approve_reasoned_card(
         room.path(),
         call_approval::New {
             kind: card.kind,
-            agent: instance.name(),
-            account: instance.account_name(),
+            agent,
+            account,
             detail: card.detail,
             percent: None,
             role: card.role,
@@ -2346,7 +2365,8 @@ fn approve_role(
     let wait_secs = call_approval::WAIT.num_seconds();
     approve_reasoned_card(
         room,
-        instance,
+        instance.name(),
+        instance.account_name(),
         task,
         options,
         dry,
@@ -2395,7 +2415,8 @@ fn approve_effort(
     let wait_secs = call_approval::WAIT.num_seconds();
     approve_reasoned_card(
         room,
-        instance,
+        instance.name(),
+        instance.account_name(),
         task,
         options,
         dry,
@@ -2445,7 +2466,8 @@ fn approve_caps(
     let wait_secs = call_approval::WAIT.num_seconds();
     approve_reasoned_card(
         room,
-        instance,
+        instance.name(),
+        instance.account_name(),
         task,
         options,
         dry,
@@ -2468,6 +2490,55 @@ fn approve_caps(
             ),
             waiting_note: format!(
                 "{agent} asks for timeout {requested}, above the {role} role's default time limit {limit}. Waiting up to \
+                 {wait_secs} s for approval in the Roomia app."
+            ),
+        },
+    )
+}
+
+/// A follow-up turn past its conversation's round-trip limit starts only after the user approved it
+/// in the app (#249), the same way `caps_reason` works: the leader's call files a
+/// `Kind::ConversationLimit` request with its `conversation_reason` and waits up to 60 s. A denial
+/// refuses the turn and the conversation stays open at its limit; no answer follows
+/// `approvals.conversation` (`timeout`, `deny` by default). Without a `conversation_reason`, or
+/// with no one waiting on the call, the turn is refused before the agent runs.
+fn approve_conversation_limit(
+    room: &Room,
+    limited: &jobs::LimitedConversation,
+    task: &str,
+    options: &Options,
+    timeout: ApprovalTimeout,
+) -> Result<()> {
+    let agent = limited.agent.as_str();
+    let limit = limited.conversation.limit;
+    let turn = limited.conversation.round_trips + 1;
+    let wait_secs = call_approval::WAIT.num_seconds();
+    approve_reasoned_card(
+        room,
+        agent,
+        &limited.account,
+        task,
+        options,
+        None,
+        timeout,
+        ReasonedCard {
+            kind: call_approval::Kind::ConversationLimit,
+            detail: format!("turn {turn}, limit {limit} round trips"),
+            role: None,
+            raw_reason: options.conversation_reason.as_deref(),
+            missing_reason: format!(
+                "{agent} asks for turn {turn}, past its conversation limit of {limit} round trips. Add a conversation_reason with one or two lines explaining why another round trip is needed."
+            ),
+            unattended: format!(
+                "{agent}: turn {turn} is past its conversation limit of {limit} round trips. Not started: approval \
+                 is asked in the Roomia app only while a leader's call waits for it."
+            ),
+            dry_ask: format!(
+                "{agent}: turn {turn} is past its conversation limit of {limit} round trips; the call would \
+                 wait up to {wait_secs} s for approval in the Roomia app"
+            ),
+            waiting_note: format!(
+                "{agent} asks for turn {turn}, past its conversation limit of {limit} round trips. Waiting up to \
                  {wait_secs} s for approval in the Roomia app."
             ),
         },

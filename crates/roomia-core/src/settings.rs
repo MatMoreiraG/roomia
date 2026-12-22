@@ -445,16 +445,20 @@ pub struct Approvals {
     pub quota_ask: ApprovalTimeout,
     /// The card a call for a role above the agent's ceiling opens.
     pub role: ApprovalTimeout,
+    /// The card a follow-up turn past a conversation's round-trip limit opens (#249).
+    pub conversation: ApprovalTimeout,
 }
 
 impl Default for Approvals {
     fn default() -> Self {
         Self {
-            // The model card allows: the work goes on and the leader adapts. The quota ask and
-            // role cards deny: extra spend or a role escalation must not pass unanswered.
+            // The model card allows: the work goes on and the leader adapts. The quota ask, role
+            // and conversation cards deny: extra spend, a role escalation or more round trips must
+            // not pass unanswered.
             call_default: ApprovalTimeout::Allow,
             quota_ask: ApprovalTimeout::Deny,
             role: ApprovalTimeout::Deny,
+            conversation: ApprovalTimeout::Deny,
         }
     }
 }
@@ -468,6 +472,7 @@ impl Approvals {
             Kind::CallDefault => self.call_default,
             Kind::QuotaAsk => self.quota_ask,
             Kind::Role => self.role,
+            Kind::ConversationLimit => self.conversation,
             // The effort and caps cards have no setting of their own: they follow the model card.
             Kind::Effort | Kind::Caps => self.call_default,
             Kind::Other => ApprovalTimeout::Deny,
@@ -1087,6 +1092,14 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["allow", "deny"]),
         applies: Applies::Live,
         help: "What the approval card for a role above the agent's ceiling does when nobody answers within 60 s: `deny` refuses it (the default), `allow` lets it go ahead. An explicit answer always wins; the leader adapts to the outcome either way.",
+        advanced: false,
+    },
+    Field {
+        key: "approvals.conversation",
+        label: "Conversation limit card",
+        kind: Kind::Choice(&["allow", "deny"]),
+        applies: Applies::Live,
+        help: "What the approval card for a follow-up turn past a conversation's round-trip limit does when nobody answers within 60 s: `deny` refuses the turn (the default), `allow` lets it go ahead. Only for agents with `conversation_on_limit = \"ask\"`. An explicit answer always wins.",
         advanced: false,
     },
     Field {
@@ -3529,12 +3542,14 @@ report = false
         assert_eq!(approvals.call_default, ApprovalTimeout::Allow);
         assert_eq!(approvals.quota_ask, ApprovalTimeout::Deny);
         assert_eq!(approvals.role, ApprovalTimeout::Deny);
+        assert_eq!(approvals.conversation, ApprovalTimeout::Deny);
         for (kind, want) in [
             (Kind::CallDefault, ApprovalTimeout::Allow),
             (Kind::QuotaAsk, ApprovalTimeout::Deny),
             (Kind::Role, ApprovalTimeout::Deny),
             (Kind::Effort, ApprovalTimeout::Allow),
             (Kind::Caps, ApprovalTimeout::Allow),
+            (Kind::ConversationLimit, ApprovalTimeout::Deny),
             (Kind::Other, ApprovalTimeout::Deny),
         ] {
             assert_eq!(approvals.timeout(kind), want);
@@ -3553,6 +3568,11 @@ report = false
                 ApprovalTimeout::Allow,
             ),
             ("approvals.role", Kind::Role, ApprovalTimeout::Allow),
+            (
+                "approvals.conversation",
+                Kind::ConversationLimit,
+                ApprovalTimeout::Allow,
+            ),
         ] {
             let (_dir, path) = file("{}");
             let mut file = SettingsFile::load(&path).unwrap();
@@ -3579,7 +3599,12 @@ report = false
                     "{key} ({derived:?})"
                 );
             }
-            for other in [Kind::CallDefault, Kind::QuotaAsk, Kind::Role] {
+            for other in [
+                Kind::CallDefault,
+                Kind::QuotaAsk,
+                Kind::Role,
+                Kind::ConversationLimit,
+            ] {
                 if other != kind {
                     assert_eq!(
                         approvals.timeout(other),
