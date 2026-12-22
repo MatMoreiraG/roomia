@@ -121,6 +121,11 @@ impl Transport for CodexTransport {
         let stderr = join(stderr);
 
         if !status.success() {
+            if status.code().is_none() {
+                return Err(Error::Ambiguous(
+                    "codex was terminated by a signal; the wake may already be queued".to_string(),
+                ));
+            }
             let reason = first_line(&stderr)
                 .or_else(|| first_line(&stdout))
                 .map(str::to_string)
