@@ -1,5 +1,7 @@
 use roomia_core::platform::os::fs::FileLock as _;
-use std::{fs, path::Path};
+use std::fs;
+#[cfg(unix)]
+use std::path::Path;
 
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};

@@ -602,7 +602,9 @@ fn process_exists(pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path, time::Instant};
+    #[cfg(target_os = "linux")]
+    use std::time::Instant;
+    use std::{fs, path::Path};
 
     use super::*;
 

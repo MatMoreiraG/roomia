@@ -64,6 +64,7 @@ pub(crate) trait Keyring {
 #[cfg_attr(test, allow(dead_code))]
 struct System;
 
+#[cfg(not(test))]
 impl Keyring for System {
     fn list(&self, service: &str) -> Result<Vec<String>> {
         backend::list(service)
@@ -552,10 +553,12 @@ mod backend {
 
     // Target names are `service/<sha256 of the entry name>`: the name cannot be recovered from
     // an enumerated target, so entries cannot be listed (or moved or cleared) by name.
+    #[cfg(not(test))]
     pub(super) fn list(_service: &str) -> Result<Vec<String>> {
         Err(Unsupported("listing").into())
     }
 
+    #[cfg(not(test))]
     pub(super) fn delete(_service: &str, _name: &str) -> Result<()> {
         Err(Unsupported("deleting").into())
     }

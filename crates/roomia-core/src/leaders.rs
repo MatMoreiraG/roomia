@@ -710,7 +710,7 @@ fn filter_leftover_candidates(
 }
 
 /// Filter a `(pid, ppid, name)` process table without reading `/proc`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn filter_process_table(
     table: &[(u32, u32, String)],
     app_pid: u32,
@@ -888,6 +888,7 @@ mod process {
         }
     }
 
+    #[expect(dead_code, reason = "only Linux can signal another leader")]
     pub(super) enum Sent {
         Sent,
         Gone,

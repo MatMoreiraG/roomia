@@ -3333,6 +3333,7 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn resolve_worker_candidates(
     room: &Room,
     settings: &Settings,

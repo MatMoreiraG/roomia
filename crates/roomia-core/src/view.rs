@@ -600,16 +600,17 @@ pub fn local_view(room: &Room) -> Option<LocalView> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        process::{self, Command},
-    };
+    use std::fs;
+    #[cfg(unix)]
+    use std::process::{self, Command};
 
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use chrono::TimeDelta;
-    use serde_json::{Value, json};
+    #[cfg(unix)]
+    use serde_json::Value;
+    use serde_json::json;
 
     use super::*;
     use crate::jobs::Job;

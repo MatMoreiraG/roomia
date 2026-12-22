@@ -156,6 +156,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("real");
         fs::create_dir_all(&vault).unwrap();
+        #[cfg(unix)]
         let link = dir.path().join("link");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&vault, &link).unwrap();

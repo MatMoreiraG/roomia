@@ -1,25 +1,34 @@
+#[cfg(unix)]
 use roomia_platform::fs::FileLock as _;
+#[cfg(unix)]
+use std::{collections::BTreeMap, fs::FileType, time::SystemTime};
 use std::{
-    collections::BTreeMap,
-    env,
-    fs::{self, FileType},
+    env, fs,
     path::{Path, PathBuf},
     process::Command,
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result, ensure};
-use chrono::{TimeDelta, Utc};
+#[cfg(unix)]
+use chrono::TimeDelta;
+use chrono::Utc;
+#[cfg(unix)]
 use roomia_core::{
     jobs::Status,
     quota::Reading,
-    room::Room,
-    view::{Mode, Options, RoomView, RoomsIndex, index_watch_paths, watch_paths},
+    view::{RoomsIndex, index_watch_paths, watch_paths},
 };
-use serde_json::{Value, json};
+use roomia_core::{
+    room::Room,
+    view::{Mode, Options, RoomView},
+};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
 
 #[cfg(unix)]
 #[test]
@@ -298,6 +307,7 @@ fn check_missing_account(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn tree(root: &Path) -> Result<BTreeMap<PathBuf, (FileType, u64, SystemTime)>> {
     fn walk(
         path: &Path,

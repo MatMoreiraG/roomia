@@ -3187,7 +3187,7 @@ impl ProcessLimits {
     }
 
     /// Short idle and exit-grace limits for tests of the end-of-job paths.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_grace(self, idle: Duration, result_grace: Duration) -> Self {
         Self {
             idle: Some(idle),
