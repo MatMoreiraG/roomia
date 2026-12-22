@@ -683,7 +683,8 @@ mod tests {
         );
         let own = BTreeSet::from([200, 201]);
 
-        let matched = match_pane_record(&[unrelated, gone, by_wrapper], &own).unwrap();
+        let running = [unrelated, gone, by_wrapper];
+        let matched = match_pane_record(&running, &own).unwrap();
         assert_eq!(matched.session.as_deref(), Some("s-live"));
         assert!(match_pane_record(&[], &own).is_none());
         assert!(match_pane_record(&[], &BTreeSet::new()).is_none());
