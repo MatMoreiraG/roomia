@@ -1281,6 +1281,8 @@ Headless Linux calls default to `/usr/bin/bwrap` with working user namespaces. T
 
 Set `sandbox` in an agent routing table in a trusted room to `"off"`, `"best-effort"` (fallback on setup failure) or `"required"` (the default). The native Claude, Codex and agy wrappers keep their own tool sandboxes and bind role-protected paths and Git metadata as needed. Codex gets a separate room as `--add-dir` only when the role sandbox mounts it writable (`Resolved::room_writable`): its own bubblewrap creates mount points such as `.aws` in every writable root, which fails on the read-only room of an isolated checkout (#79). The merge queue blocks a job whose diff only adds files in `.tmp*` folders or paths the room checkout ignores, with no other change. OpenCode also applies role tool rules and limits access to external directories through `OPENCODE_CONFIG_CONTENT`. `roomia open opencode` is interactive.
 
+Linux bubblewrap sandboxes (`crates/roomia-core/src/platform/linux.rs`, #248) mark inherited descriptors `>= 3` close-on-exec in the child before exec via `roomia_platform::process::close_extra_fds_on_exec`, leaving only stdin, stdout, stderr and `bind_codex_login`'s pinned `O_PATH` `--ro-bind-fd` (which `bwrap` consumes during mount setup). Every private `--tmpfs` mount repeats its own `--perms 0700` immediately before `--tmpfs` (or before `--size`).
+
 Headless configuration preserves permission objects and converts a string `permission` into a
 wildcard rule before applying role restrictions. Other non-object permission values are replaced
 with an empty object before the restrictions are applied.

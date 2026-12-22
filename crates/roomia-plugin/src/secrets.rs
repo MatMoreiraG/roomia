@@ -130,7 +130,10 @@ impl Copied {
 }
 
 fn copy_with(keyring: &dyn Keyring, old: &str, new: &str) -> Result<Copied> {
-    ensure!(old != new, "the old and the new keyring service are the same");
+    ensure!(
+        old != new,
+        "the old and the new keyring service are the same"
+    );
     let names = keyring.list(old)?;
     let mut copied = Copied {
         new_service: new.to_owned(),
@@ -407,8 +410,9 @@ mod backend {
             // Without the client nothing can have been stored through it.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => {
-                return Err(anyhow::Error::new(error)
-                    .context("starting the system Secret Service client"));
+                return Err(
+                    anyhow::Error::new(error).context("starting the system Secret Service client")
+                );
             }
         };
         let output = child
@@ -469,7 +473,10 @@ mod backend {
             .stderr(Stdio::null())
             .status()
             .context("starting the system Secret Service client")?;
-        ensure!(status.success(), "system keyring could not delete the secret");
+        ensure!(
+            status.success(),
+            "system keyring could not delete the secret"
+        );
         Ok(())
     }
 }
@@ -830,7 +837,11 @@ mod tests {
             keyring.value("new", "b").as_deref(),
             Some("someone else's value")
         );
-        assert_eq!(keyring.names("new"), ["b"], "the copy of a is removed again");
+        assert_eq!(
+            keyring.names("new"),
+            ["b"],
+            "the copy of a is removed again"
+        );
     }
 
     #[test]

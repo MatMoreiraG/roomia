@@ -696,9 +696,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     let mcp = |args: Value| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?.remove(0))
     };
-    let base = |task: &str| {
-        json!({"plan": "none", "reason": OUTSIDE_REASON, "task": task, "background": false})
-    };
+    let base = |task: &str| json!({"plan": "none", "reason": OUTSIDE_REASON, "task": task, "background": false});
     let open = |task: &str| -> Result<String> {
         let mut args = base(task);
         args["agent"] = "codex".into();
@@ -737,7 +735,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     assert_eq!(denied["result"]["isError"], true);
     let text = content(&denied);
     assert!(
-        text.contains("DENIED") && text.contains("round-trip limit") && text.contains("limit 1 round trips"),
+        text.contains("DENIED")
+            && text.contains("round-trip limit")
+            && text.contains("limit 1 round trips"),
         "{text}"
     );
 

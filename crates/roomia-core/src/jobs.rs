@@ -6126,7 +6126,10 @@ impl Jobs {
             job.label()
         );
         let limit = conversation.limit.saturating_add(by);
-        job.conversation = Some(Conversation { limit, ..conversation });
+        job.conversation = Some(Conversation {
+            limit,
+            ..conversation
+        });
         self.save(&job)?;
         Ok(limit)
     }
