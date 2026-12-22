@@ -888,6 +888,7 @@ mod process {
         }
     }
 
+    #[expect(dead_code, reason = "only Linux can signal another leader")]
     pub(super) enum Sent {
         Sent,
         Gone,
@@ -926,8 +927,6 @@ mod process {
         _run: &str,
         _signal: Signal,
     ) -> Result<Sent> {
-        // `Sent` exists for the caller's match; this platform never produces one.
-        let _ = (Sent::Sent, Sent::Gone);
         bail!("ending another leader needs Linux")
     }
 
