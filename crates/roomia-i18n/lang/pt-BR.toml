@@ -568,6 +568,7 @@
 "approvals.why_role" = "Ele solicita o papel {role}, acima do papel mais alto deste agente."
 "approvals.why_call_default" = "Isso substitui o modelo ou esforço padrão da conta {account}."
 "approvals.why_caps" = "Isso solicita um limite de tempo acima do padrão do papel {role}."
+"approvals.why_conversation_limit" = "Isso envia outro turno além do limite de trocas de uma conversa aberta."
 "approvals.why_effort" = "Isso solicita um esforço acima do esforço padrão da conta {account}."
 "approvals.why_other" = "Isso usa a conta {account}."
 "approvals.apply_to_all" = "Aplicar a todas as pendentes ({count})"
