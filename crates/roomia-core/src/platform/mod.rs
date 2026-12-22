@@ -231,17 +231,66 @@ pub(crate) struct SandboxPolicy<'a> {
 
 /// The check that no sandbox can write where roomia runs programs from outside it, shared by
 /// bubblewrap (Linux) and roomwrap (Windows, macOS), which take the same options.
-#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
 mod program_folders {
     use std::{
         ffi::OsStr,
+        fmt,
         path::{Path, PathBuf},
     };
 
-    use anyhow::{Result, bail};
+    use anyhow::Result;
+
+    use crate::roles::{EditScope, Resolved};
 
     /// What a mount option makes of a folder and all below it (`rw`, `ro` or `hidden`).
     pub(super) type Rule = (&'static str, PathBuf);
+
+    /// The sandbox would leave a program folder writable. Unlike a setup failure, this never
+    /// makes a `best-effort` call run without the sandbox, where even more is writable.
+    #[derive(Debug)]
+    pub(super) struct Refused {
+        dir: PathBuf,
+        writable: PathBuf,
+    }
+
+    impl fmt::Display for Refused {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "roomia looks in {} for programs it runs outside the sandbox, and {} would be \
+                 writable inside it, so a program put there could run outside the sandbox on the \
+                 next call; use a room and workspace that don't overlap that folder, or run \
+                 roomia from a folder the call can't write",
+                self.dir.display(),
+                self.writable.display()
+            )
+        }
+    }
+
+    impl std::error::Error for Refused {}
+
+    /// The error for a sandbox that could not be set up before its mounts were known: the refusal
+    /// when a writable `workspace` alone calls for it, so that no other failure hides it from a
+    /// `best-effort` call, else `error`.
+    pub(super) fn refusal_or(
+        error: anyhow::Error,
+        sandbox: &Path,
+        workspace: &Path,
+        role: Option<&Resolved>,
+    ) -> anyhow::Error {
+        if role.is_some_and(|role| role.capabilities.scope() != EditScope::Workspace) {
+            return error;
+        }
+        let workspace = workspace.as_os_str();
+        ensure_stay_read_only(sandbox, [OsStr::new("--bind"), workspace, workspace])
+            .err()
+            .filter(|refusal| refusal.is::<Refused>())
+            .unwrap_or(error)
+    }
 
     /// The folders roomia runs programs from outside the sandbox (its own, the sandbox tool's,
     /// Git's and every install folder searched, see `roomia_platform::programs`) must not be
@@ -294,14 +343,11 @@ mod program_folders {
                 .find_map(|(_, target)| writable_at(rules, target))
         };
         if let Some(target) = around.or_else(inside) {
-            bail!(
-                "roomia looks in {} for programs it runs outside the sandbox, and {} would be \
-                 writable inside it, so a program put there could run outside the sandbox on the \
-                 next call; use a room and workspace that don't overlap that folder, or run \
-                 roomia from a folder the call can't write",
-                dir.display(),
-                target.display()
-            );
+            return Err(Refused {
+                dir: dir.to_path_buf(),
+                writable: target.to_path_buf(),
+            }
+            .into());
         }
         Ok(())
     }
@@ -389,9 +435,10 @@ pub(crate) fn sandbox(
             "the OpenCode sandbox requires Linux, Windows or macOS"
         ))
     };
+    let best_effort = mode == SandboxMode::BestEffort;
     match result {
         Ok(wrap) => Ok(wrap(cmd)),
-        Err(_) if mode == SandboxMode::BestEffort => Ok(cmd),
+        Err(error) if best_effort && !error.is::<program_folders::Refused>() => Ok(cmd),
         Err(error) if policy.native => Err(error.context("provider role sandbox unavailable")),
         Err(error) => Err(error.context("OpenCode sandbox unavailable")),
     }
@@ -554,6 +601,50 @@ mod tests {
         assert_eq!(mem_available(meminfo), Some(4 << 30));
         assert_eq!(mem_available("MemTotal: 1 kB\n"), None);
         assert_eq!(mem_available("MemAvailable: lots\n"), None);
+    }
+
+    /// Here the program folder is the one roomia itself (the test) runs from.
+    #[test]
+    fn best_effort_refuses_a_writable_program_folder() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = roomia_platform::fs::canonicalize(temp.path())?;
+        let room = home.join("room");
+        let routing = room.join("routing.toml");
+        let exe = roomia_platform::fs::canonicalize(std::env::current_exe()?)?;
+        let own = exe.parent().unwrap();
+        let run = |mode: SandboxMode, setup_fails: bool| {
+            sandbox(
+                Command::new("opencode"),
+                &room,
+                own,
+                SandboxPolicy {
+                    routing: &routing,
+                    role: None,
+                    hooks: None,
+                    bus: None,
+                    native: false,
+                },
+                mode,
+                HomeMounts {
+                    home: &home,
+                    mode: SandboxHome::Real,
+                    hide: &[],
+                },
+                move || {
+                    anyhow::ensure!(!setup_fails, "fixture setup failure");
+                    Ok(Vec::new())
+                },
+            )
+        };
+        // Another failure on the way does not hide the refusal.
+        for setup_fails in [false, true] {
+            for mode in [SandboxMode::BestEffort, SandboxMode::Required] {
+                let error = run(mode, setup_fails).expect_err("a writable program folder");
+                assert!(error.is::<program_folders::Refused>(), "{error:#}");
+            }
+        }
+        assert_eq!(run(SandboxMode::Off, false)?.get_program(), "opencode");
+        Ok(())
     }
 
     #[test]

@@ -175,7 +175,11 @@ pub(super) fn prepare_sandbox(
     home: HomeMounts<'_>,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
-    let mounts = sandbox_command(room, workspace, policy, home, &writable_dirs()?)?;
+    let mounts = writable_dirs()
+        .and_then(|dirs| sandbox_command(room, workspace, policy, home, &dirs))
+        .map_err(|error| {
+            program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
+        })?;
     program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     // Probe with identical mounts before handing bwrap any worker arguments.
     let mut probe = Command::new(BWRAP);
@@ -2344,7 +2348,9 @@ mod tests {
         );
         let test = prepare_test_sandbox(own, home());
         for error in [call.err(), test.err()] {
-            let error = error.context("the sandbox was not refused")?.to_string();
+            let error = error.context("the sandbox was not refused")?;
+            assert!(error.is::<program_folders::Refused>(), "{error:#}");
+            let error = error.to_string();
             assert!(error.contains(&own.display().to_string()), "{error}");
             assert!(error.contains("outside the sandbox"), "{error}");
         }

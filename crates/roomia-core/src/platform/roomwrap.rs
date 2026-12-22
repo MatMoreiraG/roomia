@@ -155,8 +155,12 @@ pub(super) fn prepare_sandbox(
     home: HomeMounts<'_>,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
-    let roomwrap = roomwrap()?;
-    let mounts = sandbox_args(room, workspace, policy, home, &writable_dirs()?)?;
+    let roomwrap = roomwrap().map_err(|error| {
+        program_folders::refusal_or(error, Path::new(os::BINARY), workspace, policy.role)
+    })?;
+    let mounts = writable_dirs()
+        .and_then(|dirs| sandbox_args(room, workspace, policy, home, &dirs))
+        .map_err(|error| program_folders::refusal_or(error, &roomwrap, workspace, policy.role))?;
     program_folders::ensure_stay_read_only(&roomwrap, mounts.options())?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd| wrap(&roomwrap, &mounts, cmd))
