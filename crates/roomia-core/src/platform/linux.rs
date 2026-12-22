@@ -674,7 +674,7 @@ fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Resu
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.nlink() == 1 && meta.len() <= 1024 * 1024,
-        "unsafe or oversized Codex login file"
+        "unsafe or oversized Codex account file"
     );
     wrapper
         .arg("--ro-bind-fd")
