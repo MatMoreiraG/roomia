@@ -654,34 +654,20 @@ pub(crate) const ROOMIA_VARS: &[&str] = &[
 
 /// What an adapter's own CLI reads besides [`BASE_ENV`]: the prefixes of its provider's own
 /// namespace, and single names where a prefix would reach other services' secrets
-/// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). OpenCode and a local model get no
-/// provider's key: a paid provider set up in OpenCode gets its key from the instance's `env`.
+/// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). None of them passes a login: roomia never
+/// hands a CLI a key or token from the caller's environment ([`names_a_login`]). Each CLI signs in
+/// with its own login; an API key is used through OpenCode, which keeps it itself.
 pub(crate) fn adapter_env_allow(
     adapter: &str,
 ) -> (&'static [&'static str], &'static [&'static str]) {
     match adapter {
         "claude" => (&["CLAUDE_", "ANTHROPIC_"], &[]),
         "codex" => (&["CODEX_", "OPENAI_"], &[]),
-        "agy" => (
-            &["GEMINI_"],
-            &[
-                "GOOGLE_API_KEY",
-                "GOOGLE_CLOUD_PROJECT",
-                "GOOGLE_CLOUD_LOCATION",
-                "GOOGLE_GENAI_USE_VERTEXAI",
-                "GOOGLE_APPLICATION_CREDENTIALS",
-            ],
-        ),
+        "agy" => (&["GEMINI_"], &[]),
         // Its login can live in the desktop keyring, reached over the session bus.
         "copilot" => (
             &["COPILOT_"],
-            &[
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "GH_HOST",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "XDG_RUNTIME_DIR",
-            ],
+            &["GH_HOST", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"],
         ),
         "opencode" => (&["OPENCODE_"], &[]),
         "local" => (
@@ -699,8 +685,9 @@ pub(crate) fn adapter_env_allow(
 }
 
 /// Variables that hold one URL roomia passes on for everyone (proxies, Rust's download mirrors),
-/// which may carry a user name and password. An adapter's own variables are its login and pass
-/// as they are.
+/// which may carry a user name and password. Any other `*_URL` or `*_HOST` that passes, such as
+/// Copilot's `GH_HOST`, is checked the same way, and also dropped when it has a query, which can
+/// carry a key.
 const URL_VARS: &[&str] = &[
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -730,10 +717,15 @@ fn without_userinfo(url: &str) -> Option<String> {
 /// before its host, and is dropped (`None`) when an `@` is still left (a password with an
 /// unencoded `/`, `?` or `#`) or it isn't text. `Some(None)` keeps the value as it is.
 fn passed_value(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> Option<Option<String>> {
-    if !URL_VARS.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+    let upper = key.to_string_lossy().to_ascii_uppercase();
+    let address = upper.ends_with("_URL") || upper.ends_with("_HOST");
+    if !URL_VARS.contains(&upper.as_str()) && !address {
         return Some(None);
     }
     let text = value.to_str()?;
+    if address && !URL_VARS.contains(&upper.as_str()) && text.contains('?') {
+        return None;
+    }
     match without_userinfo(text) {
         Some(clean) if !clean.contains('@') => Some(Some(clean)),
         None if !text.contains('@') => Some(None),
@@ -809,9 +801,57 @@ fn same_var(a: &std::ffi::OsStr, b: &std::ffi::OsStr, windows: bool) -> bool {
     }
 }
 
+/// Whether a variable may hold a login or point a CLI at another way to sign in. Its name holds
+/// one of [`LOGIN_WORDS`] anywhere (`ANTHROPIC_APIKEY` and `OPENAI_BEARER` as much as
+/// `ANTHROPIC_API_KEY`), or it is one of [`LOGIN_SETTINGS`]: a gateway, Bedrock, Vertex or
+/// Foundry setup is an API key's world, which roomia leaves to OpenCode. The few settings in
+/// [`SETTINGS_WITH_LOGIN_WORDS`] pass all the same.
+fn names_a_login(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if SETTINGS_WITH_LOGIN_WORDS.contains(&upper.as_str()) {
+        return false;
+    }
+    // `PATH` is a file's place, never a login (`CLAUDE_CODE_GIT_BASH_PATH`).
+    let words = upper.replace("PATH", "_");
+    LOGIN_WORDS.iter().any(|word| words.contains(word)) || LOGIN_SETTINGS.contains(&upper.as_str())
+}
+
+/// Parts of a variable name that mark a login.
+const LOGIN_WORDS: &[&str] = &[
+    "KEY", "TOKEN", "SECRET", "PASS", "AUTH", "BEARER", "CRED", "COOKIE", "SESSION", "PRIVATE",
+    "HEADER", "PAT",
+];
+
+/// Settings that send a CLI to an API gateway or a cloud account instead of its own login.
+const LOGIN_SETTINGS: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORGANIZATION",
+    "OPENAI_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+];
+
+/// Plain settings whose names happen to hold a login word.
+const SETTINGS_WITH_LOGIN_WORDS: &[&str] = &[
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
+    // Where the desktop keyring's bus is, not a login.
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
 /// Whether the inherited variable `key` may stay: it is on `BASE_ENV`, starts with one of
-/// `prefixes` (an empty one matches nothing), is one of `names` or was set on the command. On
-/// Windows names compare without case.
+/// `prefixes` (an empty one matches nothing) or is one of `names`, and does not hold a login
+/// ([`names_a_login`]), or was set on the command. On Windows names compare without case.
 fn env_allowed(
     key: &std::ffi::OsStr,
     prefixes: &[&str],
@@ -823,21 +863,22 @@ fn env_allowed(
         .iter()
         .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
         || key.to_str().is_some_and(|key| {
-            prefixes
-                .iter()
-                .filter(|prefix| !prefix.is_empty())
-                .any(|prefix| {
-                    if windows {
-                        key.get(..prefix.len())
-                            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-                    } else {
-                        key.starts_with(prefix)
-                    }
-                })
+            !names_a_login(key)
+                && (prefixes
+                    .iter()
+                    .filter(|prefix| !prefix.is_empty())
+                    .any(|prefix| {
+                        if windows {
+                            key.get(..prefix.len())
+                                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                        } else {
+                            key.starts_with(prefix)
+                        }
+                    })
+                    || names
+                        .iter()
+                        .any(|name| same_var(key.as_ref(), std::ffi::OsStr::new(name), windows)))
         })
-        || names
-            .iter()
-            .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
         || explicit.iter().any(|name| same_var(key, name, windows))
 }
 
@@ -1008,8 +1049,8 @@ impl Config {
         let (prefixes, names) = adapter_env_allow(adapter);
         let names: Vec<&str> = names.iter().chain(ROOMIA_VARS).copied().collect();
         // Another account's directory gets none of the provider variables of the session roomia
-        // runs in (its sign-ins, gateway, Bedrock or Vertex settings), only what the account sets
-        // in `env` below. The primary's own directory keeps them.
+        // runs in, only what the account sets in `env` below. No directory gets a login from
+        // the session ([`names_a_login`]).
         let other_account = self.config_dir.as_deref().is_some_and(|dir| {
             let dir = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
             quota::primary_dir(adapter).as_deref() != Some(dir.as_path())
@@ -3752,6 +3793,64 @@ mod tests {
     }
 
     #[test]
+    fn no_login_passes_from_the_callers_environment() {
+        let allowed = |key: &str, adapter: &str| {
+            let (prefixes, names) = adapter_env_allow(adapter);
+            env_allowed(std::ffi::OsStr::new(key), prefixes, names, &[], false)
+        };
+        for (key, adapter) in [
+            ("ANTHROPIC_API_KEY", "claude"),
+            ("ANTHROPIC_AUTH_TOKEN", "claude"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "claude"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "claude"),
+            ("OPENAI_API_KEY", "codex"),
+            ("CODEX_API_KEY", "codex"),
+            ("GEMINI_API_KEY", "agy"),
+            ("GOOGLE_API_KEY", "agy"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "agy"),
+            ("GH_TOKEN", "copilot"),
+            ("GITHUB_TOKEN", "copilot"),
+            ("COPILOT_GITHUB_TOKEN", "copilot"),
+            ("CURSOR_API_KEY", "cursor"),
+            ("DEVIN_API_KEY", "devin"),
+            ("ANTHROPIC_APIKEY", "claude"),
+            ("CLAUDE_CODE_OAUTHTOKEN", "claude"),
+            ("ANTHROPIC_BASE_URL", "claude"),
+            ("CLAUDE_CODE_USE_BEDROCK", "claude"),
+            ("OPENAI_BEARER", "codex"),
+            ("OPENAI_ACCESSKEY", "codex"),
+            ("CODEX_KEY2", "codex"),
+            ("OPENAI_BASE_URL", "codex"),
+            ("GEMINI_PRIVATE", "agy"),
+            ("GOOGLE_GENAI_USE_VERTEXAI", "agy"),
+            ("COPILOT_GH_SESSION", "copilot"),
+            ("CURSOR_SESSION", "cursor"),
+            ("DEVIN_PASS", "devin"),
+        ] {
+            assert!(!allowed(key, adapter), "{key} reached {adapter}");
+        }
+        for (key, adapter) in [
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "claude"),
+            ("ANTHROPIC_MODEL", "claude"),
+            ("CODEX_HOME", "codex"),
+            ("GEMINI_MODEL", "agy"),
+            ("CLAUDE_CODE_GIT_BASH_PATH", "claude"),
+            ("GH_HOST", "copilot"),
+        ] {
+            assert!(allowed(key, adapter), "{key} was dropped for {adapter}");
+        }
+        let value = |key: &str, value: &str| {
+            passed_value(std::ffi::OsStr::new(key), std::ffi::OsStr::new(value))
+        };
+        assert_eq!(value("GH_HOST", "github.example"), Some(None));
+        assert_eq!(
+            value("GH_HOST", "https://u:sk@github.example"),
+            Some(Some("https://github.example".into()))
+        );
+        assert_eq!(value("CODEX_PROXY_URL", "https://gw.example/?key=sk"), None);
+    }
+
+    #[test]
     fn windows_variable_names_compare_without_case() {
         let os = |name: &str| std::ffi::OsString::from(name);
         let prefixes = ["CLAUDE_"];
@@ -3881,12 +3980,13 @@ mod tests {
             ("RUSTUP_DIST_SERVER", "https://mirror.invalid", Some(None)),
             // A password holding `://` is no scheme.
             ("https_proxy", "user:pw://x@proxy.invalid:3128", None),
-            // An adapter's own variables are its login and pass as they are, JSON included.
+            // Any address loses its user name and password too, and one with a query is dropped.
             (
                 "ANTHROPIC_BASE_URL",
                 "https://u:p@litellm.invalid/v1",
-                Some(None),
+                Some(Some("https://litellm.invalid/v1")),
             ),
+            ("OPENAI_BASE_URL", "https://gw.invalid/v1?key=secret", None),
             (
                 "OPENCODE_CONFIG_CONTENT",
                 r#"{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:8080"}}"#,
@@ -4063,7 +4163,7 @@ mod tests {
                 "{name}:\n{out}"
             );
         }
-        // The primary's own directory keeps the session's sign-in.
+        // The primary's own directory doesn't get the session's sign-in either: no login passes.
         if let Some(dir) = quota::primary_dir("claude") {
             let mut primary = printer();
             Config {
@@ -4071,7 +4171,7 @@ mod tests {
                 ..Config::default()
             }
             .env_args(&mut primary, "claude");
-            assert!(run(&mut primary).contains("secret-oauth"));
+            assert!(!run(&mut primary).contains("secret-oauth"));
         }
     }
 

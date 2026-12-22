@@ -61,7 +61,8 @@ const PROMPT_DONE: &str = "org.freedesktop.Secret.Prompt.Completed@/org/freedesk
 const MISSING_PROXY: &str = "this CLI keeps its login in the desktop keyring, which the sandbox \
     reaches only through xdg-dbus-proxy. Install it (`apt install xdg-dbus-proxy`, \
     `pacman -S xdg-dbus-proxy`, `dnf install xdg-dbus-proxy`).";
-const COPILOT_TOKENS: [&str; 3] = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
+/// Where roomia hands Copilot the token it read from the keyring.
+const COPILOT_TOKEN: &str = "COPILOT_GITHUB_TOKEN";
 
 /// Where the sandbox keeps its own runtime folder and, when the agent gets one, the keyring bus.
 pub(crate) fn runtime_dir() -> PathBuf {
@@ -70,53 +71,31 @@ pub(crate) fn runtime_dir() -> PathBuf {
 }
 
 /// Whether `agent` needs the keyring proxy in the sandbox. Copilot gets its token from the
-/// keyring here when it has none in its environment, and needs the proxy only when that fails.
+/// keyring here, and needs the proxy only when that fails. A token or key in the caller's
+/// environment never reaches a CLI, so it doesn't count.
 ///
-/// agy with no API key in its environment has no other login, so a missing xdg-dbus-proxy is
-/// an error for it rather than a call that fails as logged out.
+/// agy has no other login, so a missing xdg-dbus-proxy is an error for it rather than a call
+/// that fails as logged out.
 pub(crate) fn needs_proxy(agent: &str, cmd: &mut Command) -> Result<bool> {
-    let value = |cmd: &Command, name: &str| {
-        match cmd.get_envs().find(|(key, _)| *key == name) {
-            Some((_, value)) => value.map(OsStr::to_owned),
-            None => std::env::var_os(name),
-        }
-        .filter(|value| !value.is_empty())
-    };
     Ok(match agent {
         "agy" => {
-            let api_key = [
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "GOOGLE_APPLICATION_CREDENTIALS",
-            ]
-            .iter()
-            .any(|name| value(cmd, name).is_some());
             ensure!(
-                api_key || session_bus().is_none() || proxy_program().is_some(),
+                session_bus().is_none() || proxy_program().is_some(),
                 "{MISSING_PROXY}"
             );
             true
         }
         "copilot" => {
-            let value = |name: &str| {
-                match cmd.get_envs().find(|(key, _)| *key == name) {
-                    Some((_, value)) => value.map(OsStr::to_owned),
-                    None => std::env::var_os(name),
-                }
-                .filter(|value| !value.is_empty())
-            };
-            // Copilot reads COPILOT_GITHUB_TOKEN first. `gh`'s classic token in GH_TOKEN or
-            // GITHUB_TOKEN is one Copilot rejects, so it doesn't count.
-            if value(COPILOT_TOKENS[0]).is_some()
-                || COPILOT_TOKENS[1..].iter().any(|name| {
-                    value(name).is_some_and(|value| value.to_str().is_some_and(is_token))
-                })
+            // One set on the command is roomia's own handover; the caller's never reaches Copilot.
+            if cmd
+                .get_envs()
+                .any(|(key, value)| key == COPILOT_TOKEN && value.is_some_and(|v| !v.is_empty()))
             {
                 return Ok(false);
             }
             match copilot_token() {
                 Some(token) => {
-                    cmd.env(COPILOT_TOKENS[0], token);
+                    cmd.env(COPILOT_TOKEN, token);
                     false
                 }
                 None => true,
@@ -402,12 +381,10 @@ mod tests {
     }
 
     #[test]
-    fn a_usable_token_in_the_environment_is_left_alone() {
-        for name in COPILOT_TOKENS {
-            let mut cmd = Command::new("copilot");
-            cmd.env(name, "github_pat_x");
-            assert!(!needs_proxy("copilot", &mut cmd).unwrap());
-            assert_eq!(cmd.get_envs().count(), 1, "{name}");
-        }
+    fn roomias_own_handover_is_left_alone() {
+        let mut cmd = Command::new("copilot");
+        cmd.env(COPILOT_TOKEN, "github_pat_x");
+        assert!(!needs_proxy("copilot", &mut cmd).unwrap());
+        assert_eq!(cmd.get_envs().count(), 1);
     }
 }
