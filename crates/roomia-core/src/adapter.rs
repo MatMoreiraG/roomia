@@ -1424,7 +1424,10 @@ fn checkout_call_config(
         let account = crate::accounts::find(login)?
             .with_context(|| format!("account {login} no longer exists"))?;
         // roomia reads and keeps no login: an account set up with a saved token or key must
-        // sign in again with its CLI's own login.
+        // sign in again with its CLI's own login. Its old saved file goes, unread.
+        if account.auth != "login" {
+            let _ = crate::accounts::drop_old_secret(&account.dir);
+        }
         anyhow::ensure!(
             account.auth == "login",
             "account {login} was set up with a saved {}; roomia no longer reads or keeps one. \

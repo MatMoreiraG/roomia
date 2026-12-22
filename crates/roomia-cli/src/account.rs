@@ -27,16 +27,15 @@ use crate::providers::{claude_code, codex};
 const NOTICE: &str = "Use an account you own. roomia does not share or pool logins between people; \
 each instance is one of your own subscriptions or API accounts.";
 
-/// Where roomia once kept a token or API key typed in for an account. It no longer reads or keeps
-/// any login: an account that still has one is signed in again with the CLI's own login.
-const OLD_SECRET: &str = ".roomia-secret";
-
 const NO_SAVED_LOGIN: &str = "roomia no longer reads or keeps a token or API key: an account \
 signs in only with its CLI's own login (your subscription). For Anthropic's API, use OpenCode.";
 
 /// Environment for the child process only: the account's config directory, where its CLI keeps
 /// its own login.
 pub fn env(account: &Account) -> Result<Vec<(String, String)>> {
+    if account.auth != "login" {
+        let _ = roomia_core::accounts::drop_old_secret(&account.dir);
+    }
     ensure!(
         account.auth == "login",
         "account {} was set up with a saved {}. {NO_SAVED_LOGIN} Run `roomia account login {}` \
@@ -275,18 +274,16 @@ fn sign_in(account: &Account) -> Result<()> {
     if account.service != "opencode" {
         check_service(&account.service)?;
     }
+    // Any file an older version kept a pasted token or key in goes first, unread, whatever the
+    // account says, so a failed delete leaves the account to be signed in again.
+    roomia_core::accounts::drop_old_secret(&dir)
+        .with_context(|| format!("could not delete the old saved login of {name}"))?;
     if account.auth != "login" {
         let mut map = raw()?;
         if let Some(entry) = map.get_mut(name.as_str()) {
             entry["auth"] = "login".into();
         }
         save(&map)?;
-        match fs::remove_file(dir.join(OLD_SECRET)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error.into());
-            }
-            _ => {}
-        }
         println!("{name}: {NO_SAVED_LOGIN} Its saved one was deleted; signing in now.");
     }
     println!(
@@ -553,9 +550,18 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
             map.get_mut(name.as_str()).unwrap()["auth"] = "key".into();
             save(&map).unwrap();
             let account = resolve(&name).unwrap();
-            fs::write(account.dir.join(OLD_SECRET), "sk-never-read").unwrap();
+            fs::write(account.dir.join(".roomia-secret"), "sk-never-read").unwrap();
             let error = env(&account).unwrap_err().to_string();
             assert!(error.contains("account login") && !error.contains("sk-never-read"));
+            assert!(
+                !account.dir.join(".roomia-secret").exists(),
+                "deleted unread"
+            );
+            // A delete that fails keeps the account refused.
+            fs::create_dir(account.dir.join(".roomia-secret")).unwrap();
+            fs::write(account.dir.join(".roomia-secret/x"), "").unwrap();
+            assert!(sign_in(&account).is_err());
+            assert_eq!(resolve(&name).unwrap().auth, "key");
         });
     }
 
@@ -653,7 +659,11 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
         let dir = tempfile::tempdir().unwrap();
         let account_dir = dir.path().join("account");
         fs::create_dir(&account_dir).unwrap();
-        fs::write(account_dir.join(OLD_SECRET), "never-print-this-secret").unwrap();
+        fs::write(
+            account_dir.join(".roomia-secret"),
+            "never-print-this-secret",
+        )
+        .unwrap();
         let account = Account {
             name: "claude2".into(),
             service: "claude".into(),

@@ -73,6 +73,17 @@ fn raw_in(path: &Path) -> Result<Map<String, Value>> {
 /// Every registered account. A corrupt or unreadable accounts.json gives none, with a warning
 /// on stderr (once per run) naming the file, so a broken registry is never silent; [`find`]
 /// returns the error itself.
+/// Delete, unread, the file where older roomia versions kept a pasted token or API key in an
+/// account's folder. roomia no longer reads or keeps one; a symlink there is removed, not
+/// followed.
+pub fn drop_old_secret(dir: &Path) -> std::io::Result<()> {
+    const OLD_SECRET: &str = ".roomia-secret";
+    match fs::remove_file(dir.join(OLD_SECRET)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 pub fn all() -> Vec<Account> {
     let path = match store() {
         Ok(path) => path,
