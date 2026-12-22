@@ -5971,6 +5971,8 @@ pub(crate) mod tests {
     /// `set_snapshot` is O(1) (it swaps an `Arc`), so the snapshot is built before the timer
     /// starts: in the app `Snapshot::new` runs on the background executor (`memory_read::refresh`).
     /// The plan's target is `set_snapshot` <= 0.1 ms at every size.
+    /// "UI total" is only those three calls: the view's `prepare_map_level`, which the UI thread
+    /// also pays after an apply, is not in it (`t54_scale_check_5k_and_50k` times it).
     /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml set_snapshot_sync_graph_cost -- --ignored --nocapture`.
     #[test]
     #[ignore]
