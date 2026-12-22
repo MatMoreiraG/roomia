@@ -205,6 +205,7 @@ pub(crate) fn command(
     channel: impl Into<Channel>,
     session: &SessionArgs,
     run: &str,
+    context: Option<&Path>,
 ) -> Result<Command> {
     configure(
         base(lead),
@@ -216,11 +217,14 @@ pub(crate) fn command(
         channel.into(),
         session,
         run,
+        context,
     )
 }
 
 /// The interactive CLI command for `lead` in the verified `cwd`, with `exe` as roomia's
-/// MCP server. For Claude Code, `channel` is the result of `job_channel::prepare`.
+/// MCP server. For Claude Code, `channel` is the result of `job_channel::prepare`. `context` is
+/// the leader's startup context directory (kept for the whole run), which some providers fill
+/// for this launch only.
 #[allow(clippy::too_many_arguments)]
 pub fn command_in(
     lead: &Lead,
@@ -232,6 +236,7 @@ pub fn command_in(
     channel: impl Into<Channel>,
     session: &SessionArgs,
     run: &str,
+    context: Option<&Path>,
 ) -> Result<Command> {
     configure(
         base_command(lead, cwd),
@@ -243,6 +248,7 @@ pub fn command_in(
         channel.into(),
         session,
         run,
+        context,
     )
 }
 
@@ -257,6 +263,7 @@ fn configure(
     channel: Channel,
     session: &SessionArgs,
     run: &str,
+    context: Option<&Path>,
 ) -> Result<Command> {
     let service = lead.service.as_str();
     cmd.args(&session.subcommand);
@@ -272,7 +279,16 @@ fn configure(
         "opencode" => providers::opencode::lead::configure(&mut cmd, &server)?,
         "copilot" => providers::copilot::lead::configure(&mut cmd, &server),
         "agy" => providers::agy::lead::setup(home, &server)?,
-        "devin" => providers::devin::lead::configure(&mut cmd),
+        "devin" => {
+            // Devin reads MCP servers from `mcp_config.json` under XDG_CONFIG_HOME; this launch
+            // gets a scratch config home that links the user's entries and adds roomia's.
+            let dir = context.context("the leader's startup context directory is missing")?;
+            let source = env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            providers::devin::lead::configure(&mut cmd, &server, dir, &source)?;
+        }
         other => bail!("roomia lead cannot start {other}"),
     }
     cmd.args(extra);
@@ -316,7 +332,7 @@ pub fn run(
         Channel::Off
     };
     let run = leaders::new_run_id();
-    let context = matches!(lead.service.as_str(), "agy" | "copilot")
+    let context = matches!(lead.service.as_str(), "agy" | "copilot" | "devin")
         .then(|| tempfile::Builder::new().prefix("roomia-leader-").tempdir())
         .transpose()
         .context("could not create the leader's startup context directory")?;
@@ -343,6 +359,7 @@ pub fn run(
         channel,
         &session,
         &run,
+        context.as_ref().map(|dir| dir.path()),
     )?;
     if let Some(dir) = context.as_ref().filter(|_| lead.service == "copilot") {
         providers::copilot::lead::startup_context(
@@ -369,7 +386,27 @@ pub fn run(
         store,
         &run,
     )?;
-    drop(context);
+    // Devin's launch ran with a scratch XDG config home; hand back what the session changed
+    // before the folder is dropped. On failure keep the folder so nothing is lost silently.
+    let mut keep_context = false;
+    if lead.service == "devin"
+        && let Some(dir) = &context
+        && let Err(error) = providers::devin::lead::write_back(dir.path())
+    {
+        eprintln!("roomia: could not write the Devin leader's config changes back: {error:#}");
+        eprintln!(
+            "roomia: the scratch config home is kept at {}",
+            dir.path().display()
+        );
+        keep_context = true;
+    }
+    if keep_context {
+        if let Some(dir) = context {
+            let _ = dir.keep();
+        }
+    } else {
+        drop(context);
+    }
     std::process::exit(code)
 }
 
@@ -737,6 +774,7 @@ mod tests {
             false,
             &session,
             "run",
+            None,
         )
         .unwrap();
         assert_eq!(cmd.get_current_dir(), Some(inside.as_path()));
@@ -749,6 +787,7 @@ mod tests {
             false,
             &session,
             "run",
+            None,
         )
         .unwrap();
         assert_eq!(plain.get_current_dir(), None);
