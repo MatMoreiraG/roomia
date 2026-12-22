@@ -13,9 +13,6 @@ use std::{
 
 use regex::{Regex, RegexSet};
 
-#[cfg(target_os = "linux")]
-pub(super) use copies::Copies;
-
 /// A git config is a few kilobytes; a larger file is withheld whole rather than read.
 const MAX_SIZE: u64 = 1024 * 1024;
 
@@ -558,78 +555,6 @@ fn render(entries: &[&Entry]) -> Vec<u8> {
         out.push(b'\n');
     }
     out
-}
-
-/// The cleaned copies as bubblewrap takes them.
-#[cfg(target_os = "linux")]
-mod copies {
-    use std::{
-        ffi::CString,
-        fs::File,
-        io::{self, Write},
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::process::CommandExt,
-        },
-        process::Command,
-        sync::Arc,
-    };
-
-    use anyhow::{Context, Result};
-    use nix::libc;
-
-    use super::Found;
-
-    /// Files in memory: they have no path an agent could write, and are gone with the last
-    /// process that holds them, however it ends.
-    #[derive(Default)]
-    pub(in crate::platform) struct Copies(Vec<Arc<File>>);
-
-    impl Copies {
-        /// Mounts a cleaned copy over each of `files`, read-only. Every command started with
-        /// these mounts needs [`Copies::attach`].
-        pub(in crate::platform) fn mount(mounts: &mut Command, files: &[Found]) -> Result<Self> {
-            let mut copies = Self::default();
-            for file in files {
-                // SAFETY: the name is a C string.
-                let fd = unsafe { libc::memfd_create(c"git-config".as_ptr(), libc::MFD_CLOEXEC) };
-                if fd == -1 {
-                    return Err(io::Error::last_os_error())
-                        .context("could not make a cleaned copy of the git config");
-                }
-                // SAFETY: the descriptor is new, so nothing else owns it.
-                let mut copy = unsafe { File::from_raw_fd(fd) };
-                copy.write_all(&file.text)?;
-                mounts
-                    .arg("--ro-bind-data")
-                    .arg(fd.to_string())
-                    .arg(&file.path);
-                copies.0.push(Arc::new(copy));
-            }
-            Ok(copies)
-        }
-
-        /// Hands the copies to `cmd`'s child, after roomia's own descriptor cleanup. bwrap reads
-        /// a descriptor to its end, so each child opens the file again, at its start.
-        pub(in crate::platform) fn attach(&self, cmd: &mut Command) {
-            for copy in &self.0 {
-                let copy = Arc::clone(copy);
-                let path = CString::new(format!("/proc/self/fd/{}", copy.as_raw_fd()))
-                    .expect("a number holds no NUL");
-                // SAFETY: only open and dup2 run after fork, on a descriptor the closure keeps
-                // open and a string made before.
-                unsafe {
-                    cmd.pre_exec(move || {
-                        let own = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-                        if own == -1 || libc::dup2(own, copy.as_raw_fd()) == -1 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
 use std::{
-    ffi::OsStr,
+    ffi::{CString, OsStr},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 
@@ -15,7 +16,7 @@ use nix::{
 
 use super::{
     HomeMounts, Platform, SandboxHome, SandboxPolicy,
-    git_config::{self, Copies, Cover},
+    git_config::{self, Cover},
     keyring::Proxy,
     program_folders,
 };
@@ -255,6 +256,61 @@ fn clean_git_config(mounts: &mut Command, home: &Path, cover: Cover) -> Result<C
         git_config::shows(mounts.get_args(), path)
     });
     Copies::mount(mounts, &files)
+}
+
+/// The cleaned git config files, in memory: they have no path an agent could write, and are gone
+/// with the last process that holds them, however it ends.
+#[derive(Default)]
+struct Copies(Vec<Arc<fs::File>>);
+
+impl Copies {
+    /// Mounts a cleaned copy over each of `files`, read-only. Every command started with these
+    /// mounts needs [`Copies::attach`].
+    fn mount(mounts: &mut Command, files: &[git_config::Found]) -> Result<Self> {
+        use std::{io::Write, os::fd::FromRawFd};
+
+        let mut copies = Self::default();
+        for file in files {
+            // SAFETY: the name is a C string.
+            let fd = unsafe { libc::memfd_create(c"git-config".as_ptr(), libc::MFD_CLOEXEC) };
+            if fd == -1 {
+                return Err(io::Error::last_os_error())
+                    .context("could not make a cleaned copy of the git config");
+            }
+            // SAFETY: the descriptor is new, so nothing else owns it.
+            let mut copy = unsafe { fs::File::from_raw_fd(fd) };
+            copy.write_all(&file.text)?;
+            mounts
+                .arg("--ro-bind-data")
+                .arg(fd.to_string())
+                .arg(&file.path);
+            copies.0.push(Arc::new(copy));
+        }
+        Ok(copies)
+    }
+
+    /// Hands the copies to `cmd`'s child, after roomia's own descriptor cleanup. bwrap reads a
+    /// descriptor to its end, so each child opens the file again, at its start.
+    fn attach(&self, cmd: &mut Command) {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+
+        for copy in &self.0 {
+            let copy = Arc::clone(copy);
+            let path = CString::new(format!("/proc/self/fd/{}", copy.as_raw_fd()))
+                .expect("a number holds no NUL");
+            // SAFETY: only open and dup2 run after fork, on a descriptor the closure keeps open
+            // and a string made before.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let own = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                    if own == -1 || libc::dup2(own, copy.as_raw_fd()) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
 }
 
 /// The files to mask among the session bus `sockets`: a private /run hides those in it, and a
