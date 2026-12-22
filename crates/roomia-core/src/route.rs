@@ -225,7 +225,8 @@ pub const MIN_CONVERSATION_ROUND_TRIPS: u32 = 1;
 pub const MAX_CONVERSATION_ROUND_TRIPS: u32 = 200;
 
 /// What happens when a conversation reaches its `conversation_round_trips` limit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConversationOnLimit {
     /// Stop the conversation when the limit is reached.
     #[default]

@@ -469,6 +469,9 @@ mod tests {
             effort: None,
             error: None,
             merge: None,
+            chair_freed: None,
+            stopping: false,
+            conversation: None,
         }
     }
 

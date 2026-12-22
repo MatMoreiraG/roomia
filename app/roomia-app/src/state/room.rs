@@ -13,7 +13,7 @@ use roomia_core::{
     jobs::Status,
     leaders::LastSession,
     quota::{FreeAllowance, Limit, ProviderState, Reading, Window},
-    view::{AccountQuota, JobView, LeaderView, LocalView, RoomView},
+    view::{AccountQuota, Conversation, JobView, LeaderView, LocalView, RoomView},
 };
 
 use super::merge::MergeSummary;
@@ -229,13 +229,17 @@ pub struct JobLine {
     /// Core's phase text of a running or merging job: `queued behind JOBID`, `testing
     /// crates/x`, `fixing round 2 (120k tokens)`, `merging`.
     pub phase: Option<String>,
+    /// Multi-turn conversation holding the job's chair between turns (#249).
+    pub conversation: Option<Conversation>,
 }
 
 impl JobLine {
-    /// Whether this job holds its chair now (see [`JobState::holds_chair`]), blocked ones
-    /// included. A dismissed job never does (issue 102).
+    /// Whether this job holds its chair now (see [`JobState::holds_chair`]), blocked and open
+    /// conversation ones included. A dismissed job never does (issue 102).
     pub fn holds_chair(&self) -> bool {
-        self.chair.is_some() && !self.chair_freed && self.state.holds_chair(self.phase.as_deref())
+        self.chair.is_some()
+            && !self.chair_freed
+            && (self.state.holds_chair(self.phase.as_deref()) || self.conversation.is_some())
     }
 
     /// Whether this job holds its chair while the check gate tests its work.
@@ -278,6 +282,7 @@ impl JobLine {
             finished: job.finished,
             chair_freed: job.chair_freed,
             phase: job.phase.clone(),
+            conversation: job.conversation,
         }
     }
 }
@@ -300,7 +305,13 @@ fn assign_chairs(chairs_total: usize, live: &[JobLine], finished: &[JobLine]) ->
                 finished
                     .iter()
                     .filter(on)
-                    .max_by(|a, b| a.finished.cmp(&b.finished).then_with(|| a.id.cmp(&b.id)))
+                    .max_by(|a, b| {
+                        a.conversation
+                            .is_some()
+                            .cmp(&b.conversation.is_some())
+                            .then_with(|| a.finished.cmp(&b.finished))
+                            .then_with(|| a.id.cmp(&b.id))
+                    })
             })
     };
     // A freed result does not bring back an older one, as core's `chair_results` does for a
@@ -1108,6 +1119,7 @@ mod tests {
             shell_deviations: None,
             access: None,
             file_wait: None,
+            conversation: None,
         }
     }
 

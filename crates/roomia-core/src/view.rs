@@ -35,6 +35,7 @@ mod watch;
 
 pub use crate::{
     adapters::opencode::ModelClasses,
+    jobs::Conversation,
     landed_outside::{OutsideKind, OutsideLanding},
     merge_queue::{
         MergeQueueView, OutsideMerge, ParkedMerge, QueueHead, QueuedMerge, QueuedState, job_changes,
@@ -174,6 +175,9 @@ pub struct JobView {
     /// A queued job waiting only for the files of another job (#227).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_wait: Option<FileWait>,
+    /// Multi-turn conversation holding the job's chair between turns (#249).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<Conversation>,
 }
 
 /// One job of a conversation: a session continued over several jobs reads as one history.
@@ -220,6 +224,11 @@ pub struct UsageChange {
 }
 
 impl JobView {
+    /// Whether this job holds its chair for an open conversation (#249).
+    pub fn holds_conversation_chair(&self) -> bool {
+        self.conversation.is_some() && self.chair.is_some() && !self.chair_freed
+    }
+
     /// The job's elapsed seconds at `now`, as the status line counts them.
     pub fn elapsed(&self, now: DateTime<Utc>) -> i64 {
         crate::jobs::elapsed(

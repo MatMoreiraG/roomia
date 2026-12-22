@@ -543,6 +543,7 @@ pub(crate) mod tests {
             shell_deviations: None,
             access: None,
             file_wait: None,
+            conversation: None,
         }
     }
 

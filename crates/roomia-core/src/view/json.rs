@@ -14,7 +14,7 @@ pub fn status_fields(view: &RoomView, compact: bool, now: DateTime<Utc>) -> Map<
     let jobs: Vec<_> = view
         .jobs
         .iter()
-        .filter(|job| !compact || job.status.pending())
+        .filter(|job| !compact || job.status.pending() || job.holds_conversation_chair())
         .map(job_entry)
         .collect();
     let profile = view.profile.as_ref().map(|profile| match profile {
@@ -60,6 +60,9 @@ pub fn job_entry(job: &JobView) -> Value {
     }
     if let Some(access) = job.access.as_ref().filter(|access| !access.is_empty()) {
         entry["access"] = json!(access);
+    }
+    if let Some(conversation) = &job.conversation {
+        entry["conversation"] = json!(conversation);
     }
     entry
 }

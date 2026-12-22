@@ -174,6 +174,7 @@ mod tests {
             finished: None,
             chair_freed: false,
             phase: None,
+            conversation: None,
         });
         let at = Instant::now();
         let signals = Signals::take(Vec::new(), &[], RoomRead::default());

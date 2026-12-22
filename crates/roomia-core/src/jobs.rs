@@ -33,7 +33,10 @@ use crate::{
     plan::{Plan, TaskRef},
     registry,
     room::{Room, RoomFence, atomic_write, atomic_write_private, warn_corrupt},
-    route::{Settings, valid_agent_name},
+    route::{
+        ConversationOnLimit, MAX_CONVERSATION_ROUND_TRIPS, MIN_CONVERSATION_ROUND_TRIPS, Settings,
+        valid_agent_name,
+    },
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
     view::{JobView, Options},
@@ -218,6 +221,14 @@ pub struct FreshSession {
     pub max_context: u64,
 }
 
+/// Multi-turn conversation state on a job holding its chair between turns (#249).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Conversation {
+    pub round_trips: u32,
+    pub limit: u32,
+    pub on_limit: ConversationOnLimit,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Job {
     id: String,
@@ -382,6 +393,9 @@ pub(crate) struct Job {
     /// Shell commands the agent ran outside `expected_shell`, where the adapter sees them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shell_deviations: Option<crate::expected_shell::ShellDeviations>,
+    /// Multi-turn conversation holding the job's chair between turns (#249).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<Conversation>,
 }
 
 // C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
@@ -725,7 +739,7 @@ impl Job {
     /// and waiting for a retry) may still go back to the same checkout.
     fn session_ended(&self) -> bool {
         self.merge_landed()
-            || self.status == Status::Done
+            || (self.status == Status::Done && !self.holds_conversation_chair())
             || self.review_rejected()
             || (self.status == Status::Failed
                 && self.error.as_deref() == Some(CANCELLED_ERROR)
@@ -738,6 +752,7 @@ impl Job {
     fn ended_before_retention(&self, days: u32, now: DateTime<Utc>) -> bool {
         days > 0
             && !self.status.pending()
+            && !self.holds_conversation_chair()
             && self
                 .finished
                 .is_some_and(|finished| now - finished > chrono::Duration::days(days.into()))
@@ -813,6 +828,7 @@ impl Job {
             role_downgraded: None,
             shell_undeclared: None,
             shell_deviations: None,
+            conversation: None,
         }
     }
 
@@ -823,7 +839,10 @@ impl Job {
     }
 
     fn occupies_chair(&self) -> bool {
-        self.status.seated() || self.holds_merge_chair() || self.stopping
+        self.status.seated()
+            || self.holds_merge_chair()
+            || self.holds_conversation_chair()
+            || self.stopping
     }
 
     /// The job keeps its chair while its work is not yet accepted or refused: in review or the
@@ -851,8 +870,23 @@ impl Job {
             && !self.session_ended()
     }
 
+    fn holds_conversation_chair(&self) -> bool {
+        self.conversation.is_some()
+            && self.chair.is_some()
+            && self.dismissed.is_none()
+            && self.chair_freed.is_none()
+            && !self.stopping
+    }
+
+    fn end_conversation(&mut self) {
+        self.conversation = None;
+    }
+
     pub(crate) fn has_seat(&self) -> bool {
-        self.chair.is_some() && (self.status.seated() || self.holds_merge_chair())
+        self.chair.is_some()
+            && (self.status.seated()
+                || self.holds_merge_chair()
+                || self.holds_conversation_chair())
     }
 
     fn phase(&self) -> Option<&str> {
@@ -1098,6 +1132,12 @@ pub struct JobSummary {
     pub(crate) error: Option<Value>,
     #[serde(default)]
     pub(crate) merge: Option<Value>,
+    #[serde(default)]
+    pub(crate) chair_freed: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) stopping: bool,
+    #[serde(default)]
+    pub conversation: Option<Conversation>,
 }
 
 /// The one rule for an unread result, shared by [`Job`] and [`JobSummary`]: a finished
@@ -1205,28 +1245,37 @@ impl JobSummary {
             (None, status) => status.label(None),
         }
     }
+
+    pub fn holds_conversation_chair(&self) -> bool {
+        self.conversation.is_some()
+            && self.chair.is_some()
+            && self.dismissed.is_none()
+            && self.chair_freed.is_none()
+            && !self.stopping
+    }
 }
 
 #[derive(Default)]
-struct ChairAssignments<'a>(HashMap<usize, (DateTime<Utc>, &'a str, bool)>);
+struct ChairAssignments<'a>(HashMap<usize, (bool, DateTime<Utc>, &'a str, bool)>);
 
 impl<'a> ChairAssignments<'a> {
     fn record(
         &mut self,
         id: &'a str,
         chair: Option<usize>,
+        holds_conversation: bool,
         started: DateTime<Utc>,
         vacated: &BTreeMap<usize, DateTime<Utc>>,
     ) {
         for (&chair, &started) in vacated {
-            self.update(chair, (started, id, false));
+            self.update(chair, (false, started, id, false));
         }
         if let Some(chair) = chair {
-            self.update(chair, (started, id, true));
+            self.update(chair, (holds_conversation, started, id, true));
         }
     }
 
-    fn update(&mut self, chair: usize, assignment: (DateTime<Utc>, &'a str, bool)) {
+    fn update(&mut self, chair: usize, assignment: (bool, DateTime<Utc>, &'a str, bool)) {
         let current = self.0.entry(chair).or_insert(assignment);
         *current = (*current).max(assignment);
     }
@@ -1234,7 +1283,7 @@ impl<'a> ChairAssignments<'a> {
     fn current(&self, chair: usize) -> Option<&'a str> {
         self.0
             .get(&chair)
-            .and_then(|&(_, id, current)| current.then_some(id))
+            .and_then(|&(_, _, id, current)| current.then_some(id))
     }
 
     fn shows(&self, id: &str, chair: Option<usize>, status: Status, handoff: bool) -> bool {
@@ -1252,7 +1301,13 @@ impl<'a> ChairAssignments<'a> {
 pub fn retain_chair_markers(jobs: &mut Vec<JobSummary>) {
     let mut assignments = ChairAssignments::default();
     for job in jobs.iter() {
-        assignments.record(&job.id, job.chair, job.started, &job.vacated_chairs);
+        assignments.record(
+            &job.id,
+            job.chair,
+            job.holds_conversation_chair(),
+            job.started,
+            &job.vacated_chairs,
+        );
     }
     let hidden: HashSet<_> = jobs
         .iter()
@@ -2526,7 +2581,13 @@ impl Jobs {
     fn assignments(jobs: &[Job]) -> ChairAssignments<'_> {
         let mut assignments = ChairAssignments::default();
         for job in jobs {
-            assignments.record(&job.id, job.chair, job.started, &job.vacated_chairs);
+            assignments.record(
+                &job.id,
+                job.chair,
+                job.holds_conversation_chair(),
+                job.started,
+                &job.vacated_chairs,
+            );
         }
         assignments
     }
@@ -2567,7 +2628,11 @@ impl Jobs {
             Some('M') => job.holds_merge_chair(),
             Some('F') => !job.status.pending(),
             Some('X') => !job.status.pending() && job.status != Status::Done,
-            _ => job.status.seated() || job.holds_merge_chair(),
+            _ => {
+                job.status.seated()
+                    || job.holds_merge_chair()
+                    || job.holds_conversation_chair()
+            }
         });
         if let Some(job) = selected {
             let competing: Vec<_> = jobs
@@ -2947,6 +3012,7 @@ impl Jobs {
             role_downgraded: None,
             shell_undeclared: None,
             shell_deviations: None,
+            conversation: None,
         })?;
         Ok(instruction)
     }
@@ -3161,6 +3227,7 @@ impl Jobs {
             if job.stopping {
                 // Cancellation won the race before this runner could start an adapter.
                 job.stopping = false;
+                job.end_conversation();
                 return self.save(&job);
             }
             (job.task, job.plan.context("missing job plan")?)
@@ -3318,9 +3385,16 @@ impl Jobs {
         let _lock = self.lock()?;
         let mut borrower = self.read(borrower)?;
         let mut lender = self.read(holder)?;
-        if lender.chair.is_some() || !(lender.status.seated() || lender.status == Status::Merging) {
+        let lender_keeps_seat = lender.status.seated()
+            || lender.status == Status::Merging
+            || (lender.conversation.is_some()
+                && lender.dismissed.is_none()
+                && lender.chair_freed.is_none()
+                && !lender.stopping);
+        if lender.chair.is_some() || !lender_keeps_seat {
             return Ok(());
         }
+        borrower.end_conversation();
         lender.chair = borrower.chair.take();
         self.save(&borrower)?;
         self.save(&lender)
@@ -3344,6 +3418,7 @@ impl Jobs {
         }
         if job.stopping {
             job.stopping = false;
+            job.end_conversation();
             self.save(&job)?;
             self.note_vault_completion(&mut job);
             return Ok(());
@@ -3942,6 +4017,7 @@ impl Jobs {
             if waiting
                 || !self.agent_available_with(agent, active, job.continues, &settings, caps)?
             {
+                job.end_conversation();
                 if let Some(chair) = job.chair.take() {
                     job.vacated_chairs.insert(chair, job.started);
                 }
@@ -4244,10 +4320,17 @@ impl Jobs {
     }
 
     /// The most recently finished job of each chair number, by finish time, from the chair the
-    /// record names. Dismissing a result clears the card; a later job can show a new one.
+    /// record names. A held conversation job wins its chair while open; dismissing clears the
+    /// card so a later job can show a new one.
     fn chair_results(jobs: &[Job]) -> Vec<Job> {
         let mut latest: BTreeMap<usize, &Job> = BTreeMap::new();
-        let key = |job: &Job| (job.finished.unwrap_or(job.started), job.id.clone());
+        let key = |job: &Job| {
+            (
+                job.holds_conversation_chair(),
+                job.finished.unwrap_or(job.started),
+                job.id.clone(),
+            )
+        };
         for job in jobs.iter().filter(|job| !job.status.pending()) {
             let Some(chair) = job.chair else { continue };
             let entry = latest.entry(chair).or_insert(job);
@@ -4291,6 +4374,7 @@ impl Jobs {
             landed_outside: job.landed_outside(),
             access: job.access,
             file_wait: job.file_wait,
+            conversation: job.conversation,
             shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
                 .quota_attempts
@@ -4564,6 +4648,7 @@ impl Jobs {
         job.stale = false;
         job.finished.get_or_insert_with(Utc::now);
         job.seen_at = None;
+        job.end_conversation();
         if let Some(chair) = job.chair.take() {
             job.vacated_chairs.insert(chair, job.started);
         }
@@ -4708,6 +4793,9 @@ impl Jobs {
         if let Some(reason) = &job.outside_plan_reason {
             entry["reason"] = reason.as_str().into();
         }
+        if let Some(conversation) = job.conversation {
+            entry["conversation"] = json!(conversation);
+        }
         entry
     }
 
@@ -4768,7 +4856,7 @@ impl Jobs {
             .collect();
         let active = Self::visible(jobs)
             .iter()
-            .filter(|job| job.status.pending())
+            .filter(|job| job.status.pending() || job.holds_conversation_chair())
             .map(Self::overview_entry)
             .collect();
         Ok((active, unread))
@@ -5225,7 +5313,11 @@ impl Jobs {
         if job.merge_landed() {
             bail!("{} already merged", job.label());
         }
-        ensure!(job.status.pending(), "{} is no longer running", job.label());
+        ensure!(
+            job.status.pending() || job.holds_conversation_chair(),
+            "{} is no longer running",
+            job.label()
+        );
         ensure!(
             job.status != Status::Review,
             "use job_review_reject or roomia merge reject"
@@ -5235,6 +5327,7 @@ impl Jobs {
             interrupt(&job)?;
             job.stopping = true;
         }
+        job.end_conversation();
         let was_running = job.status == Status::Running;
         job.status = Status::Failed;
         job.error = Some(CANCELLED_ERROR.into());
@@ -5447,6 +5540,7 @@ impl Jobs {
         job.phase = None;
         job.plan = None;
         job.seen_at = Some(Utc::now());
+        job.end_conversation();
         if let Some(chair) = job.chair.take() {
             job.vacated_chairs.insert(chair, job.started);
         }
@@ -5689,6 +5783,7 @@ impl Jobs {
         // any free chair; with none free it waits as a queued gate run with no chair. Record
         // the old assignment before shifting the start below so a job seated there keeps it.
         let own = self.retry_chair(&job)?;
+        job.end_conversation();
         if let Some(chair) = job.chair.take()
             && own != Some(chair)
         {
@@ -5839,6 +5934,7 @@ impl Jobs {
         job.stale = false;
         job.finished.get_or_insert_with(Utc::now);
         job.seen_at = None;
+        job.end_conversation();
         if let Some(chair) = job.chair.take() {
             job.vacated_chairs.insert(chair, job.started);
         }
@@ -5848,6 +5944,58 @@ impl Jobs {
         Ok(Some(
             json!({"id": job.id, "closed": true, "reason": reason}),
         ))
+    }
+
+    /// Opens a conversation chair hold on an existing finished read-only job record (#249). Not
+    /// reachable from the CLI or MCP yet; used by tests until the turn runner lands.
+    pub fn hold_conversation(
+        &self,
+        id: &str,
+        limit: u32,
+        on_limit: ConversationOnLimit,
+    ) -> Result<()> {
+        ensure!(
+            (MIN_CONVERSATION_ROUND_TRIPS..=MAX_CONVERSATION_ROUND_TRIPS).contains(&limit),
+            "conversation_round_trips must be an integer from {MIN_CONVERSATION_ROUND_TRIPS} to {MAX_CONVERSATION_ROUND_TRIPS}"
+        );
+        let _lock = self.lock()?;
+        let id = self.resolve_id(id).or_else(|_| self.resolve(id))?;
+        let mut job = self.read(&id)?;
+        ensure!(
+            job.status == Status::Done,
+            "job {} is {:?}, expected done",
+            job.id,
+            job.status
+        );
+        ensure!(job.chair.is_some(), "job {} has no chair to hold", job.id);
+        ensure!(
+            job.dismissed.is_none() && job.chair_freed.is_none(),
+            "job {} was already dismissed",
+            job.id
+        );
+        ensure!(
+            !job.stopping && !job.handoff,
+            "job {} cannot hold a conversation",
+            job.id
+        );
+        let declared_writes = job.access.as_ref().is_some_and(|access| {
+            !access.edit.is_empty() || !access.moved.is_empty() || !access.shared.is_empty()
+        });
+        ensure!(
+            job.merge.is_none()
+                && job.changes.is_none()
+                && job.work.is_none()
+                && job.reviews.is_empty()
+                && !declared_writes,
+            "job {} is not a read-only job",
+            job.id
+        );
+        job.conversation = Some(Conversation {
+            round_trips: 1,
+            limit,
+            on_limit,
+        });
+        self.save(&job)
     }
 
     /// Clear a finished job from unread results and hide its job line in leader dismiss mode.
@@ -5864,6 +6012,7 @@ impl Jobs {
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         ensure!(!job.status.pending(), "{} is still running", job.label());
+        job.end_conversation();
         match what {
             Dismissal::Result => {
                 job.dismissed.get_or_insert_with(Utc::now);
@@ -5948,6 +6097,9 @@ impl Jobs {
         }
         if let Some(deviations) = &job.shell_deviations {
             view["shell_deviations"] = json!(deviations);
+        }
+        if let Some(conversation) = job.conversation {
+            view["conversation"] = json!(conversation);
         }
         add_stop_facts(&mut view, job);
         Ok(view)
