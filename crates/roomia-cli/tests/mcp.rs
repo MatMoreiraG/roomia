@@ -6441,14 +6441,14 @@ fn the_adapter_contract_refuses_a_shell_less_role_for_cursor_before_a_job() -> R
 }
 
 #[test]
-fn a_merging_job_keeps_its_chair_until_it_is_accepted() -> Result<()> {
+fn a_merging_job_gives_its_chair_to_the_next_job() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let (testing, release) = fixture.gate_tests()?;
     let first = fixture.call(&["chair-a", "dirty", "--background"])?;
     fixture.wait_for_test_gate(&first, &testing)?;
     let id = first["id"].as_str().unwrap();
     let merging = wait_for_job_status(&fixture.room, id, "merging")?;
-    assert!(!merging["chair"].is_null(), "{merging}");
+    assert!(merging["chair"].is_null(), "{merging}");
 
     let second = fixture.call(&["chair-a", "probe-agent", "--background"])?;
     wait_for_file(&fixture.root.path().join("chair-a/probe"))?;
@@ -6456,9 +6456,9 @@ fn a_merging_job_keeps_its_chair_until_it_is_accepted() -> Result<()> {
         !job["chair"].is_null()
     })?["chair"]
         .clone();
-    assert_ne!(
-        second_chair, merging["chair"],
-        "the merging job keeps its chair"
+    assert_eq!(
+        second_chair, first["chair"],
+        "the merging job gave up its chair"
     );
     fs::write(release, "")?;
     for job in [&first, &second] {

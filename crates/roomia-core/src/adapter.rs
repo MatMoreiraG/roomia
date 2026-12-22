@@ -1442,7 +1442,7 @@ pub(crate) fn resolve_merge_conflict_with(
     let adapter = instance.adapter().name();
     CONFLICT_CHECKOUT.with(|checkout| {
         let previous = checkout.replace(Some(job.to_owned()));
-        // The resolver works for this job, in the chair it still holds.
+        // The resolver works for this job, in the chair the merge queue took for it.
         let result = jobs.run_in_chair_of(
             job,
             adapter,

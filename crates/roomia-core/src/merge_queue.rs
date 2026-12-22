@@ -1104,7 +1104,13 @@ impl Step<'_> {
                     .collect::<Vec<_>>()
                     .join("\n")
             );
-            (self.resolve)(self.room, &self.entry.id, &policy.merge, &prompt)?;
+            // The job holds no chair while it merges (#318): take one for the resolver.
+            let jobs = Jobs::new(self.room);
+            jobs.seat_resolver(&self.entry.id)?;
+            let called = (self.resolve)(self.room, &self.entry.id, &policy.merge, &prompt);
+            let freed = jobs.unseat_resolver(&self.entry.id);
+            called?;
+            freed?;
             // The resolver could write the checkout's Git admin folder: check it before Git
             // runs there again.
             worktree.verify_git()?;
@@ -3535,7 +3541,7 @@ mod tests {
                 jobs.finish_merge(id, false, outcome.reason)?;
                 assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "blocked");
                 // A job the check gate blocks never enters the queue, so its record still names
-                // its chair; the retry's gate run keeps it (issue 251).
+                // its chair; the retry gives it to the queue while it merges (#318).
                 let record = fx.room.path().join("jobs").join(format!("{id}.json"));
                 let mut job: Value = serde_json::from_slice(&fs::read(&record)?)?;
                 job["chair"] = json!(1);
@@ -3550,7 +3556,7 @@ mod tests {
         let selector = format!("id {id}");
         let retried = jobs.status(Some(&selector))?;
         assert_eq!(retried["status"], "merging");
-        assert_eq!(retried["chair"], 1);
+        assert!(retried["chair"].is_null(), "{retried}");
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
         let parked = fx.process(&id, pending);
         assert_eq!(parked.state, MergeState::Parked);
