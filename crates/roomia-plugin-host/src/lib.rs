@@ -83,6 +83,9 @@ const TYPES_INTERFACE: &str = "roomia:plugin/types@0.1.0";
 /// 64 KiB is a first value; the final size is still to be measured.
 #[cfg(feature = "runtime")]
 const MEMORY_GUARD_BYTES: u64 = 64 * 1024;
+/// `RLIMIT_NOFILE` for the host process, per the design's process limits.
+#[cfg(all(feature = "runtime", target_os = "linux"))]
+const MAX_OPEN_FILES: u64 = 16;
 
 /// Allow at most 8 MiB of binary input before parsing or compiling a component.
 const MAX_COMPONENT_BYTES: u64 = 8 * 1024 * 1024;
@@ -310,7 +313,11 @@ pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -
         None => return Ok(()),
     };
     #[cfg(target_os = "linux")]
-    limit_address_space(load.limits.memory_mib)?;
+    {
+        limit_address_space(load.limits.memory_mib)?;
+        roomia_platform::process::limit_open_files(MAX_OPEN_FILES)?;
+        roomia_platform::process::refuse_process_creation()?;
+    }
     let pipes = Rc::new(RefCell::new((input, output)));
     let broker = brokered.then(|| {
         let pipes = Rc::clone(&pipes);

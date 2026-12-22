@@ -53,6 +53,171 @@ pub fn limit_address_space(bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Cap this process's open file descriptors (`RLIMIT_NOFILE`). Only the soft
+/// limit is lowered, and never above the inherited hard limit.
+pub fn limit_open_files(soft: u64) -> io::Result<()> {
+    // SAFETY: getrlimit and setrlimit only inspect and change this process's
+    // own resource limits.
+    unsafe {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut current) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let new = libc::rlimit {
+            rlim_cur: soft.min(current.rlim_max),
+            rlim_max: current.rlim_max,
+        };
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &new) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+// seccomp BPF encoding (`linux/filter.h`, `linux/seccomp.h`).
+const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_ALU_AND_K: u16 = 0x54;
+const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_RET_K: u16 = 0x06;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+/// `clone` flags that make the new task a thread of this one: the kernel
+/// refuses `CLONE_THREAD` without `CLONE_VM` and `CLONE_SIGHAND`, so all three
+/// must be set.
+const THREAD_CLONE_FLAGS: u32 =
+    libc::CLONE_VM as u32 | libc::CLONE_SIGHAND as u32 | libc::CLONE_THREAD as u32;
+/// Byte offset of `args[0]`'s low word in `struct seccomp_data`: `nr` and
+/// `arch` take 8 bytes, `instruction_pointer` 8 more, then the 64-bit args.
+#[cfg(target_endian = "little")]
+const ARGS0_LOW: u32 = 16;
+#[cfg(target_endian = "big")]
+const ARGS0_LOW: u32 = 20;
+
+#[repr(C)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
+const fn filter(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
+    SockFilter { code, jt, jf, k }
+}
+
+/// The `AUDIT_ARCH_*` of this build, for the filter's architecture check.
+fn audit_arch() -> Option<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some(0xC000_003E)
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        Some(0x4000_0003)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some(0xC000_00B7)
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        Some(0x4000_0028)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        Some(0xC000_00F3)
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        Some(0xC000_0102)
+    }
+    #[cfg(target_arch = "s390x")]
+    {
+        Some(0x8000_0016)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x"
+    )))]
+    {
+        None
+    }
+}
+
+/// Install a seccomp filter that refuses process creation: `execve`,
+/// `execveat`, `fork`, `vfork`, `clone3` and any `clone` whose flags do not
+/// create a thread (`CLONE_VM | CLONE_SIGHAND | CLONE_THREAD`). Refused
+/// syscalls return an error (`EPERM`, `ENOSYS` for `clone3` so libc falls back
+/// to `clone`) instead of killing the process. Threads keep working. The
+/// filter cannot be removed; install it only where process creation must stay
+/// refused for the rest of the process's life.
+pub fn refuse_process_creation() -> io::Result<()> {
+    let Some(arch) = audit_arch() else {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "seccomp filter is not implemented for this architecture",
+        ));
+    };
+    // Layout: 0 loads arch, 1 keeps only this arch (else index 12, EPERM),
+    // 2 loads nr, 3-6 refuse the process syscalls (index 12), 7 answers
+    // clone3 with ENOSYS (index 13), 8 keeps only clone for the flag check
+    // (else index 14, ALLOW), 9-11 load the clone flags, mask the thread bits
+    // and allow only a full thread mask (index 14, else index 12).
+    let filter = [
+        filter(BPF_LD_W_ABS, 0, 0, 4),
+        filter(BPF_JMP_JEQ_K, 0, 10, arch),
+        filter(BPF_LD_W_ABS, 0, 0, 0),
+        filter(BPF_JMP_JEQ_K, 8, 0, libc::SYS_execve as u32),
+        filter(BPF_JMP_JEQ_K, 7, 0, libc::SYS_execveat as u32),
+        filter(BPF_JMP_JEQ_K, 6, 0, libc::SYS_fork as u32),
+        filter(BPF_JMP_JEQ_K, 5, 0, libc::SYS_vfork as u32),
+        filter(BPF_JMP_JEQ_K, 5, 0, libc::SYS_clone3 as u32),
+        filter(BPF_JMP_JEQ_K, 0, 5, libc::SYS_clone as u32),
+        filter(BPF_LD_W_ABS, 0, 0, ARGS0_LOW),
+        filter(BPF_ALU_AND_K, 0, 0, THREAD_CLONE_FLAGS),
+        filter(BPF_JMP_JEQ_K, 2, 0, THREAD_CLONE_FLAGS),
+        filter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        filter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
+        filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+    ];
+    // SAFETY: prctl with documented arguments; the kernel copies the filter,
+    // so `filter` only has to outlive the call.
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let program = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        if libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+            &program as *const SockFprog,
+            0,
+            0,
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn close_extra_fds_on_exec(cmd: &mut Command) {
     // SAFETY: the hook only makes a syscall on the forked child's descriptor table. CLOEXEC
     // keeps Command's exec-error pipe usable until exec, when every extra descriptor closes.
