@@ -698,6 +698,30 @@ pub(crate) fn adapter_env_allow(
     }
 }
 
+/// The socket `cmd`'s `DBUS_SESSION_BUS_ADDRESS` names, for an adapter whose allow list keeps that
+/// variable. `None` for every other adapter, even when its account sets the variable in `env`.
+fn session_bus(cmd: &Command, adapter: &str) -> Option<PathBuf> {
+    const VAR: &str = "DBUS_SESSION_BUS_ADDRESS";
+    if !adapter_env_allow(adapter).1.contains(&VAR) {
+        return None;
+    }
+    let (_, address) = cmd.get_envs().find(|(key, _)| *key == VAR)?;
+    bus_socket(address?.to_str()?)
+}
+
+/// The path in the first `unix:path=` entry of a D-Bus address, such as
+/// `unix:path=/run/user/1000/bus,guid=0a1b`. An abstract socket has no path, and one with escaped
+/// (`%2f`) characters is left out.
+fn bus_socket(address: &str) -> Option<PathBuf> {
+    address
+        .split(';')
+        .filter_map(|entry| entry.strip_prefix("unix:"))
+        .flat_map(|options| options.split(','))
+        .find_map(|option| option.strip_prefix("path="))
+        .filter(|path| path.starts_with('/') && !path.contains('%'))
+        .map(PathBuf::from)
+}
+
 /// Variables that hold one URL roomia passes on for everyone (proxies, Rust's download mirrors),
 /// which may carry a user name and password. An adapter's own variables are its login and pass
 /// as they are.
@@ -2909,6 +2933,7 @@ pub(crate) fn role_command_with(
         )
         .context("Codex read-only sandbox unavailable");
     }
+    let bus = session_bus(&cmd, agent);
     platform::sandbox(
         cmd,
         room.path(),
@@ -2917,6 +2942,7 @@ pub(crate) fn role_command_with(
             routing: &routing,
             role: Some(role),
             hooks: Some(&hooks),
+            bus: bus.as_deref(),
             native: !matches!(agent, "opencode" | "copilot" | "cursor" | "devin" | "local"),
         },
         sandbox,
@@ -3901,6 +3927,36 @@ mod tests {
             &[],
             false
         ));
+    }
+
+    #[test]
+    fn only_copilot_gets_the_session_bus_socket() {
+        let mut cmd = Command::new("agent");
+        assert_eq!(session_bus(&cmd, "copilot"), None);
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/7/bus");
+        assert_eq!(
+            session_bus(&cmd, "copilot"),
+            Some(PathBuf::from("/run/user/7/bus"))
+        );
+        for adapter in [
+            "claude", "codex", "agy", "opencode", "local", "cursor", "devin",
+        ] {
+            assert_eq!(session_bus(&cmd, adapter), None, "{adapter}");
+        }
+        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        assert_eq!(session_bus(&cmd, "copilot"), None);
+
+        for (address, path) in [
+            ("unix:path=/run/7/bus,guid=0a", Some("/run/7/bus")),
+            ("unix:guid=0a,path=/run/bus", Some("/run/bus")),
+            ("tcp:host=localhost;unix:path=/run/bus", Some("/run/bus")),
+            ("unix:abstract=/tmp/dbus-x", None),
+            ("unix:path=bus", None),
+            ("unix:path=/run/a%20b", None),
+            ("", None),
+        ] {
+            assert_eq!(bus_socket(address), path.map(PathBuf::from), "{address}");
+        }
     }
 
     /// The whole path through a real child process: this test runs itself again with secrets in

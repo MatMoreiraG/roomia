@@ -222,6 +222,10 @@ pub(crate) struct SandboxPolicy<'a> {
     pub routing: &'a Path,
     pub role: Option<&'a crate::roles::Resolved>,
     pub hooks: Option<&'a Path>,
+    /// The session bus socket the agent's login needs, see `adapter::session_bus`. Only the
+    /// Linux sandbox hides it otherwise.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub bus: Option<&'a Path>,
     pub native: bool,
 }
 
@@ -430,6 +434,7 @@ mod tests {
                 routing: &policy,
                 role: None,
                 hooks: None,
+                bus: None,
                 native: false,
             },
             SandboxMode::Required,
@@ -454,6 +459,7 @@ mod tests {
                 routing: &policy,
                 role: None,
                 hooks: None,
+                bus: None,
                 native: false,
             },
             SandboxMode::BestEffort,
@@ -473,6 +479,7 @@ mod tests {
                 routing: &policy,
                 role: None,
                 hooks: None,
+                bus: None,
                 native: false,
             },
             SandboxMode::Off,

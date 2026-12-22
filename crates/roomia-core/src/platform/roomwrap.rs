@@ -937,6 +937,7 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
+                bus: None,
                 native: true,
             },
             HomeMounts {
@@ -993,6 +994,7 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
+                bus: None,
                 native: true,
             },
             HomeMounts {
@@ -1054,6 +1056,7 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: Some(&hooks),
+                bus: None,
                 native: false,
             },
             HomeMounts {

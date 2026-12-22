@@ -124,6 +124,8 @@ fn signal_group(pid: u32, signal: Signal) -> Result<()> {
 }
 
 const BWRAP: &str = "/usr/bin/bwrap";
+const RUN: &str = "/run";
+const RESOLV_CONF: &str = "/etc/resolv.conf";
 const PLUGIN_SANDBOX_HOST: &str = "/run/roomia-plugin-host";
 pub const PLUGIN_SANDBOX_DIR: &str = "/plugin";
 
@@ -271,6 +273,9 @@ pub(crate) fn sandbox_command(
             .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
     let scratch = BuildScratch::load(home.home);
     let mut wrapper = sandbox_root(policy.native, native_workspace, scratch);
+    if let Some(bus) = policy.bus {
+        mount_session_bus(&mut wrapper, Path::new(RUN), bus);
+    }
     let dirs = [room, workspace]
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
@@ -813,16 +818,11 @@ fn codex_review_mounts(
         wrapper.arg("--unshare-net");
     }
     let private = Path::new(REVIEW_HOME);
-    let scratch = ["/tmp", "/var/tmp", "/dev/shm", "/run"];
+    let scratch = ["/tmp", "/var/tmp", "/dev/shm", RUN];
     for dir in scratch {
         wrapper.args(["--perms", "0700", "--size", "67108864", "--tmpfs", dir]);
     }
-    // Some distributions link /etc/resolv.conf into /run.
-    if let Ok(dns) = roomia_platform::fs::canonicalize("/etc/resolv.conf")
-        && dns.starts_with("/run")
-    {
-        mounts.insert(dns);
-    }
+    mounts.extend(dns_in_run(Path::new(RUN), Path::new(RESOLV_CONF)));
     ensure!(
         !overlaps(&real_home, private)
             && !overlaps(&account, private)
@@ -937,6 +937,34 @@ fn export_build_env(wrapper: &mut Command, dir: &str, workspace: &Path) {
     }
 }
 
+/// The file `resolv` (`/etc/resolv.conf`) links to when it is under `run`, as some distributions
+/// set it up: a private `run` needs it bound back.
+fn dns_in_run(run: &Path, resolv: &Path) -> Option<PathBuf> {
+    let dns = roomia_platform::fs::canonicalize(resolv).ok()?;
+    dns.starts_with(run).then_some(dns)
+}
+
+/// Hide the host's sockets under `run` (session bus, containers): the read-only root does not
+/// stop a connection to one by path. Later binds put back what a call needs from there.
+fn mount_private_run(wrapper: &mut Command, run: &Path, resolv: &Path) {
+    wrapper.args(["--perms", "0700", "--tmpfs"]).arg(run);
+    if let Some(dns) = dns_in_run(run, resolv) {
+        wrapper.arg("--ro-bind").arg(&dns).arg(&dns);
+    }
+}
+
+/// Bind the session bus socket back into a private `run`. One elsewhere is not hidden by it, and
+/// a path that is missing or no socket is left out.
+fn mount_session_bus(wrapper: &mut Command, run: &Path, bus: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    if let Ok(bus) = roomia_platform::fs::canonicalize(bus)
+        && bus.starts_with(run)
+        && fs::metadata(&bus).is_ok_and(|meta| meta.file_type().is_socket())
+    {
+        wrapper.arg("--ro-bind").arg(&bus).arg(&bus);
+    }
+}
+
 fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> Command {
     let mut wrapper = Command::new(BWRAP);
     wrapper.arg("--unshare-user");
@@ -956,6 +984,8 @@ fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> 
         wrapper.args(["--ro-bind", "/", "/", "--dev", "/dev"]);
     }
     wrapper.args(["--proc", "/proc"]);
+    // Before every bind of the callers, which may have a source under /run.
+    mount_private_run(&mut wrapper, Path::new(RUN), Path::new(RESOLV_CONF));
     if !native {
         wrapper.args(["--perms", "0700"]);
         size_tmpfs(&mut wrapper, scratch);
@@ -1289,6 +1319,7 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
+                bus: None,
                 native: true,
             },
             HomeMounts {
@@ -1485,6 +1516,7 @@ mod tests {
                 routing: &room_dir.join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
+                bus: None,
                 native: true,
             },
             home(),
@@ -1562,6 +1594,7 @@ mod tests {
                     routing: &room.path().join("routing.toml"),
                     role: Some(role),
                     hooks: None,
+                    bus: None,
                     native: true,
                 },
                 HomeMounts {
@@ -1913,6 +1946,170 @@ mod tests {
     }
 
     #[test]
+    fn a_private_run_covers_the_root_and_comes_before_binds_beneath_it() -> Result<()> {
+        let position = |wrapper: &Command, mount: &[&OsStr]| {
+            let args: Vec<_> = wrapper.get_args().collect();
+            args.windows(mount.len())
+                .position(|entry| entry == mount)
+                .unwrap_or_else(|| panic!("missing {mount:?} in {args:?}"))
+        };
+        let tmpfs = [OsStr::new("--tmpfs"), OsStr::new(RUN)];
+        for (native, native_workspace) in [(false, false), (true, false), (true, true)] {
+            let wrapper = sandbox_root(native, native_workspace, BuildScratch::Disk);
+            let root = [OsStr::new("/"), OsStr::new("/")];
+            assert!(position(&wrapper, &root) < position(&wrapper, &tmpfs));
+        }
+
+        // A project on an external disk: desktops mount those under /run/media.
+        let disk = Path::new("/run/media/disk");
+        let [room, workspace, state] = ["room", "workspace", "state"].map(|name| disk.join(name));
+        let wrapper = sandbox_command(
+            &room,
+            &workspace,
+            SandboxPolicy {
+                routing: &room.join("routing.toml"),
+                role: None,
+                hooks: None,
+                bus: None,
+                native: false,
+            },
+            HomeMounts {
+                home: Path::new("/home/test"),
+                mode: SandboxHome::Real,
+                hide: &[],
+            },
+            std::slice::from_ref(&state),
+        )?;
+        for dir in [&room, &workspace, &state] {
+            let bind = [OsStr::new("--bind"), dir.as_os_str(), dir.as_os_str()];
+            assert!(position(&wrapper, &tmpfs) < position(&wrapper, &bind));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_private_run_keeps_linked_dns_and_only_the_named_bus_socket() -> Result<()> {
+        use std::{
+            ffi::OsString,
+            os::unix::{fs::symlink, net::UnixListener},
+        };
+
+        let fixture = tempfile::tempdir()?;
+        let base = roomia_platform::fs::canonicalize(fixture.path())?;
+        let run = base.join("run");
+        fs::create_dir(&run)?;
+        let dns = run.join("stub-resolv.conf");
+        fs::write(&dns, "")?;
+        let linked = base.join("linked.conf");
+        symlink(&dns, &linked)?;
+        let plain = base.join("plain.conf");
+        fs::write(&plain, "")?;
+        let bus = run.join("bus");
+        let outside = base.join("bus");
+        let _sockets = [UnixListener::bind(&bus)?, UnixListener::bind(&outside)?];
+        // As /var/run links to /run.
+        let alias = base.join("var-run");
+        symlink(&run, &alias)?;
+
+        let mounts = |resolv: &Path, socket: &Path| -> Vec<OsString> {
+            let mut wrapper = Command::new(BWRAP);
+            mount_private_run(&mut wrapper, &run, resolv);
+            mount_session_bus(&mut wrapper, &run, socket);
+            wrapper.get_args().map(OsStr::to_owned).collect()
+        };
+        let expected = |binds: &[&Path]| -> Vec<OsString> {
+            let mut wrapper = Command::new(BWRAP);
+            wrapper.args(["--perms", "0700", "--tmpfs"]).arg(&run);
+            for path in binds {
+                wrapper.arg("--ro-bind").arg(path).arg(path);
+            }
+            wrapper.get_args().map(OsStr::to_owned).collect()
+        };
+        assert_eq!(mounts(&linked, &bus), expected(&[&dns, &bus]));
+        assert_eq!(mounts(&plain, &alias.join("bus")), expected(&[&bus]));
+        // A socket elsewhere is not hidden, and a plain file is not a bus.
+        assert_eq!(mounts(&plain, &outside), expected(&[]));
+        assert_eq!(mounts(&linked, &dns), expected(&[&dns]));
+        let missing = run.join("missing");
+        assert_eq!(mounts(&missing, &missing), expected(&[]));
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_hides_host_sockets_except_the_session_bus() -> Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let mut probe = Command::new(BWRAP);
+        probe.args([
+            "--unshare-user",
+            "--disable-userns",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ]);
+        if !spawn(probe, Duration::from_secs(5), |_| Ok(()))
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("skipping /run sandbox check: bubblewrap is unavailable");
+            return Ok(());
+        }
+
+        let fixture = crate::sandbox_fixture_dir()?;
+        let base = roomia_platform::fs::canonicalize(fixture.path())?;
+        let workspace = base.join("project");
+        let room = base.join("room");
+        for dir in [&workspace, &room] {
+            fs::create_dir(dir)?;
+        }
+        let routing = room.join("routing.toml");
+        fs::write(&routing, "")?;
+        let uid = fs::metadata("/proc/self")?.uid();
+        let bus = PathBuf::from(format!("/run/user/{uid}/bus"));
+        // Without a session bus on this host, only the hiding is checked.
+        let has_bus = fs::metadata(&bus).is_ok_and(|meta| meta.file_type().is_socket());
+        let dns = fs::read(RESOLV_CONF).is_ok();
+        for named in [None, Some(bus.as_path())] {
+            let wrapper = sandbox_command(
+                &room,
+                &workspace,
+                SandboxPolicy {
+                    routing: &routing,
+                    role: None,
+                    hooks: None,
+                    bus: named,
+                    native: false,
+                },
+                HomeMounts {
+                    home: &base,
+                    mode: SandboxHome::Real,
+                    hide: &[],
+                },
+                &[],
+            )?;
+            let mut shell = roomia_platform::shell::posix();
+            shell.args([
+                "-euc",
+                r#"/usr/bin/find /run -type s; if "$1"; then /bin/cat "$2" >/dev/null; fi"#,
+                "sh",
+                if dns { "true" } else { "false" },
+                RESOLV_CONF,
+            ]);
+            let output = wrap(wrapper, shell).output()?;
+            assert!(output.status.success(), "{output:?}");
+            let sockets = if has_bus && named.is_some() {
+                format!("{}\n", bus.display())
+            } else {
+                String::new()
+            };
+            assert_eq!(String::from_utf8_lossy(&output.stdout), sockets);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn builds_bwrap_arguments() -> Result<()> {
         let mut cmd = Command::new("opencode");
         cmd.args(["run", "a prompt"])
@@ -1925,6 +2122,7 @@ mod tests {
                     routing: Path::new("/tmp/room/routing.toml"),
                     role: None,
                     hooks: None,
+                    bus: None,
                     native: false,
                 },
                 HomeMounts {
@@ -1937,8 +2135,18 @@ mod tests {
             cmd,
         );
         assert_eq!(cmd.get_program(), BWRAP);
+        let mut args: Vec<_> = cmd.get_args().collect();
+        // Whether /etc/resolv.conf links into /run depends on the host.
+        if let Some(dns) = dns_in_run(Path::new(RUN), Path::new(RESOLV_CONF)) {
+            let at = args.iter().position(|arg| *arg == RUN).unwrap() + 1;
+            let bind: Vec<_> = args.drain(at..at + 3).collect();
+            assert_eq!(
+                bind,
+                [OsStr::new("--ro-bind"), dns.as_os_str(), dns.as_os_str()]
+            );
+        }
         assert_eq!(
-            cmd.get_args().collect::<Vec<_>>(),
+            args,
             [
                 "--unshare-user",
                 "--disable-userns",
@@ -1953,6 +2161,10 @@ mod tests {
                 "/dev",
                 "--proc",
                 "/proc",
+                "--perms",
+                "0700",
+                "--tmpfs",
+                "/run",
                 "--perms",
                 "0700",
                 "--tmpfs",
@@ -2015,11 +2227,12 @@ mod tests {
         };
 
         for (native, native_workspace, scratch, expected) in [
-            (false, false, BuildScratch::Disk, 1),
-            (false, false, BuildScratch::Ram(2), 1),
-            (true, false, BuildScratch::Disk, 2),
-            (true, false, BuildScratch::Ram(2), 2),
-            (true, true, BuildScratch::Ram(2), 1),
+            (false, false, BuildScratch::Disk, 2),
+            (false, false, BuildScratch::Ram(2), 2),
+            (true, false, BuildScratch::Disk, 3),
+            (true, false, BuildScratch::Ram(2), 3),
+            (true, true, BuildScratch::Disk, 1),
+            (true, true, BuildScratch::Ram(2), 2),
         ] {
             let root = sandbox_root(native, native_workspace, scratch);
             assert_eq!(assert_private_tmpfs(&root), expected);
@@ -2068,6 +2281,7 @@ mod tests {
                     routing: &room.path().join("routing.toml"),
                     role: None,
                     hooks: None,
+                    bus: None,
                     native: false,
                 },
                 HomeMounts {
@@ -2219,6 +2433,7 @@ mod tests {
                 routing: &policy,
                 role: None,
                 hooks: None,
+                bus: None,
                 native: false,
             },
             mount(SandboxHome::HideSecrets),
@@ -2269,6 +2484,7 @@ mod tests {
                     routing: &policy,
                     role: None,
                     hooks: None,
+                    bus: None,
                     native: false,
                 },
                 mount(mode),
@@ -2333,6 +2549,7 @@ mod tests {
                     routing: &policy,
                     role: None,
                     hooks: None,
+                    bus: None,
                     native: false,
                 },
                 mounts(),
@@ -2409,6 +2626,7 @@ mod tests {
                 routing: &routing,
                 role: None,
                 hooks: None,
+                bus: None,
                 native: true,
             },
             HomeMounts {
@@ -2565,6 +2783,7 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
+                bus: None,
                 native: false,
             },
             HomeMounts {
@@ -2773,6 +2992,7 @@ mod tests {
                     routing: &policy,
                     role: None,
                     hooks: None,
+                    bus: None,
                     native: false,
                 },
                 HomeMounts {

@@ -708,6 +708,7 @@ mod tests {
                     routing: &routing,
                     role: Some(&role),
                     hooks: None,
+                    bus: None,
                     native: true,
                 },
                 HomeMounts {
