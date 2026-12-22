@@ -298,6 +298,10 @@ enum Action {
         /// Resume the latest session or the session of a specific job.
         #[arg(long = "continue", num_args = 0..=1, default_missing_value = "true", value_name = "JOB|true|false")]
         continuation: Option<Continue>,
+        /// Read-only call that keeps its chair for follow-up turns. With --continue naming a
+        /// job it sends the next turn to that job's open conversation.
+        #[arg(long)]
+        conversation: bool,
         /// Start the job checkout from the saved work of a job stopped at a limit. Separate
         /// from --continue, which only picks the session. Refused when the job has no saved work.
         #[arg(long, value_name = "JOB")]
@@ -1843,6 +1847,7 @@ fn run(
             shell_free,
             background,
             continuation,
+            conversation,
             from_saved,
             session_hours,
             plan,
@@ -1871,6 +1876,7 @@ fn run(
             (expected_shell, shell_free),
             background,
             continuation,
+            conversation,
             from_saved,
             session_hours,
             plan,
@@ -3140,6 +3146,7 @@ fn call_command(
     (expected_shell, shell_free): (Vec<String>, Option<String>),
     background: bool,
     continuation: Option<Continue>,
+    conversation: bool,
     from_saved: Option<String>,
     session_hours: Option<f64>,
     plan: Option<String>,
@@ -3200,6 +3207,7 @@ fn call_command(
             access,
             background: background.then_some(true),
             continuation,
+            conversation,
             from_saved,
             plan,
             decision,
