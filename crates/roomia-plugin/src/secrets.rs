@@ -2,12 +2,247 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use zeroize::Zeroizing;
 
 use crate::manifest::{self, Manifest};
 
 const MAX_SECRET: usize = 64 * 1024;
+
+/// The keyring service that holds the secrets of one state key (`Manifest::state_key`).
+/// Backends match the service attribute exactly, so `hello` never reaches `hello-world`.
+pub(crate) fn service(key: &str) -> String {
+    format!("roomia-plugin-{key}")
+}
+
+/// Whether the manifest can have stored secrets at all. Installs that do not declare any
+/// are never searched, so a platform without keyring listing does not block them.
+pub(crate) fn declared(manifest: &Manifest) -> bool {
+    manifest
+        .permissions
+        .common
+        .iter()
+        .any(|permission| permission == "secrets")
+        && manifest
+            .secrets
+            .as_ref()
+            .is_some_and(|secrets| !secrets.names.is_empty())
+}
+
+/// The system keyring of this platform cannot do the operation (for example Windows, whose
+/// target names hash the entry name, so entries cannot be listed by name).
+#[derive(Debug)]
+pub struct Unsupported(&'static str);
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} secret entries is not supported by the system keyring on this platform",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
+/// Whether `error` says the platform keyring cannot list or delete entries by name.
+pub fn is_unsupported(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Unsupported>().is_some()
+}
+
+/// What the move and clear logic needs from a keyring. The real one is `System`; tests use
+/// an in-memory fake with the same contract: `service` and `name` match exactly.
+pub(crate) trait Keyring {
+    /// Entry names of one service. Never returns values.
+    fn list(&self, service: &str) -> Result<Vec<String>>;
+    fn get(&self, service: &str, name: &str) -> Result<Secret>;
+    fn set(&self, service: &str, name: &str, value: &str) -> Result<()>;
+    fn delete(&self, service: &str, name: &str) -> Result<()>;
+}
+
+#[cfg_attr(test, allow(dead_code))]
+struct System;
+
+impl Keyring for System {
+    fn list(&self, service: &str) -> Result<Vec<String>> {
+        backend::list(service)
+    }
+
+    fn get(&self, service: &str, name: &str) -> Result<Secret> {
+        backend::get(service, name)
+    }
+
+    fn set(&self, service: &str, name: &str, value: &str) -> Result<()> {
+        backend::set(service, name, value)
+    }
+
+    fn delete(&self, service: &str, name: &str) -> Result<()> {
+        backend::delete(service, name)
+    }
+}
+
+#[cfg(not(test))]
+fn with_keyring<R>(run: impl FnOnce(&dyn Keyring) -> R) -> R {
+    run(&System)
+}
+
+// Unit tests of this crate never reach the real keyring: each test thread has its own fake.
+#[cfg(test)]
+fn with_keyring<R>(run: impl FnOnce(&dyn Keyring) -> R) -> R {
+    fake::current(|keyring| run(keyring))
+}
+
+/// Entry names stored under `service`.
+pub fn list_entries(service: &str) -> Result<Vec<String>> {
+    with_keyring(|keyring| keyring.list(service))
+}
+
+/// Delete every entry of `service`. Fails, naming the entries, if any is still there after.
+pub fn clear_entries(service: &str) -> Result<usize> {
+    with_keyring(|keyring| clear_with(keyring, service))
+}
+
+/// Move every entry of `old` to `new`. Safe to repeat after a crash.
+pub fn move_entries(old: &str, new: &str) -> Result<usize> {
+    with_keyring(|keyring| move_with(keyring, old, new))
+}
+
+/// Store a copy of every entry of `old` under `new` and leave `old` untouched.
+/// On failure the copies this call made are removed again.
+pub fn copy_entries(old: &str, new: &str) -> Result<Copied> {
+    with_keyring(|keyring| copy_with(keyring, old, new))
+}
+
+/// The result of `copy_entries`: what exists under the new service now.
+pub struct Copied {
+    new_service: String,
+    names: Vec<String>,
+    created: Vec<String>,
+}
+
+impl Copied {
+    /// Remove the entries that `copy_entries` itself created (not ones that were already
+    /// there with the same value).
+    pub fn undo(self) -> Result<()> {
+        with_keyring(|keyring| undo_with(keyring, &self))
+    }
+}
+
+fn copy_with(keyring: &dyn Keyring, old: &str, new: &str) -> Result<Copied> {
+    ensure!(old != new, "the old and the new keyring service are the same");
+    let names = keyring.list(old)?;
+    let mut copied = Copied {
+        new_service: new.to_owned(),
+        names: Vec::new(),
+        created: Vec::new(),
+    };
+    if names.is_empty() {
+        return Ok(copied);
+    }
+    let present = keyring.list(new)?;
+    for name in &names {
+        if let Err(error) = copy_one(
+            keyring,
+            old,
+            new,
+            name,
+            present.contains(name),
+            &mut copied.created,
+        ) {
+            return Err(match undo_with(keyring, &copied) {
+                Ok(()) => error,
+                Err(undo) => anyhow!(
+                    "{error:#}; the copies already stored under {new} could not be removed either: {undo:#}"
+                ),
+            });
+        }
+    }
+    copied.names = names;
+    Ok(copied)
+}
+
+/// Copy one entry. An entry that already exists under `new` is accepted only when its value
+/// is identical, which is what a repeated move after a crash finds.
+fn copy_one(
+    keyring: &dyn Keyring,
+    old: &str,
+    new: &str,
+    name: &str,
+    in_new: bool,
+    created: &mut Vec<String>,
+) -> Result<()> {
+    let value = keyring
+        .get(old, name)
+        .with_context(|| format!("cannot read secret {name:?} of {old}"))?;
+    if in_new {
+        let existing = keyring
+            .get(new, name)
+            .with_context(|| format!("cannot read secret {name:?} already stored under {new}"))?;
+        ensure!(
+            existing.as_str() == value.as_str(),
+            "secret {name:?} already exists under {new} with a different value"
+        );
+        return Ok(());
+    }
+    keyring
+        .set(new, name, value.as_str())
+        .with_context(|| format!("cannot store secret {name:?} under {new}"))?;
+    created.push(name.to_owned());
+    let stored = keyring
+        .get(new, name)
+        .with_context(|| format!("cannot read back secret {name:?} stored under {new}"))?;
+    ensure!(
+        stored.as_str() == value.as_str(),
+        "secret {name:?} stored under {new} did not read back identically"
+    );
+    Ok(())
+}
+
+fn undo_with(keyring: &dyn Keyring, copied: &Copied) -> Result<()> {
+    delete_all(keyring, &copied.new_service, &copied.created)
+}
+
+/// Copy first, delete the old entries only once every copy is stored and read back.
+fn move_with(keyring: &dyn Keyring, old: &str, new: &str) -> Result<usize> {
+    let copied = copy_with(keyring, old, new)?;
+    delete_all(keyring, old, &copied.names)?;
+    Ok(copied.names.len())
+}
+
+fn clear_with(keyring: &dyn Keyring, service: &str) -> Result<usize> {
+    let names = keyring.list(service)?;
+    delete_all(keyring, service, &names)?;
+    Ok(names.len())
+}
+
+/// Delete `names` and decide success from a fresh listing, so an entry that is still there
+/// is always reported, whatever the delete call said.
+fn delete_all(keyring: &dyn Keyring, service: &str, names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut first_error = None;
+    for name in names {
+        if let Err(error) = keyring.delete(service, name) {
+            first_error.get_or_insert(error);
+        }
+    }
+    let left = keyring.list(service)?;
+    let remaining: Vec<&String> = names.iter().filter(|name| left.contains(name)).collect();
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let message = format!(
+        "{} secret entr{} of {service} could not be deleted: {remaining:?}",
+        remaining.len(),
+        if remaining.len() == 1 { "y" } else { "ies" }
+    );
+    Err(match first_error {
+        Some(error) => error.context(message),
+        None => anyhow!(message),
+    })
+}
 
 pub struct Secret(Zeroizing<String>);
 
@@ -50,7 +285,7 @@ impl<'a> Entry<'a> {
             manifest.id
         );
         Ok(Self {
-            service: format!("roomia-plugin-{}", manifest.state_key()),
+            service: service(&manifest.state_key()),
             name,
         })
     }
@@ -99,7 +334,7 @@ fn read_input(input: impl BufRead) -> Result<Secret> {
 #[cfg(target_os = "linux")]
 mod backend {
     use super::*;
-    use anyhow::Context;
+    use std::collections::BTreeSet;
     use std::io::Read;
     use std::process::{Command, Stdio};
 
@@ -158,6 +393,84 @@ mod backend {
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| anyhow::anyhow!("invalid UTF-8 in system keyring"))?;
         Ok(Secret(Zeroizing::new(text.to_owned())))
+    }
+
+    pub(super) fn list(service: &str) -> Result<Vec<String>> {
+        let child = match Command::new("secret-tool")
+            .args(["search", "--all", "service", service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            // Without the client nothing can have been stored through it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(anyhow::Error::new(error)
+                    .context("starting the system Secret Service client"));
+            }
+        };
+        let output = child
+            .wait_with_output()
+            .context("reading the system keyring listing")?;
+        // The listing can carry secret values next to the attributes.
+        let stdout = Zeroizing::new(output.stdout);
+        if output.status.success() {
+            return Ok(parse_search(&stdout, service));
+        }
+        // `secret-tool search` exits 1 without any output when nothing matches. A message
+        // means the keyring itself failed, which must not read as "no secrets".
+        ensure!(
+            stdout.is_empty() && output.stderr.is_empty(),
+            "the system keyring search failed"
+        );
+        Ok(Vec::new())
+    }
+
+    /// Entry names from `secret-tool search --all` output: items start with a `[/path]` line
+    /// and carry `attribute.service = ...` and `attribute.name = ...` lines. Only items whose
+    /// service attribute equals `service` count, and nothing else in the text is read.
+    pub(super) fn parse_search(output: &[u8], service: &str) -> Vec<String> {
+        type Item<'a> = (Option<&'a str>, Option<&'a str>);
+        fn keep(item: Item<'_>, service: &str, names: &mut BTreeSet<String>) {
+            if let (Some(found), Some(name)) = item
+                && found == service
+                && !name.is_empty()
+            {
+                names.insert(name.to_owned());
+            }
+        }
+        let mut names = BTreeSet::new();
+        let mut item: Item<'_> = (None, None);
+        for line in output.split(|byte| *byte == b'\n') {
+            let Ok(line) = std::str::from_utf8(line) else {
+                continue;
+            };
+            let line = line.trim_end_matches('\r');
+            if line.starts_with('[') {
+                keep(item, service, &mut names);
+                item = (None, None);
+            } else if let Some(value) = line.strip_prefix("attribute.service = ") {
+                item.0 = Some(value);
+            } else if let Some(value) = line.strip_prefix("attribute.name = ") {
+                item.1 = Some(value);
+            }
+        }
+        keep(item, service, &mut names);
+        names.into_iter().collect()
+    }
+
+    pub(super) fn delete(service: &str, name: &str) -> Result<()> {
+        let status = Command::new("secret-tool")
+            .args(["clear", "service", service, "name", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("starting the system Secret Service client")?;
+        ensure!(status.success(), "system keyring could not delete the secret");
+        Ok(())
     }
 }
 
@@ -227,6 +540,16 @@ mod backend {
         unsafe { CredFree(credential.cast()) };
         result
     }
+
+    // Target names are `service/<sha256 of the entry name>`: the name cannot be recovered from
+    // an enumerated target, so entries cannot be listed (or moved or cleared) by name.
+    pub(super) fn list(_service: &str) -> Result<Vec<String>> {
+        Err(Unsupported("listing").into())
+    }
+
+    pub(super) fn delete(_service: &str, _name: &str) -> Result<()> {
+        Err(Unsupported("deleting").into())
+    }
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -239,6 +562,14 @@ mod backend {
 
     pub(super) fn get(_service: &str, _name: &str) -> Result<Secret> {
         anyhow::bail!("system keyring support is unavailable on this platform")
+    }
+
+    pub(super) fn list(_service: &str) -> Result<Vec<String>> {
+        Err(Unsupported("listing").into())
+    }
+
+    pub(super) fn delete(_service: &str, _name: &str) -> Result<()> {
+        Err(Unsupported("deleting").into())
     }
 }
 
@@ -312,11 +643,337 @@ impl Drop for EchoGuard<'_> {
     }
 }
 
+/// In-memory keyring for tests, with the contract of the real ones and switchable failures.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::{BTreeMap, BTreeSet},
+    };
+
+    type Id = (String, String);
+
+    #[derive(Default)]
+    pub(crate) struct Fake {
+        entries: RefCell<BTreeMap<Id, String>>,
+        unreadable: RefCell<BTreeSet<Id>>,
+        unstorable: RefCell<BTreeSet<Id>>,
+        undeletable: RefCell<BTreeSet<Id>>,
+        no_listing: Cell<bool>,
+    }
+
+    fn id(service: &str, name: &str) -> Id {
+        (service.to_owned(), name.to_owned())
+    }
+
+    impl Fake {
+        pub(crate) fn reset(&self) {
+            self.entries.borrow_mut().clear();
+            self.heal();
+        }
+
+        /// Clear every switched failure; the entries stay.
+        pub(crate) fn heal(&self) {
+            self.unreadable.borrow_mut().clear();
+            self.unstorable.borrow_mut().clear();
+            self.undeletable.borrow_mut().clear();
+            self.no_listing.set(false);
+        }
+
+        pub(crate) fn put(&self, service: &str, name: &str, value: &str) {
+            self.entries
+                .borrow_mut()
+                .insert(id(service, name), value.to_owned());
+        }
+
+        pub(crate) fn value(&self, service: &str, name: &str) -> Option<String> {
+            self.entries.borrow().get(&id(service, name)).cloned()
+        }
+
+        pub(crate) fn names(&self, service: &str) -> Vec<String> {
+            self.entries
+                .borrow()
+                .keys()
+                .filter(|(found, _)| found == service)
+                .map(|(_, name)| name.clone())
+                .collect()
+        }
+
+        pub(crate) fn fail_read(&self, service: &str, name: &str) {
+            self.unreadable.borrow_mut().insert(id(service, name));
+        }
+
+        pub(crate) fn fail_store(&self, service: &str, name: &str) {
+            self.unstorable.borrow_mut().insert(id(service, name));
+        }
+
+        pub(crate) fn fail_delete(&self, service: &str, name: &str) {
+            self.undeletable.borrow_mut().insert(id(service, name));
+        }
+
+        /// Behave like a keyring that cannot list or delete by name.
+        pub(crate) fn without_listing(&self) {
+            self.no_listing.set(true);
+        }
+    }
+
+    impl Keyring for Fake {
+        fn list(&self, service: &str) -> Result<Vec<String>> {
+            if self.no_listing.get() {
+                return Err(Unsupported("listing").into());
+            }
+            Ok(self.names(service))
+        }
+
+        fn get(&self, service: &str, name: &str) -> Result<Secret> {
+            let key = id(service, name);
+            let readable = !self.unreadable.borrow().contains(&key);
+            ensure!(readable, "fake keyring: unreadable");
+            let value = self.entries.borrow().get(&key).cloned();
+            Ok(Secret(Zeroizing::new(
+                value.ok_or_else(|| anyhow!("fake keyring: missing"))?,
+            )))
+        }
+
+        fn set(&self, service: &str, name: &str, value: &str) -> Result<()> {
+            let key = id(service, name);
+            let storable = !self.unstorable.borrow().contains(&key);
+            ensure!(storable, "fake keyring: unstorable");
+            self.entries.borrow_mut().insert(key, value.to_owned());
+            Ok(())
+        }
+
+        fn delete(&self, service: &str, name: &str) -> Result<()> {
+            if self.no_listing.get() {
+                return Err(Unsupported("deleting").into());
+            }
+            let key = id(service, name);
+            let deletable = !self.undeletable.borrow().contains(&key);
+            ensure!(deletable, "fake keyring: undeletable");
+            self.entries.borrow_mut().remove(&key);
+            Ok(())
+        }
+    }
+
+    thread_local! {
+        static CURRENT: Fake = Fake::default();
+    }
+
+    /// The fake behind `list_entries`, `move_entries`, `copy_entries` and `clear_entries` on
+    /// this thread. Tests that depend on its content start with `reset`.
+    pub(crate) fn current<R>(run: impl FnOnce(&Fake) -> R) -> R {
+        CURRENT.with(run)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fake::Fake;
     use super::*;
     use crate::grants::tests::MANIFEST;
     use std::path::Path;
+
+    fn filled() -> Fake {
+        let keyring = Fake::default();
+        keyring.put("old", "a", "value-a");
+        keyring.put("old", "b", "value-b");
+        keyring
+    }
+
+    #[test]
+    fn move_stores_and_verifies_every_entry_then_deletes_the_old_ones() -> Result<()> {
+        let keyring = filled();
+        keyring.put("new", "other", "kept");
+        assert_eq!(move_with(&keyring, "old", "new")?, 2);
+        assert!(keyring.names("old").is_empty());
+        assert_eq!(keyring.value("new", "a").as_deref(), Some("value-a"));
+        assert_eq!(keyring.value("new", "b").as_deref(), Some("value-b"));
+        assert_eq!(keyring.value("new", "other").as_deref(), Some("kept"));
+        assert_eq!(move_with(&keyring, "old", "new")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_that_cannot_be_stored_stops_the_move_and_leaves_every_old_entry() {
+        let keyring = filled();
+        keyring.fail_store("new", "b");
+        let error = format!("{:#}", move_with(&keyring, "old", "new").unwrap_err());
+        assert!(error.contains("\"b\""), "{error}");
+        assert!(!error.contains("value-"), "{error}");
+        assert_eq!(keyring.names("old"), ["a", "b"]);
+        assert_eq!(keyring.value("old", "a").as_deref(), Some("value-a"));
+        assert!(
+            keyring.names("new").is_empty(),
+            "copies made before the failure are removed again"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_entry_is_an_error_not_a_skip() {
+        let keyring = filled();
+        keyring.fail_read("old", "b");
+        let error = format!("{:#}", move_with(&keyring, "old", "new").unwrap_err());
+        assert!(error.contains("\"b\""), "{error}");
+        assert_eq!(keyring.names("old"), ["a", "b"]);
+        assert!(keyring.names("new").is_empty());
+    }
+
+    #[test]
+    fn an_existing_entry_with_another_value_is_never_overwritten() {
+        let keyring = filled();
+        keyring.put("new", "b", "someone else's value");
+        let error = format!("{:#}", move_with(&keyring, "old", "new").unwrap_err());
+        assert!(error.contains("different value"), "{error}");
+        assert_eq!(keyring.names("old"), ["a", "b"]);
+        assert_eq!(
+            keyring.value("new", "b").as_deref(),
+            Some("someone else's value")
+        );
+        assert_eq!(keyring.names("new"), ["b"], "the copy of a is removed again");
+    }
+
+    #[test]
+    fn a_move_interrupted_after_the_copies_resumes_and_deletes_only_then() -> Result<()> {
+        let keyring = filled();
+        let copied = copy_with(&keyring, "old", "new")?;
+        assert_eq!(keyring.names("old"), ["a", "b"]);
+        assert_eq!(keyring.names("new"), ["a", "b"]);
+        drop(copied);
+        // Crash after the copies and after deleting only `a`.
+        keyring.fail_delete("old", "b");
+        let error = format!("{:#}", move_with(&keyring, "old", "new").unwrap_err());
+        assert!(error.contains("\"b\""), "{error}");
+        assert_eq!(keyring.names("old"), ["b"]);
+        assert_eq!(keyring.names("new"), ["a", "b"]);
+        keyring.heal();
+        assert_eq!(move_with(&keyring, "old", "new")?, 1);
+        assert!(keyring.names("old").is_empty());
+        assert_eq!(keyring.value("new", "b").as_deref(), Some("value-b"));
+        Ok(())
+    }
+
+    #[test]
+    fn undo_removes_only_the_copies_this_call_made() -> Result<()> {
+        let keyring = filled();
+        keyring.put("new", "a", "value-a");
+        let copied = copy_with(&keyring, "old", "new")?;
+        assert_eq!(keyring.names("new"), ["a", "b"]);
+        undo_with(&keyring, &copied)?;
+        assert_eq!(keyring.names("new"), ["a"]);
+        assert_eq!(keyring.names("old"), ["a", "b"]);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_reports_an_entry_it_could_not_delete() -> Result<()> {
+        let keyring = filled();
+        keyring.fail_delete("old", "a");
+        let error = format!("{:#}", clear_with(&keyring, "old").unwrap_err());
+        assert!(error.contains("\"a\""), "{error}");
+        assert!(!error.contains("value-"), "{error}");
+        assert_eq!(keyring.names("old"), ["a"]);
+        keyring.heal();
+        assert_eq!(clear_with(&keyring, "old")?, 1);
+        assert_eq!(clear_with(&keyring, "old")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn services_match_exactly_never_by_prefix() -> Result<()> {
+        let keyring = Fake::default();
+        let others = [
+            service("hello-world"),
+            service("hello.folder-aa"),
+            service("hello-world.folder-aa"),
+        ];
+        for other in &others {
+            keyring.put(other, "api_key", "kept");
+        }
+        keyring.put(&service("hello"), "api_key", "gone");
+        assert_eq!(clear_with(&keyring, &service("hello"))?, 1);
+        for other in &others {
+            assert_eq!(keyring.value(other, "api_key").as_deref(), Some("kept"));
+        }
+        keyring.put(&service("hello"), "api_key", "moved");
+        assert_eq!(
+            move_with(&keyring, &service("hello"), &service("hello.folder-bb"))?,
+            1
+        );
+        for other in &others {
+            assert_eq!(keyring.names(other), ["api_key"]);
+        }
+        assert_eq!(
+            keyring
+                .value(&service("hello.folder-bb"), "api_key")
+                .as_deref(),
+            Some("moved")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_keyring_that_cannot_list_is_unsupported_not_empty() {
+        let keyring = filled();
+        keyring.without_listing();
+        for error in [
+            move_with(&keyring, "old", "new").unwrap_err(),
+            copy_with(&keyring, "old", "new").err().unwrap(),
+            clear_with(&keyring, "old").unwrap_err(),
+        ] {
+            assert!(is_unsupported(&error), "{error:#}");
+            assert!(error.to_string().contains("not supported"), "{error:#}");
+        }
+        assert_eq!(keyring.names("old"), ["a", "b"]);
+        assert!(keyring.names("new").is_empty());
+    }
+
+    #[test]
+    fn the_same_service_cannot_be_moved_onto_itself() {
+        let keyring = filled();
+        assert!(move_with(&keyring, "old", "old").is_err());
+        assert_eq!(keyring.names("old"), ["a", "b"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn search_output_is_read_for_the_exact_service_and_only_for_names() {
+        let output = b"[/org/freedesktop/secrets/collection/login/1]\n\
+label = roomia-plugin-hello\n\
+secret = hunter2\n\
+schema = org.freedesktop.Secret.Generic\n\
+attribute.service = roomia-plugin-hello\n\
+attribute.name = api_key\n\
+[/org/freedesktop/secrets/collection/login/2]\n\
+secret = other\n\
+attribute.name = decoy\n\
+attribute.service = roomia-plugin-hello-world\n\
+[/org/freedesktop/secrets/collection/login/3]\n\
+attribute.service = roomia-plugin-hello\r\n\
+attribute.name = token\r\n";
+        assert_eq!(
+            backend::parse_search(output, "roomia-plugin-hello"),
+            ["api_key", "token"]
+        );
+        assert!(backend::parse_search(b"", "roomia-plugin-hello").is_empty());
+    }
+
+    #[test]
+    fn only_manifests_that_declare_secrets_are_searched() {
+        let plain = Manifest::parse(Path::new("manifest.toml"), MANIFEST).unwrap();
+        assert!(!declared(&plain));
+        let text = MANIFEST.replace(
+            "common = [\"settings\", \"timer\"]",
+            "common = [\"settings\", \"timer\", \"secrets\"]",
+        );
+        let with = Manifest::parse(
+            Path::new("manifest.toml"),
+            &format!("{text}\n[secrets.names]\napi_key = 'API key'\n"),
+        )
+        .unwrap();
+        assert!(declared(&with));
+        assert_eq!(service("hello"), "roomia-plugin-hello");
+    }
 
     #[test]
     fn only_declared_names_can_reach_the_plugin_keyring() -> Result<()> {
