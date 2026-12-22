@@ -40,6 +40,7 @@ pub mod plans;
 pub mod platform;
 pub mod posture;
 pub mod power;
+pub(crate) mod private_config;
 pub mod profile;
 pub mod prompt_checks;
 pub mod quota;

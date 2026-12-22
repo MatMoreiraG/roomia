@@ -431,7 +431,11 @@ fn hidden_paths(
             continue;
         }
         valid_mount(&resolved)?;
-        if agent_dirs.iter().any(|dir| resolved.starts_with(dir)) {
+        // The agent's own state, and the config folder its private copy lives in.
+        if agent_dirs.iter().any(|dir| {
+            resolved.starts_with(dir)
+                || crate::private_config::owner(dir).is_some_and(|own| resolved.starts_with(own))
+        }) {
             continue;
         }
         ensure!(

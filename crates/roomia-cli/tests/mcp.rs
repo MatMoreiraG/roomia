@@ -4221,11 +4221,17 @@ if [ "$1" = login ] && [ "$2" = status ]; then
     fi
     exit 0
 fi
-name=${CODEX_HOME##*/}
+# The test talks to the agent through its account's session folder: a sandboxed call runs on a
+# private copy of the account (`.roomia-private`), whose session folder is the real one.
+home=${CODEX_HOME%/.roomia-private/*}
+home=${home%\\.roomia-private\\*}
+chan=$home/sessions
+/bin/mkdir -p "$chan"
+name=${home##*/}
 name=${name##*\\}
 # Git for Windows' sh keeps $PWD in POSIX form; roomia sees the Windows path.
 if cwd=$(pwd -W 2>/dev/null); then cwd=$(printf '%s' "$cwd" | /usr/bin/tr / '\\'); else cwd=$PWD; fi
-printf '%s' "$cwd" > "$CODEX_HOME/cwd"
+printf '%s' "$cwd" > "$chan/cwd"
 if [ "$3" = read-only ]; then
     test "$cwd/.roomia" = "$ROOMIA_JOB_ROOM"
     test "$GIT_OPTIONAL_LOCKS" = 0
@@ -4237,12 +4243,12 @@ if [ "$3" = read-only ]; then
 fi
 if [ -f .git ]; then
     test ! -e .roomia
-    git branch --show-current > "$CODEX_HOME/branch"
+    git branch --show-current > "$chan/branch"
 fi
 hold() {
     attempt=0
     while [ "$attempt" -lt 6000 ]; do
-        [ -e "$CODEX_HOME/release" ] && return
+        [ -e "$chan/release" ] && return
         /bin/sleep 0.05
         attempt=$((attempt + 1))
     done
@@ -4254,10 +4260,10 @@ case "$*" in
         test "$(/bin/cat saved)" = 'job change'
         printf 'revised after review\n' > saved ;;
     *see-saved*)
-        printf '%s\n' "$*" > "$CODEX_HOME/prompt"
-        if [ -f parent-saved ]; then /bin/cat parent-saved > "$CODEX_HOME/seen"; else printf 'missing\n' > "$CODEX_HOME/seen"; fi ;;
+        printf '%s\n' "$*" > "$chan/prompt"
+        if [ -f parent-saved ]; then /bin/cat parent-saved > "$chan/seen"; else printf 'missing\n' > "$chan/seen"; fi ;;
     *'fix round'*)
-        printf '%s\n' "$*" >> "$CODEX_HOME/fix-prompts"
+        printf '%s\n' "$*" >> "$chan/fix-prompts"
         if [ -f fixable ]; then printf 'fixed\n' > fixed; fi ;;
     *gate-fixable*) printf 'broken\n' > fixable ;;
     *gate-stuck*) printf 'stuck\n' > stuck ;;
@@ -4269,15 +4275,15 @@ case "$*" in
     *conflict*)
         printf '%s\n' "$name" > shared
         hold ;;
-    *hold-agent*) printf 'retained\n' > retained; : > "$CODEX_HOME/holding"; hold ;;
-    *probe-agent*) : > "$CODEX_HOME/probe"; printf 'probe\n' > probe ;;
-    *'You were cut off'*) printf '%s\n' "$*" > "$CODEX_HOME/continued" ;;
+    *hold-agent*) printf 'retained\n' > retained; : > "$chan/holding"; hold ;;
+    *probe-agent*) : > "$chan/probe"; printf 'probe\n' > probe ;;
+    *'You were cut off'*) printf '%s\n' "$*" > "$chan/continued" ;;
     *fail-agent*) printf 'partial\n' > partial; exit 9 ;;
     *fail-late*)
         printf '{"type":"thread.started","thread_id":"session-%s"}\n' "$name"
         printf 'partial\n' > partial
         exit 9 ;;
-    *seal-error*) : > "$CODEX_HOME/holding"; hold; git checkout --detach ;;
+    *seal-error*) : > "$chan/holding"; hold; git checkout --detach ;;
     *dirty*) printf 'job change\n' > saved ;;
     *touch-leader*) printf 'job copy\n' > leader ;;
     *ignored-collision*)
@@ -4393,13 +4399,20 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     }
 
     fn cwd(&self, agent: &str) -> Result<std::path::PathBuf> {
-        let branch = self.root.path().join(agent).join("branch");
+        let branch = self.root.path().join(agent).join("sessions").join("branch");
         wait_for_file(&branch)?;
-        Ok(fs::read_to_string(self.root.path().join(agent).join("cwd"))?.into())
+        Ok(fs::read_to_string(self.root.path().join(agent).join("sessions").join("cwd"))?.into())
     }
 
     fn release(&self, agent: &str) -> Result<()> {
-        fs::write(self.root.path().join(agent).join("release"), "")?;
+        fs::write(
+            self.root
+                .path()
+                .join(agent)
+                .join("sessions")
+                .join("release"),
+            "",
+        )?;
         Ok(())
     }
 
@@ -4564,7 +4577,7 @@ fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_r
     );
     assert_eq!(fs::read_to_string(project.join("fixed"))?, "fixed\n");
 
-    let prompts = fs::read_to_string(fixture.root.path().join("chair-a/fix-prompts"))?;
+    let prompts = fs::read_to_string(fixture.root.path().join("chair-a/sessions/fix-prompts"))?;
     assert!(prompts.contains("resume session-chair-a"), "{prompts}");
     assert!(prompts.contains("error: fixed is missing"), "{prompts}");
     assert!(prompts.contains("--> src/lib.rs:1:1"), "{prompts}");
@@ -5100,7 +5113,7 @@ fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Res
     );
     // The note comes before the job, which then ran in its own checkout and landed.
     assert_ne!(
-        fs::read_to_string(fixture.root.path().join("chair-a/cwd"))?,
+        fs::read_to_string(fixture.root.path().join("chair-a/sessions/cwd"))?,
         project.to_str().unwrap()
     );
     assert_eq!(fs::read_to_string(project.join("saved"))?, "job change\n");
@@ -5223,7 +5236,7 @@ fn a_room_that_turns_worktrees_off_gets_no_estimate_and_shares_the_checkout() ->
     assert!(output.status.success(), "{stderr}");
     assert!(!stderr.contains("Writing jobs get their own"), "{stderr}");
     assert_eq!(
-        fs::read_to_string(fixture.root.path().join("chair-a/cwd"))?,
+        fs::read_to_string(fixture.root.path().join("chair-a/sessions/cwd"))?,
         project.to_str().unwrap()
     );
     assert!(!fixture.room.path().join(".worktree-notice").exists());
@@ -5347,10 +5360,16 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
         ])?;
         assert_eq!(reader["text"], "done");
         assert_eq!(
-            fs::read_to_string(fixture.root.path().join("chair-a/cwd"))?,
+            fs::read_to_string(fixture.root.path().join("chair-a/sessions/cwd"))?,
             project.to_str().unwrap()
         );
-        assert!(!fixture.root.path().join("chair-reader/cwd").try_exists()?);
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join("chair-reader/sessions/cwd")
+                .try_exists()?
+        );
         assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     }
     Ok(())
@@ -5405,7 +5424,14 @@ fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Resul
     assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     assert!(!fixture.room.path().join(".worktree-notice").exists());
     for name in ["chair-a", "chair-b"] {
-        assert!(!fixture.root.path().join(name).join("cwd").try_exists()?);
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join(name)
+                .join("sessions/cwd")
+                .try_exists()?
+        );
     }
     assert_eq!(fs::read_to_string(project.join("shared"))?, "original\n");
     assert!(!project.join("report.md").exists());
@@ -5438,7 +5464,7 @@ fn a_non_git_writer_waits_for_the_shared_checkout_while_a_reader_runs() -> Resul
     let project = fixture.room.workspace();
     fs::rename(project.join(".git"), fixture.root.path().join("git-backup"))?;
     let first = fixture.call(&["chair-a", "hold-agent", "--background"])?;
-    wait_for_file(&fixture.root.path().join("chair-a/holding"))?;
+    wait_for_file(&fixture.root.path().join("chair-a/sessions/holding"))?;
     let second = fixture.call(&["chair-b", "ordinary", "--background"])?;
     let waiting = wait_for_job_status(&fixture.room, second["id"].as_str().unwrap(), "waiting")?;
     assert!(waiting["waiting_on"].as_str().is_some(), "{waiting}");
@@ -5458,7 +5484,13 @@ fn a_non_git_writer_waits_for_the_shared_checkout_while_a_reader_runs() -> Resul
         read["warning"].is_null() && read["merge"].is_null(),
         "{read}"
     );
-    assert!(!fixture.root.path().join("chair-reader/cwd").try_exists()?);
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("chair-reader/sessions/cwd")
+            .try_exists()?
+    );
     assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     fixture.release("chair-a")?;
     for job in [&first, &second] {
@@ -5551,7 +5583,7 @@ fn a_deliverables_only_role_keeps_the_shared_checkout_path() -> Result<()> {
         "{result}"
     );
     assert_eq!(
-        fs::read_to_string(fixture.root.path().join("chair-a/cwd"))?,
+        fs::read_to_string(fixture.root.path().join("chair-a/sessions/cwd"))?,
         fixture.room.workspace().to_str().unwrap()
     );
     assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
@@ -5571,7 +5603,7 @@ fn an_agent_or_seal_failure_keeps_the_worktree_and_skips_the_queue() -> Result<(
         let path = fixture.cwd("chair-a")?;
         let seal_error = task.starts_with("seal-error");
         if seal_error {
-            wait_for_file(&fixture.root.path().join("chair-a/holding"))?;
+            wait_for_file(&fixture.root.path().join("chair-a/sessions/holding"))?;
             fs::write(
                 fixture.room.workspace().join("requested.md"),
                 "leader's copy",
@@ -5678,7 +5710,7 @@ fn job_continue_resumes_a_failed_jobs_session_with_a_cut_off_note() -> Result<()
     };
     let reply = continued(id)?;
     assert_eq!(reply["result"]["isError"], false, "{}", content(&reply));
-    let prompt = fs::read_to_string(fixture.root.path().join("chair-a/continued"))?;
+    let prompt = fs::read_to_string(fixture.root.path().join("chair-a/sessions/continued"))?;
     assert!(prompt.contains("session-chair-a"), "{prompt}");
     assert!(prompt.contains("failed:"), "{prompt}");
     assert!(prompt.contains("Then write the summary."), "{prompt}");
@@ -5801,10 +5833,10 @@ fn from_saved_starts_at_saved_commit_and_records_the_chain() -> Result<()> {
     fixture.wait(&job)?;
     let agent = fixture.root.path().join("chair-b");
     assert_eq!(
-        fs::read_to_string(agent.join("seen"))?,
+        fs::read_to_string(agent.join("sessions/seen"))?,
         "saved by the parent\n"
     );
-    let prompt = fs::read_to_string(agent.join("prompt"))?;
+    let prompt = fs::read_to_string(agent.join("sessions/prompt"))?;
     assert!(
         prompt.contains(
             "Your checkout starts from the saved work of job parent1: parent-saved, +1 -0."
@@ -5902,7 +5934,7 @@ fn from_saved_without_work_refuses() -> Result<()> {
         "{stderr}"
     );
     assert_eq!(job_ids(&fixture.room)?, before_shared);
-    assert!(!fixture.root.path().join("chair-b/prompt").exists());
+    assert!(!fixture.root.path().join("chair-b/sessions/prompt").exists());
     Ok(())
 }
 
@@ -5933,7 +5965,7 @@ fn job_continue_with_from_saved_resumes_the_session_on_the_saved_work() -> Resul
     .remove(0);
     assert_eq!(reply["result"]["isError"], false, "{}", content(&reply));
     let agent = fixture.root.path().join("chair-a");
-    let prompt = fs::read_to_string(agent.join("prompt"))?;
+    let prompt = fs::read_to_string(agent.join("sessions/prompt"))?;
     assert!(prompt.contains("session-chair-a"), "{prompt}");
     assert!(
         prompt.contains(&format!(
@@ -5942,7 +5974,7 @@ fn job_continue_with_from_saved_resumes_the_session_on_the_saved_work() -> Resul
         "{prompt}"
     );
     assert_eq!(
-        fs::read_to_string(agent.join("seen"))?,
+        fs::read_to_string(agent.join("sessions/seen"))?,
         "saved by the parent\n"
     );
     Ok(())
@@ -6103,7 +6135,7 @@ fn a_merging_job_keeps_its_chair_until_it_is_accepted() -> Result<()> {
     assert!(!merging["chair"].is_null(), "{merging}");
 
     let second = fixture.call(&["chair-a", "probe-agent", "--background"])?;
-    wait_for_file(&fixture.root.path().join("chair-a/probe"))?;
+    wait_for_file(&fixture.root.path().join("chair-a/sessions/probe"))?;
     let second_chair = wait_for_job_state(&fixture.room, second["id"].as_str().unwrap(), |job| {
         !job["chair"].is_null()
     })?["chair"]
@@ -6308,16 +6340,16 @@ fn continuing_calls_still_serialize_their_agent_runs() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     fixture.call(&["chair-a", "dirty"])?;
     let first = fixture.call(&["chair-a", "hold-agent", "--continue", "--background"])?;
-    wait_for_file(&fixture.root.path().join("chair-a/holding"))?;
+    wait_for_file(&fixture.root.path().join("chair-a/sessions/holding"))?;
     let second = fixture.call(&["chair-a", "probe-agent", "--continue", "--background"])?;
     wait_for_job_status(&fixture.room, second["id"].as_str().unwrap(), "queued")?;
-    assert!(!fixture.root.path().join("chair-a/probe").exists());
+    assert!(!fixture.root.path().join("chair-a/sessions/probe").exists());
     fixture.release("chair-a")?;
     for job in [&first, &second] {
         let result = fixture.wait(job)?;
         assert_eq!(result["merge"]["state"], "accepted_unverified", "{result}");
     }
-    assert!(fixture.root.path().join("chair-a/probe").is_file());
+    assert!(fixture.root.path().join("chair-a/sessions/probe").is_file());
     Ok(())
 }
 
@@ -6325,7 +6357,7 @@ fn continuing_calls_still_serialize_their_agent_runs() -> Result<()> {
 fn cancelling_an_agent_before_sealing_keeps_its_worktree_out_of_the_queue() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let first = fixture.call(&["chair-a", "hold-agent", "--background"])?;
-    wait_for_file(&fixture.root.path().join("chair-a/holding"))?;
+    wait_for_file(&fixture.root.path().join("chair-a/sessions/holding"))?;
     let worktree = fixture.cwd("chair-a")?;
     let id = first["id"].as_str().unwrap();
     let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
@@ -10678,7 +10710,7 @@ fn direct_calls_take_optional_plan_membership_and_record_it_in_status() -> Resul
     });
     let linked = data(&call(request.clone())?);
     let id = linked["id"].as_str().context("missing linked job id")?;
-    wait_for_file(&fixture.root.path().join("chair-a/holding"))?;
+    wait_for_file(&fixture.root.path().join("chair-a/sessions/holding"))?;
     let plan_status = data(&invoke("plan", json!({"id":plan}))?);
     assert_eq!(plan_status["tasks"][0]["job"], id);
     assert_eq!(plan_status["tasks"][0]["state"], "running");
@@ -10793,10 +10825,14 @@ case "$*" in
     *"goal: c."*) printf 'c\n' > c ;;
     *) exit 3 ;;
 esac
-: > "$CODEX_HOME/holding"
+home=${CODEX_HOME%/.roomia-private/*}
+home=${home%\\.roomia-private\\*}
+chan=$home/sessions
+/bin/mkdir -p "$chan"
+: > "$chan/holding"
 attempt=0
 while [ "$attempt" -lt 6000 ]; do
-    [ -e "$CODEX_HOME/release" ] && break
+    [ -e "$chan/release" ] && break
     /bin/sleep 0.05
     attempt=$((attempt + 1))
 done
@@ -10860,7 +10896,14 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     );
     // The three disjoint parts run at the same time, one per agent, each in its own checkout.
     for agent in agents {
-        wait_for_file(&fixture.root.path().join(agent).join("holding"))?;
+        wait_for_file(
+            &fixture
+                .root
+                .path()
+                .join(agent)
+                .join("sessions")
+                .join("holding"),
+        )?;
     }
     let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
     for (line, agent) in started.iter().zip(agents) {

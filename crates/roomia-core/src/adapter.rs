@@ -2713,7 +2713,9 @@ pub(crate) fn role_command(
     role: &Resolved,
     writable: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
-    role_command_with(cmd, agent, config, room, role, writable, || Ok(Vec::new()))
+    role_command_with(cmd, agent, config, room, role, None, writable, || {
+        Ok(Vec::new())
+    })
 }
 
 fn require_sandbox(agent: &str, flag: &str, mode: SandboxMode) -> Result<()> {
@@ -2813,14 +2815,50 @@ fn check_permissions(
     Ok(())
 }
 
+/// A private copy of the CLI's config folder for a sandboxed call (see `private_config`), or
+/// `None` when the call runs unsandboxed, or on Linux as a native provider editing the workspace
+/// over a writable root, where the provider's own sandbox applies and a copy would change nothing.
+pub(crate) fn private_config(
+    agent: &str,
+    config: &Config,
+    room: &Room,
+    role: &Resolved,
+) -> Result<Option<crate::private_config::PrivateConfig>> {
+    let settings = Settings::load(room.path())?;
+    let sandbox = settings.sandbox_mode(config.agent(agent), role.trusted);
+    if platform::effective_sandbox_mode(Some(role), sandbox) == SandboxMode::Off {
+        return Ok(None);
+    }
+    if cfg!(target_os = "linux")
+        && role.protection.isolated.is_none()
+        && role.capabilities.scope() == roles::EditScope::Workspace
+    {
+        return Ok(None);
+    }
+    let Some(real) = quota::account_dir(agent, config.config_dir.as_deref()) else {
+        return Ok(None);
+    };
+    if !real.is_dir() {
+        return Ok(None);
+    }
+    // With no variable pointing at its folder, Claude keeps its main config beside it.
+    let global = (agent == "claude"
+        && config.config_dir.is_none()
+        && quota::primary_override(agent).is_none())
+    .then(|| config.home.join(".claude.json"));
+    crate::private_config::PrivateConfig::prepare(agent, &real, global.as_deref())
+}
+
 /// `role_command` plus `additional_writable` directories that stay writable even when the call's
 /// account has its own `config_dir` (which replaces `writable` then).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn role_command_with(
     mut cmd: Command,
     agent: &str,
     config: &Config,
     room: &Room,
     role: &Resolved,
+    private: Option<&crate::private_config::PrivateConfig>,
     writable: impl FnOnce() -> Result<Vec<PathBuf>>,
     additional_writable: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
@@ -2836,6 +2874,9 @@ pub(crate) fn role_command_with(
     );
     hide.extend(config.hidden_account_dirs.iter().cloned());
     config.env_args(&mut cmd, agent);
+    if let Some(private) = private {
+        private.apply(&mut cmd);
+    }
     if let Some(id) = jobs::current_id() {
         cmd.env("ROOMIA_JOB", id)
             .env("ROOMIA_JOB_ROOM", room.path());
@@ -2896,7 +2937,8 @@ pub(crate) fn role_command_with(
             hooks: Some(&hooks),
             native: !matches!(agent, "opencode" | "copilot" | "cursor" | "devin" | "local"),
             keyring,
-            cli: Some(agent),
+            // The copy has its own layout; the real folder stays read-only.
+            cli: private.is_none().then_some(agent),
         },
         sandbox,
         HomeMounts {
@@ -2906,6 +2948,7 @@ pub(crate) fn role_command_with(
         },
         move || {
             let mut dirs = match &config.config_dir {
+                _ if private.is_some() => private.map(|p| p.writable()).unwrap_or_default(),
                 // OpenCode's account keeps its XDG folders below it (see `env_args`).
                 Some(dir) if agent == "opencode" => crate::adapters::opencode::account_state(dir)?,
                 Some(dir) => vec![dir.clone()],

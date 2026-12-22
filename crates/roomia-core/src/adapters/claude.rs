@@ -208,12 +208,15 @@ impl Adapter for Claude {
                 let sandboxed = adapter::sandbox_required(self.name(), config, room, role)?;
                 let cmd =
                     Self(config.clone()).headless_cmd(room, session, prompt, Some(role), sandboxed);
+                // Dropped after the call, which brings a renewed login back.
+                let private = adapter::private_config(self.name(), config, room, role)?;
                 let cmd = adapter::role_command_with(
                     cmd,
                     self.name(),
                     config,
                     room,
                     role,
+                    private.as_ref(),
                     || state_dirs(&config.home),
                     || Ok(vec![cache_tmp_dir(&config.home)?]),
                 )?;

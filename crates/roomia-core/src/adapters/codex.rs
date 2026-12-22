@@ -241,9 +241,23 @@ impl Adapter for Codex {
                     Some((path, offset))
                 });
                 let cmd = Self(config.clone()).headless_cmd(room, session, prompt, Some(role));
-                let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
-                    crate::platform::native_state(self.name(), &config.home)
-                })?;
+                // The read-only review has a private home of its own. Dropped after the call,
+                // which brings a renewed login back.
+                let private = if cfg!(target_os = "linux") && Self::private_review(role) {
+                    None
+                } else {
+                    adapter::private_config(self.name(), config, room, role)?
+                };
+                let cmd = adapter::role_command_with(
+                    cmd,
+                    self.name(),
+                    config,
+                    room,
+                    role,
+                    private.as_ref(),
+                    || crate::platform::native_state(self.name(), &config.home),
+                    || Ok(Vec::new()),
+                )?;
                 let mut requests = Requests::default();
                 #[cfg(target_os = "linux")]
                 let mut review = Self::private_review(role)
