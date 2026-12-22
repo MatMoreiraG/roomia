@@ -3967,6 +3967,95 @@ mod tests {
         );
     }
 
+    /// CPU cost of `build_scene` alone on about 2,000 notes (`realistic_vault(2000, 42)`) under
+    /// each hardware profile (Light, Medium, High, Max: the profile's knobs go on the graph, its
+    /// `Budget::from_knobs` builds the scenes), at the Map level, the Region level and zoomed in
+    /// until the names show. One table, a row per profile and view; no paths, text or GPU
+    /// (`frame_cost_2000_notes` has the parts at High). Run with
+    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml profile_scene_cost_2000_notes -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "timing; run by hand in release"]
+    fn profile_scene_cost_2000_notes() {
+        let n = 2_000;
+        let theme = crate::theme::Theme::default();
+        let notes = realistic_vault(n, 42);
+        let snapshot = Snapshot::new(
+            std::path::PathBuf::from("/tmp/vault"),
+            notes.clone(),
+            false,
+            Vec::new(),
+            0,
+        );
+        let rounds = 30;
+        let mut rows = Vec::new();
+        for (profile, knobs, budget) in profiles() {
+            let prepared = PreparedGraph::build(&notes, &[], (0..notes.len()).collect(), 0);
+            let mut graph = GraphState::default();
+            graph.lens = Lens {
+                d: theme.graph.lens,
+            };
+            graph.set_knobs(knobs);
+            graph.apply(prepared);
+            let (_, _, level) = apply_ui_cost(&graph, &snapshot);
+            graph.map_level = Some(std::rc::Rc::new(level));
+            graph.viewport.set(Viewport {
+                origin: [0.0, 0.0],
+                size: [1200.0, 800.0],
+            });
+            graph.show();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while graph.advance(Instant::now()) || graph.positions().is_empty() {
+                assert!(Instant::now() < deadline, "{profile}: physics never settled");
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            graph.hide();
+            graph.poll();
+            graph.camera.fit();
+            settle_camera(&mut graph);
+
+            let mut measure = |view: &str, graph: &GraphState| {
+                let scene_ms = mean_ms(rounds, || {
+                    let _ = build_scene(graph, None, &theme, &budget);
+                });
+                let scene = build_scene(graph, None, &theme, &budget);
+                let (nodes, labels, edges) = drawn_counts(&scene);
+                rows.push(vec![
+                    profile.clone(),
+                    view.to_owned(),
+                    format!("{:.2}", graph.camera.zoom),
+                    format!("{scene_ms:.3}"),
+                    nodes.to_string(),
+                    edges.to_string(),
+                    scene.lands.len().to_string(),
+                    labels.to_string(),
+                ]);
+            };
+
+            graph
+                .camera
+                .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
+            settle_camera(&mut graph);
+            assert_eq!(graph.level(), Level::Map);
+            measure("map", &graph);
+            graph
+                .camera
+                .zoom_at([600.0, 400.0], 1.0 / graph.camera.zoom);
+            settle_camera(&mut graph);
+            assert_eq!(graph.level(), Level::Region);
+            measure("region", &graph);
+            zoom_to_labels(&mut graph, &theme, &budget);
+            measure("region, zoomed to names", &graph);
+        }
+        print_table(
+            "profile_scene_cost_2000_notes (ms per build_scene, best of 5 batches, 1200x800)",
+            2,
+            &[
+                "profile", "view", "zoom", "scene", "nodes", "links", "lands", "names",
+            ],
+            &rows,
+        );
+    }
+
     #[test]
     fn hidden_nodes_and_edges_are_skipped_and_hover_shows_hidden_neighbor_count() {
         let mk = |path: &str, body: &str| MemoryNote {
