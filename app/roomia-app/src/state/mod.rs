@@ -78,6 +78,7 @@ pub mod sysload;
 pub mod updates;
 pub mod vault_index;
 pub mod vault_index_sync;
+pub mod wake;
 
 use std::{
     collections::HashMap,

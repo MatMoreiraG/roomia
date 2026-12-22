@@ -67,6 +67,7 @@ use crate::{
         reload::LastRead,
         settings::{self as app_settings, RoomRead, SettingsSource},
         sysload::{self, PlatformSampler, SysSampler},
+        wake::WakeHostHandle,
     },
     theme::{Loaded, Problem, Theme, ThemeSource},
 };
@@ -375,6 +376,8 @@ pub struct RoomiaApp {
     home: Option<PathBuf>,
     /// Leader terminals by room folder. They stay alive while another room is shown.
     leaders: HashMap<PathBuf, LeaderPane>,
+    /// In-app wake watcher host shared with background poll, registration and exit hooks.
+    wake: WakeHostHandle,
     switching: HashMap<PathBuf, Switching>,
     /// The roomia binary to run, or why there is none.
     roomia: Result<PathBuf, String>,
@@ -444,11 +447,13 @@ impl RoomiaApp {
         let hardware_path = hardware_source.path().map(Path::to_owned);
         let sidebar_open = theme.layout.sidebar_open;
         let motion_frame = Rc::new(MotionFrame::default());
+        let wake = WakeHostHandle::default();
         let mut tasks = vec![
             Self::watch_motion(motion_frame.clone(), cx),
-            Self::watch_rooms(cx),
+            Self::watch_rooms(wake.clone(), cx),
             Self::watch_room_usage(cx),
             Self::watch_selected_room(window, cx),
+            Self::watch_wake(wake.clone(), cx),
             Self::watch_jobs(cx),
             Self::watch_memory(cx),
             Self::watch_files(
@@ -590,6 +595,7 @@ impl RoomiaApp {
             quota_refresh_task: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
             leaders: HashMap::new(),
+            wake,
             switching: HashMap::new(),
             roomia,
             start_error: None,
@@ -615,7 +621,7 @@ impl RoomiaApp {
         }
     }
 
-    fn watch_rooms(cx: &mut Context<Self>) -> Task<()> {
+    fn watch_rooms(wake: WakeHostHandle, cx: &mut Context<Self>) -> Task<()> {
         let started = chrono::Utc::now();
         cx.spawn(async move |this, cx| {
             let mut startup = true;
@@ -632,6 +638,7 @@ impl RoomiaApp {
                 }) else {
                     break;
                 };
+                let wake_bg = wake.clone();
                 let (entries, took, moved, ids, room_ids) = cx
                     .background_executor()
                     .spawn(async move {
@@ -639,17 +646,27 @@ impl RoomiaApp {
                         let (mut entries, took) =
                             read::rooms_with_paths(show_temporary || startup, &paths);
                         if startup && let Ok(entries) = &mut entries {
-                            let mut saved = leaders::directory()
-                                .map(|dir| leaders::saved_rooms_located(&dir, &paths))
+                            let leaders_dir = leaders::directory().ok();
+                            let mut saved = leaders_dir
+                                .as_deref()
+                                .map(|dir| leaders::saved_rooms_located(dir, &paths))
                                 .unwrap_or_default();
+                            let mut reconcile = pane_rooms.clone();
                             for entry in entries.iter() {
                                 saved.remove(&entry.room);
-                                if entry.exists && entry.leaders.is_empty() {
-                                    leader::clear_stale_switch(&entry.room, started, &paths);
+                                if entry.exists {
+                                    reconcile.push(entry.room.clone());
+                                    if entry.leaders.is_empty() {
+                                        leader::clear_stale_switch(&entry.room, started, &paths);
+                                    }
                                 }
                             }
                             for room in saved {
+                                reconcile.push(room.clone());
                                 leader::clear_stale_switch(&room, started, &paths);
+                            }
+                            if let Some(dir) = leaders_dir.as_deref() {
+                                wake_bg.reconcile_rooms(&reconcile, dir);
                             }
                             if !show_temporary {
                                 entries.retain(|entry| !entry.temporary);
@@ -685,6 +702,25 @@ impl RoomiaApp {
                     if app.shell.set_entries(entries) || first || !moved.is_empty() {
                         if app.shell.index_error().is_none() {
                             app.sync_pane_rooms(&moved, cx);
+                            let pending_wake: Vec<(PathBuf, u32)> = app
+                                .leaders
+                                .iter()
+                                .filter(|(_, pane)| pane.live() && pane.wake_generation.is_none())
+                                .filter_map(|(room, pane)| {
+                                    let pid = pane.pid?;
+                                    let has_session = app.shell.entries().iter().any(|entry| {
+                                        entry.room == *room
+                                            && entry
+                                                .leaders
+                                                .iter()
+                                                .any(|leader| leader.session.is_some())
+                                    });
+                                    has_session.then(|| (room.clone(), pid))
+                                })
+                                .collect();
+                            for (room, pid) in pending_wake {
+                                app.sync_wake_registration(&room, pid, cx);
+                            }
                         }
                         cx.notify();
                     } else if ids_changed {
@@ -877,6 +913,7 @@ impl RoomiaApp {
                 };
             }
             // A read started before exit or restart belongs to the previous pane.
+            let mut wake_sync_pid = None;
             if let Some((record_path, started, status)) = leader_status
                 && let Some(pane) = app.leaders.get_mut(&path)
                 && pane
@@ -886,7 +923,11 @@ impl RoomiaApp {
                 && pane.status != status
             {
                 pane.status = status;
+                wake_sync_pid = pane.live().then_some(pane.pid).flatten();
                 changed = true;
+            }
+            if let Some(pid) = wake_sync_pid {
+                app.sync_wake_registration(&path, pid, cx);
             }
             if changed {
                 if selected {
@@ -896,6 +937,110 @@ impl RoomiaApp {
                 cx.notify();
             }
         });
+    }
+
+    /// Polls every room that has a live leader pane for wake registration updates and unread mail.
+    /// Returns before touching disk when no leader pane is live or nothing watchable is registered.
+    fn watch_wake(wake: WakeHostHandle, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let mut last_leaders_stamp = None::<std::time::SystemTime>;
+            let mut checked_panes = std::collections::HashSet::<(PathBuf, u32)>::new();
+            loop {
+                let Ok(every) =
+                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.wake_ms))
+                else {
+                    break;
+                };
+                cx.background_executor().timer(every).await;
+                let Ok(panes) = this.read_with(cx, |app, _| {
+                    app.leaders
+                        .iter()
+                        .filter(|(_, pane)| pane.live())
+                        .map(|(room, pane)| (room.clone(), pane.pid, pane.wake_generation))
+                        .collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
+                if panes.is_empty() {
+                    checked_panes.clear();
+                    continue;
+                }
+                let wake_bg = wake.clone();
+                let (next_stamp, next_checked, registered) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let leaders_dir = leaders::directory().ok();
+                        let current_stamp = leaders_dir
+                            .as_deref()
+                            .and_then(|dir| std::fs::metadata(dir).ok()?.modified().ok());
+                        let dir_changed =
+                            current_stamp.is_some() && current_stamp != last_leaders_stamp;
+                        let live_keys: std::collections::HashSet<(PathBuf, u32)> = panes
+                            .iter()
+                            .filter_map(|(room, pid, _)| Some((room.clone(), (*pid)?)))
+                            .collect();
+                        checked_panes.retain(|key| live_keys.contains(key));
+
+                        let mut newly_registered = Vec::new();
+                        let mut tick_rooms = Vec::new();
+                        for (room, pid, current_generation) in panes {
+                            let mut effective_generation = current_generation;
+                            if let (Some(dir), Some(pid)) = (leaders_dir.as_deref(), pid) {
+                                let first_check = checked_panes.insert((room.clone(), pid));
+                                if first_check || dir_changed {
+                                    match wake_bg.register_for_pane(
+                                        &room,
+                                        dir,
+                                        pid,
+                                        current_generation,
+                                    ) {
+                                        Ok(Some(generation)) => {
+                                            if current_generation != Some(generation) {
+                                                newly_registered.push((
+                                                    room.clone(),
+                                                    pid,
+                                                    generation,
+                                                ));
+                                            }
+                                            effective_generation = Some(generation);
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            eprintln!(
+                                                "wake register {}: {error:#}",
+                                                room.display()
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if effective_generation.is_some() {
+                                tick_rooms.push(room);
+                            }
+                        }
+                        if !tick_rooms.is_empty() {
+                            for (room, error) in wake_bg.tick_rooms(&tick_rooms, chrono::Utc::now())
+                            {
+                                eprintln!("wake tick {}: {error:#}", room.display());
+                            }
+                        }
+                        (current_stamp, checked_panes, newly_registered)
+                    })
+                    .await;
+                last_leaders_stamp = next_stamp;
+                checked_panes = next_checked;
+                if !registered.is_empty() {
+                    let alive = this.update(cx, |app, cx| {
+                        for (room, pid, generation) in registered {
+                            app.apply_wake_generation(&room, pid, generation, cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
     }
 
     fn watch_jobs(cx: &mut Context<Self>) -> Task<()> {

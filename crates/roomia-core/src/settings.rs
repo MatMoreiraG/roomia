@@ -287,6 +287,7 @@ fn check_hidden_rooms(value: &Value) -> Result<(), String> {
 pub struct Poll {
     pub registry_ms: u64,
     pub room_ms: u64,
+    pub wake_ms: u64,
     pub files_ms: u64,
     pub jobs_ms: u64,
     pub memory_ms: u64,
@@ -495,6 +496,7 @@ impl Default for Poll {
         Self {
             registry_ms: 3000,
             room_ms: 1000,
+            wake_ms: 1000,
             files_ms: 2000,
             jobs_ms: 2000,
             memory_ms: 5000,
@@ -741,6 +743,14 @@ pub const FIELDS: &[Field] = &[
         kind: number(200, 600_000, "ms"),
         applies: Applies::Live,
         help: "Sets how often the app refreshes the selected room's details and leader status. Shorter intervals show changes sooner but make the app reread the room more often; the default is `1000` ms.",
+        advanced: true,
+    },
+    Field {
+        key: "poll.wake_ms",
+        label: "Wake watcher checked every",
+        kind: number(200, 600_000, "ms"),
+        applies: Applies::Live,
+        help: "Sets how often the app checks live leader panes for wake registrations and unread leader mail. Shorter intervals notice unread mail sooner; the default is `1000` ms.",
         advanced: true,
     },
     Field {
@@ -2981,6 +2991,7 @@ mod tests {
         let advanced = field("poll.room_ms").unwrap();
         assert!(advanced.advanced);
         assert!(field("poll.registry_ms").unwrap().advanced);
+        assert!(field("poll.wake_ms").unwrap().advanced);
         assert!(field("close.confirm_running").is_some_and(|field| !field.advanced));
         let (_dir, path) = file("{}");
         let mut loaded = SettingsFile::load(&path).unwrap();
@@ -3006,6 +3017,10 @@ mod tests {
         assert!(room.advanced);
         assert_eq!(room.default, "1000");
         assert!(!room.help.is_empty() && !room.help.contains('\n'));
+        let wake = all.iter().find(|row| row.key == "poll.wake_ms").unwrap();
+        assert!(wake.advanced);
+        assert_eq!(wake.default, "1000");
+        assert!(!wake.help.is_empty() && !wake.help.contains('\n'));
         let binary = all.iter().find(|row| row.key == "roomia_binary").unwrap();
         assert_eq!(binary.default, "(empty)");
         for key in [
@@ -3705,5 +3720,34 @@ report = false
         file.set_effort_permission("codex", "max", None).unwrap();
         let back: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back, json!({"future": {"keep": 1}}));
+    }
+
+    #[test]
+    fn poll_wake_ms_defaults_to_1000_validates_range_and_round_trips() {
+        assert_eq!(Settings::default().poll.wake_ms, 1000);
+        let wake = field("poll.wake_ms").unwrap();
+        assert!(wake.advanced);
+        assert_eq!(wake.applies, Applies::Live);
+
+        let (_dir, path) = file("{}");
+        let mut loaded = SettingsFile::load(&path).unwrap();
+        assert!(!wake.shown_in(Some(&loaded)));
+        assert_eq!(loaded.settings().poll.wake_ms, 1000);
+
+        loaded.set("poll.wake_ms", json!(500)).unwrap();
+        assert!(wake.shown_in(Some(&loaded)));
+        assert_eq!(loaded.settings().poll.wake_ms, 500);
+        assert_eq!(
+            SettingsFile::load(&path).unwrap().settings().poll.wake_ms,
+            500
+        );
+
+        assert!(loaded.set("poll.wake_ms", json!(199)).is_err());
+        assert!(loaded.set("poll.wake_ms", json!(600_001)).is_err());
+        assert!(loaded.set("poll.wake_ms", json!("fast")).is_err());
+
+        loaded.unset("poll.wake_ms").unwrap();
+        assert_eq!(loaded.explicit("poll.wake_ms"), None);
+        assert_eq!(loaded.settings().poll.wake_ms, 1000);
     }
 }
