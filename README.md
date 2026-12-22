@@ -23,7 +23,7 @@ You talk to one leader. It hands work to the plans you already pay for, and you 
 1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot, agy or Devin. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`). A Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin.
 2. The leader starts by reading the room: `room_status`, the board, the minutes and a handoff if the last leader left one.
 3. For a goal with several parts, the leader proposes a plan (`roomia plan propose`). A plan is a list of tasks with separate file paths, so the tasks can run at the same time without touching each other.
-4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, and a reason. A call that belongs to a plan can link it (`"plan": {"id": "PLAN_ID", "task": 1}`); the link is optional. `plan_dispatch` starts every ready task of a plan with its saved prompt.
+4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, and a reason. A junior or senior call must also declare the files it may edit, move or only read (MCP `access`, CLI `--edit`, `--move`, `--read`), or it is refused before any spend; intern calls need none. A call that belongs to a plan can link it (`"plan": {"id": "PLAN_ID", "task": 1}`); the link is optional. `plan_dispatch` starts every ready task of a plan with its saved prompt.
 5. The leader can name the account, or ask roomia to pick one with `roomia call auto` (`roomia route` shows the choice). The `light`, `medium`, and `heavy` routing tiers in `routing.toml` describe task difficulty. Roomia infers light or heavy from the task text. Use `--tier medium` to request medium explicitly. Weights set the order, quota headroom breaks ties, and an agent at or near a known limit is skipped.
 6. The call returns at once. The job runs in the background in a free chair, and the leader keeps working or keeps talking to you. When the job ends, the leader reads the result, runs the checks it trusts and tells you what happened.
 
@@ -305,6 +305,7 @@ target/release/roomia --room ./room quota
 
 ```bash
 target/release/roomia --room ./room call auto "write unit tests for parse_header in src/header.rs" \
+  --edit src/header.rs \
   --reason "standalone: standalone test coverage request"
 ```
 

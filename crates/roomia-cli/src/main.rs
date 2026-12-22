@@ -13,7 +13,7 @@ use roomia_core::{
     adapters::Local,
     call_policy::{Continue, RoomPolicy, parse_duration},
     instances as core_instances,
-    jobs::{Dismissal, Jobs},
+    jobs::{Dismissal, Jobs, Submission},
     leader_switch,
     quota::Budgets,
     registry::RoomPaths,
@@ -275,7 +275,9 @@ enum Action {
         /// committed only inside these; others hold the merge for your review.
         #[arg(long = "path", value_name = "PATH")]
         paths: Vec<String>,
-        /// Workspace file or folder the job may edit. Repeatable.
+        /// Workspace file or folder the job may edit. Repeatable. A junior or senior call is
+        /// refused without --edit, --move or --read (a read-only call passes --read;
+        /// --continue and --from-saved take the earlier job's). Intern calls need none.
         #[arg(long = "edit", value_name = "PATH")]
         edit: Vec<String>,
         /// Workspace file or folder the job may move or rename. Repeatable.
@@ -1126,6 +1128,16 @@ enum BacklogAction {
         /// Queue it again after it finishes.
         #[arg(long)]
         repeat: bool,
+        /// Workspace file or folder the job may edit. Repeatable. A junior or senior agent
+        /// needs --edit, --move or --read.
+        #[arg(long = "edit", value_name = "PATH")]
+        edit: Vec<String>,
+        /// Workspace file or folder the job may move or rename. Repeatable.
+        #[arg(long = "move", value_name = "PATH")]
+        moved: Vec<String>,
+        /// Workspace file or folder the job may only read. Repeatable.
+        #[arg(long = "read", value_name = "PATH")]
+        read: Vec<String>,
     },
     /// Queue the standard documentation task for the local agent for each module (a .rs path
     /// from the workspace root). The draft goes to deliverables/docs/ and is checked by
@@ -2034,8 +2046,11 @@ fn run(
                     agent,
                     verify,
                     repeat,
+                    edit,
+                    moved,
+                    read,
                 },
-        } => backlog_add(task, agent, verify, repeat, room_path)?,
+        } => backlog_add(task, agent, verify, repeat, (edit, moved, read), room_path)?,
         Action::Backlog {
             command:
                 BacklogAction::AddDoc {
@@ -2473,7 +2488,7 @@ fn account_command(action: AccountAction, room_path: &Path) -> Result<()> {
                 room.as_ref().map(|room| (room, label.as_deref())),
             )?;
             println!(
-                "done. Use it with: roomia call {name} \"task\" --plan none --reason \"standalone: Standalone task\""
+                "done. Use it with: roomia call {name} \"task\" --read . --plan none --reason \"standalone: Standalone task\""
             );
         }
         AccountAction::List { json } => account::list(json)?,
@@ -3276,12 +3291,12 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
         once,
         max_duration,
         worker_stop_requested,
-        |agent, prompt| {
+        |agent, prompt, access| {
             let policy = RoomPolicy::load(room.path())?;
             // C11: through the one door, the worker gets the same job record, lock
             // and quota check as the leader's calls.
             if policy.runner()? == roomia_core::call_policy::Runner::Detached {
-                return calls::worker_call(&room, agent, prompt);
+                return calls::worker_call(&room, agent, prompt, access);
             }
             let settings = Settings::load(room.path())?;
             let names = if agent == "auto" {
@@ -3317,8 +3332,32 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
                     &call_defaults,
                 );
                 instance.bind_login(&mut config)?;
-                let adapter = instance.adapter().adapter(config);
-                let result = adapter.call(&room, prompt);
+                // A junior or senior task declares its file access in its headers (#227).
+                let role = settings
+                    .authorize_role(
+                        &roles::Policy::load(&room)?,
+                        instance.name(),
+                        instance.adapter().name(),
+                        config.role.as_deref(),
+                    )?
+                    .role;
+                roomia_core::access::require(role, access.as_ref())?;
+                let adapter = instance.adapter().adapter(config.clone());
+                // The declaration goes on the job record, so the job is made here.
+                let result = match &access {
+                    Some(access) => Jobs::new(&room).run_sync_with(
+                        adapter.name(),
+                        &config,
+                        prompt,
+                        |_| adapter.call(&room, prompt),
+                        |turn| turn.result(adapter.name(), &config),
+                        Submission {
+                            access: Some(access.clone()),
+                            ..Default::default()
+                        },
+                    ),
+                    None => adapter.call(&room, prompt),
+                };
                 if candidates.peek().is_none()
                     || !result
                         .as_ref()
@@ -3371,6 +3410,7 @@ fn backlog_add(
     agent: Option<String>,
     verify: Option<String>,
     repeat: bool,
+    (edit, moved, read): (Vec<String>, Vec<String>, Vec<String>),
     room_path: &Path,
 ) -> Result<()> {
     human_command()?;
@@ -3378,7 +3418,18 @@ fn backlog_add(
     if let Some(agent) = agent.as_deref().filter(|agent| *agent != "auto") {
         core_instances::Instance::resolve(&room, &Settings::load(room.path())?, agent)?;
     }
-    let path = worker::add(&room, &task, agent.as_deref(), verify.as_deref(), repeat)?;
+    let workspace = room.workspace();
+    // The worker checks the role when the task runs; only then is it known.
+    let access = roomia_core::access::JobAccess::declare(workspace.as_path(), edit, moved, read)?
+        .unwrap_or_default();
+    let path = worker::add_declared(
+        &room,
+        &task,
+        agent.as_deref(),
+        verify.as_deref(),
+        repeat,
+        &access,
+    )?;
     println!("{}", path.display());
     Ok(())
 }

@@ -25,18 +25,20 @@ fn request(id: u32, method: &str, params: Value) -> Value {
 const OUTSIDE_REASON: &str = "standalone: fixture work.";
 
 /// `--shell-free` keeps a senior call senior (#247); tests of the expected_shell rule pass their
-/// own arguments.
-const OUTSIDE_CALL: [&str; 4] = [
+/// own arguments. `--read=.` declares the file access a junior or senior call needs (#227).
+const OUTSIDE_CALL: [&str; 5] = [
     "call",
     "--plan=none",
     "--reason=standalone: fixture work.",
     "--shell-free=fixture work",
+    "--read=.",
 ];
 
 /// An MCP `tools/call` request. These tests read the reply of the call itself, so a delegating
 /// call without `background` waits in the foreground; pass `null` to send it omitted. A
 /// `call_agent` without `expected_shell` or `shell_free` gets `shell_free`, so a senior call stays
-/// senior; pass `shell_free: null` to send neither.
+/// senior; pass `shell_free: null` to send neither. A `call_agent` without `access` declares a
+/// read of the workspace (#227); pass `access: null` to send none.
 fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
     if matches!(name, "call_agent" | "job_continue")
         && let Some(arguments) = arguments.as_object_mut()
@@ -62,6 +64,15 @@ fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
                 arguments.remove("shell_free");
             }
             _ => {}
+        }
+        match arguments.get("access") {
+            None => {
+                arguments.insert("access".into(), json!({"read": ["."]}));
+            }
+            Some(Value::Null) => {
+                arguments.remove("access");
+            }
+            Some(_) => {}
         }
     }
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
@@ -1965,6 +1976,27 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
         .unwrap();
     assert_eq!(installed["ok"], true);
 
+    // The default role (junior) with no file access is listed as a refusal (#227); intern is
+    // exempt, and the same real call is refused before a job exists.
+    let undeclared = data(&dry(json!({"access":null}))?);
+    assert_eq!(undeclared["would_start"], false, "{undeclared}");
+    assert!(
+        undeclared["refusals"][0]
+            .as_str()
+            .is_some_and(|refusal| refusal.contains("declare its file access")),
+        "{undeclared}"
+    );
+    let intern = data(&dry(json!({"access":null,"role":"intern"}))?);
+    assert_eq!(intern["would_start"], true, "{intern}");
+    let refused = dry(json!({"access":null,"dry_run":false}))?;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        content(&refused).contains("--edit"),
+        "{}",
+        content(&refused)
+    );
+    assert_eq!(job_records(&room)?, 0);
+
     // An exhausted window and an effort above the role's ceiling: both come back at once.
     let sessions = dir.path().join(".codex/sessions");
     fs::create_dir_all(&sessions)?;
@@ -2296,6 +2328,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
             "--plan=none",
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
+            "--read=.",
             "codex",
             "Compact old job",
             "--continue",
@@ -2925,6 +2958,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         "--plan=none",
         "--reason=standalone: fixture work.",
         "--shell-free=fixture work",
+        "--read=.",
         "auto",
         "Design a cache",
     ])?;
@@ -2941,6 +2975,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             "--plan=none",
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
+            "--read=.",
             "--model-reason=Testing CLI model override.",
             "codex",
             "Format files",
@@ -2964,6 +2999,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             "--plan=none",
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
+            "--read=.",
             "codex",
             "Format files"
         ])?
@@ -3300,6 +3336,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "--plan=none",
         "--reason=standalone: fixture work.",
         "--shell-free=fixture work",
+        "--read=.",
         "codex",
         "timeout-me",
         "--timeout",
@@ -3343,6 +3380,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "--plan=none",
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
+            "--read=.",
             "codex",
             "after timeout"
         ])?
@@ -3356,6 +3394,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "--plan=none",
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
+            "--read=.",
             "codex",
             "resume timeout",
             "--continue",
@@ -3374,6 +3413,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "--plan=none",
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
+            "--read=.",
             "codex",
             "second after timeout",
             "--continue"
@@ -3388,6 +3428,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "--plan=none",
         "--reason=standalone: fixture work.",
         "--shell-free=fixture work",
+        "--read=.",
         "codex",
         "cancel-me",
         "--background",
@@ -3419,6 +3460,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "--plan=none",
         "--reason=standalone: fixture work.",
         "--shell-free=fixture work",
+        "--read=.",
         "codex",
         "queue-me",
         "--background",
@@ -3495,6 +3537,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "--plan=none",
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
+            "--read=.",
             "codex",
             "after cancellation",
             "--continue"
@@ -3512,6 +3555,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "--plan=none",
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
+            "--read=.",
             "codex",
             "ordinary call"
         ])?
@@ -7733,6 +7777,7 @@ fi
                 "--plan=none",
                 "--reason=standalone: fixture work.",
                 "--shell-free=fixture work",
+                "--read=.",
                 instance,
                 "say ok",
             ][..],
@@ -9813,6 +9858,8 @@ fn auto_skips_accounts_at_cap_or_with_bad_limits() -> Result<()> {
                 "Review the architecture",
                 "--agent",
                 "auto",
+                "--read",
+                ".",
             ])
             .output()?;
         assert!(
@@ -11065,6 +11112,7 @@ fn direct_calls_take_optional_plan_membership_and_record_it_in_status() -> Resul
     let output = fixture
         .command()
         .args(["call", "chair-b", "ordinary", "--plan", &reference])
+        .args(["--read", "."])
         .output()?;
     assert!(
         output.status.success(),

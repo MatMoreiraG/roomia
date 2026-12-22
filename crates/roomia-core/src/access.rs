@@ -6,7 +6,22 @@ use std::{collections::HashSet, path::Path};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::plan::Area;
+use crate::{plan::Area, roles::Role};
+
+/// Refuse a junior or senior call that declares no file access; intern calls are exempt.
+/// `role` is the role the call gets after every default and downgrade. Calls check this before
+/// any spend; the merge queue's resolver and fix rounds reuse their job and never come here.
+pub fn require(role: Role, access: Option<&JobAccess>) -> Result<()> {
+    ensure!(
+        role == Role::Viewer || access.is_some_and(|access| !access.is_empty()),
+        "a {role} call must declare its file access; no job was started. Pass access to \
+         call_agent, such as {{\"edit\": [\"src/a.rs\"], \"read\": [\"docs/\"]}} (\"move\" for \
+         renames), or --edit, --move or --read PATH to roomia call (backlog: the same flags on \
+         roomia backlog add). A call that only reads declares read. A trailing / marks a folder \
+         and . is the whole workspace."
+    );
+    Ok(())
+}
 
 /// The most paths one call's access declaration accepts.
 pub const MAX_ENTRIES: usize = 200;
@@ -35,6 +50,14 @@ impl JobAccess {
             && self.moved.is_empty()
             && self.read.is_empty()
             && self.shared.is_empty()
+    }
+
+    /// The same paths, all as reads: what a read-only call inherits from a writing job.
+    pub fn into_read_only(mut self) -> Self {
+        self.read.append(&mut self.edit);
+        self.read.append(&mut self.moved);
+        self.read.append(&mut self.shared);
+        self
     }
 
     /// Validate a call's declared file access against the workspace and normalize it. A path
@@ -271,6 +294,30 @@ mod tests {
         assert!(none.conflicts(&busy).is_none());
         assert!(busy.conflicts(&none).is_none());
         assert!(none.conflicts_in_queue(&busy).is_none());
+    }
+
+    #[test]
+    fn junior_and_senior_must_declare_and_intern_need_not() -> Result<()> {
+        for role in [Role::Contributor, Role::Operator] {
+            for missing in [None, Some(&JobAccess::default())] {
+                let error = require(role, missing).unwrap_err().to_string();
+                assert!(error.contains(role.name()), "{error}");
+                assert!(error.contains("call_agent"), "{error}");
+                assert!(error.contains("--read"), "{error}");
+            }
+            require(role, Some(&access(&[], &[], &["a.rs"], &[])))?;
+            require(role, Some(&access(&[], &[], &[], &["Cargo.lock"])))?;
+        }
+        require(Role::Viewer, None)
+    }
+
+    #[test]
+    fn read_only_inheritance_keeps_every_path_as_a_read() {
+        let inherited = access(&["a"], &["b"], &["c"], &["Cargo.lock"]).into_read_only();
+        assert_eq!(
+            inherited,
+            access(&[], &[], &["c", "a", "b", "Cargo.lock"], &[])
+        );
     }
 
     #[test]

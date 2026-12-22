@@ -867,6 +867,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         roomia_core::view::Mode::Refresh
     };
     resolve_from_saved(&cx, &mut options, &mut dry)?;
+    inherit_access(&cx, &mut options);
     let planned = plan_attempts(&cx, &agents, &options, &budgets, quota_mode, &mut dry)?;
     let (preflight, primary_worktree) = run_preflight(&cx, &agents, &planned, &options, &mut dry)?;
     let PlannedAttempts {
@@ -1141,6 +1142,31 @@ fn resolve_from_saved(
         }
     }
     Ok(())
+}
+
+/// A call that continues a job, or starts from its saved work, takes that job's declared file
+/// access when it declares none of its own (#227). A read-only call takes the paths as reads.
+fn inherit_access(cx: &CallContext, options: &mut Options) {
+    if options.access.is_some() {
+        return;
+    }
+    let continued = match &options.continuation {
+        Some(Continue::Job(id)) => Some(id),
+        _ => None,
+    };
+    let read_only =
+        options.read_only || options.conversation || options.kind.as_deref() == Some("review");
+    options.access = continued
+        .into_iter()
+        .chain(&options.from_saved)
+        .find_map(|id| cx.jobs.declared_access(id))
+        .map(|access| {
+            if read_only {
+                access.into_read_only()
+            } else {
+                access
+            }
+        });
 }
 
 /// The attempts of a call and what building them found out.
@@ -1613,12 +1639,25 @@ fn authorize_attempt(
         }
         Err(_) => return Ok(None),
     };
+    // The role after every default and downgrade.
+    let resolved = grant
+        .as_ref()
+        .map(|grant| grant.role)
+        .or_else(|| dry.as_ref().filter(|_| index == 0).and_then(|dry| dry.role));
+    // Junior and senior calls declare their file access (#227), before any card or spend.
+    if let Some(role) = resolved
+        && let Err(error) = roomia_core::access::require(role, options.access.as_ref())
+    {
+        if index != 0 {
+            return Ok(None);
+        }
+        match dry.as_mut() {
+            Some(dry) => dry.refuse(&error),
+            None => return Err(error),
+        }
+    }
     if let Some(line) = test_request
-        && grant
-            .as_ref()
-            .map(|grant| grant.role)
-            .or_else(|| dry.as_ref().filter(|_| index == 0).and_then(|dry| dry.role))
-            .is_some_and(|role| matches!(role, Role::Operator | Role::Contributor))
+        && resolved.is_some_and(|role| matches!(role, Role::Operator | Role::Contributor))
     {
         // A routed fallback must also be allowed to take this prompt in its own role.
         if index != 0 {
@@ -2168,8 +2207,10 @@ pub fn worker_call(
     room: &Room,
     agent: &str,
     prompt: &str,
+    access: Option<roomia_core::access::JobAccess>,
 ) -> Result<(String, Result<roomia_core::adapter::Turn>)> {
     let options = Options {
+        access,
         background: Some(false),
         interactive: false,
         ..Default::default()
