@@ -53,6 +53,221 @@ pub fn limit_address_space(bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Cap this process's open file descriptors (`RLIMIT_NOFILE`). Only the soft
+/// limit is lowered, and never above the inherited hard limit.
+pub fn limit_open_files(soft: u64) -> io::Result<()> {
+    // SAFETY: getrlimit and setrlimit only inspect and change this process's
+    // own resource limits.
+    unsafe {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut current) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let new = libc::rlimit {
+            rlim_cur: soft.min(current.rlim_max),
+            rlim_max: current.rlim_max,
+        };
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &new) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+// seccomp BPF encoding (`linux/filter.h`, `linux/seccomp.h`).
+const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_ALU_AND_K: u16 = 0x54;
+const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_RET_K: u16 = 0x06;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+/// `__X32_SYSCALL_BIT`: the x32 ABI on x86_64 numbers its syscalls with this
+/// bit set, and the audit architecture does not tell x32 from x86_64, so the
+/// filter refuses any number carrying it. Harmless elsewhere: no other
+/// architecture's syscall numbers reach bit 30.
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+/// `clone` flags that make the new task a thread of this one: the kernel
+/// refuses `CLONE_THREAD` without `CLONE_VM` and `CLONE_SIGHAND`, so all three
+/// must be set.
+const THREAD_CLONE_FLAGS: u32 =
+    libc::CLONE_VM as u32 | libc::CLONE_SIGHAND as u32 | libc::CLONE_THREAD as u32;
+/// Byte offset of `args[0]`'s low word in `struct seccomp_data`: `nr` and
+/// `arch` take 8 bytes, `instruction_pointer` 8 more, then the 64-bit args.
+#[cfg(target_endian = "little")]
+const ARGS0_LOW: u32 = 16;
+#[cfg(target_endian = "big")]
+const ARGS0_LOW: u32 = 20;
+
+#[repr(C)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
+const fn filter(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
+    SockFilter { code, jt, jf, k }
+}
+
+/// The `AUDIT_ARCH_*` of this build, for the filter's architecture check.
+fn audit_arch() -> Option<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some(0xC000_003E)
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        Some(0x4000_0003)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some(0xC000_00B7)
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        Some(0x4000_0028)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        Some(0xC000_00F3)
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        Some(0xC000_0102)
+    }
+    // s390x passes the clone flags in a different argument slot; until that
+    // is handled the filter is not installed there.
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "loongarch64"
+    )))]
+    {
+        None
+    }
+}
+
+/// Install a seccomp filter that refuses process creation: `execve`,
+/// `execveat`, `fork`, `vfork`, `clone3` and any `clone` whose flags do not
+/// create a thread (`CLONE_VM | CLONE_SIGHAND | CLONE_THREAD`). `fork` and
+/// `vfork` are listed only on architectures that have those syscalls;
+/// `clone3` is answered with `ENOSYS` so libc falls back to `clone`. Refused
+/// syscalls return an error instead of killing the process. Threads keep
+/// working. The filter cannot be removed; install it only where process
+/// creation must stay refused for the rest of the process's life.
+pub fn refuse_process_creation() -> io::Result<()> {
+    let Some(arch) = audit_arch() else {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "seccomp filter is not implemented for this architecture",
+        ));
+    };
+    // Syscall numbers refused with EPERM. `fork` and `vfork` do not exist on
+    // aarch64, riscv64 or loongarch64, which only have `clone`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "arm"))]
+    let refused = [
+        libc::SYS_execve as u32,
+        libc::SYS_execveat as u32,
+        libc::SYS_fork as u32,
+        libc::SYS_vfork as u32,
+    ];
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "arm")))]
+    let refused = [libc::SYS_execve as u32, libc::SYS_execveat as u32];
+
+    // The program is a Vec so the jump offsets stay right on every
+    // architecture. `jt`/`jf` count the instructions after the next one.
+    let mut program: Vec<SockFilter> = Vec::new();
+    // 0-1: the audit architecture must match this build's.
+    program.push(filter(BPF_LD_W_ABS, 0, 0, 4));
+    let arch_check = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, arch));
+    // 2-5: the syscall number must not carry the x32 ABI bit. The AND
+    // overwrites the accumulator, so nr is loaded again for the checks below.
+    program.push(filter(BPF_LD_W_ABS, 0, 0, 0));
+    program.push(filter(BPF_ALU_AND_K, 0, 0, X32_SYSCALL_BIT));
+    let x32_check = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, 0));
+    program.push(filter(BPF_LD_W_ABS, 0, 0, 0));
+    // Refused syscalls.
+    let mut refuse_at = Vec::with_capacity(refused.len());
+    for &nr in &refused {
+        refuse_at.push(program.len());
+        program.push(filter(BPF_JMP_JEQ_K, 0, 0, nr));
+    }
+    // clone3 is answered with ENOSYS so libc falls back to clone.
+    let clone3_at = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, libc::SYS_clone3 as u32));
+    // clone is checked on args[0]: all thread flags or EPERM.
+    let clone_at = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, libc::SYS_clone as u32));
+    program.push(filter(BPF_LD_W_ABS, 0, 0, ARGS0_LOW));
+    program.push(filter(BPF_ALU_AND_K, 0, 0, THREAD_CLONE_FLAGS));
+    let flags_at = program.len();
+    program.push(filter(BPF_JMP_JEQ_K, 0, 0, THREAD_CLONE_FLAGS));
+    let eperm_at = program.len();
+    program.push(filter(
+        BPF_RET_K,
+        0,
+        0,
+        SECCOMP_RET_ERRNO | libc::EPERM as u32,
+    ));
+    let enosys_at = program.len();
+    program.push(filter(
+        BPF_RET_K,
+        0,
+        0,
+        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+    ));
+    let allow_at = program.len();
+    program.push(filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
+
+    program[arch_check].jf = (eperm_at - arch_check - 1) as u8;
+    program[x32_check].jf = (eperm_at - x32_check - 1) as u8;
+    for &at in &refuse_at {
+        program[at].jt = (eperm_at - at - 1) as u8;
+    }
+    program[clone3_at].jt = (enosys_at - clone3_at - 1) as u8;
+    program[clone_at].jf = (allow_at - clone_at - 1) as u8;
+    program[flags_at].jt = (allow_at - flags_at - 1) as u8;
+    program[flags_at].jf = (eperm_at - flags_at - 1) as u8;
+
+    // SAFETY: prctl with documented arguments; the kernel copies the filter,
+    // so `program` only has to outlive the call.
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fprog = SockFprog {
+            len: program.len() as u16,
+            filter: program.as_ptr(),
+        };
+        if libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+            &fprog as *const SockFprog,
+            0,
+            0,
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn close_extra_fds_on_exec(cmd: &mut Command) {
     // SAFETY: the hook only makes a syscall on the forked child's descriptor table. CLOEXEC
     // keeps Command's exec-error pipe usable until exec, when every extra descriptor closes.

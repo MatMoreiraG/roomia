@@ -919,9 +919,9 @@ Process limits for `roomia-plugin-host`:
 
 - One process per running plugin. Killed and restarted at most 3 times in 10 minutes, then
   quarantined.
-- Linux: `RLIMIT_AS` is `memory_mib` plus 256 MiB, set by `roomia-plugin-host` on itself in
-  `serve` (`crates/roomia-plugin-host/src/lib.rs`); `RLIMIT_NOFILE` 16, `not built yet`.
-  Changed 2026-12-13
+- Linux: `RLIMIT_AS` is `memory_mib` plus 256 MiB and `RLIMIT_NOFILE` is 16, both set by
+  `roomia-plugin-host` on itself in `serve` (`crates/roomia-plugin-host/src/lib.rs` through
+  `roomia_platform::process::limit_address_space` and `limit_open_files`). Changed 2026-12-13
   - `RLIMIT_AS` must fit the address space `wasmtime` reserves, not only `memory_mib`. The engine
     sets the linear memory's reservation (`memory_reservation`, already set to `memory_mib` in
     `crates/roomia-plugin-host/src/lib.rs`) and its guard size (`memory_guard_size`, 64 KiB) explicitly,
@@ -930,8 +930,12 @@ Process limits for `roomia-plugin-host`:
   - `RLIMIT_NPROC` is not used. The epoch ticker runs on its own thread in the runtime, and
     `RLIMIT_NPROC` counts threads for the whole user, so it would break the ticker or other
     processes of the same user. Process creation is limited instead by the sandbox (`bwrap`
-    below) and a seccomp filter that refuses `execve`, `execveat`, `fork`, `vfork` and any
-    `clone` that does not create a thread, `not built yet`.
+    below) and a seccomp filter, installed by `serve` through
+    `roomia_platform::process::refuse_process_creation`, that refuses `execve`, `execveat`,
+    `fork`, `vfork` (where the architecture has them) and any syscall number carrying the x32
+    ABI bit, answers `clone3` with `ENOSYS` (so libc falls back to `clone`) and any
+    `clone` whose flags do not create a thread, returning an error instead of killing the
+    process.
   - Measured 2026-12-22: loading and calling the test components peaks at about 170 MiB beyond
     the linear memory reservation (`VmPeak`), inside the 256 MiB headroom.
 - Every frame the runtime sends is parsed with the caps of section 3 before anything else; the
@@ -951,9 +955,9 @@ bwrap --unshare-all --die-with-parent --new-session \
 
 `--unshare-all` includes the network namespace, so the runtime has no network; `net.fetch` is done
 by the broker outside. No home folder is mounted, so no login or key file is reachable even after
-an escape from `wasmtime`. The seccomp filter that limits process creation (process limits above)
-is passed with `--seccomp`, `not built yet`; a wider syscall filter is a later hardening and is not
-designed here.
+an escape from `wasmtime`. The seccomp filter that limits process creation (process limits
+above) is installed by the host process itself in `serve`, so it does not depend on a `bwrap`
+flag; a wider syscall filter is a later hardening and is not designed here.
 Changed 2026-12-13
 Running plugins requires the Linux `bwrap` sandbox. When it is unavailable, Roomia refuses to
 launch the plugin and reports the reason.

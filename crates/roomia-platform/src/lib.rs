@@ -320,6 +320,21 @@ pub mod process {
         crate::linux::limit_address_space(bytes)
     }
 
+    /// Cap this process's open file descriptors (`RLIMIT_NOFILE`). Linux only.
+    #[cfg(target_os = "linux")]
+    pub fn limit_open_files(soft: u64) -> io::Result<()> {
+        crate::linux::limit_open_files(soft)
+    }
+
+    /// Install a seccomp filter that refuses process creation: `execve`,
+    /// `execveat`, `fork`, `vfork`, `clone3` and any `clone` that does not
+    /// create a thread. Refused syscalls return an error instead of killing the
+    /// process, and the filter cannot be removed. Linux only.
+    #[cfg(target_os = "linux")]
+    pub fn refuse_process_creation() -> io::Result<()> {
+        crate::linux::refuse_process_creation()
+    }
+
     /// Replace this process with `cmd`. Returns only on failure.
     pub fn exec_replace(cmd: Command) -> io::Error {
         imp::exec_replace(cmd)

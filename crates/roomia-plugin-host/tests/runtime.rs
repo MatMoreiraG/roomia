@@ -663,6 +663,47 @@ fn binary_serves_calls_over_pipes_and_exits_on_eof() {
     assert_eq!(read_frame::<Response>(&mut output).unwrap(), None);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_limits_keep_the_host_serving_with_rlimit_nofile_and_seccomp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plugin.wasm");
+    write_component(&path, &component("", "", ""));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roomia-plugin-host"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    write_frame(&mut input, &Request::Load(load_request(path))).unwrap();
+    assert!(matches!(
+        read_frame(&mut output).unwrap(),
+        Some(Response::Loaded(Ok(_)))
+    ));
+    for request in [Call::Init, Call::OnEvent(Event::Timer(3)), Call::Shutdown] {
+        write_frame(&mut input, &Request::Call(request)).unwrap();
+        let Some(Response::Called(reply)) = read_frame(&mut output).unwrap() else {
+            panic!("expected a call reply");
+        };
+        assert_eq!(reply.result, Ok(()));
+    }
+    // Both limits were applied before the component loaded: the soft
+    // RLIMIT_NOFILE is 16 and a seccomp filter (mode 2) is installed.
+    let pid = child.id();
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let nofile = limits
+        .lines()
+        .find(|line| line.starts_with("Max open files"))
+        .unwrap();
+    assert_eq!(nofile.split_whitespace().nth(3), Some("16"), "{nofile}");
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    assert!(status.lines().any(|line| line == "Seccomp:\t2"), "{status}");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn frames_reject_oversize_truncation_and_trailing_bytes() {
     // Each direction has its own cap, checked on the length prefix.
