@@ -229,12 +229,16 @@ pub(crate) fn ensure_programs_stay_read_only(
 ) -> Result<()> {
     let own = std::env::current_exe()?;
     let git = roomia_platform::programs::git_path();
-    let beside = [Some(own.as_path()), Some(tool), git.as_deref()]
+    let beside = [
+        (Some(own.as_path()), "roomia's own folder"),
+        (Some(tool), "the sandbox tool's folder"),
+        (git.as_deref(), "Git's folder"),
+    ]
+    .into_iter()
+    .filter_map(|(program, kind)| Some((program?.parent()?.to_path_buf(), kind)));
+    for (dir, kind) in roomia_platform::programs::helper_dirs()
         .into_iter()
-        .flatten()
-        .filter_map(|program| program.parent().map(Path::to_path_buf));
-    for dir in roomia_platform::programs::helper_dirs()
-        .into_iter()
+        .map(|dir| (dir, "a folder roomia runs helper programs from"))
         .chain(beside)
     {
         let Some(dir) = dir
@@ -245,8 +249,9 @@ pub(crate) fn ensure_programs_stay_read_only(
         };
         anyhow::ensure!(
             !writable(&dir),
-            "{} would be writable inside the sandbox, so a program put there could run outside it \
-             on the next call; run roomia from a folder the call can't write",
+            "{} ({kind}) would be writable inside the sandbox, so a program put there could run \
+             outside it on the next call; choose a room, workspace or state folder that doesn't \
+             contain it, or run roomia from a folder the call can't write",
             dir.display()
         );
     }

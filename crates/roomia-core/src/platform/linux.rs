@@ -174,7 +174,6 @@ pub(super) fn prepare_sandbox(
 ) -> Result<impl FnOnce(Command) -> Command> {
     // Probe with identical mounts before handing bwrap any worker arguments.
     let mut mounts = sandbox_command(room, workspace, policy, home, &writable_dirs()?)?;
-    guard_programs(&mounts)?;
     let keyring = match policy.keyring {
         true => super::keyring::Proxy::start(),
         false => None,
@@ -182,6 +181,7 @@ pub(super) fn prepare_sandbox(
     if let Some(proxy) = &keyring {
         proxy.mount(&mut mounts);
     }
+    guard_programs(&mounts)?;
     let mut probe = Command::new(BWRAP);
     probe.args(mounts.get_args()).args(["--", "/bin/true"]);
     if let Some(proxy) = &keyring {
@@ -220,6 +220,27 @@ fn guard_programs(mounts: &Command) -> Result<()> {
     super::ensure_programs_stay_read_only(Path::new(BWRAP), |dir| bwrap_writable(&args, dir))
 }
 
+/// bwrap's options without operands.
+const ZERO_OPERANDS: &[&str] = &[
+    "--unshare-all",
+    "--share-net",
+    "--unshare-user",
+    "--unshare-user-try",
+    "--unshare-ipc",
+    "--unshare-pid",
+    "--unshare-net",
+    "--unshare-uts",
+    "--unshare-cgroup",
+    "--unshare-cgroup-try",
+    "--disable-userns",
+    "--assert-userns-disabled",
+    "--die-with-parent",
+    "--new-session",
+    "--as-pid-1",
+    "--clearenv",
+    "--level-prefix",
+];
+
 /// Whether bwrap's options leave `path` writable on the host: the last mount covering it binds
 /// it read-write. A tmpfs or proc mount is new, so the host never sees what is written there.
 fn bwrap_writable(args: &[&OsStr], path: &Path) -> bool {
@@ -234,23 +255,32 @@ fn bwrap_writable(args: &[&OsStr], path: &Path) -> bool {
             }
             "--overlay" => (3, Some(true)),
             "--ro-bind" | "--ro-bind-try" | "--ro-bind-fd" | "--bind-data" | "--ro-bind-data"
-            | "--file" | "--symlink" => (2, Some(false)),
-            "--setenv" | "--chmod" => (2, None),
-            "--tmpfs" | "--proc" | "--dev" | "--mqueue" | "--remount-ro" | "--tmp-overlay"
-            | "--ro-overlay" => (1, Some(false)),
-            "--dir" | "--chdir" | "--perms" | "--size" | "--unsetenv" | "--uid" | "--gid"
-            | "--hostname" | "--args" | "--sync-fd" | "--info-fd" | "--json-status-fd"
-            | "--block-fd" | "--userns" | "--userns2" | "--pidns" | "--exec-label"
-            | "--file-label" | "--lock-file" | "--cap-add" | "--cap-drop" | "--seccomp"
-            | "--add-seccomp-fd" | "--overlay-src" => (1, None),
+            | "--file" => (2, Some(false)),
+            // A link inside a writable bind is made on the host; remounting is not recursive.
+            "--setenv" | "--chmod" | "--symlink" => (2, None),
+            "--tmpfs" | "--proc" | "--dev" | "--mqueue" | "--tmp-overlay" | "--ro-overlay" => {
+                (1, Some(false))
+            }
+            "--remount-ro" | "--argv0" | "--userns-block-fd" | "--dir" | "--chdir" | "--perms"
+            | "--size" | "--unsetenv" | "--uid" | "--gid" | "--hostname" | "--args"
+            | "--sync-fd" | "--info-fd" | "--json-status-fd" | "--block-fd" | "--userns"
+            | "--userns2" | "--pidns" | "--exec-label" | "--file-label" | "--lock-file"
+            | "--cap-add" | "--cap-drop" | "--seccomp" | "--add-seccomp-fd" | "--overlay-src" => {
+                (1, None)
+            }
+            // An option this doesn't know could take operands it would misread: assume the worst.
+            flag if flag.starts_with("--") && !ZERO_OPERANDS.contains(&flag) => return true,
             _ => (0, None),
         };
         let Some(dest) = (0..operands).map(|_| args.next()).last() else {
             continue;
         };
         let Some(dest) = dest else { break };
+        // As written and as bwrap resolves it.
+        let covers = path.starts_with(dest)
+            || roomia_platform::fs::canonicalize(dest).is_ok_and(|dest| path.starts_with(dest));
         if let Some(rw) = mount
-            && path.starts_with(dest)
+            && covers
         {
             writable = rw;
         }
@@ -1225,6 +1255,25 @@ mod tests {
         assert!(!writable("/home/u/.local/bin"));
         assert!(!writable("/home/u/.ssh"));
         assert!(!writable("/usr/bin"));
+        // Remounting isn't recursive, a link is made on the host, an unknown option fails closed.
+        for opts in [
+            args(&["--bind", "/h/.local", "/h/.local", "--remount-ro", "/h"]),
+            args(&["--bind", "/h", "/h", "--symlink", "/x", "/h/.local"]),
+            args(&[
+                "--ro-bind",
+                "/",
+                "/",
+                "--argv-unknown",
+                "--ro-bind",
+                "/h",
+                "/h",
+            ]),
+        ] {
+            assert!(
+                bwrap_writable(&opts, Path::new("/h/.local/bin")),
+                "{opts:?}"
+            );
+        }
         // A program folder the sandbox could write is refused, also one not made yet.
         let temp = tempfile::tempdir()?;
         let dir = roomia_platform::fs::canonicalize(temp.path())?;
