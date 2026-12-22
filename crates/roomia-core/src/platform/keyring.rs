@@ -355,7 +355,7 @@ impl Proxy {
 
 /// Clear CLOEXEC on `fd` in `cmd`'s child only, after roomia's own descriptor cleanup. The
 /// command owns its copy, so the number stays valid until the command is dropped.
-fn keep_in_child(cmd: &mut Command, fd: Arc<OwnedFd>) {
+pub(super) fn keep_in_child(cmd: &mut Command, fd: Arc<OwnedFd>) {
     // SAFETY: only fcntl runs after fork, on a descriptor the closure keeps open.
     unsafe {
         cmd.pre_exec(move || {

@@ -193,14 +193,20 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
         })?;
     let sockets = super::keyring::bus_sockets();
     last_mounts(&mut mounts, policy, program, &writable, sockets)?;
-    // `git_hooks` makes git ignore the user's config for a role without an unrestricted shell.
-    let cover = match policy.role {
-        Some(role) if !role.capabilities.unrestricted_shell() => Cover::Always,
-        _ => Cover::UnlessNetwork,
-    };
-    let copies = match home_mode {
-        SandboxHome::Real => Copies::default(),
-        _ => clean_git_config(&mut mounts, home_dir, cover)?,
+    // `git_hooks` makes git ignore the user's config for a role without an unrestricted shell,
+    // and a role without network must not get one through the gate.
+    let (copies, gate) = match (home_mode, policy.role) {
+        (SandboxHome::Real, _) => (Copies::default(), None),
+        (_, Some(role))
+            if !role.capabilities.unrestricted_shell() || !role.capabilities.network =>
+        {
+            let copies = clean_git_config(&mut mounts, home_dir, Cover::Always)?;
+            (copies, None)
+        }
+        (_, role) => {
+            let push = role.is_none_or(|role| role.capabilities.can.contains(&Action::Push));
+            gate_git_config(&mut mounts, home_dir, push)?
+        }
     };
     // The keyring adds only a read-only socket, so this holds with and without it.
     program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
@@ -208,13 +214,27 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
         true => Proxy::start(),
         false => None,
     };
+    if let Some(gate) = &gate
+        && keyring.is_none()
+    {
+        use std::os::fd::AsRawFd;
+        // bwrap keeps one such descriptor from the agent. With the keyring's there, the CLI
+        // inherits the gate's: a pipe nobody reads, which closes with the sandbox all the same.
+        mounts.arg("--sync-fd").arg(gate.as_raw_fd().to_string());
+    }
+    let attach = move |cmd: &mut Command| {
+        copies.attach(cmd);
+        if let Some(gate) = &gate {
+            super::keyring::keep_in_child(cmd, Arc::clone(gate));
+        }
+    };
     let (mounts, keyring) = probe_mounts(mounts, keyring, |mut probe| {
-        copies.attach(&mut probe);
+        attach(&mut probe);
         probe_sandbox(probe)
     })?;
     Ok(move |cmd: Command| {
         let mut cmd = wrap(mounts, cmd);
-        copies.attach(&mut cmd);
+        attach(&mut cmd);
         if let Some(proxy) = &keyring {
             proxy.attach(&mut cmd);
         }
@@ -256,6 +276,34 @@ fn clean_git_config(mounts: &mut Command, home: &Path, cover: Cover) -> Result<C
         git_config::shows(mounts.get_args(), path)
     });
     Copies::mount(mounts, &files)
+}
+
+/// As [`clean_git_config`] for a role whose git uses the user's config: what git needs to reach a
+/// server is added by the gate, which runs while a copy of the returned descriptor is open.
+fn gate_git_config(
+    mounts: &mut Command,
+    home: &Path,
+    push: bool,
+) -> Result<(Copies, Option<Arc<std::os::fd::OwnedFd>>)> {
+    let (files, gate) = git_config::to_gate(home, push, |path| {
+        git_config::shows(mounts.get_args(), path)
+    });
+    let copies = Copies::mount(mounts, &files)?;
+    Ok((copies, gate.map(|gate| Arc::new(gate.into()))))
+}
+
+/// Adds `option` with a file that only `cmd`'s child can read: what is written to the returned
+/// pipe end. Drop `cmd` once it is spawned.
+pub(super) fn piped_option(cmd: &mut Command, option: &str) -> io::Result<io::PipeWriter> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    let (reader, writer) = io::pipe()?;
+    let reader = Arc::new(OwnedFd::from(reader));
+    cmd.arg(option)
+        .arg(format!("/dev/fd/{}", reader.as_raw_fd()));
+    roomia_platform::process::close_extra_fds_on_exec(cmd);
+    super::keyring::keep_in_child(cmd, reader);
+    Ok(writer)
 }
 
 /// The cleaned git config files, in memory: they have no path an agent could write, and are gone
