@@ -11,12 +11,29 @@ use std::{
 
 use anyhow::{Context, Result};
 
-/// Legitimate mentions, as (path suffix, fragment) pairs. `platform/mod.rs`
-/// (roomia-core) lists `.netrc` in `SECRET_PATHS`, the set of paths the sandbox
-/// refuses to expose to a job; naming the file there is protection, not a read.
-const ALLOWED: &[(&str, &str)] = &[("platform/mod.rs", ".netrc")];
+/// Legitimate mentions, as (path suffix, fragment, text the line must hold). `platform/mod.rs`
+/// (roomia-core) lists `.netrc` in `SECRET_PATHS`, the set of paths the sandbox refuses to
+/// expose to a job; naming the file there is protection, not a read. `accounts.rs` names
+/// `.roomia-secret`, where older versions kept a pasted token or key, only to delete it unread.
+const ALLOWED: &[(&str, &str, &str)] = &[
+    ("platform/mod.rs", ".netrc", ""),
+    (
+        "roomia-core/src/accounts.rs",
+        ".roomia-secret",
+        "const OLD_SECRET: &str = \".roomia-secret\";",
+    ),
+];
 
-const FRAGMENTS: &[&str] = &[".credentials.json", "auth.json", ".netrc", ".ssh/id_"];
+/// roomia keeps no pasted token or key either: `claude setup-token` and the file it was saved in
+/// are gone.
+const FRAGMENTS: &[&str] = &[
+    ".credentials.json",
+    "auth.json",
+    ".netrc",
+    ".ssh/id_",
+    ".roomia-secret",
+    "setup-token",
+];
 
 #[test]
 fn no_source_reads_known_credential_files() -> Result<()> {
@@ -115,7 +132,7 @@ fn walk(root: &Path, path: &Path, hits: &mut Vec<(String, usize)>) -> Result<()>
             continue;
         }
         if let Some(fragment) = line_fragment(line)
-            && !allowed(&relative, fragment)
+            && !allowed(&relative, fragment, line)
         {
             hits.push((relative.clone(), number));
         }
@@ -143,8 +160,8 @@ fn line_fragment(line: &str) -> Option<&'static str> {
     }
 }
 
-fn allowed(path: &str, fragment: &str) -> bool {
-    ALLOWED
-        .iter()
-        .any(|(suffix, allowed_fragment)| path.ends_with(suffix) && *allowed_fragment == fragment)
+fn allowed(path: &str, fragment: &str, line: &str) -> bool {
+    ALLOWED.iter().any(|(suffix, allowed_fragment, text)| {
+        path.ends_with(suffix) && *allowed_fragment == fragment && line.contains(text)
+    })
 }

@@ -404,9 +404,13 @@ impl Instance {
     /// Checks this account's own login. Status commands expose only their exit code to roomia.
     /// Copilot and agy use live quota readings. OpenCode always returns [`LoginState::Unknown`]
     /// because its auth listing prints credentials. Local has no login and also returns Unknown.
-    /// Accounts configured for a roomia-supplied token or key have no CLI login to verify.
+    /// An account set up with a pasted token or key, which roomia no longer reads or keeps, is
+    /// logged out until `roomia account login` signs it in with the CLI's own login.
     pub fn login_state(&self, workspace: &Path, check: LoginCheck) -> LoginState {
-        if !self.cli_login || self.dir.as_ref().is_some_and(|dir| !dir.is_dir()) {
+        if !self.cli_login {
+            return LoginState::LoggedOut;
+        }
+        if self.dir.as_ref().is_some_and(|dir| !dir.is_dir()) {
             return LoginState::Unknown;
         }
 
