@@ -34,18 +34,26 @@ pub(crate) fn configure(
     source: &Path,
 ) -> Result<()> {
     cmd.args(["--process-model", "in-process"]);
-    write_mcp_config(dir, source, server)?;
-    write_manifest(dir, source)?;
+    let snapshot = write_mcp_config(dir, source, server)?;
+    write_manifest(dir, source, &snapshot)?;
     cmd.env("XDG_CONFIG_HOME", dir);
     Ok(())
 }
 
-fn write_manifest(dir: &Path, source: &Path) -> Result<()> {
+fn write_manifest(dir: &Path, source: &Path, snapshot: &Value) -> Result<()> {
     let manifest = json!({
         "source": source,
         "launch_us": unix_micros(SystemTime::now()),
+        "mcp_config": snapshot,
     });
-    fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&manifest)?)?;
+    let file = dir.join(MANIFEST);
+    fs::write(&file, serde_json::to_vec_pretty(&manifest)?)?;
+    // The snapshot can carry the user's own secrets; keep it private.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 
@@ -53,6 +61,9 @@ fn write_manifest(dir: &Path, source: &Path) -> Result<()> {
 struct Manifest {
     source: PathBuf,
     launch_us: u64,
+    /// The user's `devin/mcp_config.json` as it was at launch, so the write-back applies only
+    /// what the session changed rather than the user's current file.
+    mcp_config: Value,
 }
 
 fn unix_micros(time: SystemTime) -> u64 {
@@ -82,6 +93,7 @@ pub(crate) fn write_back(dir: &Path) -> Result<()> {
             &source.join(entry.file_name()),
             Path::new(&entry.file_name()),
             manifest.launch_us,
+            &manifest.mcp_config,
         )?;
     }
     Ok(())
@@ -90,21 +102,33 @@ pub(crate) fn write_back(dir: &Path) -> Result<()> {
 /// Write one scratch entry back to `source`: skip links (edits through them already landed),
 /// recurse into real folders, merge `devin/mcp_config.json` server by server, and copy files —
 /// unless the user's file changed on disk during the session.
-fn sync_entry(scratch: &Path, source: &Path, rel: &Path, launch_us: u64) -> Result<()> {
+fn sync_entry(
+    scratch: &Path,
+    source: &Path,
+    rel: &Path,
+    launch_us: u64,
+    mcp_snapshot: &Value,
+) -> Result<()> {
     let meta = fs::symlink_metadata(scratch)?;
     if meta.file_type().is_symlink() {
         return Ok(());
     }
     if meta.is_dir() {
-        return sync_dir_into(scratch, source, rel, launch_us);
+        return sync_dir_into(scratch, source, rel, launch_us, mcp_snapshot);
     }
     if rel == Path::new("devin/mcp_config.json") {
-        return merge_mcp_config(scratch, source);
+        return merge_mcp_config(scratch, source, mcp_snapshot);
     }
     sync_file(scratch, source, launch_us)
 }
 
-fn sync_dir_into(scratch: &Path, source: &Path, rel: &Path, launch_us: u64) -> Result<()> {
+fn sync_dir_into(
+    scratch: &Path,
+    source: &Path,
+    rel: &Path,
+    launch_us: u64,
+    mcp_snapshot: &Value,
+) -> Result<()> {
     match fs::symlink_metadata(source) {
         Ok(meta) if !meta.is_dir() => {
             eprintln!(
@@ -128,6 +152,7 @@ fn sync_dir_into(scratch: &Path, source: &Path, rel: &Path, launch_us: u64) -> R
             &source.join(entry.file_name()),
             &rel.join(entry.file_name()),
             launch_us,
+            mcp_snapshot,
         )?;
     }
     Ok(())
@@ -179,14 +204,39 @@ fn changed_since(path: &Path, launch_us: u64) -> bool {
         .unwrap_or(true)
 }
 
-/// Merge the session's `devin/mcp_config.json` back: only the servers it added or changed, and
-/// never the roomia entry. The user's file is left byte-identical when nothing changed.
-fn merge_mcp_config(scratch: &Path, source: &Path) -> Result<()> {
+/// Merge the session's `devin/mcp_config.json` back: apply only the difference between the
+/// launch snapshot and the session's file — servers it added or changed are written, servers it
+/// removed are removed — onto the user's current file, so a server the user touched meanwhile is
+/// never reverted. The roomia entry is never written, and the user's file stays byte-identical
+/// when the session changed nothing.
+fn merge_mcp_config(scratch: &Path, source: &Path, snapshot: &Value) -> Result<()> {
     let scratch_config: Value = serde_json::from_slice(&fs::read(scratch)?)
         .context("session mcp_config.json is invalid")?;
     let Some(scratch_servers) = scratch_config.get("mcpServers").and_then(Value::as_object) else {
         return Ok(());
     };
+    let launch_servers = snapshot.get("mcpServers").and_then(Value::as_object);
+
+    let mut writes = Vec::new();
+    let mut removes = Vec::new();
+    for (name, definition) in scratch_servers {
+        if name.as_str() == "roomia" {
+            continue;
+        }
+        if launch_servers.and_then(|servers| servers.get(name)) != Some(definition) {
+            writes.push((name, definition));
+        }
+    }
+    if let Some(launch) = launch_servers {
+        for name in launch.keys() {
+            if !scratch_servers.contains_key(name) {
+                removes.push(name);
+            }
+        }
+    }
+    if writes.is_empty() && removes.is_empty() {
+        return Ok(());
+    }
 
     let mut config = match fs::read_to_string(source) {
         Ok(text) if text.trim().is_empty() => json!({}),
@@ -208,13 +258,28 @@ fn merge_mcp_config(scratch: &Path, source: &Path) -> Result<()> {
         .with_context(|| format!("{} has a non-object mcpServers value", source.display()))?;
 
     let mut changed = false;
-    for (name, definition) in scratch_servers {
-        if name.as_str() == "roomia" {
-            continue;
-        }
-        if servers.get(name) != Some(definition) {
+    for (name, definition) in writes {
+        let baseline = launch_servers.and_then(|servers| servers.get(name));
+        if servers.get(name) == baseline {
             servers.insert(name.clone(), definition.clone());
             changed = true;
+        } else {
+            eprintln!(
+                "roomia: MCP server {name} changed in {} while the leader ran; kept the newer version",
+                source.display()
+            );
+        }
+    }
+    for name in removes {
+        let baseline = launch_servers.and_then(|servers| servers.get(name));
+        if servers.get(name) == baseline {
+            servers.remove(name);
+            changed = true;
+        } else if servers.contains_key(name) {
+            eprintln!(
+                "roomia: MCP server {name} changed in {} while the leader ran; kept the newer version",
+                source.display()
+            );
         }
     }
     if !changed {
@@ -236,8 +301,9 @@ fn merge_mcp_config(scratch: &Path, source: &Path) -> Result<()> {
 
 /// Build `dir` as the child's `XDG_CONFIG_HOME`: link every entry of `source` through, except
 /// `devin`, whose `mcp_config.json` is merged with the roomia server. The launch then sees the
-/// user's own configuration plus roomia's, and nothing the user owns is written.
-fn write_mcp_config(dir: &Path, source: &Path, server: &McpServer) -> Result<()> {
+/// user's own configuration plus roomia's. Returns the user's `mcp_config.json` as it was, for
+/// the write-back's diff.
+fn write_mcp_config(dir: &Path, source: &Path, server: &McpServer) -> Result<Value> {
     if let Ok(entries) = fs::read_dir(source) {
         for entry in entries.flatten() {
             if entry.file_name() == "devin" {
@@ -267,6 +333,7 @@ fn write_mcp_config(dir: &Path, source: &Path, server: &McpServer) -> Result<()>
             return Err(error).with_context(|| format!("could not read {}", source_file.display()));
         }
     };
+    let snapshot = config.clone();
     let config_object = config
         .as_object_mut()
         .with_context(|| format!("{} must contain a JSON object", source_file.display()))?;
@@ -302,7 +369,7 @@ fn write_mcp_config(dir: &Path, source: &Path, server: &McpServer) -> Result<()>
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 /// Link `src` at `dst`, copying when the platform refuses a link. A failure only narrows what
@@ -619,6 +686,116 @@ mod tests {
             fs::read_to_string(source.join("devin/config.json")).unwrap(),
             "{\"user\":true}"
         );
+    }
+
+    /// A config home whose MCP file has two user servers at launch.
+    fn source_with_two_servers() -> (tempfile::TempDir, std::path::PathBuf) {
+        let (_home, source) = source();
+        fs::write(
+            source.join("devin/mcp_config.json"),
+            r#"{"mcpServers":{"mine":{"command":"echo","args":["x"]},"other":{"command":"other","args":[]}}}"#,
+        )
+        .unwrap();
+        (_home, source)
+    }
+
+    fn read_servers(path: &Path) -> serde_json::Map<String, Value> {
+        let config: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        config["mcpServers"].as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn write_back_keeps_a_server_the_user_removed_during_the_session() {
+        let (_home, source) = source_with_two_servers();
+        let dir = tempfile::tempdir().unwrap();
+        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
+
+        // The user removed "other" in another terminal; the session never touched the file.
+        fs::write(
+            source.join("devin/mcp_config.json"),
+            r#"{"mcpServers":{"mine":{"command":"echo","args":["x"]}}}"#,
+        )
+        .unwrap();
+
+        write_back(dir.path()).unwrap();
+
+        let servers = read_servers(&source.join("devin/mcp_config.json"));
+        assert!(servers.contains_key("mine"), "{servers:?}");
+        assert!(!servers.contains_key("other"), "{servers:?}");
+        assert!(!servers.contains_key("roomia"), "{servers:?}");
+    }
+
+    #[test]
+    fn write_back_keeps_a_server_the_user_changed_during_the_session() {
+        let (_home, source) = source_with_two_servers();
+        let dir = tempfile::tempdir().unwrap();
+        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
+
+        // The user changed "other" meanwhile; the session only added a server of its own.
+        fs::write(
+            source.join("devin/mcp_config.json"),
+            r#"{"mcpServers":{"mine":{"command":"echo","args":["x"]},"other":{"command":"user-new","args":[]}}}"#,
+        )
+        .unwrap();
+        let mcp = dir.path().join("devin/mcp_config.json");
+        let mut merged: Value = serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
+        merged["mcpServers"]["added"] = json!({"command": "x"});
+        fs::write(&mcp, serde_json::to_vec_pretty(&merged).unwrap()).unwrap();
+
+        write_back(dir.path()).unwrap();
+
+        let servers = read_servers(&source.join("devin/mcp_config.json"));
+        assert_eq!(servers["other"]["command"], "user-new", "{servers:?}");
+        assert_eq!(servers["added"]["command"], "x", "{servers:?}");
+        assert!(!servers.contains_key("roomia"), "{servers:?}");
+    }
+
+    #[test]
+    fn write_back_removes_a_server_the_session_removed() {
+        let (_home, source) = source_with_two_servers();
+        let dir = tempfile::tempdir().unwrap();
+        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
+
+        // The session ran `devin mcp remove other`; the user file is untouched.
+        let mcp = dir.path().join("devin/mcp_config.json");
+        let mut merged: Value = serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
+        merged["mcpServers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("other");
+        fs::write(&mcp, serde_json::to_vec_pretty(&merged).unwrap()).unwrap();
+
+        write_back(dir.path()).unwrap();
+
+        let servers = read_servers(&source.join("devin/mcp_config.json"));
+        assert!(servers.contains_key("mine"), "{servers:?}");
+        assert!(!servers.contains_key("other"), "{servers:?}");
+        assert!(!servers.contains_key("roomia"), "{servers:?}");
+    }
+
+    #[test]
+    fn write_back_keeps_a_server_the_user_changed_while_the_session_removed_it() {
+        let (_home, source) = source_with_two_servers();
+        let dir = tempfile::tempdir().unwrap();
+        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
+
+        fs::write(
+            source.join("devin/mcp_config.json"),
+            r#"{"mcpServers":{"mine":{"command":"echo","args":["x"]},"other":{"command":"user-new","args":[]}}}"#,
+        )
+        .unwrap();
+        let mcp = dir.path().join("devin/mcp_config.json");
+        let mut merged: Value = serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
+        merged["mcpServers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("other");
+        fs::write(&mcp, serde_json::to_vec_pretty(&merged).unwrap()).unwrap();
+
+        write_back(dir.path()).unwrap();
+
+        let servers = read_servers(&source.join("devin/mcp_config.json"));
+        assert_eq!(servers["other"]["command"], "user-new", "{servers:?}");
     }
 
     #[test]
