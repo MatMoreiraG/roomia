@@ -148,15 +148,25 @@ fn roomwrap() -> Result<PathBuf> {
     })
 }
 
-pub(super) fn prepare_sandbox(
+pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     room: &Path,
     workspace: &Path,
     policy: SandboxPolicy<'_>,
     home: HomeMounts<'_>,
-    writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
-) -> Result<impl FnOnce(Command) -> Command> {
+    program: &Command,
+    writable_dirs: W,
+) -> Result<impl FnOnce(Command) -> Command + use<W>> {
     let roomwrap = roomwrap()?;
-    let mounts = sandbox_args(room, workspace, policy, home, &writable_dirs()?)?;
+    let writable = writable_dirs().map_err(super::refused)?;
+    let mut mounts = sandbox_args(room, workspace, policy, home, &writable)?;
+    // Last, so no writable rule uncovers them.
+    let state = super::program_mounts(policy.cli, program, &writable)?;
+    for dir in &state.read_only {
+        mounts.bind("--ro-bind", dir);
+    }
+    for dir in &state.private {
+        mounts.hide(dir);
+    }
     ensure_programs_stay_read_only(&roomwrap, &mounts)?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd| wrap(&roomwrap, &mounts, cmd))
@@ -912,6 +922,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,
@@ -969,6 +980,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,
@@ -1031,6 +1043,7 @@ mod tests {
                 hooks: Some(&hooks),
                 native: false,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,

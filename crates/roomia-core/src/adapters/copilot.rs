@@ -265,6 +265,9 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
         }
         Err(error) => return Err(error.into()),
     }
+    // Copilot imports the newest `pkg/<platform>/<version>/index.js` it finds: made empty here so
+    // the sandbox binds it read-only before an agent could make one (see `STATE_CODE`).
+    crate::platform::make_missing(&path, &["pkg"])?;
     Ok(vec![roomia_platform::fs::canonicalize(&path)?])
 }
 
