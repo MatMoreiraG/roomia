@@ -15,7 +15,7 @@ use roomia_core::{
 use serde_json::{Map, Value, json};
 use std::{
     env, fs,
-    io::{BufRead, IsTerminal, Read, Write},
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -27,114 +27,28 @@ use crate::providers::{claude_code, codex};
 const NOTICE: &str = "Use an account you own. roomia does not share or pool logins between people; \
 each instance is one of your own subscriptions or API accounts.";
 
-const SECRET: &str = ".roomia-secret";
-/// Environment for the child process only. A token or key is read from the account's private
-/// file at call time; it is never written to jobs, logs or accounts.json.
+const NO_SAVED_LOGIN: &str = "roomia no longer reads or keeps a token or API key: an account \
+signs in only with its CLI's own login (your subscription). For Anthropic's API, use OpenCode.";
+
+/// Environment for the child process only: the account's config directory, where its CLI keeps
+/// its own login.
 pub fn env(account: &Account) -> Result<Vec<(String, String)>> {
+    if account.auth != "login" {
+        let _ = roomia_core::accounts::drop_old_secret(&account.dir);
+    }
+    ensure!(
+        account.auth == "login",
+        "account {} was set up with a saved {}. {NO_SAVED_LOGIN} Run `roomia account login {}` \
+         to sign it in.",
+        account.name,
+        account.auth,
+        account.name
+    );
     let dir = match account.service.as_str() {
         "codex" => codex::account::DIR_VAR,
         _ => claude_code::account::DIR_VAR,
     };
-    let mut env = vec![(dir.to_owned(), account.dir.display().to_string())];
-    let names: &[&str] = match account.service.as_str() {
-        "claude" => claude_code::account::secret_vars(&account.auth),
-        "codex" => codex::account::secret_vars(&account.auth),
-        _ => &[],
-    };
-    if !names.is_empty() {
-        let secret = read_saved_secret(&account.dir.join(SECRET))
-            .with_context(|| format!("account {} has no saved {}", account.name, account.auth))?;
-        for name in names {
-            env.push(((*name).to_owned(), secret.trim().to_owned()));
-        }
-    }
-    Ok(env)
-}
-
-/// Turns terminal echo off and back on when dropped. `disable` fails, instead of carrying on,
-/// when `stty` cannot change the terminal, so a secret is never read with echo on.
-struct EchoGuard;
-
-impl EchoGuard {
-    fn disable() -> Result<Self> {
-        let status = roomia_core::platform::os::programs::command("stty")
-            .arg("-echo")
-            .status()
-            .context("could not run stty")?;
-        ensure!(status.success(), "stty -echo failed ({status})");
-        Ok(Self)
-    }
-}
-
-impl Drop for EchoGuard {
-    fn drop(&mut self) {
-        let _ = roomia_core::platform::os::programs::command("stty")
-            .arg("echo")
-            .status();
-    }
-}
-
-fn read_secret(prompt: &str) -> Result<String> {
-    ensure!(
-        std::io::stdin().is_terminal(),
-        "a token or key must be typed in a terminal"
-    );
-    print!("{prompt}");
-    std::io::stdout().flush()?;
-    let stdin = std::io::stdin();
-    // Refuse to read the secret when echo cannot be turned off.
-    let guard = EchoGuard::disable()
-        .context("could not turn off terminal echo; the secret was not read")?;
-    let mut line = String::new();
-    let read = stdin.read_line(&mut line);
-    drop(guard);
-    println!();
-    read?;
-    let secret = line.trim().to_owned();
-    ensure!(!secret.is_empty(), "nothing was entered");
-    Ok(secret)
-}
-
-fn read_saved_secret(path: &Path) -> Result<String> {
-    let mut file = os::fs::open_nofollow(path, fs::OpenOptions::new().read(true))?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && os::fs::is_private(&meta),
-        "{} must be a regular file readable only by you (chmod 600)",
-        path.display()
-    );
-    let mut secret = String::new();
-    file.read_to_string(&mut secret)?;
-    Ok(secret)
-}
-
-fn save_secret(dir: &Path, secret: &str) -> Result<()> {
-    // Mode 0o600 even over an older looser file, refusing a symlink (no mode bits on Windows).
-    os::fs::write_private(&dir.join(SECRET), secret.as_bytes())?;
-    Ok(())
-}
-
-fn choose_method(service: &str) -> Result<&'static str> {
-    ensure!(
-        std::io::stdin().is_terminal(),
-        "not a terminal: pass --method login|token|key"
-    );
-    println!("How should {service} sign in?");
-    println!("  1) Browser login (the CLI's own login)");
-    if service == "claude" {
-        println!("{}", claude_code::account::TOKEN_CHOICE);
-    }
-    println!("  3) API key (pay per use)");
-    print!("Choice [1]: ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(match line.trim() {
-        "" | "1" => "login",
-        "2" if service == "claude" => "token",
-        "3" => "key",
-        other => bail!("invalid choice {other:?}"),
-    })
+    Ok(vec![(dir.to_owned(), account.dir.display().to_string())])
 }
 
 fn home() -> Result<PathBuf> {
@@ -266,18 +180,6 @@ pub fn rename(name: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
-/// Variables inherited from the parent that could override this account's sign-in.
-#[cfg(test)]
-pub fn env_remove(account: &Account) -> Vec<String> {
-    let set = env(account).unwrap_or_default();
-    AUTH_VARS
-        .iter()
-        .copied()
-        .filter(|name| !set.iter().any(|(key, _)| key == name))
-        .map(str::to_owned)
-        .collect()
-}
-
 #[cfg(test)]
 fn resolve(name: &str) -> Option<Account> {
     all().into_iter().find(|account| account.name == name)
@@ -335,32 +237,6 @@ fn confirm(yes: bool) -> Result<()> {
     Ok(())
 }
 
-/// The notice before the stored-token mode is used. Only a plain yes, or `--yes`, goes on.
-fn token_notice(
-    yes: bool,
-    terminal: bool,
-    input: &mut impl BufRead,
-    out: &mut impl Write,
-) -> Result<()> {
-    writeln!(out, "{}", claude_code::account::TOKEN_NOTICE)?;
-    if yes {
-        return Ok(());
-    }
-    ensure!(terminal, "not a terminal: pass --yes to use a stored token");
-    write!(out, "Continue? [y/N] ")?;
-    out.flush()?;
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    ensure!(matches!(line.trim(), "y" | "Y" | "yes"), "cancelled");
-    Ok(())
-}
-
-fn ask_token_notice(yes: bool) -> Result<()> {
-    let stdin = std::io::stdin();
-    let terminal = stdin.is_terminal();
-    token_notice(yes, terminal, &mut stdin.lock(), &mut std::io::stderr())
-}
-
 fn login_command(account: &Account, dir: PathBuf) -> Command {
     let service = account.service.to_uppercase();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{service}"))
@@ -387,32 +263,28 @@ pub fn login(name: &str) -> Result<()> {
 }
 
 pub fn login_account(account: &Account) -> Result<()> {
-    if account.auth == "token" {
-        ask_token_notice(false)?;
-    }
     sign_in(account)
 }
 
-/// [`login_account`] once the token notice, if it applies, was accepted.
+/// Run the CLI's own login for the account. One set up with a saved token or key becomes a
+/// login account first, and the saved file is deleted unread.
 fn sign_in(account: &Account) -> Result<()> {
     let name = &account.name;
     let dir = resolve_config_dir(Path::new("."), &account.dir)?;
     if account.service != "opencode" {
         check_service(&account.service)?;
     }
-    match account.auth.as_str() {
-        "login" => {}
-        "token" => {
-            if account.service == "claude" {
-                claude_code::account::offer_token(&dir)?;
-            }
-            save_secret(&dir, &read_secret("Paste the token (hidden): ")?)?;
-            return Ok(());
+    // Any file an older version kept a pasted token or key in goes first, unread, whatever the
+    // account says, so a failed delete leaves the account to be signed in again.
+    roomia_core::accounts::drop_old_secret(&dir)
+        .with_context(|| format!("could not delete the old saved login of {name}"))?;
+    if account.auth != "login" {
+        let mut map = raw()?;
+        if let Some(entry) = map.get_mut(name.as_str()) {
+            entry["auth"] = "login".into();
         }
-        _ => {
-            save_secret(&dir, &read_secret("Paste the API key (hidden): ")?)?;
-            return Ok(());
-        }
+        save(&map)?;
+        println!("{name}: {NO_SAVED_LOGIN} Its saved one was deleted; signing in now.");
     }
     println!(
         "The login opens your default browser, which may be signed in to another account. If it \
@@ -436,9 +308,6 @@ pub fn login_manual(account: &Account, yes: bool) -> Result<()> {
         confirm(yes)?;
         fs::create_dir_all(path.parent().expect("confirmation directory"))?;
         fs::write(path, identity)?;
-    }
-    if account.auth == "token" {
-        ask_token_notice(yes)?;
     }
     sign_in(account)
 }
@@ -486,18 +355,10 @@ pub fn add(
     let dir = config_root()?.join("accounts").join(&name);
     check_dir(&dir)?;
     let auth = match method {
-        Some(m @ ("login" | "token" | "key")) => m,
-        Some(other) => bail!("unknown method {other}: use login, token or key"),
-        None if skip_login => "login",
-        None => choose_method(service)?,
+        None | Some("login") => "login",
+        Some("token" | "key") => bail!("{NO_SAVED_LOGIN}"),
+        Some(other) => bail!("unknown method {other}: the only one is login"),
     };
-    ensure!(
-        auth != "token" || service == "claude",
-        "subscription tokens exist only for claude; use login or key"
-    );
-    if auth == "token" {
-        ask_token_notice(yes)?;
-    }
     confirm(yes)?;
     os::fs::create_private_dir(&dir)?;
     if service == "claude" {
@@ -678,79 +539,30 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
     }
 
     #[test]
-    fn token_notice_needs_a_yes_or_the_flag() {
-        let ask = |yes, terminal, answer: &str| {
-            let mut out = Vec::new();
-            let result = token_notice(yes, terminal, &mut answer.as_bytes(), &mut out);
-            let notice = claude_code::account::TOKEN_NOTICE;
-            assert!(String::from_utf8(out).unwrap().starts_with(notice));
-            result.is_ok()
-        };
-        assert!(ask(false, true, "y\n") && ask(false, true, "yes\n"));
-        assert!(!ask(false, true, "n\n") && !ask(false, true, "\n"));
-        assert!(!ask(false, false, "y\n"));
-        assert!(ask(true, false, ""));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn token_account_passes_secret_only_in_env() {
-        with_home("token_account_passes_secret_only_in_env", |_| {
-            let name = add("claude", None, Some("token"), true, true, None).unwrap();
+    fn saved_tokens_and_keys_are_gone() {
+        with_home("saved_tokens_and_keys_are_gone", |_| {
+            for method in ["token", "key"] {
+                assert!(add("claude", None, Some(method), true, true, None).is_err());
+            }
+            let name = add("claude", None, Some("login"), true, true, None).unwrap();
+            // An account set up before with a saved key is refused, never read.
+            let mut map = raw().unwrap();
+            map.get_mut(name.as_str()).unwrap()["auth"] = "key".into();
+            save(&map).unwrap();
             let account = resolve(&name).unwrap();
-            assert!(env(&account).is_err(), "no secret saved yet");
-            save_secret(&account.dir, "tok-123\n").unwrap();
-            let env = env(&account).unwrap();
-            assert!(env.contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), "tok-123".into())));
-            let mode = fs::metadata(account.dir.join(SECRET))
-                .unwrap()
-                .permissions();
-            assert_eq!(
-                std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
-                0o600
-            );
+            fs::write(account.dir.join(".roomia-secret"), "sk-never-read").unwrap();
+            let error = env(&account).unwrap_err().to_string();
+            assert!(error.contains("account login") && !error.contains("sk-never-read"));
             assert!(
-                !fs::read_to_string(store().unwrap())
-                    .unwrap()
-                    .contains("tok-123")
+                !account.dir.join(".roomia-secret").exists(),
+                "deleted unread"
             );
-            assert!(add("codex", None, Some("token"), true, true, None).is_err());
+            // A delete that fails keeps the account refused.
+            fs::create_dir(account.dir.join(".roomia-secret")).unwrap();
+            fs::write(account.dir.join(".roomia-secret/x"), "").unwrap();
+            assert!(sign_in(&account).is_err());
+            assert_eq!(resolve(&name).unwrap().auth, "key");
         });
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_loose_or_linked_secret_and_clears_inherited_keys() {
-        with_home(
-            "rejects_loose_or_linked_secret_and_clears_inherited_keys",
-            |home| {
-                let name = add("claude", None, Some("key"), true, true, None).unwrap();
-                let account = resolve(&name).unwrap();
-                save_secret(&account.dir, "k").unwrap();
-                let path = account.dir.join(SECRET);
-                fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
-                    .unwrap();
-                assert!(
-                    env(&account).is_err(),
-                    "world-readable secret must be refused"
-                );
-                save_secret(&account.dir, "k").unwrap();
-                assert!(env(&account).is_ok(), "saving repairs the mode");
-                fs::remove_file(&path).unwrap();
-                std::os::unix::fs::symlink(home.join("elsewhere"), &path).unwrap();
-                assert!(
-                    save_secret(&account.dir, "k").is_err(),
-                    "symlink is not followed"
-                );
-                let login = add("claude", None, Some("login"), true, true, None).unwrap();
-                let removed = env_remove(&resolve(&login).unwrap());
-                assert!(removed.contains(&"ANTHROPIC_API_KEY".to_string()));
-                fs::remove_file(&path).unwrap();
-                save_secret(&account.dir, "k").unwrap();
-                let keyed = env_remove(&account);
-                assert!(!keyed.contains(&"ANTHROPIC_API_KEY".to_string()));
-            },
-        );
     }
 
     #[test]
@@ -847,7 +659,11 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
         let dir = tempfile::tempdir().unwrap();
         let account_dir = dir.path().join("account");
         fs::create_dir(&account_dir).unwrap();
-        fs::write(account_dir.join(SECRET), "never-print-this-secret").unwrap();
+        fs::write(
+            account_dir.join(".roomia-secret"),
+            "never-print-this-secret",
+        )
+        .unwrap();
         let account = Account {
             name: "claude2".into(),
             service: "claude".into(),

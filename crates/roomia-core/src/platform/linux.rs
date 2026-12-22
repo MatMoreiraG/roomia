@@ -196,6 +196,7 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     if let Some(proxy) = &keyring {
         proxy.mount(&mut mounts);
     }
+    guard_programs(&mounts)?;
     let mut probe = Command::new(BWRAP);
     probe.args(mounts.get_args()).args(["--", "/bin/true"]);
     if let Some(proxy) = &keyring {
@@ -216,11 +217,90 @@ pub(super) fn prepare_test_sandbox(
     home: HomeMounts<'_>,
 ) -> Result<impl Fn(Command) -> Command + use<>> {
     let mounts = test_sandbox_command(checkout, home)?;
+    guard_programs(&mounts)?;
     let sandbox = move |cmd| wrap_test(&mounts, cmd);
     let mut probe = Command::new("/bin/true");
     probe.current_dir(checkout);
     probe_sandbox(sandbox(probe))?;
     Ok(sandbox)
+}
+
+/// [`super::ensure_programs_stay_read_only`] for bwrap's options. A native provider editing the
+/// workspace in place keeps its own sandbox over a writable root, so there is nothing to check.
+fn guard_programs(mounts: &Command) -> Result<()> {
+    let args: Vec<&OsStr> = mounts.get_args().collect();
+    if bwrap_writable(&args, Path::new("/")) {
+        return Ok(());
+    }
+    super::ensure_programs_stay_read_only(Path::new(BWRAP), |dir| bwrap_writable(&args, dir))
+}
+
+/// bwrap's options without operands.
+const ZERO_OPERANDS: &[&str] = &[
+    "--unshare-all",
+    "--share-net",
+    "--unshare-user",
+    "--unshare-user-try",
+    "--unshare-ipc",
+    "--unshare-pid",
+    "--unshare-net",
+    "--unshare-uts",
+    "--unshare-cgroup",
+    "--unshare-cgroup-try",
+    "--disable-userns",
+    "--assert-userns-disabled",
+    "--die-with-parent",
+    "--new-session",
+    "--as-pid-1",
+    "--clearenv",
+    "--level-prefix",
+];
+
+/// Whether bwrap's options leave `path` writable on the host: the last mount covering it binds
+/// it read-write. A tmpfs or proc mount is new, so the host never sees what is written there.
+fn bwrap_writable(args: &[&OsStr], path: &Path) -> bool {
+    let mut writable = false;
+    let mut args = args.iter().map(|arg| arg.to_str().unwrap_or(""));
+    while let Some(flag) = args.next() {
+        // How many operands the option takes, and the mount it makes at its last one.
+        let (operands, mount) = match flag {
+            "--" => break,
+            "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" | "--bind-fd" => {
+                (2, Some(true))
+            }
+            "--overlay" => (3, Some(true)),
+            "--ro-bind" | "--ro-bind-try" | "--ro-bind-fd" | "--bind-data" | "--ro-bind-data"
+            | "--file" => (2, Some(false)),
+            // A link inside a writable bind is made on the host; remounting is not recursive.
+            "--setenv" | "--chmod" | "--symlink" => (2, None),
+            "--tmpfs" | "--proc" | "--dev" | "--mqueue" | "--tmp-overlay" | "--ro-overlay" => {
+                (1, Some(false))
+            }
+            "--remount-ro" | "--argv0" | "--userns-block-fd" | "--dir" | "--chdir" | "--perms"
+            | "--size" | "--unsetenv" | "--uid" | "--gid" | "--hostname" | "--args"
+            | "--sync-fd" | "--info-fd" | "--json-status-fd" | "--block-fd" | "--userns"
+            | "--userns2" | "--pidns" | "--exec-label" | "--file-label" | "--lock-file"
+            | "--cap-add" | "--cap-drop" | "--seccomp" | "--add-seccomp-fd" | "--overlay-src" => {
+                (1, None)
+            }
+            // An option this doesn't know could take operands it would misread: assume the worst.
+            flag if flag.starts_with("--") && !ZERO_OPERANDS.contains(&flag) => return true,
+            _ => (0, None),
+        };
+        let Some(dest) = (0..operands).map(|_| args.next()).last() else {
+            continue;
+        };
+        let Some(dest) = dest else { break };
+        // As written and as bwrap resolves it.
+        let covers = path.starts_with(dest)
+            || roomia_platform::fs::canonicalize(dest).is_ok_and(|dest| path.starts_with(dest));
+        if let Some(rw) = mount
+            && covers
+        {
+            writable = rw;
+        }
+    }
+    writable
 }
 
 const APPARMOR_USERNS: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
@@ -531,6 +611,7 @@ pub(crate) fn codex_review(
     let mut wrapper = codex_review_mounts(room, workspace, role, hooks, home, account, &binary)?;
     // Keep the launcher as bwrap's direct child for the supervisor's /proc lookup.
     wrapper.arg("--as-pid-1");
+    guard_programs(&wrapper)?;
     let mut probe = Command::new(BWRAP);
     probe.args(wrapper.get_args()).args(["--", "/bin/true"]);
     probe_sandbox(probe)?;
@@ -539,6 +620,7 @@ pub(crate) fn codex_review(
     if let Some(name) = codex_login_file(&wrapper, &binary, account)? {
         bind_codex_login(&mut wrapper, account, &name)?;
     }
+    bind_codex_config(&mut wrapper, account)?;
     copy_env(&mut wrapper, &cmd);
     wrapper
         .arg("--chdir")
@@ -684,7 +766,7 @@ fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Resu
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.nlink() == 1 && meta.len() <= 1024 * 1024,
-        "unsafe or oversized Codex login file"
+        "unsafe or oversized Codex account file"
     );
     wrapper
         .arg("--ro-bind-fd")
@@ -701,6 +783,19 @@ fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Resu
         });
     }
     Ok(())
+}
+
+/// The CLI's settings are pinned read-only the same way, when present, and never read or copied
+/// by roomia: the file can hold the user's own keys. A link or a hard-linked file is refused.
+fn bind_codex_config(wrapper: &mut Command, account: &Path) -> Result<()> {
+    let config = OsStr::new("config.toml");
+    match roomia_platform::fs::canonicalize(account)
+        .and_then(|dir| fs::symlink_metadata(dir.join(config)))
+    {
+        Ok(_) => bind_codex_login(wrapper, account, config),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -1163,6 +1258,72 @@ pub fn install_worker_shutdown() -> Result<()> {
 mod tests {
     use super::*;
     use crate::adapter::spawn;
+
+    #[test]
+    fn bwrap_options_say_what_the_host_lets_the_sandbox_write() -> Result<()> {
+        fn args<'a>(list: &[&'a str]) -> Vec<&'a OsStr> {
+            list.iter().map(|arg| OsStr::new(*arg)).collect()
+        }
+        let opts = args(&[
+            "--ro-bind",
+            "/",
+            "/",
+            "--bind",
+            "/home/u",
+            "/home/u",
+            "--setenv",
+            "X",
+            "/home/u/bin",
+            "--tmpfs",
+            "/home/u/.ssh",
+            "--ro-bind",
+            "/home/u/.local",
+            "/home/u/.local",
+            "--dir",
+            "/home/u/.local/x",
+            "--",
+        ]);
+        let writable = |path: &str| bwrap_writable(&opts, Path::new(path));
+        assert!(writable("/home/u/bin"));
+        assert!(!writable("/home/u/.local/bin"));
+        assert!(!writable("/home/u/.ssh"));
+        assert!(!writable("/usr/bin"));
+        // Remounting isn't recursive, a link is made on the host, an unknown option fails closed.
+        for opts in [
+            args(&["--bind", "/h/.local", "/h/.local", "--remount-ro", "/h"]),
+            args(&["--bind", "/h", "/h", "--symlink", "/x", "/h/.local"]),
+            args(&[
+                "--ro-bind",
+                "/",
+                "/",
+                "--argv-unknown",
+                "--ro-bind",
+                "/h",
+                "/h",
+            ]),
+        ] {
+            assert!(
+                bwrap_writable(&opts, Path::new("/h/.local/bin")),
+                "{opts:?}"
+            );
+        }
+        // A program folder the sandbox could write is refused, also one not made yet.
+        let temp = tempfile::tempdir()?;
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        let bind = dir.to_str().unwrap();
+        let opts = args(&["--ro-bind", "/", "/", "--bind", bind, bind]);
+        for tool in [dir.join("bwrap"), dir.join("later/bin/bwrap")] {
+            let err = super::super::ensure_programs_stay_read_only(&tool, |path| {
+                bwrap_writable(&opts, path)
+            });
+            assert!(err.is_err());
+        }
+        let opts = args(&["--ro-bind", "/", "/", "--ro-bind", bind, bind]);
+        super::super::ensure_programs_stay_read_only(&dir.join("bwrap"), |path| {
+            bwrap_writable(&opts, path)
+        })?;
+        Ok(())
+    }
 
     #[test]
     fn reads_the_parent_and_resident_pages_of_proc_files() {
@@ -1742,6 +1903,30 @@ mod tests {
             command
                 .get_envs()
                 .any(|(key, value)| key == "CI" && value == Some(os("1")))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_config_is_pinned_read_only_or_refused() -> Result<()> {
+        let account = tempfile::tempdir()?;
+        let mut wrapper = Command::new(BWRAP);
+        bind_codex_config(&mut wrapper, account.path())?;
+        assert_eq!(wrapper.get_args().count(), 0, "no file, no mount");
+        let outside = account.path().join("elsewhere.toml");
+        fs::write(&outside, "fixture")?;
+        std::os::unix::fs::symlink(&outside, account.path().join("config.toml"))?;
+        assert!(bind_codex_config(&mut wrapper, account.path()).is_err());
+        fs::remove_file(account.path().join("config.toml"))?;
+        fs::rename(&outside, account.path().join("config.toml"))?;
+        bind_codex_config(&mut wrapper, account.path())?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        assert_eq!(args[0], "--ro-bind-fd");
+        assert_eq!(
+            args[2],
+            Path::new(REVIEW_HOME)
+                .join(".codex/config.toml")
+                .as_os_str()
         );
         Ok(())
     }

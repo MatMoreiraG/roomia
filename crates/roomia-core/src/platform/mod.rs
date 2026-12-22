@@ -289,6 +289,45 @@ pub(crate) fn make_missing(dir: &Path, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The folders roomia runs programs from outside the sandbox (its own, the sandbox tool's, Git's
+/// and every helper folder, see `roomia_platform::programs`) must not be writable from inside: a
+/// program put there would run outside the sandbox on the next call. A folder that doesn't exist
+/// yet counts by the nearest one above it, where it could be made.
+pub(crate) fn ensure_programs_stay_read_only(
+    tool: &Path,
+    writable: impl Fn(&Path) -> bool,
+) -> Result<()> {
+    let own = std::env::current_exe()?;
+    let git = roomia_platform::programs::git_path();
+    let beside = [
+        (Some(own.as_path()), "roomia's own folder"),
+        (Some(tool), "the sandbox tool's folder"),
+        (git.as_deref(), "Git's folder"),
+    ]
+    .into_iter()
+    .filter_map(|(program, kind)| Some((program?.parent()?.to_path_buf(), kind)));
+    for (dir, kind) in roomia_platform::programs::helper_dirs()
+        .into_iter()
+        .map(|dir| (dir, "a folder roomia runs helper programs from"))
+        .chain(beside)
+    {
+        let Some(dir) = dir
+            .ancestors()
+            .find_map(|dir| roomia_platform::fs::canonicalize(dir).ok())
+        else {
+            continue;
+        };
+        anyhow::ensure!(
+            !writable(&dir),
+            "{} ({kind}) would be writable inside the sandbox, so a program put there could run \
+             outside it on the next call; choose a room, workspace or state folder that doesn't \
+             contain it, or run roomia from a folder the call can't write",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 /// A layout the sandbox can't make safe: never run the CLI unsandboxed over it, even best-effort,
 /// since the agent may have made it.
 #[derive(Debug)]
