@@ -528,6 +528,7 @@ pub(crate) fn codex_review(
     if let Some(name) = codex_login_file(&wrapper, &binary, account)? {
         bind_codex_login(&mut wrapper, account, &name)?;
     }
+    bind_codex_config(&mut wrapper, account)?;
     copy_env(&mut wrapper, &cmd);
     wrapper
         .arg("--chdir")
@@ -673,7 +674,7 @@ fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Resu
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.nlink() == 1 && meta.len() <= 1024 * 1024,
-        "unsafe or oversized Codex login file"
+        "unsafe or oversized Codex account file"
     );
     wrapper
         .arg("--ro-bind-fd")
@@ -690,6 +691,19 @@ fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Resu
         });
     }
     Ok(())
+}
+
+/// The CLI's settings are pinned read-only the same way, when present, and never read or copied
+/// by roomia: the file can hold the user's own keys. A link or a hard-linked file is refused.
+fn bind_codex_config(wrapper: &mut Command, account: &Path) -> Result<()> {
+    let config = OsStr::new("config.toml");
+    match roomia_platform::fs::canonicalize(account)
+        .and_then(|dir| fs::symlink_metadata(dir.join(config)))
+    {
+        Ok(_) => bind_codex_login(wrapper, account, config),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -1720,6 +1734,30 @@ mod tests {
             command
                 .get_envs()
                 .any(|(key, value)| key == "CI" && value == Some(os("1")))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_config_is_pinned_read_only_or_refused() -> Result<()> {
+        let account = tempfile::tempdir()?;
+        let mut wrapper = Command::new(BWRAP);
+        bind_codex_config(&mut wrapper, account.path())?;
+        assert_eq!(wrapper.get_args().count(), 0, "no file, no mount");
+        let outside = account.path().join("elsewhere.toml");
+        fs::write(&outside, "fixture")?;
+        std::os::unix::fs::symlink(&outside, account.path().join("config.toml"))?;
+        assert!(bind_codex_config(&mut wrapper, account.path()).is_err());
+        fs::remove_file(account.path().join("config.toml"))?;
+        fs::rename(&outside, account.path().join("config.toml"))?;
+        bind_codex_config(&mut wrapper, account.path())?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        assert_eq!(args[0], "--ro-bind-fd");
+        assert_eq!(
+            args[2],
+            Path::new(REVIEW_HOME)
+                .join(".codex/config.toml")
+                .as_os_str()
         );
         Ok(())
     }
