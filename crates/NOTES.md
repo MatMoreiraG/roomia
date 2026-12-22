@@ -1102,6 +1102,13 @@ Set `mode`, `timeout`, and `hard_timeout` under `[calls]` in `room.toml` or unde
 
 For Claude the `result` event ends the job (C1, T45 job `eytp1`): `adapter::spawn_until_final` gives the CLI `RESULT_EXIT_GRACE` (30 s) to exit after it, then kills its process group (a background task it left keeps `claude -p` or its pipes alive) and the job finishes from that result: `done` with its text, or `failed` with "Claude reported a failed turn: TEXT" when `is_error`. The idle and hard limits no longer give `timeout` once the result is seen. The job log gets one line, "roomia: the CLI was still running N s after its result event; stopped its process group and kept the result." Cost, session and the vault note are recorded as for a normal exit. A call with no `result` times out as before. Other adapters still wait for the process.
 
+On macOS, roomwrap runs the command in a process group of its own and cannot catch the SIGKILL that
+stops a call. `adapter::terminate` therefore calls `roomia_platform::process::kill_descendants` before
+it kills roomwrap: it stops (SIGSTOP) the tree level by level, so no parent in it reaps a child and
+frees its pid, then kills every process and the groups they lead. A process whose parent exited after it moved to another
+group is not found, and nothing is left to walk once roomwrap itself has exited; bubblewrap's
+`--die-with-parent` has neither gap.
+
 Every 2 s, the idle poller compares paths and their modification times in the workspace and the
 room's deliverables. A changed timestamp, added file or removed file resets the idle timer. The
 scan skips `.git`, `node_modules`, room bookkeeping and symlinks, including symlinked scan roots.

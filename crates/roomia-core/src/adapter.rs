@@ -3642,6 +3642,12 @@ fn terminate(child: &mut Child) -> bool {
             let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
         }
     }
+    // roomwrap runs the command in a process group of its own and cannot catch the SIGKILL below
+    // to stop it, so stop what it started first. It is not reaped yet: its pid is still its own.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = roomia_platform::process::kill_descendants(child.id());
+    }
     let _ = child.kill();
     let _ = child.wait();
     true
@@ -4758,6 +4764,41 @@ mod tests {
         let mut child = running.spawn()?;
         assert!(terminate(&mut child));
         assert!(!terminate(&mut child));
+        Ok(())
+    }
+
+    /// The shell stands in for roomwrap, which starts the command in a process group of its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_timeout_stops_a_command_in_another_process_group() -> Result<()> {
+        use roomia_platform::process::{Identity, is_running};
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("pid");
+        let mut wrapper = roomia_platform::shell::posix();
+        wrapper.args([
+            "-c",
+            &format!(
+                "/usr/bin/perl -e 'setpgrp(0, 0); exec qw(/bin/sleep 30)' & echo $! > '{}'; wait",
+                file.display()
+            ),
+        ]);
+        let error = spawn(wrapper, Duration::from_secs(2), |_| Ok(()))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error.downcast_ref::<CallTimeout>(),
+            Some(CallTimeout::Hard(_))
+        ));
+        let command = Identity {
+            pid: fs::read_to_string(&file)?.trim().parse()?,
+            birth: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while is_running(command) {
+            assert!(Instant::now() < deadline, "the command is still running");
+            thread::sleep(Duration::from_millis(20));
+        }
         Ok(())
     }
 
