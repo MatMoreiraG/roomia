@@ -640,6 +640,7 @@
 "room_state.available_tokens_today" = "Available · {tokens} tokens today"
 "room_state.free_tier" = "Free tier"
 "room_state.handoff" = "handoff"
+"room_state.last_try_failed_tokens_today" = "Last try failed · {tokens} tokens today"
 "room_state.merging" = "merging"
 "room_state.not_available" = "Not available"
 "room_state.not_available_reason" = "Not available: {reason}"

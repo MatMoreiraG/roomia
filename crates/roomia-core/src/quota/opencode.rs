@@ -30,6 +30,12 @@ const UNUSABLE_PROVIDERS: &[&str] = &["github-copilot", opencode::LOCAL_PROVIDER
 #[serde(default)]
 struct Cache {
     limited_until: Option<DateTime<Utc>>,
+    /// The wait `limited_until` stands for, as in [`ProviderCache::wait_ms`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_ms: Option<i64>,
+    /// When a call last succeeded; a success after `hit_at` ends the repeat streak.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    succeeded_at: Option<DateTime<Utc>>,
     estimate_for_ms: Option<i64>,
     hit_at: Option<DateTime<Utc>>,
     stats_since: Option<NaiveDate>,
@@ -207,26 +213,44 @@ pub(crate) struct LimitSample {
     first: bool,
 }
 
+/// Records a free plan limit. Returns when the mark in force ends, which can be later than
+/// `until` (see [`mark_provider`]), and the capacity sample to collect for a new hit.
 pub(crate) fn record_opencode_limit(
     config: &Config,
     hit_at: DateTime<Utc>,
     until: Option<DateTime<Utc>>,
-) -> Result<Option<LimitSample>> {
+) -> Result<(Option<DateTime<Utc>>, Option<LimitSample>)> {
     record_limit(&path(config), hit_at, until)
+}
+
+/// Ends the free plan's repeat streak after a successful call.
+pub(crate) fn record_opencode_success(config: &Config, now: DateTime<Utc>) -> Result<()> {
+    record_success(&path(config), now)
+}
+
+fn record_success(path: &Path, now: DateTime<Utc>) -> Result<()> {
+    // Nothing to end without a mark, so most successes write nothing.
+    if read_json::<Cache>(path)?.limited_until.is_none() {
+        return Ok(());
+    }
+    edit_json(path, |cache: &mut Cache| {
+        cache.succeeded_at = cache.succeeded_at.max(Some(now));
+        Ok(())
+    })
 }
 
 fn record_limit(
     path: &Path,
     hit_at: DateTime<Utc>,
     until: Option<DateTime<Utc>>,
-) -> Result<Option<LimitSample>> {
+) -> Result<(Option<DateTime<Utc>>, Option<LimitSample>)> {
     edit_json(path, |cache: &mut Cache| {
         if cache.hit_at.is_some_and(|previous| previous >= hit_at)
             || cache
                 .limited_until
                 .is_some_and(|previous| previous > hit_at)
         {
-            return Ok(None);
+            return Ok((cache.limited_until, None));
         }
         // A prediction must expire so an estimated limit cannot keep an agent out indefinitely.
         cache.estimate_for_ms = until.map(|until| {
@@ -235,15 +259,26 @@ fn record_limit(
                 .map_or(until - hit_at, |previous| until - previous)
                 .num_milliseconds()
         });
-        cache.limited_until = until;
+        let mut mark = ProviderCache::default();
+        if cache.succeeded_at.is_none_or(|at| Some(at) < cache.hit_at) {
+            mark.limited_at = cache.hit_at;
+            mark.until = cache.limited_until;
+            mark.wait_ms = cache.wait_ms;
+        }
+        cache.limited_until = until.and_then(|stated| {
+            mark_provider(&mut mark, hit_at, stated);
+            mark.until
+        });
+        cache.wait_ms = until.and(mark.wait_ms);
         cache.hit_at = Some(hit_at);
         cache.usage = None;
         let first = cache.stats_since.is_none();
-        Ok(Some(LimitSample {
+        let sample = LimitSample {
             hit_at,
             since: *cache.stats_since.get_or_insert_with(|| day(hit_at)),
             first,
-        }))
+        };
+        Ok((cache.limited_until, Some(sample)))
     })
 }
 
@@ -654,8 +689,24 @@ pub(crate) fn limit_like(text: &str) -> bool {
         .any(|phrase| lower.contains(phrase))
 }
 
-/// Records how a call on `model` ended for its provider: a limit-like failure marks it
-/// unavailable until the time the error names (or for an hour), a success clears it. Zen models
+/// Marks `model`'s provider unavailable until the time the error names (or for an hour), and
+/// returns when the mark in force ends: a repeat makes it later than `stated`. `None` for Zen.
+pub(crate) fn record_provider_limit(
+    config: &Config,
+    model: &str,
+    stated: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    let Some(provider) = model_provider(model) else {
+        return Ok(None);
+    };
+    let folder = cache_folder(config);
+    std::fs::create_dir_all(&folder)?;
+    record_mark(&provider_path(&folder, provider), now, stated)
+}
+
+/// Records how a call on `model` ended for its provider: a limit-like failure (already marked by
+/// [`record_provider_limit`]) takes a capacity sample, a success clears the mark. Zen models
 /// and other failures change nothing. A limit that says nothing about the daily capacity (no
 /// balance left) takes no capacity sample.
 #[allow(clippy::too_many_arguments)]
@@ -664,7 +715,7 @@ pub(crate) fn record_provider_outcome(
     room: &Path,
     agent: &str,
     model: Option<&str>,
-    limit: Option<Option<DateTime<Utc>>>,
+    limited: bool,
     no_balance: bool,
     handled: Option<u64>,
     now: DateTime<Utc>,
@@ -678,11 +729,11 @@ pub(crate) fn record_provider_outcome(
     let folder = cache_folder(config);
     let path = provider_path(&folder, provider);
     std::fs::create_dir_all(&folder)?;
-    if let Some(until) = limit {
+    if limited {
         let costs = read_costs(room);
         let tokens =
             (!no_balance).then(|| daily_tokens(&costs, config, agent, provider, now, |_| true));
-        record_limit_sample(&path, now, until, tokens)?;
+        record_sample(&path, now, tokens)?;
         update_provider_note(config, room, provider)?;
     } else if let Some(tokens) = handled {
         let sampled = record_provider_success(&path, now, model, tokens)?;
@@ -715,18 +766,23 @@ pub(crate) fn record_model_busy(
     )
 }
 
-fn record_limit_sample(
+fn record_mark(
     path: &Path,
     now: DateTime<Utc>,
-    until: Option<DateTime<Utc>>,
-    tokens: Option<u64>,
-) -> Result<()> {
+    stated: Option<DateTime<Utc>>,
+) -> Result<Option<DateTime<Utc>>> {
     edit_json(path, |cache: &mut ProviderCache| {
         if cache.cleared_at.is_none_or(|at| at <= now)
             && cache.limited_at.is_none_or(|at| at <= now)
         {
-            mark_provider(cache, now, until.unwrap_or(now + PROVIDER_DEFAULT_WAIT));
+            mark_provider(cache, now, stated.unwrap_or(now + PROVIDER_DEFAULT_WAIT));
         }
+        Ok(cache.until)
+    })
+}
+
+fn record_sample(path: &Path, now: DateTime<Utc>, tokens: Option<u64>) -> Result<()> {
+    edit_json(path, |cache: &mut ProviderCache| {
         cache
             .samples
             .extend(tokens.map(|tokens| CapacitySample { at: now, tokens }));
@@ -1125,6 +1181,17 @@ mod tests {
 
     fn at(text: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(text).unwrap().to_utc()
+    }
+
+    /// The mark and the sample of one limit, as a call records them.
+    fn record_limit_sample(
+        path: &Path,
+        now: DateTime<Utc>,
+        until: Option<DateTime<Utc>>,
+        tokens: Option<u64>,
+    ) -> Result<()> {
+        record_mark(path, now, until)?;
+        record_sample(path, now, tokens)
     }
 
     #[test]
@@ -1574,6 +1641,59 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_limit_returns_the_mark_that_was_set() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = provider_path(dir.path(), "fakeprov");
+        let first = early_in_the_day();
+        let wait = TimeDelta::minutes(5);
+        record_mark(&path, first, Some(first + wait))?;
+        let second = first + TimeDelta::minutes(6);
+        assert_eq!(
+            record_mark(&path, second, Some(second + wait))?,
+            Some(second + wait * 2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_free_limit_doubles_the_wait_until_a_success() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CACHE);
+        let first = early_in_the_day();
+        let wait = TimeDelta::minutes(5);
+        let hit = |now: DateTime<Utc>| record_limit(&path, now, Some(now + wait));
+        assert_eq!(hit(first)?.0, Some(first + wait));
+        let second = first + TimeDelta::minutes(6);
+        assert_eq!(hit(second)?.0, Some(second + wait * 2));
+        // A hit while the mark is in force reports that mark and takes no sample.
+        let forced = hit(second + TimeDelta::minutes(1))?;
+        assert_eq!(forced.0, Some(second + wait * 2));
+        assert!(forced.1.is_none());
+        let third = second + TimeDelta::minutes(11);
+        assert_eq!(hit(third)?.0, Some(third + wait * 4));
+        record_success(&path, third + TimeDelta::minutes(21))?;
+        let fourth = third + TimeDelta::minutes(22);
+        assert_eq!(hit(fourth)?.0, Some(fourth + wait));
+        Ok(())
+    }
+
+    #[test]
+    fn a_free_limit_cache_without_a_stored_wait_loads_and_doubles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CACHE);
+        let first = early_in_the_day();
+        let old = serde_json::json!({
+            "hit_at": first,
+            "limited_until": first + TimeDelta::minutes(10),
+        });
+        std::fs::write(&path, serde_json::to_vec(&old)?)?;
+        let second = first + TimeDelta::minutes(15);
+        let (mark, _) = record_limit(&path, second, Some(second + TimeDelta::minutes(10)))?;
+        assert_eq!(mark, Some(second + TimeDelta::minutes(20)));
+        Ok(())
+    }
+
+    #[test]
     fn a_provider_row_says_the_last_try_failed_after_the_mark_expires() {
         let now = at("2026-12-13T10:00:00Z");
         let mut status = ProviderStatus::for_test("groq", ProviderState::Available);
@@ -1713,7 +1833,7 @@ mod tests {
         assert_eq!(cached.windows[0].read_at, Some(reset));
 
         let hit = reset + TimeDelta::hours(1);
-        let sample = record_limit(&path, hit, None)?.expect("new limit hit");
+        let sample = record_limit(&path, hit, None)?.1.expect("new limit hit");
         sample.store_reading(&path, Some(2 * baseline))?;
         assert_eq!(read_cached(&path, hit).windows[0].used, Reading::Unknown);
         Ok(())

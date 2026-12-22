@@ -68,6 +68,13 @@ mod words {
         )
         .replace("{tokens}", tokens)
     }
+    pub fn last_try_failed_tokens_today(tokens: &str) -> String {
+        t(
+            "room_state.last_try_failed_tokens_today",
+            "Last try failed · {tokens} tokens today",
+        )
+        .replace("{tokens}", tokens)
+    }
     pub fn not_available_reason(reason: &str) -> String {
         t("room_state.not_available_reason", "Not available: {reason}").replace("{reason}", reason)
     }
@@ -482,6 +489,7 @@ impl QuotaRow {
                     provider.class,
                     &provider.state,
                     provider.tokens,
+                    provider.last_try_failed,
                     now,
                 )
             })
@@ -493,6 +501,7 @@ impl QuotaRow {
         class: ProviderClass,
         state: &ProviderState,
         tokens: u64,
+        last_try_failed: bool,
         now: &DateTime<impl TimeZone<Offset: Display>>,
     ) -> Self {
         let class = match class {
@@ -504,6 +513,10 @@ impl QuotaRow {
                 (false, words::not_available_until(&short_time(*until, now)))
             }
             ProviderState::Unavailable => (false, words::not_available().to_owned()),
+            ProviderState::Until(_) | ProviderState::Available if last_try_failed => (
+                true,
+                words::last_try_failed_tokens_today(&short_tokens(tokens)),
+            ),
             ProviderState::Until(_) | ProviderState::Available => {
                 (true, words::available_tokens_today(&short_tokens(tokens)))
             }
@@ -1929,6 +1942,7 @@ mod tests {
                 ProviderClass::FreeTier,
                 &ProviderState::Available,
                 4_200_000,
+                false,
                 &now,
             ),
             QuotaRow::provider(
@@ -1936,6 +1950,7 @@ mod tests {
                 ProviderClass::FreeTier,
                 &ProviderState::Until(now + TimeDelta::hours(2)),
                 0,
+                false,
                 &now,
             ),
             QuotaRow::from_account(&opencode_account(FreeAllowance::Open), &now).unwrap(),
@@ -1944,6 +1959,7 @@ mod tests {
                 ProviderClass::FreeTier,
                 &ProviderState::Unavailable,
                 0,
+                false,
                 &now,
             ),
         ];
@@ -1974,6 +1990,23 @@ mod tests {
                 ("Google · Free tier", false, "Not available"),
                 ("Groq · Free tier", true, "Available · 4.2M tokens today"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_provider_row_says_the_last_try_failed() {
+        let now = Utc::now();
+        let row = QuotaRow::provider(
+            "groq",
+            ProviderClass::FreeTier,
+            &ProviderState::Available,
+            0,
+            true,
+            &now,
+        );
+        assert_eq!(
+            availability(&row),
+            (true, "Last try failed · 0 tokens today")
         );
     }
 
