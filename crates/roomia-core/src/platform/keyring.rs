@@ -275,6 +275,16 @@ impl Proxy {
         })
     }
 
+    /// A proxy that is not running, for tests of the options and descriptors it adds.
+    #[cfg(test)]
+    pub(crate) fn fake() -> Result<Self> {
+        let null = || fs::File::open("/dev/null").map(|file| Arc::new(OwnedFd::from(file)));
+        Ok(Self {
+            bus: null()?,
+            sync: null()?,
+        })
+    }
+
     /// Mounts the filtered bus as the sandbox's session bus, kept up while the sandbox runs.
     pub(crate) fn mount(&self, wrapper: &mut Command) {
         let bus = runtime_dir().join("bus");

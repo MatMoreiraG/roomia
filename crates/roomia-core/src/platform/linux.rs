@@ -13,7 +13,7 @@ use nix::{
     unistd::Pid,
 };
 
-use super::{HomeMounts, Platform, SandboxHome, SandboxPolicy, program_folders};
+use super::{HomeMounts, Platform, SandboxHome, SandboxPolicy, keyring::Proxy, program_folders};
 use crate::{
     roles::{Action, EditScope},
     settings::BuildScratch,
@@ -125,6 +125,7 @@ fn signal_group(pid: u32, signal: Signal) -> Result<()> {
 
 const BWRAP: &str = "/usr/bin/bwrap";
 const RUN: &str = "/run";
+const VAR_RUN: &str = "/var/run";
 const PLUGIN_SANDBOX_HOST: &str = "/run/roomia-plugin-host";
 pub const PLUGIN_SANDBOX_DIR: &str = "/plugin";
 
@@ -174,27 +175,18 @@ pub(super) fn prepare_sandbox(
     home: HomeMounts<'_>,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
-    let mut mounts = writable_dirs()
+    let mounts = writable_dirs()
         .and_then(|dirs| sandbox_command(room, workspace, policy, home, &dirs))
         .map_err(|error| {
             program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
         })?;
+    // The keyring adds only a read-only socket, so this holds with and without it.
+    program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     let keyring = match policy.keyring {
-        true => super::keyring::Proxy::start(),
+        true => Proxy::start(),
         false => None,
     };
-    if let Some(proxy) = &keyring {
-        proxy.mount(&mut mounts);
-    }
-    program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
-    // Probe with identical mounts before handing bwrap any worker arguments.
-    let mut probe = Command::new(BWRAP);
-    probe.args(mounts.get_args()).args(["--", "/bin/true"]);
-    roomia_platform::process::close_extra_fds_on_exec(&mut probe);
-    if let Some(proxy) = &keyring {
-        proxy.attach(&mut probe);
-    }
-    probe_sandbox(probe)?;
+    let (mounts, keyring) = probe_mounts(mounts, keyring, probe_sandbox)?;
     Ok(move |cmd| {
         let mut cmd = wrap(mounts, cmd);
         if let Some(proxy) = &keyring {
@@ -202,6 +194,53 @@ pub(super) fn prepare_sandbox(
         }
         cmd
     })
+}
+
+/// Probe with identical mounts before handing bwrap any worker arguments. A sandbox that doesn't
+/// start with the keyring (a bwrap without `--ro-bind-fd`) is probed again without it: the
+/// keyring may cost the CLI its login, never the sandbox. Returns the mounts that work, and the
+/// proxy when they hold it.
+fn probe_mounts(
+    mounts: Command,
+    keyring: Option<Proxy>,
+    mut probe: impl FnMut(Command) -> Result<()>,
+) -> Result<(Command, Option<Proxy>)> {
+    let mut run = |mounts: &Command, keyring: Option<&Proxy>| {
+        let mut cmd = Command::new(BWRAP);
+        cmd.args(mounts.get_args()).args(["--", "/bin/true"]);
+        roomia_platform::process::close_extra_fds_on_exec(&mut cmd);
+        if let Some(proxy) = keyring {
+            proxy.attach(&mut cmd);
+        }
+        probe(cmd)
+    };
+    let mut keyring_error = None;
+    if let Some(proxy) = keyring {
+        let mut with_keyring = copy_mounts(&mounts);
+        proxy.mount(&mut with_keyring);
+        match run(&with_keyring, Some(&proxy)) {
+            Ok(()) => return Ok((with_keyring, Some(proxy))),
+            Err(error) => keyring_error = Some(error),
+        }
+    }
+    run(&mounts, None)?;
+    if let Some(error) = keyring_error {
+        eprintln!(
+            "roomia: the sandbox failed with the keyring, running it without the keyring: {error:#}"
+        );
+    }
+    Ok((mounts, None))
+}
+
+/// A new bwrap command with the options and environment of `mounts`.
+fn copy_mounts(mounts: &Command) -> Command {
+    let mut wrapper = Command::new(BWRAP);
+    wrapper.args(mounts.get_args()).envs(
+        mounts
+            .get_envs()
+            .filter_map(|(key, value)| value.map(|value| (key, value))),
+    );
+    wrapper
 }
 
 pub(super) fn prepare_test_sandbox(
@@ -265,12 +304,7 @@ fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command
 }
 
 fn wrap_test(mounts: &Command, cmd: Command) -> Command {
-    let mut wrapper = Command::new(BWRAP);
-    wrapper.args(mounts.get_args()).envs(
-        mounts
-            .get_envs()
-            .filter_map(|(key, value)| value.map(|value| (key, value))),
-    );
+    let mut wrapper = copy_mounts(mounts);
     if let Some(dir) = cmd.get_current_dir() {
         wrapper.arg("--chdir").arg(dir).env("PWD", dir);
     }
@@ -754,6 +788,15 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+/// The host folders a Codex review gets empty ones for. `var_run` is [`VAR_RUN`].
+fn review_scratch(var_run: &str) -> Vec<&str> {
+    let mut dirs = vec!["/tmp", "/var/tmp", "/dev/shm", RUN];
+    if is_own_folder(Path::new(var_run)) {
+        dirs.push(var_run);
+    }
+    dirs
+}
+
 /// Deliberately separate from the writable role mounts. Even an account with its
 /// own config_dir, or a room with sandbox = "off", gets no writable host bind.
 fn codex_review_mounts(
@@ -852,12 +895,12 @@ fn codex_review_mounts(
         wrapper.arg("--unshare-net");
     }
     let private = Path::new(REVIEW_HOME);
-    let scratch = ["/tmp", "/var/tmp", "/dev/shm", RUN];
-    for dir in scratch {
+    let scratch = review_scratch(VAR_RUN);
+    for &dir in &scratch {
         wrapper.args(["--perms", "0700", "--size", "67108864", "--tmpfs", dir]);
     }
     if let Ok(dns) = roomia_platform::fs::canonicalize("/etc/resolv.conf")
-        && dns.starts_with("/run")
+        && (dns.starts_with(RUN) || dns.starts_with(VAR_RUN))
     {
         mounts.insert(dns);
     }
@@ -1037,10 +1080,7 @@ fn private_run(wrapper: &mut Command) {
     for path in run_files_in_etc() {
         wrapper.arg("--ro-bind").arg(&path).arg(&path);
     }
-    // Where /var/run is a folder of its own (or /run mounted again) and not a link to /run.
-    if fs::symlink_metadata("/var/run").is_ok_and(|meta| meta.is_dir()) {
-        wrapper.args(["--tmpfs", "/var/run"]);
-    }
+    hide_own_var_run(wrapper, Path::new(VAR_RUN));
     let runtime = super::keyring::runtime_dir();
     wrapper
         .args(["--perms", "0700", "--dir"])
@@ -1048,6 +1088,19 @@ fn private_run(wrapper: &mut Command) {
         .args(["--setenv", "XDG_RUNTIME_DIR"])
         .arg(&runtime)
         .args(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]);
+}
+
+/// Hide `var_run` ([`VAR_RUN`]) too where the private /run does not already cover it.
+fn hide_own_var_run(wrapper: &mut Command, var_run: &Path) {
+    if is_own_folder(var_run) {
+        wrapper.args(["--perms", "0700", "--tmpfs"]).arg(var_run);
+    }
+}
+
+/// Whether `path` is a folder of its own (or another one mounted again) and not a link: a
+/// /var/run linked to /run is hidden with it.
+fn is_own_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// The files in /run that links in /etc point to, such as resolv.conf.
@@ -1942,7 +1995,7 @@ mod tests {
             ] {
                 assert_eq!(mount_of(&wrapper, path), Some(OsStr::new("--ro-bind")));
             }
-            for path in ["/tmp", "/var/tmp", "/dev/shm", REVIEW_HOME] {
+            for path in review_scratch(VAR_RUN).into_iter().chain([REVIEW_HOME]) {
                 assert!(
                     args.windows(4)
                         .any(|a| a[0] == "--size" && a[2] == "--tmpfs" && a[3] == path)
@@ -2284,13 +2337,159 @@ mod tests {
         Ok(())
     }
 
+    /// roomia runs `gh` and other helpers from `~/.local/bin` too. The check reads HOME, so it
+    /// runs in a child process with a HOME of its own.
+    #[test]
+    fn a_writable_helper_folder_is_refused() -> Result<()> {
+        const CHILD: &str = "ROOMIA_HELPER_FOLDER_TEST_CHILD";
+        const NAME: &str = "platform::linux::tests::a_writable_helper_folder_is_refused";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir()?;
+            let output = Command::new(std::env::current_exe()?)
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // The child must have run this test, not matched nothing and passed.
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let home = PathBuf::from(std::env::var_os("HOME").context("the test's HOME")?);
+        let base = roomia_platform::fs::canonicalize(&home)?;
+        let helpers = home.join(".local/bin");
+        let project = base.join("project");
+        fs::create_dir_all(project.join("bin"))?;
+        let room = base.join("room");
+        let routing = room.join("routing.toml");
+        let refused = |workspace: &Path| -> Result<()> {
+            let error = prepare_sandbox(
+                &room,
+                workspace,
+                SandboxPolicy {
+                    routing: &routing,
+                    role: None,
+                    hooks: None,
+                    native: false,
+                    keyring: false,
+                },
+                HomeMounts {
+                    home: &base,
+                    mode: SandboxHome::Real,
+                    hide: &[],
+                },
+                || Ok(Vec::new()),
+            )
+            .err()
+            .context("the sandbox was not refused")?;
+            assert!(error.is::<program_folders::Refused>(), "{error:#}");
+            let error = error.to_string();
+            assert!(error.contains(&helpers.display().to_string()), "{error}");
+            Ok(())
+        };
+        // The folder links into the workspace, then is the workspace.
+        fs::create_dir(home.join(".local"))?;
+        std::os::unix::fs::symlink(project.join("bin"), &helpers)?;
+        refused(&project)?;
+        fs::remove_file(&helpers)?;
+        fs::create_dir(&helpers)?;
+        refused(&base.join(".local/bin"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_sandbox_that_fails_with_the_keyring_runs_without_it() -> Result<()> {
+        let mounts = || {
+            let mut mounts = Command::new(BWRAP);
+            mounts
+                .args(["--ro-bind", "/", "/"])
+                .env("PWD", "/workspace");
+            mounts
+        };
+        let has_keyring = |cmd: &Command| {
+            let has = |flag: &str| cmd.get_args().any(|arg| arg == flag);
+            assert_eq!(has("--ro-bind-fd"), has("--sync-fd"));
+            has("--ro-bind-fd")
+        };
+        let has_env = |cmd: &Command| {
+            cmd.get_envs()
+                .any(|(key, value)| key == "PWD" && value == Some(OsStr::new("/workspace")))
+        };
+
+        // A bwrap that knows `--ro-bind-fd`: one probe, and the call gets the keyring.
+        let mut probes = Vec::new();
+        let (kept, proxy) = probe_mounts(mounts(), Some(Proxy::fake()?), |cmd| {
+            probes.push(has_keyring(&cmd));
+            Ok(())
+        })?;
+        assert_eq!(probes, [true]);
+        assert!(proxy.is_some() && has_keyring(&kept) && has_env(&kept));
+
+        // One that doesn't: the same sandbox without the keyring.
+        let mut probes = Vec::new();
+        let (plain, proxy) = probe_mounts(mounts(), Some(Proxy::fake()?), |cmd| {
+            probes.push(has_keyring(&cmd));
+            ensure!(!has_keyring(&cmd), "Unknown option --ro-bind-fd");
+            Ok(())
+        })?;
+        assert_eq!(probes, [true, false]);
+        assert!(proxy.is_none() && has_env(&plain));
+        assert_eq!(plain.get_program(), BWRAP);
+        assert!(plain.get_args().eq(mounts().get_args()));
+
+        // A sandbox that fails either way is still an error.
+        let failed = probe_mounts(mounts(), Some(Proxy::fake()?), |_| {
+            anyhow::bail!("no user namespaces")
+        });
+        assert!(failed.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_var_run_that_is_no_link_is_hidden_with_0700() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let own = temp.path().join("own");
+        fs::create_dir(&own)?;
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&own, &link)?;
+        let missing = temp.path().join("missing");
+
+        let hide = |var_run: &Path| {
+            let mut wrapper = Command::new(BWRAP);
+            hide_own_var_run(&mut wrapper, var_run);
+            wrapper
+        };
+        assert!(hide(&own).get_args().eq([
+            OsStr::new("--perms"),
+            OsStr::new("0700"),
+            OsStr::new("--tmpfs"),
+            own.as_os_str(),
+        ]));
+        let own = own.to_str().context("a UTF-8 temp folder")?;
+        assert_eq!(
+            review_scratch(own),
+            ["/tmp", "/var/tmp", "/dev/shm", RUN, own]
+        );
+        for path in [&link, &missing] {
+            assert_eq!(hide(path).get_args().count(), 0);
+            let path = path.to_str().context("a UTF-8 temp folder")?;
+            assert!(!review_scratch(path).contains(&path));
+        }
+        Ok(())
+    }
+
     #[test]
     fn repeats_0700_perms_before_every_private_tmpfs() -> Result<()> {
         use crate::{roles::Policy, room::Room, route::Settings};
 
         let assert_private_tmpfs = |cmd: &Command| {
             let args: Vec<_> = cmd.get_args().collect();
-            let mut count = 0;
+            let mut count = 0usize;
             for (index, &arg) in args.iter().enumerate() {
                 if arg != "--tmpfs" {
                     continue;
@@ -2320,6 +2519,8 @@ mod tests {
             (true, true, BuildScratch::Ram(2), 2),
         ] {
             let root = sandbox_root(native, native_workspace, scratch);
+            // One more on a host whose /var/run is not a link to /run.
+            let expected = expected + usize::from(is_own_folder(Path::new(VAR_RUN)));
             assert_eq!(assert_private_tmpfs(&root), expected);
         }
 
