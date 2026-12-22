@@ -958,7 +958,7 @@ struct CallContext<'a> {
 impl<'a> CallContext<'a> {
     fn load(
         room: &'a Room,
-        settings: Settings,
+        mut settings: Settings,
         name: &str,
         task: &'a str,
         options: &Options,
@@ -970,6 +970,10 @@ impl<'a> CallContext<'a> {
             .then(|| asks_to_run_tests(task))
             .flatten();
         let roles = roles::Policy::load(room)?;
+        // An untrusted folder cannot turn conversations on from its own routing table (#249).
+        if !roles.trusted {
+            settings.ignore_conversation_keys();
+        }
         let jobs = Jobs::new(room);
         // C11: with `[calls] runner = "detached"` every call takes the one door (`submit`), and every
         // origin gets the quota check MCP has (`strict`).

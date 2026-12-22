@@ -1629,7 +1629,7 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
             if pins.pinned_for(room, name) || settings.pinned(name) {
                 value["pinned"] = true.into();
             }
-            if settings.conversation(name) {
+            if roles.trusted && settings.conversation(name) {
                 value["conversation"] = serde_json::json!({
                     "round_trips": settings.conversation_round_trips(name),
                     "on_limit": settings.conversation_on_limit(name).as_str(),

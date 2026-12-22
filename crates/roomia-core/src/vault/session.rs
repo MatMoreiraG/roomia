@@ -613,6 +613,9 @@ fn header(job: &JobNote<'_>, attempts: u32, raw: &str) -> String {
     }
     out.push_str(&outcome);
     out.push('\n');
+    if let Some(conversation) = job.conversation {
+        let _ = writeln!(out, "- Conversation: {conversation}");
+    }
     if let Some(commit) = job.merge_commit {
         let _ = writeln!(out, "- Merge commit: `{commit}`");
     }
@@ -1463,6 +1466,20 @@ mod tests {
         assert_eq!(summary(&missing, &long).chars().count(), SUMMARY_CHARS);
     }
 
+    #[test]
+    fn an_ended_conversation_adds_one_header_line() {
+        let mut note = job("Done: Fixed.\nLeft: nothing", "done", None, 1);
+        note.conversation = Some("3 of 8 round trips, ended: dismissed");
+        let text = render_session(&note, &Report::off(note.reply), "2026-12-07", None);
+        assert!(
+            text.contains("- Conversation: 3 of 8 round trips, ended: dismissed\n"),
+            "{text}"
+        );
+        note.conversation = None;
+        let text = render_session(&note, &Report::off(note.reply), "2026-12-07", None);
+        assert!(!text.contains("- Conversation:"), "{text}");
+    }
+
     fn time(text: &str) -> DateTime<FixedOffset> {
         DateTime::parse_from_rfc3339(text).expect("time")
     }
@@ -1507,6 +1524,7 @@ mod tests {
             }),
             report: true,
             not_landed: false,
+            conversation: None,
         }
     }
 

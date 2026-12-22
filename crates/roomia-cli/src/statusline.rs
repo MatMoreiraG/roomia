@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use roomia_core::{
     estimates::{Estimates, History},
     instances,
-    jobs::{JobSummary, Status, retain_chair_markers, statusline_jobs},
+    jobs::{Conversation, JobSummary, Status, retain_chair_markers, statusline_jobs},
     names::Names,
     posture::Rules,
     quota::{Budgets, Reading},
@@ -283,6 +283,14 @@ fn seconds(elapsed: i64) -> String {
 /// refusals before any work (214).
 const STOPPED_AT_LIMIT: u16 = 177;
 
+/// `conversation N of M` for a job holding an open conversation (#249): `N` round trips used
+/// out of the `M` the agent allows.
+fn conversation_text(conversation: Option<&Conversation>) -> Option<String> {
+    conversation.map(|conversation| {
+        format!("conversation {} of {}", conversation.round_trips, conversation.limit)
+    })
+}
+
 fn render(
     rooms: Vec<Room>,
     settings: &Settings,
@@ -379,6 +387,9 @@ fn render(
             if let Some(phase) = job.phase() {
                 text.push_str(&format!(" ({phase})"));
             }
+            if let Some(conversation) = conversation_text(job.conversation.as_ref()) {
+                text.push_str(&format!(" ({conversation})"));
+            }
             ((job.display_key(), index), text)
         }));
     }
@@ -404,6 +415,20 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn an_open_conversation_shows_its_round_trips_of_the_limit() {
+        let open = Conversation {
+            round_trips: 3,
+            limit: 8,
+            on_limit: roomia_core::route::ConversationOnLimit::Cancel,
+        };
+        assert_eq!(
+            conversation_text(Some(&open)).as_deref(),
+            Some("conversation 3 of 8")
+        );
+        assert_eq!(conversation_text(None), None);
+    }
 
     #[cfg(unix)]
     #[test]

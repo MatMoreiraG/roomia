@@ -101,6 +101,8 @@ pub(crate) struct JobNote<'a> {
     /// The job ended without its changes landing (failed, cancelled, timed out or abandoned):
     /// its filled draft is still filed, marked `not-landed`.
     pub not_landed: bool,
+    /// The conversation's round trips and why it ended, when it ended (#249).
+    pub conversation: Option<&'a str>,
 }
 
 impl Vault {

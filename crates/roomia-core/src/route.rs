@@ -519,6 +519,16 @@ impl Settings {
             })
     }
 
+    /// Reads the three conversation keys of every agent as their defaults, for a folder that is
+    /// not trusted (#249). `ignored_settings` lists them from the file as written.
+    pub fn ignore_conversation_keys(&mut self) {
+        for entry in self.0.values_mut() {
+            entry.conversation = false;
+            entry.conversation_round_trips = DEFAULT_CONVERSATION_ROUND_TRIPS;
+            entry.conversation_on_limit = ConversationOnLimit::default();
+        }
+    }
+
     pub fn effort(&self, agent: &str) -> Option<Effort> {
         self.0.get(agent)?.effort
     }
@@ -667,6 +677,12 @@ impl Settings {
             }
             if entry.conversation {
                 ignored.push(format!("{agent}.conversation"));
+            }
+            if entry.conversation_round_trips != DEFAULT_CONVERSATION_ROUND_TRIPS {
+                ignored.push(format!("{agent}.conversation_round_trips"));
+            }
+            if entry.conversation_on_limit != ConversationOnLimit::default() {
+                ignored.push(format!("{agent}.conversation_on_limit"));
             }
         }
         if room.default_junior == Access::Shared {
@@ -2544,6 +2560,41 @@ model = 'example/claude' # Legacy key, ignored
         assert_eq!(json["ranked"][1]["reserved"], "codex is held for room x");
         let all = |_: &str| Some("all held".to_owned());
         assert_eq!(decision().with_reservations(all).unwrap_err(), "all held");
+    }
+
+    #[test]
+    fn an_untrusted_room_ignores_the_conversation_keys() -> Result<()> {
+        let text = "[codex]\nconversation = true\nconversation_round_trips = 25\nconversation_on_limit = \"ask\"\n";
+        let policy = RoomPolicy::default();
+        let untrusted = roles::Policy::from_table(toml::Table::new(), false)?;
+        let trusted = roles::Policy::from_table(toml::Table::new(), true)?;
+        let mut settings = Settings::parse(text)?;
+        let ignored = settings.ignored_settings(&policy, &untrusted);
+        for key in [
+            "codex.conversation",
+            "codex.conversation_round_trips",
+            "codex.conversation_on_limit",
+        ] {
+            assert!(ignored.iter().any(|listed| listed == key), "{key}");
+        }
+        assert!(settings.ignored_settings(&policy, &trusted).is_empty());
+        // The untrusted room reads the keys as the defaults.
+        settings.ignore_conversation_keys();
+        assert!(!settings.conversation("codex"));
+        assert_eq!(
+            settings.conversation_round_trips("codex"),
+            DEFAULT_CONVERSATION_ROUND_TRIPS
+        );
+        assert_eq!(
+            settings.conversation_on_limit("codex"),
+            ConversationOnLimit::Cancel
+        );
+        // A trusted room reads them.
+        let read = Settings::parse(text)?;
+        assert!(read.conversation("codex"));
+        assert_eq!(read.conversation_round_trips("codex"), 25);
+        assert_eq!(read.conversation_on_limit("codex"), ConversationOnLimit::Ask);
+        Ok(())
     }
 
     #[test]

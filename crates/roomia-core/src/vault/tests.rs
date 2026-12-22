@@ -1589,6 +1589,7 @@ fn ingest_job<'a>(id: &'a str, account: &'a str, reply: &'a str) -> JobNote<'a> 
         finished: DateTime::parse_from_rfc3339("2026-12-07T10:00:00+01:00").unwrap(),
         report: true,
         not_landed: false,
+        conversation: None,
     }
 }
 

@@ -246,6 +246,9 @@ pub(crate) struct Job {
     vacated_chairs: BTreeMap<usize, DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopping: bool,
+    /// How the job's last conversation ended (#249): its round trips and why, for the vault note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_end: Option<String>,
     // Only set when an in-memory projection changes the job's status.
     #[serde(skip)]
     stale: bool,
@@ -838,6 +841,7 @@ impl Job {
             shell_undeclared: None,
             shell_deviations: None,
             conversation: None,
+            conversation_end: None,
         }
     }
 
@@ -888,6 +892,17 @@ impl Job {
     }
 
     fn end_conversation(&mut self) {
+        self.conversation = None;
+    }
+
+    /// Ends the conversation and keeps its round trips and the reason for the vault note (#249).
+    fn end_conversation_because(&mut self, why: &str) {
+        if let Some(conversation) = self.conversation {
+            self.conversation_end = Some(format!(
+                "{} of {} round trips, ended: {why}",
+                conversation.round_trips, conversation.limit
+            ));
+        }
         self.conversation = None;
     }
 
@@ -2440,6 +2455,7 @@ impl Jobs {
             finished: local(finished),
             report: !run.report_off,
             not_landed,
+            conversation: job.conversation_end.as_deref(),
         })?;
         if not_landed && let Some(note) = filed {
             let warning = format!("Vault: the draft was filed as not landed: {note}");
@@ -3019,6 +3035,7 @@ impl Jobs {
             shell_undeclared: None,
             shell_deviations: None,
             conversation: None,
+            conversation_end: None,
         })?;
         Ok(instruction)
     }
@@ -5339,7 +5356,7 @@ impl Jobs {
             interrupt(&job)?;
             job.stopping = true;
         }
-        job.end_conversation();
+        job.end_conversation_because("cancelled");
         let was_running = job.status == Status::Running;
         job.status = Status::Failed;
         job.error = Some(CANCELLED_ERROR.into());
@@ -6153,8 +6170,9 @@ impl Jobs {
             let conversation = match Self::check_conversation_turn(&job) {
                 Ok(conversation) => conversation,
                 Err(error) if Self::stops_at_limit(&job) => {
-                    job.end_conversation();
+                    job.end_conversation_because("stopped at its limit");
                     self.save(&job)?;
+                    self.note_vault_completion(&mut job);
                     anyhow::bail!("{error}; the conversation is over and its chair is free");
                 }
                 Err(error) => return Err(error),
@@ -6195,7 +6213,7 @@ impl Jobs {
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         ensure!(!job.status.pending(), "{} is still running", job.label());
-        job.end_conversation();
+        job.end_conversation_because("dismissed");
         match what {
             Dismissal::Result => {
                 job.dismissed.get_or_insert_with(Utc::now);
@@ -10816,6 +10834,28 @@ mod tests {
         assert_eq!(job.status, Status::Done);
         assert!(job.conversation.is_none());
         assert!(!job.occupies_chair());
+        assert_eq!(
+            job.conversation_end.as_deref(),
+            Some("1 of 1 round trips, ended: stopped at its limit")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dismissing_a_conversation_keeps_its_round_trips_for_the_vault_note() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        conversation_job(&jobs, "cv0005")?;
+        jobs.hold_conversation("cv0005", 8, ConversationOnLimit::Cancel)?;
+        jobs.dismiss("cv0005")?;
+        let job = jobs.read("cv0005")?;
+        assert!(job.conversation.is_none());
+        assert_eq!(
+            job.conversation_end.as_deref(),
+            Some("1 of 8 round trips, ended: dismissed")
+        );
         Ok(())
     }
 

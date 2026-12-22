@@ -1190,6 +1190,7 @@ mod tests {
                     finished: started,
                     report: true,
                     not_landed: false,
+                    conversation: None,
                 })
                 .expect("record job");
         }
