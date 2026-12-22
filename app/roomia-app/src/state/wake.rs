@@ -35,9 +35,11 @@ use roomia_core::{
 use super::existing;
 
 /// Empty wake transport table kept for tests: no client process is started.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmptyTransports;
 
+#[cfg(test)]
 impl Transports for EmptyTransports {
     fn transport_for(&self, _program: &str) -> Option<&dyn Transport> {
         None
