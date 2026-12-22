@@ -21,7 +21,8 @@ use crate::{
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
     quota::{
         ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
-        record_model_busy, record_opencode_limit, record_provider_outcome,
+        record_model_busy, record_opencode_limit, record_opencode_success, record_provider_limit,
+        record_provider_outcome,
     },
     room::Room,
     settings::CallDefault,
@@ -150,9 +151,7 @@ pub(super) fn call(
                             limit.get_or_insert_with(|| {
                                 let now = Utc::now();
                                 let until = delay.and_then(|delay| now.checked_add_signed(delay));
-                                let sample =
-                                    record_opencode_limit(config, now, until).ok().flatten();
-                                (until, sample)
+                                record_opencode_limit(config, now, until).unwrap_or((until, None))
                             });
                             return Ok(());
                         }
@@ -191,6 +190,10 @@ pub(super) fn call(
                 });
             }
             let before_work = !tool_used && steps.metrics.steps.is_none();
+            // Mark the provider before any error is built, so it names the mark that was set.
+            let provider_mark = provider_limit
+                .zip(provider_model.as_deref())
+                .and_then(|(stated, model)| mark_provider_limit(config, model, stated));
             if let Some((until, sample)) = limit {
                 if let Some(sample) = sample {
                     let _ = sample.collect(config);
@@ -200,8 +203,8 @@ pub(super) fn call(
             if let Some(until) = model_busy_until {
                 return Err(FreeLimit::busy(provider_model.as_deref(), until, before_work).into());
             }
-            if let Some(until) = provider_limit {
-                return Err(FreeLimit::new(provider, until, before_work).into());
+            if provider_limit.is_some() {
+                return Err(FreeLimit::new(provider, provider_mark, before_work).into());
             }
             let output = output?;
             let parsed = parse(&output.stdout);
@@ -219,7 +222,10 @@ pub(super) fn call(
                     no_balance = out_of_balance(&text);
                     let until = ProviderStatus::limit_return_time(&text, Utc::now());
                     provider_limit = Some(until);
-                    return Err(FreeLimit::new(provider, until, before_work).into());
+                    let mark = provider_model
+                        .as_deref()
+                        .and_then(|model| mark_provider_limit(config, model, until));
+                    return Err(FreeLimit::new(provider, mark, before_work).into());
                 }
                 return Err(error);
             }
@@ -230,6 +236,8 @@ pub(super) fn call(
                         .input_tokens
                         .saturating_add(steps.usage.output_tokens),
                 );
+            } else if parsed.is_ok() && agent == "opencode" {
+                let _ = record_opencode_success(config, Utc::now());
             }
             parsed
         },
@@ -243,7 +251,7 @@ pub(super) fn call(
             room.path(),
             config.instance.as_deref().unwrap_or(agent),
             provider_model.as_deref(),
-            provider_limit,
+            provider_limit.is_some(),
             no_balance,
             handled,
             Utc::now(),
@@ -251,6 +259,18 @@ pub(super) fn call(
         let _ = refresh_catalog(config);
     }
     result.map_err(limit_first)
+}
+
+/// Marks the provider limit and returns when the mark ends; the stated time if it cannot be saved.
+fn mark_provider_limit(
+    config: &Config,
+    model: &str,
+    stated: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    record_provider_limit(config, model, stated, Utc::now())
+        .ok()
+        .flatten()
+        .or(stated)
 }
 
 fn role_config(content: &str, role: &crate::roles::Resolved) -> String {
