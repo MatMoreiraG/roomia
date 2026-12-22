@@ -1914,9 +1914,7 @@ impl Jobs {
                 job.status.seated()
                     || job.status == Status::Queued
                     || (job.status == Status::Merging && job.phase.is_some())
-                    || (job.status == Status::Review
-                        && job.chair.is_some()
-                        && job.phase.is_some())
+                    || (job.status == Status::Review && job.chair.is_some() && job.phase.is_some())
             })
             .peekable();
         if pending.peek().is_none() {

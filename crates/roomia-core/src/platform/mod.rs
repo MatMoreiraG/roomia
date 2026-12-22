@@ -1237,9 +1237,8 @@ mod tests {
 
         let root = roomia_platform::fs::canonicalize(PathBuf::from(root))?;
         let home = root.join("home");
-        let below = |dirs: &[&str]| -> Vec<PathBuf> {
-            dirs.iter().map(|dir| root.join(dir)).collect()
-        };
+        let below =
+            |dirs: &[&str]| -> Vec<PathBuf> { dirs.iter().map(|dir| root.join(dir)).collect() };
         let own = [
             ("claude", below(&["claude", "cache/claude-tmp"])),
             ("copilot", below(&["copilot"])),
