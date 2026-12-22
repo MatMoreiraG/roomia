@@ -395,6 +395,18 @@ impl Grants {
             .sum()
     }
 
+    /// Grants under every state key of `id`, the ones `revoke_id` would remove.
+    pub(crate) fn id_grant_count(&self, id: &str) -> usize {
+        if valid_id(id).is_err() {
+            return 0;
+        }
+        self.0
+            .iter()
+            .filter(|(key, _)| key.split('.').next() == Some(id))
+            .map(|(_, plugin)| plugin.grants.len())
+            .sum()
+    }
+
     pub fn is_granted(&self, manifest: &Manifest, permission: &str, now: DateTime<Utc>) -> bool {
         !self.lease_expired(manifest, now) && self.has_consent(manifest, permission)
     }

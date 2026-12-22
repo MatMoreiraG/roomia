@@ -169,7 +169,7 @@ Changed 2026-12-13
 
 ### Origin adoption
 
-Changed 2026-12-21 (issue 153 point 3, slice 1: core move and CLI prompt; slice 2 covers keyring
+Changed 2026-12-21 (issue 153 point 3, slice 1: core move and CLI prompt; slice 2: keyring
 secrets and `remove` data cleanup; slice 3 adds the app dialog)
 
 - **Triggers (checked under `.install.lock`)**: `Package::install` and
@@ -180,14 +180,15 @@ secrets and `remove` data cleanup; slice 3 adds the app dialog)
   3. a local origin (`folder-` or `archive-`, still keyed by canonical path rather than a content
      hash) already has state on disk (`plugin-data/<key>`, `plugins/<key>.toml`, or active grants)
      that does not belong to `id`'s current pin (for example, reinstalling a different local
-     package at the same path after `remove`).
+     package at the same path after its folder was deleted by hand; `remove` itself deletes the
+     state, see below).
 - **Pre-prompt refusals**: before any prompt, installation refuses when the installed and incoming
   manifests declare disjoint non-empty `authors` sets or an empty set versus a non-empty set
   (`manifest::authors_compatible`), or when the target key already has state during an origin move.
   URL origins continue to require `https` (`validate_url` and `curl --proto =https --proto-redir =https`).
 - **CLI consent (`cli.rs`)**: the terminal prompt shows the old and new source (kind and digest of
   each origin), version, commit and module SHA-256 of both, and the list of what moves (storage
-  records, settings file, grants, with keyring secrets explicitly listed as not moved in slice 1).
+  records, settings file, grants, and the number of keyring secrets).
   Cancel drops the adoption request and leaves every file byte-identical. Confirming ALWAYS asks to
   re-confirm every declared dangerous permission, even when `module_sha256` is unchanged; in
   `adopt_with_permissions`, existing dangerous grants are cleared before applying confirmed grants.
@@ -198,23 +199,44 @@ secrets and `remove` data cleanup; slice 3 adds the app dialog)
   1. Stage the new payload under `$XDG_DATA_HOME/roomia/plugins/.adopt-stage-*` (with the new pin
      already written) without renaming it into place.
   2. Refuse if `new_key` already has storage, settings or active grants.
-  3. Atomically write `$XDG_DATA_HOME/roomia/plugins/.adopt-origin.toml` (`schema = 1`, `old_key`,
-     `new_key`, and staged payload fields `id`, `version`, `staged`, `by`, `permissions`) before
-     the first rename.
-  4. Rename `plugin-data/<old_key>` to `plugin-data/<new_key>` if present.
-  5. Rename `plugins/<old_key>.toml` to `plugins/<new_key>.toml` if present.
-  6. Inside `Grants::update`, re-key the `old_key` entry to `new_key` (`Grants::rekey`), clear
+  3. If the plugin declares secrets (or entries were found), store a copy of every keyring entry
+     of service `roomia-plugin-<old_key>` under `roomia-plugin-<new_key>` and read each back.
+     An unreadable or unstorable entry, or an existing one with a different value, refuses the
+     adoption here: the copies are undone, no marker is written, every old entry stays.
+  4. Atomically write `$XDG_DATA_HOME/roomia/plugins/.adopt-origin.toml` (`schema = 1`, `old_key`,
+     `new_key`, `secrets`, and staged payload fields `id`, `version`, `staged`, `by`,
+     `permissions`) before the first rename.
+  5. Move the secrets: delete each old entry only after its copy is stored, then check by listing
+     again; a failure keeps the marker and stops before anything else moves.
+  6. Rename `plugin-data/<old_key>` to `plugin-data/<new_key>` if present.
+  7. Rename `plugins/<old_key>.toml` to `plugins/<new_key>.toml` if present.
+  8. Inside `Grants::update`, re-key the `old_key` entry to `new_key` (`Grants::rekey`), clear
      dangerous grants unless re-confirmed, apply confirmed permissions, and atomically write
      `grants.toml`. Re-keyed grants keep their original `module_sha256`, so a changed module hash
      makes them inert as before; `Grants::revoke_id` continues to match both bare legacy and
      origin-scoped keys.
-  7. Replace old-origin version directories under `plugins/<id>/` with the staged payload, mark it
+  9. Replace old-origin version directories under `plugins/<id>/` with the staged payload, mark it
      read-only, and remove the staging directory.
-  8. Delete `.adopt-origin.toml`.
+  10. Delete `.adopt-origin.toml`.
 - **Idempotent replay**: at the start of `install::list`, `install`, `adopt` and `remove`, if
   `.adopt-origin.toml` exists, Roomia acquires `.install.lock`, replays any remaining steps (each
-  step checks existence first), and deletes the marker. For same-path local reinstall
-  (`old_key == new_key`), state stays in place with no rename or marker needed.
+  step checks existence first; the secrets step accepts copies that are already stored with the
+  same value and deletes only what is left of the old entries), and deletes the marker. A replay
+  that fails, for example on a keyring error, reports it and keeps the marker. For same-path local
+  reinstall (`old_key == new_key`), state stays in place with no rename or marker needed.
+- **Keyring support**: Linux uses `secret-tool` and lists entries by the exact service attribute.
+  Windows target names hash the entry name, so entries cannot be listed by name there; moving or
+  clearing the secrets of a plugin that declares them returns an "unsupported" error instead of
+  doing nothing. Plugins that declare no secrets are never searched.
+- **`roomia plugin remove ID [--yes]`**: deletes everything the plugin owns: the installed
+  versions, `plugin-data/<key>` and the settings file for each state key of an installed version
+  (`Manifest::state_key`, matched exactly, never by prefix), its grants and its keyring entries.
+  It first prints what will go (counts and paths, never secret values) and asks for confirmation;
+  `--yes` skips the question and the terminal requirement but not the refusal inside a Roomia call.
+  Keyring entries are cleared first, so a failure leaves the plugin installed and the command can
+  be repeated; the command prints `Removed plugin ID.` only when everything succeeded. On a
+  platform that cannot list entries the warning says so, the files are still removed, and the
+  command ends with an error saying which keyring services must be cleaned by hand.
 
 Called agents already get the roomia config folder read-only in the Linux role sandbox
 (crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Like
