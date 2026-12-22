@@ -779,27 +779,33 @@ impl RoomiaApp {
             return;
         }
 
-        let pid = match self.leaders.get(&room).filter(|pane| pane.live()) {
+        let (pid, wake_generation) = match self.leaders.get(&room).filter(|pane| pane.live()) {
             Some(pane) if pane.pid.is_none() => {
                 prompt.error = Some(words::leader_process_unknown().into());
                 cx.notify();
                 return;
             }
-            pane => pane.and_then(|pane| pane.pid),
+            Some(pane) => (pane.pid, pane.wake_generation),
+            None => (None, None),
         };
         prompt.ending = true;
         prompt.error = None;
         // An in-progress handoff must not launch a replacement after this session ends.
         let handoff = self.switching.remove(&room).map(|switch| switch.id);
         let grace = ms(self.settings.leader.end_grace_ms);
+        let wake = self.wake.clone();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let path = room.clone();
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { leader::end_room_session(&path, pid, handoff.as_deref(), grace) },
-                )
+                .spawn(async move {
+                    let result = leader::end_room_session(&path, pid, handoff.as_deref(), grace);
+                    if result.is_ok() {
+                        wake.revoke_and_remove(&path, wake_generation);
+                    }
+                    result
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(prompt) = this.center.close_prompt.as_mut()
@@ -808,6 +814,9 @@ impl RoomiaApp {
                 {
                     match result {
                         Ok(()) => {
+                            if let Some(pane) = this.leaders.get_mut(&room) {
+                                pane.wake_generation = None;
+                            }
                             this.center.close_prompt = None;
                             this.close_pane(&room, window, cx);
                         }

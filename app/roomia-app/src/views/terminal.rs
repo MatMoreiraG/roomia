@@ -5,7 +5,7 @@
 //! running leader asks first, then ends every process the leaders started (`state::leader`).
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -185,6 +185,8 @@ pub struct LeaderPane {
     pub program: String,
     /// Set once the program exited and its PTY closed.
     pub exit: Option<Exit>,
+    /// Monotonic wake launch generation assigned when this pane registered.
+    pub wake_generation: Option<u64>,
     pub status_record: Option<StatusRecord>,
     pub status: Option<LeaderStatus>,
     _events: Subscription,
@@ -435,18 +437,24 @@ impl RoomiaApp {
         };
         let workspace = pane.launch.workspace.clone();
         let pid = pane.live().then_some(pane.pid);
+        let wake_generation = pane.wake_generation;
         let path = room.to_owned();
         let grace = ms(self.settings.leader.end_grace_ms);
+        let wake = self.wake.clone();
         cx.spawn_in(window, async move |this, cx| {
             let end_path = path.clone();
             let ended = cx
                 .background_executor()
                 .spawn(async move {
-                    match pid {
+                    let result = match pid {
                         Some(Some(pid)) => leader::end_for_switch(&end_path, pid, grace),
                         Some(None) => Err(words::unknown_process().to_owned()),
                         None => Ok(()),
+                    };
+                    if result.is_ok() {
+                        wake.revoke_and_remove(&end_path, wake_generation);
                     }
+                    result
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -460,6 +468,9 @@ impl RoomiaApp {
                     this.start_error = Some((path, words::could_not_end_leader(&error)));
                     cx.notify();
                     return;
+                }
+                if let Some(pane) = this.leaders.get_mut(&path) {
+                    pane.wake_generation = None;
                 }
                 if let Some(switch) = this.switching.remove(&path) {
                     let args = leader::handoff_args(&switch.to.program);
@@ -518,9 +529,11 @@ impl RoomiaApp {
             if let TerminalEvent::Exited(exit) = event
                 && let Some(pane) = this.leaders.get_mut(&key)
             {
+                let generation = pane.wake_generation.take();
                 pane.exit = Some(exit.clone());
                 pane.status_record = None;
                 pane.status = None;
+                this.revoke_and_remove_wake_async(&key, generation, cx);
                 cx.notify();
             }
         });
@@ -528,20 +541,104 @@ impl RoomiaApp {
             view.read(cx).focus_handle(cx).focus(window, cx);
         }
         // A restart replaces the exited pane; dropping it reaps its program.
-        self.leaders.insert(
-            room,
+        let replaced = self.leaders.insert(
+            room.clone(),
             LeaderPane {
                 view,
                 launch,
                 pid,
                 program,
                 exit: None,
+                wake_generation: None,
                 status_record: Some(status_record),
                 status: None,
                 _events: events,
             },
         );
+        if let Some(old_generation) = replaced.and_then(|pane| pane.wake_generation) {
+            self.revoke_wake_async(&room, old_generation, cx);
+        }
+        if let Some(pid) = pid {
+            self.sync_wake_registration(&room, pid, cx);
+        }
         cx.notify();
+    }
+
+    pub(super) fn sync_wake_registration(&self, room: &Path, pid: u32, cx: &mut Context<Self>) {
+        let current_generation = self
+            .leaders
+            .get(room)
+            .filter(|pane| pane.live() && pane.pid == Some(pid))
+            .and_then(|pane| pane.wake_generation);
+        let room = room.to_owned();
+        let wake = self.wake.clone();
+        cx.spawn(async move |this, cx| {
+            let registered = cx
+                .background_executor()
+                .spawn(async move {
+                    let Ok(dir) = roomia_core::leaders::directory() else {
+                        return None;
+                    };
+                    match wake.register_for_pane(&room, &dir, pid, current_generation) {
+                        Ok(generation) => generation.map(|generation| (room, generation)),
+                        Err(error) => {
+                            eprintln!("wake register {}: {error:#}", room.display());
+                            None
+                        }
+                    }
+                })
+                .await;
+            if let Some((room, generation)) = registered {
+                let _ = this.update(cx, |app, cx| {
+                    app.apply_wake_generation(&room, pid, generation, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_wake_generation(
+        &mut self,
+        room: &Path,
+        pid: u32,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.closing, Closing::Ending | Closing::CancellingJobs)
+            && let Some(pane) = self.leaders.get_mut(room)
+            && pane.live()
+            && pane.pid == Some(pid)
+        {
+            pane.wake_generation = Some(generation);
+        } else {
+            // The pane exited, closed or was replaced while registration ran off-thread.
+            self.revoke_wake_async(room, generation, cx);
+        }
+    }
+
+    fn revoke_wake_async(&self, room: &Path, generation: u64, cx: &mut Context<Self>) {
+        let room = room.to_owned();
+        let wake = self.wake.clone();
+        cx.background_executor()
+            .spawn(async move {
+                wake.revoke(&room, generation);
+            })
+            .detach();
+    }
+
+    fn revoke_and_remove_wake_async(
+        &self,
+        room: &Path,
+        generation: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let room = room.to_owned();
+        let wake = self.wake.clone();
+        cx.background_executor()
+            .spawn(async move {
+                wake.revoke_and_remove(&room, generation);
+            })
+            .detach();
     }
 
     fn resume_last(&mut self, saved: LastSession, window: &mut Window, cx: &mut Context<Self>) {
@@ -606,7 +703,9 @@ impl RoomiaApp {
         if !self.switching.contains_key(room)
             && self.leaders.get(room).is_some_and(|pane| !pane.live())
         {
-            self.leaders.remove(room);
+            if let Some(pane) = self.leaders.remove(room) {
+                self.revoke_and_remove_wake_async(room, pane.wake_generation, cx);
+            }
             cx.notify();
         }
     }
@@ -646,11 +745,21 @@ impl RoomiaApp {
         self.closing = Closing::Ending;
         cx.notify();
         let leaders = self.live_leaders();
+        let to_revoke: Vec<(PathBuf, Option<u64>)> = self
+            .leaders
+            .iter_mut()
+            .map(|(room, pane)| (room.clone(), pane.wake_generation.take()))
+            .collect();
+        let wake = self.wake.clone();
         let grace = ms(self.settings.leader.end_grace_ms);
         cx.spawn_in(window, async move |this, cx| {
             let left = cx
                 .background_executor()
-                .spawn(async move { leader::end_all(&leaders, grace) })
+                .spawn(async move {
+                    let left = leader::end_all(&leaders, grace);
+                    wake.revoke_all(&to_revoke);
+                    left
+                })
                 .await;
             if !left.is_empty() {
                 eprintln!("leader processes still running after the close: {left:?}");
@@ -667,12 +776,18 @@ impl RoomiaApp {
     /// leaders that still run, with a short grace (`terminal.quit_grace_ms`).
     pub(super) fn end_leaders_now(&mut self) {
         let leaders = self.live_leaders();
+        let to_revoke: Vec<(PathBuf, Option<u64>)> = self
+            .leaders
+            .iter_mut()
+            .map(|(room, pane)| (room.clone(), pane.wake_generation.take()))
+            .collect();
         if !leaders.is_empty() {
             let left = roomia_term::reap::end(&leaders, ms(self.settings.terminal.quit_grace_ms));
             if !left.is_empty() {
                 eprintln!("leader processes still running at quit: {left:?}");
             }
         }
+        self.wake.revoke_all(&to_revoke);
         self.leaders.clear();
     }
 

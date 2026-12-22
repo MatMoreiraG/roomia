@@ -147,6 +147,7 @@ pub fn handoff_args(program: &str) -> Vec<String> {
 /// End the recorded CLI the same way as an external leader, then reap its app-owned terminal.
 pub fn end_for_switch(room: &Path, pid: u32, hangup: Duration) -> Result<(), String> {
     let own = super::existing::own_processes(&[pid]);
+    let mut ended_record = None;
     if let Ok(dir) = leaders::directory()
         && let Some(found) = super::existing::running(&dir, room, &RoomPaths::read())
             .into_iter()
@@ -160,9 +161,15 @@ pub fn end_for_switch(room: &Path, pid: u32, hangup: Duration) -> Result<(), Str
                 ..Grace::default()
             },
         )?;
+        ended_record = Some(found.record);
     }
     let left = end_all(&[pid], hangup);
     if left.is_empty() {
+        if let Some(record) = &ended_record {
+            super::wake::revoke_record_on_disk(room, record);
+        } else {
+            super::wake::reconcile_room_on_disk(room);
+        }
         Ok(())
     } else {
         Err(format!("Leader processes are still running: {left:?}"))
@@ -419,6 +426,7 @@ pub fn end_room_session(
     if let Some(pid) = terminal {
         let left = end_all(&[pid], hangup);
         return if left.is_empty() {
+            super::wake::reconcile_room_on_disk(room);
             Ok(())
         } else {
             Err(format!("Leader processes are still running: {left:?}"))
@@ -436,6 +444,7 @@ pub fn end_room_session(
             },
         )
         .map_err(|error| format!("Could not end the leader: {error:#}"))?;
+        super::wake::revoke_record_on_disk(room, &other.record);
     }
     Ok(())
 }
