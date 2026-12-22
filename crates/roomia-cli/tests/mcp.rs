@@ -658,6 +658,10 @@ fn answer_conversation_request(
 /// conversation stays open at its limit; approved, the limit goes up by the original amount once
 /// and the turn runs. With `cancel` the turn is refused and the conversation ends.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn a_conversation_turn_past_its_limit_asks_the_app_or_ends_the_conversation() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;

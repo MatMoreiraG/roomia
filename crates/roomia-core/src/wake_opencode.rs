@@ -254,7 +254,7 @@ fn first_line(bytes: &[u8]) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Mutex};
