@@ -2328,11 +2328,12 @@ mod tests {
             hide: &[],
         };
         let room = base.join("room");
+        let routing = room.join("routing.toml");
         let call = prepare_sandbox(
             &room,
             own,
             SandboxPolicy {
-                routing: &room.join("routing.toml"),
+                routing: &routing,
                 role: None,
                 hooks: None,
                 bus: None,
