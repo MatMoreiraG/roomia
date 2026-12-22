@@ -521,17 +521,18 @@ mod tests {
             DetailsChange::Tick
         );
         // The stored details carry the fresh clock for the repaint.
-        let Some(Details::Ready(stored)) = shell.details() else {
-            panic!("expected ready details");
+        let stored = match shell.details() {
+            Some(Details::Ready(stored)) => stored.as_ref().clone(),
+            _ => panic!("expected ready details"),
         };
         assert_eq!(stored.jobs[0].elapsed_seconds, 65);
         assert_eq!(
-            shell.set_details(Path::new("/a"), Ok(stored.as_ref().clone())),
+            shell.set_details(Path::new("/a"), Ok(stored.clone())),
             DetailsChange::None
         );
 
         // A real change is still a reload.
-        let mut changed = stored.as_ref().clone();
+        let mut changed = stored;
         changed.unread = 1;
         assert_eq!(
             shell.set_details(Path::new("/a"), Ok(changed)),
