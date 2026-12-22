@@ -232,6 +232,7 @@ mod tests {
             false,
             &crate::lead::SessionArgs::default(),
             "run1",
+            None,
         ));
         let envs = envs(&cmd);
         let dir = home.path().join(".claude-claude2").display().to_string();
@@ -269,6 +270,7 @@ mod tests {
                     false,
                     &crate::lead::SessionArgs::default(),
                     "run1",
+                    None,
                 ));
                 assert!(envs(&cmd).contains(&("CLAUDE_CONFIG_DIR".into(), None)));
                 assert!(envs(&cmd).contains(&(LEADER_VAR.into(), Some("claude".into()))));

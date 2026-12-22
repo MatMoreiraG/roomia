@@ -83,6 +83,7 @@ mod tests {
             false,
             &crate::lead::SessionArgs::default(),
             "run1",
+            None,
         ));
         assert_eq!(
             args(&cmd),
