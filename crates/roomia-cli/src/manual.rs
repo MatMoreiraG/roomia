@@ -261,7 +261,8 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         "agent": name, "label": settings.label(name), "card": card,
         "quota": quota_state(&quota),
         "quota_policy": quota_policy,
-        "model": model, "models": choices.models(),
+        "model": model, "models": choices.listed_models(model),
+        "models_total": choices.models().map(|models| models.len()),
         "efforts": choices.efforts(model, max).into_iter().map(|effort| effort.name()).collect::<Vec<_>>(),
         "roles": rules,
     });

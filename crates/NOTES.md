@@ -1178,6 +1178,8 @@ the test fixtures pass the variable through their cleared environment.
 - `call_agent {dry_run: true}` (CLI `roomia call --dry-run`) runs every check of a real call, collects
   every refusal and every approval it would ask, reads quota from cache only, and returns the
   preflight checks and the contract. No job, card, agent run or spend.
+  The contract, `agent_manual` and the "unsupported model" refusal name at most 20 models
+  (`models_total` counts them all); the check itself uses the full list.
 - `merge_ack {id, note}` (CLI `roomia merge ack ID --note TEXT`, leader only) acknowledges a job that
   landed outside the merge queue: the job record gets `outside_ack {at, note}`, and
   `MergeQueueView.landed_outside` (room_status, the app's Merge queue card and summary) leaves it out;

@@ -215,7 +215,8 @@ pub fn contract(
         "own_checkout": uses_worktree,
         "session_continue": capabilities.as_ref().map(|caps| caps.session_continue),
         "model": config.model,
-        "models": choices.models(),
+        "models": choices.listed_models(config.model.as_deref()),
+        "models_total": choices.models().map(|models| models.len()),
         "models_source": choices.model_source(),
         "effort": config.effort.map(Effort::name),
         "efforts": choices
