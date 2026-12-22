@@ -15,7 +15,7 @@ use roomia_core::{
     view::{AccountQuota, ModelClasses},
 };
 
-use super::plan_label;
+use super::{plan_label, room_usage::abbreviate_tokens};
 
 /// Plans that cost nothing: `free` in any case, or `local`.
 pub fn is_free_plan(plan: Option<&str>) -> bool {
@@ -127,15 +127,6 @@ fn by_agent_with(
     totals
 }
 
-/// `999`, `1.2k`, `18.4M`.
-pub fn format_tokens(tokens: u64) -> String {
-    match tokens {
-        0..1_000 => tokens.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", tokens as f64 / 1e3),
-        _ => format!("{:.1}M", tokens as f64 / 1e6),
-    }
-}
-
 /// The tab bar text, or `None` when no free agent ran a job.
 pub fn label(by_agent: &[(String, u64)]) -> Option<String> {
     if by_agent.is_empty() {
@@ -144,14 +135,14 @@ pub fn label(by_agent: &[(String, u64)]) -> Option<String> {
     let total = by_agent
         .iter()
         .fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
-    Some(format!("free {} tokens", format_tokens(total)))
+    Some(format!("free {} tokens", abbreviate_tokens(total)))
 }
 
 /// One `agent: tokens` line per agent, for the hover text.
 pub fn breakdown(by_agent: &[(String, u64)]) -> String {
     by_agent
         .iter()
-        .map(|(agent, tokens)| format!("{agent}: {}", format_tokens(*tokens)))
+        .map(|(agent, tokens)| format!("{agent}: {}", abbreviate_tokens(*tokens)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -310,10 +301,11 @@ mod tests {
 
     #[test]
     fn formats_thresholds() {
-        assert_eq!(format_tokens(0), "0");
-        assert_eq!(format_tokens(999), "999");
-        assert_eq!(format_tokens(1_200), "1.2k");
-        assert_eq!(format_tokens(18_400_000), "18.4M");
+        assert_eq!(abbreviate_tokens(0), "0");
+        assert_eq!(abbreviate_tokens(999), "999");
+        assert_eq!(abbreviate_tokens(1_200), "1.2K");
+        assert_eq!(abbreviate_tokens(18_400_000), "18M");
+        assert_eq!(abbreviate_tokens(1_033_300_000), "1.0B");
     }
 
     #[test]
@@ -339,7 +331,7 @@ mod tests {
         ];
         let totals = by_agent(&costs, &free);
         assert_eq!(totals, vec![("devin".to_owned(), 1_215)]);
-        assert_eq!(label(&totals).as_deref(), Some("free 1.2k tokens"));
+        assert_eq!(label(&totals).as_deref(), Some("free 1.2K tokens"));
         assert_eq!(label(&by_agent(&costs, &FreeAccounts::default())), None);
     }
 }
